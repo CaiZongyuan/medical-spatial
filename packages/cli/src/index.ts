@@ -15,6 +15,8 @@ import {
   type JobRecord,
   type NiftiImportSource,
   type NiftiMaskSegmentInput,
+  type ObservationPlane,
+  type ObservationRotateDeg,
   type OperationDescriptor,
   SCHEMA_VERSION,
   type StrokeOperation,
@@ -52,6 +54,11 @@ Commands:
   draft inspect                         Inspect a draft's base, head, approvedHead, edits, added/removed voxels & receipts
   draft list                            List drafts in a project (optionally filtered by artifact or status)
   draft stroke                          Apply a physical-mm paint/erase stroke inside an open draft
+  segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
+  image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
+  image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
+  image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
+  viewer snapshot                       Request live browser viewport snapshot (reports UI_SESSION_UNAVAILABLE headless)
   nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
   nifti import-volume                   Import a NIfTI (.nii/.nii.gz) volume via nifti.importVolume
   nifti import-mask                     Import NIfTI reference label mask(s) bound to a pinned reference volume
@@ -112,7 +119,25 @@ Project & Query Options:
   --expected-frame-id <frameId>         Optional expected spatial frameId (for 'draft stroke')
   --encoding <packed-lsb|u8-base64>     Mask bitmap encoding (default: packed-lsb)
   --intensity-unit <unit>               Optional explicit intensity unit for 'nifti import-volume'
-  --index <z>                           Zero-based axial slice index (for 'volume slice')
+  --index <z>                           Zero-based slice index along the plane normal axis
+  --plane <axial|coronal|sagittal>      Orthogonal observation plane (default: axial)
+  --ww <n>                              Display window width (for 'image slice/crop', 'segmentation overlay')
+  --wl <n>                              Display window level (for 'image slice/crop', 'segmentation overlay')
+  --rotate <0|90|180|270>               Clockwise rotation degrees (default: 0)
+  --flip-h                              Flip rendered image horizontally
+  --flip-v                              Flip rendered image vertically
+  --scale <f>                           Positive output scale factor (default: 1)
+  --allow-missing-frame                 Return blank PNG with missingFrameFlag=true on out-of-range sliceIndex
+  --u0 <n> --u1 <n> --v0 <n> --v1 <n>   Native-plane half-open crop bounds (for 'image crop' / 'segmentation overlay')
+  --center-lps <x,y,z>                  Crop center in patient LPS mm (requires --size-px or --extent-mm)
+  --size-px <w,h>                       Native-plane crop pixel size around --center-lps
+  --extent-mm <w,h>                     Physical crop extent in mm around --center-lps
+  --point-lps <x,y,z>                   Repeatable patient LPS mm coordinate (for 'image sample')
+  --voxel <x,y,z>                       Repeatable zero-based voxel coordinate (for 'image sample')
+  --segments <id1,id2>                  Comma-separated segmentIds filter (for 'segmentation overlay')
+  --opacity <0..1>                      Overlay blend opacity (default: 0.45)
+  --viewport <id>                       Optional live browser viewport ID (for 'viewer snapshot')
+  --session <id>                        Optional live browser session ID (for 'viewer snapshot')
   --sample-xy <x,y>                     Optional zero-based in-slice coordinate to evaluate world LPS & HU
 
 Run Options:
@@ -163,6 +188,7 @@ export function exitCodeForErrorCode(code: string): number {
     case "WORKER_FAILED":
     case "WORKER_UNAVAILABLE":
     case "WORKER_PROTOCOL_MISMATCH":
+    case "UI_SESSION_UNAVAILABLE":
     case "CANCELLED":
     case "SERVICE_UNREACHABLE":
       return 7
@@ -218,6 +244,183 @@ function parseIntArg(raw: string, flagName: string): number {
     })
   }
   return value
+}
+
+function parseSignedIntArg(raw: string, flagName: string): number {
+  const value = Number(raw)
+  if (!Number.isInteger(value)) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Flag "--${flagName}" must be an integer.`,
+      httpStatus: 400,
+      retryable: false,
+      details: { flag: flagName },
+    })
+  }
+  return value
+}
+
+function parseFiniteNumArg(raw: string, flagName: string): number {
+  const value = Number(raw)
+  if (!Number.isFinite(value)) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Flag "--${flagName}" must be a finite number.`,
+      httpStatus: 400,
+      retryable: false,
+      details: { flag: flagName },
+    })
+  }
+  return value
+}
+
+function parsePlaneArg(raw: string | undefined): ObservationPlane {
+  const v = (raw?.trim() || "axial").toLowerCase()
+  if (v === "axial" || v === "coronal" || v === "sagittal") {
+    return v
+  }
+  throw new MedicalSpatialApiError({
+    code: "INVALID_ARGUMENT",
+    message: `Flag "--plane" must be axial, coronal, or sagittal (received "${sanitizePublicMessage(v, "unknown")}").`,
+    httpStatus: 400,
+    retryable: false,
+    details: { flag: "plane" },
+  })
+}
+
+function parseRotateArg(raw: string | undefined): ObservationRotateDeg | undefined {
+  if (raw === undefined) return undefined
+  const n = Number(raw)
+  if (n === 0 || n === 90 || n === 180 || n === 270) {
+    return n
+  }
+  throw new MedicalSpatialApiError({
+    code: "INVALID_ARGUMENT",
+    message: 'Flag "--rotate" must be one of 0, 90, 180, or 270.',
+    httpStatus: 400,
+    retryable: false,
+    details: { flag: "rotate" },
+  })
+}
+
+function parseFloatTupleArg(
+  raw: string,
+  expectedLen: number,
+  flagName: string,
+): number[] {
+  const parts = raw.split(",").map((p) => Number(p.trim()))
+  if (parts.length !== expectedLen || parts.some((n) => !Number.isFinite(n))) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Flag "--${flagName}" must contain ${expectedLen} comma-separated finite numbers.`,
+      httpStatus: 400,
+      retryable: false,
+      details: { flag: flagName },
+    })
+  }
+  return parts
+}
+
+function parseCliObservationCommonFlags(values: {
+  u0?: string
+  u1?: string
+  v0?: string
+  v1?: string
+  "center-lps"?: string
+  "size-px"?: string
+  "extent-mm"?: string
+  ww?: string
+  wl?: string
+  rotate?: string
+  "flip-h"?: boolean
+  "flip-v"?: boolean
+  scale?: string
+  "allow-missing-frame"?: boolean
+}) {
+  const hasAnyCropBound =
+    values.u0 !== undefined ||
+    values.u1 !== undefined ||
+    values.v0 !== undefined ||
+    values.v1 !== undefined
+  let crop: { uRange: [number, number]; vRange: [number, number] } | undefined
+  if (hasAnyCropBound) {
+    if (
+      values.u0 === undefined ||
+      values.u1 === undefined ||
+      values.v0 === undefined ||
+      values.v1 === undefined
+    ) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: 'Specify all four "--u0", "--u1", "--v0", and "--v1" when cropping.',
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+    crop = {
+      uRange: [
+        parseSignedIntArg(values.u0, "u0"),
+        parseSignedIntArg(values.u1, "u1"),
+      ],
+      vRange: [
+        parseSignedIntArg(values.v0, "v0"),
+        parseSignedIntArg(values.v1, "v1"),
+      ],
+    }
+  }
+  const centerLPS = values["center-lps"]?.trim()
+    ? (parseFloatTupleArg(values["center-lps"].trim(), 3, "center-lps") as Vec3)
+    : undefined
+  const sizePx = values["size-px"]?.trim()
+    ? (parseFloatTupleArg(values["size-px"].trim(), 2, "size-px").map((n) =>
+        Math.trunc(n),
+      ) as [number, number])
+    : undefined
+  const extentMm = values["extent-mm"]?.trim()
+    ? (parseFloatTupleArg(values["extent-mm"].trim(), 2, "extent-mm") as [
+        number,
+        number,
+      ])
+    : undefined
+
+  return {
+    ...(crop ? { crop } : {}),
+    ...(centerLPS ? { centerLPS } : {}),
+    ...(sizePx ? { sizePx } : {}),
+    ...(extentMm ? { extentMm } : {}),
+    ...(values.ww !== undefined
+      ? { windowWidth: parseFiniteNumArg(values.ww, "ww") }
+      : {}),
+    ...(values.wl !== undefined
+      ? { windowLevel: parseFiniteNumArg(values.wl, "wl") }
+      : {}),
+    ...(values.rotate !== undefined
+      ? { rotateDeg: parseRotateArg(values.rotate) }
+      : {}),
+    ...(values["flip-h"] ? { flipHorizontal: true } : {}),
+    ...(values["flip-v"] ? { flipVertical: true } : {}),
+    ...(values.scale !== undefined
+      ? { scaleFactor: parseFiniteNumArg(values.scale, "scale") }
+      : {}),
+    ...(values["allow-missing-frame"] ? { allowMissingFrame: true } : {}),
+  }
+}
+
+async function maybeWriteObservationPng(
+  outFlag: string | undefined,
+  assetId: string,
+  readAsset: (id: string) => Promise<{ bytes: Uint8Array }>,
+): Promise<{ outputWritten: true; outputByteLength: number } | Record<string, never>> {
+  const outFile = outFlag?.trim()
+  if (!outFile) return {}
+  const pngAsset = await readAsset(assetId)
+  const absOut = resolve(outFile)
+  mkdirSync(dirname(absOut), { recursive: true })
+  writeFileSync(absOut, pngAsset.bytes)
+  return {
+    outputWritten: true,
+    outputByteLength: pngAsset.bytes.byteLength,
+  }
 }
 
 function parseJsonInputArg(raw: string | undefined): unknown {
@@ -540,6 +743,40 @@ function buildNiftiCliSource(
   }
 }
 
+const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
+  "--index",
+  "--ww",
+  "--wl",
+  "--u0",
+  "--u1",
+  "--v0",
+  "--v1",
+  "--center-lps",
+  "--point-lps",
+  "--points",
+  "--voxel",
+  "--scale",
+])
+
+function normalizeNegativeOptionValues(argv: readonly string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    const next = argv[i + 1]
+    if (
+      NEGATIVE_NUMERIC_VALUE_FLAGS.has(arg) &&
+      next !== undefined &&
+      /^-[\d.]/.test(next)
+    ) {
+      out.push(`${arg}=${next}`)
+      i += 1
+    } else {
+      out.push(arg)
+    }
+  }
+  return out
+}
+
 export async function runMedicalCli(
   argv: readonly string[],
   io: MedicalCliIo = {
@@ -552,19 +789,8 @@ export async function runMedicalCli(
   const jsonRequested = argv.includes("--json")
 
   try {
-    // Allow negative LPS coordinates (e.g. --points -89,-30,-8) without Node parseArgs treating them as short flags
-    const normalizedArgv: string[] = []
-    for (let i = 0; i < argv.length; i += 1) {
-      const arg = argv[i]
-      if (arg === "--points" && i + 1 < argv.length && /^-\d/.test(argv[i + 1])) {
-        normalizedArgv.push(`--points=${argv[i + 1]}`)
-        i += 1
-      } else {
-        normalizedArgv.push(arg)
-      }
-    }
     const parsed = parseArgs({
-      args: normalizedArgv,
+      args: normalizeNegativeOptionValues(argv),
       allowPositionals: true,
       strict: true,
       options: {
@@ -599,6 +825,27 @@ export async function runMedicalCli(
         roi: { type: "string" },
         encoding: { type: "string" },
         index: { type: "string" },
+        plane: { type: "string" },
+        ww: { type: "string" },
+        wl: { type: "string" },
+        rotate: { type: "string" },
+        "flip-h": { type: "boolean" },
+        "flip-v": { type: "boolean" },
+        scale: { type: "string" },
+        "allow-missing-frame": { type: "boolean" },
+        u0: { type: "string" },
+        u1: { type: "string" },
+        v0: { type: "string" },
+        v1: { type: "string" },
+        "center-lps": { type: "string" },
+        "size-px": { type: "string" },
+        "extent-mm": { type: "string" },
+        "point-lps": { type: "string", multiple: true },
+        voxel: { type: "string", multiple: true },
+        segments: { type: "string" },
+        opacity: { type: "string" },
+        viewport: { type: "string" },
+        session: { type: "string" },
         "sample-xy": { type: "string" },
         input: { type: "string" },
         "idempotency-key": { type: "string" },
@@ -616,7 +863,6 @@ export async function runMedicalCli(
         status: { type: "string" },
         "expected-head": { type: "string" },
         op: { type: "string" },
-        plane: { type: "string" },
         slice: { type: "string" },
         points: { type: "string" },
         "radius-mm": { type: "string" },
@@ -1270,12 +1516,294 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "overlay") {
+        const volArg = values.volume?.trim()
+        const segArg = values.segmentation?.trim()
+        if (!volArg || !segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Both "--volume <id>@<rev>" and "--segmentation <id>@<rev>" are required for "medical segmentation overlay".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const volume = parsePinnedArtifactRef(volArg)
+        const segmentation = parsePinnedArtifactRef(segArg)
+        const plane = parsePlaneArg(values.plane)
+        const sliceIndex =
+          values.index !== undefined
+            ? parseSignedIntArg(values.index, "index")
+            : undefined
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+
+        const projectClient = client.projects.open(projId, { workspaceId: wsId })
+        const obs = await projectClient.observations.overlay({
+          volume,
+          segmentation,
+          plane,
+          ...(sliceIndex !== undefined ? { sliceIndex } : {}),
+          ...parseCliObservationCommonFlags(values),
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          ...(values.opacity !== undefined
+            ? { opacity: parseFiniteNumArg(values.opacity, "opacity") }
+            : {}),
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "segmentation.overlay",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Overlay: ${obs.observationId} ${obs.plane}[${obs.sliceIndex}] ${obs.widthPx}x${obs.heightPx} asset=${obs.image.assetId} overlapPx=${obs.overlapPixelCount}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", or "read-mask".`,
+        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", "read-mask", or "overlay".`,
         httpStatus: 400,
         retryable: false,
       })
+    }
+
+    if (cmd === "image") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      const volArg = values.volume?.trim()
+      if (!volArg) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Flag "--volume <artifactId>@<revision>" is required for "medical image ${sub ?? ""}".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const volume = parsePinnedArtifactRef(volArg)
+
+      if (sub === "slice") {
+        if (values.index === undefined) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--index <n>" is required for "medical image slice".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const common = parseCliObservationCommonFlags(values)
+        const obs = await projectClient.observations.slice({
+          volume,
+          plane: parsePlaneArg(values.plane),
+          sliceIndex: parseSignedIntArg(values.index, "index"),
+          windowWidth: common.windowWidth,
+          windowLevel: common.windowLevel,
+          rotateDeg: common.rotateDeg,
+          flipHorizontal: common.flipHorizontal,
+          flipVertical: common.flipVertical,
+          scaleFactor: common.scaleFactor,
+          allowMissingFrame: common.allowMissingFrame,
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.slice",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Slice: ${obs.observationId} ${obs.plane}[${obs.sliceIndex}] ${obs.widthPx}x${obs.heightPx} WW/WL=${obs.windowWidth}/${obs.windowLevel} asset=${obs.image.assetId}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "crop") {
+        const plane = parsePlaneArg(values.plane)
+        const sliceIndex =
+          values.index !== undefined
+            ? parseSignedIntArg(values.index, "index")
+            : undefined
+
+        const obs = await projectClient.observations.crop({
+          volume,
+          plane,
+          ...(sliceIndex !== undefined ? { sliceIndex } : {}),
+          ...parseCliObservationCommonFlags(values),
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.crop",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Crop: ${obs.observationId} ${obs.plane}[${obs.sliceIndex}] ${obs.widthPx}x${obs.heightPx} clipped=${obs.clipped} asset=${obs.image.assetId}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "sample") {
+        const rawPointsLps = values["point-lps"] ?? []
+        const rawVoxels = values.voxel ?? []
+        const pointsLPS =
+          rawPointsLps.length > 0
+            ? rawPointsLps.map(
+                (p) => parseFloatTupleArg(p.trim(), 3, "point-lps") as Vec3,
+              )
+            : undefined
+        const voxelsIjk =
+          rawVoxels.length > 0
+            ? rawVoxels.map(
+                (v) =>
+                  parseFloatTupleArg(v.trim(), 3, "voxel") as [
+                    number,
+                    number,
+                    number,
+                  ],
+              )
+            : undefined
+        const roiIjk = values.roi?.trim()
+          ? (parseFloatTupleArg(values.roi.trim(), 6, "roi").map((n) => {
+              if (!Number.isInteger(n) || n < 0) {
+                throw new MedicalSpatialApiError({
+                  code: "INVALID_ARGUMENT",
+                  message:
+                    'Flag "--roi" must contain 6 comma-separated non-negative integers.',
+                  httpStatus: 400,
+                  retryable: false,
+                })
+              }
+              return n
+            }) as [number, number, number, number, number, number])
+          : undefined
+
+        const sample = await projectClient.observations.sample({
+          volume,
+          ...(pointsLPS ? { pointsLPS } : {}),
+          ...(voxelsIjk ? { voxelsIjk } : {}),
+          ...(roiIjk ? { roiIjk } : {}),
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.sample",
+                data: sample,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Sample: ${sample.volume.id}@${sample.volume.revision} unit=${sample.unit ?? "none"} points=${sample.samples.length}${sample.roiStats ? ` roiCount=${sample.roiStats.count} mean=${sample.roiStats.mean}` : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown image subcommand "${sub ?? ""}". Expected "slice", "crop", or "sample".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "viewer") {
+      const sub = positionals[1]
+      if (sub !== "snapshot") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Unknown viewer subcommand "${sub ?? ""}". Expected "snapshot".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const snap = await client.projects
+        .open(projId, { workspaceId: wsId })
+        .observations.viewerSnapshot({
+          ...(values.viewport?.trim()
+            ? { viewportId: values.viewport.trim() }
+            : {}),
+          ...(values.session?.trim()
+            ? { sessionId: values.session.trim() }
+            : {}),
+        })
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            { ok: true, operationId: "viewer.snapshot", data: snap },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Snapshot: ${snap.observationId} viewport=${snap.viewportId} ${snap.widthPx}x${snap.heightPx}\n`,
+        )
+      }
+      return 0
     }
 
     if (cmd === "nifti") {

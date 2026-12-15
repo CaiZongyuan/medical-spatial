@@ -106,6 +106,7 @@ import {
 export const CORE_ENGINE_VERSION = "0.1.0" as const
 const MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i
 const SHA256_RE = /^[0-9a-f]{64}$/
+const DERIVED_OBS_ASSET_ID_RE = /^obs-([0-9a-f]{12})-([0-9a-f]{64})$/
 const ACTIVE_JOB_STATUSES: readonly JobStatus[] = [
   "queued",
   "running",
@@ -2407,8 +2408,211 @@ export class WorkspaceStore {
     return rows.map((row) => this.rowToOperationReceipt(row, false))
   }
 
+  private resolveDerivedObservationAsset(assetId: string): {
+    asset: AssetRef
+    projectId: string
+    diskPath: string
+  } | null {
+    const match = DERIVED_OBS_ASSET_ID_RE.exec(assetId)
+    if (!match) return null
+    const sha256 = match[2]
+    const shard1 = sha256.slice(0, 2)
+    const shard2 = sha256.slice(2, 4)
+    const metaPath = resolveContainedPath(
+      this.paths.rootDir,
+      "cache",
+      "derived",
+      "observations",
+      shard1,
+      shard2,
+      `${assetId}.meta.json`,
+    )
+    if (!existsSync(metaPath)) return null
+    let rawMeta: unknown
+    try {
+      rawMeta = JSON.parse(readFileSync(metaPath, "utf8"))
+    } catch {
+      return null
+    }
+    if (rawMeta === null || typeof rawMeta !== "object") return null
+    const rec = rawMeta as Record<string, unknown>
+    if (
+      rec.assetId !== assetId ||
+      rec.sha256 !== sha256 ||
+      typeof rec.mediaType !== "string" ||
+      typeof rec.byteLength !== "number" ||
+      typeof rec.projectId !== "string" ||
+      rec.projectId.length === 0
+    ) {
+      return null
+    }
+    const diskPath = resolveContainedPath(
+      this.paths.rootDir,
+      "cache",
+      "derived",
+      "observations",
+      shard1,
+      shard2,
+      `${assetId}.bin`,
+    )
+    const asset = AssetRefSchema.parse({
+      assetId,
+      sha256,
+      mediaType: rec.mediaType,
+      byteLength: rec.byteLength,
+    })
+    return { asset, projectId: rec.projectId, diskPath }
+  }
+
+  putDerivedObservationAsset(input: {
+    projectId: string
+    sourcePath: string
+    expectedSha256: string
+    expectedByteLength: number
+    mediaType: string
+  }): AssetRef {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    if (!this.getProject(projectId)) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+        { details: { projectId } },
+      )
+    }
+    const mediaType = validateMediaType(input.mediaType)
+    const sha256 = normalizeSha256(input.expectedSha256, "expectedSha256")
+    if (!Number.isInteger(input.expectedByteLength) || input.expectedByteLength < 1) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Derived observation asset expectedByteLength must be a positive integer.",
+      )
+    }
+
+    const projectHash12 = createHash("sha256")
+      .update(projectId, "utf8")
+      .digest("hex")
+      .slice(0, 12)
+    const assetId = `obs-${projectHash12}-${sha256}`
+    const shard1 = sha256.slice(0, 2)
+    const shard2 = sha256.slice(2, 4)
+    const shardDir = resolveContainedPath(
+      this.paths.rootDir,
+      "cache",
+      "derived",
+      "observations",
+      shard1,
+      shard2,
+    )
+    mkdirSync(shardDir, { recursive: true })
+
+    const diskPath = resolveContainedPath(
+      this.paths.rootDir,
+      "cache",
+      "derived",
+      "observations",
+      shard1,
+      shard2,
+      `${assetId}.bin`,
+    )
+    const metaPath = resolveContainedPath(
+      this.paths.rootDir,
+      "cache",
+      "derived",
+      "observations",
+      shard1,
+      shard2,
+      `${assetId}.meta.json`,
+    )
+
+    const bytes = readFileSync(input.sourcePath)
+    const actualSha256 = sha256Bytes(bytes)
+    if (
+      bytes.byteLength !== input.expectedByteLength ||
+      actualSha256 !== sha256
+    ) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Staged observation asset failed byte-length or SHA-256 verification.",
+        {
+          details: {
+            expectedSha256: sha256,
+            actualSha256,
+            expectedByteLength: input.expectedByteLength,
+            actualByteLength: bytes.byteLength,
+          },
+        },
+      )
+    }
+
+    if (!existsSync(diskPath)) {
+      const tmpBin = resolveContainedPath(
+        this.paths.rootDir,
+        "cache",
+        "derived",
+        "observations",
+        shard1,
+        shard2,
+        `.${assetId}.${randomUUID().replaceAll("-", "").slice(0, 8)}.tmp`,
+      )
+      writeFileDurably(tmpBin, bytes)
+      try {
+        renameSync(tmpBin, diskPath)
+      } catch (err) {
+        try {
+          if (existsSync(tmpBin)) unlinkSync(tmpBin)
+        } catch {
+          // ignore
+        }
+        if (!existsSync(diskPath)) throw err
+      }
+    }
+
+    if (!existsSync(metaPath)) {
+      const metaPayload = JSON.stringify({
+        assetId,
+        sha256,
+        mediaType,
+        byteLength: bytes.byteLength,
+        projectId,
+        createdAt: this.nowFn(),
+      })
+      const tmpMeta = resolveContainedPath(
+        this.paths.rootDir,
+        "cache",
+        "derived",
+        "observations",
+        shard1,
+        shard2,
+        `.${assetId}.${randomUUID().replaceAll("-", "").slice(0, 8)}.meta.tmp`,
+      )
+      writeFileDurably(tmpMeta, Buffer.from(metaPayload, "utf8"))
+      try {
+        renameSync(tmpMeta, metaPath)
+      } catch (err) {
+        try {
+          if (existsSync(tmpMeta)) unlinkSync(tmpMeta)
+        } catch {
+          // ignore
+        }
+        if (!existsSync(metaPath)) throw err
+      }
+    }
+
+    return AssetRefSchema.parse({
+      assetId,
+      sha256,
+      mediaType,
+      byteLength: bytes.byteLength,
+    })
+  }
+
   getAssetProjectIds(assetId: string): string[] {
     this.assertOpen()
+    const derived = this.resolveDerivedObservationAsset(assetId)
+    if (derived) {
+      return [derived.projectId]
+    }
     const rows = this.db
       .prepare(
         `SELECT DISTINCT r.project_id
@@ -2776,6 +2980,10 @@ export class WorkspaceStore {
 
   getAssetMetadata(assetId: string): AssetRef | null {
     this.assertOpen()
+    const derived = this.resolveDerivedObservationAsset(assetId)
+    if (derived) {
+      return derived.asset
+    }
     const row = this.db
       .prepare(
         "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE asset_id = ?",
@@ -2801,6 +3009,10 @@ export class WorkspaceStore {
     assetId: string,
   ): { asset: AssetRef; diskPath: string } | null {
     this.assertOpen()
+    const derived = this.resolveDerivedObservationAsset(assetId)
+    if (derived) {
+      return { asset: derived.asset, diskPath: derived.diskPath }
+    }
     const asset = this.getAssetMetadata(assetId)
     if (!asset) return null
     const diskPath = assetDiskPath(this.paths.rootDir, asset.sha256)
@@ -2813,7 +3025,8 @@ export class WorkspaceStore {
     end: number,
   ): ReadAssetRangeResult {
     this.assertOpen()
-    const asset = this.getAssetMetadata(assetId)
+    const derived = this.resolveDerivedObservationAsset(assetId)
+    const asset = derived ? derived.asset : this.getAssetMetadata(assetId)
     if (!asset) {
       throw new CoreStoreError(
         "RESOURCE_NOT_FOUND",
@@ -2842,7 +3055,9 @@ export class WorkspaceStore {
       )
     }
 
-    const diskPath = assetDiskPath(this.paths.rootDir, asset.sha256)
+    const diskPath = derived
+      ? derived.diskPath
+      : assetDiskPath(this.paths.rootDir, asset.sha256)
     if (!existsSync(diskPath)) {
       throw new CoreStoreError(
         "CORRUPT_ASSET",
@@ -2908,6 +3123,53 @@ export class WorkspaceStore {
 
   readAsset(assetId: string): ReadAssetResult {
     this.assertOpen()
+    const derived = this.resolveDerivedObservationAsset(assetId)
+    if (derived) {
+      if (!existsSync(derived.diskPath)) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Derived observation asset payload is missing from cache storage.",
+          {
+            retryable: true,
+            details: {
+              assetId: derived.asset.assetId,
+              expectedSha256: derived.asset.sha256,
+              reason: "missing_file",
+            },
+          },
+        )
+      }
+      const rawBytes = readFileSync(derived.diskPath)
+      const actualSha256 = sha256Bytes(rawBytes)
+      if (
+        rawBytes.byteLength !== derived.asset.byteLength ||
+        actualSha256 !== derived.asset.sha256
+      ) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Derived observation asset payload failed byte-length or SHA-256 verification.",
+          {
+            retryable: true,
+            details: {
+              assetId: derived.asset.assetId,
+              expectedSha256: derived.asset.sha256,
+              actualSha256,
+              expectedByteLength: derived.asset.byteLength,
+              actualByteLength: rawBytes.byteLength,
+            },
+          },
+        )
+      }
+      return {
+        asset: derived.asset,
+        bytes: new Uint8Array(
+          rawBytes.buffer,
+          rawBytes.byteOffset,
+          rawBytes.byteLength,
+        ),
+      }
+    }
+
     const row = this.db
       .prepare(
         "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE asset_id = ?",
