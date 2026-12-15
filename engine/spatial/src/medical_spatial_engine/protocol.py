@@ -1002,6 +1002,65 @@ def handle_message(
                 False,
             )
 
+        if operation == "spatial.reconstruct":
+            from .surface import SurfaceReconstructionError
+            from .surface_reconstruct import run_spatial_reconstruct_operation
+
+            def _emit_reconstruct_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_spatial_reconstruct_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_reconstruct_progress,
+                    emit_stderr=emit_stderr,
+                )
+            except SurfaceReconstructionError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.reconstruct.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.reconstruct",
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

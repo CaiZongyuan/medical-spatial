@@ -26,11 +26,23 @@ import {
   StorageBenchmarkReportSchema,
 } from "./mask-checkpoint.js"
 import {
+  MeshBoundsLPSTupleSchema,
+  MeshParametersSchema,
+  MeshPayloadSchema,
+  MeshRoleSchema,
+  SpatialInspectMeshInputSchema,
+  SpatialInspectMeshOutputSchema,
+  SpatialReconstructInputSchema,
+  SpatialReconstructOutputSchema,
   SurfaceBoundsLPSSchema,
   SurfaceCropGeometrySchema,
   SurfaceMeshFilesSchema,
   SurfaceReconstructionRequestSchema,
   SurfaceReconstructionResultSchema,
+  WorkerSpatialReconstructDataSchema,
+  WorkerSpatialReconstructPayloadSchema,
+  WorkerSpatialReconstructRequestSchema,
+  WorkerSpatialReconstructResponseSchema,
 } from "./surface.js"
 import {
   ArtifactRecordSchema,
@@ -589,6 +601,18 @@ export interface ContractJsonSchemas {
     WorkerSpatialVolumeData: Record<string, unknown>
     WorkerSpatialVolumeRequest: Record<string, unknown>
     WorkerSpatialVolumeResponse: Record<string, unknown>
+    MeshRole: Record<string, unknown>
+    MeshBoundsLPSTuple: Record<string, unknown>
+    MeshParameters: Record<string, unknown>
+    SpatialReconstructInput: Record<string, unknown>
+    MeshPayload: Record<string, unknown>
+    SpatialReconstructOutput: Record<string, unknown>
+    SpatialInspectMeshInput: Record<string, unknown>
+    SpatialInspectMeshOutput: Record<string, unknown>
+    WorkerSpatialReconstructPayload: Record<string, unknown>
+    WorkerSpatialReconstructData: Record<string, unknown>
+    WorkerSpatialReconstructRequest: Record<string, unknown>
+    WorkerSpatialReconstructResponse: Record<string, unknown>
   }
 }
 
@@ -1225,6 +1249,40 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSpatialVolumeResponse: z.toJSONSchema(
         WorkerSpatialVolumeResponseSchema,
+      ) as Record<string, unknown>,
+      MeshRole: z.toJSONSchema(MeshRoleSchema) as Record<string, unknown>,
+      MeshBoundsLPSTuple: z.toJSONSchema(MeshBoundsLPSTupleSchema) as Record<
+        string,
+        unknown
+      >,
+      MeshParameters: z.toJSONSchema(MeshParametersSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialReconstructInput: z.toJSONSchema(
+        SpatialReconstructInputSchema,
+      ) as Record<string, unknown>,
+      MeshPayload: z.toJSONSchema(MeshPayloadSchema) as Record<string, unknown>,
+      SpatialReconstructOutput: z.toJSONSchema(
+        SpatialReconstructOutputSchema,
+      ) as Record<string, unknown>,
+      SpatialInspectMeshInput: z.toJSONSchema(
+        SpatialInspectMeshInputSchema,
+      ) as Record<string, unknown>,
+      SpatialInspectMeshOutput: z.toJSONSchema(
+        SpatialInspectMeshOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructPayload: z.toJSONSchema(
+        WorkerSpatialReconstructPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructData: z.toJSONSchema(
+        WorkerSpatialReconstructDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructRequest: z.toJSONSchema(
+        WorkerSpatialReconstructRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructResponse: z.toJSONSchema(
+        WorkerSpatialReconstructResponseSchema,
       ) as Record<string, unknown>,
     },
   }

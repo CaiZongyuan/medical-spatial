@@ -49,6 +49,8 @@ import {
   type WorkerSegmentationOverlayPayload,
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
+  WorkerSpatialReconstructRequestSchema,
+  WorkerSpatialReconstructResponseSchema,
   WorkerSpatialVolumeRequestSchema,
   WorkerSpatialVolumeResponseSchema,
   type HealthData,
@@ -86,6 +88,9 @@ import type {
   SegmentOpsApplyPatchWorkerRequest,
   SegmentOpsApplyPatchWorkerResult,
   SegmentOpsWorkerAdapter,
+  SpatialReconstructWorkerAdapter,
+  SpatialReconstructWorkerRequest,
+  SpatialReconstructWorkerResult,
   SpatialVolumeWorkerAdapter,
   SpatialVolumeWorkerRequest,
   SpatialVolumeWorkerResult,
@@ -275,7 +280,8 @@ export class WorkerManager
     AnnotationWorkerAdapter,
     SegmentOpsWorkerAdapter,
     ObservationWorkerAdapter,
-    SpatialVolumeWorkerAdapter
+    SpatialVolumeWorkerAdapter,
+    SpatialReconstructWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -1394,6 +1400,32 @@ export class WorkerManager
       request,
       responseSchema: WorkerSpatialVolumeResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
+  }
+
+  async executeSpatialReconstruct(
+    payload: SpatialReconstructWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SpatialReconstructWorkerResult> {
+    const request = WorkerSpatialReconstructRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-rec-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.reconstruct",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.reconstruct",
+      request,
+      responseSchema: WorkerSpatialReconstructResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })
   }

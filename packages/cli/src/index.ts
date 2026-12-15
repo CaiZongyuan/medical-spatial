@@ -64,6 +64,8 @@ Commands:
   draft semantics                       Update segment label, description, partitionGroup, or display metadata preserving grid
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
   spatial volume                        Compute physical volume(s) (mm^3, mL) for a pinned segmentation in background
+  spatial reconstruct                   Reconstruct a patient-LPS VTK Flying Edges 3D surface for a pinned segment
+  spatial inspect-mesh                  Inspect a pinned mesh@rev artifact and its live historical status
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -896,6 +898,13 @@ export async function runMedicalCli(
         label: { type: "string" },
         description: { type: "string" },
         "intensity-source": { type: "string" },
+        mesh: { type: "string" },
+        role: { type: "string" },
+        smooth: { type: "string" },
+        "pass-band": { type: "string" },
+        decimate: { type: "string" },
+        "no-vtp": { type: "boolean" },
+        "no-binary": { type: "boolean" },
       },
     })
 
@@ -2447,9 +2456,229 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "reconstruct") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical spatial reconstruct".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const segmentFlags = (values.segment ?? []).map((s) => s.trim()).filter(Boolean)
+        if (segmentFlags.length !== 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Exactly one "--segment <segmentId>" flag is required for "medical spatial reconstruct".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segmentId = segmentFlags[0]
+        const rawRole = values.role?.trim()
+        if (rawRole !== undefined && rawRole !== "formal" && rawRole !== "preview") {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--role" must be "formal" or "preview".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const smoothingIterations =
+          values.smooth !== undefined
+            ? parseIntArg(values.smooth, "smooth")
+            : undefined
+        const smoothingPassBand =
+          values["pass-band"] !== undefined
+            ? Number(values["pass-band"].trim())
+            : undefined
+        if (
+          smoothingPassBand !== undefined &&
+          (!Number.isFinite(smoothingPassBand) ||
+            smoothingPassBand <= 0 ||
+            smoothingPassBand > 2)
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--pass-band" must be a finite number in (0, 2].',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const decimationTargetReduction =
+          values.decimate !== undefined
+            ? Number(values.decimate.trim())
+            : undefined
+        if (
+          decimationTargetReduction !== undefined &&
+          (!Number.isFinite(decimationTargetReduction) ||
+            decimationTargetReduction < 0 ||
+            decimationTargetReduction > 0.9)
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--decimate" must be a finite number in [0, 0.9].',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-reconstruct-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+        const name = values.name?.trim() || undefined
+        const meshArtifactId = values["artifact-id"]?.trim() || undefined
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: segRef,
+          segmentId,
+          ...(rawRole !== undefined ? { meshRole: rawRole } : {}),
+          ...(smoothingIterations !== undefined
+            ? { smoothingIterations }
+            : {}),
+          ...(smoothingPassBand !== undefined ? { smoothingPassBand } : {}),
+          ...(decimationTargetReduction !== undefined
+            ? { decimationTargetReduction }
+            : {}),
+          ...(values["no-vtp"] ? { includeVtp: false } : {}),
+          ...(values["no-binary"] ? { includeBrowserBinary: false } : {}),
+          ...(name ? { name } : {}),
+          ...(meshArtifactId ? { meshArtifactId } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "spatial.reconstruct",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+            expectedLatestRevision,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.reconstruct job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  mesh?: { id: string; revision: number }
+                  meshRole?: string
+                  cacheHit?: boolean
+                  isHistorical?: boolean
+                  vertexCount?: number
+                  triangleCount?: number
+                  sourceMaskVolumeMm3?: number
+                  meshEnclosedVolumeMm3?: number
+                }
+              | null
+            if (resObj?.mesh) {
+              io.stdout(
+                `Mesh: ${resObj.mesh.id}@${resObj.mesh.revision} [${resObj.meshRole ?? "formal"}] verts=${resObj.vertexCount ?? 0} tris=${resObj.triangleCount ?? 0} cacheHit=${Boolean(resObj.cacheHit)} historical=${Boolean(resObj.isHistorical)}\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.reconstruct job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.reconstruct\n`)
+        }
+        return 0
+      }
+
+      if (sub === "inspect-mesh") {
+        const meshArg = values.mesh?.trim() || positionals[2]?.trim()
+        if (!meshArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--mesh <artifactId>@<revision>" is required for "medical spatial inspect-mesh".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const meshRef = parsePinnedArtifactRef(meshArg)
+        const inspected = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .spatial.inspectMesh(meshRef)
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "spatial.inspectMesh", data: inspected },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Mesh: ${inspected.mesh.id}@${inspected.mesh.revision} [${inspected.meshRole}] "${inspected.name}"\n` +
+              `Source: ${inspected.sourceSegmentation.id}@${inspected.sourceSegmentation.revision} (latest=${inspected.latestSourceRevision}, isHistorical=${inspected.isHistorical}) segment=${inspected.segmentId}\n` +
+              `Geometry: ${inspected.vertexCount} verts, ${inspected.triangleCount} tris, degenerate=${inspected.degenerateTriangleCount}, surfaceArea=${inspected.surfaceAreaMm2} mm^2, maskVol=${inspected.sourceMaskVolumeMm3} mm^3\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume".`,
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", or "inspect-mesh".`,
         httpStatus: 400,
         retryable: false,
       })

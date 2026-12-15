@@ -88,6 +88,15 @@ import {
   type SliceObservationPlaneMapping,
   type MaskReadEncoding,
   type MeasurementPayload,
+  type MeshBoundsLPSTuple,
+  type MeshParameters,
+  type MeshPayload,
+  type MeshRole,
+  SURFACE_BINARY_FORMAT_VERSION,
+  type SpatialInspectMeshOutput,
+  SpatialInspectMeshOutputSchema,
+  type SpatialReconstructOutput,
+  SpatialReconstructOutputSchema,
   type SpatialVolumeOutput,
   SpatialVolumeOutputSchema,
   type SpatialVolumeSegmentResult,
@@ -136,6 +145,12 @@ export {
   type MeasurementPayload,
   type SpatialVolumeOutput,
   type SpatialVolumeSegmentResult,
+  type MeshBoundsLPSTuple,
+  type MeshParameters,
+  type MeshPayload,
+  type MeshRole,
+  type SpatialInspectMeshOutput,
+  type SpatialReconstructOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -815,6 +830,191 @@ export interface SpatialVolumeJobHandle {
   ) => Promise<SpatialVolumeResult>
 }
 
+export interface SpatialReconstructOptions {
+  readonly segmentation: ArtifactRef
+  readonly segmentId: string
+  readonly meshRole?: MeshRole
+  readonly smoothingIterations?: number
+  readonly smoothingPassBand?: number
+  readonly decimationTargetReduction?: number
+  readonly includeVtp?: boolean
+  readonly includeBrowserBinary?: boolean
+  readonly name?: string
+  readonly meshArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialReconstructWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialReconstructResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialReconstructOutput
+  readonly mesh: ArtifactRef
+  readonly cacheHit: boolean
+  readonly cachedFromMesh: ArtifactRef | null
+  readonly isHistorical: boolean
+  readonly latestSourceRevision: number
+  readonly meshRole: MeshRole
+  readonly sourceSegmentation: ArtifactRef
+  readonly segmentId: string
+  readonly segmentNumber: number
+  readonly label: string
+  readonly boundsLPS: MeshBoundsLPSTuple | null
+  readonly vertexCount: number
+  readonly triangleCount: number
+  readonly degenerateTriangleCount: number
+  readonly surfaceAreaMm2: number
+  readonly meshEnclosedVolumeMm3: number
+  readonly sourceMaskVoxelCount: number
+  readonly sourceMaskVolumeMm3: number
+  readonly sourceMaskVolumeMl: number
+  readonly vtpAssetRef: AssetRef | null
+  readonly binaryGeometryAssetRef: AssetRef | null
+  readonly cacheKeySha256: string
+  readonly surfaceSha256: string
+}
+
+export interface SpatialReconstructJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialReconstructWaitOptions,
+  ) => Promise<SpatialReconstructResult>
+}
+
+export interface DecodedSurfaceBinaryGeometry {
+  readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
+  readonly vertexCount: number
+  readonly triangleCount: number
+  readonly flags: number
+  readonly vertices: Float32Array
+  readonly normals: Float32Array
+  readonly indices: Uint32Array
+}
+
+/**
+ * Decodes an MSBG v1 binary surface geometry asset (`binaryGeometryAssetRef`)
+ * into patient-LPS Float32 vertices/normals and Uint32 triangle indices ready for WebGL2.
+ */
+export function decodeSurfaceBinaryGeometry(
+  bytes: Uint8Array,
+): DecodedSurfaceBinaryGeometry {
+  if (bytes.byteLength < 24) {
+    throw new MedicalSpatialApiError({
+      code: "CORRUPT_ASSET",
+      message: `Surface binary geometry is truncated (${bytes.byteLength} bytes < 24-byte MSBG header).`,
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+  if (
+    bytes[0] !== 0x4d || // 'M'
+    bytes[1] !== 0x53 || // 'S'
+    bytes[2] !== 0x42 || // 'B'
+    bytes[3] !== 0x47 // 'G'
+  ) {
+    throw new MedicalSpatialApiError({
+      code: "CORRUPT_ASSET",
+      message: "Surface binary geometry header magic does not match 'MSBG'.",
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const formatVersion = view.getUint32(4, true)
+  if (formatVersion !== SURFACE_BINARY_FORMAT_VERSION) {
+    throw new MedicalSpatialApiError({
+      code: "UNSUPPORTED_FORMAT",
+      message: `Unsupported MSBG binary geometry version ${formatVersion}; expected ${SURFACE_BINARY_FORMAT_VERSION}.`,
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+  const vertexCount = view.getUint32(8, true)
+  const triangleCount = view.getUint32(12, true)
+  const flags = view.getUint32(16, true)
+
+  const vertsBytes = vertexCount * 3 * 4
+  const normsBytes = vertexCount * 3 * 4
+  const trisBytes = triangleCount * 3 * 4
+  const expectedTotal = 24 + vertsBytes + normsBytes + trisBytes
+  if (bytes.byteLength !== expectedTotal) {
+    throw new MedicalSpatialApiError({
+      code: "CORRUPT_ASSET",
+      message: `Surface binary geometry byteLength ${bytes.byteLength} does not match expected ${expectedTotal}.`,
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+
+  // Copy into cleanly aligned ArrayBuffers so typed array views work regardless of byteOffset alignment
+  const vertsBuf = bytes.slice(24, 24 + vertsBytes)
+  const normsBuf = bytes.slice(24 + vertsBytes, 24 + vertsBytes + normsBytes)
+  const trisBuf = bytes.slice(24 + vertsBytes + normsBytes, expectedTotal)
+
+  const vertices = new Float32Array(
+    vertsBuf.buffer,
+    vertsBuf.byteOffset,
+    vertexCount * 3,
+  )
+  const normals = new Float32Array(
+    normsBuf.buffer,
+    normsBuf.byteOffset,
+    vertexCount * 3,
+  )
+  const indices = new Uint32Array(
+    trisBuf.buffer,
+    trisBuf.byteOffset,
+    triangleCount * 3,
+  )
+
+  for (let i = 0; i < vertices.length; i += 1) {
+    if (!Number.isFinite(vertices[i]) || !Number.isFinite(normals[i])) {
+      throw new MedicalSpatialApiError({
+        code: "CORRUPT_ASSET",
+        message: "Surface binary geometry contains non-finite vertex or normal values.",
+        httpStatus: 422,
+        retryable: false,
+      })
+    }
+  }
+  for (let i = 0; i < indices.length; i += 1) {
+    if (indices[i] >= vertexCount) {
+      throw new MedicalSpatialApiError({
+        code: "CORRUPT_ASSET",
+        message: `Surface binary geometry triangle index ${indices[i]} exceeds vertexCount ${vertexCount}.`,
+        httpStatus: 422,
+        retryable: false,
+      })
+    }
+  }
+
+  return {
+    formatVersion: SURFACE_BINARY_FORMAT_VERSION,
+    vertexCount,
+    triangleCount,
+    flags,
+    vertices,
+    normals,
+    indices,
+  }
+}
+
 function decodeBase64ToBytes(encoded: string): Uint8Array {
   const binary = globalThis.atob(encoded)
   const out = new Uint8Array(binary.length)
@@ -1088,6 +1288,13 @@ export class ProjectClient {
 
   readonly spatial: {
     volume: (options: SpatialVolumeOptions) => Promise<SpatialVolumeJobHandle>
+    reconstruct: (
+      options: SpatialReconstructOptions,
+    ) => Promise<SpatialReconstructJobHandle>
+    inspectMesh: (
+      mesh: ArtifactRef,
+      options?: { signal?: AbortSignal },
+    ) => Promise<SpatialInspectMeshOutput>
   }
 
   constructor(
@@ -1241,6 +1448,10 @@ export class ProjectClient {
     this.spatial = Object.freeze({
       volume: (options: SpatialVolumeOptions) =>
         this.submitSpatialVolume(options),
+      reconstruct: (options: SpatialReconstructOptions) =>
+        this.submitSpatialReconstruct(options),
+      inspectMesh: (mesh: ArtifactRef, options?: { signal?: AbortSignal }) =>
+        this.inspectMesh(mesh, options),
     })
 
     Object.freeze(this)
@@ -1358,6 +1569,157 @@ export class ProjectClient {
       onProgress: options.onProgress,
       signal: options.signal,
     })
+  }
+
+  async submitSpatialReconstruct(
+    options: SpatialReconstructOptions,
+  ): Promise<SpatialReconstructJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-reconstruct-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      segmentId: options.segmentId,
+      ...(options.meshRole !== undefined ? { meshRole: options.meshRole } : {}),
+      ...(options.smoothingIterations !== undefined
+        ? { smoothingIterations: options.smoothingIterations }
+        : {}),
+      ...(options.smoothingPassBand !== undefined
+        ? { smoothingPassBand: options.smoothingPassBand }
+        : {}),
+      ...(options.decimationTargetReduction !== undefined
+        ? { decimationTargetReduction: options.decimationTargetReduction }
+        : {}),
+      ...(options.includeVtp !== undefined
+        ? { includeVtp: options.includeVtp }
+        : {}),
+      ...(options.includeBrowserBinary !== undefined
+        ? { includeBrowserBinary: options.includeBrowserBinary }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.meshArtifactId !== undefined
+        ? { meshArtifactId: options.meshArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.reconstruct", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from spatial.reconstruct.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.reconstruct",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialReconstructWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.reconstruct job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.reconstruct",
+          })
+        }
+        const output = SpatialReconstructOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          mesh: output.mesh,
+          cacheHit: output.cacheHit,
+          cachedFromMesh: output.cachedFromMesh,
+          isHistorical: output.isHistorical,
+          latestSourceRevision: output.latestSourceRevision,
+          meshRole: output.meshRole,
+          sourceSegmentation: output.sourceSegmentation,
+          segmentId: output.segmentId,
+          segmentNumber: output.segmentNumber,
+          label: output.label,
+          boundsLPS: output.boundsLPS,
+          vertexCount: output.vertexCount,
+          triangleCount: output.triangleCount,
+          degenerateTriangleCount: output.degenerateTriangleCount,
+          surfaceAreaMm2: output.surfaceAreaMm2,
+          meshEnclosedVolumeMm3: output.meshEnclosedVolumeMm3,
+          sourceMaskVoxelCount: output.sourceMaskVoxelCount,
+          sourceMaskVolumeMm3: output.sourceMaskVolumeMm3,
+          sourceMaskVolumeMl: output.sourceMaskVolumeMl,
+          vtpAssetRef: output.vtpAssetRef,
+          binaryGeometryAssetRef: output.binaryGeometryAssetRef,
+          cacheKeySha256: output.cacheKeySha256,
+          surfaceSha256: output.surfaceSha256,
+        }
+      },
+    }
+  }
+
+  async reconstructSurface(
+    options: SpatialReconstructOptions & SpatialReconstructWaitOptions,
+  ): Promise<SpatialReconstructResult> {
+    const handle = await this.submitSpatialReconstruct(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  async inspectMesh(
+    mesh: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<SpatialInspectMeshOutput> {
+    const res = await this.executeOperation<SpatialInspectMeshOutput>(
+      "spatial.inspectMesh",
+      {
+        schemaVersion: 1,
+        mesh,
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "spatial.inspectMesh")
+    return SpatialInspectMeshOutputSchema.parse(syncRes.data)
   }
 
   async createDraft(options: DraftCreateOptions): Promise<DraftCreateResult> {

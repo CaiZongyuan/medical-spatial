@@ -67,10 +67,11 @@ function det3x3(m: readonly number[]): number {
   )
 }
 
-function inspectRawSegmentationPayloadGuards(
+export function inspectRawSegmentationPayloadGuards(
   store: WorkspaceStore,
   projectId: string,
   segRef: { readonly id: string; readonly revision: number },
+  operationLabel = "spatial.volume",
 ): void {
   const rev = store.getRevision(segRef)
   if (!rev) {
@@ -125,7 +126,7 @@ function inspectRawSegmentationPayloadGuards(
   if (rawSegType !== undefined && rawSegType !== "BINARY") {
     throw new CoreStoreError(
       "UNSUPPORTED_FORMAT",
-      `Segmentation ${segRef.id}@${segRef.revision} has unsupported segmentationType "${rawSegType}"; spatial.volume only supports BINARY masks.`,
+      `Segmentation ${segRef.id}@${segRef.revision} has unsupported segmentationType "${rawSegType}"; ${operationLabel} only supports BINARY masks.`,
       {
         details: {
           reason: "UNSUPPORTED_SEGMENTATION_TYPE",
