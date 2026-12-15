@@ -9,7 +9,6 @@ const SKIP_DIRS = new Set(["node_modules", "dist", ".venv", ".git", "coverage"])
 const CORE_NODE_PACKAGES = new Set([
   "@medical-spatial/server",
   "@medical-spatial/core",
-  "@medical-spatial/spatial",
   "@medical-spatial/sdk",
   "@medical-spatial/cli",
 ])
@@ -17,6 +16,18 @@ const CORE_NODE_PACKAGES = new Set([
 const FORBIDDEN_RULES = {
   contracts: [
     /^@medical-spatial\//,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^react(\/|$)/,
+    /^react-dom(\/|$)/,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^node:/,
+  ],
+  spatial: [
+    /^@medical-spatial\/(?!contracts$)/,
     /^hono(\/|$)/,
     /^@hono\//,
     /^react(\/|$)/,
@@ -62,6 +73,7 @@ const IMPORT_RE =
 
 function getForbiddenPatterns(pkgName) {
   if (pkgName === "@medical-spatial/contracts") return FORBIDDEN_RULES.contracts
+  if (pkgName === "@medical-spatial/spatial") return FORBIDDEN_RULES.spatial
   if (CORE_NODE_PACKAGES.has(pkgName)) return FORBIDDEN_RULES.coreNode
   if (pkgName === "@medical-spatial/host-example") return FORBIDDEN_RULES.hostExample
   if (pkgName === "@medical-spatial/studio") return FORBIDDEN_RULES.studio

@@ -1,0 +1,521 @@
+{
+  "schemaVersion": 1,
+  "description": "Canonical cross-runtime spatial geometry contract vectors (MS-03 / GEO-01 / T2) consumed identically by TypeScript and Python/SimpleITK.",
+  "toleranceMm": 0.0001,
+  "artifactRefSample": {
+    "id": "vol-phantom-001",
+    "revision": 1
+  },
+  "assetRefSample": {
+    "assetId": "asset-phantom-raw-001",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "mediaType": "application/octet-stream",
+    "byteLength": 3978
+  },
+  "spatialReferences": [
+    {
+      "kind": "patient",
+      "frameId": "frame-phantom-01",
+      "dicomFrameOfReferenceUID": "1.2.826.0.1.3680043.8.498.1001",
+      "coordinateSystem": "LPS",
+      "unit": "mm"
+    },
+    {
+      "kind": "slide",
+      "slideId": "wsi-liver-01",
+      "scanRevision": 1,
+      "coordinateSystem": "level0-pixel",
+      "unit": "pixel",
+      "micronsPerPixelXY": [0.25, 0.25]
+    },
+    {
+      "kind": "image-pixel",
+      "imageId": "scout-2d-01",
+      "coordinateSystem": "pixel",
+      "unit": "pixel"
+    }
+  ],
+  "anisotropicPhantomCase": {
+    "grid": {
+      "schemaVersion": 1,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-phantom-01",
+        "dicomFrameOfReferenceUID": "1.2.826.0.1.3680043.8.498.1001",
+        "coordinateSystem": "LPS",
+        "unit": "mm"
+      },
+      "dimensionsXYZ": [17, 13, 9],
+      "voxelToWorld": [
+        -0.7, 0, 0, -42.5,
+        0, 1.1, 0, 18.25,
+        0, 0, 2.3, -105.0,
+        0, 0, 0, 1
+      ],
+      "voxelConvention": "zero-based-voxel-center",
+      "storageOrder": "x-fastest",
+      "dtype": "int16"
+    },
+    "expectedArrayDescriptor": {
+      "schemaVersion": 1,
+      "memoryOrder": "zyx",
+      "storageOrder": "x-fastest",
+      "endianness": "little",
+      "shapeZYX": [9, 13, 17],
+      "dtype": "int16",
+      "byteLength": 3978
+    },
+    "expectedVoxelVolumeMm3": 1.771,
+    "voxelIndicesXYZ": [
+      [0, 0, 0],
+      [3, 4, 2],
+      [5, 9, 6],
+      [16, 12, 8],
+      [2.5, 6.25, 3.75]
+    ],
+    "expectedPoints": [
+      {
+        "indexXYZ": [0, 0, 0],
+        "worldLPS": [-42.5, 18.25, -105.0],
+        "flatOffsetZYX": 0,
+        "phantomValue": -1000
+      },
+      {
+        "indexXYZ": [3, 4, 2],
+        "worldLPS": [-44.6, 22.65, -100.4],
+        "flatOffsetZYX": 513,
+        "phantomValue": 687
+      },
+      {
+        "indexXYZ": [5, 9, 6],
+        "worldLPS": [-46.0, 28.15, -91.2],
+        "flatOffsetZYX": 1484,
+        "phantomValue": 3890
+      },
+      {
+        "indexXYZ": [16, 12, 8],
+        "worldLPS": [-53.7, 31.45, -86.6],
+        "flatOffsetZYX": 1988,
+        "phantomValue": 5548
+      },
+      {
+        "indexXYZ": [2.5, 6.25, 3.75],
+        "worldLPS": [-44.25, 25.125, -96.375],
+        "flatOffsetZYX": null,
+        "phantomValue": null
+      }
+    ],
+    "subgrid": {
+      "offsetXYZ": [3, 4, 2],
+      "dimensionsXYZ": [7, 5, 4]
+    },
+    "subgridVoxelIndicesXYZ": [
+      [0, 0, 0],
+      [2, 3, 1],
+      [6, 4, 3],
+      [1.5, 2.25, 0.5]
+    ],
+    "expectedSubgridOriginLPS": [-44.6, 22.65, -100.4],
+    "expectedSubgridPoints": [
+      {
+        "indexXYZ": [0, 0, 0],
+        "worldLPS": [-44.6, 22.65, -100.4],
+        "flatOffsetZYX": 0,
+        "phantomValue": 687
+      },
+      {
+        "indexXYZ": [2, 3, 1],
+        "worldLPS": [-46.0, 25.95, -98.1],
+        "flatOffsetZYX": 58,
+        "phantomValue": 1585
+      },
+      {
+        "indexXYZ": [6, 4, 3],
+        "worldLPS": [-48.8, 27.05, -93.5],
+        "flatOffsetZYX": 139,
+        "phantomValue": 3116
+      },
+      {
+        "indexXYZ": [1.5, 2.25, 0.5],
+        "worldLPS": [-45.65, 25.125, -99.25],
+        "flatOffsetZYX": null,
+        "phantomValue": null
+      }
+    ]
+  },
+  "obliqueRotatedFlippedCase": {
+    "grid": {
+      "schemaVersion": 1,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-oblique-01",
+        "coordinateSystem": "LPS",
+        "unit": "mm"
+      },
+      "dimensionsXYZ": [11, 9, 7],
+      "voxelToWorld": [
+        0.48, -0.96, 0, 15.0,
+        0.64, 0.72, 0, -25.0,
+        0, 0, -2.5, 40.0,
+        0, 0, 0, 1
+      ],
+      "voxelConvention": "zero-based-voxel-center",
+      "storageOrder": "x-fastest",
+      "dtype": "int16"
+    },
+    "expectedVoxelVolumeMm3": 2.4,
+    "voxelIndicesXYZ": [
+      [0, 0, 0],
+      [4, 5, 3],
+      [10, 8, 6]
+    ],
+    "expectedPoints": [
+      {
+        "indexXYZ": [0, 0, 0],
+        "worldLPS": [15.0, -25.0, 40.0],
+        "flatOffsetZYX": 0,
+        "phantomValue": -1000
+      },
+      {
+        "indexXYZ": [4, 5, 3],
+        "worldLPS": [12.12, -18.84, 32.5],
+        "flatOffsetZYX": 356,
+        "phantomValue": 1476
+      },
+      {
+        "indexXYZ": [10, 8, 6],
+        "worldLPS": [12.12, -12.84, 25.0],
+        "flatOffsetZYX": 692,
+        "phantomValue": 3852
+      }
+    ]
+  },
+  "t2LandmarkCases": {
+    "pointsRAS": [
+      [2, 3, 4],
+      [5, 7, 4]
+    ],
+    "translatePlus10X": [
+      1, 0, 0, 10,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1
+    ],
+    "rotatePlus90Z": [
+      0, -1, 0, 0,
+      1, 0, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1
+    ],
+    "orderA_translateThenRotate": {
+      "name": "orderA_translateThenRotate",
+      "expectedTransformedRAS": [
+        [-3, 12, 4],
+        [-7, 15, 4]
+      ],
+      "expectedWorldLPS": [
+        [3, -12, 4],
+        [7, -15, 4]
+      ],
+      "expectedDistanceMm": 5.0
+    },
+    "orderB_rotateThenTranslate": {
+      "name": "orderB_rotateThenTranslate",
+      "expectedTransformedRAS": [
+        [7, 2, 4],
+        [3, 5, 4]
+      ],
+      "expectedWorldLPS": [
+        [-7, -2, 4],
+        [-3, -5, 4]
+      ],
+      "expectedDistanceMm": 5.0,
+      "expectedPositionDiscrepancyVsOrderAMm": 14.142135623730951
+    }
+  },
+  "t2SolidBlock": {
+    "dimensionsXYZ": [10, 8, 6],
+    "spacingMm": [0.5, 0.75, 2.0],
+    "expectedVoxelCount": 480,
+    "expectedVoxelVolumeMm3": 0.75,
+    "expectedVolumeMm3": 360.0,
+    "expectedVolumeMl": 0.36
+  },
+  "gridComparisonCases": {
+    "sameFrameDifferentSpacing": {
+      "schemaVersion": 1,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-phantom-01",
+        "dicomFrameOfReferenceUID": "1.2.826.0.1.3680043.8.498.1001",
+        "coordinateSystem": "LPS",
+        "unit": "mm"
+      },
+      "dimensionsXYZ": [17, 13, 9],
+      "voxelToWorld": [
+        -0.7, 0, 0, -42.5,
+        0, 1.1, 0, 18.25,
+        0, 0, 5.0, -105.0,
+        0, 0, 0, 1
+      ],
+      "storageOrder": "x-fastest",
+      "dtype": "int16"
+    },
+    "sameFrameAxisUnflipped": {
+      "schemaVersion": 1,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-phantom-01",
+        "dicomFrameOfReferenceUID": "1.2.826.0.1.3680043.8.498.1001",
+        "coordinateSystem": "LPS",
+        "unit": "mm"
+      },
+      "dimensionsXYZ": [17, 13, 9],
+      "voxelToWorld": [
+        0.7, 0, 0, -42.5,
+        0, 1.1, 0, 18.25,
+        0, 0, 2.3, -105.0,
+        0, 0, 0, 1
+      ],
+      "storageOrder": "x-fastest",
+      "dtype": "int16"
+    },
+    "differentFrameSameAffine": {
+      "schemaVersion": 1,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-other-study-99",
+        "dicomFrameOfReferenceUID": "1.2.826.0.1.3680043.8.498.9999",
+        "coordinateSystem": "LPS",
+        "unit": "mm"
+      },
+      "dimensionsXYZ": [17, 13, 9],
+      "voxelToWorld": [
+        -0.7, 0, 0, -42.5,
+        0, 1.1, 0, 18.25,
+        0, 0, 2.3, -105.0,
+        0, 0, 0, 1
+      ],
+      "storageOrder": "x-fastest",
+      "dtype": "int16"
+    }
+  },
+  "versionCompatibilityCases": {
+    "forwardCompatibleAdditiveV1": {
+      "schemaVersion": 1,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-phantom-01",
+        "coordinateSystem": "LPS",
+        "unit": "mm",
+        "futureSpatialAnnotation": "preserved-by-v1-reader"
+      },
+      "dimensionsXYZ": [4, 3, 2],
+      "voxelToWorld": [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+      ],
+      "storageOrder": "x-fastest",
+      "dtype": "int16",
+      "futureAdditiveField": "v1.1-extra-metadata"
+    },
+    "unsupportedSchemaVersionV2": {
+      "schemaVersion": 2,
+      "spatial": {
+        "kind": "patient",
+        "frameId": "frame-phantom-01",
+        "coordinateSystem": "LPS",
+        "unit": "mm"
+      },
+      "dimensionsXYZ": [4, 3, 2],
+      "voxelToWorld": [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+      ],
+      "storageOrder": "x-fastest",
+      "dtype": "int16"
+    }
+  },
+  "invalidGridCases": [
+    {
+      "name": "singular_matrix_zero_det",
+      "expectedCode": "INVALID_ARGUMENT",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "LPS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [17, 13, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 0, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "invalid_bottom_row",
+      "expectedCode": "INVALID_ARGUMENT",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "LPS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [17, 13, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 1, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "invalid_unit_cm",
+      "expectedCode": "INVALID_ARGUMENT",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "LPS",
+          "unit": "cm"
+        },
+        "dimensionsXYZ": [17, 13, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "invalid_coordinate_system_ras",
+      "expectedCode": "INVALID_ARGUMENT",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "RAS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [17, 13, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "non_positive_dimension",
+      "expectedCode": "INVALID_ARGUMENT",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "LPS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [17, 0, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "float_dimension",
+      "expectedCode": "INVALID_ARGUMENT",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "LPS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [17.5, 13, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "unsupported_schema_version_2",
+      "expectedCode": "UNSUPPORTED_SCHEMA_VERSION",
+      "grid": {
+        "schemaVersion": 2,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-bad",
+          "coordinateSystem": "LPS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [17, 13, 9],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    },
+    {
+      "name": "excessive_allocation_budget",
+      "expectedCode": "LIMIT_EXCEEDED",
+      "grid": {
+        "schemaVersion": 1,
+        "spatial": {
+          "kind": "patient",
+          "frameId": "frame-huge",
+          "coordinateSystem": "LPS",
+          "unit": "mm"
+        },
+        "dimensionsXYZ": [100000, 100000, 100000],
+        "voxelToWorld": [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1
+        ],
+        "storageOrder": "x-fastest",
+        "dtype": "int16"
+      }
+    }
+  ]
+}

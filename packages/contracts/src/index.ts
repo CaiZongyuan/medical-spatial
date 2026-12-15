@@ -1,33 +1,28 @@
 import { z } from "zod"
+import { containsLocalFilesystemPath } from "./paths.js"
+import {
+  ArtifactRefSchema,
+  AssetRefSchema,
+  GeometryProbeRequestSchema,
+  GeometryProbeResponseSchema,
+  PatientSpatialReferenceSchema,
+  RegularGridSchema,
+  SCHEMA_VERSION,
+  SpatialReferenceSchema,
+  VolumeArrayDescriptorSchema,
+} from "./spatial.js"
 
-export const SCHEMA_VERSION = 1 as const
+export * from "./paths.js"
+export * from "./spatial.js"
+
 export const WORKER_PROTOCOL_VERSION = 1 as const
-
-const WINDOWS_PATH_PATTERN = /(?:^|[\s"'`(])([A-Za-z]:\\[^\s"'`)]+)/
-const UNC_PATH_PATTERN = /\\\\[A-Za-z0-9._-]+\\[^\s"'`)]+/
-const POSIX_USER_PATH_PATTERN = /\/(?:Users|home|root|var|tmp|opt|etc|usr)\/[^\s"'`)]+/
-
-export function containsLocalFilesystemPath(text: string): boolean {
-  return (
-    WINDOWS_PATH_PATTERN.test(text) ||
-    UNC_PATH_PATTERN.test(text) ||
-    POSIX_USER_PATH_PATTERN.test(text)
-  )
-}
-
-export function sanitizePublicMessage(text: string, fallback: string): string {
-  const trimmed = text.trim()
-  if (!trimmed || containsLocalFilesystemPath(trimmed)) {
-    return fallback
-  }
-  return trimmed
-}
 
 export const ErrorCodeSchema = z.enum([
   "INVALID_ARGUMENT",
   "SPATIAL_MISMATCH",
   "UNSUPPORTED_FORMAT",
   "UNSUPPORTED_OPERATION",
+  "UNSUPPORTED_SCHEMA_VERSION",
   "RESOURCE_NOT_FOUND",
   "REVISION_CONFLICT",
   "STALE_OBSERVATION",
@@ -171,6 +166,14 @@ export interface ContractJsonSchemas {
     WorkerProbeResponse: Record<string, unknown>
     ApiError: Record<string, unknown>
     ApiErrorResponse: Record<string, unknown>
+    ArtifactRef: Record<string, unknown>
+    AssetRef: Record<string, unknown>
+    PatientSpatialReference: Record<string, unknown>
+    SpatialReference: Record<string, unknown>
+    RegularGrid: Record<string, unknown>
+    VolumeArrayDescriptor: Record<string, unknown>
+    GeometryProbeRequest: Record<string, unknown>
+    GeometryProbeResponse: Record<string, unknown>
   }
 }
 
@@ -196,6 +199,25 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ArtifactRef: z.toJSONSchema(ArtifactRefSchema) as Record<string, unknown>,
+      AssetRef: z.toJSONSchema(AssetRefSchema) as Record<string, unknown>,
+      PatientSpatialReference: z.toJSONSchema(
+        PatientSpatialReferenceSchema,
+      ) as Record<string, unknown>,
+      SpatialReference: z.toJSONSchema(SpatialReferenceSchema) as Record<
+        string,
+        unknown
+      >,
+      RegularGrid: z.toJSONSchema(RegularGridSchema) as Record<string, unknown>,
+      VolumeArrayDescriptor: z.toJSONSchema(
+        VolumeArrayDescriptorSchema,
+      ) as Record<string, unknown>,
+      GeometryProbeRequest: z.toJSONSchema(
+        GeometryProbeRequestSchema,
+      ) as Record<string, unknown>,
+      GeometryProbeResponse: z.toJSONSchema(
+        GeometryProbeResponseSchema,
+      ) as Record<string, unknown>,
     },
   }
 }

@@ -15,6 +15,7 @@
   "dependencies": {
     "@hono/node-server": "2.1.13",
     "@medical-spatial/contracts": "workspace:*",
+    "@medical-spatial/spatial": "workspace:*",
     "hono": "5.0.3"
   },
   "devDependencies": {
