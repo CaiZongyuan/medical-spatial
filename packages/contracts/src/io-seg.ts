@@ -84,7 +84,7 @@ export const SegmentationSegmentRecordSchema = z.looseObject({
   nonEmptySliceCount: z.number().int().nonnegative(),
   referencedFrameCount: z.number().int().nonnegative(),
   zeroFilledSliceCount: z.number().int().nonnegative(),
-  sliceDigestsSha256: z.array(Sha256HexSchema).min(1),
+  sliceDigestsSha256: z.array(Sha256HexSchema),
   logicalMaskSha256: Sha256HexSchema,
   objectDigestSha256: Sha256HexSchema,
   checkpointAssetId: SafeIdSchema.nullable(),
@@ -258,19 +258,31 @@ export type SegmentationInspectInput = z.infer<
   typeof SegmentationInspectInputSchema
 >
 
+export const SegmentationSourceNiftiSummarySchema = z.looseObject({
+  referenceVolume: ArtifactRefSchema,
+  segmentCount: z.number().int().min(1),
+  sourceFiles: z.array(SafeUploadFileNameSchema).min(1),
+})
+
+export type SegmentationSourceNiftiSummary = z.infer<
+  typeof SegmentationSourceNiftiSummarySchema
+>
+
 export const SegmentationInspectOutputSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   workspaceId: SafeIdSchema,
   projectId: SafeIdSchema,
   segmentation: ArtifactRefSchema,
   name: z.string().min(1),
+  sourceFormat: z.enum(["dicom-seg", "nifti"]).optional(),
   targetVolume: ArtifactRefSchema,
   approvedHead: ArtifactRefSchema.nullable(),
   isApproved: z.boolean(),
   referenceLabel: z.enum(["reference-segmentation", "approved-segmentation"]),
   regularGrid: RegularGridSchema,
   spatial: SpatialReferenceSchema,
-  sourceSeg: SegmentationSourceMetadataSchema,
+  sourceSeg: SegmentationSourceMetadataSchema.nullable(),
+  sourceNifti: SegmentationSourceNiftiSummarySchema.optional(),
   segmentCount: z.number().int().min(1),
   segments: z.array(SegmentationSegmentRecordSchema).min(1),
   overlapSummary: z.array(SegmentationOverlapEntrySchema),
@@ -498,7 +510,7 @@ export const WorkerSegImportSegmentDataSchema = z.looseObject({
   nonEmptySliceCount: z.number().int().nonnegative(),
   referencedFrameCount: z.number().int().nonnegative(),
   zeroFilledSliceCount: z.number().int().nonnegative(),
-  sliceDigestsSha256: z.array(Sha256HexSchema).min(1),
+  sliceDigestsSha256: z.array(Sha256HexSchema),
   logicalMaskSha256: Sha256HexSchema,
   objectDigestSha256: Sha256HexSchema,
   checkpointIndex: MaskCheckpointManifestSchema,

@@ -1,4 +1,10 @@
+import type { ArtifactRef } from "@medical-spatial/contracts"
 import "./styles.css"
+import {
+  mountCoreHostView,
+  type CoreHostViewHandle,
+} from "./core-view.js"
+import type { CoreHostConnectionConfig, CoreHostState } from "./core-client.js"
 import {
   mountDemoViewport,
   type DemoViewportHandle,
@@ -7,88 +13,291 @@ import {
 } from "./viewport.js"
 
 const mountTarget = document.getElementById("viewport-mount-target")
-const mountBtn = document.getElementById("host-mount-btn") as HTMLButtonElement | null
-const unmountBtn = document.getElementById("host-unmount-btn") as HTMLButtonElement | null
-const reopenBtn = document.getElementById("host-reopen-btn") as HTMLButtonElement | null
+const modeCoreBtn = document.getElementById(
+  "host-mode-core-btn",
+) as HTMLButtonElement | null
+const modeM0Btn = document.getElementById(
+  "host-mode-m0-btn",
+) as HTMLButtonElement | null
+const mountBtn = document.getElementById(
+  "host-mount-btn",
+) as HTMLButtonElement | null
+const unmountBtn = document.getElementById(
+  "host-unmount-btn",
+) as HTMLButtonElement | null
+const reopenBtn = document.getElementById(
+  "host-reopen-btn",
+) as HTMLButtonElement | null
 const stateLabel = document.getElementById("host-state-label")
 const childCountEl = document.getElementById("host-child-count")
 
+function parseRefParam(raw: string | null): ArtifactRef | undefined {
+  if (!raw) return undefined
+  const at = raw.lastIndexOf("@")
+  if (at <= 0 || at === raw.length - 1) return undefined
+  const id = raw.slice(0, at).trim()
+  const rev = Number(raw.slice(at + 1).trim())
+  if (!id || !Number.isInteger(rev) || rev < 1) return undefined
+  return { id, revision: rev }
+}
+
+function parseLandmarkParam(
+  raw: string | null,
+): readonly [number, number, number] | undefined {
+  if (!raw) return undefined
+  const parts = raw.split(",").map((s) => Number(s.trim()))
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+    return undefined
+  }
+  return [parts[0], parts[1], parts[2]]
+}
+
 const params = new URLSearchParams(window.location.search)
+const rawMode = params.get("mode")
+const isCoreModeInitial = rawMode === "core"
+
 const serverUrl =
+  params.get("baseUrl") ??
   params.get("serverUrl") ??
   (import.meta.env.VITE_CORE_API_URL as string | undefined) ??
   ""
-const rawMode = params.get("mode")
-const initialMode: HostDataMode =
+
+const initialM0Mode: HostDataMode =
   rawMode === "m0" || rawMode === "synthetic" || rawMode === "missing"
     ? rawMode
     : "auto"
 
-let handle: DemoViewportHandle | null = null
+const initialCoreConfig: Partial<CoreHostConnectionConfig> = {
+  baseUrl: serverUrl || "http://127.0.0.1:44701",
+  workspaceId: params.get("workspaceId") ?? "",
+  projectId: params.get("projectId") ?? "",
+  sessionToken: params.get("sessionToken") ?? undefined,
+  token: params.get("token") ?? undefined,
+  volumeRef: parseRefParam(params.get("volumeRef")),
+  segmentationRef: parseRefParam(params.get("segRef")),
+  landmarkVoxel: parseLandmarkParam(params.get("landmark")) ?? [124, 167, 87],
+}
+
+// Scrub sensitive credential query parameters from browser history/URL bar after reading on boot
+if (params.has("sessionToken") || params.has("token")) {
+  const cleanParams = new URLSearchParams(params)
+  cleanParams.delete("sessionToken")
+  cleanParams.delete("token")
+  const nextSearch = cleanParams.toString()
+  const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`
+  window.history.replaceState(null, "", cleanUrl)
+}
+
+let activeViewKind: "core" | "m0" = isCoreModeInitial ? "core" : "m0"
+let m0Handle: DemoViewportHandle | null = null
+let coreHandle: CoreHostViewHandle | null = null
 let lastReleasedTelemetry: ReturnType<DemoViewportHandle["getTelemetry"]> | null =
   null
 
-function updateHostMeta(viewportState?: DemoViewportState): void {
+function updateHostMeta(
+  m0State?: DemoViewportState,
+  coreState?: CoreHostState,
+): void {
   if (!mountTarget || !stateLabel || !childCountEl) return
   childCountEl.textContent = String(mountTarget.children.length)
-  if (!handle || viewportState?.disposed) {
-    stateLabel.textContent = "unmounted (released)"
+
+  if (modeCoreBtn) modeCoreBtn.disabled = activeViewKind === "core" && Boolean(coreHandle)
+  if (modeM0Btn) modeM0Btn.disabled = activeViewKind === "m0" && Boolean(m0Handle)
+
+  if (activeViewKind === "core") {
+    if (!coreHandle || coreState?.disposed) {
+      stateLabel.textContent = "unmounted (core released)"
+    } else {
+      const st = coreState ?? coreHandle.getState()
+      stateLabel.textContent = `core-client (status=${st.status}, workspace=${st.workspaceId || "-"}, project=${st.projectId || "-"}, gen=${st.loadGeneration})`
+    }
+    if (mountBtn) mountBtn.disabled = Boolean(coreHandle)
+    if (unmountBtn) unmountBtn.disabled = !coreHandle
   } else {
-    stateLabel.textContent = `mounted (source=${viewportState?.activeSource ?? "loading"}, health=${viewportState?.healthStatus ?? "loading"}, slice=${viewportState?.sliceIndex ?? 0})`
+    if (!m0Handle || m0State?.disposed) {
+      stateLabel.textContent = "unmounted (released)"
+    } else {
+      const st = m0State ?? m0Handle.getState()
+      stateLabel.textContent = `mounted (source=${st.activeSource}, health=${st.healthStatus}, slice=${st.sliceIndex})`
+    }
+    if (mountBtn) mountBtn.disabled = Boolean(m0Handle)
+    if (unmountBtn) unmountBtn.disabled = !m0Handle
   }
-  if (mountBtn) mountBtn.disabled = Boolean(handle)
-  if (unmountBtn) unmountBtn.disabled = !handle
   if (reopenBtn) reopenBtn.disabled = false
 }
 
-function doMount(mode: HostDataMode = initialMode): void {
-  if (!mountTarget || handle) return
-  lastReleasedTelemetry = null
-  handle = mountDemoViewport(mountTarget, {
-    serverUrl,
-    dataMode: mode,
-    onStateChange: (next) => updateHostMeta(next),
-  })
-  updateHostMeta(handle.getState())
+function doUnmount(): void {
+  if (m0Handle) {
+    const current = m0Handle
+    m0Handle = null
+    current.unmount()
+    lastReleasedTelemetry = current.getTelemetry()
+    updateHostMeta(current.getState(), undefined)
+  }
+  if (coreHandle) {
+    const current = coreHandle
+    coreHandle = null
+    current.unmount()
+    updateHostMeta(undefined, current.getState())
+  }
 }
 
-function doUnmount(): void {
-  if (!handle) return
-  const current = handle
-  handle = null
-  current.unmount()
-  lastReleasedTelemetry = current.getTelemetry()
-  updateHostMeta(current.getState())
+function doMountM0(mode: HostDataMode = initialM0Mode): void {
+  if (!mountTarget) return
+  if (coreHandle) doUnmount()
+  if (m0Handle) return
+  activeViewKind = "m0"
+  lastReleasedTelemetry = null
+  m0Handle = mountDemoViewport(mountTarget, {
+    serverUrl,
+    dataMode: mode,
+    onStateChange: (next) => updateHostMeta(next, undefined),
+  })
+  updateHostMeta(m0Handle.getState(), undefined)
+}
+
+function doMountCore(
+  cfgOverride?: Partial<CoreHostConnectionConfig>,
+  autoConnect = true,
+): void {
+  if (!mountTarget) return
+  if (m0Handle) doUnmount()
+  if (coreHandle) return
+  activeViewKind = "core"
+  const mergedCfg: Partial<CoreHostConnectionConfig> = {
+    ...initialCoreConfig,
+    ...cfgOverride,
+  }
+  coreHandle = mountCoreHostView(mountTarget, {
+    initialConfig: mergedCfg,
+    autoConnect:
+      autoConnect &&
+      Boolean(mergedCfg.baseUrl && mergedCfg.workspaceId && mergedCfg.projectId),
+    onStateChange: (next) => updateHostMeta(undefined, next),
+  })
+  updateHostMeta(undefined, coreHandle.getState())
 }
 
 function doReopen(): void {
-  if (handle) {
+  if (activeViewKind === "core") {
+    const prevState = coreHandle?.getState()
     doUnmount()
+    doMountCore(
+      prevState
+        ? {
+            baseUrl: prevState.baseUrl,
+            workspaceId: prevState.workspaceId,
+            projectId: prevState.projectId,
+            volumeRef: prevState.selectedVolumeRef,
+            segmentationRef: prevState.selectedSegmentationRef,
+            landmarkVoxel: prevState.landmarkVoxel,
+          }
+        : undefined,
+      true,
+    )
+    return
   }
-  doMount(initialMode)
+  doUnmount()
+  doMountM0(initialM0Mode)
 }
 
-mountBtn?.addEventListener("click", () => doMount(initialMode))
+modeCoreBtn?.addEventListener("click", () => doMountCore(undefined, false))
+modeM0Btn?.addEventListener("click", () => doMountM0(initialM0Mode))
+mountBtn?.addEventListener("click", () => {
+  if (activeViewKind === "core") doMountCore()
+  else doMountM0(initialM0Mode)
+})
 unmountBtn?.addEventListener("click", doUnmount)
 reopenBtn?.addEventListener("click", doReopen)
 
-// Expose clean diagnostic handle on window for automated Playwright E2E verification
+// Preserve M0 debug handle for existing M0 tests
 ;(window as unknown as Record<string, unknown>).__msHostDebug = {
-  getState: () => handle?.getState() ?? null,
-  getTelemetry: () => handle?.getTelemetry() ?? lastReleasedTelemetry,
-  probeCornerstoneLandmarks: () => handle?.probeCornerstoneLandmarks() ?? null,
-  loadMode: (mode: HostDataMode) => handle?.loadMode(mode),
+  getState: () => m0Handle?.getState() ?? null,
+  getTelemetry: () => m0Handle?.getTelemetry() ?? lastReleasedTelemetry,
+  probeCornerstoneLandmarks: () =>
+    m0Handle?.probeCornerstoneLandmarks() ?? null,
+  loadMode: (mode: HostDataMode) => m0Handle?.loadMode(mode),
   setCrosshairVoxel: (xyz: [number, number, number]) =>
-    handle?.setCrosshairVoxel(xyz),
-  setWindowPreset: (presetId: string) => handle?.setWindowPreset(presetId),
+    m0Handle?.setCrosshairVoxel(xyz),
+  setWindowPreset: (presetId: string) => m0Handle?.setWindowPreset(presetId),
   setSegmentVisibility: (segNum: number, visible: boolean) =>
-    handle?.setSegmentVisibility(segNum, visible),
+    m0Handle?.setSegmentVisibility(segNum, visible),
   setSurfaceCameraOrbit: (az: number, el: number, zoom?: number) =>
-    handle?.setSurfaceCameraOrbit(az, el, zoom),
-  mount: (mode?: HostDataMode) => doMount(mode ?? initialMode),
+    m0Handle?.setSurfaceCameraOrbit(az, el, zoom),
+  mount: (mode?: HostDataMode) => doMountM0(mode ?? initialM0Mode),
   unmount: () => doUnmount(),
   reopen: () => doReopen(),
 }
 
-// Mount automatically on initial load so visitors immediately see live MPR + 3D surface.
-doMount(initialMode)
+// Expose deterministic M1 Public Core Client handle for Playwright E2E & M1 Ship
+;(window as unknown as Record<string, unknown>).__MS_HOST_CORE__ = {
+  getState: () => {
+    const st = coreHandle?.getState() ?? null
+    if (!st) return null
+    // Return JSON-serializable snapshot (omit large typed array payloads for fast IPC)
+    return {
+      ...st,
+      slice: st.slice
+        ? {
+            sliceIndex: st.slice.sliceIndex,
+            width: st.slice.width,
+            height: st.slice.height,
+            dtype: st.slice.dtype,
+            httpStatus: st.slice.httpStatus,
+            contentRange: st.slice.contentRange,
+            byteLength: st.slice.byteLength,
+            rescaleSlope: st.slice.rescaleSlope,
+            rescaleIntercept: st.slice.rescaleIntercept,
+            sliceSha256: st.slice.sliceSha256,
+          }
+        : null,
+      activeMasks: st.activeMasks.map((m) => ({
+        segmentId: m.segmentId,
+        segmentNumber: m.segmentNumber,
+        label: m.label,
+        colorRgb: m.colorRgb,
+        visible: m.visible,
+        voxelCount: m.voxelCount,
+        volumeMl: m.volumeMl,
+        nonEmptyVoxelCount: m.nonEmptyVoxelCount,
+        decodedChunkIndices: m.decodedChunkIndices,
+        fullSliceDigestSha256: m.fullSliceDigestSha256,
+        roiDigestSha256: m.roiDigestSha256,
+        logicalMaskSha256: m.logicalMaskSha256,
+        hitAtLandmark: m.hitAtLandmark,
+      })),
+    }
+  },
+  connect: (cfg?: Partial<CoreHostConnectionConfig>) =>
+    coreHandle?.connect(cfg) ?? null,
+  reopenFromPinnedRefs: (overrides?: Partial<CoreHostConnectionConfig>) =>
+    coreHandle?.reopenFromPinnedRefs(overrides) ?? null,
+  selectArtifacts: (
+    vol: ArtifactRef | null,
+    seg?: ArtifactRef | null,
+  ) => coreHandle?.selectArtifacts(vol, seg) ?? null,
+  setLandmarkVoxel: (xyz: [number, number, number]) =>
+    coreHandle?.setLandmarkVoxel(xyz) ?? null,
+  setWindowLevel: (w: number, l: number) =>
+    coreHandle?.setWindowLevel(w, l),
+  setSegmentVisibility: (segNum: number, visible: boolean) =>
+    coreHandle?.setSegmentVisibility(segNum, visible),
+  updateAuthCredentials: (creds: {
+    sessionToken?: string
+    token?: string
+    origin?: string
+  }) => coreHandle?.updateAuthCredentials(creds),
+  probeReadOnlyMutation: () =>
+    coreHandle?.probeReadOnlyMutation() ?? null,
+  getCanvasPixelRgba: (x: number, y: number) =>
+    coreHandle?.getCanvasPixelRgba(x, y) ?? null,
+  mountCore: (cfg?: Partial<CoreHostConnectionConfig>) =>
+    doMountCore(cfg, true),
+  unmount: () => doUnmount(),
+}
+
+if (isCoreModeInitial) {
+  doMountCore(initialCoreConfig, true)
+} else {
+  doMountM0(initialM0Mode)
+}

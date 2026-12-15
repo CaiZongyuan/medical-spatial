@@ -5,7 +5,9 @@ import {
   type AssetRef,
   CtVolumePayloadSchema,
   type MaskCheckpointManifest,
+  MaskCheckpointManifestSchema,
   type MaskReadEncoding,
+  NiftiSegmentationPayloadSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   type SegmentationImportInput,
@@ -17,6 +19,8 @@ import {
   SegmentationInspectInputSchema,
   type SegmentationInspectOutput,
   SegmentationInspectOutputSchema,
+  type SegmentationOverlapEntry,
+  SegmentationOverlapEntrySchema,
   SegmentationPayloadSchema,
   type SegmentationReadMaskInput,
   SegmentationReadMaskInputSchema,
@@ -24,6 +28,8 @@ import {
   SegmentationReadMaskOutputSchema,
   type SegmentationSegmentRecord,
   SegmentationSegmentRecordSchema,
+  type SegmentationSourceMetadata,
+  type SegmentationSourceNiftiSummary,
   type WorkerProgressMessage,
   type WorkerSegImportData,
   type WorkerSegReadMaskData,
@@ -256,11 +262,27 @@ function loadPinnedCtVolumeForProject(
   return { revision: rev, ctPayload: parsedCt.data }
 }
 
+interface NormalizedSegmentationPayload {
+  readonly sourceFormat: "dicom-seg" | "nifti"
+  readonly targetVolume: { readonly id: string; readonly revision: number }
+  readonly regularGrid: ReturnType<typeof SegmentationPayloadSchema.parse>["regularGrid"]
+  readonly sourceSeg: SegmentationSourceMetadata | null
+  readonly sourceNifti?: SegmentationSourceNiftiSummary
+  readonly segmentCount: number
+  readonly segments: SegmentationSegmentRecord[]
+  readonly overlapSummary: SegmentationOverlapEntry[]
+  readonly contentDigestSha256: string
+  readonly segmentationLogicalDigestSha256: string
+}
+
 function loadPinnedSegmentationForProject(
   store: WorkspaceStore,
   projectId: string,
   segRef: { id: string; revision: number },
-) {
+): {
+  revision: NonNullable<ReturnType<WorkspaceStore["getRevision"]>>
+  segPayload: NormalizedSegmentationPayload
+} {
   const rev = store.getRevision(segRef)
   if (!rev) {
     throw new CoreStoreError(
@@ -302,20 +324,144 @@ function loadPinnedSegmentationForProject(
   }
 
   const parsedSeg = SegmentationPayloadSchema.safeParse(rev.payload)
-  if (!parsedSeg.success) {
-    throw new CoreStoreError(
-      "CORRUPT_ASSET",
-      `Segmentation ${segRef.id}@${segRef.revision} payload failed schema validation.`,
-      {
-        details: {
-          artifactId: segRef.id,
-          revision: segRef.revision,
-        },
+  if (parsedSeg.success) {
+    return {
+      revision: rev,
+      segPayload: {
+        sourceFormat: "dicom-seg",
+        targetVolume: parsedSeg.data.targetVolume,
+        regularGrid: parsedSeg.data.regularGrid,
+        sourceSeg: parsedSeg.data.sourceSeg,
+        segmentCount: parsedSeg.data.segmentCount,
+        segments: parsedSeg.data.segments,
+        overlapSummary: parsedSeg.data.overlapSummary,
+        contentDigestSha256: parsedSeg.data.contentDigestSha256,
+        segmentationLogicalDigestSha256:
+          parsedSeg.data.segmentationLogicalDigestSha256,
       },
-    )
+    }
   }
 
-  return { revision: rev, segPayload: parsedSeg.data }
+  const parsedNifti = NiftiSegmentationPayloadSchema.safeParse(rev.payload)
+  if (parsedNifti.success) {
+    const niftiData = parsedNifti.data
+    const segIdByNumber = new Map<number, string>()
+    const normalizedSegments: SegmentationSegmentRecord[] = niftiData.segments.map(
+      (seg) => {
+        segIdByNumber.set(seg.segmentNumber, seg.segmentId)
+        const manifestBytes = store.readAsset(
+          seg.checkpointManifestAssetRef.assetId,
+        ).bytes
+        let manifestJson: unknown
+        try {
+          manifestJson = JSON.parse(new TextDecoder().decode(manifestBytes))
+        } catch {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `NIfTI segmentation ${segRef.id}@${segRef.revision} segment "${seg.segmentId}" has corrupt checkpoint manifest JSON.`,
+            {
+              details: {
+                artifactId: segRef.id,
+                revision: segRef.revision,
+                segmentId: seg.segmentId,
+                assetId: seg.checkpointManifestAssetRef.assetId,
+              },
+            },
+          )
+        }
+        const parsedManifest = MaskCheckpointManifestSchema.safeParse(manifestJson)
+        if (!parsedManifest.success) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `NIfTI segmentation ${segRef.id}@${segRef.revision} segment "${seg.segmentId}" checkpoint manifest failed schema validation.`,
+            {
+              details: {
+                artifactId: segRef.id,
+                revision: segRef.revision,
+                segmentId: seg.segmentId,
+                assetId: seg.checkpointManifestAssetRef.assetId,
+              },
+            },
+          )
+        }
+
+        const checkpointIndex = parsedManifest.data
+        return SegmentationSegmentRecordSchema.parse({
+          segmentId: seg.segmentId,
+          segmentNumber: seg.segmentNumber,
+          label: seg.label,
+          voxelCount: seg.voxelCount,
+          volumeMm3: seg.volumeMm3,
+          volumeMl: seg.volumeMl,
+          bboxIjk: checkpointIndex.bboxXYZ,
+          nonEmptySlices: [],
+          nonEmptySliceCount: seg.nonEmptySliceCount,
+          referencedFrameCount: 0,
+          zeroFilledSliceCount: 0,
+          sliceDigestsSha256: [],
+          logicalMaskSha256: seg.logicalMaskSha256,
+          objectDigestSha256: seg.logicalMaskSha256,
+          checkpointAssetId: seg.checkpointAssetRef?.assetId ?? null,
+          checkpointAsset: seg.checkpointAssetRef,
+          checkpointIndex,
+          sourceFrameCount: 0,
+          sourceSopReferences: [],
+        })
+      },
+    )
+
+    const overlapSummary: SegmentationOverlapEntry[] = niftiData.overlaps.map(
+      (ov) =>
+        SegmentationOverlapEntrySchema.parse({
+          segmentIds: [
+            segIdByNumber.get(ov.segmentNumbers[0]) ?? `seg-${ov.segmentNumbers[0]}`,
+            segIdByNumber.get(ov.segmentNumbers[1]) ?? `seg-${ov.segmentNumbers[1]}`,
+          ],
+          segmentNumbers: ov.segmentNumbers,
+          segmentLabels: ov.segmentLabels,
+          overlapVoxelCount: ov.overlapVoxelCount,
+          overlapVolumeMm3: ov.overlapVolumeMm3,
+          overlapVolumeMl: ov.overlapVolumeMl,
+          relation: ov.relation,
+        }),
+    )
+
+    const sourceFiles = Array.from(
+      new Set(niftiData.segments.map((s) => s.sourceFileName)),
+    )
+
+    return {
+      revision: rev,
+      segPayload: {
+        sourceFormat: "nifti",
+        targetVolume: niftiData.referenceVolume,
+        regularGrid: niftiData.referenceGrid,
+        sourceSeg: null,
+        sourceNifti: {
+          referenceVolume: niftiData.referenceVolume,
+          segmentCount: niftiData.segments.length,
+          sourceFiles,
+        },
+        segmentCount: normalizedSegments.length,
+        segments: normalizedSegments,
+        overlapSummary,
+        contentDigestSha256: rev.contentSha256,
+        segmentationLogicalDigestSha256:
+          niftiData.segmentationLogicalDigestSha256,
+      },
+    }
+  }
+
+  throw new CoreStoreError(
+    "CORRUPT_ASSET",
+    `Segmentation ${segRef.id}@${segRef.revision} payload failed schema validation.`,
+    {
+      details: {
+        artifactId: segRef.id,
+        revision: segRef.revision,
+      },
+    },
+  )
 }
 
 export function registerBuiltinSegmentationOperations(
@@ -686,6 +832,7 @@ export function registerBuiltinSegmentationOperations(
         projectId: ctx.projectId,
         segmentation: input.segmentation,
         name: revision.name,
+        sourceFormat: segPayload.sourceFormat,
         targetVolume: segPayload.targetVolume,
         approvedHead,
         isApproved,
@@ -695,6 +842,7 @@ export function registerBuiltinSegmentationOperations(
         regularGrid: segPayload.regularGrid,
         spatial: revision.spatial ?? segPayload.regularGrid.spatial,
         sourceSeg: segPayload.sourceSeg,
+        ...(segPayload.sourceNifti ? { sourceNifti: segPayload.sourceNifti } : {}),
         segmentCount: segPayload.segmentCount,
         segments: segPayload.segments,
         overlapSummary: segPayload.overlapSummary,
@@ -861,7 +1009,10 @@ export function registerBuiltinSegmentationOperations(
         checkpointPayloadPath = assetInfo.diskPath
       }
 
-      const expectedFullSliceDigests = segment.sliceDigestsSha256.slice(rz0, rz1)
+      const expectedFullSliceDigests =
+        segment.sliceDigestsSha256.length >= rz1
+          ? segment.sliceDigestsSha256.slice(rz0, rz1)
+          : undefined
 
       const workerResult =
         await options.segReadMaskWorkerAdapter.executeSegReadMask(
@@ -871,7 +1022,9 @@ export function registerBuiltinSegmentationOperations(
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             roiIjk,
             encoding: input.encoding ?? "packed-lsb",
-            expectedFullSliceDigests,
+            ...(expectedFullSliceDigests !== undefined
+              ? { expectedFullSliceDigests }
+              : {}),
           },
           { signal: ctx.signal },
         )

@@ -1206,7 +1206,9 @@ def read_mask_checkpoint_roi(
         iy0, iy1 = max(y0, by0), min(y1, by1)
         iz0, iz1 = max(z0, bz0), min(z1, bz1)
 
-        if ix0 < ix1 and iy0 < iy1 and iz0 < iz1:
+        xy_intersects = ix0 < ix1 and iy0 < iy1
+        needs_decode_for_digests = expected_full_slice_digests is None
+        if iz0 < iz1 and (xy_intersects or needs_decode_for_digests):
             if not checkpoint_payload_path:
                 raise DicomDecodeError(
                     "CORRUPT_ASSET",
@@ -1282,11 +1284,12 @@ def read_mask_checkpoint_roi(
                         slice_end = min(iz1, gz_e)
                         for gz in range(slice_start, slice_end):
                             crop_plane = unpacked_chunk[gz - gz_s]
-                            roi_u8[
-                                gz - z0,
-                                iy0 - y0 : iy1 - y0,
-                                ix0 - x0 : ix1 - x0,
-                            ] = crop_plane[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
+                            if xy_intersects:
+                                roi_u8[
+                                    gz - z0,
+                                    iy0 - y0 : iy1 - y0,
+                                    ix0 - x0 : ix1 - x0,
+                                ] = crop_plane[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
 
                             # Compute canonical full-slice digest directly from this already-decoded crop plane
                             full_plane = np.zeros((ny, nx), dtype=np.uint8)

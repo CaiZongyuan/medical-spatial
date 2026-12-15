@@ -286,3 +286,116 @@ button:disabled {
   font-size: 0.78rem;
   color: #8ea3bc;
 }
+
+/* M1 Public Core Client View */
+.ms-core-host {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ms-core-loading {
+  background: rgba(58, 128, 224, 0.16);
+  border-color: rgba(94, 162, 248, 0.45);
+  color: #a8d1ff;
+}
+
+.ms-core-conn-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(160px, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 960px) {
+  .ms-core-conn-grid {
+    grid-template-columns: repeat(2, minmax(160px, 1fr));
+  }
+}
+
+.ms-core-host input[type="text"],
+.ms-core-host input[type="password"] {
+  background: #080d14;
+  color: #e4ecf5;
+  border: 1px solid #26364d;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 0.8rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ms-core-actions,
+.ms-core-toolbar,
+.ms-core-lm-jump {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ms-core-main-grid {
+  display: grid;
+  grid-template-columns: minmax(520px, 1.45fr) minmax(360px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .ms-core-main-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ms-core-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ms-core-canvas-stage {
+  background: #04070c;
+  border: 1px solid #1e2d42;
+  border-radius: 6px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 8px;
+}
+
+.ms-core-canvas {
+  width: 100%;
+  max-width: 512px;
+  aspect-ratio: 1 / 1;
+  image-rendering: pixelated;
+  border: 1px solid #223248;
+  cursor: crosshair;
+}
+
+.ms-core-canvas-meta {
+  font-size: 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #9cb0c8;
+}
+
+.ms-core-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.76rem;
+}
+
+.ms-core-table th,
+.ms-core-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid #1a2638;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ms-core-table th {
+  color: #8ea5c0;
+  font-family: inherit;
+  font-weight: 600;
+}
+
+.ms-row-selected {
+  background: rgba(54, 199, 134, 0.12);
+}
