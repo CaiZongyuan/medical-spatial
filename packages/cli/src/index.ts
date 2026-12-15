@@ -55,6 +55,7 @@ Commands:
   draft list                            List drafts in a project (optionally filtered by artifact or status)
   draft stroke                          Apply a physical-mm paint/erase stroke inside an open draft
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
+  spatial volume                        Compute physical volume(s) (mm^3, mL) for a pinned segmentation in background
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -145,6 +146,8 @@ Run Options:
   --idempotency-key <key>               Idempotency key for write/derive operations
   --expected-latest-revision <n>        Expected latest artifact revision precondition
   --wait                                Wait for async job completion and print final job record
+  --no-wait                             Submit async spatial job and exit immediately with jobId (202)
+  --artifact-id <id>                    Optional explicit artifact ID for derived measurement artifact
 
 Events Options:
   --after-seq <n>                       Resume after event sequence number (or send Last-Event-ID)
@@ -850,7 +853,9 @@ export async function runMedicalCli(
         input: { type: "string" },
         "idempotency-key": { type: "string" },
         "expected-latest-revision": { type: "string" },
+        "artifact-id": { type: "string" },
         wait: { type: "boolean" },
+        "no-wait": { type: "boolean" },
         "verify-imports": { type: "boolean" },
         "after-seq": { type: "string" },
         "last-event-id": { type: "string" },
@@ -2280,6 +2285,150 @@ export async function runMedicalCli(
         )
       }
       return 0
+    }
+
+    if (cmd === "spatial") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+
+      if (sub === "volume") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical spatial volume".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const segmentFlags = [
+          ...(values.segment ?? []).map((s) => s.trim()).filter(Boolean),
+          ...(values.segments
+            ? values.segments
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : []),
+        ]
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-volume-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+        const name = values.name?.trim() || undefined
+        const measurementArtifactId = values["artifact-id"]?.trim() || undefined
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: segRef,
+          ...(segmentFlags.length > 0 ? { segmentIds: segmentFlags } : {}),
+          ...(name ? { name } : {}),
+          ...(measurementArtifactId ? { measurementArtifactId } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "spatial.volume",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+            expectedLatestRevision,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.volume job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 120_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  measurement?: { id: string; revision: number }
+                  segments?: Array<{
+                    segmentId: string
+                    label: string
+                    voxelCount: number
+                    volumeMm3: number
+                    volumeMl: number
+                  }>
+                }
+              | null
+            if (resObj?.measurement) {
+              io.stdout(
+                `Measurement: ${resObj.measurement.id}@${resObj.measurement.revision}\n`,
+              )
+            }
+            for (const seg of resObj?.segments ?? []) {
+              io.stdout(
+                `  - ${seg.segmentId} "${seg.label}": ${seg.voxelCount} voxels | ${seg.volumeMm3.toFixed(6)} mm^3 | ${seg.volumeMl.toFixed(6)} mL\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.volume job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.volume\n`)
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume".`,
+        httpStatus: 400,
+        retryable: false,
+      })
     }
 
     if (cmd === "operations") {

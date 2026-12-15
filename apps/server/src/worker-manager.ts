@@ -45,6 +45,8 @@ import {
   type WorkerSegmentationOverlayPayload,
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
+  WorkerSpatialVolumeRequestSchema,
+  WorkerSpatialVolumeResponseSchema,
   type HealthData,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -75,6 +77,9 @@ import type {
   SegReadMaskWorkerAdapter,
   SegReadMaskWorkerRequest,
   SegReadMaskWorkerResult,
+  SpatialVolumeWorkerAdapter,
+  SpatialVolumeWorkerRequest,
+  SpatialVolumeWorkerResult,
 } from "@medical-spatial/core"
 
 export type WorkerHealth = HealthData["worker"]
@@ -259,7 +264,8 @@ export class WorkerManager
     SegReadMaskWorkerAdapter,
     NiftiWorkerAdapter,
     AnnotationWorkerAdapter,
-    ObservationWorkerAdapter
+    ObservationWorkerAdapter,
+    SpatialVolumeWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -1306,6 +1312,32 @@ export class WorkerManager
       request,
       responseSchema: WorkerSegmentationOverlayResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeSpatialVolume(
+    payload: SpatialVolumeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SpatialVolumeWorkerResult> {
+    const request = WorkerSpatialVolumeRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-vol-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.volume",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.volume",
+      request,
+      responseSchema: WorkerSpatialVolumeResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
       options,
     })
   }
