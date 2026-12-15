@@ -13,6 +13,7 @@ import argparse
 import io
 import json
 import pathlib
+import re
 import sys
 import time
 import urllib.parse
@@ -26,7 +27,24 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from verify import DEFAULT_MANIFEST, DEFAULT_POLICY, check_blind_eval_policy, verify_directory  # noqa: E402
+from verify import (  # noqa: E402
+    DEFAULT_MANIFEST,
+    DEFAULT_POLICY,
+    check_blind_eval_policy,
+    validate_schema_version,
+    verify_directory,
+)
+
+DICOM_UID_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
+
+
+class PathTraversalError(ValueError):
+    """Raised when a ZIP entry or manifest relative path escapes out_dir."""
+
+    def __init__(self, target: str, message: str) -> None:
+        super().__init__(message)
+        self.target = target
+        self.message = message
 
 
 def _download_bytes(url: str, timeout: int = 300, retries: int = 3) -> bytes:
@@ -43,12 +61,34 @@ def _download_bytes(url: str, timeout: int = 300, retries: int = 3) -> bytes:
     raise RuntimeError(f"Failed to download {url} after {retries} attempts: {last_err}") from last_err
 
 
+def _resolve_safe_destination(out_root: pathlib.Path, rel: str, sop: str) -> pathlib.Path:
+    if not DICOM_UID_RE.fullmatch(sop):
+        raise PathTraversalError(
+            sop or "<empty>",
+            f"Invalid DICOM SOPInstanceUID '{sop}': must match numeric dotted UID syntax.",
+        )
+    rel_path = pathlib.Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise PathTraversalError(
+            rel,
+            f"Unsafe relative path '{rel}': absolute paths and parent traversal are prohibited.",
+        )
+    dest = (out_root / rel_path).resolve()
+    if not dest.is_relative_to(out_root):
+        raise PathTraversalError(
+            rel,
+            f"Resolved destination for '{rel}' escapes target output directory.",
+        )
+    return dest
+
+
 def _extract_series_zip(
     zip_bytes: bytes,
     out_dir: pathlib.Path,
     expected_by_sop: dict[str, str],
     fallback_subdir: str,
 ) -> list[str]:
+    out_root = out_dir.resolve()
     written: list[str] = []
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         for info in zf.infolist():
@@ -56,9 +96,9 @@ def _extract_series_zip(
                 continue
             raw = zf.read(info)
             ds = pydicom.dcmread(io.BytesIO(raw), stop_before_pixels=True)
-            sop = str(ds.SOPInstanceUID)
+            sop = str(getattr(ds, "SOPInstanceUID", "")).strip()
             rel = expected_by_sop.get(sop, f"{fallback_subdir}/{sop}.dcm")
-            dest = out_dir / rel
+            dest = _resolve_safe_destination(out_root, rel, sop)
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_suffix(".dcm.tmp")
             tmp.write_bytes(raw)
@@ -75,14 +115,18 @@ def fetch_fixture(
     timeout: int = 300,
 ) -> dict[str, Any]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    policy_errors = check_blind_eval_policy(manifest, policy_path)
-    if policy_errors:
+    preflight_errors: list[dict[str, Any]] = []
+    manifest_schema_err = validate_schema_version(manifest, "manifest.json")
+    if manifest_schema_err is not None:
+        preflight_errors.append(manifest_schema_err)
+    preflight_errors.extend(check_blind_eval_policy(manifest, policy_path))
+    if preflight_errors:
         return {
             "schemaVersion": 1,
             "status": "fail",
             "fixtureId": manifest.get("fixtureId"),
             "manifestVersion": manifest.get("manifestVersion"),
-            "errors": policy_errors,
+            "errors": preflight_errors,
         }
 
     if out_dir.exists() and any(out_dir.iterdir()) and not force:
@@ -104,14 +148,29 @@ def fetch_fixture(
     api_base = str(manifest["source"]["apiBaseUrl"]).rstrip("/")
 
     fetched_counts: dict[str, int] = {}
-    for modality_key in ("ct", "seg"):
-        series_meta = manifest["series"][modality_key]
-        series_uid = str(series_meta["seriesInstanceUID"])
-        expected_by_sop = {str(inst["sopInstanceUID"]): str(inst["relativePath"]) for inst in series_meta["instances"]}
-        url = f"{api_base}/getImage?SeriesInstanceUID={urllib.parse.quote(series_uid)}"
-        zip_bytes = _download_bytes(url, timeout=timeout)
-        written = _extract_series_zip(zip_bytes, out_dir, expected_by_sop, modality_key)
-        fetched_counts[modality_key] = len(written)
+    try:
+        for modality_key in ("ct", "seg"):
+            series_meta = manifest["series"][modality_key]
+            series_uid = str(series_meta["seriesInstanceUID"])
+            expected_by_sop = {str(inst["sopInstanceUID"]): str(inst["relativePath"]) for inst in series_meta["instances"]}
+            url = f"{api_base}/getImage?SeriesInstanceUID={urllib.parse.quote(series_uid)}"
+            zip_bytes = _download_bytes(url, timeout=timeout)
+            written = _extract_series_zip(zip_bytes, out_dir, expected_by_sop, modality_key)
+            fetched_counts[modality_key] = len(written)
+    except PathTraversalError as exc:
+        return {
+            "schemaVersion": 1,
+            "status": "fail",
+            "fixtureId": manifest.get("fixtureId"),
+            "manifestVersion": manifest.get("manifestVersion"),
+            "errors": [
+                {
+                    "code": "PATH_TRAVERSAL_REJECTED",
+                    "target": exc.target,
+                    "message": exc.message,
+                }
+            ],
+        }
 
     return {
         "schemaVersion": 1,
@@ -137,11 +196,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=300, help="HTTP download timeout in seconds per series.")
     args = parser.parse_args(argv)
 
-    active_policy = args.policy if args.policy and args.policy.exists() else None
     result = fetch_fixture(
         out_dir=args.out,
         manifest_path=args.manifest,
-        policy_path=active_policy,
+        policy_path=args.policy,
         force=args.force,
         timeout=args.timeout,
     )
@@ -154,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.verify:
-        report = verify_directory(data_dir=args.out, manifest_path=args.manifest, policy_path=active_policy)
+        report = verify_directory(data_dir=args.out, manifest_path=args.manifest, policy_path=args.policy)
         payload = json.dumps(report, indent=2, ensure_ascii=False)
         if args.report is not None:
             args.report.parent.mkdir(parents=True, exist_ok=True)

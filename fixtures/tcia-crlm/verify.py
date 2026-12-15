@@ -38,11 +38,43 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def _make_error(code: str, target: str, message: str, **details: Any) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "target": target, "message": message}
+    if details:
+        err["details"] = details
+    return err
+
+
+def validate_schema_version(doc: dict[str, Any], target: str, expected: int = 1) -> dict[str, Any] | None:
+    actual = doc.get("schemaVersion")
+    if type(actual) is not int or actual != expected:
+        return _make_error(
+            "UNSUPPORTED_SCHEMA_VERSION",
+            target,
+            f"Unsupported {target} schemaVersion: expected {expected}, got {actual!r}.",
+            expected=expected,
+            actual=actual,
+        )
+    return None
+
+
 def check_blind_eval_policy(manifest: dict[str, Any], policy_path: pathlib.Path | None) -> list[dict[str, Any]]:
     errors: list[dict[str, Any]] = []
-    if policy_path is None or not policy_path.exists():
-        return errors
+    if policy_path is None or not policy_path.exists() or not policy_path.is_file():
+        return [
+            _make_error(
+                "POLICY_FILE_NOT_FOUND",
+                "blind-eval-policy.json",
+                "Required blind-evaluation policy file does not exist; failing closed.",
+            )
+        ]
+
     policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    policy_schema_err = validate_schema_version(policy, "blind-eval-policy.json")
+    if policy_schema_err is not None:
+        return [policy_schema_err]
+
+    expected_role = str(policy.get("visibleDefaultCase", {}).get("role", "default-visible-public-case"))
     holdout = policy.get("blindEvalHoldout", {})
     prefix = holdout.get("reservedPatientIdPrefix", "")
     num_min = holdout.get("reservedPatientNumberMin")
@@ -58,26 +90,33 @@ def check_blind_eval_policy(manifest: dict[str, Any], policy_path: pathlib.Path 
         if suffix.isdigit() and int(num_min) <= int(suffix) <= int(num_max):
             in_range = True
 
-    if patient_id in designated or in_range or role == "blind-evaluation-holdout":
+    if role != expected_role:
         errors.append(
-            {
-                "code": "BLIND_EVAL_HOLDOUT_VIOLATION",
-                "target": patient_id or "<unknown>",
-                "message": (
+            _make_error(
+                "BLIND_EVAL_HOLDOUT_VIOLATION",
+                patient_id or "<unknown>",
+                (
+                    f"Manifest role '{role}' does not match allowed visible default role '{expected_role}'; "
+                    "non-default manifests must not be used in the visible default workflow."
+                ),
+                expectedRole=expected_role,
+                actualRole=role,
+            )
+        )
+
+    if patient_id in designated or in_range:
+        errors.append(
+            _make_error(
+                "BLIND_EVAL_HOLDOUT_VIOLATION",
+                patient_id or "<unknown>",
+                (
                     f"Patient '{patient_id}' (role='{role}') falls inside the reserved blind-evaluation "
                     f"holdout policy ({prefix}{num_min}..{prefix}{num_max}) and must not be mixed into "
                     "visible default fixtures."
                 ),
-            }
+            )
         )
     return errors
-
-
-def _make_error(code: str, target: str, message: str, **details: Any) -> dict[str, Any]:
-    err: dict[str, Any] = {"code": code, "target": target, "message": message}
-    if details:
-        err["details"] = details
-    return err
 
 
 def verify_directory(
@@ -87,7 +126,11 @@ def verify_directory(
 ) -> dict[str, Any]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     errors: list[dict[str, Any]] = []
-    errors.extend(check_blind_eval_policy(manifest, policy_path))
+    manifest_schema_err = validate_schema_version(manifest, "manifest.json")
+    if manifest_schema_err is not None:
+        errors.append(manifest_schema_err)
+    policy_errors = check_blind_eval_policy(manifest, policy_path)
+    errors.extend(policy_errors)
 
     report: dict[str, Any] = {
         "schemaVersion": 1,
@@ -96,7 +139,7 @@ def verify_directory(
         "manifestVersion": manifest.get("manifestVersion"),
         "patientId": manifest.get("case", {}).get("patientId"),
         "checks": {
-            "blindEvalSeparation": len(errors) == 0,
+            "blindEvalSeparation": len(policy_errors) == 0,
             "fileInventory": False,
             "fileIntegrity": False,
             "ctEncodingAndGeometry": False,
@@ -117,6 +160,9 @@ def verify_directory(
         },
         "errors": errors,
     }
+
+    if manifest_schema_err is not None:
+        return report
 
     if not data_dir.exists() or not data_dir.is_dir():
         errors.append(_make_error("DIRECTORY_NOT_FOUND", ".", "Target data directory does not exist or is not a directory."))
@@ -385,6 +431,32 @@ def verify_directory(
     # Reconstruct RegularGrid & compare with manifest
     ny, nx, nz = ct_slices[0]["rows"], ct_slices[0]["cols"], len(ct_slices)
     dy, dx = ct_slices[0]["ps"]
+    uniform_shape = True
+    for s in ct_slices[1:]:
+        if s["rows"] != ny or s["cols"] != nx:
+            uniform_shape = False
+            errors.append(
+                _make_error(
+                    "GRID_MISMATCH",
+                    s["rel"],
+                    f"CT slice matrix shape mismatch in {s['rel']}: expected ({ny}x{nx}), got ({s['rows']}x{s['cols']}).",
+                    expected=[ny, nx],
+                    actual=[s["rows"], s["cols"]],
+                )
+            )
+            break
+    for s in ct_slices[1:]:
+        if abs(s["ps"][0] - dy) > tol_spacing or abs(s["ps"][1] - dx) > tol_spacing:
+            errors.append(
+                _make_error(
+                    "GRID_MISMATCH",
+                    s["rel"],
+                    f"CT PixelSpacing mismatch in {s['rel']}: expected ({dy}, {dx}), got {s['ps']}.",
+                    expected=[dy, dx],
+                    actual=list(s["ps"]),
+                )
+            )
+            break
     report["summary"]["ctDimensionsXYZ"] = [nx, ny, nz]
     if [nx, ny, nz] != manifest["regularGrid"]["dimensionsXYZ"]:
         errors.append(
@@ -415,7 +487,7 @@ def verify_directory(
 
     report["checks"]["ctEncodingAndGeometry"] = len(errors) == ct_errors_before
 
-    if any(ts not in SUPPORTED_TRANSFER_SYNTAXES for ts in ct_ts_set):
+    if not uniform_shape or any(ts not in SUPPORTED_TRANSFER_SYNTAXES for ts in ct_ts_set):
         return report
 
     # Build CT HU volume [Z, Y, X] and SOP->z map
@@ -545,6 +617,18 @@ def verify_directory(
 
     for fi, fg in enumerate(seg_ds.PerFrameFunctionalGroupsSequence):
         sn = int(fg.SegmentIdentificationSequence[0].ReferencedSegmentNumber)
+        if sn not in masks:
+            errors.append(
+                _make_error(
+                    "SEG_UNDEFINED_SEGMENT_NUMBER",
+                    seg_rel,
+                    f"SEG frame {fi} references undefined SegmentNumber {sn}.",
+                    frameIndex=fi,
+                    segmentNumber=sn,
+                    definedSegments=sorted(masks.keys()),
+                )
+            )
+            continue
         deriv_seq = getattr(fg, "DerivationImageSequence", None)
         ref_sop = ""
         if deriv_seq and getattr(deriv_seq[0], "SourceImageSequence", None):
@@ -709,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
     report = verify_directory(
         data_dir=args.dir,
         manifest_path=args.manifest,
-        policy_path=args.policy if args.policy and args.policy.exists() else None,
+        policy_path=args.policy,
     )
     payload = json.dumps(report, indent=2, ensure_ascii=False)
     if args.report is not None:

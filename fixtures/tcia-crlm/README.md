@@ -15,7 +15,7 @@ Reproducible public CT + multi-frame `BINARY` DICOM SEG fixture locked for **Med
 
 Prerequisites: `uv` with Python 3.12 and network access to `services.cancerimagingarchive.net`.
 
-> On networks requiring an HTTP proxy (e.g. local proxy `127.0.0.1:7897`), set `HTTPS_PROXY` and `HTTP_PROXY` before running `fetch.py`.
+> On networks requiring an HTTP proxy (e.g. `http://<proxy-host>:<port>`), set `HTTPS_PROXY` and `HTTP_PROXY` before running `fetch.py`.
 
 ### 1. Fetch into an empty directory and verify
 
@@ -52,8 +52,8 @@ uv run --python 3.12 --with pytest --with pydicom==3.0.2 --with numpy==2.5.5 `
 - **SEG Segments (`BINARY`, 384 frames, `BitsAllocated=1`)**:
   1. `Liver` — 1,413,327 voxels (1,261.7920 mL), 99/141 non-empty slices
   2. `Liver Remnant` — 1,043,907 voxels (931.9807 mL), 99/141 non-empty slices
-  3. `Hepatic` (Vein) — 15,027 voxels (13.4158 mL), 85/141 non-empty slices
-  4. `Portal` (Vein) — 10,136 voxels (9.0492 mL), 71/141 non-empty slices
+  3. `Hepatic` (Vein) — 15,027 voxels (13.4158 mL), 83/141 non-empty slices (`85` SEG frames, `2` all-zero)
+  4. `Portal` (Vein) — 10,136 voxels (9.0492 mL), 63/141 non-empty slices (`71` SEG frames, `8` all-zero)
   5. `Tumor_1` (Mass) — 52,187 voxels (46.5916 mL), 30/141 non-empty slices (`100%` inside `Liver`, `0` voxels overlapping `Liver Remnant`)
 
 ## License & Blind-Test Policy
