@@ -32,11 +32,24 @@ import {
   SurfaceReconstructionRequestSchema,
   SurfaceReconstructionResultSchema,
 } from "./surface.js"
+import {
+  ArtifactRecordSchema,
+  OperationReceiptSchema,
+  ProjectRecordSchema,
+  ProvenanceSchema,
+  RevisionRecordSchema,
+  StoreGcReportSchema,
+  StoreVerifyReportSchema,
+  VolumePayloadSchema,
+  WorkspaceEventSchema,
+  WorkspaceInfoSchema,
+} from "./store.js"
 
 export * from "./dicom-decode.js"
 export * from "./mask-checkpoint.js"
 export * from "./paths.js"
 export * from "./spatial.js"
+export * from "./store.js"
 export * from "./surface.js"
 
 export const WORKER_PROTOCOL_VERSION = 1 as const
@@ -214,6 +227,16 @@ export interface ContractJsonSchemas {
     MaskChunkIndexEntry: Record<string, unknown>
     MaskCheckpointManifest: Record<string, unknown>
     StorageBenchmarkReport: Record<string, unknown>
+    ProjectRecord: Record<string, unknown>
+    ArtifactRecord: Record<string, unknown>
+    RevisionRecord: Record<string, unknown>
+    VolumePayload: Record<string, unknown>
+    Provenance: Record<string, unknown>
+    OperationReceipt: Record<string, unknown>
+    WorkspaceEvent: Record<string, unknown>
+    WorkspaceInfo: Record<string, unknown>
+    StoreGcReport: Record<string, unknown>
+    StoreVerifyReport: Record<string, unknown>
   }
 }
 
@@ -308,6 +331,43 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       StorageBenchmarkReport: z.toJSONSchema(
         StorageBenchmarkReportSchema,
       ) as Record<string, unknown>,
+      ProjectRecord: z.toJSONSchema(ProjectRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      ArtifactRecord: z.toJSONSchema(ArtifactRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      RevisionRecord: z.toJSONSchema(RevisionRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      VolumePayload: z.toJSONSchema(VolumePayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      Provenance: z.toJSONSchema(ProvenanceSchema) as Record<string, unknown>,
+      OperationReceipt: z.toJSONSchema(OperationReceiptSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkspaceEvent: z.toJSONSchema(WorkspaceEventSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkspaceInfo: z.toJSONSchema(WorkspaceInfoSchema) as Record<
+        string,
+        unknown
+      >,
+      StoreGcReport: z.toJSONSchema(StoreGcReportSchema) as Record<
+        string,
+        unknown
+      >,
+      StoreVerifyReport: z.toJSONSchema(StoreVerifyReportSchema) as Record<
+        string,
+        unknown
+      >,
     },
   }
 }

@@ -25,6 +25,14 @@ test("passes on the real Medical Spatial workspace", () => {
     ["@medical-spatial/contracts", "@medical-spatial/spatial"],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/core"].workspaceDependencies,
+    ["@medical-spatial/contracts", "@medical-spatial/spatial"],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/core"].externalDependencies,
+    [],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/host-example"].workspaceDependencies,
     [
       "@medical-spatial/contracts",
@@ -127,6 +135,27 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { join } from "node:path"\nimport { Hono } from "hono"\nexport const badImg = [join, Hono]\n',
     )
 
+    // 7. core importing hono, react, cornerstone, ui-sdk, pi, server, and escaping into apps/server
+    write(
+      "packages/core/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/core",
+        dependencies: {
+          "@medical-spatial/contracts": "workspace:*",
+          "@medical-spatial/spatial": "workspace:*",
+          "@medical-spatial/server": "workspace:*",
+          hono: "5.0.3",
+          "@cornerstonejs/core": "5.29.5",
+          "@earendil-works/pi-durable": "1.7.0",
+          "@ui-sdk/core": "0.1.0-beta.25",
+        },
+      }),
+    )
+    write(
+      "packages/core/src/index.ts",
+      'import React from "react"\nimport { createServerRuntime } from "../../../apps/server/src/app.js"\nexport const badCore = [React, createServerRuntime]\n',
+    )
+
     const result = checkWorkspaceDependencies(fixtureRoot)
     assert.equal(result.ok, false)
 
@@ -144,6 +173,17 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/imaging:react"))
     assert.ok(reasons.includes("@medical-spatial/imaging:node:path"))
     assert.ok(reasons.includes("@medical-spatial/imaging:hono"))
+    assert.ok(reasons.includes("@medical-spatial/core:@medical-spatial/server"))
+    assert.ok(reasons.includes("@medical-spatial/core:hono"))
+    assert.ok(reasons.includes("@medical-spatial/core:@cornerstonejs/core"))
+    assert.ok(reasons.includes("@medical-spatial/core:@earendil-works/pi-durable"))
+    assert.ok(reasons.includes("@medical-spatial/core:@ui-sdk/core"))
+    assert.ok(reasons.includes("@medical-spatial/core:react"))
+    assert.ok(
+      reasons.includes(
+        "@medical-spatial/core:../../../apps/server/src/app.js",
+      ),
+    )
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }

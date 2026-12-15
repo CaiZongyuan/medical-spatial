@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import geometryVectors from "../vectors/geometry-v1.json"
 import {
   ApiErrorResponseSchema,
+  ArtifactRecordSchema,
   ArtifactRefSchema,
   AssetRefSchema,
   CtDecodedSummarySchema,
@@ -12,17 +13,24 @@ import {
   MASK_CHECKPOINT_ENCODING_VERSION,
   MaskCheckpointManifestSchema,
   MaskChunkIndexEntrySchema,
+  OperationReceiptSchema,
   PatientSpatialReferenceSchema,
+  ProjectRecordSchema,
+  ProvenanceSchema,
   RegularGridSchema,
+  RevisionRecordSchema,
   SCHEMA_VERSION,
   SegmentDecodedSummarySchema,
   SegmentOverlapEntrySchema,
   SourceFrameMappingSchema,
   SpatialReferenceSchema,
   StorageBenchmarkReportSchema,
+  StoreGcReportSchema,
+  StoreVerifyReportSchema,
   SurfaceReconstructionRequestSchema,
   SurfaceReconstructionResultSchema,
   VolumeArrayDescriptorSchema,
+  VolumePayloadSchema,
   WORKER_PROTOCOL_VERSION,
   WorkerDicomDecodePairRequestSchema,
   WorkerDicomDecodePairResponseSchema,
@@ -30,6 +38,8 @@ import {
   WorkerProbeResponseSchema,
   WorkerSurfaceReconstructRequestSchema,
   WorkerSurfaceReconstructResponseSchema,
+  WorkspaceEventSchema,
+  WorkspaceInfoSchema,
   checkSchemaVersion,
   containsLocalFilesystemPath,
   exportContractJsonSchemas,
@@ -929,5 +939,243 @@ describe("@medical-spatial/contracts", () => {
         extraLeak: "/Users/alice/private/report.json",
       }).success,
     ).toBe(false)
+  })
+
+  it("validates Store contracts, JSON Schema exports, IDEMPOTENCY_CONFLICT, and rejects path leaks", () => {
+    const exported = exportContractJsonSchemas()
+    for (const key of [
+      "ProjectRecord",
+      "ArtifactRecord",
+      "RevisionRecord",
+      "VolumePayload",
+      "Provenance",
+      "OperationReceipt",
+      "WorkspaceEvent",
+      "WorkspaceInfo",
+      "StoreGcReport",
+      "StoreVerifyReport",
+    ] as const) {
+      expect(exported.schemas[key]).toMatchObject({ type: "object" })
+    }
+
+    expect(RevisionRecordSchema["~standard"].version).toBe(1)
+    expect(OperationReceiptSchema["~standard"].version).toBe(1)
+    expect(StoreVerifyReportSchema["~standard"].version).toBe(1)
+
+    const shaA = "a".repeat(64)
+    const shaB = "b".repeat(64)
+    const now = "2026-12-15T15:00:00.000Z"
+
+    const project = ProjectRecordSchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-01",
+      projectId: "proj-01",
+      name: "Liver Study",
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect(project.projectId).toBe("proj-01")
+
+    const artifact = ArtifactRecordSchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-01",
+      projectId: "proj-01",
+      id: "vol-001",
+      kind: "volume",
+      name: "Phantom CT",
+      latestRevision: 1,
+      approvedRevision: null,
+      createdAt: now,
+      updatedAt: now,
+    })
+    expect(artifact.kind).toBe("volume")
+
+    const provenance = ProvenanceSchema.parse({
+      operationId: "op-001",
+      operationVersion: "1.0.0",
+      engineVersion: "0.1.0",
+      parametersHash: shaA,
+      actorId: "researcher-1",
+      createdAt: now,
+    })
+    expect(provenance.actorId).toBe("researcher-1")
+
+    const grid = geometryVectors.anisotropicPhantomCase.grid
+    const arrayDescriptor = geometryVectors.anisotropicPhantomCase.expectedArrayDescriptor
+    const payload = VolumePayloadSchema.parse({
+      schemaVersion: 1,
+      kind: "volume",
+      grid,
+      arrayDescriptor,
+    })
+
+    const revision = RevisionRecordSchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-01",
+      projectId: "proj-01",
+      id: "vol-001",
+      revision: 1,
+      kind: "volume",
+      name: "Phantom CT",
+      parentRevision: null,
+      restoredFrom: null,
+      sources: [],
+      assets: [
+        {
+          assetId: `asset-${shaA}`,
+          sha256: shaA,
+          mediaType: "application/octet-stream",
+          byteLength: arrayDescriptor.byteLength,
+        },
+      ],
+      assetBindings: [
+        {
+          role: "volume-data",
+          asset: {
+            assetId: `asset-${shaA}`,
+            sha256: shaA,
+            mediaType: "application/octet-stream",
+            byteLength: arrayDescriptor.byteLength,
+          },
+        },
+      ],
+      spatial: grid.spatial,
+      provenance,
+      payload,
+      contentSha256: shaB,
+      additiveMeta: "forward-compatible",
+    }) as Record<string, unknown>
+    expect(revision.additiveMeta).toBe("forward-compatible")
+
+    const receipt = OperationReceiptSchema.parse({
+      schemaVersion: 1,
+      operationId: "op-001",
+      operationName: "volume.put",
+      operationVersion: "1.0.0",
+      workspaceId: "ws-01",
+      projectId: "proj-01",
+      actorId: "researcher-1",
+      idempotencyKey: "key-001",
+      inputHash: shaA,
+      status: "succeeded",
+      artifactRef: { id: "vol-001", revision: 1 },
+      result: { id: "vol-001", revision: 1 },
+      error: null,
+      replayed: false,
+      createdAt: now,
+      completedAt: now,
+    })
+    expect(receipt.status).toBe("succeeded")
+
+    const event = WorkspaceEventSchema.parse({
+      schemaVersion: 1,
+      sequence: 1,
+      workspaceId: "ws-01",
+      projectId: "proj-01",
+      eventType: "artifact.revision.committed",
+      operationId: "op-001",
+      artifactRef: { id: "vol-001", revision: 1 },
+      actorId: "researcher-1",
+      payload: { kind: "volume" },
+      createdAt: now,
+    })
+    expect(event.sequence).toBe(1)
+
+    const wsInfo = WorkspaceInfoSchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-01",
+      createdAt: now,
+      sqlite: {
+        driver: "node:sqlite",
+        sqliteVersion: "3.53.1",
+        schemaUserVersion: 2,
+        foreignKeysEnabled: true,
+        journalMode: "wal",
+        synchronousMode: "FULL",
+        busyTimeoutMs: 5000,
+      },
+      appliedMigrations: [
+        { version: 1, name: "v1_core_baseline", appliedAt: now },
+        { version: 2, name: "v2_backup_pins_and_restore_lineage", appliedAt: now },
+      ],
+      layout: {
+        databaseFile: "core.sqlite",
+        assetsDir: "assets/sha256",
+        stagingDir: "staging",
+        cacheDir: "cache/derived",
+        exportsDir: "exports",
+      },
+    })
+    expect(wsInfo.sqlite.synchronousMode).toBe("FULL")
+
+    const gcReport = StoreGcReportSchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-01",
+      dryRun: false,
+      stagingRemovedCount: 1,
+      stagingProtectedCount: 0,
+      orphanAssetsRemovedCount: 1,
+      orphanAssetsRemovedBytes: 128,
+      protectedByRevisionsCount: 2,
+      protectedByActiveJobsCount: 1,
+      protectedByBackupPinsCount: 1,
+      removedStagingIds: ["op-stale-1"],
+      removedAssetSha256s: [shaB],
+      executedAt: now,
+    })
+    expect(gcReport.orphanAssetsRemovedCount).toBe(1)
+
+    const verifyReport = StoreVerifyReportSchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-01",
+      ok: false,
+      sqliteIntegrityOk: true,
+      foreignKeysOk: true,
+      schemaUserVersion: 2,
+      checkedAssetCount: 1,
+      verifiedAssetCount: 0,
+      missingAssetCount: 1,
+      corruptAssetCount: 0,
+      orphanAssetCount: 0,
+      staleStagingCount: 0,
+      issues: [
+        {
+          code: "MISSING_ASSET",
+          severity: "error",
+          assetId: `asset-${shaA}`,
+          sha256: shaA,
+          relativeRef: `assets/sha256/aa/aa/${shaA}`,
+          message: "Referenced asset payload is missing from storage.",
+        },
+      ],
+      checkedAt: now,
+    })
+    expect(verifyReport.missingAssetCount).toBe(1)
+
+    // Reject path leaks in verify issues and IDs
+    expect(
+      StoreVerifyReportSchema.safeParse({
+        ...verifyReport,
+        issues: [
+          {
+            code: "MISSING_ASSET",
+            severity: "error",
+            message: "Missing file D:\\Projects\\secret\\core.sqlite",
+          },
+        ],
+      }).success,
+    ).toBe(false)
+
+    // IDEMPOTENCY_CONFLICT is supported in ApiErrorResponseSchema
+    expect(
+      ApiErrorResponseSchema.parse({
+        ok: false,
+        error: {
+          code: "IDEMPOTENCY_CONFLICT",
+          message: "Idempotency key reused with different canonical input.",
+          retryable: false,
+        },
+      }).error.code,
+    ).toBe("IDEMPOTENCY_CONFLICT")
   })
 })

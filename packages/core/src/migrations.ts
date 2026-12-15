@@ -1,0 +1,460 @@
+import { existsSync } from "node:fs"
+import { DatabaseSync } from "node:sqlite"
+import type {
+  AppliedMigration,
+  SqliteConfigSnapshot,
+} from "@medical-spatial/contracts"
+import { CoreStoreError } from "./errors.js"
+
+export const CURRENT_STORE_SCHEMA_VERSION = 2 as const
+export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
+
+export interface MigrationDefinition {
+  readonly version: number
+  readonly name: string
+  readonly sql: string
+}
+
+const V1_CORE_BASELINE_SQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  project_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  artifact_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  latest_revision INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS revisions (
+  artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  parent_revision INTEGER,
+  spatial_json TEXT,
+  payload_json TEXT NOT NULL,
+  provenance_json TEXT NOT NULL,
+  content_sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (artifact_id, revision),
+  FOREIGN KEY (artifact_id, parent_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+  asset_id TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL UNIQUE,
+  media_type TEXT NOT NULL,
+  byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS revision_assets (
+  artifact_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  asset_id TEXT NOT NULL REFERENCES assets(asset_id),
+  media_type TEXT NOT NULL,
+  PRIMARY KEY (artifact_id, revision, role, asset_id),
+  FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS source_edges (
+  artifact_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  source_artifact_id TEXT NOT NULL,
+  source_revision INTEGER NOT NULL,
+  relation TEXT NOT NULL DEFAULT 'derived-from',
+  PRIMARY KEY (artifact_id, revision, source_artifact_id, source_revision, relation),
+  FOREIGN KEY (artifact_id, revision) REFERENCES revisions(artifact_id, revision),
+  FOREIGN KEY (source_artifact_id, source_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+  operation_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  actor_id TEXT NOT NULL,
+  operation_name TEXT NOT NULL,
+  operation_version TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
+  artifact_id TEXT,
+  artifact_revision INTEGER,
+  result_json TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  UNIQUE (workspace_id, project_id, actor_id, operation_name, idempotency_key),
+  FOREIGN KEY (artifact_id, artifact_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  job_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  operation_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'validating', 'cancelling', 'succeeded', 'failed', 'cancelled')),
+  staging_op_id TEXT,
+  pinned_assets_json TEXT NOT NULL DEFAULT '[]',
+  input_json TEXT,
+  result_json TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_asset_pins (
+  job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+  asset_id TEXT NOT NULL REFERENCES assets(asset_id),
+  PRIMARY KEY (job_id, asset_id)
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+  draft_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+  base_revision INTEGER NOT NULL,
+  base_approved_revision INTEGER,
+  head_revision INTEGER NOT NULL,
+  author_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open', 'submitted', 'closed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (artifact_id, base_revision) REFERENCES revisions(artifact_id, revision),
+  FOREIGN KEY (artifact_id, head_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS review_requests (
+  review_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  draft_id TEXT NOT NULL REFERENCES drafts(draft_id),
+  artifact_id TEXT NOT NULL,
+  base_revision INTEGER NOT NULL,
+  base_approved_revision INTEGER,
+  candidate_revision INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  validation_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (artifact_id, candidate_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS review_events (
+  event_id TEXT PRIMARY KEY,
+  review_id TEXT NOT NULL REFERENCES review_requests(review_id),
+  actor_id TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('submitted', 'approved', 'rejected')),
+  reason TEXT,
+  validation_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT,
+  event_type TEXT NOT NULL,
+  operation_id TEXT,
+  artifact_id TEXT,
+  artifact_revision INTEGER,
+  actor_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approved_heads (
+  artifact_id TEXT PRIMARY KEY REFERENCES artifacts(artifact_id),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  approved_revision INTEGER NOT NULL,
+  review_id TEXT REFERENCES review_requests(review_id),
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL,
+  FOREIGN KEY (artifact_id, approved_revision) REFERENCES revisions(artifact_id, revision)
+);
+`
+
+const V2_BACKUP_PINS_AND_RESTORE_LINEAGE_SQL = `
+CREATE TABLE IF NOT EXISTS backup_pins (
+  pin_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  backup_id TEXT NOT NULL,
+  asset_id TEXT NOT NULL REFERENCES assets(asset_id),
+  created_at TEXT NOT NULL,
+  expires_at TEXT
+);
+
+ALTER TABLE assets ADD COLUMN verified_at TEXT;
+
+ALTER TABLE revisions ADD COLUMN restored_from_artifact_id TEXT;
+ALTER TABLE revisions ADD COLUMN restored_from_revision INTEGER;
+
+CREATE INDEX IF NOT EXISTS idx_backup_pins_asset ON backup_pins(asset_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_events_workspace_seq ON events(workspace_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_events_project_seq ON events(project_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, artifact_id, revision);
+`
+
+export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
+  {
+    version: 1,
+    name: "v1_core_baseline",
+    sql: V1_CORE_BASELINE_SQL,
+  },
+  {
+    version: 2,
+    name: "v2_backup_pins_and_restore_lineage",
+    sql: V2_BACKUP_PINS_AND_RESTORE_LINEAGE_SQL,
+  },
+]
+
+function mapSynchronousCode(value: number | undefined): string {
+  switch (value) {
+    case 0:
+      return "OFF"
+    case 1:
+      return "NORMAL"
+    case 2:
+      return "FULL"
+    case 3:
+      return "EXTRA"
+    default:
+      return "UNKNOWN"
+  }
+}
+
+export function assertExistingDbVersionSupported(
+  dbPath: string,
+  maxSupportedVersion: number = CURRENT_STORE_SCHEMA_VERSION,
+): void {
+  if (!existsSync(dbPath)) {
+    return
+  }
+
+  let probeDb: DatabaseSync | undefined
+  try {
+    probeDb = new DatabaseSync(dbPath, { readOnly: true })
+    const row = probeDb.prepare("PRAGMA user_version").get() as
+      | { user_version?: number }
+      | undefined
+    const userVersion = row?.user_version ?? 0
+    if (userVersion > maxSupportedVersion) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_SCHEMA_VERSION",
+        `Workspace database schema version ${userVersion} is newer than supported version ${maxSupportedVersion}.`,
+        {
+          retryable: false,
+          details: {
+            databaseSchemaVersion: userVersion,
+            supportedSchemaVersion: maxSupportedVersion,
+          },
+          suggestions: [
+            `Upgrade @medical-spatial/core to a release supporting workspace schema version ${userVersion}.`,
+            "Do not downgrade the SQLite file in place; restore from a compatible backup if needed.",
+          ],
+        },
+      )
+    }
+  } catch (err) {
+    if (err instanceof CoreStoreError) {
+      throw err
+    }
+    throw new CoreStoreError(
+      "CORRUPT_ASSET",
+      "Existing workspace SQLite database could not be opened or inspected.",
+      {
+        retryable: false,
+        cause: err,
+        suggestions: [
+          "Verify core.sqlite is a valid SQLite database and restore from backup if damaged.",
+        ],
+      },
+    )
+  } finally {
+    try {
+      probeDb?.close()
+    } catch {
+      // ignore close errors on probe handle
+    }
+  }
+}
+
+export function configureSqlitePragmas(db: DatabaseSync): SqliteConfigSnapshot {
+  db.exec("PRAGMA foreign_keys = ON;")
+  db.exec("PRAGMA journal_mode = WAL;")
+  db.exec("PRAGMA synchronous = FULL;")
+  db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`)
+
+  const versionRow = db
+    .prepare("SELECT sqlite_version() AS version")
+    .get() as { version?: string } | undefined
+  const fkRow = db.prepare("PRAGMA foreign_keys").get() as
+    | { foreign_keys?: number }
+    | undefined
+  const journalRow = db.prepare("PRAGMA journal_mode").get() as
+    | { journal_mode?: string }
+    | undefined
+  const syncRow = db.prepare("PRAGMA synchronous").get() as
+    | { synchronous?: number }
+    | undefined
+  const busyRow = db.prepare("PRAGMA busy_timeout").get() as
+    | { timeout?: number; busy_timeout?: number }
+    | undefined
+  const userVersionRow = db.prepare("PRAGMA user_version").get() as
+    | { user_version?: number }
+    | undefined
+
+  const foreignKeysEnabled = fkRow?.foreign_keys === 1
+  if (!foreignKeysEnabled) {
+    throw new CoreStoreError(
+      "INTERNAL_ERROR",
+      "SQLite foreign_keys enforcement could not be enabled.",
+    )
+  }
+
+  return {
+    driver: "node:sqlite",
+    sqliteVersion: versionRow?.version ?? "unknown",
+    schemaUserVersion: Math.max(1, userVersionRow?.user_version ?? 1),
+    foreignKeysEnabled,
+    journalMode: String(journalRow?.journal_mode ?? "unknown").toLowerCase(),
+    synchronousMode: mapSynchronousCode(syncRow?.synchronous),
+    busyTimeoutMs: busyRow?.timeout ?? busyRow?.busy_timeout ?? SQLITE_BUSY_TIMEOUT_MS,
+  }
+}
+
+export function runForwardMigrations(
+  db: DatabaseSync,
+  options?: {
+    targetVersion?: number
+    now?: () => string
+  },
+): {
+  currentVersion: number
+  appliedNow: AppliedMigration[]
+  allMigrations: AppliedMigration[]
+} {
+  const targetVersion = options?.targetVersion ?? CURRENT_STORE_SCHEMA_VERSION
+  if (
+    !Number.isInteger(targetVersion) ||
+    targetVersion < 1 ||
+    targetVersion > CURRENT_STORE_SCHEMA_VERSION
+  ) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      `Unsupported target migration version ${targetVersion}.`,
+      {
+        details: {
+          requestedVersion: targetVersion,
+          maxSupportedVersion: CURRENT_STORE_SCHEMA_VERSION,
+        },
+      },
+    )
+  }
+
+  const nowFn = options?.now ?? (() => new Date().toISOString())
+  const row = db.prepare("PRAGMA user_version").get() as
+    | { user_version?: number }
+    | undefined
+  let currentVersion = row?.user_version ?? 0
+
+  if (currentVersion > CURRENT_STORE_SCHEMA_VERSION) {
+    throw new CoreStoreError(
+      "UNSUPPORTED_SCHEMA_VERSION",
+      `Workspace database schema version ${currentVersion} is newer than supported version ${CURRENT_STORE_SCHEMA_VERSION}.`,
+      {
+        details: {
+          databaseSchemaVersion: currentVersion,
+          supportedSchemaVersion: CURRENT_STORE_SCHEMA_VERSION,
+        },
+        suggestions: [
+          `Upgrade @medical-spatial/core to support workspace schema version ${currentVersion}.`,
+        ],
+      },
+    )
+  }
+
+  const appliedNow: AppliedMigration[] = []
+
+  for (const migration of STORE_MIGRATIONS) {
+    if (migration.version <= currentVersion) continue
+    if (migration.version > targetVersion) break
+
+    const appliedAt = nowFn()
+    db.exec("BEGIN IMMEDIATE;")
+    try {
+      db.exec(migration.sql)
+      db.prepare(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+      ).run(migration.version, migration.name, appliedAt)
+      db.exec(`PRAGMA user_version = ${migration.version};`)
+      db.exec("COMMIT;")
+      currentVersion = migration.version
+      appliedNow.push({
+        version: migration.version,
+        name: migration.name,
+        appliedAt,
+      })
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error after failed statement
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        `Workspace schema migration v${migration.version} (${migration.name}) failed.`,
+        {
+          cause: err,
+          details: {
+            migrationVersion: migration.version,
+            migrationName: migration.name,
+          },
+        },
+      )
+    }
+  }
+
+  const allRows = db
+    .prepare(
+      "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
+    )
+    .all() as Array<{ version: number; name: string; applied_at: string }>
+
+  return {
+    currentVersion,
+    appliedNow,
+    allMigrations: allRows.map((item) => ({
+      version: item.version,
+      name: item.name,
+      appliedAt: item.applied_at,
+    })),
+  }
+}
