@@ -399,3 +399,44 @@ button:disabled {
 .ms-row-selected {
   background: rgba(54, 199, 134, 0.12);
 }
+
+/* M2 3-Plane MPR Host View */
+.ms-mpr-main-grid {
+  display: grid;
+  grid-template-columns: minmax(640px, 1.85fr) minmax(340px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1120px) {
+  .ms-mpr-main-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ms-mpr-viewer-target {
+  width: 100%;
+  min-height: 280px;
+}
+
+.ms-viewer-plane {
+  border: 1px solid #223045;
+  border-radius: 8px;
+}
+
+.ms-mpr-slice-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(160px, 1fr));
+  gap: 10px;
+  padding-top: 6px;
+}
+
+.ms-mpr-host input[type="color"] {
+  width: 30px;
+  height: 24px;
+  border: 1px solid #2b3c55;
+  border-radius: 4px;
+  background: #080d14;
+  padding: 1px;
+  cursor: pointer;
+}

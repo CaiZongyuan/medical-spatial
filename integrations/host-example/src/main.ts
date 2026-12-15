@@ -1,10 +1,16 @@
-import type { ArtifactRef } from "@medical-spatial/contracts"
+import type { ArtifactRef, Vec3 } from "@medical-spatial/contracts"
+import type { MprPlane, ViewerState } from "@medical-spatial/imaging"
 import "./styles.css"
 import {
   mountCoreHostView,
   type CoreHostViewHandle,
 } from "./core-view.js"
 import type { CoreHostConnectionConfig, CoreHostState } from "./core-client.js"
+import {
+  mountMprHostView,
+  type MprHostConnectionConfig,
+  type MprHostViewHandle,
+} from "./mpr-host-view.js"
 import {
   mountDemoViewport,
   type DemoViewportHandle,
@@ -13,6 +19,9 @@ import {
 } from "./viewport.js"
 
 const mountTarget = document.getElementById("viewport-mount-target")
+const modeMprBtn = document.getElementById(
+  "host-mode-mpr-btn",
+) as HTMLButtonElement | null
 const modeCoreBtn = document.getElementById(
   "host-mode-core-btn",
 ) as HTMLButtonElement | null
@@ -55,6 +64,9 @@ function parseLandmarkParam(
 const params = new URLSearchParams(window.location.search)
 const rawMode = params.get("mode")
 const isCoreModeInitial = rawMode === "core"
+const isMprModeInitial = rawMode === "mpr"
+const mprSourceParam = params.get("source") === "synthetic" ? "synthetic" : "core"
+const mprHydrateParam = params.get("hydrateMpr") !== "false"
 
 const serverUrl =
   params.get("baseUrl") ??
@@ -78,6 +90,11 @@ const initialCoreConfig: Partial<CoreHostConnectionConfig> = {
   landmarkVoxel: parseLandmarkParam(params.get("landmark")) ?? [124, 167, 87],
 }
 
+const initialMprConfig: Partial<MprHostConnectionConfig> = {
+  ...initialCoreConfig,
+  hydrateMpr: mprHydrateParam,
+}
+
 // Scrub sensitive credential query parameters from browser history/URL bar after reading on boot
 if (params.has("sessionToken") || params.has("token")) {
   const cleanParams = new URLSearchParams(params)
@@ -88,23 +105,41 @@ if (params.has("sessionToken") || params.has("token")) {
   window.history.replaceState(null, "", cleanUrl)
 }
 
-let activeViewKind: "core" | "m0" = isCoreModeInitial ? "core" : "m0"
+let activeViewKind: "mpr" | "core" | "m0" = isMprModeInitial
+  ? "mpr"
+  : isCoreModeInitial
+    ? "core"
+    : "m0"
 let m0Handle: DemoViewportHandle | null = null
 let coreHandle: CoreHostViewHandle | null = null
+let mprHandle: MprHostViewHandle | null = null
 let lastReleasedTelemetry: ReturnType<DemoViewportHandle["getTelemetry"]> | null =
   null
 
 function updateHostMeta(
   m0State?: DemoViewportState,
   coreState?: CoreHostState,
+  mprState?: ViewerState | null,
 ): void {
   if (!mountTarget || !stateLabel || !childCountEl) return
   childCountEl.textContent = String(mountTarget.children.length)
 
+  if (modeMprBtn) modeMprBtn.disabled = activeViewKind === "mpr" && Boolean(mprHandle)
   if (modeCoreBtn) modeCoreBtn.disabled = activeViewKind === "core" && Boolean(coreHandle)
   if (modeM0Btn) modeM0Btn.disabled = activeViewKind === "m0" && Boolean(m0Handle)
 
-  if (activeViewKind === "core") {
+  if (activeViewKind === "mpr") {
+    const st = mprState !== undefined ? mprState : (mprHandle?.getState() ?? null)
+    if (!mprHandle || st?.disposed) {
+      stateLabel.textContent = "unmounted (mpr released)"
+    } else if (st) {
+      stateLabel.textContent = `mpr-host (stage=${st.stage}, interactive=${st.interactive}, volumes=${st.telemetry.cachedVolumeCount}, z=${st.planes.axial.sliceIndex})`
+    } else {
+      stateLabel.textContent = "mpr-host (idle)"
+    }
+    if (mountBtn) mountBtn.disabled = Boolean(mprHandle)
+    if (unmountBtn) unmountBtn.disabled = !mprHandle
+  } else if (activeViewKind === "core") {
     if (!coreHandle || coreState?.disposed) {
       stateLabel.textContent = "unmounted (core released)"
     } else {
@@ -132,28 +167,34 @@ function doUnmount(): void {
     m0Handle = null
     current.unmount()
     lastReleasedTelemetry = current.getTelemetry()
-    updateHostMeta(current.getState(), undefined)
+    updateHostMeta(current.getState(), undefined, undefined)
   }
   if (coreHandle) {
     const current = coreHandle
     coreHandle = null
     current.unmount()
-    updateHostMeta(undefined, current.getState())
+    updateHostMeta(undefined, current.getState(), undefined)
+  }
+  if (mprHandle) {
+    const current = mprHandle
+    mprHandle = null
+    current.unmount()
+    updateHostMeta(undefined, undefined, current.getState())
   }
 }
 
 function doMountM0(mode: HostDataMode = initialM0Mode): void {
   if (!mountTarget) return
-  if (coreHandle) doUnmount()
+  if (coreHandle || mprHandle) doUnmount()
   if (m0Handle) return
   activeViewKind = "m0"
   lastReleasedTelemetry = null
   m0Handle = mountDemoViewport(mountTarget, {
     serverUrl,
     dataMode: mode,
-    onStateChange: (next) => updateHostMeta(next, undefined),
+    onStateChange: (next) => updateHostMeta(next, undefined, undefined),
   })
-  updateHostMeta(m0Handle.getState(), undefined)
+  updateHostMeta(m0Handle.getState(), undefined, undefined)
 }
 
 function doMountCore(
@@ -161,7 +202,7 @@ function doMountCore(
   autoConnect = true,
 ): void {
   if (!mountTarget) return
-  if (m0Handle) doUnmount()
+  if (m0Handle || mprHandle) doUnmount()
   if (coreHandle) return
   activeViewKind = "core"
   const mergedCfg: Partial<CoreHostConnectionConfig> = {
@@ -173,12 +214,39 @@ function doMountCore(
     autoConnect:
       autoConnect &&
       Boolean(mergedCfg.baseUrl && mergedCfg.workspaceId && mergedCfg.projectId),
-    onStateChange: (next) => updateHostMeta(undefined, next),
+    onStateChange: (next) => updateHostMeta(undefined, next, undefined),
   })
-  updateHostMeta(undefined, coreHandle.getState())
+  updateHostMeta(undefined, coreHandle.getState(), undefined)
+}
+
+function doMountMpr(
+  cfgOverride?: Partial<MprHostConnectionConfig>,
+  sourceMode: "core" | "synthetic" = mprSourceParam,
+  autoOpen = true,
+): void {
+  if (!mountTarget) return
+  if (m0Handle || coreHandle) doUnmount()
+  if (mprHandle) return
+  activeViewKind = "mpr"
+  const mergedCfg: Partial<MprHostConnectionConfig> = {
+    ...initialMprConfig,
+    ...cfgOverride,
+  }
+  mprHandle = mountMprHostView(mountTarget, {
+    initialConfig: mergedCfg,
+    sourceMode,
+    autoOpen,
+    onStateChange: (next) => updateHostMeta(undefined, undefined, next),
+  })
+  updateHostMeta(undefined, undefined, mprHandle.getState())
 }
 
 function doReopen(): void {
+  if (activeViewKind === "mpr") {
+    doUnmount()
+    doMountMpr(initialMprConfig, mprSourceParam, true)
+    return
+  }
   if (activeViewKind === "core") {
     const prevState = coreHandle?.getState()
     doUnmount()
@@ -201,10 +269,14 @@ function doReopen(): void {
   doMountM0(initialM0Mode)
 }
 
+modeMprBtn?.addEventListener("click", () =>
+  doMountMpr(undefined, "synthetic", true),
+)
 modeCoreBtn?.addEventListener("click", () => doMountCore(undefined, false))
 modeM0Btn?.addEventListener("click", () => doMountM0(initialM0Mode))
 mountBtn?.addEventListener("click", () => {
-  if (activeViewKind === "core") doMountCore()
+  if (activeViewKind === "mpr") doMountMpr(undefined, mprSourceParam, true)
+  else if (activeViewKind === "core") doMountCore()
   else doMountM0(initialM0Mode)
 })
 unmountBtn?.addEventListener("click", doUnmount)
@@ -296,7 +368,57 @@ reopenBtn?.addEventListener("click", doReopen)
   unmount: () => doUnmount(),
 }
 
-if (isCoreModeInitial) {
+// Expose deterministic M2 3-Plane MPR Native Host handle for Chromium E2E & M2 Ship
+;(window as unknown as Record<string, unknown>).__MS_HOST_MPR__ = {
+  getState: () => mprHandle?.getState() ?? null,
+  getFirstFrameEvents: () => mprHandle?.getFirstFrameEvents() ?? [],
+  getMprReadyEvents: () => mprHandle?.getMprReadyEvents() ?? [],
+  probePlaneLandmarks: () => mprHandle?.probePlaneLandmarks() ?? null,
+  getDataIntegrityDigest: () => mprHandle?.getDataIntegrityDigest() ?? null,
+  openCore: (cfg?: Partial<MprHostConnectionConfig>) =>
+    mprHandle?.openCore(cfg) ?? null,
+  openSynthetic: (opts?: {
+    sliceDelayMs?: number
+    hydrateMpr?: boolean
+    initialCrosshairVoxel?: [number, number, number]
+  }) => mprHandle?.openSynthetic(opts) ?? null,
+  whenMprReady: () => mprHandle?.whenMprReady() ?? null,
+  setCrosshair: (lps: Vec3) => mprHandle?.getViewer()?.setCrosshair(lps),
+  setCrosshairVoxel: (xyz: [number, number, number]) =>
+    mprHandle?.getViewer()?.setCrosshairVoxel(xyz),
+  setSlice: (plane: MprPlane, index: number) =>
+    mprHandle?.getViewer()?.setSlice(plane, index) ?? null,
+  setWindowLevel: (w: number, l: number) =>
+    mprHandle?.getViewer()?.setWindowLevel(w, l),
+  setWindowPreset: (presetId: string) =>
+    mprHandle?.getViewer()?.setWindowPreset(presetId),
+  setZoom: (factor: number, plane?: MprPlane) =>
+    mprHandle?.getViewer()?.setZoom(factor, plane),
+  setPan: (dx: number, dy: number, plane?: MprPlane) =>
+    mprHandle?.getViewer()?.setPan(dx, dy, plane),
+  resetView: (plane?: MprPlane) => mprHandle?.getViewer()?.resetView(plane),
+  setLayout: (layout: "axial" | "mpr-3plane") =>
+    mprHandle?.getViewer()?.setLayout(layout),
+  setSegmentVisibility: (segId: string, visible: boolean) =>
+    mprHandle?.getViewer()?.setSegmentVisibility(segId, visible),
+  setSegmentColor: (segId: string, rgb: [number, number, number]) =>
+    mprHandle?.getViewer()?.setSegmentColor(segId, rgb),
+  setSegmentOpacity: (segId: string, opacity: number) =>
+    mprHandle?.getViewer()?.setSegmentOpacity(segId, opacity),
+  setSelectedSegment: (segId: string | null) =>
+    mprHandle?.getViewer()?.setSelectedSegment(segId),
+  abortHostSignal: () => mprHandle?.abortHostSignal(),
+  mountMpr: (
+    cfg?: Partial<MprHostConnectionConfig>,
+    sourceMode: "core" | "synthetic" = "core",
+    autoOpen = true,
+  ) => doMountMpr(cfg, sourceMode, autoOpen),
+  unmount: () => doUnmount(),
+}
+
+if (isMprModeInitial) {
+  doMountMpr(initialMprConfig, mprSourceParam, true)
+} else if (isCoreModeInitial) {
   doMountCore(initialCoreConfig, true)
 } else {
   doMountM0(initialM0Mode)
