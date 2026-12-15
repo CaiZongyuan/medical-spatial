@@ -486,6 +486,15 @@ export class WorkspaceRegistry {
       )
     }
 
+    if (!isWorkspaceAllowed(input.principal, existing.workspaceId)) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${input.principal.actorId}" is not authorized for workspace "${existing.workspaceId}".`,
+        { details: { workspaceId: existing.workspaceId, leaseId: input.leaseId } },
+      )
+    }
+
     const isAdmin = hasPermission(
       input.principal,
       SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
@@ -530,6 +539,17 @@ export class WorkspaceRegistry {
 
   listHostLeases(principal: AuthPrincipal): HostLease[] {
     this.assertOpen()
+    const canListHosts =
+      hasPermission(principal, SERVICE_PERMISSIONS.HOSTS_MANAGE) ||
+      hasPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ) ||
+      hasPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)
+    if (!canListHosts) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" lacks hosts.manage, workspace.read, or workspace.admin permission.`,
+      )
+    }
     const results: HostLease[] = []
     for (const lease of this.hostLeases.values()) {
       if (isWorkspaceAllowed(principal, lease.workspaceId)) {

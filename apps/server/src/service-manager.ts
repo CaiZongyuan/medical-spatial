@@ -262,10 +262,17 @@ export async function ensureWorkspaceService(
     throw err
   }
 
-  const [discovery] = workspaceRegistry.publishDiscoveries({
-    host,
-    port: bound.port,
-  })
+  let discovery: ServiceDiscoveryRecord
+  try {
+    ;[discovery] = workspaceRegistry.publishDiscoveries({
+      host,
+      port: bound.port,
+    })
+  } catch (err) {
+    await bound.closeHttp()
+    await runtime.close()
+    throw err
+  }
 
   stopImpl = async () => {
     if (stopping) return
@@ -372,10 +379,17 @@ export async function startMultiWorkspaceService(
     throw err
   }
 
-  const discoveries = workspaceRegistry.publishDiscoveries({
-    host,
-    port: bound.port,
-  })
+  let discoveries: ServiceDiscoveryRecord[]
+  try {
+    discoveries = workspaceRegistry.publishDiscoveries({
+      host,
+      port: bound.port,
+    })
+  } catch (err) {
+    await bound.closeHttp()
+    await runtime.close()
+    throw err
+  }
 
   stopImpl = async () => {
     if (stopping) return

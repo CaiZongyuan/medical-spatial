@@ -33,6 +33,7 @@ import {
   isAllowedLoopbackOrigin,
   isProjectAllowed,
   isValidLoopbackHostHeader,
+  isWorkspaceAllowed,
 } from "./auth.js"
 import { buildHealthResponse } from "./health.js"
 import {
@@ -401,6 +402,18 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     try {
       const principal = authenticate(c, authManager)
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)
+
+      const unauthorizedWorkspace = workspaceRegistry
+        .listWorkspaceIds()
+        .find((wsId) => !isWorkspaceAllowed(principal, wsId))
+      if (unauthorizedWorkspace) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for all hosted workspaces required to shut down this shared Core service.`,
+          { details: { workspaceId: unauthorizedWorkspace } },
+        )
+      }
 
       if (options.onShutdownRequested) {
         setTimeout(() => {

@@ -27,6 +27,7 @@ import {
 import {
   CoreStoreError,
   assetDiskPath,
+  defaultIsPidAlive,
   readWorkspaceDiscovery,
   readWorkspaceLock,
   sha256Bytes,
@@ -119,10 +120,11 @@ function spawnHostProcess(config: Record<string, unknown>): SpawnedHostHandle {
     stderrBuf += String(chunk)
   })
 
-  const exitPromise = new Promise<number>((res) => {
-    child.once("exit", (code) => res(code ?? -1))
+  const closePromise = new Promise<number>((res) => {
+    child.once("close", (code) => res(code ?? -1))
   })
 
+  let reportedPid: number | null = null
   const firstLine = new Promise<Record<string, unknown>>((resolveLine, rejectLine) => {
     let stdoutBuf = ""
     let resolved = false
@@ -133,7 +135,11 @@ function spawnHostProcess(config: Record<string, unknown>): SpawnedHostHandle {
         resolved = true
         const line = stdoutBuf.slice(0, nl).trim()
         try {
-          resolveLine(JSON.parse(line) as Record<string, unknown>)
+          const parsed = JSON.parse(line) as Record<string, unknown>
+          if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid)) {
+            reportedPid = parsed.pid
+          }
+          resolveLine(parsed)
         } catch (err) {
           rejectLine(
             new Error(`Failed to parse child JSON line "${line}": ${String(err)}`),
@@ -147,7 +153,7 @@ function spawnHostProcess(config: Record<string, unknown>): SpawnedHostHandle {
         rejectLine(err)
       }
     })
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       if (!resolved) {
         resolved = true
         rejectLine(
@@ -159,30 +165,51 @@ function spawnHostProcess(config: Record<string, unknown>): SpawnedHostHandle {
     })
   })
 
+  const killProcessPid = (pid: number | null | undefined): void => {
+    if (!pid || !Number.isInteger(pid) || pid <= 0) return
+    try {
+      process.kill(pid, "SIGKILL")
+    } catch {
+      // already dead
+    }
+  }
+
   return {
     child,
     firstLine,
-    waitExit: () => exitPromise,
+    waitExit: () => closePromise,
     stopGracefully: async () => {
-      if (child.exitCode !== null) return
-      try {
-        child.stdin?.end()
-      } catch {
-        // ignore
-      }
-      await Promise.race([
-        exitPromise,
-        new Promise<void>((res) => setTimeout(res, 4000)),
-      ])
       if (child.exitCode === null) {
-        child.kill("SIGKILL")
-        await exitPromise
+        try {
+          child.stdin?.end()
+        } catch {
+          // ignore
+        }
+        await Promise.race([
+          closePromise,
+          new Promise<void>((res) => setTimeout(res, 4000)),
+        ])
+        if (child.exitCode === null) {
+          killProcessPid(reportedPid)
+          child.kill("SIGKILL")
+          await closePromise
+        }
+      }
+      if (reportedPid && defaultIsPidAlive(reportedPid)) {
+        killProcessPid(reportedPid)
+        await waitForCondition(() => !defaultIsPidAlive(reportedPid!), 3000)
       }
     },
     killHard: async () => {
-      if (child.exitCode !== null) return
-      child.kill("SIGKILL")
-      await exitPromise
+      // tsx spawns a grandchild Node process on Linux; kill BOTH reportedPid and wrapper child!
+      killProcessPid(reportedPid)
+      if (child.exitCode === null) {
+        child.kill("SIGKILL")
+        await closePromise
+      }
+      if (reportedPid) {
+        await waitForCondition(() => !defaultIsPidAlive(reportedPid!), 3000)
+      }
     },
   }
 }
@@ -1224,7 +1251,115 @@ describe("@medical-spatial/server MS-09 shared service lifecycle, recovery & aut
       ApiErrorResponseSchema.parse(await afterRevoke.json()).error.code,
     ).toBe("UNAUTHORIZED")
 
-    // 6. Stop cleanly releases locks on BOTH workspaces
+    // 6. Cross-workspace disconnectHost & admin/shutdown authorization, plus GET /v1/hosts permission check
+    const adminAlphaOnly = service.authManager.issueCredential({
+      principal: {
+        actorId: "admin-alpha-only",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-alpha"],
+        allowedProjects: ["proj-alpha"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+          SERVICE_PERMISSIONS.HOSTS_MANAGE,
+        ],
+      },
+    })
+    const adminBetaOnly = service.authManager.issueCredential({
+      principal: {
+        actorId: "admin-beta-only",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-beta"],
+        allowedProjects: ["proj-beta"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+          SERVICE_PERMISSIONS.HOSTS_MANAGE,
+        ],
+      },
+    })
+    const zeroPermPrincipal = service.authManager.issueCredential({
+      principal: {
+        actorId: "actor-zero-perms",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-alpha"],
+        allowedProjects: ["proj-alpha"],
+        permissions: [],
+      },
+    })
+
+    // Zero-permission principal MUST receive 403 PERMISSION_DENIED on GET /v1/hosts
+    const zeroPermHostsRes = await fetch(`${service.baseUrl}/v1/hosts`, {
+      headers: { Authorization: `Bearer ${zeroPermPrincipal.token}` },
+    })
+    expect(zeroPermHostsRes.status).toBe(403)
+    expect(
+      ApiErrorResponseSchema.parse(await zeroPermHostsRes.json()).error.code,
+    ).toBe("PERMISSION_DENIED")
+
+    // Connect a host lease on ws-alpha
+    const alphaLeaseRes = await fetch(`${service.baseUrl}/v1/hosts/connect`, {
+      method: "POST",
+      headers: hAlpha,
+      body: JSON.stringify({ hostName: "alpha-host", workspaceId: "ws-alpha" }),
+    })
+    expect(alphaLeaseRes.status).toBe(200)
+    const alphaLease = HostLeaseSchema.parse(
+      ((await alphaLeaseRes.json()) as { data: unknown }).data,
+    )
+
+    // Cross-workspace admin (authorized ONLY for ws-beta) MUST NOT disconnect ws-alpha's lease -> 403!
+    const crossAdminDisc = await fetch(`${service.baseUrl}/v1/hosts/disconnect`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminBetaOnly.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ leaseId: alphaLease.leaseId }),
+    })
+    expect(crossAdminDisc.status).toBe(403)
+    expect(
+      ApiErrorResponseSchema.parse(await crossAdminDisc.json()).error.code,
+    ).toBe("PERMISSION_DENIED")
+    expect(service.workspaceRegistry.getActiveLeaseCount()).toBe(1)
+
+    // Single-workspace admin (ws-alpha ONLY) MUST NOT shut down a shared service hosting ws-alpha + ws-beta -> 403!
+    const singleWsAdminShutdown = await fetch(
+      `${service.baseUrl}/v1/admin/shutdown`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminAlphaOnly.token}` },
+      },
+    )
+    expect(singleWsAdminShutdown.status).toBe(403)
+    expect(
+      ApiErrorResponseSchema.parse(await singleWsAdminShutdown.json()).error.code,
+    ).toBe("PERMISSION_DENIED")
+
+    // Full multi-workspace admin (authorized for BOTH ws-alpha & ws-beta) CAN shut down cleanly
+    const fullAdmin = service.authManager.issueCredential({
+      principal: {
+        actorId: "admin-all-ws",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-alpha", "ws-beta"],
+        allowedProjects: ["proj-alpha", "proj-beta"],
+        permissions: [SERVICE_PERMISSIONS.WORKSPACE_ADMIN],
+      },
+    })
+    const fullAdminShutdown = await fetch(
+      `${service.baseUrl}/v1/admin/shutdown`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${fullAdmin.token}` },
+      },
+    )
+    expect(fullAdminShutdown.status).toBe(200)
+
+    await waitForCondition(
+      () =>
+        readWorkspaceLock(wsAlphaDir) === null &&
+        readWorkspaceLock(wsBetaDir) === null,
+    )
     await service.stop()
     expect(readWorkspaceLock(wsAlphaDir)).toBeNull()
     expect(readWorkspaceLock(wsBetaDir)).toBeNull()

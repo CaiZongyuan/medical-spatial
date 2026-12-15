@@ -186,6 +186,29 @@ export function canonicalizeWorkspaceDir(
   return { canonicalDir, canonicalKey, workspacePathHash }
 }
 
+export function parseLinuxProcStatState(statText: string): string | null {
+  const closeIdx = statText.lastIndexOf(")")
+  if (closeIdx === -1) return null
+  const afterComm = statText.slice(closeIdx + 1).trimStart()
+  return afterComm.length > 0 ? afterComm[0] : null
+}
+
+function isLinuxProcessDeadOrZombie(pid: number): boolean {
+  try {
+    const statText = readFileSync(`/proc/${pid}/stat`, "utf8")
+    const state = parseLinuxProcStatState(statText)
+    return state === "Z" || state === "X" || state === "x"
+  } catch (err) {
+    if (
+      isErrnoException(err) &&
+      (err.code === "ENOENT" || err.code === "ESRCH")
+    ) {
+      return true
+    }
+    return false
+  }
+}
+
 export function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false
@@ -195,13 +218,15 @@ export function defaultIsPidAlive(pid: number): boolean {
   }
   try {
     process.kill(pid, 0)
-    return true
   } catch (err) {
-    if (isErrnoException(err) && err.code === "EPERM") {
-      return true
+    if (!isErrnoException(err) || err.code !== "EPERM") {
+      return false
     }
+  }
+  if (process.platform === "linux" && isLinuxProcessDeadOrZombie(pid)) {
     return false
   }
+  return true
 }
 
 export function formatLoopbackBaseUrl(host: LoopbackHost, port: number): string {
@@ -274,11 +299,32 @@ function writeExclusiveJson(filePath: string, payload: unknown): void {
   }
 }
 
+const SYNC_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSync(ms: number): void {
+  Atomics.wait(SYNC_SLEEP_ARRAY, 0, 0, ms)
+}
+
 function writeAtomicJson(filePath: string, payload: unknown): void {
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
   try {
     writeExclusiveJson(tmpPath, payload)
-    renameSync(tmpPath, filePath)
+    const maxAttempts = process.platform === "win32" ? 5 : 1
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        renameSync(tmpPath, filePath)
+        return
+      } catch (err) {
+        const isTransientWin32 =
+          process.platform === "win32" &&
+          isErrnoException(err) &&
+          (err.code === "EPERM" || err.code === "EACCES")
+        if (!isTransientWin32 || attempt === maxAttempts) {
+          throw err
+        }
+        sleepSync(attempt * 15)
+      }
+    }
   } catch (err) {
     try {
       unlinkSync(tmpPath)
@@ -289,31 +335,80 @@ function writeAtomicJson(filePath: string, payload: unknown): void {
   }
 }
 
-function safeParseLockFile(filePath: string): WorkspaceLockFileRecord | null {
-  if (!existsSync(filePath)) return null
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<
-      string,
-      unknown
-    >
-    if (
-      !raw ||
-      typeof raw !== "object" ||
-      raw.schemaVersion !== SCHEMA_VERSION ||
-      typeof raw.protocolVersion !== "number" ||
-      !Number.isInteger(raw.protocolVersion) ||
-      typeof raw.serviceId !== "string" ||
-      raw.serviceId.length === 0 ||
-      typeof raw.pid !== "number" ||
-      !Number.isInteger(raw.pid) ||
-      raw.pid < 1
-    ) {
-      return null
+type LockFileInspection =
+  | { kind: "missing" }
+  | { kind: "valid"; record: WorkspaceLockFileRecord }
+  | {
+      kind: "unsupported_schema"
+      schemaVersion: unknown
+      pid: number | null
+      serviceId: string | null
+      protocolVersion: number | null
+      workspaceId: string | null
     }
-    const mode = ServiceModeSchema.safeParse(raw.mode)
-    const host = LoopbackHostSchema.safeParse(raw.host ?? "127.0.0.1")
-    if (!mode.success || !host.success) return null
+  | { kind: "corrupt" }
+
+function extractPositivePid(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1
+    ? value
+    : null
+}
+
+function inspectLockFile(filePath: string): LockFileInspection {
+  if (!existsSync(filePath)) return { kind: "missing" }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(filePath, "utf8"))
+  } catch {
+    return { kind: "corrupt" }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { kind: "corrupt" }
+  }
+  const raw = parsed as Record<string, unknown>
+
+  if (
+    "schemaVersion" in raw &&
+    raw.schemaVersion !== SCHEMA_VERSION
+  ) {
     return {
+      kind: "unsupported_schema",
+      schemaVersion: raw.schemaVersion,
+      pid: extractPositivePid(raw.pid),
+      serviceId:
+        typeof raw.serviceId === "string" && raw.serviceId.length > 0
+          ? raw.serviceId
+          : null,
+      protocolVersion:
+        typeof raw.protocolVersion === "number" &&
+        Number.isInteger(raw.protocolVersion)
+          ? raw.protocolVersion
+          : null,
+      workspaceId:
+        typeof raw.workspaceId === "string" && raw.workspaceId.length > 0
+          ? raw.workspaceId
+          : null,
+    }
+  }
+
+  if (
+    raw.schemaVersion !== SCHEMA_VERSION ||
+    typeof raw.protocolVersion !== "number" ||
+    !Number.isInteger(raw.protocolVersion) ||
+    typeof raw.serviceId !== "string" ||
+    raw.serviceId.length === 0 ||
+    typeof raw.pid !== "number" ||
+    !Number.isInteger(raw.pid) ||
+    raw.pid < 1
+  ) {
+    return { kind: "corrupt" }
+  }
+  const mode = ServiceModeSchema.safeParse(raw.mode)
+  const host = LoopbackHostSchema.safeParse(raw.host ?? "127.0.0.1")
+  if (!mode.success || !host.success) return { kind: "corrupt" }
+  return {
+    kind: "valid",
+    record: {
       schemaVersion: SCHEMA_VERSION,
       protocolVersion: raw.protocolVersion,
       serviceId: raw.serviceId,
@@ -337,7 +432,23 @@ function safeParseLockFile(filePath: string): WorkspaceLockFileRecord | null {
         typeof raw.heartbeatAt === "string"
           ? raw.heartbeatAt
           : new Date().toISOString(),
-    }
+    },
+  }
+}
+
+function safeParseLockFile(filePath: string): WorkspaceLockFileRecord | null {
+  const inspected = inspectLockFile(filePath)
+  return inspected.kind === "valid" ? inspected.record : null
+}
+
+function readAnyDiscoveryPid(filePath: string): number | null {
+  if (!existsSync(filePath)) return null
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<
+      string,
+      unknown
+    >
+    return raw && typeof raw === "object" ? extractPositivePid(raw.pid) : null
   } catch {
     return null
   }
@@ -858,21 +969,28 @@ export async function acquireOrDiscoverWorkspaceLock(
       }
     }
 
-    // Lock already exists -> inspect holder
-    const existingLock = safeParseLockFile(lockPath)
-    if (!existingLock) {
-      // File may be mid-rename or deleted right as we read it, or corrupt/empty.
+    // Lock already exists -> inspect holder carefully (never steal unknown/future schemaVersion locks!)
+    let inspected = inspectLockFile(lockPath)
+    if (inspected.kind === "missing") {
+      continue
+    }
+    if (inspected.kind === "corrupt") {
+      // File may be mid-rename or deleted right as we read it; re-read once before classifying.
       await sleep(pollIntervalMs)
-      const secondRead = safeParseLockFile(lockPath)
-      if (!secondRead) {
-        if (!existsSync(lockPath)) {
-          continue
-        }
-        // Corrupt unparseable lock file -> reclaim atomically via reclaim.lock
-        const reclaimed = tryAtomicReclaimCorruptLock({
+      inspected = inspectLockFile(lockPath)
+      if (inspected.kind === "missing") {
+        continue
+      }
+    }
+
+    if (inspected.kind === "unsupported_schema") {
+      // Unknown/future schemaVersion: NEVER steal a live (or unverified-dead) writer lock!
+      if (inspected.pid !== null && !isPidAlive(inspected.pid)) {
+        const reclaimed = tryAtomicReclaimDeadUnsupportedSchemaLock({
           reclaimPath,
           lockPath,
           discoveryPath,
+          expectedDeadPid: inspected.pid,
           startingLock,
           isPidAlive,
           nowFn,
@@ -897,19 +1015,92 @@ export async function acquireOrDiscoverWorkspaceLock(
             canonicalDir,
             canonicalKey,
             staleLockReclaimed: true,
-            previousOwnerPid: null,
-            previousServiceId: null,
+            previousOwnerPid: inspected.pid,
+            previousServiceId: inspected.serviceId,
           }
         }
         await sleep(pollIntervalMs)
         continue
       }
+
+      throw new CoreStoreError(
+        "SERVICE_PROTOCOL_INCOMPATIBLE",
+        `Workspace lock uses unsupported schemaVersion ${String(inspected.schemaVersion)} (expected ${SCHEMA_VERSION}). Existing writer lock was left untouched.`,
+        {
+          retryable: false,
+          details: {
+            existingSchemaVersion: inspected.schemaVersion,
+            expectedSchemaVersion: SCHEMA_VERSION,
+            pid: inspected.pid,
+            serviceId: inspected.serviceId,
+            workspaceId: inspected.workspaceId,
+            existingProtocolVersion: inspected.protocolVersion,
+          },
+          suggestions: [
+            `Upgrade this client/CLI to match the newer Core service schemaVersion ${String(inspected.schemaVersion)}, or shut down the existing Core service cleanly before reopening with schemaVersion ${SCHEMA_VERSION}.`,
+            "Do not delete writer.lock while the existing service process is active.",
+          ],
+        },
+      )
     }
 
-    const holder = safeParseLockFile(lockPath)
-    if (!holder) {
+    if (inspected.kind === "corrupt") {
+      // Before reclaiming a corrupt lock, verify discovery.json does NOT reference a live process!
+      const discoveryPid = readAnyDiscoveryPid(discoveryPath)
+      if (discoveryPid !== null && isPidAlive(discoveryPid)) {
+        throw new CoreStoreError(
+          "SERVICE_UNREACHABLE",
+          `Workspace lock file is unreadable, but discovery.json references live process PID ${discoveryPid}. Existing lock and discovery files were preserved.`,
+          {
+            retryable: true,
+            details: {
+              pid: discoveryPid,
+              reason: "CORRUPT_LOCK_WITH_LIVE_DISCOVERY",
+            },
+            suggestions: [
+              `Inspect live process PID ${discoveryPid} and stop it cleanly before retrying; do not steal a live service lock.`,
+            ],
+          },
+        )
+      }
+
+      const reclaimed = tryAtomicReclaimCorruptLock({
+        reclaimPath,
+        lockPath,
+        discoveryPath,
+        startingLock,
+        isPidAlive,
+        nowFn,
+      })
+      if (reclaimed) {
+        const handle = createLockHandle({
+          serviceId,
+          pid,
+          mode,
+          host,
+          protocolVersion,
+          canonicalDir,
+          canonicalKey,
+          lockPath,
+          discoveryPath,
+          startedAt: startingLock.startedAt,
+          nowFn,
+        })
+        return {
+          status: "acquired",
+          handle,
+          canonicalDir,
+          canonicalKey,
+          staleLockReclaimed: true,
+          previousOwnerPid: null,
+          previousServiceId: null,
+        }
+      }
+      await sleep(pollIntervalMs)
       continue
     }
+
+    const holder = inspected.record
 
     if (isPidAlive(holder.pid)) {
       const diag = await diagnoseLiveLockHolder({
@@ -1065,6 +1256,50 @@ function tryAtomicReclaimDeadLock(params: {
   }
 }
 
+function tryAtomicReclaimDeadUnsupportedSchemaLock(params: {
+  reclaimPath: string
+  lockPath: string
+  discoveryPath: string
+  expectedDeadPid: number
+  startingLock: WorkspaceLockFileRecord
+  isPidAlive: (pid: number) => boolean
+  nowFn: () => string
+}): boolean {
+  if (
+    !acquireReclaimMutex(
+      params.reclaimPath,
+      params.startingLock.pid,
+      params.isPidAlive,
+      params.nowFn,
+    )
+  ) {
+    return false
+  }
+
+  try {
+    const current = inspectLockFile(params.lockPath)
+    if (
+      current.kind !== "unsupported_schema" ||
+      current.pid !== params.expectedDeadPid ||
+      params.isPidAlive(current.pid)
+    ) {
+      return false
+    }
+    const discoveryPid = readAnyDiscoveryPid(params.discoveryPath)
+    if (discoveryPid !== null && params.isPidAlive(discoveryPid)) {
+      return false
+    }
+    tryUnlink(params.discoveryPath)
+    tryUnlink(params.lockPath)
+    writeExclusiveJson(params.lockPath, params.startingLock)
+    return true
+  } catch {
+    return false
+  } finally {
+    tryUnlink(params.reclaimPath)
+  }
+}
+
 function tryAtomicReclaimCorruptLock(params: {
   reclaimPath: string
   lockPath: string
@@ -1085,7 +1320,13 @@ function tryAtomicReclaimCorruptLock(params: {
   }
 
   try {
-    if (safeParseLockFile(params.lockPath) !== null) {
+    const current = inspectLockFile(params.lockPath)
+    if (current.kind !== "corrupt") {
+      return false
+    }
+    // Never unlink discovery.json or reclaim lock if discovery.json still references a live PID
+    const discoveryPid = readAnyDiscoveryPid(params.discoveryPath)
+    if (discoveryPid !== null && params.isPidAlive(discoveryPid)) {
       return false
     }
     tryUnlink(params.discoveryPath)

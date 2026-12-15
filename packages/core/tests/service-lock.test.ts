@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -25,6 +26,8 @@ import {
   WorkspaceStore,
   acquireOrDiscoverWorkspaceLock,
   canonicalizeWorkspaceDir,
+  defaultIsPidAlive,
+  parseLinuxProcStatState,
   readWorkspaceDiscovery,
   readWorkspaceLock,
 } from "../src/index.js"
@@ -379,9 +382,13 @@ describe("@medical-spatial/core service lock & canonical discovery (MS-09)", () 
       })
     })
 
-    // Hard kill Process 1 to leave a real stale dead-PID lock on disk
+    // Hard kill Process 1 and await full reap ('close') to leave a real stale dead-PID lock on disk
+    const closePromise = new Promise<void>((res) =>
+      crashedChild.once("close", () => res()),
+    )
     crashedChild.kill("SIGKILL")
-    await new Promise<void>((res) => crashedChild.once("exit", () => res()))
+    await closePromise
+    expect(defaultIsPidAlive(crashedPid)).toBe(false)
 
     expect(readWorkspaceLock(wsDir)?.pid).toBe(crashedPid)
 
@@ -457,4 +464,115 @@ describe("@medical-spatial/core service lock & canonical discovery (MS-09)", () 
     // Clean shutdown released the lock
     expect(readWorkspaceLock(wsDir)).toBeNull()
   }, 20_000)
+
+  it("preserves live future schemaVersion locks, protects live discovery on corrupt lock, and parses Linux /proc/<pid>/stat zombie states", async () => {
+    // 1. Linux /proc/<pid>/stat state parser handles spaces & parens in comm name
+    expect(parseLinuxProcStatState("3453 (node) Z 3440 3440 3440 0 -1")).toBe("Z")
+    expect(parseLinuxProcStatState("3453 (node (worker)) X 1 1 1 0 -1")).toBe("X")
+    expect(parseLinuxProcStatState("3453 (node) S 3440 3440 3440 0 -1")).toBe("S")
+    expect(parseLinuxProcStatState("malformed")).toBeNull()
+
+    // 2. Live lock with unknown/future schemaVersion: 2 MUST NOT be stolen!
+    const parent = makeTempDir("ms-future-schema-")
+    const wsFuture = join(parent, "ws-future")
+    const serviceDir = join(wsFuture, ".service")
+    mkdirSync(serviceDir, { recursive: true })
+
+    const futureLockText = JSON.stringify(
+      {
+        schemaVersion: 2,
+        protocolVersion: 2,
+        serviceId: "svc-future-live",
+        pid: 88001,
+        mode: "standalone",
+        host: "127.0.0.1",
+        port: 44101,
+        workspaceId: "ws-future",
+        state: "ready",
+      },
+      null,
+      2,
+    )
+    const futureDiscoveryText = JSON.stringify(
+      {
+        schemaVersion: 2,
+        protocolVersion: 2,
+        serviceId: "svc-future-live",
+        pid: 88001,
+        host: "127.0.0.1",
+        port: 44101,
+        workspaceId: "ws-future",
+      },
+      null,
+      2,
+    )
+    const lockPath = join(serviceDir, "writer.lock")
+    const discoveryPath = join(serviceDir, "discovery.json")
+    writeFileSync(lockPath, futureLockText, "utf8")
+    writeFileSync(discoveryPath, futureDiscoveryText, "utf8")
+
+    let futureErr: unknown
+    try {
+      await acquireOrDiscoverWorkspaceLock({
+        workspaceDir: wsFuture,
+        serviceId: "svc-v1-attempt",
+        pid: 88002,
+        isPidAlive: (pid) => pid === 88001 || pid === 88002,
+      })
+    } catch (err) {
+      futureErr = err
+    }
+    expect(futureErr).toBeInstanceOf(CoreStoreError)
+    const futureApi = (futureErr as CoreStoreError).toApiError()
+    expect(futureApi.code).toBe("SERVICE_PROTOCOL_INCOMPATIBLE")
+    expect(futureApi.retryable).toBe(false)
+    expect(futureApi.details?.existingSchemaVersion).toBe(2)
+    // BOTH writer.lock and discovery.json MUST remain byte-for-byte untouched!
+    expect(readFileSync(lockPath, "utf8")).toBe(futureLockText)
+    expect(readFileSync(discoveryPath, "utf8")).toBe(futureDiscoveryText)
+
+    // 3. Future schemaVersion: 2 lock WITHOUT a confirmable dead PID is also preserved untouched!
+    const noPidFutureLock = JSON.stringify({
+      schemaVersion: 2,
+      serviceId: "svc-future-nopid",
+    })
+    writeFileSync(lockPath, noPidFutureLock, "utf8")
+    await expect(
+      acquireOrDiscoverWorkspaceLock({
+        workspaceDir: wsFuture,
+        serviceId: "svc-v1-attempt",
+        pid: 88002,
+        isPidAlive: () => false,
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_PROTOCOL_INCOMPATIBLE" })
+    expect(readFileSync(lockPath, "utf8")).toBe(noPidFutureLock)
+
+    // 4. Corrupt writer.lock paired with a discovery.json referencing a LIVE PID MUST NOT unlink discovery.json!
+    writeFileSync(lockPath, "{not-valid-json", "utf8")
+    await expect(
+      acquireOrDiscoverWorkspaceLock({
+        workspaceDir: wsFuture,
+        serviceId: "svc-v1-attempt",
+        pid: 88002,
+        isPidAlive: (pid) => pid === 88001 || pid === 88002,
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_UNREACHABLE" })
+    expect(readFileSync(lockPath, "utf8")).toBe("{not-valid-json")
+    expect(readFileSync(discoveryPath, "utf8")).toBe(futureDiscoveryText)
+
+    // 5. Once future schemaVersion: 2 owner PID IS confirmed dead, atomic reclamation succeeds cleanly!
+    writeFileSync(lockPath, futureLockText, "utf8")
+    const reclaimed = await acquireOrDiscoverWorkspaceLock({
+      workspaceDir: wsFuture,
+      serviceId: "svc-v1-reclaim",
+      pid: 88003,
+      isPidAlive: (pid) => pid === 88003,
+    })
+    expect(reclaimed.status).toBe("acquired")
+    if (reclaimed.status === "acquired") {
+      expect(reclaimed.staleLockReclaimed).toBe(true)
+      expect(reclaimed.previousOwnerPid).toBe(88001)
+      reclaimed.handle.release()
+    }
+  })
 })
