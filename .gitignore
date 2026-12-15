@@ -1,0 +1,29 @@
+# Local tooling and reference checkouts
+/.agents/
+/.claude/
+/skills-lock.json
+/references/
+
+# Superseded standalone feedback sketch
+/docs/agent-feedback.html
+/docs/liver-atlas-case03.webp
+
+# Local environments and generated files
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# Local research workspaces and raw studies
+/research/
+/workspaces/
+*.sqlite*
+*.dcm
+*.nii
+*.nii.gz
