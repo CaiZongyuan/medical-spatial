@@ -30,6 +30,7 @@ import {
   JobStatusSchema,
   type OperationReceipt,
   OperationReceiptSchema,
+  type OperationReceiptStatus,
   type ProjectRecord,
   ProjectRecordSchema,
   type Provenance,
@@ -39,6 +40,8 @@ import {
   type RevisionRecord,
   RevisionRecordSchema,
   SCHEMA_VERSION,
+  type ServiceRecoverySummary,
+  ServiceRecoverySummarySchema,
   type SpatialReference,
   SpatialReferenceSchema,
   type SqliteConfigSnapshot,
@@ -1567,6 +1570,51 @@ export class WorkspaceStore {
     return this.rowToOperationReceipt(row, false)
   }
 
+  listOperationReceipts(filter?: {
+    projectId?: string
+    status?: OperationReceiptStatus
+  }): OperationReceipt[] {
+    this.assertOpen()
+    const clauses: string[] = ["workspace_id = ?"]
+    const params: string[] = [this.workspaceId]
+    if (filter?.projectId) {
+      clauses.push("project_id = ?")
+      params.push(filter.projectId)
+    }
+    if (filter?.status) {
+      clauses.push("status = ?")
+      params.push(filter.status)
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+                idempotency_key, input_hash, status, artifact_id, artifact_revision,
+                result_json, error_json, created_at, completed_at
+         FROM operations
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at ASC, operation_id ASC`,
+      )
+      .all(...params) as unknown as RawOperationRow[]
+
+    return rows.map((row) => this.rowToOperationReceipt(row, false))
+  }
+
+  getAssetProjectIds(assetId: string): string[] {
+    this.assertOpen()
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT r.project_id
+         FROM revision_assets ra
+         JOIN revisions r
+           ON r.artifact_id = ra.artifact_id
+          AND r.revision = ra.revision
+         WHERE ra.asset_id = ?
+         ORDER BY r.project_id ASC`,
+      )
+      .all(assetId) as Array<{ project_id: string }>
+    return rows.map((row) => row.project_id)
+  }
+
   getArtifact(artifactId: string): ArtifactRecord | null {
     this.assertOpen()
     const row = this.db
@@ -2461,6 +2509,69 @@ export class WorkspaceStore {
       staleStagingCount,
       issues,
       checkedAt,
+    })
+  }
+
+  verifyStartupRecovery(options?: {
+    staleLockReclaimed?: boolean
+    previousOwnerPid?: number | null
+    previousServiceId?: string | null
+  }): ServiceRecoverySummary {
+    this.assertOpen()
+    const report = this.verifyWorkspace()
+    const issues: StoreVerifyIssue[] = [...report.issues]
+    const succeededReceipts = this.listOperationReceipts({ status: "succeeded" })
+
+    const failedAssetIds = new Set<string>()
+    for (const issue of report.issues) {
+      if (issue.severity === "error" && issue.assetId) {
+        failedAssetIds.add(issue.assetId)
+      }
+    }
+
+    let verifiedReceiptCount = 0
+    let receiptErrors = 0
+    for (const receipt of succeededReceipts) {
+      if (!receipt.artifactRef) {
+        verifiedReceiptCount += 1
+        continue
+      }
+      const revision = this.getRevision(receipt.artifactRef)
+      if (!revision) {
+        receiptErrors += 1
+        issues.push({
+          code: "MISSING_ASSET",
+          severity: "error",
+          message: `Committed receipt ${receipt.operationId} references missing revision ${receipt.artifactRef.id}@${receipt.artifactRef.revision}.`,
+        })
+        continue
+      }
+      const hasCorruptAsset = revision.assets.some((a) =>
+        failedAssetIds.has(a.assetId),
+      )
+      if (hasCorruptAsset) {
+        receiptErrors += 1
+        continue
+      }
+      verifiedReceiptCount += 1
+    }
+
+    const ok = report.ok && receiptErrors === 0
+    return ServiceRecoverySummarySchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: this.workspaceId,
+      status: ok ? "ok" : "failed",
+      staleLockReclaimed: options?.staleLockReclaimed ?? false,
+      previousOwnerPid: options?.previousOwnerPid ?? null,
+      previousServiceId: options?.previousServiceId ?? null,
+      verifiedReceiptCount,
+      verifiedAssetCount: report.verifiedAssetCount,
+      missingAssetCount: report.missingAssetCount,
+      corruptAssetCount: report.corruptAssetCount,
+      staleStagingCount: report.staleStagingCount,
+      orphanAssetCount: report.orphanAssetCount,
+      verifiedAt: report.checkedAt,
+      issues,
     })
   }
 }

@@ -1,0 +1,417 @@
+import { randomUUID } from "node:crypto"
+import { serve } from "@hono/node-server"
+import {
+  type AuthPrincipal,
+  type HealthResponse,
+  type LoopbackHost,
+  LoopbackHostSchema,
+  SERVICE_PROTOCOL_VERSION,
+  type ServiceDiscoveryRecord,
+  type ServiceMode,
+  type ServiceRecoverySummary,
+} from "@medical-spatial/contracts"
+import {
+  CoreStoreError,
+  acquireOrDiscoverWorkspaceLock,
+  formatLoopbackBaseUrl,
+} from "@medical-spatial/core"
+import { createServerRuntime, type ServerRuntime } from "./app.js"
+import {
+  AuthManager,
+  type IssueCredentialInput,
+  type IssuedCredential,
+} from "./auth.js"
+import type { WorkerManagerOptions } from "./worker-manager.js"
+import { WorkspaceRegistry } from "./workspace-registry.js"
+
+export interface EnsureWorkspaceServiceOptions {
+  workspaceDir: string
+  workspaceId?: string
+  hostName: string
+  mode?: ServiceMode
+  host?: LoopbackHost
+  port?: number
+  serviceId?: string
+  protocolVersion?: number
+  expectedProtocolVersion?: number
+  startupWaitTimeoutMs?: number
+  healthTimeoutMs?: number
+  persistentWorker?: boolean
+  autoShutdownWhenIdle?: boolean
+  initialCredentials?: IssueCredentialInput[]
+  workerOptions?: WorkerManagerOptions
+  onShutdown?: () => void
+}
+
+export interface OwnedWorkspaceService {
+  role: "owner"
+  isOwner: true
+  baseUrl: string
+  host: LoopbackHost
+  port: number
+  discovery: ServiceDiscoveryRecord
+  recoverySummary: ServiceRecoverySummary
+  runtime: ServerRuntime
+  authManager: AuthManager
+  workspaceRegistry: WorkspaceRegistry
+  issuedCredentials: IssuedCredential[]
+  stop: () => Promise<void>
+}
+
+export interface ReusedWorkspaceService {
+  role: "client"
+  isOwner: false
+  baseUrl: string
+  host: LoopbackHost
+  port: number
+  discovery: ServiceDiscoveryRecord
+  health: HealthResponse
+  stop: () => Promise<void>
+}
+
+export type EnsureWorkspaceServiceResult =
+  | OwnedWorkspaceService
+  | ReusedWorkspaceService
+
+export interface MultiWorkspaceSpec {
+  workspaceDir: string
+  workspaceId?: string
+}
+
+export interface StartMultiWorkspaceServiceOptions {
+  workspaces: MultiWorkspaceSpec[]
+  mode?: ServiceMode
+  host?: LoopbackHost
+  port?: number
+  serviceId?: string
+  protocolVersion?: number
+  persistentWorker?: boolean
+  autoShutdownWhenIdle?: boolean
+  initialCredentials?: IssueCredentialInput[]
+  workerOptions?: WorkerManagerOptions
+  onShutdown?: () => void
+}
+
+export interface ManagedMultiWorkspaceService {
+  baseUrl: string
+  host: LoopbackHost
+  port: number
+  serviceId: string
+  discoveries: ServiceDiscoveryRecord[]
+  recoverySummaries: Record<string, ServiceRecoverySummary>
+  runtime: ServerRuntime
+  authManager: AuthManager
+  workspaceRegistry: WorkspaceRegistry
+  issuedCredentials: IssuedCredential[]
+  stop: () => Promise<void>
+}
+
+export function assertLoopbackBindHost(host: string): LoopbackHost {
+  const parsed = LoopbackHostSchema.safeParse(host)
+  if (!parsed.success) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      "Core service binds strictly to loopback addresses (127.0.0.1, localhost, or ::1).",
+      {
+        suggestions: [
+          "Set host to 127.0.0.1 (recommended) or localhost.",
+        ],
+      },
+    )
+  }
+  return parsed.data
+}
+
+function bindLoopbackHttpServer(params: {
+  runtime: ServerRuntime
+  host: LoopbackHost
+  port: number
+}): Promise<{
+  port: number
+  closeHttp: () => Promise<void>
+}> {
+  return new Promise((resolveStart, rejectStart) => {
+    const server = serve(
+      {
+        fetch: params.runtime.app.fetch,
+        hostname: params.host,
+        port: params.port,
+      },
+      (info) => {
+        resolveStart({
+          port: info.port,
+          closeHttp: () =>
+            new Promise<void>((resolveClose) => {
+              server.close(() => resolveClose())
+            }),
+        })
+      },
+    )
+    server.on("error", (err) => {
+      rejectStart(err)
+    })
+  })
+}
+
+/**
+ * Reusable local service discovery & startup lifecycle helper (MS-09 / MS-10 public contract).
+ *
+ * - Acquires canonical exclusive workspace lock or connects to an existing compatible live service.
+ * - Rejects incompatible protocol versions (SERVICE_PROTOCOL_INCOMPATIBLE) and unreachable live
+ *   locks (SERVICE_UNREACHABLE) without disturbing the existing writer.
+ * - On stale-lock reclamation, verifies SQLite integrity, prior receipts, and immutable assets
+ *   BEFORE publishing discovery or accepting writes.
+ */
+export async function ensureWorkspaceService(
+  options: EnsureWorkspaceServiceOptions,
+): Promise<EnsureWorkspaceServiceResult> {
+  const host = assertLoopbackBindHost(options.host ?? "127.0.0.1")
+  const mode: ServiceMode = options.mode ?? "host-managed"
+  const protocolVersion = options.protocolVersion ?? SERVICE_PROTOCOL_VERSION
+  const expectedProtocolVersion =
+    options.expectedProtocolVersion ?? SERVICE_PROTOCOL_VERSION
+  const serviceId =
+    options.serviceId ?? `svc-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+  const lockResult = await acquireOrDiscoverWorkspaceLock({
+    workspaceDir: options.workspaceDir,
+    serviceId,
+    mode,
+    host,
+    protocolVersion,
+    expectedProtocolVersion,
+    startupWaitTimeoutMs: options.startupWaitTimeoutMs,
+    healthTimeoutMs: options.healthTimeoutMs,
+  })
+
+  if (lockResult.status === "reused") {
+    return {
+      role: "client",
+      isOwner: false,
+      baseUrl: formatLoopbackBaseUrl(
+        lockResult.discovery.host,
+        lockResult.discovery.port,
+      ),
+      host: lockResult.discovery.host,
+      port: lockResult.discovery.port,
+      discovery: lockResult.discovery,
+      health: lockResult.health,
+      stop: async () => {},
+    }
+  }
+
+  let stopImpl: () => Promise<void> = async () => {}
+  let stopping = false
+  const triggerShutdown = () => {
+    void stopImpl()
+  }
+
+  const authManager = new AuthManager()
+  const issuedCredentials: IssuedCredential[] = []
+  for (const cred of options.initialCredentials ?? []) {
+    issuedCredentials.push(authManager.issueCredential(cred))
+  }
+
+  const workspaceRegistry = new WorkspaceRegistry({
+    serviceId,
+    mode,
+    protocolVersion,
+    autoShutdownWhenIdle: options.autoShutdownWhenIdle ?? false,
+    onIdleShutdown: triggerShutdown,
+  })
+
+  let mounted
+  try {
+    mounted = await workspaceRegistry.mountWorkspace({
+      workspaceDir: lockResult.canonicalDir,
+      workspaceId: options.workspaceId,
+      lockHandle: lockResult.handle,
+      staleLockReclaimed: lockResult.staleLockReclaimed,
+      previousOwnerPid: lockResult.previousOwnerPid,
+      previousServiceId: lockResult.previousServiceId,
+      serviceId,
+      mode,
+      host,
+      protocolVersion,
+    })
+  } catch (err) {
+    workspaceRegistry.close()
+    throw err
+  }
+
+  const runtime = createServerRuntime({
+    persistentWorker: options.persistentWorker ?? false,
+    workerOptions: { logger: () => {}, ...options.workerOptions },
+    serviceId,
+    serviceMode: mode,
+    protocolVersion,
+    authManager,
+    workspaceRegistry,
+    onShutdownRequested: triggerShutdown,
+  })
+
+  let bound: { port: number; closeHttp: () => Promise<void> }
+  try {
+    bound = await bindLoopbackHttpServer({
+      runtime,
+      host,
+      port: options.port ?? 0,
+    })
+  } catch (err) {
+    await runtime.close()
+    throw err
+  }
+
+  let discovery: ServiceDiscoveryRecord
+  try {
+    ;[discovery] = workspaceRegistry.publishDiscoveries({
+      host,
+      port: bound.port,
+    })
+  } catch (err) {
+    await bound.closeHttp()
+    await runtime.close()
+    throw err
+  }
+
+  stopImpl = async () => {
+    if (stopping) return
+    stopping = true
+    await bound.closeHttp()
+    await runtime.close()
+    options.onShutdown?.()
+  }
+
+  return {
+    role: "owner",
+    isOwner: true,
+    baseUrl: formatLoopbackBaseUrl(host, bound.port),
+    host,
+    port: bound.port,
+    discovery,
+    recoverySummary: mounted.recoverySummary,
+    runtime,
+    authManager,
+    workspaceRegistry,
+    issuedCredentials,
+    stop: stopImpl,
+  }
+}
+
+/**
+ * Starts a single shared Core service hosting multiple workspaces simultaneously,
+ * each exclusively locked by this process and isolated by per-principal scope.
+ */
+export async function startMultiWorkspaceService(
+  options: StartMultiWorkspaceServiceOptions,
+): Promise<ManagedMultiWorkspaceService> {
+  if (options.workspaces.length === 0) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "At least one workspace must be provided to startMultiWorkspaceService.",
+    )
+  }
+
+  const host = assertLoopbackBindHost(options.host ?? "127.0.0.1")
+  const mode: ServiceMode = options.mode ?? "standalone"
+  const protocolVersion = options.protocolVersion ?? SERVICE_PROTOCOL_VERSION
+  const serviceId =
+    options.serviceId ?? `svc-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+  let stopImpl: () => Promise<void> = async () => {}
+  let stopping = false
+  const triggerShutdown = () => {
+    void stopImpl()
+  }
+
+  const authManager = new AuthManager()
+  const issuedCredentials: IssuedCredential[] = []
+  for (const cred of options.initialCredentials ?? []) {
+    issuedCredentials.push(authManager.issueCredential(cred))
+  }
+
+  const workspaceRegistry = new WorkspaceRegistry({
+    serviceId,
+    mode,
+    protocolVersion,
+    autoShutdownWhenIdle: options.autoShutdownWhenIdle ?? false,
+    onIdleShutdown: triggerShutdown,
+  })
+
+  const recoverySummaries: Record<string, ServiceRecoverySummary> = {}
+  try {
+    for (const spec of options.workspaces) {
+      const mounted = await workspaceRegistry.mountWorkspace({
+        workspaceDir: spec.workspaceDir,
+        workspaceId: spec.workspaceId,
+        serviceId,
+        mode,
+        host,
+        protocolVersion,
+      })
+      recoverySummaries[mounted.workspaceId] = mounted.recoverySummary
+    }
+  } catch (err) {
+    workspaceRegistry.close()
+    throw err
+  }
+
+  const runtime = createServerRuntime({
+    persistentWorker: options.persistentWorker ?? false,
+    workerOptions: { logger: () => {}, ...options.workerOptions },
+    serviceId,
+    serviceMode: mode,
+    protocolVersion,
+    authManager,
+    workspaceRegistry,
+    onShutdownRequested: triggerShutdown,
+  })
+
+  let bound: { port: number; closeHttp: () => Promise<void> }
+  try {
+    bound = await bindLoopbackHttpServer({
+      runtime,
+      host,
+      port: options.port ?? 0,
+    })
+  } catch (err) {
+    await runtime.close()
+    throw err
+  }
+
+  let discoveries: ServiceDiscoveryRecord[]
+  try {
+    discoveries = workspaceRegistry.publishDiscoveries({
+      host,
+      port: bound.port,
+    })
+  } catch (err) {
+    await bound.closeHttp()
+    await runtime.close()
+    throw err
+  }
+
+  stopImpl = async () => {
+    if (stopping) return
+    stopping = true
+    await bound.closeHttp()
+    await runtime.close()
+    options.onShutdown?.()
+  }
+
+  return {
+    baseUrl: formatLoopbackBaseUrl(host, bound.port),
+    host,
+    port: bound.port,
+    serviceId,
+    discoveries,
+    recoverySummaries,
+    runtime,
+    authManager,
+    workspaceRegistry,
+    issuedCredentials,
+    stop: stopImpl,
+  }
+}
+
+export type { AuthPrincipal }
