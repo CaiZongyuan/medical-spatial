@@ -2365,6 +2365,22 @@ export class WorkspaceStore {
     })
   }
 
+  getApprovedHead(artifactId: string): ArtifactRef | null {
+    this.assertOpen()
+    const row = this.db
+      .prepare(
+        "SELECT artifact_id, approved_revision FROM approved_heads WHERE artifact_id = ?",
+      )
+      .get(artifactId) as
+      | { artifact_id: string; approved_revision: number }
+      | undefined
+    if (!row) return null
+    return ArtifactRefSchema.parse({
+      id: row.artifact_id,
+      revision: row.approved_revision,
+    })
+  }
+
   listArtifacts(filter?: {
     projectId?: string
     kind?: ArtifactKind
@@ -2681,6 +2697,16 @@ export class WorkspaceStore {
       mediaType: row.media_type,
       byteLength: row.byte_length,
     })
+  }
+
+  getAssetDiskPath(
+    assetId: string,
+  ): { asset: AssetRef; diskPath: string } | null {
+    this.assertOpen()
+    const asset = this.getAssetMetadata(assetId)
+    if (!asset) return null
+    const diskPath = assetDiskPath(this.paths.rootDir, asset.sha256)
+    return { asset, diskPath }
   }
 
   readAssetRange(
@@ -3388,6 +3414,7 @@ export class WorkspaceStore {
     let resultJob!: JobRecord
     let replayed = false
     let effectiveStagingOpId = stagingOpId
+    let retryJobId: string | null = null
 
     this.db.exec("BEGIN IMMEDIATE;")
     try {
@@ -3412,12 +3439,12 @@ export class WorkspaceStore {
           ) as RawJobRow | undefined
 
         if (existingJobRow) {
-          this.db.exec("ROLLBACK;")
           if (
             input.inputHash &&
             existingJobRow.input_hash &&
             existingJobRow.input_hash !== input.inputHash
           ) {
+            this.db.exec("ROLLBACK;")
             throw new CoreStoreError(
               "IDEMPOTENCY_CONFLICT",
               `Idempotency key "${input.idempotencyKey}" for operation "${input.operationId}" was already used with different input parameters.`,
@@ -3434,11 +3461,41 @@ export class WorkspaceStore {
               },
             )
           }
-          return {
-            job: this.hydrateJobRow(existingJobRow),
-            replayed: true,
-            stagingOpId: existingJobRow.staging_op_id ?? stagingOpId,
+
+          let parsedErrRetryable = false
+          if (existingJobRow.error_json) {
+            try {
+              const errObj = JSON.parse(existingJobRow.error_json) as {
+                retryable?: unknown
+              }
+              parsedErrRetryable = errObj?.retryable === true
+            } catch {
+              parsedErrRetryable = false
+            }
           }
+
+          const existingReceipt = this.findOperationReceiptRow({
+            projectId,
+            actorId,
+            operationName: input.operationId,
+            idempotencyKey: input.idempotencyKey,
+          })
+
+          const canRetryInterrupted =
+            !existingReceipt &&
+            (existingJobRow.status === "cancelled" ||
+              (existingJobRow.status === "failed" && parsedErrRetryable))
+
+          if (!canRetryInterrupted) {
+            this.db.exec("ROLLBACK;")
+            return {
+              job: this.hydrateJobRow(existingJobRow),
+              replayed: true,
+              stagingOpId: existingJobRow.staging_op_id ?? stagingOpId,
+            }
+          }
+
+          retryJobId = existingJobRow.job_id
         }
       }
 
@@ -3491,38 +3548,67 @@ export class WorkspaceStore {
       // D03 step 3b: validate operation-specific preconditions ONLY for genuinely new submissions
       input.beforeEnqueue?.()
 
-      this.db
-        .prepare(
-          `INSERT INTO jobs (
-            job_id, workspace_id, project_id, operation_name, status,
-            staging_op_id, pinned_assets_json, input_json, created_at, updated_at,
-            actor_id, operation_version, idempotency_key, input_hash, progress_json,
-            operation_id, receipt_json, completed_at
-          ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
-        )
-        .run(
-          jobId,
-          this.workspaceId,
-          projectId,
-          input.operationId,
-          stagingOpId,
-          JSON.stringify(pinnedAssetIds),
-          input.input ? JSON.stringify(input.input) : null,
-          now,
-          now,
-          actorId,
-          input.operationVersion,
-          input.idempotencyKey ?? null,
-          input.inputHash ?? null,
-          JSON.stringify(initialProgress),
-          stagingOpId,
-        )
+      const activeJobId = retryJobId ?? jobId
+      if (retryJobId) {
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'queued',
+                 staging_op_id = ?,
+                 pinned_assets_json = ?,
+                 input_json = ?,
+                 result_json = NULL,
+                 error_json = NULL,
+                 receipt_json = NULL,
+                 progress_json = ?,
+                 operation_id = ?,
+                 completed_at = NULL,
+                 updated_at = ?
+             WHERE job_id = ?`,
+          )
+          .run(
+            stagingOpId,
+            JSON.stringify(pinnedAssetIds),
+            input.input ? JSON.stringify(input.input) : null,
+            JSON.stringify(initialProgress),
+            stagingOpId,
+            now,
+            activeJobId,
+          )
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO jobs (
+              job_id, workspace_id, project_id, operation_name, status,
+              staging_op_id, pinned_assets_json, input_json, created_at, updated_at,
+              actor_id, operation_version, idempotency_key, input_hash, progress_json,
+              operation_id, receipt_json, completed_at
+            ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          )
+          .run(
+            activeJobId,
+            this.workspaceId,
+            projectId,
+            input.operationId,
+            stagingOpId,
+            JSON.stringify(pinnedAssetIds),
+            input.input ? JSON.stringify(input.input) : null,
+            now,
+            now,
+            actorId,
+            input.operationVersion,
+            input.idempotencyKey ?? null,
+            input.inputHash ?? null,
+            JSON.stringify(initialProgress),
+            stagingOpId,
+          )
+      }
 
       const pinStmt = this.db.prepare(
         "INSERT OR IGNORE INTO job_asset_pins (job_id, asset_id) VALUES (?, ?)",
       )
       for (const assetId of pinnedAssetIds) {
-        pinStmt.run(jobId, assetId)
+        pinStmt.run(activeJobId, assetId)
       }
 
       emittedEvent = this.insertEventRowInTx({
@@ -3531,16 +3617,17 @@ export class WorkspaceStore {
         operationId: input.operationId,
         actorId,
         payload: {
-          jobId,
+          jobId: activeJobId,
           operationId: input.operationId,
           operationVersion: input.operationVersion,
           status: "queued",
           progress: initialProgress,
+          ...(retryJobId ? { retried: true } : {}),
         },
         createdAt: now,
       })
 
-      const inserted = this.selectJobRow(jobId)!
+      const inserted = this.selectJobRow(activeJobId)!
       resultJob = this.hydrateJobRow(inserted)
       effectiveStagingOpId = stagingOpId
       replayed = false

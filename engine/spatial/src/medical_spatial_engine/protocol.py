@@ -554,6 +554,110 @@ def handle_message(
                 False,
             )
 
+        if operation == "segmentation.import":
+            from .dicom_decode import DicomDecodeError
+            from .seg_import import run_seg_import_operation
+
+            def _emit_seg_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_seg_import_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_seg_progress,
+                    emit_stderr=emit_stderr,
+                )
+            except DicomDecodeError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing segmentation.import.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "segmentation.import",
+                    "result": result,
+                },
+                False,
+            )
+
+        if operation == "segmentation.readMask":
+            from .dicom_decode import DicomDecodeError
+            from .seg_import import run_seg_read_mask_operation
+
+            try:
+                result = run_seg_read_mask_operation(
+                    payload.get("payload"),
+                    emit_stderr=emit_stderr,
+                )
+            except DicomDecodeError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing segmentation.readMask.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "segmentation.readMask",
+                    "result": result,
+                },
+                False,
+            )
+
         if operation == "spatial.reconstructSurface":
             from .surface import (
                 SurfaceReconstructionError,

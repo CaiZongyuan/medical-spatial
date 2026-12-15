@@ -21,6 +21,10 @@ import {
   WorkerProbeResponseSchema,
   type WorkerProgressMessage,
   WorkerProgressMessageSchema,
+  WorkerSegImportRequestSchema,
+  WorkerSegImportResponseSchema,
+  WorkerSegReadMaskRequestSchema,
+  WorkerSegReadMaskResponseSchema,
   type HealthData,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -31,6 +35,12 @@ import type {
   ProbeComputeWorkerAdapter,
   ProbeComputeWorkerRequest,
   ProbeComputeWorkerResult,
+  SegImportWorkerAdapter,
+  SegImportWorkerRequest,
+  SegImportWorkerResult,
+  SegReadMaskWorkerAdapter,
+  SegReadMaskWorkerRequest,
+  SegReadMaskWorkerResult,
 } from "@medical-spatial/core"
 
 export type WorkerHealth = HealthData["worker"]
@@ -208,7 +218,11 @@ function parseWorkerProbeLine(rawLine: string): WorkerHealth {
 }
 
 export class WorkerManager
-  implements ProbeComputeWorkerAdapter, DicomCtDecodeWorkerAdapter
+  implements
+    ProbeComputeWorkerAdapter,
+    DicomCtDecodeWorkerAdapter,
+    SegImportWorkerAdapter,
+    SegReadMaskWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -927,6 +941,200 @@ export class WorkerManager
     return this.withWorkerProcess("dicom.decodeCtSeries", (proc) =>
       this.runDicomDecodeCtOnProcess(proc, payload, options),
     )
+  }
+
+  private parseSegImportLine(rawLine: string): SegImportWorkerResult {
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(rawLine)
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_FAILED",
+          message:
+            "Spatial worker returned malformed JSON for segmentation.import.",
+          retryable: true,
+        },
+      }
+    }
+
+    const parsedOk = WorkerSegImportResponseSchema.safeParse(decoded)
+    if (parsedOk.success) {
+      return { ok: true, result: parsedOk.data.result }
+    }
+
+    const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+    if (parsedErr.success) {
+      return {
+        ok: false,
+        error: {
+          ...parsedErr.data.error,
+          message: sanitizePublicMessage(
+            parsedErr.data.error.message,
+            "Spatial worker rejected segmentation.import request.",
+          ),
+        },
+      }
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "WORKER_FAILED",
+        message:
+          "Spatial worker returned an invalid segmentation.import response schema.",
+        retryable: true,
+      },
+    }
+  }
+
+  async executeSegImport(
+    payload: SegImportWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SegImportWorkerResult> {
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "CANCELLED",
+          message: "segmentation.import was cancelled before worker dispatch.",
+          retryable: false,
+        },
+      }
+    }
+    return this.withWorkerProcess("segmentation.import", async (proc) => {
+      const requestId = `seg-import-${++this.sequence}`
+      const request = WorkerSegImportRequestSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        id: requestId,
+        type: "operation",
+        operation: "segmentation.import",
+        payload: {
+          schemaVersion: SCHEMA_VERSION,
+          ...payload,
+        },
+      })
+      const timeoutMs = Math.max(this.probeTimeoutMs, 120_000)
+      try {
+        const rawLine = await proc.sendRequest(request, timeoutMs, {
+          onProgress: options?.onProgress,
+        })
+        return this.parseSegImportLine(rawLine)
+      } catch (err) {
+        const isTimeout =
+          err instanceof Error && err.message === "WORKER_TIMEOUT"
+        return {
+          ok: false,
+          error: {
+            code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+            message: isTimeout
+              ? "Spatial worker timed out while executing segmentation.import."
+              : "Spatial worker exited unexpectedly during segmentation.import.",
+            retryable: true,
+          },
+        }
+      }
+    })
+  }
+
+  private parseSegReadMaskLine(rawLine: string): SegReadMaskWorkerResult {
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(rawLine)
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_FAILED",
+          message:
+            "Spatial worker returned malformed JSON for segmentation.readMask.",
+          retryable: true,
+        },
+      }
+    }
+
+    const parsedOk = WorkerSegReadMaskResponseSchema.safeParse(decoded)
+    if (parsedOk.success) {
+      return { ok: true, result: parsedOk.data.result }
+    }
+
+    const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+    if (parsedErr.success) {
+      return {
+        ok: false,
+        error: {
+          ...parsedErr.data.error,
+          message: sanitizePublicMessage(
+            parsedErr.data.error.message,
+            "Spatial worker rejected segmentation.readMask request.",
+          ),
+        },
+      }
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "WORKER_FAILED",
+        message:
+          "Spatial worker returned an invalid segmentation.readMask response schema.",
+        retryable: true,
+      },
+    }
+  }
+
+  async executeSegReadMask(
+    payload: SegReadMaskWorkerRequest,
+    options?: {
+      signal?: AbortSignal
+    },
+  ): Promise<SegReadMaskWorkerResult> {
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "CANCELLED",
+          message:
+            "segmentation.readMask was cancelled before worker dispatch.",
+          retryable: false,
+        },
+      }
+    }
+    return this.withWorkerProcess("segmentation.readMask", async (proc) => {
+      const requestId = `seg-read-${++this.sequence}`
+      const request = WorkerSegReadMaskRequestSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        id: requestId,
+        type: "operation",
+        operation: "segmentation.readMask",
+        payload: {
+          schemaVersion: SCHEMA_VERSION,
+          ...payload,
+        },
+      })
+      const timeoutMs = Math.max(this.probeTimeoutMs, 30_000)
+      try {
+        const rawLine = await proc.sendRequest(request, timeoutMs)
+        return this.parseSegReadMaskLine(rawLine)
+      } catch (err) {
+        const isTimeout =
+          err instanceof Error && err.message === "WORKER_TIMEOUT"
+        return {
+          ok: false,
+          error: {
+            code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+            message: isTimeout
+              ? "Spatial worker timed out while executing segmentation.readMask."
+              : "Spatial worker exited unexpectedly during segmentation.readMask.",
+            retryable: true,
+          },
+        }
+      }
+    })
   }
 
   async recover(): Promise<WorkerHealth> {

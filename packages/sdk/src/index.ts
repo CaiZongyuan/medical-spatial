@@ -30,6 +30,16 @@ import {
   type ProjectRecord,
   type RegularGrid,
   SERVICE_PROTOCOL_VERSION,
+  type SegmentationImportOutput,
+  SegmentationImportOutputSchema,
+  type SegmentationInspectOutput,
+  SegmentationInspectOutputSchema,
+  type SegmentationReadMaskOutput,
+  SegmentationReadMaskOutputSchema,
+  type SegmentationSegmentRecord,
+  type SegmentationOverlapEntry,
+  type SegmentationSourceMetadata,
+  type MaskReadEncoding,
   type SseEventEnvelope,
   SseEventEnvelopeSchema,
   type SseResyncSnapshot,
@@ -347,6 +357,110 @@ export interface AxialSliceReadResult {
   readonly samplePoint: (x: number, y: number) => AxialSliceSamplePoint
 }
 
+export interface SegmentationImportFromDirectoryOptions {
+  readonly volume: ArtifactRef
+  readonly path: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly idempotencyKey: string
+  readonly expectedLatestRevision?: number
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationImportFromUploadOptions {
+  readonly volume: ArtifactRef
+  readonly uploadSessionId: string
+  readonly fileName?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly idempotencyKey: string
+  readonly expectedLatestRevision?: number
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationImportResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly output: SegmentationImportOutput
+  readonly segmentation: ArtifactRef
+  readonly targetVolume: ArtifactRef
+  readonly approvedHead: ArtifactRef | null
+  readonly regularGrid: RegularGrid
+  readonly sourceSeg: SegmentationSourceMetadata
+  readonly segmentCount: number
+  readonly segments: SegmentationSegmentRecord[]
+  readonly overlapSummary: SegmentationOverlapEntry[]
+  readonly contentDigestSha256: string
+  readonly segmentationLogicalDigestSha256: string
+}
+
+export interface SegmentationReadMaskOptions {
+  readonly segmentId?: string
+  readonly segmentNumber?: number
+  readonly zSlice?: number
+  readonly zRange?: [number, number]
+  readonly bbox2d?: [number, number, number, number]
+  readonly roiIjk?: [number, number, number, number, number, number]
+  readonly encoding?: MaskReadEncoding
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationReadMaskResult extends SegmentationReadMaskOutput {
+  readonly rawBytes: Uint8Array
+  readonly unpackSlice: (localZ?: number) => Uint8Array
+}
+
+function decodeBase64ToBytes(encoded: string): Uint8Array {
+  const binary = globalThis.atob(encoded)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i)
+  }
+  return out
+}
+
+function unpackMaskSliceFromOutput(
+  output: SegmentationReadMaskOutput,
+  rawBytes: Uint8Array,
+  localZ: number,
+): Uint8Array {
+  const [dx, dy, dz] = output.dimensionsXYZ
+  if (!Number.isInteger(localZ) || localZ < 0 || localZ >= dz) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `localZ ${localZ} is out of bounds for ROI depth dz=${dz}.`,
+      httpStatus: 400,
+      retryable: false,
+      operationId: "segmentation.readMask",
+    })
+  }
+  const planePixels = dx * dy
+  if (output.encoding === "u8-base64") {
+    const start = localZ * planePixels
+    return rawBytes.slice(start, start + planePixels)
+  }
+  const stride = output.rowStrideBytes
+  const sliceOffset = localZ * dy * stride
+  const unpacked = new Uint8Array(planePixels)
+  for (let y = 0; y < dy; y += 1) {
+    const rowByteOffset = sliceOffset + y * stride
+    const rowPixelOffset = y * dx
+    for (let x = 0; x < dx; x += 1) {
+      const byteVal = rawBytes[rowByteOffset + (x >> 3)]
+      unpacked[rowPixelOffset + x] = (byteVal >> (x & 7)) & 1
+    }
+  }
+  return unpacked
+}
+
 function isTerminalJobStatus(status: JobRecord["status"]): boolean {
   return status === "succeeded" || status === "failed" || status === "cancelled"
 }
@@ -517,6 +631,25 @@ export class ProjectClient {
     ) => Promise<AxialSliceReadResult>
   }
 
+  readonly segmentations: {
+    importFromDirectory: (
+      options: SegmentationImportFromDirectoryOptions,
+    ) => Promise<SegmentationImportResult>
+    importFromUpload: (
+      options: SegmentationImportFromUploadOptions,
+    ) => Promise<SegmentationImportResult>
+    inspect: (
+      segmentationId: string,
+      revision: number,
+      options?: { signal?: AbortSignal },
+    ) => Promise<SegmentationInspectOutput>
+    readMask: (
+      segmentationId: string,
+      revision: number,
+      options: SegmentationReadMaskOptions,
+    ) => Promise<SegmentationReadMaskResult>
+  }
+
   constructor(
     client: MedicalSpatialClient,
     workspaceId: string,
@@ -601,6 +734,37 @@ export class ProjectClient {
         sliceIndex: number,
         options?: ReadAxialSliceOptions,
       ) => this.readAxialSlice(volumeId, revision, sliceIndex, options),
+    })
+
+    this.segmentations = Object.freeze({
+      importFromDirectory: (options: SegmentationImportFromDirectoryOptions) =>
+        this.importSegmentation({
+          kind: "directory",
+          ...options,
+        }),
+      importFromUpload: (options: SegmentationImportFromUploadOptions) =>
+        this.importSegmentation({
+          kind: "uploadSession",
+          ...options,
+        }),
+      inspect: (
+        segmentationId: string,
+        revision: number,
+        options?: { signal?: AbortSignal },
+      ) =>
+        this.inspectSegmentation(
+          { id: segmentationId, revision },
+          options,
+        ),
+      readMask: (
+        segmentationId: string,
+        revision: number,
+        options: SegmentationReadMaskOptions,
+      ) =>
+        this.readSegmentationMask(
+          { id: segmentationId, revision },
+          options,
+        ),
     })
 
     Object.freeze(this)
@@ -886,6 +1050,137 @@ export class ProjectClient {
       regularGrid: grid,
       sampleHu: (x: number, y: number) => samplePoint(x, y).hu,
       samplePoint,
+    }
+  }
+
+  async importSegmentation(
+    options:
+      | ({ readonly kind: "directory" } & SegmentationImportFromDirectoryOptions)
+      | ({ readonly kind: "uploadSession" } & SegmentationImportFromUploadOptions),
+  ): Promise<SegmentationImportResult> {
+    const source =
+      options.kind === "directory"
+        ? { kind: "directory" as const, path: options.path }
+        : {
+            kind: "uploadSession" as const,
+            uploadSessionId: options.uploadSessionId,
+            ...(options.fileName !== undefined
+              ? { fileName: options.fileName }
+              : {}),
+          }
+    const input = {
+      volume: options.volume,
+      source,
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.segmentationArtifactId !== undefined
+        ? { segmentationArtifactId: options.segmentationArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("segmentation.import", input, {
+      idempotencyKey: options.idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message:
+          "Expected asynchronous job response from segmentation.import.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "segmentation.import",
+      })
+    }
+    const job = await this.client.waitForJob(res.jobId, {
+      workspaceId: this.workspaceId,
+      pollIntervalMs: options.pollIntervalMs ?? 50,
+      timeoutMs: options.timeoutMs ?? 120_000,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+    if (job.status !== "succeeded" || !job.result) {
+      const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+      const fallbackCode: ErrorCode =
+        job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+      throw new MedicalSpatialApiError({
+        code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+        message:
+          job.error?.message ??
+          `segmentation.import job "${job.jobId}" ended with status "${job.status}".`,
+        httpStatus: 422,
+        retryable: job.error?.retryable ?? false,
+        details: job.error?.details,
+        suggestions: job.error?.suggestions,
+        operationId: "segmentation.import",
+      })
+    }
+
+    const output = SegmentationImportOutputSchema.parse(job.result)
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      replayed: Boolean(res.replayed),
+      job,
+      output,
+      segmentation: output.segmentation,
+      targetVolume: output.targetVolume,
+      approvedHead: output.approvedHead,
+      regularGrid: output.regularGrid,
+      sourceSeg: output.sourceSeg,
+      segmentCount: output.segmentCount,
+      segments: output.segments,
+      overlapSummary: output.overlapSummary,
+      contentDigestSha256: output.contentDigestSha256,
+      segmentationLogicalDigestSha256: output.segmentationLogicalDigestSha256,
+    }
+  }
+
+  async inspectSegmentation(
+    segmentation: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<SegmentationInspectOutput> {
+    const res = await this.executeOperation<SegmentationInspectOutput>(
+      "segmentation.inspect",
+      { segmentation },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "segmentation.inspect")
+    return SegmentationInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async readSegmentationMask(
+    segmentation: ArtifactRef,
+    options: SegmentationReadMaskOptions,
+  ): Promise<SegmentationReadMaskResult> {
+    const res = await this.executeOperation<SegmentationReadMaskOutput>(
+      "segmentation.readMask",
+      {
+        segmentation,
+        ...(options.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        ...(options.segmentNumber !== undefined
+          ? { segmentNumber: options.segmentNumber }
+          : {}),
+        ...(options.zSlice !== undefined ? { zSlice: options.zSlice } : {}),
+        ...(options.zRange !== undefined ? { zRange: options.zRange } : {}),
+        ...(options.bbox2d !== undefined ? { bbox2d: options.bbox2d } : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: options.roiIjk } : {}),
+        ...(options.encoding !== undefined
+          ? { encoding: options.encoding }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "segmentation.readMask")
+    const output = SegmentationReadMaskOutputSchema.parse(syncRes.data)
+    const rawBytes = decodeBase64ToBytes(output.dataBase64)
+    return {
+      ...output,
+      rawBytes,
+      unpackSlice: (localZ = 0) =>
+        unpackMaskSliceFromOutput(output, rawBytes, localZ),
     }
   }
 
