@@ -11,6 +11,7 @@ import {
   type ServiceRecoverySummary,
 } from "@medical-spatial/contracts"
 import {
+  type CheckpointPolicyOptions,
   type CoreResourceBudget,
   CoreStoreError,
   type StoreFaultHooks,
@@ -48,6 +49,7 @@ export interface EnsureWorkspaceServiceOptions {
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdown?: () => void
@@ -104,6 +106,7 @@ export interface StartMultiWorkspaceServiceOptions {
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdown?: () => void
@@ -291,6 +294,7 @@ export async function ensureWorkspaceService(
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
+    checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     sseKeepaliveMs: options.sseKeepaliveMs,
     serviceId,
@@ -415,6 +419,7 @@ export async function startMultiWorkspaceService(
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
+    checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     sseKeepaliveMs: options.sseKeepaliveMs,
     serviceId,

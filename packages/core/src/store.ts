@@ -463,6 +463,7 @@ export interface CommitDraftRevisionInput {
   }[]
   readonly spatial?: SpatialReference
   readonly artifactName: string
+  readonly restoredFrom?: ArtifactRef | null
   readonly eventType?: string
   readonly companionAnnotation?: CompanionAnnotationSpec
   readonly buildRevisionPayloadAndOutput: (ctx: {
@@ -494,6 +495,7 @@ export interface RecordDraftNoOpReceiptInput {
   readonly operationVersion: string
   readonly idempotencyKey: string
   readonly inputHash: string
+  readonly eventType?: string
   readonly buildOutput: (committedAt: string) => {
     readonly output: Record<string, unknown>
     readonly eventPayload: Record<string, unknown>
@@ -7568,6 +7570,10 @@ export class WorkspaceStore {
         createdAt: committedAt,
       })
 
+      const restoredFrom = input.restoredFrom
+        ? ArtifactRefSchema.parse(input.restoredFrom)
+        : null
+
       let companionAnnotationRef: ArtifactRef | null = null
       const companionAssetKey = input.companionAnnotation?.assetKey
       if (input.companionAnnotation) {
@@ -7663,6 +7669,7 @@ export class WorkspaceStore {
         artifactId: draftRow.artifact_id,
         revision: nextRevision,
         parentRevision: expectedHead.revision,
+        ...(restoredFrom ? { restoredFrom } : {}),
         payload: built.payload,
       })
 
@@ -7670,9 +7677,10 @@ export class WorkspaceStore {
         .prepare(
           `INSERT INTO revisions (
             artifact_id, revision, workspace_id, project_id, kind, name,
-            parent_revision, spatial_json, payload_json, provenance_json,
+            parent_revision, restored_from_artifact_id, restored_from_revision,
+            spatial_json, payload_json, provenance_json,
             content_sha256, created_at
-          ) VALUES (?, ?, ?, ?, 'segmentation', ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 'segmentation', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           draftRow.artifact_id,
@@ -7681,6 +7689,8 @@ export class WorkspaceStore {
           projectId,
           input.artifactName,
           expectedHead.revision,
+          restoredFrom ? restoredFrom.id : null,
+          restoredFrom ? restoredFrom.revision : null,
           input.spatial ? JSON.stringify(input.spatial) : null,
           JSON.stringify(built.payload),
           JSON.stringify(provenance),
@@ -7949,6 +7959,7 @@ export class WorkspaceStore {
       }
 
       const built = input.buildOutput(committedAt)
+      const noopEventType = input.eventType ?? "draft.stroke.noop"
 
       this.insertOperationRowInTx({
         operationId,
@@ -7976,7 +7987,7 @@ export class WorkspaceStore {
         .run(
           this.workspaceId,
           projectId,
-          "draft.stroke.noop",
+          noopEventType,
           operationId,
           expectedHead.id,
           expectedHead.revision,
@@ -7992,7 +8003,7 @@ export class WorkspaceStore {
         sequence: Number(eventRes.lastInsertRowid),
         workspaceId: this.workspaceId,
         projectId,
-        eventType: "draft.stroke.noop",
+        eventType: noopEventType,
         operationId,
         artifactRef: expectedHead,
         actorId,
@@ -8043,5 +8054,268 @@ export class WorkspaceStore {
         { cause: err },
       )
     }
+  }
+
+  getWorkspaceMetaJson<T = unknown>(key: string): T | null {
+    this.assertOpen()
+    const row = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get(key) as { value: string } | undefined
+    if (!row) return null
+    try {
+      return JSON.parse(row.value) as T
+    } catch {
+      return null
+    }
+  }
+
+  setWorkspaceMetaJson(key: string, value: unknown): void {
+    this.assertOpen()
+    const serialized = JSON.stringify(value)
+    this.db
+      .prepare(
+        `INSERT INTO workspace_meta (key, value)
+         VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, serialized)
+  }
+
+  findActiveJobIdByOperationInput(
+    projectId: string,
+    operationName: string,
+    field: string,
+    expectedValue: string,
+  ): string | null {
+    this.assertOpen()
+    const rows = this.db
+      .prepare(
+        `SELECT job_id, input_json
+         FROM jobs
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND operation_name = ?
+           AND status IN ('queued', 'running', 'validating', 'cancelling')
+         ORDER BY created_at ASC`,
+      )
+      .all(this.workspaceId, projectId, operationName) as Array<{
+      job_id: string
+      input_json: string | null
+    }>
+    for (const row of rows) {
+      if (!row.input_json) continue
+      try {
+        const parsed = JSON.parse(row.input_json) as Record<string, unknown>
+        if (parsed[field] === expectedValue) {
+          return row.job_id
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return null
+  }
+
+  promoteVerifiedStagedAssetToCas(input: {
+    readonly stagedPath: string
+    readonly sha256: string
+    readonly byteLength: number
+    readonly mediaType: string
+    readonly bindToRevision?: {
+      readonly ref: ArtifactRef
+      readonly role: string
+    }
+  }): AssetRef {
+    this.assertOpen()
+    if (!existsSync(input.stagedPath)) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Staged asset file is missing prior to CAS promotion.",
+        { details: { expectedSha256: input.sha256 } },
+      )
+    }
+    const stagedBytes = readFileSync(input.stagedPath)
+    const stagedSha = sha256Bytes(stagedBytes)
+    if (
+      stagedBytes.byteLength !== input.byteLength ||
+      stagedSha !== input.sha256
+    ) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Staged asset failed SHA-256 verification prior to CAS promotion.",
+        {
+          details: {
+            expectedSha256: input.sha256,
+            actualSha256: stagedSha,
+            expectedByteLength: input.byteLength,
+            actualByteLength: stagedBytes.byteLength,
+          },
+        },
+      )
+    }
+
+    const targetAssetPath = assetDiskPath(this.paths.rootDir, input.sha256)
+    const targetParentDir = resolveContainedPath(
+      this.paths.rootDir,
+      "assets",
+      "sha256",
+      input.sha256.slice(0, 2),
+      input.sha256.slice(2, 4),
+    )
+    mkdirSync(targetParentDir, { recursive: true })
+
+    let needsWrite = true
+    if (existsSync(targetAssetPath)) {
+      try {
+        const existingBytes = readFileSync(targetAssetPath)
+        if (
+          existingBytes.byteLength === input.byteLength &&
+          sha256Bytes(existingBytes) === input.sha256
+        ) {
+          needsWrite = false
+        }
+      } catch {
+        needsWrite = true
+      }
+    }
+
+    if (needsWrite) {
+      const tmpPath = join(
+        targetParentDir,
+        `${input.sha256}.promote-${randomUUID().replaceAll("-", "").slice(0, 12)}.tmp`,
+      )
+      try {
+        const fd = openSync(tmpPath, "w")
+        try {
+          writeSync(fd, stagedBytes)
+          fsyncSync(fd)
+        } finally {
+          closeSync(fd)
+        }
+        renameSync(tmpPath, targetAssetPath)
+      } catch (err) {
+        try {
+          if (existsSync(tmpPath)) {
+            unlinkSync(tmpPath)
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Failed to atomically promote verified staged asset into CAS.",
+          { cause: err },
+        )
+      }
+    }
+
+    const nowIso = this.nowFn()
+    const candidateAssetId = `asset-${input.sha256}`
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at, verified_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET verified_at = excluded.verified_at`,
+        )
+        .run(
+          candidateAssetId,
+          input.sha256,
+          input.mediaType,
+          input.byteLength,
+          nowIso,
+          nowIso,
+        )
+      const row = this.db
+        .prepare(
+          "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE sha256 = ?",
+        )
+        .get(input.sha256) as {
+        asset_id: string
+        sha256: string
+        media_type: string
+        byte_length: number
+      }
+      if (input.bindToRevision) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO revision_assets (artifact_id, revision, role, asset_id, media_type)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.bindToRevision.ref.id,
+            input.bindToRevision.ref.revision,
+            input.bindToRevision.role,
+            row.asset_id,
+            input.mediaType,
+          )
+      }
+      this.db.exec("COMMIT;")
+      return AssetRefSchema.parse({
+        assetId: row.asset_id,
+        sha256: row.sha256,
+        mediaType: row.media_type,
+        byteLength: row.byte_length,
+      })
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to register promoted CAS asset in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  recordWorkspaceEvent(params: {
+    readonly projectId: string | null
+    readonly eventType: string
+    readonly actorId: string
+    readonly artifactRef?: ArtifactRef | null
+    readonly operationId?: string | null
+    readonly payload: Record<string, unknown>
+  }): WorkspaceEvent {
+    this.assertOpen()
+    const createdAt = this.nowFn()
+    const eventRes = this.db
+      .prepare(
+        `INSERT INTO events (
+          workspace_id, project_id, event_type, operation_id,
+          artifact_id, artifact_revision, actor_id, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        this.workspaceId,
+        params.projectId,
+        params.eventType,
+        params.operationId ?? null,
+        params.artifactRef?.id ?? null,
+        params.artifactRef?.revision ?? null,
+        params.actorId,
+        JSON.stringify(params.payload),
+        createdAt,
+      )
+    const event = WorkspaceEventSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      sequence: Number(eventRes.lastInsertRowid),
+      workspaceId: this.workspaceId,
+      projectId: params.projectId,
+      eventType: params.eventType,
+      operationId: params.operationId ?? null,
+      artifactRef: params.artifactRef ?? null,
+      actorId: params.actorId,
+      payload: params.payload,
+      createdAt,
+    })
+    this.emitEventToListeners(event)
+    return event
   }
 }
