@@ -11,9 +11,9 @@
   "scripts": {
     "check:deps": "node scripts/check-deps.mjs",
     "test:deps": "node --test scripts/check-deps.test.mjs",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm --filter \"./packages/*\" build && pnpm -r typecheck",
     "build": "pnpm -r build",
-    "test": "pnpm run test:deps && pnpm -r test",
+    "test": "pnpm --filter \"./packages/*\" build && pnpm run test:deps && pnpm -r test",
     "test:python": "uv run --directory engine/spatial --locked pytest",
     "dev:server": "pnpm --filter @medical-spatial/server dev",
     "dev:host": "pnpm --filter @medical-spatial/host-example dev",
