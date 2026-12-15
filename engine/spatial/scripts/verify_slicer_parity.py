@@ -171,6 +171,10 @@ def _run_verification(args: argparse.Namespace) -> dict[str, Any]:
         stats = seg_stat_logic.getStatistics()
 
         # Map Slicer segments by exact name (and verify 1-to-1 match with decoded segments)
+        if len(all_slicer_seg_ids) != len(decode_report["segments"]):
+            raise RuntimeError(
+                f"Slicer segment count ({len(all_slicer_seg_ids)}) does not match decoded segment count ({len(decode_report['segments'])})."
+            )
         slicer_seg_by_name: dict[str, str] = {}
         for sid in all_slicer_seg_ids:
             seg_obj = segmentation.GetSegment(sid)

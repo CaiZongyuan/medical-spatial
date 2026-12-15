@@ -206,7 +206,22 @@ def handle_message(payload: Any) -> tuple[dict[str, Any], bool]:
         )
 
     if msg_type == "probe":
-        verify_imports = bool(payload.get("verifyImports", False))
+        verify_imports_raw = payload.get("verifyImports", False)
+        if not isinstance(verify_imports_raw, bool):
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": False,
+                    "error": {
+                        "code": "INVALID_ARGUMENT",
+                        "message": "Worker probe verifyImports must be a boolean.",
+                        "retryable": False,
+                    },
+                },
+                False,
+            )
+        verify_imports = verify_imports_raw
         try:
             libraries = collect_library_versions(verify_imports=verify_imports)
         except Exception:

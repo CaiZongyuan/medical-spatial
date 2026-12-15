@@ -11,6 +11,7 @@ from typing import Any
 from .dicom_decode import (
     DicomDecodeError,
     _atomic_write_json,
+    _resolve_authorized_path,
     decode_ct_and_binary_seg,
 )
 
@@ -89,8 +90,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    resolved_report: pathlib.Path | None = None
     try:
-        sample_voxels = _load_sample_voxels(args.landmarks) if args.landmarks is not None else None
+        if args.report is not None:
+            resolved_report = _resolve_authorized_path(
+                args.report,
+                allowed_root=args.allowed_root,
+                label="report",
+            )
+        sample_voxels = None
+        if args.landmarks is not None:
+            resolved_landmarks = _resolve_authorized_path(
+                args.landmarks,
+                allowed_root=args.allowed_root,
+                label="landmarks",
+            )
+            sample_voxels = _load_sample_voxels(resolved_landmarks)
         result = decode_ct_and_binary_seg(
             ct_dir=args.ct_dir,
             seg_file=args.seg_file,
@@ -104,8 +119,8 @@ def main(argv: list[str] | None = None) -> int:
             "operationId": "dicom.decodePair",
             "error": exc.to_error_dict(),
         }
-        if args.report is not None:
-            _atomic_write_json(args.report, err_payload)
+        if resolved_report is not None:
+            _atomic_write_json(resolved_report, err_payload)
         sys.stdout.write(json.dumps(err_payload, indent=2, ensure_ascii=False) + "\n")
         return 1
     except Exception:
@@ -118,13 +133,13 @@ def main(argv: list[str] | None = None) -> int:
                 "retryable": False,
             },
         }
-        if args.report is not None:
-            _atomic_write_json(args.report, err_payload)
+        if resolved_report is not None:
+            _atomic_write_json(resolved_report, err_payload)
         sys.stdout.write(json.dumps(err_payload, indent=2, ensure_ascii=False) + "\n")
         return 1
 
-    if args.report is not None:
-        _atomic_write_json(args.report, result)
+    if resolved_report is not None:
+        _atomic_write_json(resolved_report, result)
     sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     return 0
 

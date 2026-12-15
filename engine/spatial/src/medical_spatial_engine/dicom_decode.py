@@ -50,6 +50,7 @@ DEFAULT_TOLERANCE_IOP = 1e-5
 DEFAULT_TOLERANCE_SEG_IPP_MM = 1e-2
 DEFAULT_TOLERANCE_FOV_MM = 1e-4
 DUPLICATE_SLICE_EPSILON_MM = 1e-4
+MAX_SAMPLE_VOXELS = 256
 
 _WINDOWS_PATH_RE = re.compile(r"(?:^|[\s\"'`(])([A-Za-z]:\\[^\s\"'`)]+)")
 _UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"'`)]+")
@@ -171,19 +172,20 @@ def _resolve_authorized_path(
             details={"field": label, "osError": type(exc).__name__},
         ) from exc
 
-    effective_root = allowed_root
-    if effective_root is None:
-        env_root = os.environ.get("MS_WORKER_ALLOWED_ROOT")
-        if env_root and env_root.strip():
-            effective_root = env_root.strip()
+    boundary_roots: list[tuple[str, str | pathlib.Path]] = []
+    env_root = os.environ.get("MS_WORKER_ALLOWED_ROOT")
+    if env_root and env_root.strip():
+        boundary_roots.append(("MS_WORKER_ALLOWED_ROOT", env_root.strip()))
+    if allowed_root is not None:
+        boundary_roots.append(("allowedRoot", allowed_root))
 
-    if effective_root is not None:
+    for root_label, raw_root in boundary_roots:
         try:
-            resolved_root = pathlib.Path(effective_root).resolve()
+            resolved_root = pathlib.Path(raw_root).resolve()
         except OSError as exc:
             raise DicomDecodeError(
                 "INVALID_ARGUMENT",
-                "Unable to resolve allowedRoot directory.",
+                f"Unable to resolve {root_label} directory.",
                 details={"osError": type(exc).__name__},
             ) from exc
 
@@ -191,8 +193,8 @@ def _resolve_authorized_path(
             raise DicomDecodeError(
                 "PERMISSION_DENIED",
                 f"{label} falls outside the authorized root directory.",
-                details={"field": label},
-                suggestions=["Supply paths located within the configured allowedRoot."],
+                details={"field": label, "boundary": root_label},
+                suggestions=["Supply paths located within the configured authorized root."],
             )
 
     return resolved
@@ -1251,14 +1253,34 @@ def _decode_binary_seg(
                 },
             )
 
-        # Resolve referenced CT SOPInstanceUID
-        ref_sop = ""
+        # Resolve referenced CT SOPInstanceUID across all DerivationImageSequence / SourceImageSequence items
+        ref_sops: list[str] = []
+        seen_ref_sops: set[str] = set()
         deriv_seq = getattr(fg, "DerivationImageSequence", None)
-        if deriv_seq and len(deriv_seq) > 0:
-            src_seq = getattr(deriv_seq[0], "SourceImageSequence", None)
-            if src_seq and len(src_seq) > 0:
-                ref_sop = str(getattr(src_seq[0], "ReferencedSOPInstanceUID", "") or "").strip()
+        if deriv_seq:
+            for deriv_item in deriv_seq:
+                src_seq = getattr(deriv_item, "SourceImageSequence", None)
+                if not src_seq:
+                    continue
+                for src_item in src_seq:
+                    uid_val = str(getattr(src_item, "ReferencedSOPInstanceUID", "") or "").strip()
+                    if uid_val and uid_val not in seen_ref_sops:
+                        seen_ref_sops.add(uid_val)
+                        ref_sops.append(uid_val)
 
+        if len(ref_sops) > 1:
+            raise DicomDecodeError(
+                "SPATIAL_MISMATCH",
+                f"SEG frame {fi} (segment #{seg_num}) ambiguously references {len(ref_sops)} distinct CT SOPInstanceUIDs.",
+                details={
+                    "reason": "AMBIGUOUS_SOURCE_SOP_REFERENCE",
+                    "frameIndex": fi,
+                    "segmentNumber": seg_num,
+                    "referencedSopInstanceUids": sorted(ref_sops),
+                },
+            )
+
+        ref_sop = ref_sops[0] if ref_sops else ""
         if not ref_sop or ref_sop not in sop_to_z:
             raise DicomDecodeError(
                 "SPATIAL_MISMATCH",
@@ -1471,6 +1493,12 @@ def _evaluate_hu_samples(
     masks: dict[int, np.ndarray],
     labels_by_num: dict[int, str],
 ) -> list[dict[str, Any]]:
+    if len(sample_voxels) > MAX_SAMPLE_VOXELS:
+        raise DicomDecodeError(
+            "INVALID_ARGUMENT",
+            f"sampleVoxels may contain at most {MAX_SAMPLE_VOXELS} entries (received {len(sample_voxels)}).",
+            details={"maxSampleVoxels": MAX_SAMPLE_VOXELS, "actualCount": len(sample_voxels)},
+        )
     nz, ny, nx = ct_raw.shape
     results: list[dict[str, Any]] = []
     sorted_sns = sorted(masks.keys())
@@ -1685,8 +1713,15 @@ def run_dicom_decode_pair_operation(payload: Any) -> dict[str, Any]:
         raise DicomDecodeError("INVALID_ARGUMENT", "outDir must be a non-empty string when provided.")
     if allowed_root is not None and (not isinstance(allowed_root, str) or not allowed_root.strip()):
         raise DicomDecodeError("INVALID_ARGUMENT", "allowedRoot must be a non-empty string when provided.")
-    if sample_voxels is not None and not isinstance(sample_voxels, list):
-        raise DicomDecodeError("INVALID_ARGUMENT", "sampleVoxels must be an array when provided.")
+    if sample_voxels is not None:
+        if not isinstance(sample_voxels, list):
+            raise DicomDecodeError("INVALID_ARGUMENT", "sampleVoxels must be an array when provided.")
+        if len(sample_voxels) > MAX_SAMPLE_VOXELS:
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                f"sampleVoxels may contain at most {MAX_SAMPLE_VOXELS} entries (received {len(sample_voxels)}).",
+                details={"maxSampleVoxels": MAX_SAMPLE_VOXELS, "actualCount": len(sample_voxels)},
+            )
 
     return decode_ct_and_binary_seg(
         ct_dir=ct_dir,

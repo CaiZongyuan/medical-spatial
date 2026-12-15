@@ -8,6 +8,7 @@ Exercises both:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import random
 import re
@@ -44,12 +45,20 @@ def _assert_no_local_path_leak(raw_text: str) -> None:
     assert not POSIX_USER_PATH_RE.search(raw_text), f"Leaked POSIX path in output: {raw_text[:300]}"
 
 
-def _run_cli(args: list[str]) -> tuple[dict[str, Any], str, int]:
+def _run_cli(
+    args: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], str, int]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, "-m", "medical_spatial_engine.decode_probe", *args],
         capture_output=True,
         text=True,
         timeout=60,
+        env=env,
         check=False,
     )
     _assert_no_local_path_leak(proc.stdout)
@@ -57,13 +66,21 @@ def _run_cli(args: list[str]) -> tuple[dict[str, Any], str, int]:
     return parsed, proc.stderr, proc.returncode
 
 
-def _run_worker(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str, int]:
+def _run_worker(
+    messages: list[dict[str, Any]],
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], str, int]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, "-m", "medical_spatial_engine.worker"],
         input="\n".join(json.dumps(m) for m in messages) + "\n",
         capture_output=True,
         text=True,
         timeout=60,
+        env=env,
         check=False,
     )
     _assert_no_local_path_leak(proc.stdout)
@@ -736,3 +753,187 @@ def test_canonical_logical_mask_digest_non_byte_aligned_width() -> None:
     mask_c = mask_a.copy()
     mask_c[1, 2, 11] = 1
     assert compute_canonical_logical_mask_sha256(mask_c) != sha_a
+
+
+def test_env_allowed_root_cannot_be_widened_by_request_and_cli_enforces_report_landmarks(
+    tmp_path: pathlib.Path,
+) -> None:
+    sandbox = tmp_path / "sandbox"
+    outside = tmp_path / "outside"
+    sandbox.mkdir()
+    outside.mkdir()
+
+    inside_pair = _build_synthetic_pair(sandbox / "case_in")
+    outside_pair = _build_synthetic_pair(outside / "case_out")
+
+    # 1. Worker with MS_WORKER_ALLOWED_ROOT=sandbox rejects outside case even when request passes wider allowedRoot=tmp_path
+    responses, stderr, rc = _run_worker(
+        [
+            {
+                "schemaVersion": 1,
+                "id": "widen-attempt",
+                "type": "operation",
+                "operation": "dicom.decodePair",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(outside_pair["ct_dir"]),
+                    "segFile": str(outside_pair["seg_file"]),
+                    "allowedRoot": str(tmp_path),  # wider than MS_WORKER_ALLOWED_ROOT!
+                },
+            },
+            {
+                "schemaVersion": 1,
+                "id": "narrow-allowed",
+                "type": "operation",
+                "operation": "dicom.decodePair",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(inside_pair["ct_dir"]),
+                    "segFile": str(inside_pair["seg_file"]),
+                    "allowedRoot": str(sandbox / "case_in"),  # strictly narrower: allowed
+                },
+            },
+            {"id": "bye", "type": "shutdown"},
+        ],
+        extra_env={"MS_WORKER_ALLOWED_ROOT": str(sandbox)},
+    )
+    assert rc == 0, stderr
+    assert responses[0]["ok"] is False
+    assert responses[0]["error"]["code"] == "PERMISSION_DENIED"
+    assert responses[0]["error"]["details"]["boundary"] == "MS_WORKER_ALLOWED_ROOT"
+    assert responses[1]["ok"] is True
+
+    # 2. CLI enforces --allowed-root on --report (refuses to write outside root) and --landmarks
+    escaped_report = outside / "escaped_report.json"
+    res_rep, _, rc_rep = _run_cli(
+        [
+            "--ct-dir",
+            str(inside_pair["ct_dir"]),
+            "--seg-file",
+            str(inside_pair["seg_file"]),
+            "--allowed-root",
+            str(sandbox),
+            "--report",
+            str(escaped_report),
+        ]
+    )
+    assert rc_rep == 1
+    assert res_rep["error"]["code"] == "PERMISSION_DENIED"
+    assert res_rep["error"]["details"]["field"] == "report"
+    assert not escaped_report.exists()
+
+    escaped_landmarks = outside / "escaped_landmarks.json"
+    escaped_landmarks.write_text(json.dumps([{"id": "p0", "voxelXYZ": [0, 0, 0]}]), encoding="utf-8")
+    res_lm, _, rc_lm = _run_cli(
+        [
+            "--ct-dir",
+            str(inside_pair["ct_dir"]),
+            "--seg-file",
+            str(inside_pair["seg_file"]),
+            "--allowed-root",
+            str(sandbox),
+            "--landmarks",
+            str(escaped_landmarks),
+        ]
+    )
+    assert rc_lm == 1
+    assert res_lm["error"]["code"] == "PERMISSION_DENIED"
+    assert res_lm["error"]["details"]["field"] == "landmarks"
+
+
+def test_rejects_ambiguous_multi_source_image_sequence_references(tmp_path: pathlib.Path) -> None:
+    # 1. Two distinct ReferencedSOPInstanceUID items inside SourceImageSequence of one frame
+    pair1 = _build_synthetic_pair(tmp_path / "ambig_src")
+    seg1 = pydicom.dcmread(pair1["seg_file"])
+    other_sop = pair1["ct_slices"][5]["sop"]
+    extra_src = Dataset()
+    extra_src.ReferencedSOPClassUID = CTImageStorage
+    extra_src.ReferencedSOPInstanceUID = UID(other_sop)
+    seg1.PerFrameFunctionalGroupsSequence[0].DerivationImageSequence[0].SourceImageSequence.append(extra_src)
+    pydicom.dcmwrite(pair1["seg_file"], seg1, enforce_file_format=True)
+
+    res1, _, rc1 = _run_cli(["--ct-dir", str(pair1["ct_dir"]), "--seg-file", str(pair1["seg_file"])])
+    assert rc1 == 1
+    assert res1["error"]["code"] == "SPATIAL_MISMATCH"
+    assert res1["error"]["details"]["reason"] == "AMBIGUOUS_SOURCE_SOP_REFERENCE"
+    assert len(res1["error"]["details"]["referencedSopInstanceUids"]) == 2
+
+    # 2. Two DerivationImageSequence items pointing to distinct CT SOPInstanceUIDs
+    pair2 = _build_synthetic_pair(tmp_path / "ambig_deriv")
+    seg2 = pydicom.dcmread(pair2["seg_file"])
+    extra_src2 = Dataset()
+    extra_src2.ReferencedSOPClassUID = CTImageStorage
+    extra_src2.ReferencedSOPInstanceUID = UID(pair2["ct_slices"][5]["sop"])
+    extra_deriv = Dataset()
+    extra_deriv.SourceImageSequence = Sequence([extra_src2])
+    seg2.PerFrameFunctionalGroupsSequence[0].DerivationImageSequence.append(extra_deriv)
+    pydicom.dcmwrite(pair2["seg_file"], seg2, enforce_file_format=True)
+
+    res2, _, rc2 = _run_cli(["--ct-dir", str(pair2["ct_dir"]), "--seg-file", str(pair2["seg_file"])])
+    assert rc2 == 1
+    assert res2["error"]["code"] == "SPATIAL_MISMATCH"
+    assert res2["error"]["details"]["reason"] == "AMBIGUOUS_SOURCE_SOP_REFERENCE"
+
+
+def test_enforces_sample_voxels_max_256_cap_and_strict_probe_verify_imports_bool(
+    tmp_path: pathlib.Path,
+) -> None:
+    pair = _build_synthetic_pair(tmp_path / "cap_case")
+    too_many_samples = [{"id": f"s{i}", "voxelXYZ": [0, 0, 0]} for i in range(257)]
+
+    # 1. Worker rejects 257 sampleVoxels with INVALID_ARGUMENT and non-bool verifyImports with INVALID_ARGUMENT
+    responses, stderr, rc = _run_worker(
+        [
+            {
+                "schemaVersion": 1,
+                "id": "cap-257",
+                "type": "operation",
+                "operation": "dicom.decodePair",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(pair["ct_dir"]),
+                    "segFile": str(pair["seg_file"]),
+                    "sampleVoxels": too_many_samples,
+                },
+            },
+            {
+                "schemaVersion": 1,
+                "id": "bad-probe-str",
+                "type": "probe",
+                "verifyImports": "true",
+            },
+            {
+                "schemaVersion": 1,
+                "id": "bad-probe-int",
+                "type": "probe",
+                "verifyImports": 1,
+            },
+            {"id": "bye", "type": "shutdown"},
+        ]
+    )
+    assert rc == 0, stderr
+    assert responses[0]["ok"] is False
+    assert responses[0]["error"]["code"] == "INVALID_ARGUMENT"
+    assert responses[0]["error"]["details"]["maxSampleVoxels"] == 256
+    assert responses[0]["error"]["details"]["actualCount"] == 257
+    assert responses[1]["ok"] is False
+    assert responses[1]["error"]["code"] == "INVALID_ARGUMENT"
+    assert responses[2]["ok"] is False
+    assert responses[2]["error"]["code"] == "INVALID_ARGUMENT"
+
+    # 2. CLI also enforces the 256-entry cap on --landmarks
+    lm_path = tmp_path / "too_many_landmarks.json"
+    lm_path.write_text(json.dumps(too_many_samples), encoding="utf-8")
+    res_cli, _, rc_cli = _run_cli(
+        [
+            "--ct-dir",
+            str(pair["ct_dir"]),
+            "--seg-file",
+            str(pair["seg_file"]),
+            "--landmarks",
+            str(lm_path),
+        ]
+    )
+    assert rc_cli == 1
+    assert res_cli["error"]["code"] == "INVALID_ARGUMENT"
+    assert res_cli["error"]["details"]["maxSampleVoxels"] == 256
