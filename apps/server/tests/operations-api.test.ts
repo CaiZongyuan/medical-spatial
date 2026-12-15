@@ -230,6 +230,10 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     expect(httpOps).toEqual(sdkOps)
     expect(cliOps).toEqual(sdkOps)
     expect(sdkOps.map((o) => o.id)).toEqual([
+      "annotation.applyStroke",
+      "draft.create",
+      "draft.inspect",
+      "draft.list",
       "nifti.importMask",
       "nifti.importVolume",
       "nifti.inspectHeader",

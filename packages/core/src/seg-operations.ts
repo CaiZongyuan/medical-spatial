@@ -262,7 +262,7 @@ function loadPinnedCtVolumeForProject(
   return { revision: rev, ctPayload: parsedCt.data }
 }
 
-interface NormalizedSegmentationPayload {
+export interface NormalizedSegmentationPayload {
   readonly sourceFormat: "dicom-seg" | "nifti"
   readonly targetVolume: { readonly id: string; readonly revision: number }
   readonly regularGrid: ReturnType<typeof SegmentationPayloadSchema.parse>["regularGrid"]
@@ -275,7 +275,7 @@ interface NormalizedSegmentationPayload {
   readonly segmentationLogicalDigestSha256: string
 }
 
-function loadPinnedSegmentationForProject(
+export function loadPinnedSegmentationForProject(
   store: WorkspaceStore,
   projectId: string,
   segRef: { id: string; revision: number },
@@ -325,13 +325,19 @@ function loadPinnedSegmentationForProject(
 
   const parsedSeg = SegmentationPayloadSchema.safeParse(rev.payload)
   if (parsedSeg.success) {
+    const rawSourceNifti = (
+      rev.payload as { sourceNifti?: SegmentationSourceNiftiSummary }
+    ).sourceNifti
     return {
       revision: rev,
       segPayload: {
-        sourceFormat: "dicom-seg",
+        sourceFormat:
+          parsedSeg.data.sourceFormat ??
+          (parsedSeg.data.sourceSeg !== null ? "dicom-seg" : "nifti"),
         targetVolume: parsedSeg.data.targetVolume,
         regularGrid: parsedSeg.data.regularGrid,
         sourceSeg: parsedSeg.data.sourceSeg,
+        ...(rawSourceNifti ? { sourceNifti: rawSourceNifti } : {}),
         segmentCount: parsedSeg.data.segmentCount,
         segments: parsedSeg.data.segments,
         overlapSummary: parsedSeg.data.overlapSummary,
