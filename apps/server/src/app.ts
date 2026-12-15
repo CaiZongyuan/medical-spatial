@@ -28,6 +28,7 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
+  type CheckpointPolicyOptions,
   CoreStoreError,
   OperationRegistry,
   type StoreFaultHooks,
@@ -79,6 +80,7 @@ export interface ServerAppOptions {
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdownRequested?: () => void
@@ -477,6 +479,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         allowedImportRoots: options.allowedImportRoots,
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
+        checkpointPolicy: options.checkpointPolicy,
       },
     )
 

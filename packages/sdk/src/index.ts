@@ -12,6 +12,9 @@ import {
   type AssetRef,
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
+  type CheckpointCompactOutput,
+  CheckpointCompactOutputSchema,
+  type CheckpointTriggerReason,
   type ClientPatchInput,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
@@ -22,11 +25,19 @@ import {
   type DraftListOutput,
   DraftListOutputSchema,
   type DraftRecord,
+  type DraftRedoOutput,
+  DraftRedoOutputSchema,
   type DraftStatus,
+  type DraftUndoOutput,
+  DraftUndoOutputSchema,
   type ErrorCode,
   ErrorCodeSchema,
   type HealthResponse,
   HealthResponseSchema,
+  type HistoryDiffOutput,
+  HistoryDiffOutputSchema,
+  type HistoryRestoreOutput,
+  HistoryRestoreOutputSchema,
   type ImageCropOutput,
   ImageCropOutputSchema,
   type ImageSampleOutput,
@@ -116,6 +127,11 @@ export {
   type ImageSampleOutput,
   type SegmentationOverlayOutput,
   type ViewerSnapshotOutput,
+  type DraftUndoOutput,
+  type DraftRedoOutput,
+  type HistoryDiffOutput,
+  type HistoryRestoreOutput,
+  type CheckpointCompactOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -588,6 +604,72 @@ export interface ApplyStrokeResult extends ApplyStrokeOutput {
   readonly replayed: boolean
 }
 
+export interface DraftUndoOptions {
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly commandId?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftUndoResult extends DraftUndoOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface DraftRedoOptions {
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly commandId?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftRedoResult extends DraftRedoOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CompactCheckpointOptions {
+  readonly draftId: string
+  readonly targetRevision?: ArtifactRef
+  readonly triggerReasons?: readonly CheckpointTriggerReason[]
+  readonly idempotencyKey: string
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface CompactCheckpointResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly output: CheckpointCompactOutput
+}
+
+export interface HistoryDiffOptions {
+  readonly from: ArtifactRef
+  readonly to: ArtifactRef
+  readonly segmentIds?: readonly string[]
+  readonly signal?: AbortSignal
+}
+
+export interface HistoryRestoreOptions {
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly restoreFrom: ArtifactRef
+  readonly commandId?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface HistoryRestoreResult extends HistoryRestoreOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
 export interface ImageSliceOptions {
   readonly volume: ArtifactRef
   readonly plane?: ObservationPlane
@@ -908,6 +990,16 @@ export class ProjectClient {
     ) => Promise<DraftInspectOutput>
     list: (options?: DraftListOptions) => Promise<DraftListOutput>
     applyStroke: (options: ApplyStrokeOptions) => Promise<ApplyStrokeResult>
+    undo: (options: DraftUndoOptions) => Promise<DraftUndoResult>
+    redo: (options: DraftRedoOptions) => Promise<DraftRedoResult>
+    compactCheckpoint: (
+      options: CompactCheckpointOptions,
+    ) => Promise<CompactCheckpointResult>
+  }
+
+  readonly history: {
+    diff: (options: HistoryDiffOptions) => Promise<HistoryDiffOutput>
+    restore: (options: HistoryRestoreOptions) => Promise<HistoryRestoreResult>
   }
 
   readonly observations: {
@@ -1054,6 +1146,15 @@ export class ProjectClient {
         this.inspectDraft(draftId, options),
       list: (options?: DraftListOptions) => this.listDrafts(options),
       applyStroke: (options: ApplyStrokeOptions) => this.applyStroke(options),
+      undo: (options: DraftUndoOptions) => this.undoDraft(options),
+      redo: (options: DraftRedoOptions) => this.redoDraft(options),
+      compactCheckpoint: (options: CompactCheckpointOptions) =>
+        this.compactDraftCheckpoint(options),
+    })
+
+    this.history = Object.freeze({
+      diff: (options: HistoryDiffOptions) => this.diffHistory(options),
+      restore: (options: HistoryRestoreOptions) => this.restoreHistory(options),
     })
 
     this.observations = Object.freeze({
@@ -1182,6 +1283,186 @@ export class ProjectClient {
         httpStatus: 200,
         retryable: false,
         operationId: "annotation.applyStroke",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async undoDraft(options: DraftUndoOptions): Promise<DraftUndoResult> {
+    const res = await this.executeOperation<DraftUndoOutput>(
+      "draft.undo",
+      {
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.undo")
+    const data = DraftUndoOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in draft.undo response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "draft.undo",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async redoDraft(options: DraftRedoOptions): Promise<DraftRedoResult> {
+    const res = await this.executeOperation<DraftRedoOutput>(
+      "draft.redo",
+      {
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.redo")
+    const data = DraftRedoOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in draft.redo response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "draft.redo",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async compactDraftCheckpoint(
+    options: CompactCheckpointOptions,
+  ): Promise<CompactCheckpointResult> {
+    const res = await this.executeOperation(
+      "checkpoint.compact",
+      {
+        draftId: options.draftId,
+        ...(options.targetRevision !== undefined
+          ? { targetRevision: options.targetRevision }
+          : {}),
+        ...(options.triggerReasons !== undefined
+          ? { triggerReasons: [...options.triggerReasons] }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message:
+          "Expected asynchronous job response from checkpoint.compact.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "checkpoint.compact",
+      })
+    }
+    const job = await this.client.waitForJob(res.jobId, {
+      workspaceId: this.workspaceId,
+      pollIntervalMs: options.pollIntervalMs ?? 50,
+      timeoutMs: options.timeoutMs ?? 120_000,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+    if (job.status !== "succeeded" || !job.result) {
+      const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+      const fallbackCode: ErrorCode =
+        job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+      throw new MedicalSpatialApiError({
+        code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+        message:
+          job.error?.message ??
+          `checkpoint.compact job "${job.jobId}" ended with status "${job.status}".`,
+        httpStatus: 422,
+        retryable: job.error?.retryable ?? false,
+        details: job.error?.details,
+        suggestions: job.error?.suggestions,
+        operationId: "checkpoint.compact",
+      })
+    }
+    const output = CheckpointCompactOutputSchema.parse(job.result)
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      replayed: Boolean(res.replayed),
+      job,
+      output,
+    }
+  }
+
+  async diffHistory(options: HistoryDiffOptions): Promise<HistoryDiffOutput> {
+    const res = await this.executeOperation<HistoryDiffOutput>(
+      "history.diff",
+      {
+        from: options.from,
+        to: options.to,
+        ...(options.segmentIds !== undefined
+          ? { segmentIds: [...options.segmentIds] }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "history.diff")
+    return HistoryDiffOutputSchema.parse(syncRes.data)
+  }
+
+  async restoreHistory(
+    options: HistoryRestoreOptions,
+  ): Promise<HistoryRestoreResult> {
+    const res = await this.executeOperation<HistoryRestoreOutput>(
+      "history.restore",
+      {
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        restoreFrom: options.restoreFrom,
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "history.restore")
+    const data = HistoryRestoreOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in history.restore response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "history.restore",
       })
     }
     return {

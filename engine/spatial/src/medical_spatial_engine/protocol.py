@@ -821,6 +821,84 @@ def handle_message(
                 False,
             )
 
+        if operation in (
+            "history.applyPatch",
+            "history.diff",
+            "history.compactCheckpoint",
+        ):
+            from .annotation import AnnotationError
+            from .history_checkpoint import (
+                run_history_apply_patch_operation,
+                run_history_compact_checkpoint_operation,
+                run_history_diff_operation,
+            )
+
+            def _emit_history_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                if operation == "history.applyPatch":
+                    result = run_history_apply_patch_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+                elif operation == "history.diff":
+                    result = run_history_diff_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+                else:
+                    result = run_history_compact_checkpoint_operation(
+                        payload.get("payload"),
+                        emit_progress=_emit_history_progress,
+                        emit_stderr=emit_stderr,
+                    )
+            except AnnotationError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": f"Spatial worker failed while executing {operation}.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
         if operation in ("image.slice", "image.crop", "image.sample", "segmentation.overlay"):
             from .observation import (
                 ObservationError,

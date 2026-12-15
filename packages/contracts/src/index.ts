@@ -192,8 +192,33 @@ import {
   WorkerSegmentationOverlayResponseSchema,
 } from "./obs.js"
 
+import {
+  CheckpointCompactInputSchema,
+  CheckpointCompactOutputSchema,
+  CheckpointPolicyConfigSchema,
+  DraftCheckpointDiagnosticSchema,
+  DraftCheckpointStatusSchema,
+  DraftHistoryStateSummarySchema,
+  DraftRedoInputSchema,
+  DraftRedoOutputSchema,
+  DraftUndoInputSchema,
+  DraftUndoOutputSchema,
+  HistoryDiffInputSchema,
+  HistoryDiffOutputSchema,
+  HistoryDiffSegmentEntrySchema,
+  HistoryRestoreInputSchema,
+  HistoryRestoreOutputSchema,
+  WorkerHistoryApplyPatchRequestSchema,
+  WorkerHistoryApplyPatchResponseSchema,
+  WorkerHistoryCompactRequestSchema,
+  WorkerHistoryCompactResponseSchema,
+  WorkerHistoryDiffRequestSchema,
+  WorkerHistoryDiffResponseSchema,
+} from "./history.js"
+
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
+export * from "./history.js"
 export * from "./io-ct.js"
 export * from "./io-nifti.js"
 export * from "./io-seg.js"
@@ -524,6 +549,27 @@ export interface ContractJsonSchemas {
     WorkerImageSampleResponse: Record<string, unknown>
     WorkerSegmentationOverlayRequest: Record<string, unknown>
     WorkerSegmentationOverlayResponse: Record<string, unknown>
+    CheckpointPolicyConfig: Record<string, unknown>
+    DraftCheckpointDiagnostic: Record<string, unknown>
+    DraftCheckpointStatus: Record<string, unknown>
+    DraftHistoryStateSummary: Record<string, unknown>
+    DraftUndoInput: Record<string, unknown>
+    DraftUndoOutput: Record<string, unknown>
+    DraftRedoInput: Record<string, unknown>
+    DraftRedoOutput: Record<string, unknown>
+    HistoryDiffInput: Record<string, unknown>
+    HistoryDiffSegmentEntry: Record<string, unknown>
+    HistoryDiffOutput: Record<string, unknown>
+    HistoryRestoreInput: Record<string, unknown>
+    HistoryRestoreOutput: Record<string, unknown>
+    CheckpointCompactInput: Record<string, unknown>
+    CheckpointCompactOutput: Record<string, unknown>
+    WorkerHistoryApplyPatchRequest: Record<string, unknown>
+    WorkerHistoryApplyPatchResponse: Record<string, unknown>
+    WorkerHistoryDiffRequest: Record<string, unknown>
+    WorkerHistoryDiffResponse: Record<string, unknown>
+    WorkerHistoryCompactRequest: Record<string, unknown>
+    WorkerHistoryCompactResponse: Record<string, unknown>
   }
 }
 
@@ -1063,6 +1109,76 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSegmentationOverlayResponse: z.toJSONSchema(
         WorkerSegmentationOverlayResponseSchema,
+      ) as Record<string, unknown>,
+      CheckpointPolicyConfig: z.toJSONSchema(
+        CheckpointPolicyConfigSchema,
+      ) as Record<string, unknown>,
+      DraftCheckpointDiagnostic: z.toJSONSchema(
+        DraftCheckpointDiagnosticSchema,
+      ) as Record<string, unknown>,
+      DraftCheckpointStatus: z.toJSONSchema(
+        DraftCheckpointStatusSchema,
+      ) as Record<string, unknown>,
+      DraftHistoryStateSummary: z.toJSONSchema(
+        DraftHistoryStateSummarySchema,
+      ) as Record<string, unknown>,
+      DraftUndoInput: z.toJSONSchema(DraftUndoInputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftUndoOutput: z.toJSONSchema(DraftUndoOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftRedoInput: z.toJSONSchema(DraftRedoInputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftRedoOutput: z.toJSONSchema(DraftRedoOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      HistoryDiffInput: z.toJSONSchema(HistoryDiffInputSchema) as Record<
+        string,
+        unknown
+      >,
+      HistoryDiffSegmentEntry: z.toJSONSchema(
+        HistoryDiffSegmentEntrySchema,
+      ) as Record<string, unknown>,
+      HistoryDiffOutput: z.toJSONSchema(HistoryDiffOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      HistoryRestoreInput: z.toJSONSchema(HistoryRestoreInputSchema) as Record<
+        string,
+        unknown
+      >,
+      HistoryRestoreOutput: z.toJSONSchema(
+        HistoryRestoreOutputSchema,
+      ) as Record<string, unknown>,
+      CheckpointCompactInput: z.toJSONSchema(
+        CheckpointCompactInputSchema,
+      ) as Record<string, unknown>,
+      CheckpointCompactOutput: z.toJSONSchema(
+        CheckpointCompactOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerHistoryApplyPatchRequest: z.toJSONSchema(
+        WorkerHistoryApplyPatchRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerHistoryApplyPatchResponse: z.toJSONSchema(
+        WorkerHistoryApplyPatchResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerHistoryDiffRequest: z.toJSONSchema(
+        WorkerHistoryDiffRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerHistoryDiffResponse: z.toJSONSchema(
+        WorkerHistoryDiffResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerHistoryCompactRequest: z.toJSONSchema(
+        WorkerHistoryCompactRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerHistoryCompactResponse: z.toJSONSchema(
+        WorkerHistoryCompactResponseSchema,
       ) as Record<string, unknown>,
     },
   }

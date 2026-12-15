@@ -424,6 +424,8 @@ export interface CommitDraftRevisionInput {
   }[]
   readonly spatial?: SpatialReference
   readonly artifactName: string
+  readonly restoredFrom?: ArtifactRef | null
+  readonly eventType?: string
   readonly buildRevisionPayloadAndOutput: (ctx: {
     readonly resultingRevision: ArtifactRef
     readonly assetsByKey: Readonly<Record<string, AssetRef>>
@@ -452,6 +454,7 @@ export interface RecordDraftNoOpReceiptInput {
   readonly operationVersion: string
   readonly idempotencyKey: string
   readonly inputHash: string
+  readonly eventType?: string
   readonly buildOutput: (committedAt: string) => {
     readonly output: Record<string, unknown>
     readonly eventPayload: Record<string, unknown>
@@ -7047,10 +7050,16 @@ export class WorkspaceStore {
         createdAt: committedAt,
       })
 
+      const restoredFrom = input.restoredFrom
+        ? ArtifactRefSchema.parse(input.restoredFrom)
+        : null
+      const eventType = input.eventType ?? "draft.stroke.applied"
+
       const contentSha256 = sha256CanonicalJson({
         artifactId: draftRow.artifact_id,
         revision: nextRevision,
         parentRevision: expectedHead.revision,
+        ...(restoredFrom ? { restoredFrom } : {}),
         payload: built.payload,
       })
 
@@ -7058,9 +7067,10 @@ export class WorkspaceStore {
         .prepare(
           `INSERT INTO revisions (
             artifact_id, revision, workspace_id, project_id, kind, name,
-            parent_revision, spatial_json, payload_json, provenance_json,
+            parent_revision, restored_from_artifact_id, restored_from_revision,
+            spatial_json, payload_json, provenance_json,
             content_sha256, created_at
-          ) VALUES (?, ?, ?, ?, 'segmentation', ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 'segmentation', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           draftRow.artifact_id,
@@ -7069,6 +7079,8 @@ export class WorkspaceStore {
           projectId,
           input.artifactName,
           expectedHead.revision,
+          restoredFrom ? restoredFrom.id : null,
+          restoredFrom ? restoredFrom.revision : null,
           input.spatial ? JSON.stringify(input.spatial) : null,
           JSON.stringify(built.payload),
           JSON.stringify(provenance),
@@ -7153,7 +7165,7 @@ export class WorkspaceStore {
         .run(
           this.workspaceId,
           projectId,
-          "draft.stroke.applied",
+          eventType,
           operationId,
           draftRow.artifact_id,
           nextRevision,
@@ -7169,7 +7181,7 @@ export class WorkspaceStore {
         sequence: Number(eventRes.lastInsertRowid),
         workspaceId: this.workspaceId,
         projectId,
-        eventType: "draft.stroke.applied",
+        eventType,
         operationId,
         artifactRef: resultingRevision,
         actorId,
@@ -7324,6 +7336,7 @@ export class WorkspaceStore {
       }
 
       const built = input.buildOutput(committedAt)
+      const noopEventType = input.eventType ?? "draft.stroke.noop"
 
       this.insertOperationRowInTx({
         operationId,
@@ -7351,7 +7364,7 @@ export class WorkspaceStore {
         .run(
           this.workspaceId,
           projectId,
-          "draft.stroke.noop",
+          noopEventType,
           operationId,
           expectedHead.id,
           expectedHead.revision,
@@ -7367,7 +7380,7 @@ export class WorkspaceStore {
         sequence: Number(eventRes.lastInsertRowid),
         workspaceId: this.workspaceId,
         projectId,
-        eventType: "draft.stroke.noop",
+        eventType: noopEventType,
         operationId,
         artifactRef: expectedHead,
         actorId,
@@ -7418,5 +7431,109 @@ export class WorkspaceStore {
         { cause: err },
       )
     }
+  }
+
+  getWorkspaceMetaJson<T = unknown>(key: string): T | null {
+    this.assertOpen()
+    const row = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get(key) as { value: string } | undefined
+    if (!row) return null
+    try {
+      return JSON.parse(row.value) as T
+    } catch {
+      return null
+    }
+  }
+
+  setWorkspaceMetaJson(key: string, value: unknown): void {
+    this.assertOpen()
+    const serialized = JSON.stringify(value)
+    this.db
+      .prepare(
+        `INSERT INTO workspace_meta (key, value)
+         VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, serialized)
+  }
+
+  findActiveJobIdByOperationInput(
+    projectId: string,
+    operationName: string,
+    field: string,
+    expectedValue: string,
+  ): string | null {
+    this.assertOpen()
+    const rows = this.db
+      .prepare(
+        `SELECT job_id, input_json
+         FROM jobs
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND operation_name = ?
+           AND status IN ('queued', 'running', 'validating', 'cancelling')
+         ORDER BY created_at ASC`,
+      )
+      .all(this.workspaceId, projectId, operationName) as Array<{
+      job_id: string
+      input_json: string | null
+    }>
+    for (const row of rows) {
+      if (!row.input_json) continue
+      try {
+        const parsed = JSON.parse(row.input_json) as Record<string, unknown>
+        if (parsed[field] === expectedValue) {
+          return row.job_id
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return null
+  }
+
+  recordWorkspaceEvent(params: {
+    readonly projectId: string | null
+    readonly eventType: string
+    readonly actorId: string
+    readonly artifactRef?: ArtifactRef | null
+    readonly operationId?: string | null
+    readonly payload: Record<string, unknown>
+  }): WorkspaceEvent {
+    this.assertOpen()
+    const createdAt = this.nowFn()
+    const eventRes = this.db
+      .prepare(
+        `INSERT INTO events (
+          workspace_id, project_id, event_type, operation_id,
+          artifact_id, artifact_revision, actor_id, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        this.workspaceId,
+        params.projectId,
+        params.eventType,
+        params.operationId ?? null,
+        params.artifactRef?.id ?? null,
+        params.artifactRef?.revision ?? null,
+        params.actorId,
+        JSON.stringify(params.payload),
+        createdAt,
+      )
+    const event = WorkspaceEventSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      sequence: Number(eventRes.lastInsertRowid),
+      workspaceId: this.workspaceId,
+      projectId: params.projectId,
+      eventType: params.eventType,
+      operationId: params.operationId ?? null,
+      artifactRef: params.artifactRef ?? null,
+      actorId: params.actorId,
+      payload: params.payload,
+      createdAt,
+    })
+    this.emitEventToListeners(event)
+    return event
   }
 }

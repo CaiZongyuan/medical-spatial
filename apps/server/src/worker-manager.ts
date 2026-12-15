@@ -15,6 +15,12 @@ import {
   WorkerDicomDecodeCtResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
+  WorkerHistoryApplyPatchRequestSchema,
+  WorkerHistoryApplyPatchResponseSchema,
+  WorkerHistoryCompactRequestSchema,
+  WorkerHistoryCompactResponseSchema,
+  WorkerHistoryDiffRequestSchema,
+  WorkerHistoryDiffResponseSchema,
   type WorkerImageCropPayload,
   WorkerImageCropRequestSchema,
   WorkerImageCropResponseSchema,
@@ -55,6 +61,13 @@ import type {
   DicomCtDecodeWorkerAdapter,
   DicomCtDecodeWorkerRequest,
   DicomCtDecodeWorkerResult,
+  HistoryApplyPatchWorkerRequest,
+  HistoryApplyPatchWorkerResult,
+  HistoryCompactCheckpointWorkerRequest,
+  HistoryCompactCheckpointWorkerResult,
+  HistoryDiffWorkerRequest,
+  HistoryDiffWorkerResult,
+  HistoryWorkerAdapter,
   NiftiDecodeMaskSetWorkerRequest,
   NiftiDecodeMaskSetWorkerResult,
   NiftiDecodeVolumeWorkerRequest,
@@ -259,6 +272,7 @@ export class WorkerManager
     SegReadMaskWorkerAdapter,
     NiftiWorkerAdapter,
     AnnotationWorkerAdapter,
+    HistoryWorkerAdapter,
     ObservationWorkerAdapter
 {
   private readonly persistent: boolean
@@ -980,6 +994,48 @@ export class WorkerManager
     )
   }
 
+  private async withBackgroundWorkerProcess<
+    T extends { ok: true } | { ok: false; error: ApiError },
+  >(
+    operationLabel: string,
+    fn: (proc: WorkerProcessHandle) => Promise<T>,
+  ): Promise<T> {
+    let proc: WorkerProcessHandle
+    try {
+      proc = await this.spawnWorkerProcess()
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_UNAVAILABLE",
+          message: `Background spatial worker process could not be started for ${operationLabel}.`,
+          retryable: true,
+        },
+      } as T
+    }
+
+    this.ephemeralProcesses.add(proc)
+    try {
+      if (this.closed) {
+        return {
+          ok: false,
+          error: {
+            code: "WORKER_UNAVAILABLE",
+            message: "Spatial worker manager is shutting down.",
+            retryable: true,
+          },
+        } as T
+      }
+      return await fn(proc)
+    } finally {
+      try {
+        await proc.terminate()
+      } finally {
+        this.ephemeralProcesses.delete(proc)
+      }
+    }
+  }
+
   private async runStructuredWorkerOperation<TResult>(params: {
     operation: string
     request: Record<string, unknown>
@@ -989,6 +1045,7 @@ export class WorkerManager
         | { success: false }
     }
     timeoutMs: number
+    useBackgroundWorker?: boolean
     options?: {
       onProgress?: (progress: WorkerProgressMessage) => void
       signal?: AbortSignal
@@ -1007,7 +1064,10 @@ export class WorkerManager
       }
     }
 
-    return this.withWorkerProcess(params.operation, async (proc) => {
+    const runner = params.useBackgroundWorker
+      ? this.withBackgroundWorkerProcess.bind(this)
+      : this.withWorkerProcess.bind(this)
+    return runner(params.operation, async (proc) => {
       try {
         const rawLine = await proc.sendRequest(params.request, params.timeoutMs, {
           onProgress: params.options?.onProgress,
@@ -1214,6 +1274,79 @@ export class WorkerManager
       request,
       responseSchema: WorkerAnnotationApplyStrokeResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeHistoryApplyPatch(
+    payload: HistoryApplyPatchWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<HistoryApplyPatchWorkerResult> {
+    const request = WorkerHistoryApplyPatchRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `hist-patch-${++this.sequence}`,
+      type: "operation",
+      operation: "history.applyPatch",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "history.applyPatch",
+      request,
+      responseSchema: WorkerHistoryApplyPatchResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeHistoryDiff(
+    payload: HistoryDiffWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<HistoryDiffWorkerResult> {
+    const request = WorkerHistoryDiffRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `hist-diff-${++this.sequence}`,
+      type: "operation",
+      operation: "history.diff",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "history.diff",
+      request,
+      responseSchema: WorkerHistoryDiffResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeHistoryCompactCheckpoint(
+    payload: HistoryCompactCheckpointWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<HistoryCompactCheckpointWorkerResult> {
+    const request = WorkerHistoryCompactRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `hist-compact-${++this.sequence}`,
+      type: "operation",
+      operation: "history.compactCheckpoint",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "history.compactCheckpoint",
+      request,
+      responseSchema: WorkerHistoryCompactResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      useBackgroundWorker: true,
       options,
     })
   }
