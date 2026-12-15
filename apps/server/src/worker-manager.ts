@@ -57,6 +57,12 @@ import {
   WorkerSegmentationOverlayResponseSchema,
   WorkerSpatialReconstructRequestSchema,
   WorkerSpatialReconstructResponseSchema,
+  type WorkerSpatialResamplePayload,
+  WorkerSpatialResampleRequestSchema,
+  WorkerSpatialResampleResponseSchema,
+  type WorkerSpatialTransformPointPayload,
+  WorkerSpatialTransformPointRequestSchema,
+  WorkerSpatialTransformPointResponseSchema,
   WorkerSpatialVolumeRequestSchema,
   WorkerSpatialVolumeResponseSchema,
   type HealthData,
@@ -104,6 +110,9 @@ import type {
   SpatialReconstructWorkerAdapter,
   SpatialReconstructWorkerRequest,
   SpatialReconstructWorkerResult,
+  SpatialResampleWorkerResult,
+  SpatialTransformPointWorkerResult,
+  SpatialTransformWorkerAdapter,
   SpatialVolumeWorkerAdapter,
   SpatialVolumeWorkerRequest,
   SpatialVolumeWorkerResult,
@@ -311,7 +320,8 @@ export class WorkerManager
     SegmentOpsWorkerAdapter,
     ObservationWorkerAdapter,
     SpatialVolumeWorkerAdapter,
-    SpatialReconstructWorkerAdapter
+    SpatialReconstructWorkerAdapter,
+    SpatialTransformWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -1878,6 +1888,57 @@ export class WorkerManager
       pool: "background",
       request,
       responseSchema: WorkerSpatialReconstructResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSpatialTransformPoint(
+    payload: WorkerSpatialTransformPointPayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<SpatialTransformPointWorkerResult> {
+    const request = WorkerSpatialTransformPointRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-tx-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.transformPoint",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.transformPoint",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerSpatialTransformPointResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeSpatialResample(
+    payload: WorkerSpatialResamplePayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SpatialResampleWorkerResult> {
+    const request = WorkerSpatialResampleRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-res-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.resample",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.resample",
+      pool: "background",
+      request,
+      responseSchema: WorkerSpatialResampleResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })
