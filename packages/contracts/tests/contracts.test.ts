@@ -4,13 +4,22 @@ import {
   ApiErrorResponseSchema,
   ArtifactRefSchema,
   AssetRefSchema,
+  CtDecodedSummarySchema,
+  DicomDecodePairRequestSchema,
+  DicomPairingProbeResultSchema,
   HealthResponseSchema,
+  HuSampleSchema,
   PatientSpatialReferenceSchema,
   RegularGridSchema,
   SCHEMA_VERSION,
+  SegmentDecodedSummarySchema,
+  SegmentOverlapEntrySchema,
+  SourceFrameMappingSchema,
   SpatialReferenceSchema,
   VolumeArrayDescriptorSchema,
   WORKER_PROTOCOL_VERSION,
+  WorkerDicomDecodePairRequestSchema,
+  WorkerDicomDecodePairResponseSchema,
   WorkerProbeRequestSchema,
   WorkerProbeResponseSchema,
   checkSchemaVersion,
@@ -169,6 +178,27 @@ describe("@medical-spatial/contracts", () => {
     expect(exported.schemas.GeometryProbeResponse).toMatchObject({
       type: "object",
     })
+    expect(exported.schemas.DicomDecodePairRequest).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.DicomPairingProbeResult).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.CtDecodedSummary).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.SegmentDecodedSummary).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.SegmentOverlapEntry).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.HuSample).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.SourceFrameMapping).toMatchObject({
+      type: "object",
+    })
   })
 
   it("validates shared geometry-v1.json spatial vectors, non-patient spaces, and version compatibility", () => {
@@ -235,5 +265,244 @@ describe("@medical-spatial/contracts", () => {
         geometryVectors.versionCompatibilityCases.unsupportedSchemaVersionV2,
       ).success,
     ).toBe(false)
+  })
+
+  it("validates DICOM CT + BINARY SEG pairing probe contracts, rejects path leaks, and distinguishes error codes", () => {
+    const shaA = "a".repeat(64)
+    const shaB = "b".repeat(64)
+    const shaC = "c".repeat(64)
+    const shaD = "d".repeat(64)
+    const shaE = "e".repeat(64)
+
+    const sampleCt = {
+      schemaVersion: 1 as const,
+      patientId: "CRLM-CT-1005",
+      studyInstanceUID: "1.3.6.1.4.1.14519.5.2.1.1",
+      seriesInstanceUID: "1.3.6.1.4.1.14519.5.2.1.2",
+      frameOfReferenceUID: "1.3.6.1.4.1.14519.5.2.1.3",
+      modality: "CT" as const,
+      transferSyntaxUID: "1.2.840.10008.1.2.1",
+      sliceCount: 2,
+      sliceThicknessTagMm: 2.5,
+      physicalSliceSpacingMm: 1.5,
+      physicalSpacingMaxDeviationMm: 0,
+      maxLateralDriftMm: 0,
+      instanceNumberOrderRelativeToNormal: "descending" as const,
+      grid: {
+        schemaVersion: 1 as const,
+        spatial: {
+          kind: "patient" as const,
+          frameId: "dicom-for:1.3.6.1.4.1.14519.5.2.1.3",
+          dicomFrameOfReferenceUID: "1.3.6.1.4.1.14519.5.2.1.3",
+          coordinateSystem: "LPS" as const,
+          unit: "mm" as const,
+        },
+        dimensionsXYZ: [512, 512, 2] as [number, number, number],
+        voxelToWorld: [
+          0.771484, 0, 0, -197.5,
+          0, 0.771484, 0, -213.5,
+          0, 0, 1.5, -423.0,
+          0, 0, 0, 1,
+        ],
+        voxelConvention: "zero-based-voxel-center" as const,
+        storageOrder: "x-fastest" as const,
+        dtype: "int16" as const,
+      },
+      arrayDescriptor: {
+        schemaVersion: 1 as const,
+        memoryOrder: "zyx" as const,
+        storageOrder: "x-fastest" as const,
+        endianness: "little" as const,
+        shapeZYX: [2, 512, 512] as [number, number, number],
+        dtype: "int16" as const,
+        byteLength: 2 * 512 * 512 * 2,
+      },
+      rawBinarySha256: shaA,
+      relativeBinaryPath: "ct.int16.bin",
+      relativeManifestPath: "ct-manifest.json",
+      rescaleUniform: true,
+      rescaleSlopeRange: [1, 1] as [number, number],
+      rescaleInterceptRange: [-1024, -1024] as [number, number],
+      huRange: { min: -3024, max: 1400 },
+      fovComparison: {
+        originalFovBoundsLPS: {
+          minLPS: [-197.5, -213.5, -423.0] as [number, number, number],
+          maxLPS: [196.728324, 180.728324, -421.5] as [number, number, number],
+        },
+        reconstructedFovBoundsLPS: {
+          minLPS: [-197.5, -213.5, -423.0] as [number, number, number],
+          maxLPS: [196.728324, 180.728324, -421.5] as [number, number, number],
+        },
+        maxBoundsDiffMm: 0,
+        extentMmXYZ: [394.228324, 394.228324, 1.5] as [number, number, number],
+        matchesOriginalFov: true,
+      },
+      sourceSeriesDigestSha256: shaB,
+      sliceOrder: [
+        {
+          zIndex: 0,
+          sopInstanceUID: "1.3.6.1.4.1.14519.5.2.1.10",
+          instanceNumber: 183,
+          imagePositionPatient: [-197.5, -213.5, -423.0] as [number, number, number],
+          rescaleSlope: 1,
+          rescaleIntercept: -1024,
+          sourceSha256: shaC,
+        },
+        {
+          zIndex: 1,
+          sopInstanceUID: "1.3.6.1.4.1.14519.5.2.1.11",
+          instanceNumber: 182,
+          imagePositionPatient: [-197.5, -213.5, -421.5] as [number, number, number],
+          rescaleSlope: 1,
+          rescaleIntercept: -1024,
+          sourceSha256: shaD,
+        },
+      ],
+    }
+
+    const sampleSeg = {
+      segmentNumber: 1,
+      segmentLabel: "Liver",
+      voxelCount: 100,
+      volumeMm3: 89.278134,
+      volumeMl: 0.089278,
+      nonEmptySliceCount: 1,
+      referencedFrameCount: 1,
+      zeroFilledSliceCount: 1,
+      boundingBoxXYZHalfOpen: {
+        minXYZ: [10, 20, 0] as [number, number, number],
+        maxXYZ: [20, 30, 1] as [number, number, number],
+      },
+      logicalMaskSha256: shaE,
+      relativeMaskPath: "masks/segment_1.u8.bin",
+      maskByteLength: 2 * 512 * 512,
+      maskFileSha256: shaE,
+    }
+
+    const sampleOverlap = {
+      segmentNumbers: [1, 5] as [number, number],
+      segmentLabels: ["Liver", "Tumor_1"] as [string, string],
+      overlapVoxelCount: 50,
+      overlapVolumeMm3: 44.639067,
+      overlapVolumeMl: 0.044639,
+      relation: "a_contains_b" as const,
+    }
+
+    const sampleHu = {
+      id: "tumor_1_interior",
+      voxelXYZ: [124, 167, 1] as [number, number, number],
+      lpsMm: [-101.835984, -84.662172, -421.5] as [number, number, number],
+      rawValue: 1101,
+      rescaleSlope: 1,
+      rescaleIntercept: -1024,
+      hu: 77,
+      segmentNumbers: [1, 5],
+      segmentLabels: ["Liver", "Tumor_1"],
+    }
+
+    const sampleMapping = {
+      frameIndex: 0,
+      segmentNumber: 1,
+      referencedSopInstanceUid: "1.3.6.1.4.1.14519.5.2.1.10",
+      ctSliceIndex: 0,
+      sourceSegSopInstanceUid: "1.3.6.1.4.1.14519.5.2.1.99",
+      imagePositionPatient: [-197.5, -213.5, -423.0] as [number, number, number],
+      positionErrorMm: 0,
+      nonZeroVoxelCount: 100,
+    }
+
+    const probeResult = {
+      schemaVersion: 1 as const,
+      status: "ok" as const,
+      caseSummary: {
+        patientId: "CRLM-CT-1005",
+        studyInstanceUID: sampleCt.studyInstanceUID,
+        frameOfReferenceUID: sampleCt.frameOfReferenceUID,
+        segSeriesInstanceUID: "1.3.6.1.4.1.14519.5.2.1.88",
+        segSopInstanceUID: "1.3.6.1.4.1.14519.5.2.1.99",
+        segSourceSha256: shaA,
+        segTransferSyntaxUID: "1.2.840.10008.1.2.1",
+        segSegmentationType: "BINARY" as const,
+        segFrameCount: 1,
+        segmentCount: 1,
+      },
+      ct: sampleCt,
+      segments: [sampleSeg],
+      overlaps: [sampleOverlap],
+      huSamples: [sampleHu],
+      sourceFrameMappings: [sampleMapping],
+      segmentationLogicalDigestSha256: shaE,
+      relativeSegManifestPath: "seg-manifest.json",
+      futureAdditiveField: "v1.1-forward-compat",
+    }
+
+    expect(CtDecodedSummarySchema.parse(sampleCt).physicalSliceSpacingMm).toBe(1.5)
+    expect(SegmentDecodedSummarySchema.parse(sampleSeg).segmentLabel).toBe("Liver")
+    expect(SegmentOverlapEntrySchema.parse(sampleOverlap).relation).toBe("a_contains_b")
+    expect(HuSampleSchema.parse(sampleHu).hu).toBe(77)
+    expect(SourceFrameMappingSchema.parse(sampleMapping).ctSliceIndex).toBe(0)
+
+    const parsedProbe = DicomPairingProbeResultSchema.parse(probeResult) as Record<string, unknown>
+    expect(parsedProbe.status).toBe("ok")
+    expect(parsedProbe.futureAdditiveField).toBe("v1.1-forward-compat")
+    expect(DicomPairingProbeResultSchema["~standard"].version).toBe(1)
+
+    // Worker request/response schemas
+    const workerReq = WorkerDicomDecodePairRequestSchema.parse({
+      schemaVersion: 1,
+      id: "decode-1",
+      type: "operation",
+      operation: "dicom.decodePair",
+      payload: DicomDecodePairRequestSchema.parse({
+        schemaVersion: 1,
+        ctDir: "ct",
+        segFile: "seg/seg.dcm",
+      }),
+    })
+    expect(workerReq.operation).toBe("dicom.decodePair")
+    const workerRes = WorkerDicomDecodePairResponseSchema.parse({
+      schemaVersion: 1,
+      id: "decode-1",
+      ok: true,
+      operation: "dicom.decodePair",
+      result: probeResult,
+    })
+    expect(workerRes.result.caseSummary.segSegmentationType).toBe("BINARY")
+
+    // Reject path leaks and traversal in relative output paths
+    expect(
+      SegmentDecodedSummarySchema.safeParse({
+        ...sampleSeg,
+        relativeMaskPath: "C:\\Users\\alice\\masks\\segment_1.u8.bin",
+      }).success,
+    ).toBe(false)
+    expect(
+      CtDecodedSummarySchema.safeParse({
+        ...sampleCt,
+        relativeBinaryPath: "../escape/ct.int16.bin",
+      }).success,
+    ).toBe(false)
+
+    // Reject breaking schemaVersion: 2
+    expect(
+      DicomPairingProbeResultSchema.safeParse({
+        ...probeResult,
+        schemaVersion: 2,
+      }).success,
+    ).toBe(false)
+
+    // Verify SPATIAL_MISMATCH, UNSUPPORTED_FORMAT, and INVALID_ARGUMENT remain distinct
+    for (const code of ["SPATIAL_MISMATCH", "UNSUPPORTED_FORMAT", "INVALID_ARGUMENT"] as const) {
+      const err = ApiErrorResponseSchema.parse({
+        ok: false,
+        operationId: "dicom.decodePair",
+        error: {
+          code,
+          message: `Rejected with ${code}.`,
+          retryable: false,
+        },
+      })
+      expect(err.error.code).toBe(code)
+    }
   })
 })

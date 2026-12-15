@@ -150,6 +150,47 @@ def handle_message(payload: Any) -> tuple[dict[str, Any], bool]:
                 False,
             )
 
+        if operation == "dicom.decodePair":
+            from .dicom_decode import DicomDecodeError, run_dicom_decode_pair_operation
+
+            try:
+                result = run_dicom_decode_pair_operation(payload.get("payload"))
+            except DicomDecodeError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing dicom.decodePair.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "dicom.decodePair",
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,
