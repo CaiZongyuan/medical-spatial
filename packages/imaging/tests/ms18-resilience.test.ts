@@ -903,4 +903,162 @@ describe("@medical-spatial/imaging MS-18 Resilience, Frame Quality & Degradation
     expect(scheduler.getCachedBytes()).toBe(300)
     scheduler.dispose()
   })
+
+  it("Blocker 1 regression: real DOM webglcontextlost -> webglcontextrestored auto-recovers from pinned revision with zero leaked listeners or unhandled rejections", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    const volRef: ArtifactRef = { id: "vol-dom-ctx", revision: 5 }
+    const segRef: ArtifactRef = { id: "seg-dom-ctx", revision: 6 }
+    const fix = createStudyFixture({
+      volumeRef: volRef,
+      segRef,
+      name: "DOM Context Loss CT",
+      projectId: "proj-dom-ctx",
+      workspaceId: "ws-ms18",
+      authSessionId: "auth-dom-ctx",
+      permissions: ["artifact:read", "artifact:write"],
+      tumorHu: 77,
+    })
+
+    const viewer = mountViewer({
+      container,
+      dataSource: fix.dataSource,
+      autoHydrateMpr: true,
+    })
+
+    await viewer.open(volRef, {
+      segmentation: segRef,
+      initialCrosshairVoxel: [7, 6, 5],
+      waitForMpr: true,
+    })
+
+    const preLossProbes = viewer.probePlaneLandmarks()
+    const axialStageCanvas = container.querySelector(
+      '[data-testid="ms-viewer-stage-axial"]',
+    ) as HTMLCanvasElement
+    expect(axialStageCanvas).not.toBeNull()
+
+    // Dispatch REAL DOM webglcontextlost event on the canvas (do NOT call simulateContextLoss/restoreContext manually)
+    const lostEv = new Event("webglcontextlost", { cancelable: true })
+    axialStageCanvas.dispatchEvent(lostEv)
+    expect(lostEv.defaultPrevented).toBe(true)
+
+    const lostState = viewer.snapshot()
+    expect(lostState.stage).toBe("context-lost")
+    expect(lostState.contextLost).toBe(true)
+    expect(lostState.telemetry.contextLossCount).toBe(1)
+    expect(lostState.capabilities.blockReasonCode).toBe("CONTEXT_LOST")
+
+    // Dispatch REAL DOM webglcontextrestored event -> MUST auto-recover from pinned volume@5 & seg@6
+    axialStageCanvas.dispatchEvent(new Event("webglcontextrestored"))
+    await new Promise((r) => setTimeout(r, 25))
+
+    const recovered = viewer.snapshot()
+    expect(recovered.stage).toBe("mpr-ready")
+    expect(recovered.contextLost).toBe(false)
+    expect(recovered.interactive).toBe(true)
+    expect(recovered.telemetry.contextRecoveryCount).toBe(1)
+    expect(recovered.volumeRef).toEqual(volRef)
+    expect(recovered.segmentationRef).toEqual(segRef)
+    expect(recovered.telemetry.cachedVolumeCount).toBe(1)
+
+    const postProbes = viewer.probePlaneLandmarks()
+    expect(postProbes.axial.worldLPS).toEqual(preLossProbes.axial.worldLPS)
+    expect(postProbes.axial.hu).toBe(77)
+    expect(postProbes.axial.roundtripErrorMm).toBe(0)
+
+    // Dispatching a second stale webglcontextrestored on the old canvas must be a no-op
+    axialStageCanvas.dispatchEvent(new Event("webglcontextrestored"))
+    await new Promise((r) => setTimeout(r, 15))
+    expect(viewer.snapshot().telemetry.contextRecoveryCount).toBe(1)
+
+    // Mid-recovery dispose must not trigger unhandled rejection and must drop listeners to 0
+    const unhandled: unknown[] = []
+    const onUnhandled = (ev: PromiseRejectionEvent) => {
+      unhandled.push(ev.reason)
+    }
+    window.addEventListener("unhandledrejection", onUnhandled)
+    try {
+      axialStageCanvas.dispatchEvent(
+        new Event("webglcontextlost", { cancelable: true }),
+      )
+      expect(viewer.snapshot().stage).toBe("context-lost")
+      axialStageCanvas.dispatchEvent(new Event("webglcontextrestored"))
+      viewer.dispose()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(unhandled.length).toBe(0)
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled)
+    }
+
+    expect(viewer.snapshot().telemetry.activeListenerCount).toBe(0)
+    expect(viewer.snapshot().telemetry.cachedVolumeCount).toBe(0)
+    container.remove()
+  })
+
+  it("Blocker 2 regression: revalidateSpatialMapping never promotes lossy-placeholder to verified-lossless", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    const volLossy: ArtifactRef = { id: "vol-lossy-guard", revision: 1 }
+    const lossyFix = createStudyFixture({
+      volumeRef: volLossy,
+      name: "Genuinely Lossy Preview CT",
+      projectId: "proj-lossy-guard",
+      workspaceId: "ws-ms18",
+      authSessionId: "auth-lossy-guard",
+      permissions: ["artifact:read", "artifact:write"],
+      tumorHu: 77,
+      sliceQualityByZ: new Map([[5, "lossy-placeholder"]]),
+    })
+
+    const viewer = mountViewer({
+      container,
+      dataSource: lossyFix.dataSource,
+      autoHydrateMpr: false,
+    })
+
+    await viewer.open(volLossy, {
+      initialCrosshairVoxel: [7, 6, 5],
+      hydrateMpr: false,
+    })
+    expect(viewer.snapshot().frameQuality).toBe("lossy-placeholder")
+    expect(viewer.snapshot().capabilities.blockReasonCode).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+
+    // Invalidate spatial mapping -> stale-mapping
+    viewer.invalidateSpatialMapping("Transform changed")
+    expect(viewer.snapshot().frameQuality).toBe("stale-mapping")
+    expect(viewer.snapshot().capabilities.blockReasonCode).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+
+    // Revalidate spatial mapping -> MUST restore "lossy-placeholder", NOT "verified-lossless"!
+    viewer.revalidateSpatialMapping()
+    const afterRevalidate = viewer.snapshot()
+    expect(afterRevalidate.frameQuality).toBe("lossy-placeholder")
+    expect(afterRevalidate.capabilities.canEdit).toBe(false)
+    expect(afterRevalidate.capabilities.canMeasure3D).toBe(false)
+    expect(afterRevalidate.capabilities.canObserveQuantitative).toBe(false)
+    expect(afterRevalidate.capabilities.blockReasonCode).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+    for (const action of ["edit", "measure-3d", "observe-quantitative"] as const) {
+      const res = viewer.tryQuantitativeAction(action, () => 99)
+      expect(res.ok).toBe(false)
+      expect(res.code).toBe("FRAME_QUALITY_BLOCKED")
+    }
+
+    // Even explicit setFrameQuality("verified-lossless") cannot spoof a genuinely lossy source
+    viewer.setFrameQuality("verified-lossless")
+    expect(viewer.snapshot().frameQuality).toBe("lossy-placeholder")
+    expect(viewer.tryQuantitativeAction("measure-3d", () => 99).code).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+
+    viewer.dispose()
+    container.remove()
+  })
 })

@@ -486,6 +486,8 @@ export class ViewerController {
   private activeVolumeImageIds: string[] = []
   private webglContextAbort: AbortController | null = null
   private attachedWebglCanvases: HTMLCanvasElement[] = []
+  private pendingContextRestoreAbort: AbortController | null = null
+  private pendingContextRestoreCount = 0
   private renderMode: "cornerstone-webgl2" | "canvas2d-fallback" | "empty" =
     "empty"
 
@@ -513,6 +515,12 @@ export class ViewerController {
   private missingGeometryFields: string[] = []
   private frameQuality: FrameQuality = "verified-lossless"
   private frameQualityReason: string | null = null
+  private loadedSourceFrameQuality: FrameQuality = "verified-lossless"
+  private loadedSourceFrameQualityReason: string | null = null
+  private sourceFrameQuality: FrameQuality = "verified-lossless"
+  private sourceFrameQualityReason: string | null = null
+  private spatialMappingStale = false
+  private spatialMappingStaleReason: string | null = null
   private missingSliceIndices = new Set<number>()
   private explicitPreviewMeshBytes: number | null = null
 
@@ -848,6 +856,16 @@ export class ViewerController {
       listenerAbort: new AbortController(),
     }
     this.bindPlanePointerEvents(binding)
+    stageCanvas.addEventListener(
+      "webglcontextlost",
+      (ev) => {
+        if (typeof ev.preventDefault === "function") {
+          ev.preventDefault()
+        }
+        this.handleWebGLContextLost(stageCanvas)
+      },
+      { signal: binding.listenerAbort.signal },
+    )
     return binding
   }
 
@@ -958,15 +976,20 @@ export class ViewerController {
     )
   }
 
+  private getCanvasLogicalSize(binding: PlaneBinding): readonly [number, number] {
+    const rect = binding.hostEl.getBoundingClientRect()
+    const w = rect.width || binding.stageCanvas.width || 256
+    const h = rect.height || binding.stageCanvas.height || 256
+    return [w, h]
+  }
+
   private canvasPointTo2DVoxel(
     binding: PlaneBinding,
     cx: number,
     cy: number,
   ): [number, number, number] | null {
     if (!this.dimensionsXYZ || !this.crosshairVoxel) return null
-    const rect = binding.hostEl.getBoundingClientRect()
-    const w = rect.width || binding.stageCanvas.width || 256
-    const h = rect.height || binding.stageCanvas.height || 256
+    const [w, h] = this.getCanvasLogicalSize(binding)
     const [nx, ny] = this.dimensionsXYZ
     const [, , vz] = this.crosshairVoxel
     const normX = ((cx - w / 2 - binding.pan[0]) / binding.zoom + w / 2) / w
@@ -992,9 +1015,7 @@ export class ViewerController {
       }
     }
 
-    const rect = binding.hostEl.getBoundingClientRect()
-    const w = rect.width || binding.stageCanvas.width || 256
-    const h = rect.height || binding.stageCanvas.height || 256
+    const [w, h] = this.getCanvasLogicalSize(binding)
     const [nx, ny, nz] = this.grid.dimensionsXYZ
     const [vx, vy, vz] = this.crosshairVoxel
     const sliceW = binding.plane === "sagittal" ? ny : nx
@@ -1254,14 +1275,54 @@ export class ViewerController {
     }
   }
 
+  private syncEffectiveFrameQuality(): void {
+    if (this.spatialMappingStale) {
+      this.frameQuality = "stale-mapping"
+      this.frameQualityReason =
+        this.spatialMappingStaleReason ??
+        "Viewport spatial mapping invalidated — re-validation required before quantitative operations."
+      return
+    }
+    if (this.missingSliceIndices.size > 0) {
+      this.frameQuality = "incomplete-frames"
+      this.frameQualityReason =
+        this.sourceFrameQuality === "incomplete-frames" &&
+        this.sourceFrameQualityReason
+          ? this.sourceFrameQualityReason
+          : `Incomplete series (${this.missingSliceIndices.size} missing slice(s)).`
+      return
+    }
+    this.frameQuality = this.sourceFrameQuality
+    this.frameQualityReason =
+      this.sourceFrameQuality === "verified-lossless"
+        ? null
+        : (this.sourceFrameQualityReason ??
+          `Frame quality degraded to "${this.sourceFrameQuality}" — quantitative edit, observation, and 3D measurement disabled.`)
+  }
+
   setFrameQuality(quality: FrameQuality, reason?: string | null): void {
     if (this.disposed) return
-    this.frameQuality = quality
-    this.frameQualityReason =
-      quality === "verified-lossless"
-        ? null
-        : (reason ??
-          `Frame quality degraded to "${quality}" — quantitative edit, observation, and 3D measurement disabled.`)
+    if (quality === "stale-mapping") {
+      this.spatialMappingStale = true
+      this.spatialMappingStaleReason =
+        reason ??
+        "Viewport spatial mapping invalidated — re-validation required before quantitative operations."
+    } else if (quality === "verified-lossless") {
+      // Clear only spatial staleness & manual demo overrides; never promote a genuinely
+      // non-lossless or incomplete loaded source to "verified-lossless".
+      this.spatialMappingStale = false
+      this.spatialMappingStaleReason = null
+      this.sourceFrameQuality = this.loadedSourceFrameQuality
+      this.sourceFrameQualityReason = this.loadedSourceFrameQualityReason
+    } else {
+      this.spatialMappingStale = false
+      this.spatialMappingStaleReason = null
+      this.sourceFrameQuality = quality
+      this.sourceFrameQualityReason =
+        reason ??
+        `Frame quality degraded to "${quality}" — quantitative edit, observation, and 3D measurement disabled.`
+    }
+    this.syncEffectiveFrameQuality()
     this.renderOverlays()
     this.emit()
   }
@@ -1269,19 +1330,23 @@ export class ViewerController {
   invalidateSpatialMapping(
     reason = "Viewport spatial mapping invalidated — re-validation required before quantitative operations.",
   ): void {
-    this.setFrameQuality("stale-mapping", reason)
+    if (this.disposed) return
+    this.spatialMappingStale = true
+    this.spatialMappingStaleReason = reason
+    this.syncEffectiveFrameQuality()
+    this.renderOverlays()
+    this.emit()
   }
 
   revalidateSpatialMapping(): void {
     if (this.disposed) return
-    if (this.missingSliceIndices.size > 0) {
-      this.setFrameQuality(
-        "incomplete-frames",
-        `Incomplete series (${this.missingSliceIndices.size} missing slice(s)).`,
-      )
-      return
-    }
-    this.setFrameQuality("verified-lossless", null)
+    // Clears ONLY spatial-mapping staleness; preserves underlying sourceFrameQuality
+    // (such as "lossy-placeholder" or "incomplete-frames") so non-lossless sources stay blocked.
+    this.spatialMappingStale = false
+    this.spatialMappingStaleReason = null
+    this.syncEffectiveFrameQuality()
+    this.renderOverlays()
+    this.emit()
   }
 
   // --- Resource Budget Watermarks & 4-Step Staged Degradation ---
@@ -1573,14 +1638,7 @@ export class ViewerController {
             if (typeof ev.preventDefault === "function") {
               ev.preventDefault()
             }
-            this.handleWebGLContextLost()
-          },
-          { signal: abort.signal },
-        )
-        canvas.addEventListener(
-          "webglcontextrestored",
-          () => {
-            void this.restoreContext()
+            this.handleWebGLContextLost(canvas)
           },
           { signal: abort.signal },
         )
@@ -1597,9 +1655,23 @@ export class ViewerController {
     this.attachedWebglCanvases = []
   }
 
-  private handleWebGLContextLost(): void {
+  private clearPendingContextRestoreListeners(): void {
+    if (this.pendingContextRestoreAbort) {
+      this.pendingContextRestoreAbort.abort()
+      this.pendingContextRestoreAbort = null
+    }
+    this.pendingContextRestoreCount = 0
+  }
+
+  private handleWebGLContextLost(sourceCanvas?: HTMLCanvasElement): void {
     if (this.disposed || this.contextLost) return
     this.capturePinnedRecoverySnapshot()
+
+    const restoreTargets = new Set<HTMLCanvasElement>(this.attachedWebglCanvases)
+    if (sourceCanvas) {
+      restoreTargets.add(sourceCanvas)
+    }
+
     this.contextLost = true
     this.contextLossCount += 1
     this.interactive = false
@@ -1607,6 +1679,33 @@ export class ViewerController {
     this.scheduler.cancelBackgroundRequests()
     this.releaseCornerstoneResources()
     this.renderMode = "empty"
+
+    // Preserve dedicated webglcontextrestored listeners across releaseCornerstoneResources()
+    // so real DOM `webglcontextrestored` events automatically trigger pinned-revision recovery.
+    this.clearPendingContextRestoreListeners()
+    if (restoreTargets.size > 0) {
+      const restoreAbort = new AbortController()
+      this.pendingContextRestoreAbort = restoreAbort
+      for (const canvas of restoreTargets) {
+        canvas.addEventListener(
+          "webglcontextrestored",
+          () => {
+            void this.restoreContext().catch((err) => {
+              if (!isAbortLikeError(err) && !this.disposed) {
+                const msg =
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to recover WebGL context."
+                this.emitError("WEBGL_CONTEXT_RESTORE_FAILED", msg)
+              }
+            })
+          },
+          { signal: restoreAbort.signal, once: true },
+        )
+      }
+      this.pendingContextRestoreCount = restoreTargets.size
+    }
+
     for (const plane of MPR_PLANES) {
       this.renderPlaneOverlay(plane)
     }
@@ -1617,17 +1716,19 @@ export class ViewerController {
   /**
    * Deterministic helper for tests and M2 Ship: simulates GPU `webglcontextlost`
    * (dispatching a real cancelable `webglcontextlost` event on an attached WebGL canvas
-   * when present, or invoking the handler directly in Canvas2D/happy-dom environments).
+   * when present, or on the axial stage canvas in Canvas2D/happy-dom environments).
    */
   simulateContextLoss(): void {
     if (this.disposed || this.contextLost) return
-    const firstCanvas = this.attachedWebglCanvases[0]
-    if (firstCanvas && typeof Event !== "undefined") {
+    const targetCanvas =
+      this.attachedWebglCanvases[0] ??
+      this.planeBindings.get("axial")?.stageCanvas
+    if (targetCanvas && typeof Event !== "undefined") {
       const ev = new Event("webglcontextlost", { cancelable: true })
-      firstCanvas.dispatchEvent(ev)
+      targetCanvas.dispatchEvent(ev)
       if (this.contextLost) return
     }
-    this.handleWebGLContextLost()
+    this.handleWebGLContextLost(targetCanvas)
   }
 
   /**
@@ -1642,6 +1743,7 @@ export class ViewerController {
       return this.snapshot()
     }
 
+    this.clearPendingContextRestoreListeners()
     const pinned = this.pinnedRecoveryTarget
     this.contextLost = false
     this.contextRecoveryCount += 1
@@ -1728,6 +1830,10 @@ export class ViewerController {
       waitForMpr: pinned.wasMprReady,
     })
 
+    if (this.disposed) {
+      return this.snapshot()
+    }
+
     this.windowWidth = pinned.windowWidth
     this.windowLevel = pinned.windowLevel
     this.windowPresetId = pinned.windowPresetId
@@ -1773,6 +1879,7 @@ export class ViewerController {
     }
 
     const gen = ++this.openGeneration
+    this.clearPendingContextRestoreListeners()
     this.cancelInFlightOpen()
     this.releaseActiveVolumeResources()
 
@@ -1820,6 +1927,12 @@ export class ViewerController {
     this.missingGeometryFields = []
     this.frameQuality = "verified-lossless"
     this.frameQualityReason = null
+    this.loadedSourceFrameQuality = "verified-lossless"
+    this.loadedSourceFrameQualityReason = null
+    this.sourceFrameQuality = "verified-lossless"
+    this.sourceFrameQualityReason = null
+    this.spatialMappingStale = false
+    this.spatialMappingStaleReason = null
     this.missingSliceIndices.clear()
     this.firstFrameEmittedForOpen = false
     this.firstFrameCount = 0
@@ -1986,24 +2099,32 @@ export class ViewerController {
         for (const mz of volDesc.missingSliceIndices) {
           this.missingSliceIndices.add(mz)
         }
-        this.frameQuality = "incomplete-frames"
-        this.frameQualityReason =
+        const reason =
           volDesc.qualityReason ??
           `Incomplete series: missing slice indices [${volDesc.missingSliceIndices.join(", ")}].`
-      } else if (volDesc.frameQuality && volDesc.frameQuality !== "verified-lossless") {
-        this.frameQuality = volDesc.frameQuality
-        this.frameQualityReason =
+        this.loadedSourceFrameQuality = "incomplete-frames"
+        this.loadedSourceFrameQualityReason = reason
+        this.sourceFrameQuality = "incomplete-frames"
+        this.sourceFrameQualityReason = reason
+      } else if (
+        volDesc.frameQuality &&
+        volDesc.frameQuality !== "verified-lossless"
+      ) {
+        const reason =
           volDesc.qualityReason ??
           `Volume frame quality is "${volDesc.frameQuality}" — quantitative operations disabled.`
-      } else if (
-        firstSlice.frameQuality &&
-        firstSlice.frameQuality !== "verified-lossless"
-      ) {
-        this.frameQuality = firstSlice.frameQuality
-        this.frameQualityReason =
-          firstSlice.qualityReason ??
-          `Slice z=${initZ} frame quality is "${firstSlice.frameQuality}" — quantitative operations disabled.`
+        if (volDesc.frameQuality === "stale-mapping") {
+          this.spatialMappingStale = true
+          this.spatialMappingStaleReason = reason
+        } else {
+          this.loadedSourceFrameQuality = volDesc.frameQuality
+          this.loadedSourceFrameQualityReason = reason
+          this.sourceFrameQuality = volDesc.frameQuality
+          this.sourceFrameQualityReason = reason
+        }
       }
+      this.applySliceQuality(firstSlice)
+      this.syncEffectiveFrameQuality()
 
       this.commitAxialSliceIntoSharedVolume(firstSlice)
 
@@ -2362,9 +2483,7 @@ export class ViewerController {
                   return
                 }
                 if (allowPartialFrames && !isAbortLikeError(err)) {
-                  this.missingSliceIndices.add(z)
-                  this.frameQuality = "incomplete-frames"
-                  this.frameQualityReason = `Incomplete series: missing slice(s) [${[...this.missingSliceIndices].sort((a, b) => a - b).join(", ")}].`
+                  this.recordMissingSlice(z)
                   return
                 }
                 throw err
@@ -2401,9 +2520,7 @@ export class ViewerController {
           this.commitAxialSliceIntoSharedVolume(validSlice)
         } catch (err) {
           if (allowPartialFrames && !isAbortLikeError(err)) {
-            this.missingSliceIndices.add(z)
-            this.frameQuality = "incomplete-frames"
-            this.frameQualityReason = `Incomplete series: missing slice(s) [${[...this.missingSliceIndices].sort((a, b) => a - b).join(", ")}].`
+            this.recordMissingSlice(z)
             continue
           }
           throw err
@@ -2489,12 +2606,31 @@ export class ViewerController {
     }
   }
 
+  private recordMissingSlice(z: number): void {
+    this.missingSliceIndices.add(z)
+    const reason = `Incomplete series: missing slice(s) [${[...this.missingSliceIndices].sort((a, b) => a - b).join(", ")}].`
+    this.loadedSourceFrameQuality = "incomplete-frames"
+    this.loadedSourceFrameQualityReason = reason
+    this.sourceFrameQuality = "incomplete-frames"
+    this.sourceFrameQualityReason = reason
+    this.syncEffectiveFrameQuality()
+  }
+
   private applySliceQuality(slice: ViewerAxialSliceData): void {
     if (slice.frameQuality && slice.frameQuality !== "verified-lossless") {
-      this.frameQuality = slice.frameQuality
-      this.frameQualityReason =
+      const reason =
         slice.qualityReason ??
         `Slice z=${slice.sliceIndex} frame quality is "${slice.frameQuality}" — quantitative operations disabled.`
+      if (slice.frameQuality === "stale-mapping") {
+        this.spatialMappingStale = true
+        this.spatialMappingStaleReason = reason
+      } else {
+        this.loadedSourceFrameQuality = slice.frameQuality
+        this.loadedSourceFrameQualityReason = reason
+        this.sourceFrameQuality = slice.frameQuality
+        this.sourceFrameQualityReason = reason
+      }
+      this.syncEffectiveFrameQuality()
     }
   }
 
@@ -3929,8 +4065,7 @@ export class ViewerController {
             )
           }
         } else {
-          const w = Math.max(128, Math.round(binding.hostEl.clientWidth || 320))
-          const h = Math.max(128, Math.round(binding.hostEl.clientHeight || 320))
+          const [w, h] = this.getCanvasLogicalSize(binding)
           const sliceW = plane === "sagittal" ? ny : nx
           const sliceH = plane === "axial" ? ny : nz
           const u = plane === "sagittal" ? vy : vx
@@ -3939,8 +4074,21 @@ export class ViewerController {
             widthPoint(w, binding.pan[0], binding.zoom, (u + 0.5) / sliceW),
             widthPoint(h, binding.pan[1], binding.zoom, (v + 0.5) / sliceH),
           ]
-          worldFromCanvasLPS = worldLPS ? [...worldLPS] : null
-          roundtripErrorMm = worldLPS ? 0 : null
+          if (worldLPS) {
+            const rt = this.canvasPointToWorldLPS(
+              binding,
+              canvasPoint[0],
+              canvasPoint[1],
+            )
+            worldFromCanvasLPS = rt ? [rt[0], rt[1], rt[2]] : null
+            roundtripErrorMm = rt
+              ? Math.hypot(
+                  rt[0] - worldLPS[0],
+                  rt[1] - worldLPS[1],
+                  rt[2] - worldLPS[2],
+                )
+              : null
+          }
         }
       }
 
@@ -3992,7 +4140,7 @@ export class ViewerController {
     for (const binding of this.planeBindings.values()) {
       if (!binding.listenerAbort.signal.aborted) count += 1
     }
-    count += this.attachedWebglCanvases.length * 2
+    count += this.attachedWebglCanvases.length + this.pendingContextRestoreCount
     return count
   }
 
@@ -4295,6 +4443,7 @@ export class ViewerController {
     this.hostSignal?.removeEventListener("abort", this.onHostAbort)
     this.hostAbortListenerAttached = false
     this.documentVisibilityListenerAttached = false
+    this.clearPendingContextRestoreListeners()
     this.cancelInFlightOpen("ViewerController disposed.")
     this.lifecycleAbort.abort()
     this.scheduler.dispose()

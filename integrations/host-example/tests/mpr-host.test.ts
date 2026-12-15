@@ -675,7 +675,15 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
       "FRAME_QUALITY_BLOCKED",
     )
 
+    // Revalidating spatial mapping clears ONLY staleness -> preserves underlying lossy-placeholder block
     handle.revalidateSpatialMapping()
+    expect(handle.getState()?.frameQuality).toBe("lossy-placeholder")
+    expect(handle.tryQuantitativeAction("measure-3d").code).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+
+    // Restoring manual demo override on genuinely verified synthetic CT re-enables verified-lossless
+    handle.setFrameQuality("verified-lossless")
     expect(handle.getState()?.frameQuality).toBe("verified-lossless")
     expect(handle.tryQuantitativeAction("measure-3d").ok).toBe(true)
 

@@ -856,9 +856,13 @@ export function mountMprHostView(
           const cb = document.createElement("input")
           cb.type = "checkbox"
           cb.setAttribute("data-testid", `mpr-seg-toggle-${segId}`)
-          cb.addEventListener("change", () => {
-            viewer?.setSegmentVisibility(segId, cb.checked)
-          })
+          cb.addEventListener(
+            "change",
+            () => {
+              viewer?.setSegmentVisibility(segId, cb.checked)
+            },
+            listenerOpts,
+          )
 
           const title = document.createElement("strong")
           toggleLabel.append(cb, title)
@@ -867,10 +871,14 @@ export function mountMprHostView(
           selectBtn.type = "button"
           selectBtn.className = "ms-lm-btn"
           selectBtn.setAttribute("data-testid", `mpr-seg-select-${segId}`)
-          selectBtn.addEventListener("click", () => {
-            const currentSelected = viewer?.snapshot().selectedSegmentId
-            viewer?.setSelectedSegment(currentSelected === segId ? null : segId)
-          })
+          selectBtn.addEventListener(
+            "click",
+            () => {
+              const currentSelected = viewer?.snapshot().selectedSegmentId
+              viewer?.setSelectedSegment(currentSelected === segId ? null : segId)
+            },
+            listenerOpts,
+          )
 
           header.append(toggleLabel, selectBtn)
 
@@ -880,9 +888,13 @@ export function mountMprHostView(
           const colorInput = document.createElement("input")
           colorInput.type = "color"
           colorInput.setAttribute("data-testid", `mpr-seg-color-${segId}`)
-          colorInput.addEventListener("input", () => {
-            viewer?.setSegmentColor(segId, hexToRgb(colorInput.value))
-          })
+          colorInput.addEventListener(
+            "input",
+            () => {
+              viewer?.setSegmentColor(segId, hexToRgb(colorInput.value))
+            },
+            listenerOpts,
+          )
 
           const opacityInput = document.createElement("input")
           opacityInput.type = "range"
@@ -890,9 +902,13 @@ export function mountMprHostView(
           opacityInput.max = "1"
           opacityInput.step = "0.05"
           opacityInput.setAttribute("data-testid", `mpr-seg-opacity-${segId}`)
-          opacityInput.addEventListener("input", () => {
-            viewer?.setSegmentOpacity(segId, Number(opacityInput.value))
-          })
+          opacityInput.addEventListener(
+            "input",
+            () => {
+              viewer?.setSegmentOpacity(segId, Number(opacityInput.value))
+            },
+            listenerOpts,
+          )
 
           const opSpan = document.createElement("span")
           opSpan.className = "ms-seg-metrics"
@@ -1461,7 +1477,7 @@ export function mountMprHostView(
   )
   revalidateBtn.addEventListener(
     "click",
-    () => revalidateSpatialMapping(),
+    () => setFrameQuality("verified-lossless"),
     listenerOpts,
   )
   simLowVramBtn.addEventListener(

@@ -682,9 +682,18 @@ async function main() {
         )
         const stale = probeQuality("stale-mapping")
         window.__MS_HOST_MPR__.revalidateSpatialMapping()
+        const revalidatedStillLossy = probeQuality("revalidated-still-lossy")
+        window.__MS_HOST_MPR__.setFrameQuality("verified-lossless")
         const revalidated = probeQuality("revalidated")
 
-        return { verified, incomplete, lossy, stale, revalidated }
+        return {
+          verified,
+          incomplete,
+          lossy,
+          stale,
+          revalidatedStillLossy,
+          revalidated,
+        }
       },
       {
         baseUrl: coreService.baseUrl,
@@ -708,6 +717,7 @@ async function main() {
       qualityMatrix.incomplete,
       qualityMatrix.lossy,
       qualityMatrix.stale,
+      qualityMatrix.revalidatedStillLossy,
     ]) {
       assert(
         q.capabilities.canEdit === false &&
@@ -724,9 +734,13 @@ async function main() {
       )
     }
     assert(
+      qualityMatrix.revalidatedStillLossy.frameQuality === "lossy-placeholder",
+      `Expected revalidateSpatialMapping() to preserve lossy-placeholder, got ${qualityMatrix.revalidatedStillLossy.frameQuality}`,
+    )
+    assert(
       qualityMatrix.revalidated.frameQuality === "verified-lossless" &&
         qualityMatrix.revalidated.measureTry.ok === true,
-      "Revalidation did not restore quantitative actions",
+      "Revalidation did not restore quantitative actions on genuinely verified CT",
     )
     console.log(
       "[ms18-e2e] 2D-only & frame quality gating (incomplete/lossy/stale -> verified) passed!",
@@ -874,14 +888,21 @@ async function main() {
     const bgJobId = bgJobRes.jobId
     console.log(`[ms18-e2e] Accepted Core background jobId=${bgJobId}`)
 
-    // Tab hide pause -> resume -> simulate WebGL context loss
+    // Tab hide pause -> resume -> dispatch REAL DOM webglcontextlost on the Cornerstone WebGL2 canvas
     const contextLossCheck = await page.evaluate(() => {
       window.__MS_HOST_MPR__.setDocumentHidden(true)
       const hiddenState = window.__MS_HOST_MPR__.getState()
       window.__MS_HOST_MPR__.setDocumentHidden(false)
       const visibleState = window.__MS_HOST_MPR__.getState()
 
-      window.__MS_HOST_MPR__.simulateContextLoss()
+      const glCanvas = document.querySelector(".ms-cs-viewport-axial canvas")
+      if (!(glCanvas instanceof HTMLCanvasElement)) {
+        throw new Error("Expected live Cornerstone WebGL2 canvas in .ms-cs-viewport-axial")
+      }
+      window.__MS18_LOST_CANVAS__ = glCanvas
+      const lostEv = new Event("webglcontextlost", { cancelable: true })
+      glCanvas.dispatchEvent(lostEv)
+
       const lostState = window.__MS_HOST_MPR__.getState()
       const blockedTry =
         window.__MS_HOST_MPR__.tryQuantitativeAction("measure-3d")
@@ -889,6 +910,7 @@ async function main() {
         hiddenPaused: hiddenState.visibilityPaused,
         hiddenPrefetchPaused: hiddenState.telemetry.prefetchPaused,
         visiblePaused: visibleState.visibilityPaused,
+        lostEventPrevented: lostEv.defaultPrevented,
         lostStage: lostState.stage,
         lostFlag: lostState.contextLost,
         lostCount: lostState.telemetry.contextLossCount,
@@ -902,7 +924,8 @@ async function main() {
       `Tab visibility pause/resume failed: ${JSON.stringify(contextLossCheck)}`,
     )
     assert(
-      contextLossCheck.lostStage === "context-lost" &&
+      contextLossCheck.lostEventPrevented === true &&
+        contextLossCheck.lostStage === "context-lost" &&
         contextLossCheck.lostFlag === true &&
         contextLossCheck.lostCount === 1 &&
         contextLossCheck.blockedTry.code === "CONTEXT_LOST",
@@ -918,9 +941,31 @@ async function main() {
       "Core job not queryable during WebGL context loss!",
     )
 
-    // Recover from pinned revision after WebGL context restore
-    const contextRestoredCheck = await page.evaluate(async () => {
-      const recovered = await window.__MS_HOST_MPR__.restoreContext()
+    // Dispatch REAL DOM webglcontextrestored on the lost canvas -> MUST auto-recover without calling restoreContext() manually!
+    await page.evaluate(() => {
+      const lostCanvas = window.__MS18_LOST_CANVAS__
+      if (!(lostCanvas instanceof HTMLCanvasElement)) {
+        throw new Error("Missing saved lost WebGL2 canvas reference")
+      }
+      lostCanvas.dispatchEvent(new Event("webglcontextrestored"))
+      delete window.__MS18_LOST_CANVAS__
+    })
+    await page.waitForFunction(
+      () => {
+        const st = window.__MS_HOST_MPR__?.getState()
+        return (
+          st &&
+          st.stage === "mpr-ready" &&
+          st.contextLost === false &&
+          st.telemetry.contextRecoveryCount === 1 &&
+          st.telemetry.renderMode === "cornerstone-webgl2"
+        )
+      },
+      null,
+      { timeout: 15_000 },
+    )
+    const contextRestoredCheck = await page.evaluate(() => {
+      const recovered = window.__MS_HOST_MPR__.getState()
       const probes = window.__MS_HOST_MPR__.probePlaneLandmarks()
       return {
         state: recovered,
@@ -934,6 +979,7 @@ async function main() {
         contextRestoredCheck.state.interactive === true &&
         contextRestoredCheck.state.telemetry.contextRecoveryCount === 1 &&
         contextRestoredCheck.state.telemetry.renderMode === "cornerstone-webgl2" &&
+        contextRestoredCheck.state.telemetry.cornerstoneCachedVolumeCount === 1 &&
         contextRestoredCheck.state.volumeRef.id === ctVolRef.id &&
         contextRestoredCheck.state.volumeRef.revision === ctVolRef.revision &&
         contextRestoredCheck.state.segmentationRef.id === segRef.id &&
