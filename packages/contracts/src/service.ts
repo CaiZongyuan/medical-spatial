@@ -188,7 +188,9 @@ export const HostDisconnectRequestSchema = z.object({
 export type HostDisconnectRequest = z.infer<typeof HostDisconnectRequestSchema>
 
 export const CreateProjectRequestSchema = z.object({
-  projectId: SafeIdSchema.optional(),
+  projectId: SafeIdSchema.refine((value) => value !== WORKSPACE_SCOPE_SENTINEL, {
+    message: `Project identifier "${WORKSPACE_SCOPE_SENTINEL}" is reserved.`,
+  }).optional(),
   name: z.string().min(1).max(256),
 })
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>

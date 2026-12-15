@@ -492,4 +492,132 @@ describe("MS-11 Core Projects, Scoping, Pagination & v4 Migration", () => {
     expect(detailA1R1.assets[0]?.sha256).not.toBe(detailA2R1.assets[0]?.sha256)
     expect(detailA1R1.assets[0]?.sha256).not.toBe(detailB1R1.assets[0]?.sha256)
   })
+
+  it("blocks single-project principals from creating rogue projects or probing unauthorized project IDs and rejects reserved __workspace__ ID", async () => {
+    const dir = makeTempWorkspaceDir()
+    const store = WorkspaceStore.open({
+      workspaceDir: dir,
+      workspaceId: "ws-proj-test",
+    })
+    openStores.push(store)
+
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({
+        resolveStore: () => store,
+        listWorkspaceIds: () => [store.workspaceId],
+      }),
+    )
+
+    // Reserved sentinel __workspace__ rejected directly at store boundary
+    expect(() =>
+      store.createProject({ projectId: "__workspace__", name: "Reserved" }),
+    ).toThrow(CoreStoreError)
+    expect(() =>
+      store.createProjectIdempotent({
+        projectId: "__workspace__",
+        name: "Reserved",
+        actorId: "researcher-a",
+        idempotencyKey: "k-reserved",
+        inputHash: "a".repeat(64),
+      }),
+    ).toThrow(CoreStoreError)
+
+    const principalA = makePrincipal()
+    await registry.execute({
+      operationId: "project.create",
+      principal: principalA,
+      workspaceId: "ws-proj-test",
+      idempotencyKey: "k-init-alpha",
+      input: { projectId: "proj-alpha", name: "Alpha Secret" },
+    })
+    await registry.execute({
+      operationId: "project.create",
+      principal: principalA,
+      workspaceId: "ws-proj-test",
+      idempotencyKey: "k-init-beta",
+      input: { projectId: "proj-beta", name: "Beta Allowed" },
+    })
+
+    // Single-project principal with workspace.write ONLY (lacks project.write)
+    const betaWorkspaceWriteOnly = makePrincipal({
+      actorId: "beta-ws-writer",
+      allowedProjects: ["ws-proj-test:proj-beta"],
+      permissions: [
+        SERVICE_PERMISSIONS.WORKSPACE_READ,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      ],
+    })
+    // Single-project principal with BOTH workspace.write AND project.write, but scoped ONLY to proj-beta
+    const betaProjectWriter = makePrincipal({
+      actorId: "beta-proj-writer",
+      allowedProjects: ["ws-proj-test:proj-beta"],
+      permissions: [
+        SERVICE_PERMISSIONS.WORKSPACE_READ,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+        SERVICE_PERMISSIONS.PROJECT_WRITE,
+      ],
+    })
+
+    for (const restricted of [betaWorkspaceWriteOnly, betaProjectWriter]) {
+      // Auto-ID creation -> PERMISSION_DENIED
+      await expect(
+        registry.execute({
+          operationId: "project.create",
+          principal: restricted,
+          workspaceId: "ws-proj-test",
+          idempotencyKey: `k-auto-${restricted.actorId}`,
+          input: { name: "Rogue Auto" },
+        }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+      // Explicit unauthorized rogue ID -> PERMISSION_DENIED
+      await expect(
+        registry.execute({
+          operationId: "project.create",
+          principal: restricted,
+          workspaceId: "ws-proj-test",
+          idempotencyKey: `k-rogue-${restricted.actorId}`,
+          input: { projectId: "proj-rogue", name: "Rogue" },
+        }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+      // Probing existing unauthorized proj-alpha -> PERMISSION_DENIED (NOT REVISION_CONFLICT, ZERO existence leak!)
+      let probeErr: unknown
+      try {
+        await registry.execute({
+          operationId: "project.create",
+          principal: restricted,
+          workspaceId: "ws-proj-test",
+          idempotencyKey: `k-probe-${restricted.actorId}`,
+          input: { projectId: "proj-alpha", name: "Probe" },
+        })
+      } catch (e) {
+        probeErr = e
+      }
+      expect(probeErr).toBeInstanceOf(CoreStoreError)
+      const coreErr = probeErr as CoreStoreError
+      expect(coreErr.code).toBe("PERMISSION_DENIED")
+      expect(JSON.stringify(coreErr.toApiError())).not.toContain("proj-alpha")
+      expect(JSON.stringify(coreErr.toApiError())).not.toContain("already exists")
+
+      // project.create is NOT advertised for single-project principals
+      const wsInspect = await registry.execute({
+        operationId: "workspace.inspect",
+        principal: restricted,
+        workspaceId: "ws-proj-test",
+        input: {},
+      })
+      expect(wsInspect.kind).toBe("sync")
+      if (wsInspect.kind === "sync") {
+        const data = wsInspect.response.data as WorkspaceInspectOutput
+        expect(data.availableOperationIds).not.toContain("project.create")
+      }
+    }
+
+    // Zero rogue projects were created
+    expect(store.listProjects().map((p) => p.projectId)).toEqual([
+      "proj-alpha",
+      "proj-beta",
+    ])
+  })
 })

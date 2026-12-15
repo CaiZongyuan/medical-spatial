@@ -329,6 +329,13 @@ function encodeKeysetCursor(createdAt: string, id: string): string {
 }
 
 function decodeKeysetCursor(cursor: string): { createdAt: string; id: string } {
+  if (cursor.length > 512) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Pagination cursor must not exceed 512 characters.",
+      { details: { field: "cursor", maxLength: 512 } },
+    )
+  }
   try {
     const raw = Buffer.from(cursor, "base64url").toString("utf8")
     const parsed = JSON.parse(raw) as { v?: unknown; t?: unknown; id?: unknown }
@@ -610,6 +617,13 @@ export class WorkspaceStore {
     const projectId = input.projectId
       ? assertSafeSegment(input.projectId, "projectId")
       : `proj-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+    if (projectId === WORKSPACE_SCOPE_SENTINEL) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Project identifier "${WORKSPACE_SCOPE_SENTINEL}" is reserved.`,
+        { details: { field: "projectId" } },
+      )
+    }
     const name = input.name.trim()
     if (!name) {
       throw new CoreStoreError(
@@ -846,6 +860,13 @@ export class WorkspaceStore {
     const requestedProjectId = input.projectId
       ? assertSafeSegment(input.projectId, "projectId")
       : undefined
+    if (requestedProjectId === WORKSPACE_SCOPE_SENTINEL) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Project identifier "${WORKSPACE_SCOPE_SENTINEL}" is reserved.`,
+        { details: { field: "projectId" } },
+      )
+    }
     const operationVersion = (input.operationVersion ?? "1.0.0").trim()
 
     let emittedEvent: WorkspaceEvent | null = null

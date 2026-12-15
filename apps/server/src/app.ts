@@ -1102,6 +1102,13 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       }
 
       const cursor = c.req.query("cursor")?.trim() || undefined
+      if (cursor !== undefined && cursor.length > 512) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter cursor must not exceed 512 characters.",
+          { details: { field: "cursor", maxLength: 512 } },
+        )
+      }
       const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
       const allowed = resolveAuthorizedProjectIds(principal, workspaceId)
 
@@ -1434,6 +1441,21 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "project.create",
       )
       if (!parsed.ok) return parsed.response
+
+      if (resolveAuthorizedProjectIds(principal, workspaceId) !== "all") {
+        const requestedProjectId = parsed.data.projectId?.trim()
+        if (
+          !requestedProjectId ||
+          !isProjectAllowed(principal, workspaceId, requestedProjectId)
+        ) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Principal "${principal.actorId}" is not authorized to create projects outside its authorized project scope in workspace "${workspaceId}".`,
+            { details: { workspaceId } },
+          )
+        }
+      }
 
       const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
       const project = mounted.store.createProject({

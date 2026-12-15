@@ -726,6 +726,150 @@ describe("MS-11 End-to-End Projects, Independent Scoping, Range Reads & Cross-Pr
     expect(JSON.parse(bJobDeniedText).error.code).toBe("PERMISSION_DENIED")
     expect(bJobDeniedText).not.toContain("proj-alpha")
 
+    // (i) B-1 Regression: single-project principals holding workspace.write and/or project.write
+    //     restricted to ws:proj-beta MUST be rejected (403 PERMISSION_DENIED) on both
+    //     POST /v1/operations/project.create and legacy POST /v1/workspaces/:ws/projects,
+    //     with ZERO rogue project creation and ZERO proj-alpha existence disclosure!
+    const betaWsWriteCred = srv.authManager.issueCredential({
+      principal: {
+        actorId: "beta-ws-write-only",
+        principalKind: "cli",
+        allowedWorkspaces: [workspaceId],
+        allowedProjects: [`${workspaceId}:proj-beta`],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+        ],
+      },
+    })
+    const betaProjWriteCred = srv.authManager.issueCredential({
+      principal: {
+        actorId: "beta-proj-write-scoped",
+        principalKind: "cli",
+        allowedWorkspaces: [workspaceId],
+        allowedProjects: [`${workspaceId}:proj-beta`],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.PROJECT_WRITE,
+        ],
+      },
+    })
+
+    for (const cred of [betaWsWriteCred, betaProjWriteCred]) {
+      for (const payload of [
+        { name: "Rogue Auto Project" },
+        { projectId: "proj-rogue", name: "Rogue Explicit Project" },
+        { projectId: "proj-alpha", name: "Probe Existing Alpha" },
+      ]) {
+        const opRes = await fetch(`${srv.baseUrl}/v1/operations/project.create`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cred.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            workspaceId,
+            idempotencyKey: `k-deny-${cred.principal.actorId}-${payload.projectId ?? "auto"}`,
+            input: payload,
+          }),
+        })
+        expect(opRes.status).toBe(403)
+        const opText = await opRes.text()
+        expect(ApiErrorResponseSchema.parse(JSON.parse(opText)).error.code).toBe(
+          "PERMISSION_DENIED",
+        )
+        expect(opText).not.toContain("proj-alpha")
+        expect(opText).not.toContain("already exists")
+
+        const legacyRes = await fetch(
+          `${srv.baseUrl}/v1/workspaces/${workspaceId}/projects`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${cred.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+          },
+        )
+        expect(legacyRes.status).toBe(403)
+        const legacyText = await legacyRes.text()
+        expect(
+          ApiErrorResponseSchema.parse(JSON.parse(legacyText)).error.code,
+        ).toBe("PERMISSION_DENIED")
+        expect(legacyText).not.toContain("proj-alpha")
+        expect(legacyText).not.toContain("already exists")
+      }
+
+      // Single-project principal MUST NOT see project.create advertised in workspace.inspect or project.inspect
+      const scopedSdk = createClient({
+        baseUrl: srv.baseUrl,
+        token: cred.token,
+        workspaceId,
+      })
+      const scopedWs = await scopedSdk.workspaceInspect()
+      expect(scopedWs.availableOperationIds).not.toContain("project.create")
+      const scopedProj = await scopedSdk.projects.open("proj-beta").inspect()
+      expect(scopedProj.availableOperationIds).not.toContain("project.create")
+    }
+
+    // Reserved projectId "__workspace__" -> 400 INVALID_ARGUMENT on both creation endpoints
+    const reservedOpRes = await fetch(
+      `${srv.baseUrl}/v1/operations/project.create`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${srv.principalAToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          workspaceId,
+          idempotencyKey: "k-reserved-sentinel",
+          input: { projectId: "__workspace__", name: "Reserved Sentinel" },
+        }),
+      },
+    )
+    expect(reservedOpRes.status).toBe(400)
+    expect(
+      ApiErrorResponseSchema.parse(await reservedOpRes.json()).error.code,
+    ).toBe("INVALID_ARGUMENT")
+
+    const reservedLegacyRes = await fetch(
+      `${srv.baseUrl}/v1/workspaces/${workspaceId}/projects`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${srv.principalAToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          projectId: "__workspace__",
+          name: "Reserved Sentinel",
+        }),
+      },
+    )
+    expect(reservedLegacyRes.status).toBe(400)
+    expect(
+      ApiErrorResponseSchema.parse(await reservedLegacyRes.json()).error.code,
+    ).toBe("INVALID_ARGUMENT")
+
+    // Overlong cursor (> 512 chars) on GET /v1/artifacts -> 400 INVALID_ARGUMENT
+    const longCursorRes = await fetch(
+      `${srv.baseUrl}/v1/artifacts?workspaceId=${workspaceId}&cursor=${"x".repeat(513)}`,
+      { headers: { Authorization: `Bearer ${srv.principalAToken}` } },
+    )
+    expect(longCursorRes.status).toBe(400)
+    expect(
+      ApiErrorResponseSchema.parse(await longCursorRes.json()).error.code,
+    ).toBe("INVALID_ARGUMENT")
+
+    // Verify still strictly 2 projects (proj-alpha, proj-beta) — zero rogue projects created
+    expect((await sdkA.projects.list()).items.map((p) => p.projectId)).toEqual([
+      "proj-alpha",
+      "proj-beta",
+    ])
+
     // Meanwhile Principal B succeeds cleanly on proj-beta (artifact, revision, hot-cache asset + Range, job)!
     const bBetaDetail = await sdkB.projects
       .open("proj-beta")

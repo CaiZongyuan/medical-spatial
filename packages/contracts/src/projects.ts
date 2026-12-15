@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { JobRecordSchema } from "./operations.js"
+import { WORKSPACE_SCOPE_SENTINEL } from "./service.js"
 import {
   ArtifactRefSchema,
   AssetRefSchema,
@@ -23,9 +24,13 @@ export const ProjectCreateInputSchema = z.looseObject({
   name: SafePublicTextSchema.max(256).describe(
     "Human-readable research project name.",
   ),
-  projectId: SafeIdSchema.optional().describe(
-    "Optional explicit project identifier within the target workspace.",
-  ),
+  projectId: SafeIdSchema.refine((value) => value !== WORKSPACE_SCOPE_SENTINEL, {
+    message: `Project identifier "${WORKSPACE_SCOPE_SENTINEL}" is reserved.`,
+  })
+    .optional()
+    .describe(
+      "Optional explicit project identifier within the target workspace.",
+    ),
 })
 export type ProjectCreateInput = z.infer<typeof ProjectCreateInputSchema>
 

@@ -3,6 +3,7 @@ import {
   ArtifactListResponseSchema,
   ArtifactRevisionDetailResponseSchema,
   AuthPrincipalSchema,
+  CreateProjectRequestSchema,
   ProjectCreateInputSchema,
   ProjectCreateOutputSchema,
   ProjectInspectInputSchema,
@@ -68,6 +69,20 @@ describe("MS-11 Project, Workspace & Artifact Query Contracts", () => {
       ProjectCreateInputSchema.parse({
         name: "Valid Name",
         projectId: "../escape",
+      }),
+    ).toThrow()
+
+    expect(() =>
+      ProjectCreateInputSchema.parse({
+        name: "Reserved Sentinel",
+        projectId: WORKSPACE_SCOPE_SENTINEL,
+      }),
+    ).toThrow()
+
+    expect(() =>
+      CreateProjectRequestSchema.parse({
+        name: "Reserved Sentinel",
+        projectId: WORKSPACE_SCOPE_SENTINEL,
       }),
     ).toThrow()
 

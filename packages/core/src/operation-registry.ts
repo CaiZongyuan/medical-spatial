@@ -123,6 +123,16 @@ export interface OperationDefinition<
   readonly idempotencyRequired: boolean
   readonly projectScoped?: boolean
   readonly dedupScope?: "project" | "workspace"
+  readonly assertAuthorized?: (ctx: {
+    readonly principal: AuthPrincipal
+    readonly workspaceId: string
+    readonly projectId?: string
+    readonly rawInput: unknown
+  }) => void
+  readonly isAdvertisedForPrincipal?: (
+    principal: AuthPrincipal,
+    workspaceId: string,
+  ) => boolean
   readonly resolveTargetArtifactId?: (input: TInput) => string | undefined
   execute(
     input: TInput,
@@ -335,11 +345,30 @@ export class OperationRegistry {
     )
   }
 
-  listAuthorizedOperationIds(principal: AuthPrincipal): string[] {
+  listAuthorizedOperationIds(
+    principal: AuthPrincipal,
+    workspaceId?: string,
+  ): string[] {
     return this.listDescriptors()
-      .filter((desc) =>
-        desc.permissions.every((perm) => hasPrincipalPermission(principal, perm)),
-      )
+      .filter((desc) => {
+        if (
+          !desc.permissions.every((perm) =>
+            hasPrincipalPermission(principal, perm),
+          )
+        ) {
+          return false
+        }
+        if (workspaceId !== undefined) {
+          const def = this.definitions.get(desc.id)
+          if (
+            def?.isAdvertisedForPrincipal &&
+            !def.isAdvertisedForPrincipal(principal, workspaceId)
+          ) {
+            return false
+          }
+        }
+        return true
+      })
       .map((desc) => desc.id)
   }
 
@@ -361,6 +390,7 @@ export class OperationRegistry {
     principal: AuthPrincipal,
     workspaceId: string,
     projectId: string | undefined,
+    rawInput: unknown,
   ): void {
     // D03 Step 1: Re-verify current principal workspace, project & permissions FIRST!
     if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
@@ -396,6 +426,13 @@ export class OperationRegistry {
         )
       }
     }
+
+    definition.assertAuthorized?.({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+    })
   }
 
   async execute(req: ExecuteOperationInput): Promise<ExecuteOperationResult> {
@@ -425,6 +462,7 @@ export class OperationRegistry {
       req.principal,
       req.workspaceId,
       req.projectId,
+      req.input,
     )
 
     if (definition.projectScoped && !req.projectId) {
@@ -608,7 +646,7 @@ export class OperationRegistry {
         inputHash,
         protocolVersion: this.protocolVersion,
         listAuthorizedOperationIds: () =>
-          this.listAuthorizedOperationIds(req.principal),
+          this.listAuthorizedOperationIds(req.principal, req.workspaceId),
         signal: controller.signal,
         reportProgress: () => {},
         isCancellationRequested: () => false,
@@ -806,7 +844,7 @@ export class OperationRegistry {
           inputHash: job.inputHash ?? "",
           protocolVersion: this.protocolVersion,
           listAuthorizedOperationIds: () =>
-            this.listAuthorizedOperationIds(principal),
+            this.listAuthorizedOperationIds(principal, job.workspaceId),
           signal: controller.signal,
           reportProgress: (p) => {
             store.updateJobProgress(job.jobId, p, principal.actorId)
@@ -1231,10 +1269,33 @@ export function registerBuiltinProjectOperations(
     outputSchema: ProjectCreateOutputSchema,
     mode: "sync",
     effect: "project-write",
-    permissions: [SERVICE_PERMISSIONS.WORKSPACE_WRITE],
+    permissions: [SERVICE_PERMISSIONS.PROJECT_WRITE],
     idempotencyRequired: true,
     projectScoped: false,
     dedupScope: "workspace",
+    isAdvertisedForPrincipal: (principal, workspaceId) =>
+      resolveAuthorizedProjectIds(principal, workspaceId) === "all",
+    assertAuthorized: ({ principal, workspaceId, rawInput }) => {
+      if (resolveAuthorizedProjectIds(principal, workspaceId) === "all") {
+        return
+      }
+      const rawProjectId =
+        rawInput !== null &&
+        typeof rawInput === "object" &&
+        typeof (rawInput as { projectId?: unknown }).projectId === "string"
+          ? (rawInput as { projectId: string }).projectId.trim()
+          : ""
+      if (
+        !rawProjectId ||
+        !isProjectAllowedForPrincipal(principal, workspaceId, rawProjectId)
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized to create projects outside its authorized project scope in workspace "${workspaceId}".`,
+          { details: { workspaceId, operationId: "project.create" } },
+        )
+      }
+    },
     async execute(input, ctx) {
       if (!ctx.idempotencyKey) {
         throw new CoreStoreError(
