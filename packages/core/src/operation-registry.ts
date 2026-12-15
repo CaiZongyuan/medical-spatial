@@ -11,6 +11,7 @@ import {
   type CtSliceRescaleEntry,
   CtSliceRescaleEntrySchema,
   CtVolumePayloadSchema,
+  type DraftRecord,
   type JobRecord,
   type OperationDescriptor,
   OperationDescriptorSchema,
@@ -71,6 +72,10 @@ import {
   type AnnotationWorkerAdapter,
   registerBuiltinAnnotationOperations,
 } from "./annotation-operations.js"
+import {
+  type SpatialBooleanWorkerAdapter,
+  registerBuiltinSpatialBooleanOperations,
+} from "./boolean-operations.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -102,6 +107,8 @@ import {
 } from "./surface-operations.js"
 import type {
   StagedCasFileInput,
+  StagedDraftAdvanceSpec,
+  StagedDraftCreateSpec,
   StagedMultiArtifactEntry,
   StoreFaultHooks,
   WorkspaceStore,
@@ -167,11 +174,14 @@ export interface StagedMultiArtifactCommitSpec<
   readonly artifacts: readonly StagedMultiArtifactEntry[]
   readonly primaryArtifactKey: string
   readonly expectedRevisionArtifactKey?: string
+  readonly draftAdvance?: StagedDraftAdvanceSpec
+  readonly draftCreate?: StagedDraftCreateSpec
   readonly faults?: StoreFaultHooks
   readonly buildOutput: (published: {
     readonly refsByKey: Readonly<Record<string, ArtifactRef>>
     readonly revisionsByKey: Readonly<Record<string, RevisionRecord>>
     readonly assetsByKey: Readonly<Record<string, AssetRef>>
+    readonly draft?: DraftRecord | null
   }) => TOutput
 }
 
@@ -320,7 +330,8 @@ export interface CoreOperationsWorkerAdapter
     Partial<SegmentOpsWorkerAdapter>,
     Partial<ObservationWorkerAdapter>,
     Partial<SpatialVolumeWorkerAdapter>,
-    Partial<SpatialReconstructWorkerAdapter> {}
+    Partial<SpatialReconstructWorkerAdapter>,
+    Partial<SpatialBooleanWorkerAdapter> {}
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
 export const DEFAULT_RESERVED_INTERACTIVE_BYTES = 512 * 1024 * 1024
@@ -1207,6 +1218,8 @@ export class OperationRegistry {
             primaryArtifactKey: outcome.primaryArtifactKey,
             expectedLatestRevision,
             expectedRevisionArtifactKey: outcome.expectedRevisionArtifactKey,
+            draftAdvance: outcome.draftAdvance,
+            draftCreate: outcome.draftCreate,
             assertPublishAuthorized,
             faults: outcome.faults,
             buildResult: (published) => {
@@ -2288,6 +2301,16 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeSpatialReconstruct === "function"
         ? (options.workerAdapter as SpatialReconstructWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinSpatialBooleanOperations(registry, {
+    spatialBooleanWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegmentationBoolean === "function" &&
+      typeof options.workerAdapter.executeSegmentationComponents === "function"
+        ? (options.workerAdapter as SpatialBooleanWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,

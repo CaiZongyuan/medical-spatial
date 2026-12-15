@@ -245,6 +245,28 @@ import {
   WorkerSchedulerTelemetrySchema,
   WorkerThreadBudgetSchema,
 } from "./scheduler.js"
+import {
+  BooleanGridDiffSchema,
+  BooleanOperationKindSchema,
+  BooleanOutputModeSchema,
+  ComponentsMeasurementPayloadSchema,
+  ConnectedComponentRecordSchema,
+  ConnectivityRuleSchema,
+  SegmentationBooleanInputSchema,
+  SegmentationBooleanOutputSchema,
+  SegmentationComponentsInputSchema,
+  SegmentationComponentsOutputSchema,
+  SegmentationOperandRefSchema,
+  SegmentationOperandSummarySchema,
+  WorkerSegmentationBooleanDataSchema,
+  WorkerSegmentationBooleanPayloadSchema,
+  WorkerSegmentationBooleanRequestSchema,
+  WorkerSegmentationBooleanResponseSchema,
+  WorkerSegmentationComponentsDataSchema,
+  WorkerSegmentationComponentsPayloadSchema,
+  WorkerSegmentationComponentsRequestSchema,
+  WorkerSegmentationComponentsResponseSchema,
+} from "./spatial-boolean.js"
 
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
@@ -259,6 +281,7 @@ export * from "./projects.js"
 export * from "./scheduler.js"
 export * from "./segment-ops.js"
 export * from "./service.js"
+export * from "./spatial-boolean.js"
 export * from "./spatial-compute.js"
 export * from "./spatial.js"
 export * from "./store.js"
@@ -634,6 +657,26 @@ export interface ContractJsonSchemas {
     WorkerResourceLimits: Record<string, unknown>
     SchedulerResourceBudget: Record<string, unknown>
     WorkerSchedulerTelemetry: Record<string, unknown>
+    BooleanOperationKind: Record<string, unknown>
+    BooleanOutputMode: Record<string, unknown>
+    ConnectivityRule: Record<string, unknown>
+    SegmentationOperandRef: Record<string, unknown>
+    SegmentationOperandSummary: Record<string, unknown>
+    BooleanGridDiff: Record<string, unknown>
+    SegmentationBooleanInput: Record<string, unknown>
+    SegmentationBooleanOutput: Record<string, unknown>
+    ConnectedComponentRecord: Record<string, unknown>
+    ComponentsMeasurementPayload: Record<string, unknown>
+    SegmentationComponentsInput: Record<string, unknown>
+    SegmentationComponentsOutput: Record<string, unknown>
+    WorkerSegmentationBooleanPayload: Record<string, unknown>
+    WorkerSegmentationBooleanData: Record<string, unknown>
+    WorkerSegmentationBooleanRequest: Record<string, unknown>
+    WorkerSegmentationBooleanResponse: Record<string, unknown>
+    WorkerSegmentationComponentsPayload: Record<string, unknown>
+    WorkerSegmentationComponentsData: Record<string, unknown>
+    WorkerSegmentationComponentsRequest: Record<string, unknown>
+    WorkerSegmentationComponentsResponse: Record<string, unknown>
   }
 }
 
@@ -1321,6 +1364,69 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSchedulerTelemetry: z.toJSONSchema(
         WorkerSchedulerTelemetrySchema,
+      ) as Record<string, unknown>,
+      BooleanOperationKind: z.toJSONSchema(
+        BooleanOperationKindSchema,
+      ) as Record<string, unknown>,
+      BooleanOutputMode: z.toJSONSchema(BooleanOutputModeSchema) as Record<
+        string,
+        unknown
+      >,
+      ConnectivityRule: z.toJSONSchema(ConnectivityRuleSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationOperandRef: z.toJSONSchema(
+        SegmentationOperandRefSchema,
+      ) as Record<string, unknown>,
+      SegmentationOperandSummary: z.toJSONSchema(
+        SegmentationOperandSummarySchema,
+      ) as Record<string, unknown>,
+      BooleanGridDiff: z.toJSONSchema(BooleanGridDiffSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationBooleanInput: z.toJSONSchema(
+        SegmentationBooleanInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationBooleanOutput: z.toJSONSchema(
+        SegmentationBooleanOutputSchema,
+      ) as Record<string, unknown>,
+      ConnectedComponentRecord: z.toJSONSchema(
+        ConnectedComponentRecordSchema,
+      ) as Record<string, unknown>,
+      ComponentsMeasurementPayload: z.toJSONSchema(
+        ComponentsMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      SegmentationComponentsInput: z.toJSONSchema(
+        SegmentationComponentsInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationComponentsOutput: z.toJSONSchema(
+        SegmentationComponentsOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationBooleanPayload: z.toJSONSchema(
+        WorkerSegmentationBooleanPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationBooleanData: z.toJSONSchema(
+        WorkerSegmentationBooleanDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationBooleanRequest: z.toJSONSchema(
+        WorkerSegmentationBooleanRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationBooleanResponse: z.toJSONSchema(
+        WorkerSegmentationBooleanResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationComponentsPayload: z.toJSONSchema(
+        WorkerSegmentationComponentsPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationComponentsData: z.toJSONSchema(
+        WorkerSegmentationComponentsDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationComponentsRequest: z.toJSONSchema(
+        WorkerSegmentationComponentsRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationComponentsResponse: z.toJSONSchema(
+        WorkerSegmentationComponentsResponseSchema,
       ) as Record<string, unknown>,
     },
   }

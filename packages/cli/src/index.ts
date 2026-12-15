@@ -9,6 +9,11 @@ import {
   type AnnotationPlane,
   AnnotationPlaneSchema,
   ArtifactKindSchema,
+  type BooleanOperationKind,
+  type BooleanOutputMode,
+  BooleanOutputModeSchema,
+  type ConnectivityRule,
+  ConnectivityRuleSchema,
   type ContourAction,
   ContourActionSchema,
   type DraftStatus,
@@ -55,6 +60,10 @@ Commands:
   segmentation import                   Import a multi-frame DICOM BINARY SEG bound to a pinned CT volume
   segmentation inspect                  Inspect a pinned segmentation revision (segments, overlaps, approvedHead)
   segmentation read-mask                Read a local bitmap slice or ROI from a segment's D05 checkpoint
+  segmentation union                    Compute binary set union (left U right) on two same-grid segments
+  segmentation intersect                Compute binary set intersection (left n right) on two same-grid segments
+  segmentation subtract                 Compute ordered binary set difference (left \\ right) on two same-grid segments
+  segmentation components               Label 3D connected components (6-face/18-edge/26-corner) & optionally create draft
   draft create                          Open an independent draft from a pinned segmentation revision
   draft inspect                         Inspect a draft's base, head, approvedHead, edits, added/removed voxels & receipts
   draft list                            List drafts in a project (optionally filtered by artifact or status)
@@ -905,6 +914,13 @@ export async function runMedicalCli(
         decimate: { type: "string" },
         "no-vtp": { type: "boolean" },
         "no-binary": { type: "boolean" },
+        left: { type: "string" },
+        right: { type: "string" },
+        "output-mode": { type: "string" },
+        "output-segment-id": { type: "string" },
+        connectivity: { type: "string" },
+        "min-voxels": { type: "string" },
+        "create-draft-rank": { type: "string" },
       },
     })
 
@@ -1620,9 +1636,335 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "union" || sub === "intersect" || sub === "subtract") {
+        const parseOperand = (
+          raw: string | undefined,
+          flagName: string,
+        ): {
+          segmentation: { id: string; revision: number }
+          segmentId: string
+        } => {
+          const trimmed = raw?.trim()
+          if (!trimmed) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--${flagName} <segId>@<rev>:<segmentId>" is required for "medical segmentation ${sub}".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const colonIdx = trimmed.lastIndexOf(":")
+          if (colonIdx <= 0 || colonIdx === trimmed.length - 1) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--${flagName}" must use "<segId>@<rev>:<segmentId>" syntax (got "${trimmed}").`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const segRef = parsePinnedArtifactRef(trimmed.slice(0, colonIdx))
+          const segmentId = trimmed.slice(colonIdx + 1).trim()
+          if (!segmentId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--${flagName}" is missing a non-empty segmentId after ":".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          return { segmentation: segRef, segmentId }
+        }
+
+        const left = parseOperand(values.left, "left")
+        const right = parseOperand(values.right, "right")
+        const outputModeRaw = values["output-mode"]?.trim()
+        let outputMode: BooleanOutputMode | undefined
+        if (outputModeRaw !== undefined) {
+          const parsedMode = BooleanOutputModeSchema.safeParse(outputModeRaw)
+          if (!parsedMode.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--output-mode" must be "derived-segmentation" or "draft-segment".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          outputMode = parsedMode.data
+        }
+        const draftId = values.draft?.trim() || undefined
+        const expectedHead = values["expected-head"]?.trim()
+          ? parsePinnedArtifactRef(values["expected-head"].trim())
+          : undefined
+        const outputSegmentLabel = values.label?.trim() || undefined
+        const outputSegmentId = values["output-segment-id"]?.trim() || undefined
+        const name = values.name?.trim() || undefined
+        const segmentationArtifactId = values["artifact-id"]?.trim() || undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-seg-${sub}-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const opId = `segmentation.${sub as BooleanOperationKind}`
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          left,
+          right,
+          ...(outputMode ? { outputMode } : {}),
+          ...(outputSegmentLabel ? { outputSegmentLabel } : {}),
+          ...(outputSegmentId ? { outputSegmentId } : {}),
+          ...(name ? { name } : {}),
+          ...(segmentationArtifactId ? { segmentationArtifactId } : {}),
+          ...(draftId ? { draftId } : {}),
+          ...(expectedHead ? { expectedHead } : {}),
+        }
+
+        const submitRes = await client.executeOperation(opId, inputPayload, {
+          workspaceId: wsId,
+          projectId: projId,
+          idempotencyKey,
+        })
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for ${opId} job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  segmentation?: { id: string; revision: number }
+                  resultVoxelCount?: number
+                  resultVolumeMm3?: number
+                  resultVolumeMl?: number
+                }
+              | null
+            if (resObj?.segmentation) {
+              io.stdout(
+                `Result: ${resObj.segmentation.id}@${resObj.segmentation.revision} | voxels=${resObj.resultVoxelCount ?? 0} | ${resObj.resultVolumeMm3 ?? 0} mm^3 (${resObj.resultVolumeMl ?? 0} mL)\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") return 0
+          return exitCodeForErrorCode(
+            finalJob.error?.code ??
+              (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"),
+          )
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted ${opId} job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed ${opId}\n`)
+        }
+        return 0
+      }
+
+      if (sub === "components") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical segmentation components".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const rawSegmentFlags = values.segment ?? []
+        const segmentId = rawSegmentFlags[0]?.trim()
+        if (!segmentId || rawSegmentFlags.length > 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Exactly one "--segment <segmentId>" flag is required for "medical segmentation components".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        let connectivity: ConnectivityRule | undefined
+        if (values.connectivity !== undefined) {
+          const parsedConn = ConnectivityRuleSchema.safeParse(
+            values.connectivity.trim(),
+          )
+          if (!parsedConn.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--connectivity" must be "6-face", "18-edge", or "26-corner".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          connectivity = parsedConn.data
+        }
+
+        const minVoxels =
+          values["min-voxels"] !== undefined
+            ? parseIntArg(values["min-voxels"], "min-voxels")
+            : undefined
+        const createDraftFromComponentRank =
+          values["create-draft-rank"] !== undefined
+            ? parseIntArg(values["create-draft-rank"], "create-draft-rank")
+            : undefined
+        const draftId = values.draft?.trim() || undefined
+        const expectedHead = values["expected-head"]?.trim()
+          ? parsePinnedArtifactRef(values["expected-head"].trim())
+          : undefined
+        const componentSegmentLabel = values.label?.trim() || undefined
+        const name = values.name?.trim() || undefined
+        const measurementArtifactId = values["artifact-id"]?.trim() || undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-seg-components-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: segRef,
+          segmentId,
+          ...(connectivity ? { connectivity } : {}),
+          ...(minVoxels !== undefined ? { minVoxels } : {}),
+          ...(createDraftFromComponentRank !== undefined
+            ? { createDraftFromComponentRank }
+            : {}),
+          ...(draftId ? { draftId } : {}),
+          ...(expectedHead ? { expectedHead } : {}),
+          ...(componentSegmentLabel ? { componentSegmentLabel } : {}),
+          ...(name ? { name } : {}),
+          ...(measurementArtifactId ? { measurementArtifactId } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "segmentation.components",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for segmentation.components job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  measurement?: { id: string; revision: number }
+                  connectivity?: string
+                  filteredComponentCount?: number
+                  components?: Array<{
+                    rank: number
+                    componentId: string
+                    voxelCount: number
+                    volumeMm3: number
+                    volumeMl: number
+                    anchorLPS: [number, number, number]
+                  }>
+                  draft?: { draftId: string; head: { id: string; revision: number } } | null
+                }
+              | null
+            if (resObj?.measurement) {
+              io.stdout(
+                `Components (${resObj.connectivity ?? "6-face"}): ${resObj.filteredComponentCount ?? 0} | measurement=${resObj.measurement.id}@${resObj.measurement.revision}\n`,
+              )
+            }
+            for (const c of (resObj?.components ?? []).slice(0, 10)) {
+              io.stdout(
+                `  #${c.rank} ${c.componentId}: ${c.voxelCount} voxels (${c.volumeMl} mL) anchorLPS=[${c.anchorLPS.join(", ")}]\n`,
+              )
+            }
+            if (resObj?.draft) {
+              io.stdout(
+                `Draft: ${resObj.draft.draftId} head=${resObj.draft.head.id}@${resObj.draft.head.revision}\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") return 0
+          return exitCodeForErrorCode(
+            finalJob.error?.code ??
+              (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"),
+          )
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted segmentation.components job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed segmentation.components\n`)
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", "read-mask", or "overlay".`,
+        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", "read-mask", "overlay", "union", "intersect", "subtract", or "components".`,
         httpStatus: 400,
         retryable: false,
       })
