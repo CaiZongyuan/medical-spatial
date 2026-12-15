@@ -842,4 +842,396 @@ describe("MS-48 spatial.compareGrids, spatial.transformPoint & spatial.resample 
     expect(txOut.targetFrameId).toBe("frame-beta")
     expect(txOut.transformedPoints).toEqual([[6, 2, 3]])
   })
+
+  it("enforces D03 principal.allowedSegments narrowing BEFORE idempotency on spatial.resample", async () => {
+    const { store, registry } = setupHarness()
+    const srcGrid = makeRegularGrid({ frameId: "frame-1", dims: [10, 8, 6], spacing: [0.5, 0.75, 2.0] })
+    const tgtGrid = makeRegularGrid({ frameId: "frame-1", dims: [8, 8, 8], spacing: [1.0, 1.0, 1.0] })
+
+    const srcVol = seedVolume(store, { artifactId: "vol-seg-auth", projectId: "proj-a", grid: srcGrid })
+    const tgtVol = seedVolume(store, { artifactId: "vol-seg-auth-tgt", projectId: "proj-a", grid: tgtGrid })
+    const segGrid = { ...srcGrid, dtype: "uint8" as const }
+    const ckptBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
+    const ckptAsset = store.putVolume({
+      projectId: "proj-a",
+      artifactId: "aux-ckpt-multi",
+      name: "Aux Multi",
+      actorId: "seed",
+      idempotencyKey: "seed-aux-multi",
+      grid: { ...segGrid, dimensionsXYZ: [ckptBytes.byteLength, 1, 1] },
+      bytes: ckptBytes,
+    }).revision.assets[0]
+    const chunkSha = sha256Hex(ckptBytes)
+    const sliceDigests = Array.from({ length: 6 }, (_, z) => sha256Hex(`m:z:${z}`))
+    const makeSegRec = (num: number, id: string, label: string) => ({
+      segmentId: id,
+      segmentNumber: num,
+      label,
+      voxelCount: 24,
+      volumeMm3: 18,
+      volumeMl: 0.018,
+      bboxIjk: [1, 5, 1, 4, 1, 3],
+      nonEmptySlices: [1, 2],
+      nonEmptySliceCount: 2,
+      referencedFrameCount: 2,
+      zeroFilledSliceCount: 4,
+      sliceDigestsSha256: sliceDigests,
+      logicalMaskSha256: sha256Hex(id),
+      objectDigestSha256: sha256Hex(`${id}:obj`),
+      checkpointAssetId: ckptAsset.assetId,
+      checkpointAsset: ckptAsset,
+      checkpointIndex: {
+        schemaVersion: 1 as const,
+        encodingVersion: 1 as const,
+        codec: "zstd" as const,
+        compressionLevel: 1,
+        chunkDepthZ: 8,
+        segmentNumber: num,
+        segmentLabel: label,
+        referenceGrid: segGrid,
+        empty: false,
+        bboxXYZ: [1, 5, 1, 4, 1, 3],
+        localDimsXYZ: [4, 3, 2],
+        rowStrideBytes: 1,
+        voxelCount: 24,
+        logicalMaskSha256: sha256Hex(id),
+        payloadByteLength: ckptBytes.byteLength,
+        indexByteLength: 64,
+        chunks: [
+          {
+            chunkIndex: 0,
+            localZStart: 0,
+            localZEnd: 2,
+            globalZStart: 1,
+            globalZEnd: 3,
+            byteOffset: 0,
+            compressedByteLength: ckptBytes.byteLength,
+            uncompressedByteLength: 6,
+            compressedSha256: chunkSha,
+            uncompressedSha256: chunkSha,
+          },
+        ],
+      },
+      sourceFrameCount: 0,
+      sourceSopReferences: [],
+    })
+
+    const multiSeg = store.putArtifact({
+      projectId: "proj-a",
+      artifactId: "seg-multi",
+      kind: "segmentation",
+      name: "Multi Seg",
+      actorId: "seed",
+      idempotencyKey: "seed-seg-multi",
+      operationName: "test.seedSegmentation",
+      spatial: segGrid.spatial,
+      sources: [srcVol.ref],
+      mediaType: "application/vnd.medical-spatial.mask-checkpoint+zstd",
+      assetRole: "mask-checkpoint",
+      bytes: ckptBytes,
+      payload: {
+        schemaVersion: 1,
+        kind: "segmentation",
+        targetVolume: srcVol.ref,
+        grid: segGrid,
+        regularGrid: segGrid,
+        overlapPolicy: "allow-overlap",
+        approvedHead: null,
+        referenceStatus: "unapproved-reference",
+        sourceSeg: null,
+        segmentCount: 2,
+        segments: [
+          makeSegRec(1, "seg-1-liver", "Liver"),
+          makeSegRec(2, "seg-2-tumor", "Tumor"),
+        ],
+        overlapSummary: [],
+        contentDigestSha256: sha256Hex("multi:content"),
+        segmentationLogicalDigestSha256: sha256Hex("multi:logical"),
+      },
+    })
+    const multiSegRef = { id: multiSeg.revision.id, revision: multiSeg.revision.revision }
+
+    // Unrestricted writer succeeds with idempotency key "seg-auth-idem-key"
+    const okJob = await registry.execute({
+      operationId: "spatial.resample",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms48-store",
+      projectId: "proj-a",
+      idempotencyKey: "seg-auth-idem-key",
+      input: { source: multiSegRef, targetGridArtifact: tgtVol.ref },
+    })
+    expect(okJob.kind).toBe("job")
+    await registry.waitForAllJobs()
+
+    // Narrowed principal (only seg-1-liver allowed, missing seg-2-tumor) rejected 403 on BOTH reused AND fresh key!
+    const narrowedPrincipal = {
+      ...WRITER_PRINCIPAL,
+      allowedSegments: ["seg-1-liver"],
+    } as AuthPrincipal
+    await expect(
+      registry.execute({
+        operationId: "spatial.resample",
+        principal: narrowedPrincipal,
+        workspaceId: "ws-ms48-store",
+        projectId: "proj-a",
+        idempotencyKey: "seg-auth-idem-key",
+        input: { source: multiSegRef, targetGridArtifact: tgtVol.ref },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    await expect(
+      registry.execute({
+        operationId: "spatial.resample",
+        principal: narrowedPrincipal,
+        workspaceId: "ws-ms48-store",
+        projectId: "proj-a",
+        idempotencyKey: "seg-auth-fresh-key",
+        input: { source: multiSegRef, targetGridArtifact: tgtVol.ref },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    // Empty allowedSegments: [] also rejected 403
+    const emptySegPrincipal = {
+      ...WRITER_PRINCIPAL,
+      allowedSegments: [],
+    } as AuthPrincipal
+    await expect(
+      registry.execute({
+        operationId: "spatial.resample",
+        principal: emptySegPrincipal,
+        workspaceId: "ws-ms48-store",
+        projectId: "proj-a",
+        idempotencyKey: "seg-auth-empty-key",
+        input: { source: multiSegRef, targetGridArtifact: tgtVol.ref },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    // Principal covering ALL segments in the segmentation is allowed
+    const fullSegPrincipal = {
+      ...WRITER_PRINCIPAL,
+      allowedSegments: ["seg-1-liver", "seg-2-tumor"],
+    } as AuthPrincipal
+    const fullOk = await registry.execute({
+      operationId: "spatial.resample",
+      principal: fullSegPrincipal,
+      workspaceId: "ws-ms48-store",
+      projectId: "proj-a",
+      idempotencyKey: "seg-auth-full-key",
+      input: { source: multiSegRef, targetGridArtifact: tgtVol.ref },
+    })
+    expect(fullOk.kind).toBe("job")
+    await registry.waitForAllJobs()
+  })
+
+  it("preserves calibrated float32 precision, avoids inheriting uint8 from segmentation targetGridArtifact, and rejects out-of-range integer outputDtype", async () => {
+    const { store, registry } = setupHarness()
+    const srcGridInt16 = makeRegularGrid({ frameId: "frame-1", dims: [10, 8, 6], dtype: "int16" })
+    const srcGridUint16 = makeRegularGrid({ frameId: "frame-1", dims: [10, 8, 6], dtype: "uint16" })
+    const tgtGridUint8Seg = makeRegularGrid({ frameId: "frame-1", dims: [8, 8, 8], dtype: "uint8" })
+
+    // 1. Uncalibrated int16 CT resampled onto uint8 segmentation targetGridArtifact -> preserves int16 (NOT uint8!)
+    const uncalCt = seedVolume(store, {
+      artifactId: "vol-uncal-int16",
+      projectId: "proj-a",
+      grid: srcGridInt16,
+      intensityUnit: "HU",
+    })
+    const segTargetRef = seedSegmentation(store, {
+      artifactId: "seg-tgt-grid",
+      projectId: "proj-a",
+      targetVolume: uncalCt.ref,
+      grid: tgtGridUint8Seg,
+    }).ref
+
+    const jobUncal = await registry.execute({
+      operationId: "spatial.resample",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms48-store",
+      projectId: "proj-a",
+      idempotencyKey: "dtype-uncal-onto-seg",
+      input: {
+        source: uncalCt.ref,
+        targetGridArtifact: segTargetRef,
+      },
+    })
+    await registry.waitForAllJobs()
+    const outUncal = SpatialResampleOutputSchema.parse(
+      store.getJob(jobUncal.kind === "job" ? jobUncal.job.jobId : "")?.result,
+    )
+    expect(outUncal.targetGrid.dtype).toBe("int16")
+    expect(outUncal.outsideValue).toBe(-1024)
+
+    // 2. Calibrated uint16 CT with non-identity rescale (intercept=-1024, slope=1.5) -> defaults to float32!
+    const calBytes = new Uint8Array(10 * 8 * 6 * 2)
+    const calCt = store.putArtifact({
+      projectId: "proj-a",
+      artifactId: "vol-cal-uint16-ct",
+      kind: "volume",
+      name: "Calibrated uint16 CT",
+      actorId: "seed",
+      idempotencyKey: "seed-cal-uint16-ct",
+      operationName: "test.seedCalibratedVolume",
+      spatial: srcGridUint16.spatial,
+      mediaType: "application/octet-stream",
+      assetRole: "volume-data",
+      bytes: calBytes,
+      payload: {
+        schemaVersion: 1,
+        kind: "volume",
+        grid: srcGridUint16,
+        arrayDescriptor: {
+          schemaVersion: 1,
+          memoryOrder: "zyx",
+          storageOrder: "x-fastest",
+          endianness: "little",
+          shapeZYX: [6, 8, 10],
+          dtype: "uint16",
+          byteLength: calBytes.byteLength,
+        },
+        rescaleSlope: 1.5,
+        rescaleIntercept: -1024,
+        intensityUnit: "HU",
+      },
+    })
+    const calCtRef = { id: calCt.revision.id, revision: calCt.revision.revision }
+    const jobCal = await registry.execute({
+      operationId: "spatial.resample",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms48-store",
+      projectId: "proj-a",
+      idempotencyKey: "dtype-cal-uint16",
+      input: {
+        source: calCtRef,
+        targetGrid: tgtGridUint8Seg,
+      },
+    })
+    await registry.waitForAllJobs()
+    const outCal = SpatialResampleOutputSchema.parse(
+      store.getJob(jobCal.kind === "job" ? jobCal.job.jobId : "")?.result,
+    )
+    expect(outCal.targetGrid.dtype).toBe("float32")
+    expect(outCal.outsideValue).toBe(-1024)
+
+    // 3. Fractional scl_slope NIfTI volume with intensityUnit="HU" -> defaults to float32 AND outsideValue=-1024!
+    const niftiBytes = new Uint8Array(10 * 8 * 6 * 2)
+    const niftiAsset = store.putVolume({
+      projectId: "proj-a",
+      artifactId: "aux-nifti-data",
+      name: "Aux NIfTI",
+      actorId: "seed",
+      idempotencyKey: "seed-aux-nifti-data",
+      grid: srcGridInt16,
+      bytes: niftiBytes,
+    }).revision.assets[0]
+    const niftiVol = store.putArtifact({
+      projectId: "proj-a",
+      artifactId: "vol-nifti-fractional",
+      kind: "volume",
+      name: "NIfTI Fractional Slope HU",
+      actorId: "seed",
+      idempotencyKey: "seed-nifti-fractional",
+      operationName: "nifti.importVolume",
+      spatial: srcGridInt16.spatial,
+      mediaType: "application/octet-stream",
+      assetRole: "volume-data",
+      bytes: niftiBytes,
+      payload: {
+        schemaVersion: 1,
+        kind: "volume",
+        sourceFormat: "nifti",
+        grid: srcGridInt16,
+        regularGrid: srcGridInt16,
+        arrayDescriptor: {
+          schemaVersion: 1,
+          memoryOrder: "zyx",
+          storageOrder: "x-fastest",
+          endianness: "little",
+          shapeZYX: [6, 8, 10],
+          dtype: "int16",
+          byteLength: niftiBytes.byteLength,
+        },
+        computeAssetId: niftiAsset.assetId,
+        rawAsset: niftiAsset,
+        sourceFileName: "fractional.nii.gz",
+        sourceSha256: niftiAsset.sha256,
+        sourceByteLength: niftiAsset.byteLength,
+        volumeBinarySha256: niftiAsset.sha256,
+        calibration: {
+          niftiVersion: 1,
+          compressed: true,
+          endianness: "little",
+          rawDatatypeCode: 4,
+          rawDatatypeName: "int16",
+          normalizedDtype: "int16",
+          dimensionsXYZ: [10, 8, 6],
+          qformCode: 1,
+          sformCode: 1,
+          selectedTransformSource: "sform",
+          qformSformAgreementMm: 0,
+          spatialUnitCode: 2,
+          spatialUnitName: "mm",
+          spatialUnitScaleToMm: 1,
+          sclSlope: 0.01,
+          sclInter: -5.5,
+          rescaleApplied: true,
+          dicomFrameOfReferenceUIDPresent: false,
+          localFrameIdReason: "nifti-local-frame",
+        },
+        rescaleSlope: 0.01,
+        rescaleIntercept: -5.5,
+        intensityUnit: "HU",
+        valueRange: { min: -5.5, max: 10.5 },
+        displayWindowLevelAppliedToRawSamples: false,
+      },
+    })
+    const niftiVolRef = { id: niftiVol.revision.id, revision: niftiVol.revision.revision }
+    const jobNifti = await registry.execute({
+      operationId: "spatial.resample",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms48-store",
+      projectId: "proj-a",
+      idempotencyKey: "dtype-nifti-fractional",
+      input: {
+        source: niftiVolRef,
+        targetGrid: tgtGridUint8Seg,
+      },
+    })
+    await registry.waitForAllJobs()
+    const outNifti = SpatialResampleOutputSchema.parse(
+      store.getJob(jobNifti.kind === "job" ? jobNifti.job.jobId : "")?.result,
+    )
+    expect(outNifti.targetGrid.dtype).toBe("float32")
+    expect(outNifti.outsideValue).toBe(-1024)
+
+    // 4. Explicit out-of-range integer outputDtype (uint8/uint16 with negative outsideValue=-1024) rejected BEFORE enqueue!
+    await expect(
+      registry.execute({
+        operationId: "spatial.resample",
+        principal: WRITER_PRINCIPAL,
+        workspaceId: "ws-ms48-store",
+        projectId: "proj-a",
+        idempotencyKey: "dtype-bad-uint8",
+        input: {
+          source: calCtRef,
+          targetGrid: tgtGridUint8Seg,
+          outputDtype: "uint8",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" })
+
+    await expect(
+      registry.execute({
+        operationId: "spatial.resample",
+        principal: WRITER_PRINCIPAL,
+        workspaceId: "ws-ms48-store",
+        projectId: "proj-a",
+        idempotencyKey: "dtype-bad-uint16",
+        input: {
+          source: calCtRef,
+          targetGrid: tgtGridUint8Seg,
+          outputDtype: "uint16",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" })
+  })
 })

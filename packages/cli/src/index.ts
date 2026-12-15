@@ -918,7 +918,6 @@ export async function runMedicalCli(
         "no-vtp": { type: "boolean" },
         "no-binary": { type: "boolean" },
         source: { type: "string" },
-        target: { type: "string" },
         "source-frame": { type: "string" },
         "target-frame": { type: "string" },
         direction: { type: "string" },

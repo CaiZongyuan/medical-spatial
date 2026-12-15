@@ -441,6 +441,160 @@ class TestSpatialResampleVolume:
         assert arr_fwd[10, 7, 7] == 500
         assert arr_fwd[6, 5, 4] == -1000
 
+    def test_variable_slice_rescale_uint16_ct_and_fractional_slope_reject_integer_clamping(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # 1. Variable per-slice sliceRescale on uint16 CT (raw >= 0, calibrated HU < 0 and fractional!)
+        src_grid = _make_grid(
+            frame_id="frame-cal",
+            dims=(8, 8, 6),
+            spacing=(1.0, 1.0, 1.0),
+            origin=(0.0, 0.0, 0.0),
+            dtype="uint16",
+        )
+        raw_u16 = np.full((6, 8, 8), 1000, dtype=np.uint16)
+        raw_u16[3:, :, :] = 1200
+        vol_path = tmp_path / "u16-ct.raw"
+        raw_u16.astype("<u2").tofile(vol_path)
+
+        slice_rescale = [
+            {"zIndex": z, "slope": 1.0 if z < 3 else 1.25, "intercept": -1024.0 if z < 3 else -1000.0}
+            for z in range(6)
+        ]
+        # Calibrated HU: z=0..2 -> 1000*1.0 - 1024 = -24.0 HU; z=3..5 -> 1200*1.25 - 1000 = +500.0 HU
+        tgt_f32 = _make_grid(
+            frame_id="frame-cal",
+            dims=(8, 8, 6),
+            spacing=(1.0, 1.0, 1.0),
+            origin=(0.0, 0.0, 0.0),
+            dtype="float32",
+        )
+        out_f32_dir = tmp_path / "cal-f32"
+        res_f32 = run_spatial_resample_operation(
+            {
+                "schemaVersion": 1,
+                "sourceKind": "volume",
+                "sourceGrid": src_grid,
+                "targetGrid": tgt_f32,
+                "interpolation": "linear",
+                "outsideValue": -1024.0,
+                "volume": {
+                    "volumeBinaryPath": str(vol_path),
+                    "regularGrid": src_grid,
+                    "sliceRescale": slice_rescale,
+                    "intensityUnit": "HU",
+                },
+                "outputDir": str(out_f32_dir),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(out_f32_dir),
+            }
+        )
+        arr_f32 = np.fromfile(out_f32_dir / res_f32["stagedVolumeFileName"], dtype="<f4").reshape((6, 8, 8))
+        assert arr_f32[1, 4, 4] == pytest.approx(-24.0, abs=1e-4)
+        assert arr_f32[4, 4, 4] == pytest.approx(500.0, abs=1e-4)
+
+        # 2. Explicit uint16 targetGrid with negative outsideValue (-1024) MUST fail (no silent clamp!)
+        tgt_u16 = _make_grid(
+            frame_id="frame-cal",
+            dims=(8, 8, 6),
+            spacing=(1.0, 1.0, 1.0),
+            origin=(0.0, 0.0, 0.0),
+            dtype="uint16",
+        )
+        with pytest.raises(SpatialTransformError) as exc_outside:
+            run_spatial_resample_operation(
+                {
+                    "schemaVersion": 1,
+                    "sourceKind": "volume",
+                    "sourceGrid": src_grid,
+                    "targetGrid": tgt_u16,
+                    "interpolation": "linear",
+                    "outsideValue": -1024.0,
+                    "volume": {
+                        "volumeBinaryPath": str(vol_path),
+                        "regularGrid": src_grid,
+                        "sliceRescale": slice_rescale,
+                        "intensityUnit": "HU",
+                    },
+                    "outputDir": str(tmp_path / "fail-u16-outside"),
+                    "allowedInputRoot": str(tmp_path),
+                    "allowedOutputRoot": str(tmp_path / "fail-u16-outside"),
+                }
+            )
+        assert exc_outside.value.code == "INVALID_ARGUMENT"
+        assert exc_outside.value.details["reason"] == "OUTSIDE_VALUE_OUT_OF_DTYPE_RANGE"
+
+        # 3. Explicit uint8 targetGrid with outsideValue=0 MUST fail when calibrated values overflow [0, 255]!
+        tgt_u8 = _make_grid(
+            frame_id="frame-cal",
+            dims=(8, 8, 6),
+            spacing=(1.0, 1.0, 1.0),
+            origin=(0.0, 0.0, 0.0),
+            dtype="uint8",
+        )
+        with pytest.raises(SpatialTransformError) as exc_range:
+            run_spatial_resample_operation(
+                {
+                    "schemaVersion": 1,
+                    "sourceKind": "volume",
+                    "sourceGrid": src_grid,
+                    "targetGrid": tgt_u8,
+                    "interpolation": "linear",
+                    "outsideValue": 0.0,
+                    "volume": {
+                        "volumeBinaryPath": str(vol_path),
+                        "regularGrid": src_grid,
+                        "sliceRescale": slice_rescale,
+                        "intensityUnit": "HU",
+                    },
+                    "outputDir": str(tmp_path / "fail-u8-range"),
+                    "allowedInputRoot": str(tmp_path),
+                    "allowedOutputRoot": str(tmp_path / "fail-u8-range"),
+                }
+            )
+        assert exc_range.value.code == "INVALID_ARGUMENT"
+        assert exc_range.value.details["reason"] == "RESAMPLED_VALUES_OUT_OF_DTYPE_RANGE"
+
+        # 4. Fractional scl_slope NIfTI-style volume resampled into float32 preserves fractional values
+        raw_i16 = np.full((6, 8, 8), 125, dtype=np.int16)
+        nifti_path = tmp_path / "frac-i16.raw"
+        raw_i16.astype("<i2").tofile(nifti_path)
+        src_i16_grid = _make_grid(
+            frame_id="frame-frac",
+            dims=(8, 8, 6),
+            spacing=(1.0, 1.0, 1.0),
+            dtype="int16",
+        )
+        tgt_frac_f32 = _make_grid(
+            frame_id="frame-frac",
+            dims=(8, 8, 6),
+            spacing=(1.0, 1.0, 1.0),
+            dtype="float32",
+        )
+        out_frac_dir = tmp_path / "frac-f32"
+        res_frac = run_spatial_resample_operation(
+            {
+                "schemaVersion": 1,
+                "sourceKind": "volume",
+                "sourceGrid": src_i16_grid,
+                "targetGrid": tgt_frac_f32,
+                "interpolation": "linear",
+                "outsideValue": 0.0,
+                "volume": {
+                    "volumeBinaryPath": str(nifti_path),
+                    "regularGrid": src_i16_grid,
+                    "rescaleSlope": 0.01,
+                    "rescaleIntercept": -5.5,
+                },
+                "outputDir": str(out_frac_dir),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(out_frac_dir),
+            }
+        )
+        arr_frac = np.fromfile(out_frac_dir / res_frac["stagedVolumeFileName"], dtype="<f4").reshape((6, 8, 8))
+        # 125 * 0.01 - 5.5 = -4.25 exactly!
+        assert arr_frac[2, 3, 4] == pytest.approx(-4.25, abs=1e-5)
+
 
 class TestSpatialResampleSegmentation:
     def test_overlapping_masks_nearest_preserves_overlaps_labels_and_rejects_linear(

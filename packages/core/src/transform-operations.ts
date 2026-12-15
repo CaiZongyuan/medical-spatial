@@ -31,6 +31,7 @@ import {
   SpatialTransformPointOutputSchema,
   type Vec3,
   VolumePayloadSchema,
+  type VoxelDtype,
   type WorkerProgressMessage,
   type WorkerSpatialResampleData,
   type WorkerSpatialResamplePayload,
@@ -113,6 +114,27 @@ interface LoadedSegmentationResource {
 }
 
 type LoadedSpatialResource = LoadedVolumeResource | LoadedSegmentationResource
+
+const INTEGER_DTYPE_BOUNDS: Partial<
+  Record<VoxelDtype, readonly [number, number]>
+> = {
+  uint8: [0, 255],
+  int16: [-32768, 32767],
+  uint16: [0, 65535],
+}
+
+function isVolumeIntensityCalibrated(vol: LoadedVolumeResource): boolean {
+  if (vol.sliceRescale && vol.sliceRescale.length > 0) {
+    return vol.sliceRescale.some(
+      (s) => Math.abs(s.slope - 1) > 1e-12 || Math.abs(s.intercept) > 1e-12,
+    )
+  }
+  const hasSlope =
+    vol.rescaleSlope !== undefined && Math.abs(vol.rescaleSlope - 1) > 1e-12
+  const hasIntercept =
+    vol.rescaleIntercept !== undefined && Math.abs(vol.rescaleIntercept) > 1e-12
+  return hasSlope || hasIntercept
+}
 
 function assertRawArtifactRefOwnedByProject(
   store: WorkspaceStore,
@@ -313,22 +335,42 @@ function loadPinnedSpatialResource(
           { details: { artifactId: ref.id, revision: ref.revision } },
         )
       }
+      const intensityUnit = ctParsed.success
+        ? ctParsed.data.intensityUnit
+        : niftiParsed?.success
+          ? (niftiParsed.data.intensityUnit ?? null)
+          : volParsed?.success
+            ? (volParsed.data.intensityUnit ?? null)
+            : null
       return {
         kind: "volume",
         revision: rev,
         regularGrid,
         computeAssetId: "",
         diskPath: "",
-        intensityUnit: ctParsed.success
-          ? ctParsed.data.intensityUnit
+        ...(ctParsed.success
+          ? {
+              rescaleSlope: ctParsed.data.rescaleSlope,
+              rescaleIntercept: ctParsed.data.rescaleIntercept,
+              sliceRescale: ctParsed.data.sliceRescale.map((s) => ({
+                zIndex: s.zIndex,
+                slope: s.slope,
+                intercept: s.intercept,
+              })),
+            }
           : niftiParsed?.success
-            ? (niftiParsed.data.intensityUnit ?? null)
+            ? {
+                rescaleSlope: niftiParsed.data.rescaleSlope,
+                rescaleIntercept: niftiParsed.data.rescaleIntercept,
+              }
             : volParsed?.success
-              ? (volParsed.data.intensityUnit ?? null)
-              : null,
-        isCtHu:
-          ctParsed.success ||
-          (volParsed?.success ? volParsed.data.intensityUnit === "HU" : false),
+              ? {
+                  rescaleSlope: volParsed.data.rescaleSlope,
+                  rescaleIntercept: volParsed.data.rescaleIntercept,
+                }
+              : {}),
+        intensityUnit,
+        isCtHu: ctParsed.success || intensityUnit === "HU",
       }
     }
     return loadPinnedVolumeResource(store, projectId, ref, rev)
@@ -643,19 +685,11 @@ function resolveAndValidateResamplePlan(
     )
   }
 
-  // Normalize target grid dtype according to source kind & optional outputDtype
-  const targetGrid: RegularGrid =
-    sourceResource.kind === "segmentation"
-      ? { ...rawTargetGrid, dtype: "uint8" }
-      : input.outputDtype
-        ? { ...rawTargetGrid, dtype: input.outputDtype }
-        : rawTargetGrid
-
   // Check cross-frame transform requirement BEFORE enqueue!
   const srcFrame = sourceResource.regularGrid.spatial.frameId
-  const tgtFrame = targetGrid.spatial.frameId
+  const tgtFrame = rawTargetGrid.spatial.frameId
   const srcUid = sourceResource.regularGrid.spatial.dicomFrameOfReferenceUID
-  const tgtUid = targetGrid.spatial.dicomFrameOfReferenceUID
+  const tgtUid = rawTargetGrid.spatial.dicomFrameOfReferenceUID
   const sameUid =
     srcUid === undefined || tgtUid === undefined || srcUid === tgtUid
   const sameFrame = srcFrame === tgtFrame && sameUid
@@ -678,9 +712,10 @@ function resolveAndValidateResamplePlan(
     )
   }
 
-  // Resolve and validate interpolation & outsideValue per source kind
+  // Resolve and validate interpolation, outsideValue & targetGrid dtype per source kind
   let interpolation: ResampleInterpolation
   let outsideValue: number
+  let targetGrid: RegularGrid
   if (sourceResource.kind === "segmentation") {
     interpolation = input.interpolation ?? "nearest"
     if (interpolation !== "nearest") {
@@ -712,11 +747,55 @@ function resolveAndValidateResamplePlan(
         },
       )
     }
+    targetGrid = { ...rawTargetGrid, dtype: "uint8" }
   } else {
     interpolation = input.interpolation ?? "linear"
     outsideValue =
       input.outsideValue ??
       (sourceResource.isCtHu ? DEFAULT_CT_OUTSIDE_VALUE_HU : 0)
+
+    let resolvedDtype: VoxelDtype
+    if (input.outputDtype !== undefined) {
+      resolvedDtype = input.outputDtype
+    } else {
+      const srcDtype = sourceResource.regularGrid.dtype
+      const calibrated = isVolumeIntensityCalibrated(sourceResource)
+      const srcBounds = INTEGER_DTYPE_BOUNDS[srcDtype]
+      const outsideIncompatibleWithSrcDtype =
+        srcBounds !== undefined &&
+        (!Number.isInteger(outsideValue) ||
+          outsideValue < srcBounds[0] ||
+          outsideValue > srcBounds[1])
+      resolvedDtype =
+        calibrated || srcDtype === "float32" || outsideIncompatibleWithSrcDtype
+          ? "float32"
+          : srcDtype
+    }
+
+    const tgtBounds = INTEGER_DTYPE_BOUNDS[resolvedDtype]
+    if (
+      tgtBounds !== undefined &&
+      (outsideValue < tgtBounds[0] || outsideValue > tgtBounds[1])
+    ) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `outsideValue (${outsideValue}) falls outside the representable range [${tgtBounds[0]}, ${tgtBounds[1]}] of integer dtype "${resolvedDtype}".`,
+        {
+          details: {
+            reason: "OUTSIDE_VALUE_OUT_OF_DTYPE_RANGE",
+            dtype: resolvedDtype,
+            outsideValue,
+            minAllowed: tgtBounds[0],
+            maxAllowed: tgtBounds[1],
+          },
+          suggestions: [
+            'Use outputDtype="float32" (or omit outputDtype) or choose an outsideValue inside the target integer dtype range.',
+          ],
+        },
+      )
+    }
+
+    targetGrid = { ...rawTargetGrid, dtype: resolvedDtype }
   }
 
   return {
@@ -1013,8 +1092,8 @@ export function registerBuiltinTransformOperations(
     idempotencyRequired: true,
     projectScoped: true,
     resolveTargetArtifactId: (input) => input.outputArtifactId,
-    assertAuthorized: ({ workspaceId, projectId, rawInput, resolveStore }) => {
-      // D03 Step 1: enforce cross-project ownership BEFORE idempotency replay or conflict!
+    assertAuthorized: ({ principal, workspaceId, projectId, rawInput, resolveStore }) => {
+      // D03 Step 1: enforce cross-project ownership AND principal.allowedSegments narrowing BEFORE idempotency replay or conflict!
       if (!projectId || rawInput === null || typeof rawInput !== "object") {
         return
       }
@@ -1041,6 +1120,76 @@ export function registerBuiltinTransformOperations(
           { id: body.outputArtifactId.trim() },
           "Output artifact",
         )
+      }
+
+      // Enforce principal.allowedSegments narrowing when resampling a segmentation
+      const principalAllowedSegments = (
+        principal as { allowedSegments?: unknown }
+      ).allowedSegments
+      if (
+        Array.isArray(principalAllowedSegments) &&
+        body.source !== null &&
+        typeof body.source === "object"
+      ) {
+        const srcObj = body.source as { id?: unknown; revision?: unknown }
+        if (
+          typeof srcObj.id === "string" &&
+          srcObj.id.trim().length > 0 &&
+          typeof srcObj.revision === "number" &&
+          Number.isInteger(srcObj.revision) &&
+          srcObj.revision >= 1
+        ) {
+          const rev = store.getRevision({
+            id: srcObj.id.trim(),
+            revision: srcObj.revision,
+          })
+          if (rev && rev.projectId === projectId && rev.kind === "segmentation") {
+            const allowedSet = new Set(
+              principalAllowedSegments.filter(
+                (s): s is string => typeof s === "string" && s.trim().length > 0,
+              ),
+            )
+            const rawPayload = rev.payload as { segments?: unknown }
+            const rawSegs = Array.isArray(rawPayload?.segments)
+              ? rawPayload.segments
+              : []
+            if (allowedSet.size === 0) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Principal "${principal.actorId}" is not authorized to resample any segments in segmentation ${rev.id}@${rev.revision}.`,
+                {
+                  details: {
+                    reason: "SEGMENT_NOT_AUTHORIZED",
+                    artifactId: rev.id,
+                    revision: rev.revision,
+                  },
+                },
+              )
+            }
+            for (const seg of rawSegs) {
+              const segId =
+                seg !== null &&
+                typeof seg === "object" &&
+                typeof (seg as { segmentId?: unknown }).segmentId === "string"
+                  ? (seg as { segmentId: string }).segmentId
+                  : null
+              if (segId && !allowedSet.has(segId)) {
+                throw new CoreStoreError(
+                  "PERMISSION_DENIED",
+                  `Principal "${principal.actorId}" is not authorized to resample segment "${segId}" in segmentation ${rev.id}@${rev.revision}.`,
+                  {
+                    details: {
+                      reason: "SEGMENT_NOT_AUTHORIZED",
+                      artifactId: rev.id,
+                      revision: rev.revision,
+                      segmentId: segId,
+                    },
+                  },
+                )
+              }
+            }
+          }
+        }
       }
     },
     validateBeforeEnqueue: (input, ctx) => {

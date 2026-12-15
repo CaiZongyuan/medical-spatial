@@ -924,6 +924,25 @@ def run_spatial_resample_operation(
 
     # --- Branch A: Continuous Volume Resampling ---
     if source_kind == "volume":
+        tgt_dtype_name = target_grid["dtype"]
+        if tgt_dtype_name in DTYPE_INTEGER_BOUNDS:
+            lo_bound, hi_bound = DTYPE_INTEGER_BOUNDS[tgt_dtype_name]
+            if outside_value_f < lo_bound or outside_value_f > hi_bound:
+                raise SpatialTransformError(
+                    "INVALID_ARGUMENT",
+                    f"outsideValue ({outside_value_f}) falls outside the representable range [{lo_bound}, {hi_bound}] of integer dtype '{tgt_dtype_name}'.",
+                    details={
+                        "reason": "OUTSIDE_VALUE_OUT_OF_DTYPE_RANGE",
+                        "dtype": tgt_dtype_name,
+                        "outsideValue": _norm_zero(outside_value_f),
+                        "minAllowed": lo_bound,
+                        "maxAllowed": hi_bound,
+                    },
+                    suggestions=[
+                        'Use outputDtype="float32" or choose an outsideValue within the target integer dtype range.'
+                    ],
+                )
+
         vol_spec = raw_payload.get("volume")
         if not isinstance(vol_spec, dict):
             raise SpatialTransformError(
@@ -1018,7 +1037,25 @@ def run_spatial_resample_operation(
         tgt_np_dtype, _ = DTYPE_SPECS[tgt_dtype_name]
         if tgt_dtype_name in DTYPE_INTEGER_BOUNDS:
             lo_bound, hi_bound = DTYPE_INTEGER_BOUNDS[tgt_dtype_name]
-            out_arr = np.clip(np.rint(out_f32), lo_bound, hi_bound).astype(
+            out_min = float(np.min(out_f32))
+            out_max = float(np.max(out_f32))
+            if out_min < lo_bound - 1e-5 or out_max > hi_bound + 1e-5:
+                raise SpatialTransformError(
+                    "INVALID_ARGUMENT",
+                    f"Resampled intensity range [{out_min:.4f}, {out_max:.4f}] exceeds the representable range [{lo_bound}, {hi_bound}] of integer dtype '{tgt_dtype_name}'.",
+                    details={
+                        "reason": "RESAMPLED_VALUES_OUT_OF_DTYPE_RANGE",
+                        "dtype": tgt_dtype_name,
+                        "actualMin": _norm_zero(out_min),
+                        "actualMax": _norm_zero(out_max),
+                        "minAllowed": lo_bound,
+                        "maxAllowed": hi_bound,
+                    },
+                    suggestions=[
+                        'Set outputDtype="float32" (or omit outputDtype for calibrated volumes) to preserve full intensity range without silent clamping.'
+                    ],
+                )
+            out_arr = np.rint(out_f32).astype(
                 np.dtype(tgt_np_dtype).newbyteorder("<"), copy=False
             )
         else:
