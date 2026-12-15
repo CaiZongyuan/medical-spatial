@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "integrations/*"
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@hono/node-server@2.1.13'
+  - tw-animate-css@1.5.0

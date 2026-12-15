@@ -1,0 +1,165 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #0f1115;
+  color: #eceef2;
+}
+
+body {
+  margin: 0;
+  padding: 24px;
+}
+
+.host-shell {
+  max-width: 880px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.host-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid #262b36;
+  padding-bottom: 12px;
+}
+
+.host-header h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.subtitle {
+  margin: 4px 0 0;
+  color: #9aa3b2;
+  font-size: 0.875rem;
+}
+
+.host-actions {
+  display: flex;
+  gap: 8px;
+}
+
+button {
+  background: #1f2633;
+  color: #eceef2;
+  border: 1px solid #394356;
+  border-radius: 6px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 0.875rem;
+}
+
+button:hover:not(:disabled) {
+  background: #2b3446;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.host-meta {
+  display: flex;
+  gap: 20px;
+  font-size: 0.875rem;
+  color: #b7c0cf;
+}
+
+.viewport-mount-target {
+  min-height: 360px;
+  border: 1px dashed #2e3645;
+  border-radius: 10px;
+  padding: 16px;
+  background: #141821;
+}
+
+.ms-demo-viewport {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: 20px;
+  align-items: start;
+}
+
+@media (max-width: 720px) {
+  .ms-demo-viewport {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ms-canvas-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ms-canvas-panel canvas {
+  width: 256px;
+  height: 256px;
+  border-radius: 6px;
+  border: 1px solid #2f3848;
+  background: #000;
+}
+
+.ms-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.ms-health-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ms-status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ms-pill {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.ms-pill[data-status="ok"] {
+  background: #143927;
+  color: #7ee2b8;
+  border: 1px solid #256f4d;
+}
+
+.ms-pill[data-status="degraded"] {
+  background: #422c12;
+  color: #f6c477;
+  border: 1px solid #8c5a18;
+}
+
+.ms-pill[data-status="error"],
+.ms-pill[data-status="loading"] {
+  background: #3a1d24;
+  color: #f49da8;
+  border: 1px solid #7d3240;
+}
+
+.ms-details {
+  margin: 0;
+  padding: 12px;
+  border-radius: 6px;
+  background: #0d1017;
+  border: 1px solid #232938;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}

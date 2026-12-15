@@ -1,0 +1,28 @@
+{
+  "name": "medical-spatial",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@11.22.0",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0",
+    "pnpm": ">=11.0.0"
+  },
+  "scripts": {
+    "check:deps": "node scripts/check-deps.mjs",
+    "test:deps": "node --test scripts/check-deps.test.mjs",
+    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm -r build",
+    "test": "pnpm run test:deps && pnpm -r test",
+    "test:python": "uv run --directory engine/spatial --locked pytest",
+    "dev:server": "pnpm --filter @medical-spatial/server dev",
+    "dev:host": "pnpm --filter @medical-spatial/host-example dev",
+    "dev:studio": "pnpm --filter @medical-spatial/studio dev"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "playwright-core": "1.66.0",
+    "typescript": "~6.0.2",
+    "vitest": "5.1.2"
+  }
+}

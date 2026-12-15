@@ -1,0 +1,20 @@
+{
+  "name": "@medical-spatial/host-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@medical-spatial/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "happy-dom": "20.11.4",
+    "vite": "^8"
+  }
+}

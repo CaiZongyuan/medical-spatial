@@ -1,0 +1,24 @@
+{
+  "name": "@medical-spatial/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "@medical-spatial/contracts": "workspace:*",
+    "hono": "5.0.3"
+  },
+  "devDependencies": {
+    "@hono/cli": "1.0.1",
+    "tsx": "4.23.16"
+  }
+}

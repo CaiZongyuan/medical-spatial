@@ -1,0 +1,96 @@
+import assert from "node:assert/strict"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+import { checkWorkspaceDependencies } from "./check-deps.mjs"
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+test("passes on the real Medical Spatial workspace", () => {
+  const result = checkWorkspaceDependencies(REPO_ROOT)
+  assert.equal(result.ok, true, JSON.stringify(result.violations, null, 2))
+  assert.ok(result.packageCount >= 4)
+  assert.deepEqual(
+    result.graph["@medical-spatial/contracts"].workspaceDependencies,
+    [],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/host-example"].workspaceDependencies,
+    ["@medical-spatial/contracts"],
+  )
+})
+
+test("catches dependency direction and boundary escape violations", () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "ms-check-deps-fixture-"))
+  try {
+    const write = (relPath, content) => {
+      const full = join(fixtureRoot, relPath)
+      mkdirSync(dirname(full), { recursive: true })
+      writeFileSync(full, content, "utf8")
+    }
+
+    // 1. contracts importing react + node:fs
+    write(
+      "packages/contracts/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/contracts",
+        dependencies: { react: "^19.0.0" },
+      }),
+    )
+    write(
+      "packages/contracts/src/index.ts",
+      'import { readFileSync } from "node:fs"\nexport const x = readFileSync\n',
+    )
+
+    // 2. host-example importing studio and react
+    write(
+      "integrations/host-example/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/host-example",
+        dependencies: { "@medical-spatial/studio": "workspace:*" },
+      }),
+    )
+    write(
+      "integrations/host-example/src/main.ts",
+      'import React from "react"\nexport const y = React\n',
+    )
+
+    // 3. studio reaching into server internals via relative path
+    write(
+      "apps/studio/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/studio",
+        dependencies: {},
+      }),
+    )
+    write(
+      "apps/studio/src/App.tsx",
+      'import { createServerRuntime } from "../../server/src/app.js"\nexport const z = createServerRuntime\n',
+    )
+
+    // 4. server importing cornerstone
+    write(
+      "apps/server/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/server",
+        dependencies: { "@cornerstonejs/core": "^2.0.0" },
+      }),
+    )
+    write("apps/server/src/index.ts", "export const ok = true\n")
+
+    const result = checkWorkspaceDependencies(fixtureRoot)
+    assert.equal(result.ok, false)
+
+    const reasons = result.violations.map((v) => `${v.package}:${v.specifier}`)
+    assert.ok(reasons.includes("@medical-spatial/contracts:react"))
+    assert.ok(reasons.includes("@medical-spatial/contracts:node:fs"))
+    assert.ok(reasons.includes("@medical-spatial/host-example:@medical-spatial/studio"))
+    assert.ok(reasons.includes("@medical-spatial/host-example:react"))
+    assert.ok(reasons.includes("@medical-spatial/studio:../../server/src/app.js"))
+    assert.ok(reasons.includes("@medical-spatial/server:@cornerstonejs/core"))
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true })
+  }
+})
