@@ -214,6 +214,17 @@ import {
   WorkerSegmentationApplyPatchRequestSchema,
   WorkerSegmentationApplyPatchResponseSchema,
 } from "./segment-ops.js"
+import {
+  MeasurementPayloadSchema,
+  SpatialVolumeInputSchema,
+  SpatialVolumeOutputSchema,
+  SpatialVolumeSegmentResultSchema,
+  WorkerSpatialVolumeDataSchema,
+  WorkerSpatialVolumePayloadSchema,
+  WorkerSpatialVolumeRequestSchema,
+  WorkerSpatialVolumeResponseSchema,
+  WorkerSpatialVolumeSegmentInputSchema,
+} from "./spatial-compute.js"
 
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
@@ -227,6 +238,7 @@ export * from "./paths.js"
 export * from "./projects.js"
 export * from "./segment-ops.js"
 export * from "./service.js"
+export * from "./spatial-compute.js"
 export * from "./spatial.js"
 export * from "./store.js"
 export * from "./surface.js"
@@ -568,6 +580,15 @@ export interface ContractJsonSchemas {
     WorkerSegmentationApplyPatchData: Record<string, unknown>
     WorkerSegmentationApplyPatchRequest: Record<string, unknown>
     WorkerSegmentationApplyPatchResponse: Record<string, unknown>
+    SpatialVolumeInput: Record<string, unknown>
+    SpatialVolumeSegmentResult: Record<string, unknown>
+    MeasurementPayload: Record<string, unknown>
+    SpatialVolumeOutput: Record<string, unknown>
+    WorkerSpatialVolumeSegmentInput: Record<string, unknown>
+    WorkerSpatialVolumePayload: Record<string, unknown>
+    WorkerSpatialVolumeData: Record<string, unknown>
+    WorkerSpatialVolumeRequest: Record<string, unknown>
+    WorkerSpatialVolumeResponse: Record<string, unknown>
   }
 }
 
@@ -1174,6 +1195,36 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSegmentationApplyPatchResponse: z.toJSONSchema(
         WorkerSegmentationApplyPatchResponseSchema,
+      ) as Record<string, unknown>,
+      SpatialVolumeInput: z.toJSONSchema(SpatialVolumeInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialVolumeSegmentResult: z.toJSONSchema(
+        SpatialVolumeSegmentResultSchema,
+      ) as Record<string, unknown>,
+      MeasurementPayload: z.toJSONSchema(MeasurementPayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialVolumeOutput: z.toJSONSchema(SpatialVolumeOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerSpatialVolumeSegmentInput: z.toJSONSchema(
+        WorkerSpatialVolumeSegmentInputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumePayload: z.toJSONSchema(
+        WorkerSpatialVolumePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumeData: z.toJSONSchema(
+        WorkerSpatialVolumeDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumeRequest: z.toJSONSchema(
+        WorkerSpatialVolumeRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumeResponse: z.toJSONSchema(
+        WorkerSpatialVolumeResponseSchema,
       ) as Record<string, unknown>,
     },
   }

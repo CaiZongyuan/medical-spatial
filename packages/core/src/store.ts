@@ -4305,6 +4305,9 @@ export class WorkspaceStore {
           "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
         )
         .run(JSON.stringify(cancelError), now, now, jobId)
+      this.db
+        .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+        .run(jobId)
       emittedEvent = this.insertEventRowInTx({
         projectId: existing.project_id,
         eventType: "job.cancelled",
@@ -4352,7 +4355,7 @@ export class WorkspaceStore {
         )
       }
       const status = JobStatusSchema.parse(existing.status)
-      if (status === "succeeded" || status === "cancelled") {
+      if (status === "succeeded" || status === "failed" || status === "cancelled") {
         resultJob = this.hydrateJobRow(existing)
         this.db.exec("COMMIT;")
         return resultJob
@@ -4367,6 +4370,9 @@ export class WorkspaceStore {
           "UPDATE jobs SET status = 'failed', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
         )
         .run(JSON.stringify(error), now, now, jobId)
+      this.db
+        .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+        .run(jobId)
       emittedEvent = this.insertEventRowInTx({
         projectId: existing.project_id,
         eventType: "job.failed",
@@ -6306,12 +6312,153 @@ export class WorkspaceStore {
     })
   }
 
+  /**
+   * Recovers any jobs left in non-terminal states (`queued`, `running`, `validating`,
+   * `cancelling`) after an unclean Core service exit or restart.
+   *
+   * - `cancelling` jobs finalize cleanly as `cancelled`.
+   * - `queued` / `running` / `validating` jobs transition to retryable `failed`
+   *   (`WORKER_FAILED` / `reason: "SERVICE_INTERRUPTED"`) so callers can inspect
+   *   diagnostics and retry cleanly with the exact same `idempotencyKey`.
+   * - Staging directories and `job_asset_pins` for interrupted jobs are cleaned up
+   *   so zero half-published artifacts or stale staging dirs remain.
+   */
+  recoverInterruptedJobs(): JobRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 3) {
+      return []
+    }
+
+    const now = this.nowFn()
+    const recovered: JobRecord[] = []
+    const stagingToClean: string[] = []
+    const emittedEvents: WorkspaceEvent[] = []
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT ${this.getJobSelectColumns()}
+           FROM jobs
+           WHERE workspace_id = ?
+             AND status IN ('queued', 'running', 'validating', 'cancelling')
+           ORDER BY created_at ASC, job_id ASC`,
+        )
+        .all(this.workspaceId) as unknown as RawJobRow[]
+
+      const updateJobStmt = this.db.prepare(
+        "UPDATE jobs SET status = ?, error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+      )
+      const deletePinsStmt = this.db.prepare(
+        "DELETE FROM job_asset_pins WHERE job_id = ?",
+      )
+
+      for (const row of rows) {
+        const actorId = row.actor_id || "system"
+        if (row.status === "cancelling") {
+          const cancelError: ApiError = {
+            code: "CANCELLED",
+            message:
+              "Job was cancelled before commit; no artifacts were published.",
+            details: { jobId: row.job_id },
+            retryable: false,
+          }
+          updateJobStmt.run(
+            "cancelled",
+            JSON.stringify(cancelError),
+            now,
+            now,
+            row.job_id,
+          )
+          deletePinsStmt.run(row.job_id)
+          emittedEvents.push(
+            this.insertEventRowInTx({
+              projectId: row.project_id,
+              eventType: "job.cancelled",
+              operationId: row.operation_name,
+              actorId,
+              payload: {
+                jobId: row.job_id,
+                operationId: row.operation_name,
+                status: "cancelled",
+              },
+              createdAt: now,
+            }),
+          )
+        } else {
+          const interruptError: ApiError = {
+            code: "WORKER_FAILED",
+            message:
+              "Job was interrupted by Core service restart before completion; resubmit with the same idempotencyKey to retry cleanly.",
+            details: {
+              reason: "SERVICE_INTERRUPTED",
+              previousStatus: row.status,
+              jobId: row.job_id,
+            },
+            retryable: true,
+            suggestions: [
+              "Retry the operation with the exact same idempotencyKey and input to resume without duplicating artifacts.",
+            ],
+          }
+          updateJobStmt.run(
+            "failed",
+            JSON.stringify(interruptError),
+            now,
+            now,
+            row.job_id,
+          )
+          deletePinsStmt.run(row.job_id)
+          emittedEvents.push(
+            this.insertEventRowInTx({
+              projectId: row.project_id,
+              eventType: "job.failed",
+              operationId: row.operation_name,
+              actorId,
+              payload: {
+                jobId: row.job_id,
+                operationId: row.operation_name,
+                status: "failed",
+                error: interruptError,
+              },
+              createdAt: now,
+            }),
+          )
+        }
+
+        if (row.staging_op_id) {
+          stagingToClean.push(row.staging_op_id)
+        }
+        recovered.push(this.hydrateJobRow(this.selectJobRow(row.job_id)!))
+      }
+
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    for (const stagingOpId of stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingOpId))
+    }
+    for (const ev of emittedEvents) {
+      this.emitEventToListeners(ev)
+    }
+
+    return recovered
+  }
+
   verifyStartupRecovery(options?: {
     staleLockReclaimed?: boolean
     previousOwnerPid?: number | null
     previousServiceId?: string | null
   }): ServiceRecoverySummary {
     this.assertOpen()
+    // Reconcile any in-flight jobs left behind by an unclean process exit BEFORE verifying staging/assets
+    this.recoverInterruptedJobs()
     const report = this.verifyWorkspace()
     const issues: StoreVerifyIssue[] = [...report.issues]
     const succeededReceipts = this.listOperationReceipts({ status: "succeeded" })

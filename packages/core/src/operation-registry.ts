@@ -92,6 +92,10 @@ import {
   type SegmentOpsWorkerAdapter,
   registerBuiltinSegmentOpsOperations,
 } from "./segment-ops-operations.js"
+import {
+  type SpatialVolumeWorkerAdapter,
+  registerBuiltinSpatialComputeOperations,
+} from "./spatial-operations.js"
 import type {
   StagedCasFileInput,
   StagedMultiArtifactEntry,
@@ -310,7 +314,8 @@ export interface CoreOperationsWorkerAdapter
     Partial<NiftiWorkerAdapter>,
     Partial<AnnotationWorkerAdapter>,
     Partial<SegmentOpsWorkerAdapter>,
-    Partial<ObservationWorkerAdapter> {}
+    Partial<ObservationWorkerAdapter>,
+    Partial<SpatialVolumeWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
@@ -2053,6 +2058,14 @@ export function registerDefaultCoreOperations(
         : undefined,
     budgets: options?.observationBudgets,
     hasLiveUiSession: options?.hasLiveUiSession,
+  })
+  registerBuiltinSpatialComputeOperations(registry, {
+    spatialVolumeWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialVolume === "function"
+        ? (options.workerAdapter as SpatialVolumeWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
   })
   return registry
 }
