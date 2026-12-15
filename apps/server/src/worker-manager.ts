@@ -13,6 +13,12 @@ import {
   WorkerDicomDecodeCtResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
+  WorkerNiftiDecodeMaskSetRequestSchema,
+  WorkerNiftiDecodeMaskSetResponseSchema,
+  WorkerNiftiDecodeVolumeRequestSchema,
+  WorkerNiftiDecodeVolumeResponseSchema,
+  WorkerNiftiInspectHeaderRequestSchema,
+  WorkerNiftiInspectHeaderResponseSchema,
   WorkerOperationRequestSchema,
   type WorkerProbeComputeData,
   WorkerProbeComputeRequestSchema,
@@ -28,6 +34,13 @@ import type {
   DicomCtDecodeWorkerAdapter,
   DicomCtDecodeWorkerRequest,
   DicomCtDecodeWorkerResult,
+  NiftiDecodeMaskSetWorkerRequest,
+  NiftiDecodeMaskSetWorkerResult,
+  NiftiDecodeVolumeWorkerRequest,
+  NiftiDecodeVolumeWorkerResult,
+  NiftiInspectHeaderWorkerRequest,
+  NiftiInspectHeaderWorkerResult,
+  NiftiWorkerAdapter,
   ProbeComputeWorkerAdapter,
   ProbeComputeWorkerRequest,
   ProbeComputeWorkerResult,
@@ -208,7 +221,10 @@ function parseWorkerProbeLine(rawLine: string): WorkerHealth {
 }
 
 export class WorkerManager
-  implements ProbeComputeWorkerAdapter, DicomCtDecodeWorkerAdapter
+  implements
+    ProbeComputeWorkerAdapter,
+    DicomCtDecodeWorkerAdapter,
+    NiftiWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -927,6 +943,170 @@ export class WorkerManager
     return this.withWorkerProcess("dicom.decodeCtSeries", (proc) =>
       this.runDicomDecodeCtOnProcess(proc, payload, options),
     )
+  }
+
+  private async runStructuredWorkerOperation<TResult>(params: {
+    operation: string
+    request: Record<string, unknown>
+    responseSchema: {
+      safeParse(data: unknown):
+        | { success: true; data: { result: TResult } }
+        | { success: false }
+    }
+    timeoutMs: number
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    }
+  }): Promise<
+    { ok: true; result: TResult } | { ok: false; error: ApiError }
+  > {
+    if (params.options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "CANCELLED",
+          message: `${params.operation} was cancelled before worker dispatch.`,
+          retryable: false,
+        },
+      }
+    }
+
+    return this.withWorkerProcess(params.operation, async (proc) => {
+      try {
+        const rawLine = await proc.sendRequest(params.request, params.timeoutMs, {
+          onProgress: params.options?.onProgress,
+        })
+        let decoded: unknown
+        try {
+          decoded = JSON.parse(rawLine)
+        } catch {
+          return {
+            ok: false,
+            error: {
+              code: "WORKER_FAILED",
+              message: `Spatial worker returned malformed JSON for ${params.operation}.`,
+              retryable: true,
+            },
+          }
+        }
+
+        const parsedOk = params.responseSchema.safeParse(decoded)
+        if (parsedOk.success) {
+          return { ok: true, result: parsedOk.data.result }
+        }
+
+        const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+        if (parsedErr.success) {
+          return {
+            ok: false,
+            error: {
+              ...parsedErr.data.error,
+              message: sanitizePublicMessage(
+                parsedErr.data.error.message,
+                `Spatial worker rejected ${params.operation} request.`,
+              ),
+            },
+          }
+        }
+
+        return {
+          ok: false,
+          error: {
+            code: "WORKER_FAILED",
+            message: `Spatial worker returned an invalid ${params.operation} response schema.`,
+            retryable: true,
+          },
+        }
+      } catch (err) {
+        const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
+        return {
+          ok: false,
+          error: {
+            code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+            message: isTimeout
+              ? `Spatial worker timed out while executing ${params.operation}.`
+              : `Spatial worker exited unexpectedly during ${params.operation}.`,
+            retryable: true,
+          },
+        }
+      }
+    })
+  }
+
+  async executeNiftiInspectHeader(
+    payload: NiftiInspectHeaderWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<NiftiInspectHeaderWorkerResult> {
+    const request = WorkerNiftiInspectHeaderRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `nifti-inspect-${++this.sequence}`,
+      type: "operation",
+      operation: "nifti.inspectHeader",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "nifti.inspectHeader",
+      request,
+      responseSchema: WorkerNiftiInspectHeaderResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeNiftiDecodeVolume(
+    payload: NiftiDecodeVolumeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<NiftiDecodeVolumeWorkerResult> {
+    const request = WorkerNiftiDecodeVolumeRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `nifti-vol-${++this.sequence}`,
+      type: "operation",
+      operation: "nifti.decodeVolume",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "nifti.decodeVolume",
+      request,
+      responseSchema: WorkerNiftiDecodeVolumeResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
+  }
+
+  async executeNiftiDecodeMaskSet(
+    payload: NiftiDecodeMaskSetWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<NiftiDecodeMaskSetWorkerResult> {
+    const request = WorkerNiftiDecodeMaskSetRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `nifti-mask-${++this.sequence}`,
+      type: "operation",
+      operation: "nifti.decodeMaskSet",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "nifti.decodeMaskSet",
+      request,
+      responseSchema: WorkerNiftiDecodeMaskSetResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
   }
 
   async recover(): Promise<WorkerHealth> {

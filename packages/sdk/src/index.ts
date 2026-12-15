@@ -17,6 +17,15 @@ import {
   HealthResponseSchema,
   type JobRecord,
   JobRecordSchema,
+  type NiftiImportMaskOutput,
+  NiftiImportMaskOutputSchema,
+  type NiftiImportSource,
+  type NiftiImportVolumeOutput,
+  NiftiImportVolumeOutputSchema,
+  type NiftiInspectHeaderOutput,
+  NiftiInspectHeaderOutputSchema,
+  type NiftiMaskSegmentInput,
+  NiftiVolumePayloadSchema,
   type OperationDescriptor,
   OperationDescriptorSchema,
   type OperationReceipt,
@@ -46,6 +55,7 @@ import {
   type Vec3,
   type VolumeArrayDescriptor,
   VolumePayloadSchema,
+  type VoxelDtype,
   type WorkspaceInspectOutput,
   WorkspaceInspectOutputSchema,
 } from "@medical-spatial/contracts"
@@ -309,6 +319,69 @@ export interface StudyImportResult {
   readonly sliceRescale: CtSliceRescaleEntry[]
 }
 
+export interface NiftiInspectHeaderOptions {
+  readonly source: NiftiImportSource
+  readonly referenceVolume?: ArtifactRef
+  readonly signal?: AbortSignal
+}
+
+export interface NiftiImportVolumeOptions {
+  readonly source: NiftiImportSource
+  readonly name?: string
+  readonly volumeArtifactId?: string
+  readonly intensityUnit?: string
+  readonly idempotencyKey: string
+  readonly expectedLatestRevision?: number
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface NiftiImportVolumeResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly output: NiftiImportVolumeOutput
+  readonly volume: ArtifactRef
+  readonly localFrameId: string
+  readonly regularGrid: RegularGrid
+  readonly arrayDescriptor: VolumeArrayDescriptor
+  readonly rawAssetRef: AssetRef
+  readonly arrayAssetRef: AssetRef
+}
+
+export interface NiftiImportMaskOptions {
+  readonly referenceVolume: ArtifactRef
+  readonly source: NiftiImportSource
+  readonly segments: readonly NiftiMaskSegmentInput[]
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly sampleVoxels?: ReadonlyArray<{
+    readonly id: string
+    readonly voxelXYZ: [number, number, number]
+  }>
+  readonly idempotencyKey: string
+  readonly expectedLatestRevision?: number
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface NiftiImportMaskResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly output: NiftiImportMaskOutput
+  readonly segmentation: ArtifactRef
+  readonly referenceVolume: ArtifactRef
+  readonly approvedHead: null
+  readonly referenceGrid: RegularGrid
+}
+
 export interface ReadAxialSliceOptions {
   readonly signal?: AbortSignal
 }
@@ -328,7 +401,7 @@ export interface AxialSliceReadResult {
   readonly sliceIndex: number
   readonly width: number
   readonly height: number
-  readonly dtype: "int16"
+  readonly dtype: VoxelDtype
   readonly endianness: "little"
   readonly byteOffset: number
   readonly byteLength: number
@@ -336,6 +409,7 @@ export interface AxialSliceReadResult {
   readonly httpStatus: number
   readonly rawBytes: Uint8Array
   readonly rawInt16: Int16Array
+  readonly rawValues: Int16Array | Uint16Array | Uint8Array | Float32Array
   readonly huFloat32: Float32Array
   readonly sliceOriginLPS: Vec3
   readonly rescaleSlope: number
@@ -517,6 +591,18 @@ export class ProjectClient {
     ) => Promise<AxialSliceReadResult>
   }
 
+  readonly nifti: {
+    inspectHeader: (
+      options: NiftiInspectHeaderOptions,
+    ) => Promise<NiftiInspectHeaderOutput>
+    importVolume: (
+      options: NiftiImportVolumeOptions,
+    ) => Promise<NiftiImportVolumeResult>
+    importMask: (
+      options: NiftiImportMaskOptions,
+    ) => Promise<NiftiImportMaskResult>
+  }
+
   constructor(
     client: MedicalSpatialClient,
     workspaceId: string,
@@ -603,7 +689,171 @@ export class ProjectClient {
       ) => this.readAxialSlice(volumeId, revision, sliceIndex, options),
     })
 
+    this.nifti = Object.freeze({
+      inspectHeader: (options: NiftiInspectHeaderOptions) =>
+        this.inspectNiftiHeader(options),
+      importVolume: (options: NiftiImportVolumeOptions) =>
+        this.importNiftiVolume(options),
+      importMask: (options: NiftiImportMaskOptions) =>
+        this.importNiftiMask(options),
+    })
+
     Object.freeze(this)
+  }
+
+  async inspectNiftiHeader(
+    options: NiftiInspectHeaderOptions,
+  ): Promise<NiftiInspectHeaderOutput> {
+    const res = await this.executeOperation<NiftiInspectHeaderOutput>(
+      "nifti.inspectHeader",
+      {
+        source: options.source,
+        ...(options.referenceVolume !== undefined
+          ? { referenceVolume: options.referenceVolume }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "nifti.inspectHeader")
+    return NiftiInspectHeaderOutputSchema.parse(syncRes.data)
+  }
+
+  async importNiftiVolume(
+    options: NiftiImportVolumeOptions,
+  ): Promise<NiftiImportVolumeResult> {
+    const res = await this.executeOperation(
+      "nifti.importVolume",
+      {
+        source: options.source,
+        ...(options.name !== undefined ? { name: options.name } : {}),
+        ...(options.volumeArtifactId !== undefined
+          ? { volumeArtifactId: options.volumeArtifactId }
+          : {}),
+        ...(options.intensityUnit !== undefined
+          ? { intensityUnit: options.intensityUnit }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        expectedLatestRevision: options.expectedLatestRevision,
+        signal: options.signal,
+      },
+    )
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from nifti.importVolume.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "nifti.importVolume",
+      })
+    }
+    const job = await this.client.waitForJob(res.jobId, {
+      workspaceId: this.workspaceId,
+      pollIntervalMs: options.pollIntervalMs ?? 50,
+      timeoutMs: options.timeoutMs ?? 120_000,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+    if (job.status !== "succeeded" || !job.result) {
+      const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+      const fallbackCode: ErrorCode =
+        job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+      throw new MedicalSpatialApiError({
+        code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+        message:
+          job.error?.message ??
+          `nifti.importVolume job "${job.jobId}" ended with status "${job.status}".`,
+        httpStatus: 422,
+        retryable: job.error?.retryable ?? false,
+        details: job.error?.details,
+        suggestions: job.error?.suggestions,
+        operationId: "nifti.importVolume",
+      })
+    }
+    const output = NiftiImportVolumeOutputSchema.parse(job.result)
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      replayed: Boolean(res.replayed),
+      job,
+      output,
+      volume: output.volume,
+      localFrameId: output.localFrameId,
+      regularGrid: output.regularGrid,
+      arrayDescriptor: output.arrayDescriptor,
+      rawAssetRef: output.rawAssetRef,
+      arrayAssetRef: output.arrayAssetRef,
+    }
+  }
+
+  async importNiftiMask(
+    options: NiftiImportMaskOptions,
+  ): Promise<NiftiImportMaskResult> {
+    const res = await this.executeOperation(
+      "nifti.importMask",
+      {
+        referenceVolume: options.referenceVolume,
+        source: options.source,
+        segments: [...options.segments],
+        ...(options.name !== undefined ? { name: options.name } : {}),
+        ...(options.segmentationArtifactId !== undefined
+          ? { segmentationArtifactId: options.segmentationArtifactId }
+          : {}),
+        ...(options.sampleVoxels !== undefined
+          ? { sampleVoxels: [...options.sampleVoxels] }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        expectedLatestRevision: options.expectedLatestRevision,
+        signal: options.signal,
+      },
+    )
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from nifti.importMask.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "nifti.importMask",
+      })
+    }
+    const job = await this.client.waitForJob(res.jobId, {
+      workspaceId: this.workspaceId,
+      pollIntervalMs: options.pollIntervalMs ?? 50,
+      timeoutMs: options.timeoutMs ?? 120_000,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+    if (job.status !== "succeeded" || !job.result) {
+      const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+      const fallbackCode: ErrorCode =
+        job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+      throw new MedicalSpatialApiError({
+        code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+        message:
+          job.error?.message ??
+          `nifti.importMask job "${job.jobId}" ended with status "${job.status}".`,
+        httpStatus: 422,
+        retryable: job.error?.retryable ?? false,
+        details: job.error?.details,
+        suggestions: job.error?.suggestions,
+        operationId: "nifti.importMask",
+      })
+    }
+    const output = NiftiImportMaskOutputSchema.parse(job.result)
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      replayed: Boolean(res.replayed),
+      job,
+      output,
+      segmentation: output.segmentation,
+      referenceVolume: output.referenceVolume,
+      approvedHead: output.approvedHead,
+      referenceGrid: output.referenceGrid,
+    }
   }
 
   private async runStudyImport(
@@ -732,20 +982,30 @@ export class ProjectClient {
         rescaleIntercept = ctParsed.data.rescaleIntercept ?? 0
       }
     } else {
-      const volParsed = VolumePayloadSchema.safeParse(detail.revision.payload)
-      if (!volParsed.success) {
-        throw new MedicalSpatialApiError({
-          code: "INVALID_ARGUMENT",
-          message: `Volume ${volumeId}@${revision} payload does not conform to VolumePayloadSchema.`,
-          httpStatus: 400,
-          retryable: false,
-          operationId: "volume.readAxialSlice",
-        })
+      const niftiParsed = NiftiVolumePayloadSchema.safeParse(detail.revision.payload)
+      if (niftiParsed.success) {
+        grid = niftiParsed.data.regularGrid
+        arrayDescriptor = niftiParsed.data.arrayDescriptor
+        computeAssetId = niftiParsed.data.computeAssetId
+        rawAssetId = niftiParsed.data.rawAssetId
+        rescaleSlope = niftiParsed.data.rescaleSlope
+        rescaleIntercept = niftiParsed.data.rescaleIntercept
+      } else {
+        const volParsed = VolumePayloadSchema.safeParse(detail.revision.payload)
+        if (!volParsed.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Volume ${volumeId}@${revision} payload does not conform to VolumePayloadSchema.`,
+            httpStatus: 400,
+            retryable: false,
+            operationId: "volume.readAxialSlice",
+          })
+        }
+        grid = volParsed.data.grid
+        arrayDescriptor = volParsed.data.arrayDescriptor
+        rescaleSlope = volParsed.data.rescaleSlope ?? 1
+        rescaleIntercept = volParsed.data.rescaleIntercept ?? 0
       }
-      grid = volParsed.data.grid
-      arrayDescriptor = volParsed.data.arrayDescriptor
-      rescaleSlope = volParsed.data.rescaleSlope ?? 1
-      rescaleIntercept = volParsed.data.rescaleIntercept ?? 0
     }
 
     const [nx, ny, nz] = grid.dimensionsXYZ
@@ -760,16 +1020,22 @@ export class ProjectClient {
       })
     }
 
+    const bytesPerVoxelByDtype: Record<VoxelDtype, number> = {
+      uint8: 1,
+      int16: 2,
+      uint16: 2,
+      float32: 4,
+    }
+
     if (
       arrayDescriptor.memoryOrder !== "zyx" ||
       arrayDescriptor.storageOrder !== "x-fastest" ||
       arrayDescriptor.endianness !== "little" ||
-      arrayDescriptor.dtype !== "int16" ||
-      grid.dtype !== "int16"
+      arrayDescriptor.dtype !== grid.dtype
     ) {
       throw new MedicalSpatialApiError({
         code: "UNSUPPORTED_FORMAT",
-        message: `Unsupported CT array layout for axial int16 slice read (dtype=${arrayDescriptor.dtype}, endianness=${arrayDescriptor.endianness}, order=${arrayDescriptor.memoryOrder}/${arrayDescriptor.storageOrder}).`,
+        message: `Unsupported volume array layout for axial slice read (dtype=${arrayDescriptor.dtype}, endianness=${arrayDescriptor.endianness}, order=${arrayDescriptor.memoryOrder}/${arrayDescriptor.storageOrder}).`,
         httpStatus: 422,
         retryable: false,
         operationId: "volume.readAxialSlice",
@@ -791,8 +1057,10 @@ export class ProjectClient {
       })
     }
 
+    const dtype = arrayDescriptor.dtype
+    const bytesPerVoxel = bytesPerVoxelByDtype[dtype]
     const sliceVoxelCount = nx * ny
-    const sliceByteLength = sliceVoxelCount * 2
+    const sliceByteLength = sliceVoxelCount * bytesPerVoxel
     const baseOffset = arrayDescriptor.byteOffset ?? 0
     const rangeStart = baseOffset + sliceIndex * sliceByteLength
     const rangeEnd = rangeStart + sliceByteLength - 1
@@ -817,18 +1085,51 @@ export class ProjectClient {
       })
     }
 
-    // Explicit little-endian int16 decoding (endianness-independent) without mutating raw bytes
+    // Explicit little-endian decoding (endianness-independent) without mutating raw bytes
     const view = new DataView(
       assetRead.bytes.buffer,
       assetRead.bytes.byteOffset,
       assetRead.bytes.byteLength,
     )
-    const rawInt16 = new Int16Array(sliceVoxelCount)
     const huFloat32 = new Float32Array(sliceVoxelCount)
-    for (let i = 0; i < sliceVoxelCount; i += 1) {
-      const raw = view.getInt16(i * 2, true)
-      rawInt16[i] = raw
-      huFloat32[i] = raw * rescaleSlope + rescaleIntercept
+    let rawInt16: Int16Array
+    let rawValues: Int16Array | Uint16Array | Uint8Array | Float32Array
+
+    if (dtype === "int16") {
+      rawInt16 = new Int16Array(sliceVoxelCount)
+      for (let i = 0; i < sliceVoxelCount; i += 1) {
+        const raw = view.getInt16(i * 2, true)
+        rawInt16[i] = raw
+        huFloat32[i] = raw * rescaleSlope + rescaleIntercept
+      }
+      rawValues = rawInt16
+    } else if (dtype === "uint16") {
+      rawInt16 = new Int16Array(0)
+      const arr = new Uint16Array(sliceVoxelCount)
+      for (let i = 0; i < sliceVoxelCount; i += 1) {
+        const raw = view.getUint16(i * 2, true)
+        arr[i] = raw
+        huFloat32[i] = raw * rescaleSlope + rescaleIntercept
+      }
+      rawValues = arr
+    } else if (dtype === "uint8") {
+      rawInt16 = new Int16Array(0)
+      const arr = new Uint8Array(sliceVoxelCount)
+      for (let i = 0; i < sliceVoxelCount; i += 1) {
+        const raw = view.getUint8(i)
+        arr[i] = raw
+        huFloat32[i] = raw * rescaleSlope + rescaleIntercept
+      }
+      rawValues = arr
+    } else {
+      rawInt16 = new Int16Array(0)
+      const arr = new Float32Array(sliceVoxelCount)
+      for (let i = 0; i < sliceVoxelCount; i += 1) {
+        const raw = view.getFloat32(i * 4, true)
+        arr[i] = raw
+        huFloat32[i] = raw * rescaleSlope + rescaleIntercept
+      }
+      rawValues = arr
     }
 
     const sliceOriginLPS = voxelToWorldLPS(grid.voxelToWorld, 0, 0, sliceIndex)
@@ -851,7 +1152,7 @@ export class ProjectClient {
           operationId: "volume.readAxialSlice",
         })
       }
-      const rawValue = rawInt16[x + nx * y]
+      const rawValue = rawValues[x + nx * y]
       const hu = normalizeZero(rawValue * rescaleSlope + rescaleIntercept)
       return {
         voxelXYZ: [x, y, sliceIndex],
@@ -869,7 +1170,7 @@ export class ProjectClient {
       sliceIndex,
       width: nx,
       height: ny,
-      dtype: "int16",
+      dtype,
       endianness: "little",
       byteOffset: rangeStart,
       byteLength: sliceByteLength,
@@ -877,6 +1178,7 @@ export class ProjectClient {
       httpStatus: assetRead.status,
       rawBytes: assetRead.bytes,
       rawInt16,
+      rawValues,
       huFloat32,
       sliceOriginLPS,
       rescaleSlope,

@@ -9,6 +9,8 @@ import {
   ArtifactKindSchema,
   type ErrorCode,
   type JobRecord,
+  type NiftiImportSource,
+  type NiftiMaskSegmentInput,
   type OperationDescriptor,
   SCHEMA_VERSION,
   sanitizePublicMessage,
@@ -36,7 +38,10 @@ Commands:
   project use <projectId>               Select active project in caller-local CLI context file
   project inspect                       Inspect project metadata, entry scene, artifact catalog, and available operations
   study import                          Import a single-frame CT DICOM directory via study.import
-  volume slice                          Read a single axial CT slice via authorized HTTP Range with on-demand HU rescale
+  nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
+  nifti import-volume                   Import a NIfTI (.nii/.nii.gz) volume via nifti.importVolume
+  nifti import-mask                     Import NIfTI reference label mask(s) bound to a pinned reference volume
+  volume slice                          Read a single axial volume slice via authorized HTTP Range with on-demand rescale
   artifacts list                        List authorized artifacts with pagination and optional kind/project filter
   artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
   assets read <assetId>                 Read authorized asset bytes (supports HTTP Range and --out)
@@ -66,7 +71,12 @@ Project & Query Options:
   --cursor <cursor>                     Opaque pagination cursor
   --range <start-end>                   Byte range for 'assets read' (e.g. 0-63 or bytes=0-63)
   --out <file>                          Write raw bytes to file (for 'assets read' or 'volume slice')
-  --path <dir>                          Authorized local DICOM directory path (for 'study import')
+  --path <dir-or-file>                  Authorized local DICOM directory or NIfTI file/directory path
+  --upload <id>                         Active uploadSessionId staged via POST /v1/uploads (for 'nifti ...')
+  --file <name>                         Optional filename inside directory or upload session (for 'nifti ...')
+  --reference-volume <id>@<rev>         Pinned reference volume artifact (for 'nifti import-mask' / 'nifti inspect')
+  --segment <id=label[:file[:val]]>     Repeatable segment descriptor for 'nifti import-mask'
+  --intensity-unit <unit>               Optional explicit intensity unit for 'nifti import-volume'
   --volume <id>@<rev>                   Pinned volume artifact reference (for 'volume slice')
   --index <z>                           Zero-based axial slice index (for 'volume slice')
   --sample-xy <x,y>                     Optional zero-based in-slice coordinate to evaluate world LPS & HU
@@ -410,6 +420,92 @@ function formatJobSummary(job: JobRecord): string {
   return `${lines.join("\n")}\n`
 }
 
+function parseNiftiSegmentFlag(raw: string): NiftiMaskSegmentInput {
+  const eqIndex = raw.indexOf("=")
+  if (eqIndex <= 0 || eqIndex === raw.length - 1) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message:
+        'Flag "--segment" must use "<segmentId>=<label>[:<fileName>[:<labelValue>]]" syntax.',
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  const segmentId = raw.slice(0, eqIndex).trim()
+  const rest = raw.slice(eqIndex + 1)
+  const parts = rest.split(":")
+  if (parts.length > 3) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message:
+        'Flag "--segment" has too many ":" parts; expected "<segmentId>=<label>[:<fileName>[:<labelValue>]]".',
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  const label = parts[0]?.trim() ?? ""
+  const fileName = parts[1]?.trim() || undefined
+  const rawLabelVal = parts[2]?.trim() || undefined
+  if (!segmentId || !label) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: 'Flag "--segment" requires non-empty segmentId and label.',
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  let labelValue: number | undefined
+  if (rawLabelVal !== undefined) {
+    const parsed = Number(rawLabelVal)
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: 'Flag "--segment" labelValue must be a positive integer.',
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+    labelValue = parsed
+  }
+  return {
+    segmentId,
+    label,
+    ...(fileName !== undefined ? { fileName } : {}),
+    ...(labelValue !== undefined ? { labelValue } : {}),
+  }
+}
+
+function buildNiftiCliSource(
+  rawPath: string | undefined,
+  rawUpload: string | undefined,
+  rawFile: string | undefined,
+): NiftiImportSource {
+  const pathVal = rawPath?.trim()
+  const uploadVal = rawUpload?.trim()
+  const fileName = rawFile?.trim() || undefined
+  if ((pathVal && uploadVal) || (!pathVal && !uploadVal)) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message:
+        'Specify exactly one of "--path <file-or-dir>" or "--upload <uploadId>".',
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  if (uploadVal) {
+    return {
+      kind: "upload",
+      uploadId: uploadVal,
+      ...(fileName ? { fileName } : {}),
+    }
+  }
+  return {
+    kind: "path",
+    path: resolve(pathVal!),
+    ...(fileName ? { fileName } : {}),
+  }
+}
+
 export async function runMedicalCli(
   argv: readonly string[],
   io: MedicalCliIo = {
@@ -443,6 +539,11 @@ export async function runMedicalCli(
         range: { type: "string" },
         out: { type: "string" },
         path: { type: "string" },
+        upload: { type: "string" },
+        file: { type: "string" },
+        "reference-volume": { type: "string" },
+        segment: { type: "string", multiple: true },
+        "intensity-unit": { type: "string" },
         volume: { type: "string" },
         index: { type: "string" },
         "sample-xy": { type: "string" },
@@ -814,6 +915,191 @@ export async function runMedicalCli(
       return 0
     }
 
+    if (cmd === "nifti") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+
+      if (sub === "inspect") {
+        const source = buildNiftiCliSource(
+          values.path,
+          values.upload,
+          values.file,
+        )
+        const refArg = values["reference-volume"]?.trim()
+        const referenceVolume = refArg ? parsePinnedArtifactRef(refArg) : undefined
+        const inspected = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .inspectNiftiHeader({
+            source,
+            ...(referenceVolume ? { referenceVolume } : {}),
+          })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "nifti.inspectHeader",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (inspected.valid && inspected.calibration) {
+          const cal = inspected.calibration
+          io.stdout(
+            `NIfTI (${cal.formatVersion}${cal.compressed ? " .gz" : ""}): ${cal.sourceFileName} dims=${cal.dimensionsXYZ.join("x")} dtype=${cal.rawDatatype}->${cal.storedDtype} unit=${cal.spatialUnit}\n` +
+              `Transform: ${cal.selectedTransform} (${cal.selectionRule}) qform=${cal.qformCode} sform=${cal.sformCode} deltaMm=${cal.transformMaxDeltaMm ?? "n/a"}\n`,
+          )
+        } else {
+          io.stdout(
+            `NIfTI Header Diagnostic (${inspected.sourceFileName}): ${JSON.stringify(inspected.diagnostic)}\n`,
+          )
+        }
+        return 0
+      }
+
+      const finishAsyncNiftiJob = async (
+        operationLabel: string,
+        submitRes: Awaited<ReturnType<typeof client.executeOperation>>,
+      ): Promise<number> => {
+        if (isAsyncOperationResponse(submitRes) && values.wait) {
+          io.stderr(
+            `[medical] waiting for ${operationLabel} job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 120_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+          }
+          if (finalJob.status === "succeeded") return 0
+          return exitCodeForErrorCode(
+            finalJob.error?.code ??
+              (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"),
+          )
+        }
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted ${operationLabel} job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed ${operationLabel}\n`)
+        }
+        return 0
+      }
+
+      if (sub === "import-volume") {
+        const source = buildNiftiCliSource(
+          values.path,
+          values.upload,
+          values.file,
+        )
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-nifti-vol-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const name = values.name?.trim() || undefined
+        const intensityUnit = values["intensity-unit"]?.trim() || undefined
+
+        const submitRes = await client.executeOperation(
+          "nifti.importVolume",
+          {
+            source,
+            ...(name ? { name } : {}),
+            ...(intensityUnit ? { intensityUnit } : {}),
+          },
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+          },
+        )
+        return finishAsyncNiftiJob("nifti.importVolume", submitRes)
+      }
+
+      if (sub === "import-mask") {
+        const refArg = values["reference-volume"]?.trim()
+        if (!refArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--reference-volume <artifactId>@<revision>" is required for "medical nifti import-mask".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const referenceVolume = parsePinnedArtifactRef(refArg)
+        const source = buildNiftiCliSource(
+          values.path,
+          values.upload,
+          values.file,
+        )
+        const rawSegments = values.segment ?? []
+        if (rawSegments.length === 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'At least one "--segment <id=label[:file[:val]]>" flag is required for "medical nifti import-mask".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segments = rawSegments.map((s) => parseNiftiSegmentFlag(s))
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-nifti-mask-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const name = values.name?.trim() || undefined
+
+        const submitRes = await client.executeOperation(
+          "nifti.importMask",
+          {
+            referenceVolume,
+            source,
+            segments,
+            ...(name ? { name } : {}),
+          },
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+          },
+        )
+        return finishAsyncNiftiJob("nifti.importMask", submitRes)
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown nifti subcommand "${sub ?? ""}". Expected "inspect", "import-volume", or "import-mask".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
     if (cmd === "volume") {
       const sub = positionals[1]
       if (sub !== "slice") {
@@ -888,8 +1174,8 @@ export async function runMedicalCli(
       let rawMax = Number.NEGATIVE_INFINITY
       let huMin = Number.POSITIVE_INFINITY
       let huMax = Number.NEGATIVE_INFINITY
-      for (let i = 0; i < slice.rawInt16.length; i += 1) {
-        const r = slice.rawInt16[i]
+      for (let i = 0; i < slice.rawValues.length; i += 1) {
+        const r = slice.rawValues[i]
         const h = slice.huFloat32[i]
         if (r < rawMin) rawMin = r
         if (r > rawMax) rawMax = r
