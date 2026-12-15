@@ -13,13 +13,63 @@ export type ViewerLifecycleStage =
   | "first-frame-ready"
   | "hydrating-mpr"
   | "mpr-ready"
+  | "context-lost"
   | "error"
   | "disposed"
+
+export type GeometryCapability = "3d-regular-grid" | "2d-only"
+
+export type FrameQuality =
+  | "verified-lossless"
+  | "incomplete-frames"
+  | "lossy-placeholder"
+  | "stale-mapping"
+
+export type CapabilityBlockReasonCode =
+  | "MISSING_3D_GEOMETRY"
+  | "FRAME_QUALITY_BLOCKED"
+  | "CONTEXT_LOST"
+  | "PERMISSION_DENIED"
+  | "VIEWER_NOT_READY"
+
+export type QuantitativeActionKind =
+  | "edit"
+  | "measure-3d"
+  | "observe-quantitative"
+
+export type PreviewMeshLod = "full" | "reduced" | "disabled"
+
+export type RenderStrategy = "shared-volume-mpr" | "local-fullres-reslice"
+
+export type DegradationLevel = 0 | 1 | 2 | 3 | 4
+
+export interface StudyEventAttribution {
+  readonly studySessionId: string
+  readonly openGeneration: number
+  readonly volume: ArtifactRef | null
+  readonly volumeRefKey: string | null
+  readonly projectId: string | null
+  readonly workspaceId: string | null
+  readonly permissions: readonly string[]
+}
+
+export interface ViewerTwoDDescriptor {
+  readonly width: number
+  readonly height: number
+  readonly frameCount: number
+  readonly dtype?: RegularGrid["dtype"]
+  readonly missingGeometryFields?: readonly string[]
+}
 
 export interface ViewerVolumeDescriptor {
   readonly volumeRef: ArtifactRef
   readonly name?: string
-  readonly grid: RegularGrid
+  readonly grid?: RegularGrid | null
+  readonly geometryCapability?: GeometryCapability
+  readonly twoDDescriptor?: ViewerTwoDDescriptor
+  readonly frameQuality?: FrameQuality
+  readonly qualityReason?: string
+  readonly missingSliceIndices?: readonly number[]
   readonly sliceRescale?: ReadonlyArray<{
     readonly zIndex?: number
     readonly slope: number
@@ -45,6 +95,8 @@ export interface ViewerAxialSliceData {
   readonly httpStatus?: number
   readonly contentRange?: string | null
   readonly sliceSha256?: string | null
+  readonly frameQuality?: FrameQuality
+  readonly qualityReason?: string
 }
 
 export interface ViewerSegmentDescriptor {
@@ -60,6 +112,7 @@ export interface ViewerSegmentDescriptor {
     | null
   readonly visible?: boolean
   readonly opacity?: number
+  readonly previewMeshBytes?: number
 }
 
 export interface ViewerSegmentationDescriptor {
@@ -90,6 +143,10 @@ export interface ViewerMaskVolumeData {
 
 export interface ViewerDataSource {
   readonly id?: string
+  readonly projectId?: string | null
+  readonly workspaceId?: string | null
+  readonly permissions?: readonly string[]
+  readonly authSessionId?: string | null
   getVolumeMetadata(
     volume: ArtifactRef,
     options?: { readonly signal?: AbortSignal },
@@ -121,19 +178,21 @@ export interface ViewerDataSource {
   ): Promise<ViewerMaskVolumeData>
 }
 
-export interface FirstFrameEvent {
+export interface FirstFrameEvent extends StudyEventAttribution {
   readonly volume: ArtifactRef
   readonly sliceIndex: number
   readonly orientation: MprPlane
-  readonly worldLPS: Vec3
+  readonly worldLPS: Vec3 | null
   readonly voxelXYZ: readonly [number, number, number]
   readonly firstFrameMs: number
   readonly interactive: true
   readonly orientationLabels: PlaneOrientationLabels
   readonly byteLength: number
+  readonly geometryCapability: GeometryCapability
+  readonly frameQuality: FrameQuality
 }
 
-export interface MprReadyEvent {
+export interface MprReadyEvent extends StudyEventAttribution {
   readonly volume: ArtifactRef
   readonly mprReadyMs: number
   readonly firstFrameMs: number | null
@@ -142,13 +201,90 @@ export interface MprReadyEvent {
   readonly cachedVolumeCount: number
   readonly cornerstoneCachedVolumeCount: number
   readonly renderMode: "cornerstone-webgl2" | "canvas2d-fallback"
+  readonly renderStrategy: RenderStrategy
   readonly activePlanes: readonly MprPlane[]
+  readonly frameQuality: FrameQuality
 }
 
-export interface ViewerErrorEvent {
+export interface ViewerProgressEvent extends StudyEventAttribution {
+  readonly stage: ViewerLifecycleStage
+  readonly loadedSlices: number
+  readonly totalSlices: number
+  readonly percent: number
+}
+
+export interface ViewerErrorEvent extends StudyEventAttribution {
   readonly code: string
   readonly message: string
   readonly stage: ViewerLifecycleStage
+}
+
+export type IsolatedLateEventKind =
+  | "metadata"
+  | "first-frame"
+  | "slice"
+  | "batch-slices"
+  | "segmentation"
+  | "progress"
+  | "mpr-ready"
+  | "error"
+
+export interface IsolatedLateEvent extends StudyEventAttribution {
+  readonly kind: IsolatedLateEventKind
+  readonly activeStudySessionId: string | null
+  readonly activeOpenGeneration: number
+  readonly detail: string
+  readonly timestampMs: number
+}
+
+export interface ResourceBudgetLimits {
+  /** Total workbench CPU data budget (default 1.5 GiB per plan §16.3). */
+  readonly cpuDataBudgetBytes: number
+  /** Slice image cache cap (default 768 MiB per plan §16.3). */
+  readonly imageCacheBudgetBytes: number
+  /** Total workbench GPU texture + mesh budget (default 1.5 GiB per plan §16.3). */
+  readonly gpuBudgetBytes: number
+  /** Watermark ratio that triggers Step 1-3 degradation (default 0.80). */
+  readonly watermarkHighRatio: number
+  /** Hard budget ratio that triggers Step 4 fallback (default 1.0). */
+  readonly watermarkCriticalRatio: number
+}
+
+export interface ResourceBudgetSnapshot {
+  readonly imageCacheBytes: number
+  readonly extraArrayBytes: number
+  readonly gpuTextureBytes: number
+  readonly previewMeshBytes: number
+  readonly previewMeshLod: PreviewMeshLod
+  readonly cpuTotalBytes: number
+  readonly cpuUtilizationRatio: number
+  readonly gpuUtilizationRatio: number
+  readonly pinnedResourceCount: number
+  readonly unpinnedResourceCount: number
+  readonly evictedUnpinnedCount: number
+  readonly degradationLevel: DegradationLevel
+  readonly degradationReasons: readonly string[]
+  readonly prefetchPaused: boolean
+  readonly renderStrategy: RenderStrategy
+  readonly budgetLimits: ResourceBudgetLimits
+}
+
+export interface ViewerCapabilities {
+  readonly canView2D: boolean
+  readonly canViewMpr3D: boolean
+  readonly canEdit: boolean
+  readonly canMeasure3D: boolean
+  readonly canObserveQuantitative: boolean
+  readonly blockReasonCode: CapabilityBlockReasonCode | null
+  readonly blockReasonMessage: string | null
+  readonly reasons: readonly string[]
+}
+
+export interface QuantitativeActionResult<T = unknown> {
+  readonly ok: boolean
+  readonly value?: T
+  readonly code?: CapabilityBlockReasonCode
+  readonly message?: string
 }
 
 export interface MountViewerOptions {
@@ -160,18 +296,28 @@ export interface MountViewerOptions {
   readonly windowWidth?: number
   readonly windowLevel?: number
   readonly prefetchRadius?: number
+  readonly budgetLimits?: Partial<ResourceBudgetLimits>
   readonly onFirstFrame?: (event: FirstFrameEvent) => void
   readonly onMprReady?: (event: MprReadyEvent) => void
+  readonly onProgress?: (event: ViewerProgressEvent) => void
   readonly onStateChange?: (state: ViewerState) => void
   readonly onError?: (error: ViewerErrorEvent) => void
+  readonly onIsolatedLateEvent?: (event: IsolatedLateEvent) => void
 }
 
 export interface OpenVolumeOptions {
+  readonly dataSource?: ViewerDataSource
+  readonly studySessionId?: string
+  readonly projectId?: string | null
+  readonly workspaceId?: string | null
+  readonly permissions?: readonly string[]
+  readonly authSessionId?: string | null
   readonly segmentation?: ArtifactRef | null
   readonly initialSliceIndex?: number
   readonly initialCrosshairVoxel?: readonly [number, number, number]
   readonly hydrateMpr?: boolean
   readonly waitForMpr?: boolean
+  readonly allowPartialFrames?: boolean
   readonly signal?: AbortSignal
 }
 
@@ -218,13 +364,15 @@ export interface SliceFetchMetrics {
   readonly cacheHitCount: number
   readonly inFlightCount: number
   readonly cachedSliceCount: number
+  readonly cachedSliceBytes: number
+  readonly evictedSliceCount: number
   readonly targetSlice: number | null
   readonly finalDisplayedSlice: number | null
 }
 
 export interface ViewerCrosshairState {
   readonly voxelXYZ: readonly [number, number, number]
-  readonly worldLPS: Vec3
+  readonly worldLPS: Vec3 | null
   readonly rawValue: number | null
   readonly hu: number | null
   readonly rescaleSlope: number
@@ -238,14 +386,34 @@ export interface ViewerCrosshairState {
 
 export interface ViewerTelemetry {
   readonly renderMode: "cornerstone-webgl2" | "canvas2d-fallback" | "empty"
+  readonly renderStrategy: RenderStrategy
   readonly cachedVolumeCount: number
   readonly cornerstoneCachedVolumeCount: number
   readonly sharedVolumeCount: number
   readonly cornerstoneCacheBytes: number
   readonly cornerstoneGpuMemoryBytes: number
+  readonly imageCacheBytes: number
+  readonly extraArrayBytes: number
+  readonly gpuTextureBytes: number
+  readonly previewMeshBytes: number
+  readonly previewMeshLod: PreviewMeshLod
   readonly sharedVolumeBytes: number
   readonly maskBufferBytes: number
+  readonly stagingArrayBytes: number
+  readonly pinnedResourceCount: number
+  readonly unpinnedResourceCount: number
+  readonly evictedUnpinnedCount: number
+  readonly degradationLevel: DegradationLevel
+  readonly degradationReasons: readonly string[]
+  readonly prefetchPaused: boolean
+  readonly budgetLimits: ResourceBudgetLimits
+  readonly cpuTotalBytes: number
+  readonly cpuUtilizationRatio: number
+  readonly gpuUtilizationRatio: number
   readonly activeViewportCount: number
+  readonly activeListenerCount: number
+  readonly contextLossCount: number
+  readonly contextRecoveryCount: number
   readonly hydratedSliceCount: number
   readonly totalSliceCount: number
   readonly reusedSliceCount: number
@@ -260,6 +428,21 @@ export interface ViewerState {
   readonly interactive: boolean
   readonly mounted: boolean
   readonly disposed: boolean
+  readonly visibilityPaused: boolean
+  readonly contextLost: boolean
+  readonly studySessionId: string | null
+  readonly openGeneration: number
+  readonly projectId: string | null
+  readonly workspaceId: string | null
+  readonly authSessionId: string | null
+  readonly activeStudyPermissions: readonly string[]
+  readonly isolatedLateEventCount: number
+  readonly isolatedLateEvents: readonly IsolatedLateEvent[]
+  readonly geometryCapability: GeometryCapability | null
+  readonly missingGeometryFields: readonly string[]
+  readonly frameQuality: FrameQuality
+  readonly frameQualityReason: string | null
+  readonly capabilities: ViewerCapabilities
   readonly volumeRef: ArtifactRef | null
   readonly volumeName: string | null
   readonly segmentationRef: ArtifactRef | null
@@ -296,6 +479,7 @@ export interface PlaneLandmarkProbe {
   readonly canvasPoint: readonly [number, number] | null
   readonly worldFromCanvasLPS: Vec3 | null
   readonly roundtripErrorMm: number | null
+  readonly renderStrategy?: RenderStrategy
 }
 
 export interface VolumeDataIntegritySummary {

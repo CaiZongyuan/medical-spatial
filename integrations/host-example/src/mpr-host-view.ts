@@ -5,11 +5,19 @@ import {
 import {
   DEFAULT_WINDOW_LEVEL_PRESETS,
   type FirstFrameEvent,
+  type FrameQuality,
+  type IsolatedLateEvent,
   type MprPlane,
   type MprReadyEvent,
   type PlaneLandmarkProbe,
+  type QuantitativeActionKind,
+  type QuantitativeActionResult,
+  type ResourceBudgetLimits,
+  type ResourceBudgetSnapshot,
   type ViewerController,
   type ViewerDataSource,
+  type ViewerErrorEvent,
+  type ViewerProgressEvent,
   type ViewerState,
   type VolumeDataIntegritySummary,
   mountViewer,
@@ -18,6 +26,7 @@ import { createClient } from "@medical-spatial/sdk"
 import {
   createCoreViewerDataSource,
   createSyntheticViewerDataSource,
+  createTwoDOnlyViewerDataSource,
 } from "./core-data-source.js"
 
 export interface MprHostConnectionConfig {
@@ -35,6 +44,13 @@ export interface MprHostConnectionConfig {
   readonly enableBatchRangeHydration?: boolean
   readonly windowWidth?: number
   readonly windowLevel?: number
+  readonly permissions?: readonly string[]
+  readonly authSessionId?: string
+  readonly studySessionId?: string
+  readonly sliceDelayMs?: number
+  readonly ignoreAbortOnDelay?: boolean
+  readonly reuseViewer?: boolean
+  readonly waitForMpr?: boolean
   readonly fetchImpl?: typeof globalThis.fetch
 }
 
@@ -51,11 +67,35 @@ export interface MprHostViewHandle {
   openCore(
     override?: Partial<MprHostConnectionConfig>,
   ): Promise<ViewerState | null>
+  switchStudyCore(
+    override: Partial<MprHostConnectionConfig>,
+  ): Promise<ViewerState | null>
   openSynthetic(options?: {
     readonly sliceDelayMs?: number
+    readonly ignoreAbortOnDelay?: boolean
     readonly hydrateMpr?: boolean
     readonly initialCrosshairVoxel?: readonly [number, number, number]
+    readonly reuseViewer?: boolean
+    readonly volumeRef?: ArtifactRef
+    readonly segmentationRef?: ArtifactRef
+    readonly name?: string
+    readonly projectId?: string
+    readonly permissions?: readonly string[]
+    readonly authSessionId?: string
+    readonly studySessionId?: string
+    readonly tumorHu?: number
+    readonly waitForMpr?: boolean
   }): Promise<ViewerState | null>
+  openTwoDOnly(options?: { readonly reuseViewer?: boolean }): Promise<ViewerState | null>
+  runSlowStudySwitchDemo(options?: {
+    readonly studyADelayMs?: number
+    readonly targetCoreConfig?: Partial<MprHostConnectionConfig>
+  }): Promise<{
+    readonly studyASessionId: string
+    readonly studyBSessionId: string | null
+    readonly stateAfterSwitch: ViewerState | null
+    readonly isolatedLateEvents: readonly IsolatedLateEvent[]
+  }>
   openWithDataSource(
     dataSource: ViewerDataSource,
     volumeRef: ArtifactRef,
@@ -65,13 +105,36 @@ export interface MprHostViewHandle {
       readonly initialSliceIndex?: number
       readonly hydrateMpr?: boolean
       readonly waitForMpr?: boolean
+      readonly reuseViewer?: boolean
+      readonly studySessionId?: string
+      readonly projectId?: string | null
+      readonly workspaceId?: string | null
+      readonly permissions?: readonly string[]
+      readonly authSessionId?: string | null
     },
   ): Promise<ViewerState | null>
+  simulateLowVram(
+    overrides?: Partial<ResourceBudgetLimits>,
+  ): Promise<ResourceBudgetSnapshot | null>
+  recoverFromDegradation(): Promise<ResourceBudgetSnapshot | null>
+  setBudgetLimits(
+    overrides: Partial<ResourceBudgetLimits>,
+  ): Promise<ResourceBudgetSnapshot | null>
+  simulateContextLoss(): void
+  restoreContext(): Promise<ViewerState | null>
+  setDocumentHidden(hidden: boolean): void
+  setFrameQuality(quality: FrameQuality, reason?: string | null): void
+  invalidateSpatialMapping(reason?: string): void
+  revalidateSpatialMapping(): void
+  tryQuantitativeAction(action: QuantitativeActionKind): QuantitativeActionResult
   whenMprReady(): Promise<MprReadyEvent>
   getViewer(): ViewerController | null
   getState(): ViewerState | null
   getFirstFrameEvents(): readonly FirstFrameEvent[]
   getMprReadyEvents(): readonly MprReadyEvent[]
+  getProgressEvents(): readonly ViewerProgressEvent[]
+  getErrorEvents(): readonly ViewerErrorEvent[]
+  getIsolatedLateEvents(): readonly IsolatedLateEvent[]
   probePlaneLandmarks(): Record<MprPlane, PlaneLandmarkProbe> | null
   getDataIntegrityDigest(): VolumeDataIntegritySummary | null
   abortHostSignal(): void
@@ -99,6 +162,13 @@ function formatRef(ref: ArtifactRef | null | undefined): string {
   return ref ? `${ref.id}@${ref.revision}` : "none"
 }
 
+function formatBytesMiB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B"
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+}
+
 export function mountMprHostView(
   container: HTMLElement,
   options: MountMprHostViewOptions = {},
@@ -112,6 +182,9 @@ export function mountMprHostView(
   let disposed = false
   const firstFrameEvents: FirstFrameEvent[] = []
   const mprReadyEvents: MprReadyEvent[] = []
+  const progressEvents: ViewerProgressEvent[] = []
+  const errorEvents: ViewerErrorEvent[] = []
+  const isolatedLateEvents: IsolatedLateEvent[] = []
 
   const root = document.createElement("div")
   root.className = "ms-core-host ms-mpr-host"
@@ -199,7 +272,24 @@ export function mountMprHostView(
   layoutBtn.textContent = "Toggle Axial / 3-Plane"
   layoutBtn.setAttribute("data-testid", "mpr-layout-btn")
 
-  connActions.append(connectBtn, syntheticBtn, abortBtn, layoutBtn)
+  const twoDOnlyBtn = document.createElement("button")
+  twoDOnlyBtn.type = "button"
+  twoDOnlyBtn.textContent = "Open 2D-Only Source"
+  twoDOnlyBtn.setAttribute("data-testid", "mpr-open-2d-btn")
+
+  const studySwitchBtn = document.createElement("button")
+  studySwitchBtn.type = "button"
+  studySwitchBtn.textContent = "Switch Study A (Slow) -> B (Fast)"
+  studySwitchBtn.setAttribute("data-testid", "mpr-study-switch-btn")
+
+  connActions.append(
+    connectBtn,
+    syntheticBtn,
+    twoDOnlyBtn,
+    studySwitchBtn,
+    abortBtn,
+    layoutBtn,
+  )
   connCard.append(connHeading, connGrid, connActions)
 
   // 3. Main Workspace: Viewer Container + Inspector Sidebar
@@ -384,7 +474,142 @@ export function mountMprHostView(
   const segmentRowDomById = new Map<string, SegmentRowDom>()
   let renderedSegmentIdsKey = ""
 
-  sidebar.append(timingCard.card, crosshairCard.card, viewCard, segCard)
+  // Frame Quality, Geometry Capability & Study Isolation Card (MS-18)
+  const qualityCard = makeDlCard(
+    "Frame Quality · Geometry · Study Isolation",
+    "mpr-quality-card",
+    [
+      ["Geometry Mode", "mpr-geometry-capability"],
+      ["Frame Quality", "mpr-frame-quality"],
+      ["Capability Gate", "mpr-capability-gate"],
+      ["Study Session", "mpr-study-session"],
+      ["Permissions", "mpr-study-permissions"],
+      ["Isolated Late Events", "mpr-isolated-late-count"],
+    ],
+  )
+
+  const qualityBadge = document.createElement("div")
+  qualityBadge.className = "ms-quant-banner ms-core-loading"
+  qualityBadge.setAttribute("data-testid", "mpr-quality-badge")
+  qualityBadge.setAttribute("data-quality", "verified-lossless")
+  qualityBadge.textContent = "QUALITY: IDLE"
+  qualityCard.card.insertBefore(qualityBadge, qualityCard.card.children[1])
+
+  const quantToolsRow = document.createElement("div")
+  quantToolsRow.className = "ms-core-actions"
+  const editToolBtn = document.createElement("button")
+  editToolBtn.type = "button"
+  editToolBtn.textContent = "Edit Mask"
+  editToolBtn.setAttribute("data-testid", "mpr-tool-edit")
+  const measureToolBtn = document.createElement("button")
+  measureToolBtn.type = "button"
+  measureToolBtn.textContent = "3D Measure"
+  measureToolBtn.setAttribute("data-testid", "mpr-tool-measure3d")
+  const observeToolBtn = document.createElement("button")
+  observeToolBtn.type = "button"
+  observeToolBtn.textContent = "Quantitative Observe"
+  observeToolBtn.setAttribute("data-testid", "mpr-tool-observe")
+  quantToolsRow.append(editToolBtn, measureToolBtn, observeToolBtn)
+
+  const qualityToggleRow = document.createElement("div")
+  qualityToggleRow.className = "ms-core-actions"
+  const markLossyBtn = document.createElement("button")
+  markLossyBtn.type = "button"
+  markLossyBtn.className = "ms-lm-btn"
+  markLossyBtn.textContent = "Lossy"
+  markLossyBtn.setAttribute("data-testid", "mpr-quality-lossy-btn")
+  const markIncompleteBtn = document.createElement("button")
+  markIncompleteBtn.type = "button"
+  markIncompleteBtn.className = "ms-lm-btn"
+  markIncompleteBtn.textContent = "Incomplete"
+  markIncompleteBtn.setAttribute("data-testid", "mpr-quality-incomplete-btn")
+  const markStaleBtn = document.createElement("button")
+  markStaleBtn.type = "button"
+  markStaleBtn.className = "ms-lm-btn"
+  markStaleBtn.textContent = "Stale Map"
+  markStaleBtn.setAttribute("data-testid", "mpr-quality-stale-btn")
+  const revalidateBtn = document.createElement("button")
+  revalidateBtn.type = "button"
+  revalidateBtn.className = "ms-lm-btn"
+  revalidateBtn.textContent = "Verified"
+  revalidateBtn.setAttribute("data-testid", "mpr-quality-verified-btn")
+  qualityToggleRow.append(
+    markIncompleteBtn,
+    markLossyBtn,
+    markStaleBtn,
+    revalidateBtn,
+  )
+
+  const toolGuardReadout = document.createElement("div")
+  toolGuardReadout.className = "ms-seg-metrics"
+  toolGuardReadout.setAttribute("data-testid", "mpr-tool-guard-result")
+  toolGuardReadout.textContent = "Quantitative tools gated by verified 3D geometry & frame quality."
+
+  qualityCard.card.append(quantToolsRow, qualityToggleRow, toolGuardReadout)
+
+  // Resource Budget, Staged Degradation & Lifecycle HUD Card (MS-18)
+  const budgetCard = makeDlCard(
+    "Resource Budget · VRAM Degradation · Recovery",
+    "mpr-budget-card",
+    [
+      ["Image Cache", "mpr-tel-image-cache"],
+      ["Extra Arrays", "mpr-tel-extra-arrays"],
+      ["GPU Textures", "mpr-tel-gpu-textures"],
+      ["Preview Mesh", "mpr-tel-preview-mesh"],
+      ["Pinned / Unpinned", "mpr-tel-pinned-unpinned"],
+      ["Degradation", "mpr-tel-degradation"],
+      ["Lifecycle / GPU", "mpr-tel-lifecycle"],
+    ],
+  )
+
+  const degradationBanner = document.createElement("div")
+  degradationBanner.className = "ms-quant-banner ms-quant-ready"
+  degradationBanner.setAttribute("data-testid", "mpr-degradation-banner")
+  degradationBanner.setAttribute("data-level", "0")
+  degradationBanner.textContent =
+    "BUDGET OK (L0) · shared-volume-mpr · Prefetch Active · Mesh LOD=full"
+  budgetCard.card.insertBefore(degradationBanner, budgetCard.card.children[1])
+
+  const budgetActions = document.createElement("div")
+  budgetActions.className = "ms-core-actions"
+  const simLowVramBtn = document.createElement("button")
+  simLowVramBtn.type = "button"
+  simLowVramBtn.textContent = "Simulate Low VRAM"
+  simLowVramBtn.setAttribute("data-testid", "mpr-sim-low-vram-btn")
+  const restoreBudgetBtn = document.createElement("button")
+  restoreBudgetBtn.type = "button"
+  restoreBudgetBtn.textContent = "Restore Budget"
+  restoreBudgetBtn.setAttribute("data-testid", "mpr-restore-budget-btn")
+  const simContextLossBtn = document.createElement("button")
+  simContextLossBtn.type = "button"
+  simContextLossBtn.textContent = "Simulate Context Loss"
+  simContextLossBtn.setAttribute("data-testid", "mpr-sim-context-loss-btn")
+  const restoreContextBtn = document.createElement("button")
+  restoreContextBtn.type = "button"
+  restoreContextBtn.textContent = "Restore Context"
+  restoreContextBtn.setAttribute("data-testid", "mpr-restore-context-btn")
+  const toggleHiddenBtn = document.createElement("button")
+  toggleHiddenBtn.type = "button"
+  toggleHiddenBtn.textContent = "Toggle Tab Hidden"
+  toggleHiddenBtn.setAttribute("data-testid", "mpr-toggle-hidden-btn")
+
+  budgetActions.append(
+    simLowVramBtn,
+    restoreBudgetBtn,
+    simContextLossBtn,
+    restoreContextBtn,
+    toggleHiddenBtn,
+  )
+  budgetCard.card.append(budgetActions)
+
+  sidebar.append(
+    qualityCard.card,
+    budgetCard.card,
+    timingCard.card,
+    crosshairCard.card,
+    viewCard,
+    segCard,
+  )
   mainGrid.append(viewerCard, sidebar)
   root.append(banner, connCard, mainGrid)
   container.replaceChildren(root)
@@ -415,20 +640,112 @@ export function mountMprHostView(
     banner.setAttribute("data-interactive", String(state.interactive))
     if (state.stage === "mpr-ready") {
       banner.className = "ms-quant-banner ms-quant-ready"
-      banner.textContent = `MPR READY · INTERACTIVE · First Frame ${state.firstFrameMs ?? "-"} ms (count=${state.firstFrameCount}) · Full 3-Plane MPR ${state.mprReadyMs ?? "-"} ms · Shared Volumes=${state.telemetry.cachedVolumeCount}`
+      banner.textContent = `MPR READY · INTERACTIVE · First Frame ${state.firstFrameMs ?? "-"} ms (count=${state.firstFrameCount}) · Full 3-Plane MPR ${state.mprReadyMs ?? "-"} ms · Shared Volumes=${state.telemetry.cachedVolumeCount} · Strategy=${state.telemetry.renderStrategy}`
+    } else if (state.stage === "context-lost") {
+      banner.className = "ms-quant-banner ms-quant-blocked"
+      banner.textContent = `WEBGL CONTEXT LOST · Pinned ${formatRef(state.volumeRef)} ready for recovery (loss=${state.telemetry.contextLossCount}, recovered=${state.telemetry.contextRecoveryCount})`
     } else if (state.stage === "first-frame-ready" || state.stage === "hydrating-mpr") {
-      banner.className = "ms-quant-banner ms-core-loading"
-      banner.textContent = `${state.stage.toUpperCase()} · INTERACTIVE · First Frame ${state.firstFrameMs ?? "-"} ms · Hydrated ${state.telemetry.hydratedSliceCount}/${state.telemetry.totalSliceCount} slices`
+      banner.className =
+        state.geometryCapability === "2d-only"
+          ? "ms-quant-banner ms-quant-warn"
+          : "ms-quant-banner ms-core-loading"
+      banner.textContent =
+        state.geometryCapability === "2d-only"
+          ? `2D Only — 3D Quantitative Disabled · INTERACTIVE · First Frame ${state.firstFrameMs ?? "-"} ms`
+          : `${state.stage.toUpperCase()} · INTERACTIVE · First Frame ${state.firstFrameMs ?? "-"} ms · Hydrated ${state.telemetry.hydratedSliceCount}/${state.telemetry.totalSliceCount} slices`
     } else if (state.stage === "error") {
       banner.className = "ms-quant-banner ms-quant-blocked"
       banner.textContent = `ERROR [${state.lastError?.code ?? "ERROR"}]: ${sanitizePublicMessage(state.lastError?.message ?? "Viewer failed.", "Viewer failed.")}`
     } else if (state.stage === "disposed") {
       banner.className = "ms-quant-banner ms-core-loading"
-      banner.textContent = "DISPOSED · Caches & DOM cleanly released (0 volumes)"
+      banner.textContent = "DISPOSED · Caches & DOM cleanly released (0 volumes, 0 listeners)"
     } else {
       banner.className = "ms-quant-banner ms-core-loading"
       banner.textContent = `LOADING FIRST AXIAL FRAME · ${formatRef(state.volumeRef)}`
     }
+
+    // MS-18 Quality, Geometry Capability & Study Isolation HUD
+    const caps = state.capabilities
+    qualityBadge.setAttribute("data-quality", state.frameQuality)
+    qualityBadge.setAttribute(
+      "data-geometry",
+      state.geometryCapability ?? "unknown",
+    )
+    if (state.contextLost) {
+      qualityBadge.className = "ms-quant-banner ms-quant-blocked"
+      qualityBadge.textContent = "CONTEXT LOST · Quantitative Disabled"
+    } else if (state.geometryCapability === "2d-only") {
+      qualityBadge.className = "ms-quant-banner ms-quant-warn"
+      qualityBadge.textContent =
+        "2D Only — 3D Quantitative Disabled (MISSING_3D_GEOMETRY)"
+    } else if (state.frameQuality !== "verified-lossless") {
+      qualityBadge.className = "ms-quant-banner ms-quant-blocked"
+      qualityBadge.textContent = `QUALITY: ${state.frameQuality.toUpperCase()} — Quantitative Disabled (${caps.blockReasonCode ?? "FRAME_QUALITY_BLOCKED"})`
+    } else {
+      qualityBadge.className = "ms-quant-banner ms-quant-ready"
+      qualityBadge.textContent =
+        "QUALITY: VERIFIED LOSSLESS · 3D Quantitative Ready"
+    }
+
+    qualityCard.fields["mpr-geometry-capability"].textContent =
+      state.geometryCapability === "2d-only"
+        ? `2d-only (missing: ${state.missingGeometryFields.join(", ")})`
+        : (state.geometryCapability ?? "-")
+    qualityCard.fields["mpr-frame-quality"].textContent =
+      state.frameQualityReason
+        ? `${state.frameQuality} (${state.frameQualityReason})`
+        : state.frameQuality
+    qualityCard.fields["mpr-capability-gate"].textContent =
+      `2D=${caps.canView2D} 3D=${caps.canViewMpr3D} Edit=${caps.canEdit} Measure=${caps.canMeasure3D} Obs=${caps.canObserveQuantitative}${caps.blockReasonCode ? ` [${caps.blockReasonCode}]` : ""}`
+    qualityCard.fields["mpr-study-session"].textContent =
+      `${state.studySessionId ?? "-"} (gen=${state.openGeneration}, proj=${state.projectId ?? "-"})`
+    qualityCard.fields["mpr-study-permissions"].textContent =
+      state.activeStudyPermissions.length > 0
+        ? state.activeStudyPermissions.join(", ")
+        : "(unrestricted)"
+    const lastLate = state.isolatedLateEvents[state.isolatedLateEvents.length - 1]
+    qualityCard.fields["mpr-isolated-late-count"].textContent =
+      lastLate
+        ? `${state.isolatedLateEventCount} (last: ${lastLate.kind} from ${lastLate.studySessionId}/${lastLate.volumeRefKey ?? "-"})`
+        : `${state.isolatedLateEventCount}`
+
+    editToolBtn.disabled = !caps.canEdit
+    measureToolBtn.disabled = !caps.canMeasure3D
+    observeToolBtn.disabled = !caps.canObserveQuantitative
+
+    // MS-18 Resource Budget & Staged Degradation HUD
+    const tel = state.telemetry
+    degradationBanner.setAttribute("data-level", String(tel.degradationLevel))
+    degradationBanner.setAttribute("data-strategy", tel.renderStrategy)
+    if (tel.degradationLevel >= 4) {
+      degradationBanner.className = "ms-quant-banner ms-quant-warn"
+      degradationBanner.textContent = `DEGRADED L${tel.degradationLevel} · ${tel.renderStrategy} · Reasons: ${tel.degradationReasons.join(" -> ") || "LOW_VRAM"}`
+    } else if (tel.degradationLevel > 0) {
+      degradationBanner.className = "ms-quant-banner ms-quant-warn"
+      degradationBanner.textContent = `WATERMARK L${tel.degradationLevel} · ${tel.renderStrategy} · Reasons: ${tel.degradationReasons.join(" -> ")}`
+    } else if (state.visibilityPaused) {
+      degradationBanner.className = "ms-quant-banner ms-core-loading"
+      degradationBanner.textContent =
+        "TAB HIDDEN · Rendering & Prefetch Paused"
+    } else {
+      degradationBanner.className = "ms-quant-banner ms-quant-ready"
+      degradationBanner.textContent = `BUDGET OK (L0) · ${tel.renderStrategy} · Prefetch ${tel.prefetchPaused ? "Paused" : "Active"} · Mesh LOD=${tel.previewMeshLod}`
+    }
+
+    budgetCard.fields["mpr-tel-image-cache"].textContent =
+      `${formatBytesMiB(tel.imageCacheBytes)} / ${formatBytesMiB(tel.budgetLimits.imageCacheBudgetBytes)} (${tel.fetchMetrics.cachedSliceCount} slices)`
+    budgetCard.fields["mpr-tel-extra-arrays"].textContent =
+      `${formatBytesMiB(tel.extraArrayBytes)} (vol=${formatBytesMiB(tel.sharedVolumeBytes)}, mask=${formatBytesMiB(tel.maskBufferBytes)}, stage=${formatBytesMiB(tel.stagingArrayBytes)})`
+    budgetCard.fields["mpr-tel-gpu-textures"].textContent =
+      `${formatBytesMiB(tel.gpuTextureBytes)} / ${formatBytesMiB(tel.budgetLimits.gpuBudgetBytes)} (${tel.driverLimits.bytesPerVoxelEstimate * 8}-bit tex)`
+    budgetCard.fields["mpr-tel-preview-mesh"].textContent =
+      `${formatBytesMiB(tel.previewMeshBytes)} (LOD=${tel.previewMeshLod})`
+    budgetCard.fields["mpr-tel-pinned-unpinned"].textContent =
+      `pinned=${tel.pinnedResourceCount} · unpinned=${tel.unpinnedResourceCount} · evicted=${tel.evictedUnpinnedCount}`
+    budgetCard.fields["mpr-tel-degradation"].textContent =
+      `L${tel.degradationLevel} · ${tel.renderStrategy} · prefetchPaused=${tel.prefetchPaused}`
+    budgetCard.fields["mpr-tel-lifecycle"].textContent =
+      `hidden=${state.visibilityPaused} · ctxLoss=${tel.contextLossCount}/${tel.contextRecoveryCount} · listeners=${tel.activeListenerCount}`
 
     // Timing & telemetry
     timingCard.fields["mpr-stage"].textContent = state.stage
@@ -456,8 +773,9 @@ export function mountMprHostView(
     const ch = state.crosshair
     if (ch) {
       crosshairCard.fields["mpr-voxel-xyz"].textContent = `[${ch.voxelXYZ.join(", ")}]`
-      crosshairCard.fields["mpr-world-lps"].textContent =
-        `[${ch.worldLPS[0].toFixed(3)}, ${ch.worldLPS[1].toFixed(3)}, ${ch.worldLPS[2].toFixed(3)}] mm`
+      crosshairCard.fields["mpr-world-lps"].textContent = ch.worldLPS
+        ? `[${ch.worldLPS[0].toFixed(3)}, ${ch.worldLPS[1].toFixed(3)}, ${ch.worldLPS[2].toFixed(3)}] mm`
+        : "(N/A — 2D Only)"
       crosshairCard.fields["mpr-hu"].textContent =
         ch.hu !== null
           ? `${ch.hu} HU (raw=${ch.rawValue}, slope=${ch.rescaleSlope}, intercept=${ch.rescaleIntercept})`
@@ -538,9 +856,13 @@ export function mountMprHostView(
           const cb = document.createElement("input")
           cb.type = "checkbox"
           cb.setAttribute("data-testid", `mpr-seg-toggle-${segId}`)
-          cb.addEventListener("change", () => {
-            viewer?.setSegmentVisibility(segId, cb.checked)
-          })
+          cb.addEventListener(
+            "change",
+            () => {
+              viewer?.setSegmentVisibility(segId, cb.checked)
+            },
+            listenerOpts,
+          )
 
           const title = document.createElement("strong")
           toggleLabel.append(cb, title)
@@ -549,10 +871,14 @@ export function mountMprHostView(
           selectBtn.type = "button"
           selectBtn.className = "ms-lm-btn"
           selectBtn.setAttribute("data-testid", `mpr-seg-select-${segId}`)
-          selectBtn.addEventListener("click", () => {
-            const currentSelected = viewer?.snapshot().selectedSegmentId
-            viewer?.setSelectedSegment(currentSelected === segId ? null : segId)
-          })
+          selectBtn.addEventListener(
+            "click",
+            () => {
+              const currentSelected = viewer?.snapshot().selectedSegmentId
+              viewer?.setSelectedSegment(currentSelected === segId ? null : segId)
+            },
+            listenerOpts,
+          )
 
           header.append(toggleLabel, selectBtn)
 
@@ -562,9 +888,13 @@ export function mountMprHostView(
           const colorInput = document.createElement("input")
           colorInput.type = "color"
           colorInput.setAttribute("data-testid", `mpr-seg-color-${segId}`)
-          colorInput.addEventListener("input", () => {
-            viewer?.setSegmentColor(segId, hexToRgb(colorInput.value))
-          })
+          colorInput.addEventListener(
+            "input",
+            () => {
+              viewer?.setSegmentColor(segId, hexToRgb(colorInput.value))
+            },
+            listenerOpts,
+          )
 
           const opacityInput = document.createElement("input")
           opacityInput.type = "range"
@@ -572,9 +902,13 @@ export function mountMprHostView(
           opacityInput.max = "1"
           opacityInput.step = "0.05"
           opacityInput.setAttribute("data-testid", `mpr-seg-opacity-${segId}`)
-          opacityInput.addEventListener("input", () => {
-            viewer?.setSegmentOpacity(segId, Number(opacityInput.value))
-          })
+          opacityInput.addEventListener(
+            "input",
+            () => {
+              viewer?.setSegmentOpacity(segId, Number(opacityInput.value))
+            },
+            listenerOpts,
+          )
 
           const opSpan = document.createElement("span")
           opSpan.className = "ms-seg-metrics"
@@ -631,6 +965,9 @@ export function mountMprHostView(
     }
     firstFrameEvents.length = 0
     mprReadyEvents.length = 0
+    progressEvents.length = 0
+    errorEvents.length = 0
+    isolatedLateEvents.length = 0
     hostAbort = new AbortController()
 
     const ctrl = mountViewer({
@@ -649,6 +986,15 @@ export function mountMprHostView(
         mprReadyEvents.push(ev)
         options.onMprReady?.(ev)
       },
+      onProgress: (ev) => {
+        progressEvents.push(ev)
+      },
+      onError: (ev) => {
+        errorEvents.push(ev)
+      },
+      onIsolatedLateEvent: (ev) => {
+        isolatedLateEvents.push(ev)
+      },
       onStateChange: (next) => renderStateToDom(next),
     })
     viewer = ctrl
@@ -666,16 +1012,31 @@ export function mountMprHostView(
       readonly waitForMpr?: boolean
       readonly windowWidth?: number
       readonly windowLevel?: number
+      readonly reuseViewer?: boolean
+      readonly studySessionId?: string
+      readonly projectId?: string | null
+      readonly workspaceId?: string | null
+      readonly permissions?: readonly string[]
+      readonly authSessionId?: string | null
     },
   ): Promise<ViewerState | null> => {
     if (disposed) return null
-    const ctrl = mountFreshViewer(dataSource, {
-      hydrateMpr: openOpts?.hydrateMpr ?? true,
-      windowWidth: openOpts?.windowWidth,
-      windowLevel: openOpts?.windowLevel,
-    })
+    const ctrl =
+      openOpts?.reuseViewer && viewer && !viewer.snapshot().disposed
+        ? viewer
+        : mountFreshViewer(dataSource, {
+            hydrateMpr: openOpts?.hydrateMpr ?? true,
+            windowWidth: openOpts?.windowWidth,
+            windowLevel: openOpts?.windowLevel,
+          })
     try {
       const state = await ctrl.open(volumeRef, {
+        dataSource,
+        studySessionId: openOpts?.studySessionId,
+        projectId: openOpts?.projectId,
+        workspaceId: openOpts?.workspaceId,
+        permissions: openOpts?.permissions,
+        authSessionId: openOpts?.authSessionId,
         segmentation: openOpts?.segmentationRef ?? null,
         initialCrosshairVoxel: openOpts?.initialCrosshairVoxel,
         initialSliceIndex: openOpts?.initialSliceIndex,
@@ -685,6 +1046,13 @@ export function mountMprHostView(
       renderStateToDom(state)
       return state
     } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.name === "AbortError" ||
+          err.message.toLowerCase().includes("aborted"))
+      ) {
+        return ctrl.snapshot()
+      }
       const msg = err instanceof Error ? err.message : "Failed to open MPR."
       renderStateToDom(ctrl.snapshot(), msg)
       return ctrl.snapshot()
@@ -727,6 +1095,17 @@ export function mountMprHostView(
         true,
       windowWidth: override?.windowWidth ?? options.initialConfig?.windowWidth,
       windowLevel: override?.windowLevel ?? options.initialConfig?.windowLevel,
+      permissions: override?.permissions ?? options.initialConfig?.permissions,
+      authSessionId:
+        override?.authSessionId ?? options.initialConfig?.authSessionId,
+      studySessionId:
+        override?.studySessionId ?? options.initialConfig?.studySessionId,
+      sliceDelayMs: override?.sliceDelayMs ?? options.initialConfig?.sliceDelayMs,
+      ignoreAbortOnDelay:
+        override?.ignoreAbortOnDelay ??
+        options.initialConfig?.ignoreAbortOnDelay,
+      reuseViewer: override?.reuseViewer ?? options.initialConfig?.reuseViewer,
+      waitForMpr: override?.waitForMpr ?? options.initialConfig?.waitForMpr,
       fetchImpl: override?.fetchImpl ?? options.initialConfig?.fetchImpl,
     }
 
@@ -766,6 +1145,10 @@ export function mountMprHostView(
       const dataSource = createCoreViewerDataSource(project, {
         initialCrosshairVoxel: cfg.landmarkVoxel,
         enableBatchRangeHydration: cfg.enableBatchRangeHydration,
+        permissions: cfg.permissions,
+        authSessionId: cfg.authSessionId,
+        sliceDelayMs: cfg.sliceDelayMs,
+        ignoreAbortOnDelay: cfg.ignoreAbortOnDelay,
       })
 
       return await openWithDataSource(dataSource, volRef, {
@@ -773,8 +1156,15 @@ export function mountMprHostView(
         initialCrosshairVoxel: cfg.landmarkVoxel,
         initialSliceIndex: cfg.initialSliceIndex,
         hydrateMpr: cfg.hydrateMpr,
+        waitForMpr: cfg.waitForMpr,
         windowWidth: cfg.windowWidth,
         windowLevel: cfg.windowLevel,
+        reuseViewer: cfg.reuseViewer,
+        studySessionId: cfg.studySessionId,
+        projectId: cfg.projectId,
+        workspaceId: cfg.workspaceId,
+        permissions: cfg.permissions,
+        authSessionId: cfg.authSessionId,
       })
     } catch (err) {
       const msg =
@@ -784,20 +1174,224 @@ export function mountMprHostView(
     }
   }
 
+  const switchStudyCore = (
+    override: Partial<MprHostConnectionConfig>,
+  ): Promise<ViewerState | null> => {
+    return openCore({ ...override, reuseViewer: true })
+  }
+
   const openSynthetic = async (synthOpts?: {
     readonly sliceDelayMs?: number
+    readonly ignoreAbortOnDelay?: boolean
     readonly hydrateMpr?: boolean
     readonly initialCrosshairVoxel?: readonly [number, number, number]
+    readonly reuseViewer?: boolean
+    readonly volumeRef?: ArtifactRef
+    readonly segmentationRef?: ArtifactRef
+    readonly name?: string
+    readonly projectId?: string
+    readonly permissions?: readonly string[]
+    readonly authSessionId?: string
+    readonly studySessionId?: string
+    readonly tumorHu?: number
+    readonly waitForMpr?: boolean
   }): Promise<ViewerState | null> => {
     const { volumeRef, segmentationRef, dataSource } =
       createSyntheticViewerDataSource({
         sliceDelayMs: synthOpts?.sliceDelayMs ?? 0,
+        ignoreAbortOnDelay: synthOpts?.ignoreAbortOnDelay ?? false,
+        volumeRef: synthOpts?.volumeRef,
+        segmentationRef: synthOpts?.segmentationRef,
+        name: synthOpts?.name,
+        projectId: synthOpts?.projectId,
+        permissions: synthOpts?.permissions,
+        authSessionId: synthOpts?.authSessionId,
+        tumorHu: synthOpts?.tumorHu,
       })
     return openWithDataSource(dataSource, volumeRef, {
       segmentationRef,
       initialCrosshairVoxel: synthOpts?.initialCrosshairVoxel ?? [28, 30, 24],
       hydrateMpr: synthOpts?.hydrateMpr ?? true,
+      waitForMpr: synthOpts?.waitForMpr ?? false,
+      reuseViewer: synthOpts?.reuseViewer ?? false,
+      studySessionId: synthOpts?.studySessionId,
+      projectId: synthOpts?.projectId ?? "proj-synthetic",
+      permissions: synthOpts?.permissions,
+      authSessionId: synthOpts?.authSessionId,
     })
+  }
+
+  const openTwoDOnly = async (twoDOpts?: {
+    readonly reuseViewer?: boolean
+  }): Promise<ViewerState | null> => {
+    const { volumeRef, dataSource } = createTwoDOnlyViewerDataSource()
+    return openWithDataSource(dataSource, volumeRef, {
+      hydrateMpr: false,
+      reuseViewer: twoDOpts?.reuseViewer ?? Boolean(viewer),
+      studySessionId: `study-2d-only-${Date.now()}`,
+      projectId: "proj-2d-only",
+      permissions: ["artifact:read", "artifact:write"],
+      authSessionId: "auth-2d-only",
+    })
+  }
+
+  const runSlowStudySwitchDemo = async (demoOpts?: {
+    readonly studyADelayMs?: number
+    readonly targetCoreConfig?: Partial<MprHostConnectionConfig>
+  }) => {
+    const delayMs = demoOpts?.studyADelayMs ?? 250
+    const studyASessionId = `study-a-slow-${Date.now()}`
+    const studyBSessionId =
+      demoOpts?.targetCoreConfig?.studySessionId ?? `study-b-fast-${Date.now()}`
+
+    const slowA = createSyntheticViewerDataSource({
+      sliceDelayMs: delayMs,
+      ignoreAbortOnDelay: true,
+      volumeRef: { id: "vol-study-a-slow", revision: 1 },
+      segmentationRef: { id: "seg-study-a-slow", revision: 1 },
+      name: "Study A (Slow Stalled)",
+      projectId: "proj-study-a",
+      permissions: ["artifact:read", "artifact:write", "study-a:restricted"],
+      authSessionId: "auth-token-study-a",
+      tumorHu: 350,
+    })
+
+    // Ensure a mounted viewer exists, start slow Study A without awaiting it
+    const ctrl =
+      viewer && !viewer.snapshot().disposed
+        ? viewer
+        : mountFreshViewer(slowA.dataSource, { hydrateMpr: true })
+    firstFrameEvents.length = 0
+    mprReadyEvents.length = 0
+    progressEvents.length = 0
+    errorEvents.length = 0
+
+    const openAPromise = ctrl.open(slowA.volumeRef, {
+      dataSource: slowA.dataSource,
+      studySessionId: studyASessionId,
+      projectId: "proj-study-a",
+      workspaceId: "ws-study-a",
+      permissions: ["artifact:read", "artifact:write", "study-a:restricted"],
+      authSessionId: "auth-token-study-a",
+      segmentation: slowA.segmentationRef,
+      initialCrosshairVoxel: [28, 30, 24],
+      hydrateMpr: true,
+    })
+    openAPromise.catch(() => {})
+
+    // Wait briefly so Study A's slow slice fetch is genuinely in-flight, then switch immediately to Study B
+    await new Promise((r) => setTimeout(r, 25))
+
+    if (demoOpts?.targetCoreConfig) {
+      await openCore({
+        ...demoOpts.targetCoreConfig,
+        reuseViewer: true,
+        studySessionId: studyBSessionId,
+        waitForMpr: true,
+      })
+    } else {
+      await openSynthetic({
+        reuseViewer: true,
+        volumeRef: { id: "vol-study-b-fast", revision: 2 },
+        segmentationRef: { id: "seg-study-b-fast", revision: 2 },
+        name: "Study B (Fast Active)",
+        projectId: "proj-study-b",
+        permissions: ["artifact:read", "observation:read"],
+        authSessionId: "auth-token-study-b",
+        studySessionId: studyBSessionId,
+        tumorHu: 77,
+        waitForMpr: true,
+      })
+    }
+
+    // Wait past Study A's delay so its late-resolving response fires and is strictly isolated to Study A
+    await new Promise((r) => setTimeout(r, delayMs + 80))
+
+    const stateAfterSwitch = viewer?.snapshot() ?? lastState
+    if (stateAfterSwitch) renderStateToDom(stateAfterSwitch)
+    return {
+      studyASessionId,
+      studyBSessionId: stateAfterSwitch?.studySessionId ?? null,
+      stateAfterSwitch,
+      isolatedLateEvents: [...isolatedLateEvents],
+    }
+  }
+
+  const simulateLowVram = async (
+    overrides?: Partial<ResourceBudgetLimits>,
+  ): Promise<ResourceBudgetSnapshot | null> => {
+    if (!viewer) return null
+    // Tight budget triggers full 4-step degradation:
+    // Step 1 evict unpinned -> Step 2 pause prefetch -> Step 3 reduce/disable preview mesh -> Step 4 local-fullres-reslice
+    return viewer.setBudgetLimits({
+      cpuDataBudgetBytes: 8 * 1024 * 1024,
+      imageCacheBudgetBytes: 1 * 1024 * 1024,
+      gpuBudgetBytes: 4 * 1024 * 1024,
+      watermarkHighRatio: 0.8,
+      watermarkCriticalRatio: 1.0,
+      ...overrides,
+    })
+  }
+
+  const recoverFromDegradation = async (): Promise<ResourceBudgetSnapshot | null> => {
+    if (!viewer) return null
+    return viewer.recoverFromDegradation()
+  }
+
+  const setBudgetLimits = async (
+    overrides: Partial<ResourceBudgetLimits>,
+  ): Promise<ResourceBudgetSnapshot | null> => {
+    if (!viewer) return null
+    return viewer.setBudgetLimits(overrides)
+  }
+
+  const simulateContextLoss = () => {
+    viewer?.simulateContextLoss()
+  }
+
+  const restoreContext = async (): Promise<ViewerState | null> => {
+    if (!viewer) return null
+    const st = await viewer.restoreContext()
+    toolGuardReadout.textContent =
+      "Context recovered from pinned revision — quantitative tools re-enabled."
+    return st
+  }
+
+  const setDocumentHidden = (hidden: boolean) => {
+    viewer?.setDocumentHidden(hidden)
+  }
+
+  const setFrameQuality = (quality: FrameQuality, reason?: string | null) => {
+    viewer?.setFrameQuality(quality, reason)
+  }
+
+  const invalidateSpatialMapping = (reason?: string) => {
+    viewer?.invalidateSpatialMapping(reason)
+  }
+
+  const revalidateSpatialMapping = () => {
+    viewer?.revalidateSpatialMapping()
+  }
+
+  const tryQuantitativeAction = (
+    action: QuantitativeActionKind,
+  ): QuantitativeActionResult => {
+    if (!viewer) {
+      return {
+        ok: false,
+        code: "VIEWER_NOT_READY",
+        message: "Viewer is not mounted.",
+      }
+    }
+    const res = viewer.tryQuantitativeAction(action, () => ({
+      action,
+      voxelXYZ: viewer?.snapshot().crosshair?.voxelXYZ ?? null,
+      worldLPS: viewer?.snapshot().crosshair?.worldLPS ?? null,
+    }))
+    toolGuardReadout.textContent = res.ok
+      ? `ALLOWED: ${action} succeeded on verified lossless 3D geometry.`
+      : `BLOCKED [${res.code}]: ${res.message}`
+    return res
   }
 
   // Event bindings
@@ -828,6 +1422,95 @@ export function mountMprHostView(
       if (!viewer) return
       const cur = viewer.snapshot().layout
       viewer.setLayout(cur === "mpr-3plane" ? "axial" : "mpr-3plane")
+    },
+    listenerOpts,
+  )
+  twoDOnlyBtn.addEventListener(
+    "click",
+    () => {
+      void openTwoDOnly()
+    },
+    listenerOpts,
+  )
+  studySwitchBtn.addEventListener(
+    "click",
+    () => {
+      void runSlowStudySwitchDemo()
+    },
+    listenerOpts,
+  )
+  editToolBtn.addEventListener(
+    "click",
+    () => {
+      tryQuantitativeAction("edit")
+    },
+    listenerOpts,
+  )
+  measureToolBtn.addEventListener(
+    "click",
+    () => {
+      tryQuantitativeAction("measure-3d")
+    },
+    listenerOpts,
+  )
+  observeToolBtn.addEventListener(
+    "click",
+    () => {
+      tryQuantitativeAction("observe-quantitative")
+    },
+    listenerOpts,
+  )
+  markIncompleteBtn.addEventListener(
+    "click",
+    () => setFrameQuality("incomplete-frames", "Simulated missing slice gap"),
+    listenerOpts,
+  )
+  markLossyBtn.addEventListener(
+    "click",
+    () => setFrameQuality("lossy-placeholder", "Simulated lossy preview frame"),
+    listenerOpts,
+  )
+  markStaleBtn.addEventListener(
+    "click",
+    () => invalidateSpatialMapping("Simulated stale spatial transform mapping"),
+    listenerOpts,
+  )
+  revalidateBtn.addEventListener(
+    "click",
+    () => setFrameQuality("verified-lossless"),
+    listenerOpts,
+  )
+  simLowVramBtn.addEventListener(
+    "click",
+    () => {
+      void simulateLowVram()
+    },
+    listenerOpts,
+  )
+  restoreBudgetBtn.addEventListener(
+    "click",
+    () => {
+      void recoverFromDegradation()
+    },
+    listenerOpts,
+  )
+  simContextLossBtn.addEventListener(
+    "click",
+    () => simulateContextLoss(),
+    listenerOpts,
+  )
+  restoreContextBtn.addEventListener(
+    "click",
+    () => {
+      void restoreContext()
+    },
+    listenerOpts,
+  )
+  toggleHiddenBtn.addEventListener(
+    "click",
+    () => {
+      const cur = viewer?.snapshot().visibilityPaused ?? false
+      setDocumentHidden(!cur)
     },
     listenerOpts,
   )
@@ -911,6 +1594,7 @@ export function mountMprHostView(
     hostAbort?.abort()
     if (viewer) {
       viewer.dispose()
+      lastState = viewer.snapshot()
       viewer = null
     }
     container.replaceChildren()
@@ -932,8 +1616,21 @@ export function mountMprHostView(
 
   return {
     openCore,
+    switchStudyCore,
     openSynthetic,
+    openTwoDOnly,
+    runSlowStudySwitchDemo,
     openWithDataSource,
+    simulateLowVram,
+    recoverFromDegradation,
+    setBudgetLimits,
+    simulateContextLoss,
+    restoreContext,
+    setDocumentHidden,
+    setFrameQuality,
+    invalidateSpatialMapping,
+    revalidateSpatialMapping,
+    tryQuantitativeAction,
     whenMprReady: () => {
       if (!viewer) return Promise.reject(new Error("Viewer not mounted."))
       return viewer.whenMprReady()
@@ -942,6 +1639,9 @@ export function mountMprHostView(
     getState: () => viewer?.snapshot() ?? lastState,
     getFirstFrameEvents: () => [...firstFrameEvents],
     getMprReadyEvents: () => [...mprReadyEvents],
+    getProgressEvents: () => [...progressEvents],
+    getErrorEvents: () => [...errorEvents],
+    getIsolatedLateEvents: () => [...isolatedLateEvents],
     probePlaneLandmarks: () => viewer?.probePlaneLandmarks() ?? null,
     getDataIntegrityDigest: () => viewer?.getDataIntegrityDigest() ?? null,
     abortHostSignal: () => {

@@ -602,4 +602,131 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
     expect(container.children.length).toBe(0)
     container.remove()
   })
+
+  it("handles MS-18 slow Study A -> B switch isolation, 2D-only & frame-quality UI gating, low-VRAM degradation, and context-loss recovery", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    const handle = mountMprHostView(container, {
+      sourceMode: "synthetic",
+      autoOpen: false,
+    })
+
+    // 1. Slow Study A -> Fast Study B switch isolation
+    const switchRes = await handle.runSlowStudySwitchDemo({ studyADelayMs: 40 })
+    expect(switchRes.stateAfterSwitch?.studySessionId).toBe(switchRes.studyBSessionId)
+    expect(switchRes.stateAfterSwitch?.volumeRef?.id).toBe("vol-study-b-fast")
+    expect(switchRes.stateAfterSwitch?.activeStudyPermissions).toEqual([
+      "artifact:read",
+      "observation:read",
+    ])
+    expect(switchRes.stateAfterSwitch?.crosshair?.hu).toBe(77)
+    expect(switchRes.stateAfterSwitch?.isolatedLateEventCount).toBeGreaterThanOrEqual(1)
+    expect(switchRes.isolatedLateEvents.length).toBeGreaterThanOrEqual(1)
+    expect(switchRes.isolatedLateEvents[0].studySessionId).toBe(switchRes.studyASessionId)
+    expect(switchRes.isolatedLateEvents[0].volumeRefKey).toBe("vol-study-a-slow@1")
+    expect(
+      container.querySelector('[data-testid="mpr-isolated-late-count"]')?.textContent,
+    ).toContain(switchRes.studyASessionId)
+
+    // 2. 2D-Only source renders cleanly and disables 3D quantitative buttons in UI
+    const twoDState = await handle.openTwoDOnly()
+    expect(twoDState?.geometryCapability).toBe("2d-only")
+    expect(twoDState?.capabilities.blockReasonCode).toBe("MISSING_3D_GEOMETRY")
+    expect(
+      container.querySelector('[data-testid="mpr-quality-badge"]')?.textContent,
+    ).toContain("2D Only")
+    expect(
+      (container.querySelector('[data-testid="mpr-tool-edit"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(
+      (container.querySelector('[data-testid="mpr-tool-measure3d"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(
+      (container.querySelector('[data-testid="mpr-tool-observe"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(handle.tryQuantitativeAction("measure-3d").code).toBe(
+      "MISSING_3D_GEOMETRY",
+    )
+
+    // 3. Re-open full 3D verified study -> frame quality gating & recovery
+    await handle.openSynthetic({
+      reuseViewer: true,
+      waitForMpr: true,
+      initialCrosshairVoxel: [28, 30, 24],
+    })
+    expect(handle.tryQuantitativeAction("edit").ok).toBe(true)
+
+    handle.setFrameQuality("lossy-placeholder", "Preview downsample")
+    expect(handle.tryQuantitativeAction("observe-quantitative").code).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+    expect(
+      (container.querySelector('[data-testid="mpr-tool-observe"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+
+    handle.invalidateSpatialMapping("Stale viewport mapping")
+    expect(handle.getState()?.frameQuality).toBe("stale-mapping")
+    expect(handle.tryQuantitativeAction("measure-3d").code).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+
+    // Revalidating spatial mapping clears ONLY staleness -> preserves underlying lossy-placeholder block
+    handle.revalidateSpatialMapping()
+    expect(handle.getState()?.frameQuality).toBe("lossy-placeholder")
+    expect(handle.tryQuantitativeAction("measure-3d").code).toBe(
+      "FRAME_QUALITY_BLOCKED",
+    )
+
+    // Restoring manual demo override on genuinely verified synthetic CT re-enables verified-lossless
+    handle.setFrameQuality("verified-lossless")
+    expect(handle.getState()?.frameQuality).toBe("verified-lossless")
+    expect(handle.tryQuantitativeAction("measure-3d").ok).toBe(true)
+
+    // 4. Low-VRAM 4-step degradation -> local-fullres-reslice with exact landmark parity
+    const beforeProbes = handle.probePlaneLandmarks()!
+    const lowVram = await handle.simulateLowVram({
+      cpuDataBudgetBytes: 120_000,
+      imageCacheBudgetBytes: 16_000,
+      gpuBudgetBytes: 64_000,
+    })
+    expect(lowVram?.degradationLevel).toBe(4)
+    expect(lowVram?.renderStrategy).toBe("local-fullres-reslice")
+    const afterProbes = handle.probePlaneLandmarks()!
+    expect(afterProbes.axial.worldLPS).toEqual(beforeProbes.axial.worldLPS)
+    expect(afterProbes.axial.hu).toBe(beforeProbes.axial.hu)
+    expect(
+      container.querySelector('[data-testid="mpr-degradation-banner"]')?.textContent,
+    ).toContain("local-fullres-reslice")
+
+    await handle.recoverFromDegradation()
+    expect(handle.getState()?.telemetry.renderStrategy).toBe("shared-volume-mpr")
+
+    // 5. Tab hide pause + WebGL context loss & pinned revision recovery
+    handle.setDocumentHidden(true)
+    expect(handle.getState()?.visibilityPaused).toBe(true)
+    handle.setDocumentHidden(false)
+    expect(handle.getState()?.visibilityPaused).toBe(false)
+
+    handle.simulateContextLoss()
+    expect(handle.getState()?.stage).toBe("context-lost")
+    expect(handle.tryQuantitativeAction("measure-3d").code).toBe("CONTEXT_LOST")
+
+    const recovered = await handle.restoreContext()
+    expect(recovered?.stage).toBe("mpr-ready")
+    expect(recovered?.crosshair?.hu).toBe(77)
+    expect(handle.probePlaneLandmarks()?.axial.worldLPS).toEqual(
+      beforeProbes.axial.worldLPS,
+    )
+
+    expect(containsLocalFilesystemPath(container.textContent ?? "")).toBe(false)
+
+    handle.unmount()
+    expect(container.children.length).toBe(0)
+    container.remove()
+  })
 })
