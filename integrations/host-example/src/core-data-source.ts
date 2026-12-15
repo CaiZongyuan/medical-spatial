@@ -81,6 +81,40 @@ function decodeLittleEndianTypedArray(
 export interface CoreViewerDataSourceOptions {
   readonly initialCrosshairVoxel?: readonly [number, number, number]
   readonly enableBatchRangeHydration?: boolean
+  readonly permissions?: readonly string[]
+  readonly authSessionId?: string | null
+  readonly sliceDelayMs?: number
+  readonly ignoreAbortOnDelay?: boolean
+}
+
+function sleepWithOptionalAbort(
+  ms: number,
+  signal?: AbortSignal,
+  ignoreAbort = false,
+): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (ignoreAbort) {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const e = new Error("Aborted")
+      e.name = "AbortError"
+      reject(e)
+      return
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(t)
+      const e = new Error("Aborted")
+      e.name = "AbortError"
+      reject(e)
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 /**
@@ -201,8 +235,17 @@ export function createCoreViewerDataSource(
     return meta
   }
 
+  const sliceDelayMs = options.sliceDelayMs ?? 0
+  const ignoreAbortOnDelay = options.ignoreAbortOnDelay ?? false
+
   const dataSource: ViewerDataSource = {
     id: `core-sdk:${project.workspaceId}/${project.projectId}`,
+    projectId: project.projectId,
+    workspaceId: project.workspaceId,
+    ...(options.permissions ? { permissions: [...options.permissions] } : {}),
+    ...(options.authSessionId !== undefined
+      ? { authSessionId: options.authSessionId }
+      : {}),
 
     async getVolumeMetadata(volume, opts) {
       const meta = await loadVolumeMeta(volume, opts?.signal)
@@ -210,11 +253,14 @@ export function createCoreViewerDataSource(
     },
 
     async readAxialSlice(volume, sliceIndex, opts): Promise<ViewerAxialSliceData> {
+      if (sliceDelayMs > 0) {
+        await sleepWithOptionalAbort(sliceDelayMs, opts?.signal, ignoreAbortOnDelay)
+      }
       const res = await project.volumes.readAxialSlice(
         volume.id,
         volume.revision,
         sliceIndex,
-        { signal: opts?.signal },
+        { signal: ignoreAbortOnDelay ? undefined : opts?.signal },
       )
       return {
         sliceIndex: res.sliceIndex,
@@ -436,6 +482,16 @@ export function createCoreViewerDataSource(
 
 export interface SyntheticMprSourceOptions {
   readonly sliceDelayMs?: number
+  readonly ignoreAbortOnDelay?: boolean
+  readonly volumeRef?: ArtifactRef
+  readonly segmentationRef?: ArtifactRef
+  readonly name?: string
+  readonly projectId?: string
+  readonly workspaceId?: string
+  readonly authSessionId?: string
+  readonly permissions?: readonly string[]
+  readonly tumorHu?: number
+  readonly frameQuality?: "verified-lossless" | "incomplete-frames" | "lossy-placeholder" | "stale-mapping"
 }
 
 /**
@@ -502,56 +558,45 @@ export function createSyntheticViewerDataSource(
         if (inTumor) {
           tumor[idx] = 1
           tumorCount += 1
-          raw = 1101 // +77 HU
+          raw = (options.tumorHu ?? 77) + 1024
         }
         ct[idx] = raw
       }
     }
   }
 
-  const volumeRef: ArtifactRef = { id: "vol-synthetic-mpr", revision: 1 }
-  const segmentationRef: ArtifactRef = { id: "seg-synthetic-mpr", revision: 1 }
+  const volumeRef: ArtifactRef = options.volumeRef ?? {
+    id: "vol-synthetic-mpr",
+    revision: 1,
+  }
+  const segmentationRef: ArtifactRef = options.segmentationRef ?? {
+    id: "seg-synthetic-mpr",
+    revision: 1,
+  }
   const voxelVol = 2.0
   const delayMs = options.sliceDelayMs ?? 0
-
-  const sleepWithAbort = (ms: number, signal?: AbortSignal): Promise<void> => {
-    if (ms <= 0) return Promise.resolve()
-    return new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        const e = new Error("Aborted")
-        e.name = "AbortError"
-        reject(e)
-        return
-      }
-      const t = setTimeout(() => {
-        signal?.removeEventListener("abort", onAbort)
-        resolve()
-      }, ms)
-      const onAbort = () => {
-        clearTimeout(t)
-        const e = new Error("Aborted")
-        e.name = "AbortError"
-        reject(e)
-      }
-      signal?.addEventListener("abort", onAbort, { once: true })
-    })
-  }
+  const ignoreAbortOnDelay = options.ignoreAbortOnDelay ?? false
 
   const dataSource: ViewerDataSource = {
-    id: "synthetic-mpr-phantom",
+    id: `synthetic-mpr-phantom:${volumeRef.id}`,
+    projectId: options.projectId ?? "proj-synthetic",
+    workspaceId: options.workspaceId ?? "ws-synthetic",
+    authSessionId: options.authSessionId ?? `auth-${volumeRef.id}`,
+    permissions: options.permissions ?? ["artifact:read", "artifact:write"],
     async getVolumeMetadata() {
       return {
         volumeRef,
-        name: "Synthetic Overlapping Liver + Tumor_1 Phantom",
+        name: options.name ?? "Synthetic Overlapping Liver + Tumor_1 Phantom",
         grid,
+        ...(options.frameQuality ? { frameQuality: options.frameQuality } : {}),
         defaultRescaleSlope: 1,
         defaultRescaleIntercept: -1024,
         initialCrosshairVoxel: [28, 30, 24],
       }
     },
     async readAxialSlice(_vol, z, opts) {
-      await sleepWithAbort(delayMs, opts?.signal)
-      if (opts?.signal?.aborted) {
+      await sleepWithOptionalAbort(delayMs, opts?.signal, ignoreAbortOnDelay)
+      if (!ignoreAbortOnDelay && opts?.signal?.aborted) {
         const e = new Error("Aborted")
         e.name = "AbortError"
         throw e
@@ -630,4 +675,77 @@ export function createSyntheticViewerDataSource(
   }
 
   return { volumeRef, segmentationRef, dataSource }
+}
+
+/**
+ * 2D-image-only frame stack source (missing 3D patient affine, spacing, and FrameOfReferenceUID).
+ * Renders cleanly in 2D viewing mode while strictly disabling 3D MPR and quantitative actions.
+ */
+export function createTwoDOnlyViewerDataSource(): {
+  readonly volumeRef: ArtifactRef
+  readonly dataSource: ViewerDataSource
+} {
+  const width = 64
+  const height = 64
+  const frameCount = 8
+  const volumeRef: ArtifactRef = { id: "vol-2d-only-stack", revision: 1 }
+
+  const frames: Int16Array[] = Array.from({ length: frameCount }, (_, z) => {
+    const arr = new Int16Array(width * height)
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const dx = (x - 32) / 18
+        const dy = (y - 32) / 18
+        const inside = dx * dx + dy * dy <= 1
+        arr[y * width + x] = inside ? 1100 + z * 10 : 124
+      }
+    }
+    return arr
+  })
+
+  const dataSource: ViewerDataSource = {
+    id: "two-d-only-frame-stack",
+    projectId: "proj-2d-only",
+    workspaceId: "ws-2d-only",
+    authSessionId: "auth-2d-only",
+    permissions: ["artifact:read", "artifact:write"],
+    async getVolumeMetadata() {
+      return {
+        volumeRef,
+        name: "2D Frame Stack (No 3D Patient Geometry)",
+        geometryCapability: "2d-only",
+        grid: null,
+        twoDDescriptor: {
+          width,
+          height,
+          frameCount,
+          dtype: "int16",
+          missingGeometryFields: [
+            "voxelToWorld",
+            "pixelSpacing",
+            "dicomFrameOfReferenceUID",
+          ],
+        },
+        defaultRescaleSlope: 1,
+        defaultRescaleIntercept: -1024,
+        initialCrosshairVoxel: [32, 32, 3],
+      }
+    },
+    async readAxialSlice(_vol, z) {
+      const clamped = Math.max(0, Math.min(frameCount - 1, z))
+      return {
+        sliceIndex: clamped,
+        width,
+        height,
+        dtype: "int16",
+        rawValues: frames[clamped].slice(),
+        rescaleSlope: 1,
+        rescaleIntercept: -1024,
+        byteLength: width * height * 2,
+        httpStatus: 200,
+      }
+    },
+  }
+
+  return { volumeRef, dataSource }
 }

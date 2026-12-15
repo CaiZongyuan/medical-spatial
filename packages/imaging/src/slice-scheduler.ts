@@ -29,16 +29,41 @@ export function isAbortLikeError(err: unknown): boolean {
   return false
 }
 
+function defaultByteLengthOf(slice: unknown): number {
+  if (!slice || typeof slice !== "object") return 0
+  const s = slice as {
+    byteLength?: unknown
+    rawValues?: { byteLength?: unknown }
+  }
+  if (typeof s.byteLength === "number" && Number.isFinite(s.byteLength) && s.byteLength >= 0) {
+    return s.byteLength
+  }
+  if (
+    s.rawValues &&
+    typeof s.rawValues.byteLength === "number" &&
+    Number.isFinite(s.rawValues.byteLength)
+  ) {
+    return s.rawValues.byteLength
+  }
+  return 0
+}
+
 /**
  * Coalesces rapid slice requests, deduplicates concurrent reads for identical slice keys,
- * cancels stale superseded in-flight reads, and prioritizes the latest user target slice
- * ahead of background MPR hydration/prefetch work.
+ * cancels stale superseded in-flight reads, tracks per-slice cache byte size with LRU eviction
+ * of unpinned slices, and prioritizes the latest user target slice ahead of background work.
  */
 export class SliceFetchScheduler<TSlice> {
   private readonly cache = new Map<number, TSlice>()
+  private readonly sliceBytes = new Map<number, number>()
   private readonly inFlight = new Map<number, InFlightEntry<TSlice>>()
   private readonly lifecycleAbort = new AbortController()
+  private readonly getByteLength: (slice: TSlice) => number
   private disposed = false
+
+  private maxCacheBytes = Number.POSITIVE_INFINITY
+  private cachedSliceBytes = 0
+  private pinnedSlice: number | null = null
 
   private requestedCount = 0
   private deduplicatedCount = 0
@@ -46,24 +71,116 @@ export class SliceFetchScheduler<TSlice> {
   private completedCount = 0
   private failedCount = 0
   private cacheHitCount = 0
+  private evictedSliceCount = 0
   private targetSlice: number | null = null
   private finalDisplayedSlice: number | null = null
+
+  constructor(options?: {
+    readonly maxCacheBytes?: number
+    readonly getByteLength?: (slice: TSlice) => number
+  }) {
+    if (
+      options?.maxCacheBytes !== undefined &&
+      Number.isFinite(options.maxCacheBytes) &&
+      options.maxCacheBytes > 0
+    ) {
+      this.maxCacheBytes = options.maxCacheBytes
+    }
+    this.getByteLength = options?.getByteLength ?? defaultByteLengthOf
+  }
+
+  setByteBudget(maxCacheBytes: number): { evictedCount: number; freedBytes: number } {
+    this.maxCacheBytes =
+      Number.isFinite(maxCacheBytes) && maxCacheBytes > 0
+        ? maxCacheBytes
+        : Number.POSITIVE_INFINITY
+    return this.evictUnpinned(this.maxCacheBytes)
+  }
+
+  setPinnedSlice(sliceIndex: number | null): void {
+    this.pinnedSlice = sliceIndex
+  }
+
+  getPinnedSlice(): number | null {
+    return this.pinnedSlice
+  }
+
+  getCachedBytes(): number {
+    return this.cachedSliceBytes
+  }
+
+  getPinnedCount(): number {
+    if (this.pinnedSlice === null) return 0
+    return this.cache.has(this.pinnedSlice) ? 1 : 0
+  }
+
+  getUnpinnedCount(): number {
+    return Math.max(0, this.cache.size - this.getPinnedCount())
+  }
 
   hasCachedSlice(sliceIndex: number): boolean {
     return this.cache.has(sliceIndex)
   }
 
   getCachedSlice(sliceIndex: number): TSlice | undefined {
-    return this.cache.get(sliceIndex)
+    const val = this.cache.get(sliceIndex)
+    if (val !== undefined) {
+      // Touch LRU position
+      this.cache.delete(sliceIndex)
+      this.cache.set(sliceIndex, val)
+    }
+    return val
   }
 
   seedCachedSlice(sliceIndex: number, slice: TSlice): void {
     if (this.disposed) return
+    this.putCachedSlice(sliceIndex, slice)
+  }
+
+  private putCachedSlice(sliceIndex: number, slice: TSlice): void {
+    const prevBytes = this.sliceBytes.get(sliceIndex) ?? 0
+    const nextBytes = Math.max(0, this.getByteLength(slice))
+    if (this.cache.has(sliceIndex)) {
+      this.cache.delete(sliceIndex)
+    }
     this.cache.set(sliceIndex, slice)
+    this.sliceBytes.set(sliceIndex, nextBytes)
+    this.cachedSliceBytes = Math.max(0, this.cachedSliceBytes - prevBytes + nextBytes)
+
+    if (this.cachedSliceBytes > this.maxCacheBytes) {
+      this.evictUnpinned(this.maxCacheBytes)
+    }
+  }
+
+  /**
+   * Evict oldest unpinned cached slices until `cachedSliceBytes <= targetMaxBytes`.
+   * The currently pinned / displayed slice is NEVER evicted.
+   */
+  evictUnpinned(targetMaxBytes = 0): {
+    readonly evictedCount: number
+    readonly freedBytes: number
+  } {
+    let evictedCount = 0
+    let freedBytes = 0
+    const protectedSlice = this.pinnedSlice ?? this.finalDisplayedSlice ?? this.targetSlice
+
+    for (const sliceIndex of [...this.cache.keys()]) {
+      if (this.cachedSliceBytes <= targetMaxBytes) break
+      if (protectedSlice !== null && sliceIndex === protectedSlice) continue
+      const bytes = this.sliceBytes.get(sliceIndex) ?? 0
+      this.cache.delete(sliceIndex)
+      this.sliceBytes.delete(sliceIndex)
+      this.cachedSliceBytes = Math.max(0, this.cachedSliceBytes - bytes)
+      this.evictedSliceCount += 1
+      evictedCount += 1
+      freedBytes += bytes
+    }
+    return { evictedCount, freedBytes }
   }
 
   markDisplayed(sliceIndex: number): void {
     this.finalDisplayedSlice = sliceIndex
+    this.pinnedSlice = sliceIndex
   }
 
   /**
@@ -73,6 +190,7 @@ export class SliceFetchScheduler<TSlice> {
   cancelSupersededUserRequests(targetSliceIndex: number): void {
     this.targetSlice = targetSliceIndex
     this.finalDisplayedSlice = targetSliceIndex
+    this.pinnedSlice = targetSliceIndex
     for (const [idx, entry] of this.inFlight.entries()) {
       if (idx === targetSliceIndex || entry.priority !== "user") continue
       if (!entry.controller.signal.aborted) {
@@ -82,6 +200,25 @@ export class SliceFetchScheduler<TSlice> {
       }
       this.inFlight.delete(idx)
     }
+  }
+
+  /**
+   * Cancel only lower-priority background prefetch/hydration reads (e.g. under memory pressure
+   * or when the browser tab becomes hidden), keeping active user target reads intact.
+   */
+  cancelBackgroundRequests(): number {
+    let cancelled = 0
+    for (const [idx, entry] of this.inFlight.entries()) {
+      if (entry.priority !== "background") continue
+      if (!entry.controller.signal.aborted) {
+        entry.abortedByScheduler = true
+        this.abortedCount += 1
+        cancelled += 1
+        entry.controller.abort()
+      }
+      this.inFlight.delete(idx)
+    }
+    return cancelled
   }
 
   getTargetSlice(): number | null {
@@ -114,11 +251,12 @@ export class SliceFetchScheduler<TSlice> {
 
     this.requestedCount += 1
     this.targetSlice = sliceIndex
+    this.pinnedSlice = sliceIndex
 
     // Cancel stale user reads and background reads for OTHER slices immediately
     this.abortStaleInFlightExcept(sliceIndex)
 
-    const cached = this.cache.get(sliceIndex)
+    const cached = this.getCachedSlice(sliceIndex)
     if (cached !== undefined) {
       this.cacheHitCount += 1
       return Promise.resolve(cached)
@@ -152,7 +290,7 @@ export class SliceFetchScheduler<TSlice> {
 
     this.requestedCount += 1
 
-    const cached = this.cache.get(sliceIndex)
+    const cached = this.getCachedSlice(sliceIndex)
     if (cached !== undefined) {
       this.cacheHitCount += 1
       return Promise.resolve(cached)
@@ -230,7 +368,7 @@ export class SliceFetchScheduler<TSlice> {
             rejectOuter(createAbortError(`Slice ${sliceIndex} aborted`))
             return
           }
-          this.cache.set(sliceIndex, result)
+          this.putCachedSlice(sliceIndex, result)
           this.completedCount += 1
           resolveOuter(result)
         },
@@ -318,6 +456,9 @@ export class SliceFetchScheduler<TSlice> {
     this.cancelAll()
     if (options?.clearCache !== false) {
       this.cache.clear()
+      this.sliceBytes.clear()
+      this.cachedSliceBytes = 0
+      this.pinnedSlice = null
     }
     this.requestedCount = 0
     this.deduplicatedCount = 0
@@ -325,6 +466,7 @@ export class SliceFetchScheduler<TSlice> {
     this.completedCount = 0
     this.failedCount = 0
     this.cacheHitCount = 0
+    this.evictedSliceCount = 0
     this.targetSlice = null
     this.finalDisplayedSlice = null
   }
@@ -339,6 +481,8 @@ export class SliceFetchScheduler<TSlice> {
       cacheHitCount: this.cacheHitCount,
       inFlightCount: this.inFlight.size,
       cachedSliceCount: this.cache.size,
+      cachedSliceBytes: this.cachedSliceBytes,
+      evictedSliceCount: this.evictedSliceCount,
       targetSlice: this.targetSlice,
       finalDisplayedSlice: this.finalDisplayedSlice,
     }
@@ -350,5 +494,8 @@ export class SliceFetchScheduler<TSlice> {
     this.cancelAll()
     this.lifecycleAbort.abort()
     this.cache.clear()
+    this.sliceBytes.clear()
+    this.cachedSliceBytes = 0
+    this.pinnedSlice = null
   }
 }

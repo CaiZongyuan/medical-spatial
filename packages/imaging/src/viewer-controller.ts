@@ -16,6 +16,10 @@ import {
   voxelToWorldLPS,
   worldLPSToVoxel,
 } from "@medical-spatial/spatial"
+import {
+  ResourceBudgetManager,
+  type ResourceUsageInput,
+} from "./resource-budget.js"
 import { SliceFetchScheduler, isAbortLikeError } from "./slice-scheduler.js"
 import {
   DEFAULT_WINDOW_LEVEL_PRESETS,
@@ -25,19 +29,31 @@ import {
   type WebGL2DriverLimits,
 } from "./types.js"
 import type {
+  CapabilityBlockReasonCode,
   FirstFrameEvent,
+  FrameQuality,
+  GeometryCapability,
+  IsolatedLateEvent,
+  IsolatedLateEventKind,
   MountViewerOptions,
   MprReadyEvent,
   OpenVolumeOptions,
   PlaneLandmarkProbe,
   PlaneSliceStatus,
+  QuantitativeActionKind,
+  QuantitativeActionResult,
+  ResourceBudgetLimits,
+  ResourceBudgetSnapshot,
+  StudyEventAttribution,
   ViewerAxialSliceData,
+  ViewerCapabilities,
   ViewerCrosshairState,
   ViewerDataSource,
   ViewerErrorEvent,
   ViewerLayout,
   ViewerLifecycleStage,
   ViewerMaskVolumeData,
+  ViewerProgressEvent,
   ViewerSegmentDescriptor,
   ViewerSegmentState,
   ViewerState,
@@ -60,12 +76,67 @@ const DEFAULT_ORIENTATION_LABELS: Record<MprPlane, PlaneOrientationLabels> = {
   sagittal: { top: "S", bottom: "I", left: "A", right: "P" },
 }
 
+const TWO_D_ORIENTATION_LABELS: PlaneOrientationLabels = {
+  top: "2D-T",
+  bottom: "2D-B",
+  left: "2D-L",
+  right: "2D-R",
+}
+
 const MIN_ZOOM = 0.25
 const MAX_ZOOM = 16
 const BATCH_SLICE_CHUNK_SIZE = 16
 const MAX_CONCURRENT_SLICE_FETCHES = 4
+const MAX_ISOLATED_LATE_EVENT_HISTORY = 50
 
 type TypedVolumeArray = Int16Array | Uint16Array | Uint8Array | Float32Array
+
+export class ViewerCapabilityError extends Error {
+  readonly code: CapabilityBlockReasonCode
+  readonly action: QuantitativeActionKind
+
+  constructor(
+    code: CapabilityBlockReasonCode,
+    action: QuantitativeActionKind,
+    message: string,
+  ) {
+    super(message)
+    this.name = "ViewerCapabilityError"
+    this.code = code
+    this.action = action
+  }
+}
+
+interface StudySessionContext {
+  readonly studySessionId: string
+  readonly openGeneration: number
+  readonly volume: ArtifactRef
+  readonly volumeRefKey: string
+  readonly projectId: string | null
+  readonly workspaceId: string | null
+  readonly authSessionId: string | null
+  readonly permissions: readonly string[]
+  readonly dataSource: ViewerDataSource
+}
+
+interface PinnedRecoverySnapshot {
+  readonly session: StudySessionContext
+  readonly segmentationRef: ArtifactRef | null
+  readonly crosshairVoxel: [number, number, number] | null
+  readonly windowWidth: number
+  readonly windowLevel: number
+  readonly windowPresetId: string
+  readonly layout: ViewerLayout
+  readonly geometryCapability: GeometryCapability
+  readonly wasMprReady: boolean
+  readonly segmentOverrides: ReadonlyArray<{
+    readonly segmentId: string
+    readonly visible: boolean
+    readonly opacity: number
+    readonly colorRgb: [number, number, number]
+  }>
+  readonly selectedSegmentId: string | null
+}
 
 interface InternalSegment {
   readonly segmentId: string
@@ -80,6 +151,7 @@ interface InternalSegment {
   readonly bboxIjk:
     | readonly [number, number, number, number, number, number]
     | null
+  readonly previewMeshBytes: number | null
   volumeMask: ViewerMaskVolumeData | null
   readonly axialSliceMasks: Map<number, Uint8Array>
 }
@@ -205,6 +277,32 @@ function createAbortError(message = "Operation aborted"): Error {
   return err
 }
 
+function formatVolumeRefKey(ref: ArtifactRef | null): string | null {
+  return ref ? `${ref.id}@${ref.revision}` : null
+}
+
+function hasEditPermission(permissions: readonly string[]): boolean {
+  if (permissions.length === 0) return true
+  return permissions.some((p) => {
+    const lower = p.toLowerCase()
+    return (
+      lower === "*" ||
+      lower.includes("write") ||
+      lower.includes("edit") ||
+      lower.includes("annotate")
+    )
+  })
+}
+
+function estimateSegmentPreviewMeshBytes(seg: InternalSegment): number {
+  if (!seg.visible || seg.voxelCount <= 0) return 0
+  if (seg.previewMeshBytes !== null && seg.previewMeshBytes >= 0) {
+    return seg.previewMeshBytes
+  }
+  // Surface area scales ~ V^(2/3); approximate vertices + normals + indices (~144 B per surface patch)
+  return Math.max(65_536, Math.round(Math.pow(seg.voxelCount, 2 / 3) * 144))
+}
+
 function validateAxialSlice(
   slice: ViewerAxialSliceData | null | undefined,
   expectedZ: number,
@@ -295,7 +393,7 @@ function computeOrientationLabelsFromGrid(
 
 function sampleSegmentAtVoxel(
   seg: InternalSegment,
-  grid: RegularGrid,
+  nx: number,
   x: number,
   y: number,
   z: number,
@@ -318,7 +416,6 @@ function sampleSegmentAtVoxel(
   }
   const axialSlice = seg.axialSliceMasks.get(z)
   if (!axialSlice) return false
-  const nx = grid.dimensionsXYZ[0]
   return axialSlice[x + nx * y] > 0
 }
 
@@ -338,32 +435,47 @@ function computeChecksumForArray(arr: ArrayLike<number>): number {
   return hash >>> 0
 }
 
+function frameQualityLabel(quality: FrameQuality): string {
+  switch (quality) {
+    case "verified-lossless":
+      return "VERIFIED LOSSLESS"
+    case "incomplete-frames":
+      return "INCOMPLETE FRAMES — QUANTITATIVE DISABLED"
+    case "lossy-placeholder":
+      return "LOSSY PLACEHOLDER — QUANTITATIVE DISABLED"
+    case "stale-mapping":
+      return "STALE MAPPING — QUANTITATIVE DISABLED"
+  }
+}
+
 /**
  * Pure-vanilla, zero-React embeddable medical image viewer controller.
  *
- * Lifecycle:
- *   1. Stage 1 (Reliable First Frame): Fetches ONLY the requested initial axial slice through
- *      the host-injected `ViewerDataSource`, validates geometry/bytes/pixels, paints real pixels
- *      on screen, marks `interactive = true`, and fires `onFirstFrame` strictly ONCE.
- *   2. Stage 2 (Progressive Shared-Volume 3-Plane MPR): Hydrates the single shared volume
- *      (reusing already-fetched slices without duplication), opens linked Axial/Coronal/Sagittal
- *      views on that exact same Cornerstone3D volume (`cornerstoneCachedVolumeCount === 1`), and
- *      fires `onMprReady` with independent `mprReadyMs` timing.
+ * MS-17 + MS-18 capabilities:
+ *   - Stage 1 (Reliable First Frame) -> Stage 2 (Shared-Volume 3-Plane MPR)
+ *   - Strict Study A -> B switching isolation (tagged events, immediate abort, zero cross-study leaks)
+ *   - 2D-only geometry detection & explicit frame quality gating (`MISSING_3D_GEOMETRY` / `FRAME_QUALITY_BLOCKED`)
+ *   - Explicit CPU/VRAM budget watermark 4-step staged degradation (`ResourceBudgetManager`) with
+ *     exact LPS + HU parity in `local-fullres-reslice` fallback mode
+ *   - Tab visibility pause, last-view complete cleanup, and WebGL context-loss recovery from pinned revision
  */
 export class ViewerController {
   private readonly instanceId: number
   private readonly renderingEngineId: string
   private readonly container: HTMLElement
-  private readonly dataSource: ViewerDataSource
+  private defaultDataSource: ViewerDataSource | null
   private readonly hostSignal?: AbortSignal
   private readonly autoHydrateMpr: boolean
   private readonly prefetchRadius: number
   private readonly onFirstFrameCb?: (event: FirstFrameEvent) => void
   private readonly onMprReadyCb?: (event: MprReadyEvent) => void
+  private readonly onProgressCb?: (event: ViewerProgressEvent) => void
   private readonly onErrorCb?: (error: ViewerErrorEvent) => void
+  private readonly onIsolatedLateEventCb?: (event: IsolatedLateEvent) => void
 
   private readonly lifecycleAbort = new AbortController()
-  private readonly scheduler = new SliceFetchScheduler<ViewerAxialSliceData>()
+  private readonly scheduler: SliceFetchScheduler<ViewerAxialSliceData>
+  private readonly budgetManager: ResourceBudgetManager
   private readonly listeners = new Set<(state: ViewerState) => void>()
   private readonly driverLimits: WebGL2DriverLimits
   private readonly rootEl: HTMLDivElement
@@ -372,6 +484,8 @@ export class ViewerController {
   private renderingEngine: RenderingEngine | null = null
   private activeVolumeId: string | null = null
   private activeVolumeImageIds: string[] = []
+  private webglContextAbort: AbortController | null = null
+  private attachedWebglCanvases: HTMLCanvasElement[] = []
   private renderMode: "cornerstone-webgl2" | "canvas2d-fallback" | "empty" =
     "empty"
 
@@ -379,10 +493,28 @@ export class ViewerController {
   private layout: ViewerLayout
   private interactive = false
   private disposed = false
+  private visibilityPaused = false
+  private renderDirtyWhileHidden = false
+  private contextLost = false
+  private contextLossCount = 0
+  private contextRecoveryCount = 0
+  private documentVisibilityListenerAttached = false
+  private hostAbortListenerAttached = false
 
   private openGeneration = 0
+  private activeSession: StudySessionContext | null = null
   private activeOpenAbort: AbortController | null = null
   private sliceJumpSequence = 0
+  private isolatedLateEventCount = 0
+  private isolatedLateEvents: IsolatedLateEvent[] = []
+  private pinnedRecoveryTarget: PinnedRecoverySnapshot | null = null
+
+  private geometryCapability: GeometryCapability | null = null
+  private missingGeometryFields: string[] = []
+  private frameQuality: FrameQuality = "verified-lossless"
+  private frameQualityReason: string | null = null
+  private missingSliceIndices = new Set<number>()
+  private explicitPreviewMeshBytes: number | null = null
 
   private volumeRef: ArtifactRef | null = null
   private volumeName: string | null = null
@@ -390,6 +522,8 @@ export class ViewerController {
   private segmentationApprovedHead: ArtifactRef | null = null
   private segmentationReferenceLabel: string | null = null
   private grid: RegularGrid | null = null
+  private dimensionsXYZ: [number, number, number] | null = null
+  private volumeDtype: RegularGrid["dtype"] = "int16"
   private sharedVolumeData: TypedVolumeArray | null = null
   private hydratedSlices: Uint8Array | null = null
   private hydratedSliceCount = 0
@@ -431,14 +565,20 @@ export class ViewerController {
   }
 
   private readonly onHostAbort = () => {
+    this.hostAbortListenerAttached = false
     this.dispose()
+  }
+
+  private readonly onDocumentVisibilityChange = () => {
+    if (this.disposed || typeof document === "undefined") return
+    this.setDocumentHidden(document.visibilityState === "hidden")
   }
 
   constructor(options: MountViewerOptions) {
     this.instanceId = nextViewerInstanceId++
     this.renderingEngineId = `ms-viewer-engine-${this.instanceId}`
     this.container = options.container
-    this.dataSource = options.dataSource
+    this.defaultDataSource = options.dataSource
     this.hostSignal = options.signal
     this.layout = options.layout ?? "mpr-3plane"
     this.autoHydrateMpr = options.autoHydrateMpr ?? true
@@ -447,11 +587,17 @@ export class ViewerController {
     this.windowLevel = options.windowLevel ?? 40
     this.onFirstFrameCb = options.onFirstFrame
     this.onMprReadyCb = options.onMprReady
+    this.onProgressCb = options.onProgress
     this.onErrorCb = options.onError
+    this.onIsolatedLateEventCb = options.onIsolatedLateEvent
     if (options.onStateChange) {
       this.listeners.add(options.onStateChange)
     }
 
+    this.budgetManager = new ResourceBudgetManager(options.budgetLimits)
+    this.scheduler = new SliceFetchScheduler<ViewerAxialSliceData>({
+      maxCacheBytes: this.budgetManager.getLimits().imageCacheBudgetBytes,
+    })
     this.driverLimits = probeWebGL2DriverLimits()
 
     this.rootEl = document.createElement("div")
@@ -483,14 +629,174 @@ export class ViewerController {
     if (this.hostSignal?.aborted) {
       this.disposed = true
       this.stage = "disposed"
+      this.defaultDataSource = null
       this.lifecycleAbort.abort()
+      for (const binding of this.planeBindings.values()) {
+        binding.listenerAbort.abort()
+      }
       this.scheduler.dispose()
+      this.budgetManager.resetForRelease()
       this.container.replaceChildren()
       return
     }
 
     this.container.replaceChildren(this.rootEl)
-    this.hostSignal?.addEventListener("abort", this.onHostAbort, { once: true })
+    if (this.hostSignal) {
+      this.hostSignal.addEventListener("abort", this.onHostAbort, { once: true })
+      this.hostAbortListenerAttached = true
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener(
+        "visibilitychange",
+        this.onDocumentVisibilityChange,
+        { signal: this.lifecycleAbort.signal },
+      )
+      this.documentVisibilityListenerAttached = true
+      if (document.visibilityState === "hidden") {
+        this.visibilityPaused = true
+      }
+    }
+  }
+
+  private getCurrentAttribution(): StudyEventAttribution {
+    if (this.activeSession) {
+      return {
+        studySessionId: this.activeSession.studySessionId,
+        openGeneration: this.activeSession.openGeneration,
+        volume: { ...this.activeSession.volume },
+        volumeRefKey: this.activeSession.volumeRefKey,
+        projectId: this.activeSession.projectId,
+        workspaceId: this.activeSession.workspaceId,
+        permissions: [...this.activeSession.permissions],
+      }
+    }
+    return {
+      studySessionId: `study-session-${this.instanceId}-${this.openGeneration}`,
+      openGeneration: this.openGeneration,
+      volume: this.volumeRef ? { ...this.volumeRef } : null,
+      volumeRefKey: formatVolumeRefKey(this.volumeRef),
+      projectId: null,
+      workspaceId: null,
+      permissions: [],
+    }
+  }
+
+  private attributionForSession(
+    session: StudySessionContext,
+  ): StudyEventAttribution {
+    return {
+      studySessionId: session.studySessionId,
+      openGeneration: session.openGeneration,
+      volume: { ...session.volume },
+      volumeRefKey: session.volumeRefKey,
+      projectId: session.projectId,
+      workspaceId: session.workspaceId,
+      permissions: [...session.permissions],
+    }
+  }
+
+  private recordIsolatedLateEvent(
+    kind: IsolatedLateEventKind,
+    originSession: StudySessionContext,
+    detail: string,
+  ): void {
+    const event: IsolatedLateEvent = {
+      ...this.attributionForSession(originSession),
+      kind,
+      activeStudySessionId: this.activeSession?.studySessionId ?? null,
+      activeOpenGeneration: this.openGeneration,
+      detail,
+      timestampMs: roundMs(nowMs()),
+    }
+    this.isolatedLateEventCount += 1
+    this.isolatedLateEvents.push(event)
+    if (this.isolatedLateEvents.length > MAX_ISOLATED_LATE_EVENT_HISTORY) {
+      this.isolatedLateEvents.shift()
+    }
+    this.onIsolatedLateEventCb?.(event)
+    if (!this.disposed) {
+      this.emit()
+    }
+  }
+
+  private trackSessionCall<T>(
+    session: StudySessionContext,
+    kind: IsolatedLateEventKind,
+    detail: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    let promise: Promise<T>
+    try {
+      promise = fn()
+    } catch (err) {
+      if (
+        !this.disposed &&
+        session.openGeneration !== this.openGeneration &&
+        !isAbortLikeError(err)
+      ) {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.recordIsolatedLateEvent(
+          "error",
+          session,
+          `${detail} (late error isolated: ${msg})`,
+        )
+      }
+      throw err
+    }
+    promise.then(
+      () => {
+        if (!this.disposed && session.openGeneration !== this.openGeneration) {
+          this.recordIsolatedLateEvent(
+            kind,
+            session,
+            `${detail} (late resolved after switch to gen=${this.openGeneration})`,
+          )
+        }
+      },
+      (err) => {
+        if (
+          !this.disposed &&
+          session.openGeneration !== this.openGeneration &&
+          !isAbortLikeError(err)
+        ) {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.recordIsolatedLateEvent(
+            "error",
+            session,
+            `${detail} (late error isolated: ${msg})`,
+          )
+        }
+      },
+    )
+    return promise
+  }
+
+  private emitProgress(
+    session: StudySessionContext,
+    loadedSlices: number,
+    totalSlices: number,
+  ): void {
+    if (this.disposed) return
+    if (session.openGeneration !== this.openGeneration) {
+      this.recordIsolatedLateEvent(
+        "progress",
+        session,
+        `late progress ${loadedSlices}/${totalSlices}`,
+      )
+      return
+    }
+    const percent =
+      totalSlices > 0
+        ? Math.min(100, Math.round((loadedSlices / totalSlices) * 1000) / 10)
+        : 0
+    const ev: ViewerProgressEvent = {
+      ...this.attributionForSession(session),
+      stage: this.stage,
+      loadedSlices,
+      totalSlices,
+      percent,
+    }
+    this.onProgressCb?.(ev)
   }
 
   private createPlaneBinding(
@@ -566,7 +872,9 @@ export class ViewerController {
     binding.hostEl.addEventListener(
       "pointerdown",
       (ev) => {
-        if (this.disposed || !this.grid || !this.interactive) return
+        if (this.disposed || !this.dimensionsXYZ || !this.interactive || this.contextLost) {
+          return
+        }
         if (!this.isPlaneActive(binding.plane)) return
 
         if (ev.button === 1 || (ev.button === 0 && ev.shiftKey)) {
@@ -588,9 +896,16 @@ export class ViewerController {
         const rect = binding.hostEl.getBoundingClientRect()
         const cx = ev.clientX - rect.left
         const cy = ev.clientY - rect.top
-        const world = this.canvasPointToWorldLPS(binding, cx, cy)
-        if (world) {
-          this.setCrosshair(world)
+        if (this.grid) {
+          const world = this.canvasPointToWorldLPS(binding, cx, cy)
+          if (world) {
+            this.setCrosshair(world)
+          }
+        } else {
+          const voxel = this.canvasPointTo2DVoxel(binding, cx, cy)
+          if (voxel) {
+            this.setCrosshairVoxel(voxel)
+          }
         }
       },
       opts,
@@ -624,7 +939,9 @@ export class ViewerController {
     binding.hostEl.addEventListener(
       "wheel",
       (ev) => {
-        if (this.disposed || !this.grid || !this.interactive) return
+        if (this.disposed || !this.dimensionsXYZ || !this.interactive || this.contextLost) {
+          return
+        }
         if (!this.isPlaneActive(binding.plane)) return
         ev.preventDefault()
         if (ev.ctrlKey) {
@@ -639,6 +956,24 @@ export class ViewerController {
       },
       { ...opts, passive: false },
     )
+  }
+
+  private canvasPointTo2DVoxel(
+    binding: PlaneBinding,
+    cx: number,
+    cy: number,
+  ): [number, number, number] | null {
+    if (!this.dimensionsXYZ || !this.crosshairVoxel) return null
+    const rect = binding.hostEl.getBoundingClientRect()
+    const w = rect.width || binding.stageCanvas.width || 256
+    const h = rect.height || binding.stageCanvas.height || 256
+    const [nx, ny] = this.dimensionsXYZ
+    const [, , vz] = this.crosshairVoxel
+    const normX = ((cx - w / 2 - binding.pan[0]) / binding.zoom + w / 2) / w
+    const normY = ((cy - h / 2 - binding.pan[1]) / binding.zoom + h / 2) / h
+    const u = clampInt(normX * nx - 0.5, 0, nx - 1)
+    const v = clampInt(normY * ny - 0.5, 0, ny - 1)
+    return [u, v, vz]
   }
 
   private canvasPointToWorldLPS(
@@ -665,7 +1000,6 @@ export class ViewerController {
     const sliceW = binding.plane === "sagittal" ? ny : nx
     const sliceH = binding.plane === "axial" ? ny : nz
 
-    // Invert zoom & pan around viewport center
     const normX = ((cx - w / 2 - binding.pan[0]) / binding.zoom + w / 2) / w
     const normY = ((cy - h / 2 - binding.pan[1]) / binding.zoom + h / 2) / h
     const u = clampInt(normX * sliceW - 0.5, 0, sliceW - 1)
@@ -683,8 +1017,11 @@ export class ViewerController {
   }
 
   private isPlaneActive(plane: MprPlane): boolean {
-    if (!this.grid || !this.crosshairVoxel) return false
+    if (this.disposed || this.contextLost || !this.dimensionsXYZ || !this.crosshairVoxel) {
+      return false
+    }
     if (plane === "axial") return this.interactive
+    if (this.geometryCapability === "2d-only") return false
     return this.stage === "mpr-ready"
   }
 
@@ -719,9 +1056,11 @@ export class ViewerController {
 
     if (
       this.stage === "mpr-ready" &&
+      !this.contextLost &&
       this.grid &&
       this.sharedVolumeData &&
-      this.driverLimits.webgl2Available
+      this.driverLimits.webgl2Available &&
+      this.budgetManager.getRenderStrategy() === "shared-volume-mpr"
     ) {
       await this.setupCornerstoneSharedVolume(
         this.grid,
@@ -739,6 +1078,7 @@ export class ViewerController {
     this.layout = layout
     this.applyLayoutToDom()
     this.resize()
+    this.capturePinnedRecoverySnapshot()
     this.emit()
   }
 
@@ -756,8 +1096,16 @@ export class ViewerController {
     }
   }
 
-  private emitError(code: string, message: string): void {
+  private emitError(
+    code: string,
+    message: string,
+    session?: StudySessionContext,
+  ): void {
+    const attr = session
+      ? this.attributionForSession(session)
+      : this.getCurrentAttribution()
     const errEvent: ViewerErrorEvent = {
+      ...attr,
       code,
       message,
       stage: this.stage,
@@ -768,12 +1116,645 @@ export class ViewerController {
     this.emit()
   }
 
+  // --- Frame Quality & Quantitative Capability Gating ---
+
+  computeCapabilities(): ViewerCapabilities {
+    if (this.disposed) {
+      return {
+        canView2D: false,
+        canViewMpr3D: false,
+        canEdit: false,
+        canMeasure3D: false,
+        canObserveQuantitative: false,
+        blockReasonCode: "VIEWER_NOT_READY",
+        blockReasonMessage: "Viewer has been disposed.",
+        reasons: ["VIEWER_NOT_READY"],
+      }
+    }
+
+    if (this.contextLost) {
+      return {
+        canView2D: false,
+        canViewMpr3D: false,
+        canEdit: false,
+        canMeasure3D: false,
+        canObserveQuantitative: false,
+        blockReasonCode: "CONTEXT_LOST",
+        blockReasonMessage:
+          "WebGL GPU context lost — waiting to recover from pinned revision.",
+        reasons: ["CONTEXT_LOST"],
+      }
+    }
+
+    if (!this.interactive) {
+      return {
+        canView2D: false,
+        canViewMpr3D: false,
+        canEdit: false,
+        canMeasure3D: false,
+        canObserveQuantitative: false,
+        blockReasonCode: "VIEWER_NOT_READY",
+        blockReasonMessage: "Viewer is not interactive yet.",
+        reasons: ["VIEWER_NOT_READY"],
+      }
+    }
+
+    const reasons: string[] = []
+    if (this.geometryCapability === "2d-only") {
+      reasons.push("MISSING_3D_GEOMETRY")
+    }
+    if (this.frameQuality !== "verified-lossless") {
+      reasons.push("FRAME_QUALITY_BLOCKED", `FRAME_QUALITY:${this.frameQuality}`)
+    }
+
+    if (this.geometryCapability === "2d-only") {
+      return {
+        canView2D: true,
+        canViewMpr3D: false,
+        canEdit: false,
+        canMeasure3D: false,
+        canObserveQuantitative: false,
+        blockReasonCode: "MISSING_3D_GEOMETRY",
+        blockReasonMessage:
+          "2D Only — 3D Quantitative Disabled (missing 3D patient affine/spacing/FrameOfReferenceUID).",
+        reasons,
+      }
+    }
+
+    if (this.frameQuality !== "verified-lossless") {
+      return {
+        canView2D: true,
+        canViewMpr3D: this.stage === "mpr-ready",
+        canEdit: false,
+        canMeasure3D: false,
+        canObserveQuantitative: false,
+        blockReasonCode: "FRAME_QUALITY_BLOCKED",
+        blockReasonMessage:
+          this.frameQualityReason ??
+          `Quantitative edit, observation, and 3D measurement disabled due to frame quality "${this.frameQuality}".`,
+        reasons,
+      }
+    }
+
+    const activePerms = this.activeSession?.permissions ?? []
+    const canEditByPerm = hasEditPermission(activePerms)
+    if (!canEditByPerm) {
+      reasons.push("PERMISSION_DENIED:edit")
+    }
+
+    return {
+      canView2D: true,
+      canViewMpr3D: true,
+      canEdit: canEditByPerm,
+      canMeasure3D: true,
+      canObserveQuantitative: true,
+      blockReasonCode: null,
+      blockReasonMessage: null,
+      reasons,
+    }
+  }
+
+  assertQuantitativeActionAllowed(action: QuantitativeActionKind): void {
+    const caps = this.computeCapabilities()
+    if (action === "edit" && caps.canEdit) return
+    if (action === "measure-3d" && caps.canMeasure3D) return
+    if (action === "observe-quantitative" && caps.canObserveQuantitative) return
+
+    if (action === "edit" && caps.blockReasonCode === null && !caps.canEdit) {
+      throw new ViewerCapabilityError(
+        "PERMISSION_DENIED",
+        action,
+        "Active study permissions are read-only; edit operation denied.",
+      )
+    }
+    const code: CapabilityBlockReasonCode =
+      caps.blockReasonCode ?? "VIEWER_NOT_READY"
+    const message =
+      caps.blockReasonMessage ??
+      `Quantitative action "${action}" blocked (${code}).`
+    throw new ViewerCapabilityError(code, action, message)
+  }
+
+  tryQuantitativeAction<T>(
+    action: QuantitativeActionKind,
+    fn: () => T,
+  ): QuantitativeActionResult<T> {
+    try {
+      this.assertQuantitativeActionAllowed(action)
+      return { ok: true, value: fn() }
+    } catch (err) {
+      if (err instanceof ViewerCapabilityError) {
+        return {
+          ok: false,
+          code: err.code,
+          message: err.message,
+        }
+      }
+      throw err
+    }
+  }
+
+  setFrameQuality(quality: FrameQuality, reason?: string | null): void {
+    if (this.disposed) return
+    this.frameQuality = quality
+    this.frameQualityReason =
+      quality === "verified-lossless"
+        ? null
+        : (reason ??
+          `Frame quality degraded to "${quality}" — quantitative edit, observation, and 3D measurement disabled.`)
+    this.renderOverlays()
+    this.emit()
+  }
+
+  invalidateSpatialMapping(
+    reason = "Viewport spatial mapping invalidated — re-validation required before quantitative operations.",
+  ): void {
+    this.setFrameQuality("stale-mapping", reason)
+  }
+
+  revalidateSpatialMapping(): void {
+    if (this.disposed) return
+    if (this.missingSliceIndices.size > 0) {
+      this.setFrameQuality(
+        "incomplete-frames",
+        `Incomplete series (${this.missingSliceIndices.size} missing slice(s)).`,
+      )
+      return
+    }
+    this.setFrameQuality("verified-lossless", null)
+  }
+
+  // --- Resource Budget Watermarks & 4-Step Staged Degradation ---
+
+  setPreviewMeshBytes(bytes: number | null): void {
+    if (this.disposed) return
+    this.explicitPreviewMeshBytes =
+      bytes !== null && Number.isFinite(bytes) && bytes >= 0
+        ? Math.floor(bytes)
+        : null
+    this.evaluateResourceBudget()
+    this.emit()
+  }
+
+  private estimatePreviewMeshBaseBytes(): number {
+    if (this.disposed) return 0
+    if (this.explicitPreviewMeshBytes !== null) {
+      return this.explicitPreviewMeshBytes
+    }
+    let total = 0
+    for (const seg of this.segments) {
+      total += estimateSegmentPreviewMeshBytes(seg)
+    }
+    return total
+  }
+
+  private computeMaskBufferBytes(): number {
+    if (this.disposed) return 0
+    let maskBufferBytes = 0
+    for (const seg of this.segments) {
+      if (seg.volumeMask) {
+        maskBufferBytes += seg.volumeMask.maskData.byteLength
+      }
+      for (const sl of seg.axialSliceMasks.values()) {
+        maskBufferBytes += sl.byteLength
+      }
+    }
+    return maskBufferBytes
+  }
+
+  private computeStagingArrayBytes(): number {
+    if (this.disposed) return 0
+    let bytes = 0
+    for (const plane of MPR_PLANES) {
+      const rendered = this.lastRenderedStageRgba[plane]
+      if (rendered) bytes += rendered.rgba.byteLength
+    }
+    return bytes
+  }
+
+  private measureResourceUsage(): ResourceUsageInput {
+    if (this.disposed) {
+      return {
+        imageCacheBytes: 0,
+        extraArrayBytes: 0,
+        gpu3DVolumeTextureBytes: 0,
+        gpu2DSliceTextureBytes: 0,
+        previewMeshBaseBytes: 0,
+        pinnedResourceCount: 0,
+        unpinnedResourceCount: 0,
+        webgl2Available: false,
+        exceedsMax3DTextureDim: false,
+        visibilityPaused: false,
+        forceLocalReslice: false,
+      }
+    }
+
+    const imageCacheBytes = this.scheduler.getCachedBytes()
+    const sharedVolumeBytes = this.sharedVolumeData?.byteLength ?? 0
+    const maskBufferBytes = this.computeMaskBufferBytes()
+    const stagingArrayBytes = this.computeStagingArrayBytes()
+    const extraArrayBytes = sharedVolumeBytes + maskBufferBytes + stagingArrayBytes
+
+    const dims = this.dimensionsXYZ
+    const nx = dims?.[0] ?? 0
+    const ny = dims?.[1] ?? 0
+    const nz = dims?.[2] ?? 0
+    const bpv = bytesPerVoxelForDtype(this.volumeDtype)
+    const texBpv = this.driverLimits.bytesPerVoxelEstimate
+
+    const overlay2DBytes =
+      dims && this.interactive
+        ? MPR_PLANES.reduce((acc, p) => {
+            const b = this.planeBindings.get(p)
+            if (!b || !this.isPlaneActive(p)) return acc
+            return acc + b.overlayCanvas.width * b.overlayCanvas.height * 4
+          }, 0)
+        : 0
+
+    const gpu3DVolumeTextureBytes =
+      this.grid && this.sharedVolumeData && this.geometryCapability === "3d-regular-grid"
+        ? nx * ny * nz * texBpv + overlay2DBytes
+        : 0
+
+    const gpu2DSliceTextureBytes =
+      dims && this.interactive ? nx * ny * bpv + overlay2DBytes : 0
+
+    const exceedsMax3DTextureDim =
+      Boolean(this.grid) &&
+      this.driverLimits.webgl2Available &&
+      this.driverLimits.max3DTextureSize > 0 &&
+      (nx > this.driverLimits.max3DTextureSize ||
+        ny > this.driverLimits.max3DTextureSize ||
+        nz > this.driverLimits.max3DTextureSize)
+
+    const visibleSegWithMask = this.segments.filter(
+      (s) => s.visible && (s.volumeMask !== null || s.axialSliceMasks.size > 0),
+    ).length
+    const hiddenSegWithUnpinnedMasks = this.segments.reduce((acc, s) => {
+      if (s.visible) return acc
+      return acc + s.axialSliceMasks.size
+    }, 0)
+
+    const pinnedResourceCount =
+      (this.sharedVolumeData ? 1 : 0) +
+      this.scheduler.getPinnedCount() +
+      visibleSegWithMask
+    const unpinnedResourceCount =
+      this.scheduler.getUnpinnedCount() + hiddenSegWithUnpinnedMasks
+
+    return {
+      imageCacheBytes,
+      extraArrayBytes,
+      gpu3DVolumeTextureBytes,
+      gpu2DSliceTextureBytes,
+      previewMeshBaseBytes: this.estimatePreviewMeshBaseBytes(),
+      pinnedResourceCount,
+      unpinnedResourceCount,
+      webgl2Available: this.driverLimits.webgl2Available && !this.contextLost,
+      exceedsMax3DTextureDim,
+      visibilityPaused: this.visibilityPaused,
+      forceLocalReslice: this.geometryCapability === "2d-only",
+    }
+  }
+
+  private evictUnpinnedResources(targetImageCacheBytes: number): {
+    readonly evictedCount: number
+    readonly freedBytes: number
+  } {
+    const sliceRes = this.scheduler.evictUnpinned(targetImageCacheBytes)
+    let evictedCount = sliceRes.evictedCount
+    let freedBytes = sliceRes.freedBytes
+
+    const activeZ = this.crosshairVoxel?.[2] ?? -1
+    for (const seg of this.segments) {
+      if (seg.visible) continue
+      for (const [z, mask] of [...seg.axialSliceMasks.entries()]) {
+        if (z === activeZ) continue
+        seg.axialSliceMasks.delete(z)
+        evictedCount += 1
+        freedBytes += mask.byteLength
+      }
+    }
+    return { evictedCount, freedBytes }
+  }
+
+  evaluateResourceBudget(): ResourceBudgetSnapshot {
+    const prevStrategy = this.budgetManager.getRenderStrategy()
+    const snap = this.budgetManager.evaluate({
+      evictUnpinned: (targetCacheBytes) =>
+        this.evictUnpinnedResources(targetCacheBytes),
+      cancelPrefetch: () => this.scheduler.cancelBackgroundRequests(),
+      onFallbackLocalReslice: () => {
+        if (this.renderMode === "cornerstone-webgl2" || this.renderingEngine) {
+          this.releaseCornerstoneResources()
+        }
+        if (this.interactive && !this.contextLost) {
+          this.renderMode = "canvas2d-fallback"
+          for (const binding of this.planeBindings.values()) {
+            binding.stageCanvas.style.display = "block"
+          }
+        }
+      },
+      measureUsage: () => this.measureResourceUsage(),
+    })
+
+    if (
+      snap.renderStrategy === "local-fullres-reslice" &&
+      prevStrategy !== "local-fullres-reslice" &&
+      this.interactive &&
+      !this.contextLost
+    ) {
+      this.renderAllPlanes()
+    }
+    return snap
+  }
+
+  async setBudgetLimits(
+    overrides: Partial<ResourceBudgetLimits>,
+  ): Promise<ResourceBudgetSnapshot> {
+    if (this.disposed) return this.budgetManager.snapshot()
+    const prevStrategy = this.budgetManager.getRenderStrategy()
+    const limits = this.budgetManager.setLimits(overrides)
+    const snap = this.evaluateResourceBudget()
+    this.scheduler.setByteBudget(limits.imageCacheBudgetBytes)
+
+    // If budget was relaxed back to shared-volume-mpr while MPR is ready and WebGL2 is available,
+    // restore the Cornerstone3D shared volume cleanly.
+    if (
+      prevStrategy === "local-fullres-reslice" &&
+      snap.renderStrategy === "shared-volume-mpr" &&
+      this.stage === "mpr-ready" &&
+      !this.contextLost &&
+      this.grid &&
+      this.sharedVolumeData &&
+      this.driverLimits.webgl2Available &&
+      this.renderMode !== "cornerstone-webgl2"
+    ) {
+      await this.setupCornerstoneSharedVolume(
+        this.grid,
+        this.sharedVolumeData,
+        this.openGeneration,
+        this.activeOpenAbort?.signal,
+      )
+      this.applyWindowLevelToViewports()
+      this.syncCrosshairToViewports()
+      this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
+    } else if (this.interactive && !this.contextLost) {
+      this.renderAllPlanes()
+    }
+
+    this.emit()
+    return this.budgetManager.snapshot()
+  }
+
+  async recoverFromDegradation(): Promise<ResourceBudgetSnapshot> {
+    if (this.disposed) return this.budgetManager.snapshot()
+    this.budgetManager.resetLimits()
+    const limits = this.budgetManager.getLimits()
+    return this.setBudgetLimits(limits)
+  }
+
+  // --- Tab Visibility Pause & WebGL Context-Loss Recovery ---
+
+  setDocumentHidden(hidden: boolean): void {
+    if (this.disposed) return
+    if (this.visibilityPaused === hidden) return
+    this.visibilityPaused = hidden
+    if (hidden) {
+      this.scheduler.cancelBackgroundRequests()
+      this.evaluateResourceBudget()
+      this.emit()
+      return
+    }
+    this.evaluateResourceBudget()
+    if (this.renderDirtyWhileHidden && !this.contextLost) {
+      this.renderDirtyWhileHidden = false
+      this.syncCrosshairToViewports()
+    }
+    this.emit()
+  }
+
+  private capturePinnedRecoverySnapshot(): void {
+    if (!this.activeSession || !this.geometryCapability) return
+    this.pinnedRecoveryTarget = {
+      session: this.activeSession,
+      segmentationRef: this.segmentationRef ? { ...this.segmentationRef } : null,
+      crosshairVoxel: this.crosshairVoxel ? [...this.crosshairVoxel] : null,
+      windowWidth: this.windowWidth,
+      windowLevel: this.windowLevel,
+      windowPresetId: this.windowPresetId,
+      layout: this.layout,
+      geometryCapability: this.geometryCapability,
+      wasMprReady: this.stage === "mpr-ready",
+      segmentOverrides: this.segments.map((s) => ({
+        segmentId: s.segmentId,
+        visible: s.visible,
+        opacity: s.opacity,
+        colorRgb: [...s.colorRgb] as [number, number, number],
+      })),
+      selectedSegmentId: this.selectedSegmentId,
+    }
+  }
+
+  private attachWebglContextListeners(): void {
+    this.detachWebglContextListeners()
+    const abort = new AbortController()
+    this.webglContextAbort = abort
+    const canvases: HTMLCanvasElement[] = []
+
+    for (const binding of this.planeBindings.values()) {
+      const found = binding.csEl.querySelectorAll("canvas")
+      for (const canvas of found) {
+        if (!(canvas instanceof HTMLCanvasElement)) continue
+        canvases.push(canvas)
+        canvas.addEventListener(
+          "webglcontextlost",
+          (ev) => {
+            if (typeof ev.preventDefault === "function") {
+              ev.preventDefault()
+            }
+            this.handleWebGLContextLost()
+          },
+          { signal: abort.signal },
+        )
+        canvas.addEventListener(
+          "webglcontextrestored",
+          () => {
+            void this.restoreContext()
+          },
+          { signal: abort.signal },
+        )
+      }
+    }
+    this.attachedWebglCanvases = canvases
+  }
+
+  private detachWebglContextListeners(): void {
+    if (this.webglContextAbort) {
+      this.webglContextAbort.abort()
+      this.webglContextAbort = null
+    }
+    this.attachedWebglCanvases = []
+  }
+
+  private handleWebGLContextLost(): void {
+    if (this.disposed || this.contextLost) return
+    this.capturePinnedRecoverySnapshot()
+    this.contextLost = true
+    this.contextLossCount += 1
+    this.interactive = false
+    this.stage = "context-lost"
+    this.scheduler.cancelBackgroundRequests()
+    this.releaseCornerstoneResources()
+    this.renderMode = "empty"
+    for (const plane of MPR_PLANES) {
+      this.renderPlaneOverlay(plane)
+    }
+    this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
+    this.emit()
+  }
+
+  /**
+   * Deterministic helper for tests and M2 Ship: simulates GPU `webglcontextlost`
+   * (dispatching a real cancelable `webglcontextlost` event on an attached WebGL canvas
+   * when present, or invoking the handler directly in Canvas2D/happy-dom environments).
+   */
+  simulateContextLoss(): void {
+    if (this.disposed || this.contextLost) return
+    const firstCanvas = this.attachedWebglCanvases[0]
+    if (firstCanvas && typeof Event !== "undefined") {
+      const ev = new Event("webglcontextlost", { cancelable: true })
+      firstCanvas.dispatchEvent(ev)
+      if (this.contextLost) return
+    }
+    this.handleWebGLContextLost()
+  }
+
+  /**
+   * Recovers cleanly after WebGL context loss from the exact pinned `volumeRef@revision`
+   * and `segmentationRef@revision`, restoring landmark crosshair, W/L, layout, and segments.
+   */
+  async restoreContext(): Promise<ViewerState> {
+    if (this.disposed) {
+      throw createAbortError("ViewerController is disposed.")
+    }
+    if (!this.contextLost) {
+      return this.snapshot()
+    }
+
+    const pinned = this.pinnedRecoveryTarget
+    this.contextLost = false
+    this.contextRecoveryCount += 1
+
+    if (!pinned) {
+      this.stage = "idle"
+      this.emit()
+      return this.snapshot()
+    }
+
+    const gen = this.openGeneration
+    const signal = this.activeOpenAbort?.signal
+
+    // Fast path: pinned sharedVolumeData is still intact in CPU memory for the exact pinned revision
+    const samePinnedVolume =
+      this.volumeRef?.id === pinned.session.volume.id &&
+      this.volumeRef?.revision === pinned.session.volume.revision &&
+      this.sharedVolumeData !== null &&
+      this.dimensionsXYZ !== null
+
+    if (samePinnedVolume) {
+      this.windowWidth = pinned.windowWidth
+      this.windowLevel = pinned.windowLevel
+      this.windowPresetId = pinned.windowPresetId
+      this.layout = pinned.layout
+      this.applyLayoutToDom()
+      if (pinned.crosshairVoxel) {
+        this.crosshairVoxel = [...pinned.crosshairVoxel]
+      }
+      for (const ov of pinned.segmentOverrides) {
+        const seg = this.findSegment(ov.segmentId)
+        if (seg) {
+          seg.visible = ov.visible
+          seg.opacity = ov.opacity
+          seg.colorRgb = [...ov.colorRgb]
+        }
+      }
+      this.selectedSegmentId = pinned.selectedSegmentId
+
+      this.interactive = true
+      this.stage = pinned.wasMprReady ? "mpr-ready" : "first-frame-ready"
+
+      const budgetSnap = this.evaluateResourceBudget()
+      if (
+        pinned.wasMprReady &&
+        this.grid &&
+        this.sharedVolumeData &&
+        this.driverLimits.webgl2Available &&
+        budgetSnap.renderStrategy === "shared-volume-mpr"
+      ) {
+        await this.setupCornerstoneSharedVolume(
+          this.grid,
+          this.sharedVolumeData,
+          gen,
+          signal,
+        )
+        this.applyWindowLevelToViewports()
+      } else {
+        this.renderMode = "canvas2d-fallback"
+        for (const binding of this.planeBindings.values()) {
+          binding.stageCanvas.style.display = "block"
+        }
+      }
+
+      if (!this.disposed && gen === this.openGeneration) {
+        this.syncCrosshairToViewports()
+        this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
+        this.emit()
+      }
+      return this.snapshot()
+    }
+
+    // Full pinned-revision re-hydration fallback if CPU buffers were cleared
+    await this.open(pinned.session.volume, {
+      dataSource: pinned.session.dataSource,
+      studySessionId: pinned.session.studySessionId,
+      projectId: pinned.session.projectId,
+      workspaceId: pinned.session.workspaceId,
+      authSessionId: pinned.session.authSessionId,
+      permissions: pinned.session.permissions,
+      segmentation: pinned.segmentationRef,
+      initialCrosshairVoxel: pinned.crosshairVoxel ?? undefined,
+      hydrateMpr: pinned.wasMprReady,
+      waitForMpr: pinned.wasMprReady,
+    })
+
+    this.windowWidth = pinned.windowWidth
+    this.windowLevel = pinned.windowLevel
+    this.windowPresetId = pinned.windowPresetId
+    this.layout = pinned.layout
+    this.applyLayoutToDom()
+    for (const ov of pinned.segmentOverrides) {
+      const seg = this.findSegment(ov.segmentId)
+      if (seg) {
+        seg.visible = ov.visible
+        seg.opacity = ov.opacity
+        seg.colorRgb = [...ov.colorRgb]
+      }
+    }
+    this.selectedSegmentId = pinned.selectedSegmentId
+    this.applyWindowLevelToViewports()
+    this.syncCrosshairToViewports()
+    this.emit()
+    return this.snapshot()
+  }
+
   /**
    * Open a pinned volume (and optional pinned segmentation).
    *
    * Resolves as soon as Stage 1 (reliable validated axial first frame) is painted on screen
    * and `onFirstFrame` has fired strictly once, unless `options.waitForMpr === true`.
-   * Stage 2 progressively hydrates the single shared volume and activates coronal & sagittal.
+   * Stage 2 progressively hydrates the single shared volume and activates coronal & sagittal
+   * when 3D geometry is verified.
    */
   async open(
     volume: ArtifactRef,
@@ -786,9 +1767,28 @@ export class ViewerController {
       throw createAbortError("open() aborted before start.")
     }
 
+    const dataSource = options.dataSource ?? this.defaultDataSource
+    if (!dataSource) {
+      throw new Error("No ViewerDataSource available.")
+    }
+
     const gen = ++this.openGeneration
     this.cancelInFlightOpen()
     this.releaseActiveVolumeResources()
+
+    const session: StudySessionContext = {
+      studySessionId:
+        options.studySessionId ?? `study-session-${this.instanceId}-${gen}`,
+      openGeneration: gen,
+      volume: { id: volume.id, revision: volume.revision },
+      volumeRefKey: `${volume.id}@${volume.revision}`,
+      projectId: options.projectId ?? dataSource.projectId ?? null,
+      workspaceId: options.workspaceId ?? dataSource.workspaceId ?? null,
+      authSessionId: options.authSessionId ?? dataSource.authSessionId ?? null,
+      permissions: [...(options.permissions ?? dataSource.permissions ?? [])],
+      dataSource,
+    }
+    this.activeSession = session
 
     const openAbort = new AbortController()
     this.activeOpenAbort = openAbort
@@ -808,6 +1808,7 @@ export class ViewerController {
     this.openStartTimestamp = nowMs()
     this.stage = "loading-first-frame"
     this.interactive = false
+    this.contextLost = false
     this.volumeRef = { id: volume.id, revision: volume.revision }
     this.volumeName = null
     this.segmentationRef = options.segmentation
@@ -815,6 +1816,11 @@ export class ViewerController {
       : null
     this.segmentationApprovedHead = null
     this.segmentationReferenceLabel = null
+    this.geometryCapability = null
+    this.missingGeometryFields = []
+    this.frameQuality = "verified-lossless"
+    this.frameQualityReason = null
+    this.missingSliceIndices.clear()
     this.firstFrameEmittedForOpen = false
     this.firstFrameCount = 0
     this.firstFrameMs = null
@@ -823,6 +1829,10 @@ export class ViewerController {
     this.hydratedSliceCount = 0
     this.reusedSliceCount = 0
     this.scheduler.reset({ clearCache: true })
+    this.scheduler.setByteBudget(
+      this.budgetManager.getLimits().imageCacheBudgetBytes,
+    )
+    this.budgetManager.resetForRelease()
     this.resetMprReadyPromise()
 
     for (const binding of this.planeBindings.values()) {
@@ -835,19 +1845,69 @@ export class ViewerController {
     this.emit()
 
     try {
-      // Stage 1a: Fetch & validate volume metadata and RegularGrid
-      const volDesc = await this.dataSource.getVolumeMetadata(volume, {
-        signal: openAbort.signal,
-      })
+      // Stage 1a: Fetch & validate volume metadata and geometry capability
+      const volDesc = await this.trackSessionCall(
+        session,
+        "metadata",
+        `getVolumeMetadata(${session.volumeRefKey})`,
+        () =>
+          dataSource.getVolumeMetadata(volume, {
+            signal: openAbort.signal,
+          }),
+      )
       if (this.isStaleOrAborted(gen, openAbort.signal)) {
         cleanupSignals()
-        throw createAbortError("open() cancelled while loading metadata.")
+        throw createAbortError("open() aborted while loading metadata.")
       }
 
-      const validGrid = validateRegularGrid(volDesc.grid)
-      const [nx, ny, nz] = validGrid.dimensionsXYZ
-      if (nx <= 0 || ny <= 0 || nz <= 0) {
-        throw new Error(`Invalid volume dimensions [${nx}, ${ny}, ${nz}].`)
+      const is2DOnly =
+        volDesc.geometryCapability === "2d-only" ||
+        volDesc.grid === null ||
+        volDesc.grid === undefined
+
+      let validGrid: RegularGrid | null = null
+      let nx: number
+      let ny: number
+      let nz: number
+      let dtype: RegularGrid["dtype"]
+      let missingGeom: string[] = []
+
+      if (is2DOnly) {
+        if (volDesc.twoDDescriptor) {
+          nx = volDesc.twoDDescriptor.width
+          ny = volDesc.twoDDescriptor.height
+          nz = volDesc.twoDDescriptor.frameCount
+          dtype = volDesc.twoDDescriptor.dtype ?? "int16"
+          missingGeom = [
+            ...(volDesc.twoDDescriptor.missingGeometryFields ?? [
+              "voxelToWorld",
+              "pixelSpacing",
+              "dicomFrameOfReferenceUID",
+            ]),
+          ]
+        } else if (volDesc.grid && Array.isArray(volDesc.grid.dimensionsXYZ)) {
+          ;[nx, ny, nz] = volDesc.grid.dimensionsXYZ
+          dtype = volDesc.grid.dtype ?? "int16"
+          missingGeom = [
+            "voxelToWorld",
+            "pixelSpacing",
+            "dicomFrameOfReferenceUID",
+          ]
+        } else {
+          throw new Error(
+            "2D-only volume descriptor must provide twoDDescriptor dimensions.",
+          )
+        }
+        if (nx <= 0 || ny <= 0 || nz <= 0) {
+          throw new Error(`Invalid 2D frame dimensions [${nx}, ${ny}, ${nz}].`)
+        }
+      } else {
+        validGrid = validateRegularGrid(volDesc.grid)
+        ;[nx, ny, nz] = validGrid.dimensionsXYZ
+        dtype = validGrid.dtype
+        if (nx <= 0 || ny <= 0 || nz <= 0) {
+          throw new Error(`Invalid volume dimensions [${nx}, ${ny}, ${nz}].`)
+        }
       }
 
       const defaultSlope = volDesc.defaultRescaleSlope ?? 1
@@ -882,34 +1942,68 @@ export class ViewerController {
       // Stage 1b: Fetch ONLY the requested initial axial slice
       const firstSliceRaw = await this.scheduler.requestTargetSlice(
         initZ,
-        (sig) => this.dataSource.readAxialSlice(volume, initZ, { signal: sig }),
+        (sig) =>
+          this.trackSessionCall(
+            session,
+            "first-frame",
+            `firstFrame z=${initZ} (${session.volumeRefKey})`,
+            () => dataSource.readAxialSlice(volume, initZ, { signal: sig }),
+          ),
         openAbort.signal,
       )
 
       if (this.isStaleOrAborted(gen, openAbort.signal)) {
         cleanupSignals()
-        throw createAbortError("open() cancelled while loading first slice.")
+        throw createAbortError("open() aborted while loading first slice.")
       }
 
-      const firstSlice = validateAxialSlice(
-        firstSliceRaw,
-        initZ,
-        nx,
-        ny,
-        validGrid.dtype,
-      )
+      const firstSlice = validateAxialSlice(firstSliceRaw, initZ, nx, ny, dtype)
 
       // Allocate ONE single shared volume TypedArray buffer (zero duplicate copies)
-      const sharedBuf = allocateVolumeBuffer(validGrid.dtype, nx * ny * nz)
+      const sharedBuf = allocateVolumeBuffer(dtype, nx * ny * nz)
       const hydrated = new Uint8Array(nz)
 
+      this.geometryCapability = is2DOnly ? "2d-only" : "3d-regular-grid"
+      this.missingGeometryFields = missingGeom
       this.grid = validGrid
+      this.dimensionsXYZ = [nx, ny, nz]
+      this.volumeDtype = dtype
       this.volumeName = volDesc.name ?? `${volume.id}@${volume.revision}`
       this.sharedVolumeData = sharedBuf
       this.hydratedSlices = hydrated
       this.sliceRescale = rescaleList
-      this.orientationLabels = computeOrientationLabelsFromGrid(validGrid)
+      this.orientationLabels = validGrid
+        ? computeOrientationLabelsFromGrid(validGrid)
+        : {
+            axial: { ...TWO_D_ORIENTATION_LABELS },
+            coronal: { ...TWO_D_ORIENTATION_LABELS },
+            sagittal: { ...TWO_D_ORIENTATION_LABELS },
+          }
       this.crosshairVoxel = [initX, initY, initZ]
+
+      // Apply volume-level and slice-level frame quality metadata
+      if (volDesc.missingSliceIndices && volDesc.missingSliceIndices.length > 0) {
+        for (const mz of volDesc.missingSliceIndices) {
+          this.missingSliceIndices.add(mz)
+        }
+        this.frameQuality = "incomplete-frames"
+        this.frameQualityReason =
+          volDesc.qualityReason ??
+          `Incomplete series: missing slice indices [${volDesc.missingSliceIndices.join(", ")}].`
+      } else if (volDesc.frameQuality && volDesc.frameQuality !== "verified-lossless") {
+        this.frameQuality = volDesc.frameQuality
+        this.frameQualityReason =
+          volDesc.qualityReason ??
+          `Volume frame quality is "${volDesc.frameQuality}" — quantitative operations disabled.`
+      } else if (
+        firstSlice.frameQuality &&
+        firstSlice.frameQuality !== "verified-lossless"
+      ) {
+        this.frameQuality = firstSlice.frameQuality
+        this.frameQualityReason =
+          firstSlice.qualityReason ??
+          `Slice z=${initZ} frame quality is "${firstSlice.frameQuality}" — quantitative operations disabled.`
+      }
 
       this.commitAxialSliceIntoSharedVolume(firstSlice)
 
@@ -926,7 +2020,7 @@ export class ViewerController {
 
       if (this.isStaleOrAborted(gen, openAbort.signal)) {
         cleanupSignals()
-        throw createAbortError("open() cancelled before first-frame commit.")
+        throw createAbortError("open() aborted before first-frame commit.")
       }
 
       // Stage 1d: Mark interactive and emit onFirstFrame STRICTLY ONCE
@@ -936,12 +2030,17 @@ export class ViewerController {
       this.stage = "first-frame-ready"
       this.firstFrameMs = elapsedFirstFrameMs
       this.renderMode = "canvas2d-fallback"
+      this.evaluateResourceBudget()
+      this.capturePinnedRecoverySnapshot()
 
-      const worldLPS = voxelToWorldLPS(validGrid, [initX, initY, initZ])
+      const worldLPS = validGrid
+        ? voxelToWorldLPS(validGrid, [initX, initY, initZ])
+        : null
       if (!this.firstFrameEmittedForOpen) {
         this.firstFrameEmittedForOpen = true
         this.firstFrameCount = 1
         const event: FirstFrameEvent = {
+          ...this.attributionForSession(session),
           volume: { id: volume.id, revision: volume.revision },
           sliceIndex: initZ,
           orientation: "axial",
@@ -951,26 +2050,42 @@ export class ViewerController {
           interactive: true,
           orientationLabels: { ...this.orientationLabels.axial },
           byteLength: firstSlice.byteLength,
+          geometryCapability: this.geometryCapability,
+          frameQuality: this.frameQuality,
         }
         this.onFirstFrameCb?.(event)
       }
 
+      this.emitProgress(session, this.hydratedSliceCount, nz)
       this.emit()
 
-      // Kick off segmentation metadata + initial slice masks asynchronously (never blocks first frame)
+      // Kick off Stage 2 hydration ONLY when 3D geometry is verified
       const segRef = options.segmentation ?? null
-      const shouldHydrate = options.hydrateMpr ?? this.autoHydrateMpr
-      if (shouldHydrate) {
-        void this.runStage2Hydration(gen, openAbort.signal, segRef).finally(
-          cleanupSignals,
-        )
+      const shouldHydrate =
+        !is2DOnly && (options.hydrateMpr ?? this.autoHydrateMpr)
+      if (is2DOnly) {
+        cleanupSignals()
+        if (options.waitForMpr) {
+          throw new ViewerCapabilityError(
+            "MISSING_3D_GEOMETRY",
+            "measure-3d",
+            "Cannot hydrate 3-plane MPR on a 2D-only image source without 3D geometry.",
+          )
+        }
+      } else if (shouldHydrate) {
+        void this.runStage2Hydration(
+          session,
+          openAbort.signal,
+          segRef,
+          Boolean(options.allowPartialFrames),
+        ).finally(cleanupSignals)
         if (options.waitForMpr) {
           await this.whenMprReady()
         }
       } else {
         if (segRef) {
           void this.loadSegmentationMetadataAndSlice(
-            gen,
+            session,
             segRef,
             initZ,
             openAbort.signal,
@@ -992,7 +2107,9 @@ export class ViewerController {
       const message =
         err instanceof Error ? err.message : "Failed to open volume."
       if (gen === this.openGeneration) {
-        this.emitError("VIEWER_OPEN_FAILED", message)
+        const code =
+          err instanceof ViewerCapabilityError ? err.code : "VIEWER_OPEN_FAILED"
+        this.emitError(code, message, session)
         this.rejectCurrentMprReady(err)
       }
       throw err
@@ -1018,6 +2135,7 @@ export class ViewerController {
     const message =
       err instanceof Error ? err.message : "Failed to load requested slice."
     this.onErrorCb?.({
+      ...this.getCurrentAttribution(),
       code: "SLICE_LOAD_FAILED",
       message,
       stage: this.stage,
@@ -1043,28 +2161,43 @@ export class ViewerController {
     if (this.disposed) {
       throw createAbortError("ViewerController disposed.")
     }
+    if (this.geometryCapability === "2d-only") {
+      throw new ViewerCapabilityError(
+        "MISSING_3D_GEOMETRY",
+        "measure-3d",
+        "3-plane MPR is disabled for 2D-only sources lacking 3D patient geometry.",
+      )
+    }
     if (this.stage === "mpr-ready" && this.mprReadyPromise) {
       return this.mprReadyPromise
     }
-    if (!this.volumeRef || !this.grid || !this.activeOpenAbort) {
+    if (
+      !this.activeSession ||
+      !this.volumeRef ||
+      !this.grid ||
+      !this.activeOpenAbort
+    ) {
       throw new Error("Call open() before hydrateMpr().")
     }
     if (this.stage === "hydrating-mpr" && this.mprReadyPromise) {
       return this.mprReadyPromise
     }
     void this.runStage2Hydration(
-      this.openGeneration,
+      this.activeSession,
       this.activeOpenAbort.signal,
       this.segmentationRef,
+      false,
     )
     return this.whenMprReady()
   }
 
   private async runStage2Hydration(
-    gen: number,
+    session: StudySessionContext,
     signal: AbortSignal,
     segRef: ArtifactRef | null,
+    allowPartialFrames: boolean,
   ): Promise<void> {
+    const gen = session.openGeneration
     if (
       this.isStaleOrAborted(gen, signal) ||
       !this.volumeRef ||
@@ -1075,7 +2208,8 @@ export class ViewerController {
       return
     }
 
-    const volumeRef = this.volumeRef
+    const dataSource = session.dataSource
+    const volumeRef = session.volume
     const grid = this.grid
     const [nx, ny, nz] = grid.dimensionsXYZ
 
@@ -1083,17 +2217,13 @@ export class ViewerController {
     this.emit()
 
     try {
-      // Load segmentation metadata + 3D cropped masks in parallel with CT slice hydration.
-      // Attach rejection capture immediately so early CT hydration aborts/errors never leave
-      // an unhandled rejection on segPromise.
       const segPromise: Promise<{ readonly err: unknown } | null> = segRef
-        ? this.loadSegmentation3D(gen, segRef, signal).then(
+        ? this.loadSegmentation3D(session, segRef, signal).then(
             () => null,
             (err) => ({ err }),
           )
         : Promise.resolve(null)
 
-      // Identify missing slices, reusing already-fetched slices (including first frame & any user jumps)
       const missingSlices: number[] = []
       let reusedCount = 0
       for (let z = 0; z < nz; z += 1) {
@@ -1105,8 +2235,7 @@ export class ViewerController {
       }
       this.reusedSliceCount = reusedCount
 
-      if (this.dataSource.readAxialSliceBatch && missingSlices.length > 0) {
-        // Group contiguous missing ranges into bounded chunks for fast HTTP 206 Range streaming
+      if (dataSource.readAxialSliceBatch && missingSlices.length > 0 && !allowPartialFrames) {
         const chunks: number[][] = []
         let currentChunk: number[] = []
         for (const z of missingSlices) {
@@ -1125,7 +2254,6 @@ export class ViewerController {
         for (const chunk of chunks) {
           if (this.isStaleOrAborted(gen, signal)) return
 
-          // Filter out slices the user may have already fetched while hydrating
           const stillMissing = chunk.filter(
             (z) => this.hydratedSlices && this.hydratedSlices[z] === 0,
           )
@@ -1134,10 +2262,14 @@ export class ViewerController {
             continue
           }
 
-          const batchSlices = await this.dataSource.readAxialSliceBatch(
-            volumeRef,
-            stillMissing,
-            { signal },
+          const batchSlices = await this.trackSessionCall(
+            session,
+            "batch-slices",
+            `readAxialSliceBatch(${stillMissing[0]}..${stillMissing[stillMissing.length - 1]})`,
+            () =>
+              dataSource.readAxialSliceBatch!(volumeRef, stillMissing, {
+                signal,
+              }),
           )
           if (this.isStaleOrAborted(gen, signal)) return
 
@@ -1150,12 +2282,13 @@ export class ViewerController {
               ny,
               grid.dtype,
             )
+            this.applySliceQuality(slice)
             this.scheduler.seedCachedSlice(expectedZ, slice)
             this.commitAxialSliceIntoSharedVolume(slice)
           }
+          this.emitProgress(session, this.hydratedSliceCount, nz)
         }
       } else if (missingSlices.length > 0) {
-        // Fallback progressive slice-by-slice hydration via SliceFetchScheduler
         for (
           let offset = 0;
           offset < missingSlices.length;
@@ -1176,9 +2309,15 @@ export class ViewerController {
                 const rawSlice = await this.scheduler.requestBackgroundSlice(
                   z,
                   (sig) =>
-                    this.dataSource.readAxialSlice(volumeRef, z, {
-                      signal: sig,
-                    }),
+                    this.trackSessionCall(
+                      session,
+                      "slice",
+                      `readAxialSlice(z=${z})`,
+                      () =>
+                        dataSource.readAxialSlice(volumeRef, z, {
+                          signal: sig,
+                        }),
+                    ),
                   signal,
                 )
                 if (this.isStaleOrAborted(gen, signal)) return
@@ -1189,18 +2328,24 @@ export class ViewerController {
                   ny,
                   grid.dtype,
                 )
+                this.applySliceQuality(validSlice)
                 this.commitAxialSliceIntoSharedVolume(validSlice)
               } catch (err) {
                 if (isAbortLikeError(err) && !signal.aborted && !this.disposed) {
-                  // Background slice was temporarily cancelled by a user rapid-jump; retry once after jump
-                  if (this.hydratedSlices?.[z] === 0) {
+                  if (this.hydratedSlices?.[z] === 0 && gen === this.openGeneration) {
                     const retrySlice =
                       await this.scheduler.requestBackgroundSlice(
                         z,
                         (sig) =>
-                          this.dataSource.readAxialSlice(volumeRef, z, {
-                            signal: sig,
-                          }),
+                          this.trackSessionCall(
+                            session,
+                            "slice",
+                            `retryAxialSlice(z=${z})`,
+                            () =>
+                              dataSource.readAxialSlice(volumeRef, z, {
+                                signal: sig,
+                              }),
+                          ),
                         signal,
                       )
                     if (this.isStaleOrAborted(gen, signal)) return
@@ -1211,29 +2356,58 @@ export class ViewerController {
                       ny,
                       grid.dtype,
                     )
+                    this.applySliceQuality(validRetry)
                     this.commitAxialSliceIntoSharedVolume(validRetry)
                   }
+                  return
+                }
+                if (allowPartialFrames && !isAbortLikeError(err)) {
+                  this.missingSliceIndices.add(z)
+                  this.frameQuality = "incomplete-frames"
+                  this.frameQualityReason = `Incomplete series: missing slice(s) [${[...this.missingSliceIndices].sort((a, b) => a - b).join(", ")}].`
                   return
                 }
                 throw err
               }
             }),
           )
+          if (!this.isStaleOrAborted(gen, signal)) {
+            this.emitProgress(session, this.hydratedSliceCount, nz)
+          }
         }
       }
 
-      // Ensure every slice is now present (pick up any slice skipped during a concurrent jump)
+      // Ensure every non-missing slice is present
       for (let z = 0; z < nz; z += 1) {
         if (this.isStaleOrAborted(gen, signal)) return
-        if (this.hydratedSlices[z] === 1) continue
-        const rawSlice = await this.scheduler.requestBackgroundSlice(
-          z,
-          (sig) => this.dataSource.readAxialSlice(volumeRef, z, { signal: sig }),
-          signal,
-        )
-        if (this.isStaleOrAborted(gen, signal)) return
-        const validSlice = validateAxialSlice(rawSlice, z, nx, ny, grid.dtype)
-        this.commitAxialSliceIntoSharedVolume(validSlice)
+        if (this.hydratedSlices[z] === 1 || this.missingSliceIndices.has(z)) {
+          continue
+        }
+        try {
+          const rawSlice = await this.scheduler.requestBackgroundSlice(
+            z,
+            (sig) =>
+              this.trackSessionCall(
+                session,
+                "slice",
+                `fillAxialSlice(z=${z})`,
+                () => dataSource.readAxialSlice(volumeRef, z, { signal: sig }),
+              ),
+            signal,
+          )
+          if (this.isStaleOrAborted(gen, signal)) return
+          const validSlice = validateAxialSlice(rawSlice, z, nx, ny, grid.dtype)
+          this.applySliceQuality(validSlice)
+          this.commitAxialSliceIntoSharedVolume(validSlice)
+        } catch (err) {
+          if (allowPartialFrames && !isAbortLikeError(err)) {
+            this.missingSliceIndices.add(z)
+            this.frameQuality = "incomplete-frames"
+            this.frameQualityReason = `Incomplete series: missing slice(s) [${[...this.missingSliceIndices].sort((a, b) => a - b).join(", ")}].`
+            continue
+          }
+          throw err
+        }
       }
 
       const segOutcome = await segPromise
@@ -1242,8 +2416,14 @@ export class ViewerController {
         throw segOutcome.err
       }
 
-      // Activate single shared Cornerstone3D volume across Axial + Coronal + Sagittal when WebGL2 is available
-      if (this.driverLimits.webgl2Available) {
+      // Evaluate CPU/GPU watermarks before uploading 3D texture
+      const budgetSnap = this.evaluateResourceBudget()
+      const useWebglSharedVolume =
+        this.driverLimits.webgl2Available &&
+        !this.contextLost &&
+        budgetSnap.renderStrategy === "shared-volume-mpr"
+
+      if (useWebglSharedVolume) {
         await this.setupCornerstoneSharedVolume(
           grid,
           this.sharedVolumeData,
@@ -1264,12 +2444,15 @@ export class ViewerController {
 
       this.stage = "mpr-ready"
       this.mprReadyMs = roundMs(nowMs() - this.openStartTimestamp)
+      this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
+      this.capturePinnedRecoverySnapshot()
 
       this.applyWindowLevelToViewports()
       this.syncCrosshairToViewports()
 
       const telemetry = this.getTelemetrySnapshot()
       const mprEvent: MprReadyEvent = {
+        ...this.attributionForSession(session),
         volume: { id: volumeRef.id, revision: volumeRef.revision },
         mprReadyMs: this.mprReadyMs,
         firstFrameMs: this.firstFrameMs,
@@ -1281,9 +2464,12 @@ export class ViewerController {
           this.renderMode === "cornerstone-webgl2"
             ? "cornerstone-webgl2"
             : "canvas2d-fallback",
+        renderStrategy: telemetry.renderStrategy,
         activePlanes: [...MPR_PLANES],
+        frameQuality: this.frameQuality,
       }
 
+      this.emitProgress(session, this.hydratedSliceCount, nz)
       this.onMprReadyCb?.(mprEvent)
       this.resolveCurrentMprReady(mprEvent)
       this.emit()
@@ -1297,34 +2483,51 @@ export class ViewerController {
       const message =
         err instanceof Error ? err.message : "Failed to hydrate 3-plane MPR."
       if (gen === this.openGeneration) {
-        this.emitError("MPR_HYDRATION_FAILED", message)
+        this.emitError("MPR_HYDRATION_FAILED", message, session)
         this.rejectCurrentMprReady(err)
       }
     }
   }
 
+  private applySliceQuality(slice: ViewerAxialSliceData): void {
+    if (slice.frameQuality && slice.frameQuality !== "verified-lossless") {
+      this.frameQuality = slice.frameQuality
+      this.frameQualityReason =
+        slice.qualityReason ??
+        `Slice z=${slice.sliceIndex} frame quality is "${slice.frameQuality}" — quantitative operations disabled.`
+    }
+  }
+
   private async loadSegmentationMetadataAndSlice(
-    gen: number,
+    session: StudySessionContext,
     segRef: ArtifactRef,
     zSlice: number,
     signal: AbortSignal,
   ): Promise<void> {
-    if (!this.dataSource.getSegmentationMetadata) return
+    const gen = session.openGeneration
+    const dataSource = session.dataSource
+    if (!dataSource.getSegmentationMetadata) return
     try {
-      const segDesc = await this.dataSource.getSegmentationMetadata(segRef, {
-        signal,
-      })
+      const segDesc = await this.trackSessionCall(
+        session,
+        "segmentation",
+        `getSegmentationMetadata(${segRef.id}@${segRef.revision})`,
+        () => dataSource.getSegmentationMetadata!(segRef, { signal }),
+      )
       if (this.isStaleOrAborted(gen, signal)) return
 
       this.initSegmentsFromDescriptor(segDesc)
-      if (this.dataSource.readSegmentMaskSlice) {
+      if (dataSource.readSegmentMaskSlice) {
         await Promise.all(
           this.segments.map(async (seg) => {
-            const sliceMask = await this.dataSource.readSegmentMaskSlice!(
-              segRef,
-              seg.segmentId,
-              zSlice,
-              { signal },
+            const sliceMask = await this.trackSessionCall(
+              session,
+              "segmentation",
+              `readSegmentMaskSlice(${seg.segmentId}, z=${zSlice})`,
+              () =>
+                dataSource.readSegmentMaskSlice!(segRef, seg.segmentId, zSlice, {
+                  signal,
+                }),
             )
             if (this.isStaleOrAborted(gen, signal)) return
             seg.axialSliceMasks.set(zSlice, sliceMask.maskU8)
@@ -1332,6 +2535,8 @@ export class ViewerController {
         )
       }
       if (this.isStaleOrAborted(gen, signal)) return
+      this.evaluateResourceBudget()
+      this.capturePinnedRecoverySnapshot()
       this.renderAllPlanes()
       this.emit()
     } catch (err) {
@@ -1344,6 +2549,7 @@ export class ViewerController {
             ? err.message
             : "Failed to load segmentation slice."
         this.lastError = {
+          ...this.attributionForSession(session),
           code: "SEGMENTATION_LOAD_FAILED",
           message,
           stage: this.stage,
@@ -1355,39 +2561,51 @@ export class ViewerController {
   }
 
   private async loadSegmentation3D(
-    gen: number,
+    session: StudySessionContext,
     segRef: ArtifactRef,
     signal: AbortSignal,
   ): Promise<void> {
-    if (!this.dataSource.getSegmentationMetadata) return
-    const segDesc = await this.dataSource.getSegmentationMetadata(segRef, {
-      signal,
-    })
+    const gen = session.openGeneration
+    const dataSource = session.dataSource
+    if (!dataSource.getSegmentationMetadata) return
+    const segDesc = await this.trackSessionCall(
+      session,
+      "segmentation",
+      `getSegmentationMetadata(${segRef.id}@${segRef.revision})`,
+      () => dataSource.getSegmentationMetadata!(segRef, { signal }),
+    )
     if (this.isStaleOrAborted(gen, signal)) return
 
     this.initSegmentsFromDescriptor(segDesc)
 
-    if (this.dataSource.readSegmentMaskVolume) {
+    if (dataSource.readSegmentMaskVolume) {
       await Promise.all(
         this.segments.map(async (seg) => {
-          const volMask = await this.dataSource.readSegmentMaskVolume!(
-            segRef,
-            seg.segmentId,
-            { signal },
+          const volMask = await this.trackSessionCall(
+            session,
+            "segmentation",
+            `readSegmentMaskVolume(${seg.segmentId})`,
+            () =>
+              dataSource.readSegmentMaskVolume!(segRef, seg.segmentId, {
+                signal,
+              }),
           )
           if (this.isStaleOrAborted(gen, signal)) return
           seg.volumeMask = volMask
         }),
       )
-    } else if (this.dataSource.readSegmentMaskSlice && this.crosshairVoxel) {
+    } else if (dataSource.readSegmentMaskSlice && this.crosshairVoxel) {
       const z = this.crosshairVoxel[2]
       await Promise.all(
         this.segments.map(async (seg) => {
-          const sliceMask = await this.dataSource.readSegmentMaskSlice!(
-            segRef,
-            seg.segmentId,
-            z,
-            { signal },
+          const sliceMask = await this.trackSessionCall(
+            session,
+            "segmentation",
+            `readSegmentMaskSlice(${seg.segmentId}, z=${z})`,
+            () =>
+              dataSource.readSegmentMaskSlice!(segRef, seg.segmentId, z, {
+                signal,
+              }),
           )
           if (this.isStaleOrAborted(gen, signal)) return
           seg.axialSliceMasks.set(z, sliceMask.maskU8)
@@ -1396,6 +2614,8 @@ export class ViewerController {
     }
 
     if (this.isStaleOrAborted(gen, signal)) return
+    this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
+    this.capturePinnedRecoverySnapshot()
     this.renderAllPlanes()
     this.emit()
   }
@@ -1410,7 +2630,6 @@ export class ViewerController {
       segDesc.referenceLabel ??
       (segDesc.approvedHead ? "approved-segmentation" : "reference-segmentation")
 
-    // Preserve any existing user visibility/color/opacity overrides if re-initializing
     const prevById = new Map(this.segments.map((s) => [s.segmentId, s]))
     this.segments = segDesc.segments.map((desc) => {
       const prev = prevById.get(desc.segmentId)
@@ -1428,6 +2647,7 @@ export class ViewerController {
         volumeMm3: desc.volumeMm3,
         volumeMl: desc.volumeMl,
         bboxIjk: desc.bboxIjk ? [...desc.bboxIjk] : null,
+        previewMeshBytes: desc.previewMeshBytes ?? null,
         volumeMask: prev?.volumeMask ?? null,
         axialSliceMasks: prev?.axialSliceMasks ?? new Map(),
       }
@@ -1435,8 +2655,8 @@ export class ViewerController {
   }
 
   private commitAxialSliceIntoSharedVolume(slice: ViewerAxialSliceData): void {
-    if (!this.grid || !this.sharedVolumeData || !this.hydratedSlices) return
-    const [nx, ny] = this.grid.dimensionsXYZ
+    if (!this.dimensionsXYZ || !this.sharedVolumeData || !this.hydratedSlices) return
+    const [nx, ny] = this.dimensionsXYZ
     const z = slice.sliceIndex
     const sliceOffset = z * nx * ny
     this.sharedVolumeData.set(slice.rawValues, sliceOffset)
@@ -1461,6 +2681,7 @@ export class ViewerController {
     }
     if (
       this.disposed ||
+      this.contextLost ||
       gen !== this.openGeneration ||
       signal?.aborted ||
       this.lifecycleAbort.signal.aborted
@@ -1484,7 +2705,6 @@ export class ViewerController {
     ]
     const dtypeMeta = metadataForDtype(grid.dtype)
 
-    // Single shared IImageVolume directly wrapping scalarData (zero full-volume copies)
     const localVolume = volumeLoader.createLocalVolume(volumeId, {
       dimensions: geom.dimensions,
       spacing: geom.spacing,
@@ -1518,7 +2738,7 @@ export class ViewerController {
     })
 
     const localImageIds = [...(localVolume.imageIds ?? [])]
-    const engine = new RenderingEngine(`${this.renderingEngineId}-${gen}`)
+    const engine = new RenderingEngine(`${this.renderingEngineId}-${gen}-${Date.now()}`)
 
     this.activeVolumeId = volumeId
     this.activeVolumeImageIds = localImageIds
@@ -1545,11 +2765,11 @@ export class ViewerController {
 
     if (
       this.disposed ||
+      this.contextLost ||
       gen !== this.openGeneration ||
       signal?.aborted ||
       this.lifecycleAbort.signal.aborted
     ) {
-      // Tear down ONLY resources created by this stale generation without touching newer generations
       if (this.renderingEngine === engine) {
         this.releaseCornerstoneResources()
       } else {
@@ -1579,9 +2799,9 @@ export class ViewerController {
     }
 
     this.renderMode = "cornerstone-webgl2"
+    this.attachWebglContextListeners()
     engine.resize(true, false)
 
-    // Capture baseline parallelScale for each plane and hide staging canvases
     const worldLPS = this.crosshairVoxel
       ? voxelToWorldLPS(grid, this.crosshairVoxel)
       : geom.origin
@@ -1619,6 +2839,7 @@ export class ViewerController {
     this.windowWidth = width
     this.windowLevel = level
     this.windowPresetId = "custom"
+    this.capturePinnedRecoverySnapshot()
     this.applyWindowLevelToViewports()
     this.renderAllPlanes()
     this.emit()
@@ -1631,6 +2852,7 @@ export class ViewerController {
     this.windowWidth = preset.width
     this.windowLevel = preset.level
     this.windowPresetId = preset.id
+    this.capturePinnedRecoverySnapshot()
     this.applyWindowLevelToViewports()
     this.renderAllPlanes()
     this.emit()
@@ -1674,8 +2896,8 @@ export class ViewerController {
   }
 
   setCrosshairVoxel(voxelXYZ: readonly [number, number, number]): void {
-    if (this.disposed || !this.grid) return
-    const [nx, ny, nz] = this.grid.dimensionsXYZ
+    if (this.disposed || !this.dimensionsXYZ) return
+    const [nx, ny, nz] = this.dimensionsXYZ
     const next: [number, number, number] = [
       clampInt(voxelXYZ[0], 0, nx - 1),
       clampInt(voxelXYZ[1], 0, ny - 1),
@@ -1683,8 +2905,8 @@ export class ViewerController {
     ]
     const nextZ = next[2]
     this.crosshairVoxel = next
+    this.capturePinnedRecoverySnapshot()
 
-    // If axial slice is not yet hydrated, fetch it through SliceFetchScheduler
     if (this.hydratedSlices && this.hydratedSlices[nextZ] === 0) {
       void this.setSlice("axial", nextZ).catch((err) => {
         this.handleBackgroundSliceError(err)
@@ -1708,12 +2930,14 @@ export class ViewerController {
   }
 
   focus(target: ArtifactRef | Vec3): void {
-    if (this.disposed || !this.grid) return
+    if (this.disposed || !this.dimensionsXYZ) return
     if (Array.isArray(target)) {
-      this.setCrosshair(target as Vec3)
+      if (this.grid) {
+        this.setCrosshair(target as Vec3)
+      }
       return
     }
-    const [nx, ny, nz] = this.grid.dimensionsXYZ
+    const [nx, ny, nz] = this.dimensionsXYZ
     this.setCrosshairVoxel([
       Math.floor(nx / 2),
       Math.floor(ny / 2),
@@ -1722,30 +2946,40 @@ export class ViewerController {
   }
 
   async setSlice(plane: MprPlane, index: number): Promise<void> {
-    if (this.disposed || !this.grid || !this.crosshairVoxel || !this.volumeRef) {
+    if (
+      this.disposed ||
+      !this.dimensionsXYZ ||
+      !this.crosshairVoxel ||
+      !this.volumeRef ||
+      !this.activeSession
+    ) {
       return
     }
-    const [nx, ny, nz] = this.grid.dimensionsXYZ
+    const [nx, ny, nz] = this.dimensionsXYZ
     const [vx, vy, vz] = this.crosshairVoxel
 
     if (plane === "coronal") {
+      if (this.geometryCapability === "2d-only") return
       this.setCrosshairVoxel([vx, clampInt(index, 0, ny - 1), vz])
       return
     }
     if (plane === "sagittal") {
+      if (this.geometryCapability === "2d-only") return
       this.setCrosshairVoxel([clampInt(index, 0, nx - 1), vy, vz])
       return
     }
 
-    // Axial slice jump: coalesce rapid jumps & cancel stale reads via SliceFetchScheduler
     const targetZ = clampInt(index, 0, nz - 1)
     const seq = ++this.sliceJumpSequence
-    const gen = this.openGeneration
-    const volumeRef = this.volumeRef
+    const session = this.activeSession
+    const gen = session.openGeneration
+    const volumeRef = session.volume
+    const dataSource = session.dataSource
 
     if (this.hydratedSlices && this.hydratedSlices[targetZ] === 1) {
       this.crosshairVoxel = [vx, vy, targetZ]
       this.scheduler.cancelSupersededUserRequests(targetZ)
+      this.capturePinnedRecoverySnapshot()
       this.syncCrosshairToViewports()
       this.emit()
       return
@@ -1754,7 +2988,13 @@ export class ViewerController {
     try {
       const rawSlice = await this.scheduler.requestTargetSlice(
         targetZ,
-        (sig) => this.dataSource.readAxialSlice(volumeRef, targetZ, { signal: sig }),
+        (sig) =>
+          this.trackSessionCall(
+            session,
+            "slice",
+            `setSlice(z=${targetZ})`,
+            () => dataSource.readAxialSlice(volumeRef, targetZ, { signal: sig }),
+          ),
         this.activeOpenAbort?.signal,
       )
       if (
@@ -1769,22 +3009,28 @@ export class ViewerController {
         targetZ,
         nx,
         ny,
-        this.grid.dtype,
+        this.volumeDtype,
       )
+      this.applySliceQuality(validSlice)
       this.commitAxialSliceIntoSharedVolume(validSlice)
 
-      // Also fetch axial slice masks if 3D masks are not loaded yet
-      if (this.segmentationRef && this.dataSource.readSegmentMaskSlice) {
+      if (this.segmentationRef && dataSource.readSegmentMaskSlice) {
         const segRef = this.segmentationRef
         await Promise.all(
           this.segments.map(async (seg) => {
             if (seg.volumeMask || seg.axialSliceMasks.has(targetZ)) return
             try {
-              const maskSlice = await this.dataSource.readSegmentMaskSlice!(
-                segRef,
-                seg.segmentId,
-                targetZ,
-                { signal: this.activeOpenAbort?.signal },
+              const maskSlice = await this.trackSessionCall(
+                session,
+                "segmentation",
+                `readSegmentMaskSlice(${seg.segmentId}, z=${targetZ})`,
+                () =>
+                  dataSource.readSegmentMaskSlice!(
+                    segRef,
+                    seg.segmentId,
+                    targetZ,
+                    { signal: this.activeOpenAbort?.signal },
+                  ),
               )
               if (gen === this.openGeneration && !this.disposed) {
                 seg.axialSliceMasks.set(targetZ, maskSlice.maskU8)
@@ -1810,12 +3056,18 @@ export class ViewerController {
         targetZ,
       ]
       this.scheduler.markDisplayed(targetZ)
+      this.capturePinnedRecoverySnapshot()
+      this.evaluateResourceBudget()
       this.syncCrosshairToViewports()
       this.emit()
 
-      // Opportunistically prefetch adjacent slices if not yet hydrated
-      if (this.stage === "first-frame-ready" && this.prefetchRadius > 0) {
-        this.prefetchAdjacentSlices(gen, volumeRef, targetZ, nz)
+      if (
+        this.stage === "first-frame-ready" &&
+        this.prefetchRadius > 0 &&
+        !this.visibilityPaused &&
+        !this.budgetManager.isPrefetchPaused()
+      ) {
+        this.prefetchAdjacentSlices(session, targetZ, nz)
       }
     } catch (err) {
       if (isAbortLikeError(err) || this.disposed) {
@@ -1826,11 +3078,12 @@ export class ViewerController {
   }
 
   private prefetchAdjacentSlices(
-    gen: number,
-    volumeRef: ArtifactRef,
+    session: StudySessionContext,
     centerZ: number,
     nz: number,
   ): void {
+    if (this.visibilityPaused || this.budgetManager.isPrefetchPaused()) return
+    const gen = session.openGeneration
     const signal = this.activeOpenAbort?.signal
     for (let d = 1; d <= this.prefetchRadius; d += 1) {
       for (const candidate of [centerZ + d, centerZ - d]) {
@@ -1840,22 +3093,35 @@ export class ViewerController {
           .requestBackgroundSlice(
             candidate,
             (sig) =>
-              this.dataSource.readAxialSlice(volumeRef, candidate, {
-                signal: sig,
-              }),
+              this.trackSessionCall(
+                session,
+                "slice",
+                `prefetch(z=${candidate})`,
+                () =>
+                  session.dataSource.readAxialSlice(session.volume, candidate, {
+                    signal: sig,
+                  }),
+              ),
             signal,
           )
           .then((rawSlice) => {
-            if (this.disposed || gen !== this.openGeneration || !this.grid) return
-            const [nx, ny] = this.grid.dimensionsXYZ
+            if (
+              this.disposed ||
+              gen !== this.openGeneration ||
+              !this.dimensionsXYZ
+            ) {
+              return
+            }
+            const [nx, ny] = this.dimensionsXYZ
             const valid = validateAxialSlice(
               rawSlice,
               candidate,
               nx,
               ny,
-              this.grid.dtype,
+              this.volumeDtype,
             )
             this.commitAxialSliceIntoSharedVolume(valid)
+            this.evaluateResourceBudget()
           })
           .catch(() => {})
       }
@@ -1883,6 +3149,8 @@ export class ViewerController {
     const seg = this.findSegment(segmentId)
     if (!seg || seg.visible === visible) return
     seg.visible = visible
+    this.capturePinnedRecoverySnapshot()
+    this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
     this.renderOverlays()
     this.emit()
   }
@@ -1899,6 +3167,7 @@ export class ViewerController {
       clampInt(rgb[1], 0, 255),
       clampInt(rgb[2], 0, 255),
     ]
+    this.capturePinnedRecoverySnapshot()
     this.renderOverlays()
     this.emit()
   }
@@ -1908,6 +3177,7 @@ export class ViewerController {
     const seg = this.findSegment(segmentId)
     if (!seg) return
     seg.opacity = clampFloat(opacity, 0, 1)
+    this.capturePinnedRecoverySnapshot()
     this.renderOverlays()
     this.emit()
   }
@@ -1917,6 +3187,7 @@ export class ViewerController {
     if (segmentId === null) {
       if (this.selectedSegmentId === null) return
       this.selectedSegmentId = null
+      this.capturePinnedRecoverySnapshot()
       this.renderOverlays()
       this.emit()
       return
@@ -1925,6 +3196,7 @@ export class ViewerController {
     if (!seg) return
     if (this.selectedSegmentId === seg.segmentId) return
     this.selectedSegmentId = seg.segmentId
+    this.capturePinnedRecoverySnapshot()
     this.renderOverlays()
     this.emit()
   }
@@ -1932,7 +3204,16 @@ export class ViewerController {
   // --- Rendering & Synchronization ---
 
   private applyWindowLevelToViewports(): void {
-    if (!this.renderingEngine || !this.grid || !this.crosshairVoxel) return
+    if (
+      this.visibilityPaused ||
+      this.contextLost ||
+      !this.renderingEngine ||
+      !this.grid ||
+      !this.crosshairVoxel
+    ) {
+      if (this.visibilityPaused) this.renderDirtyWhileHidden = true
+      return
+    }
     const z = this.crosshairVoxel[2]
     const rescale = this.sliceRescale[z] ?? {
       rescaleSlope: 1,
@@ -1961,10 +3242,18 @@ export class ViewerController {
   }
 
   private syncCrosshairToViewports(): void {
-    if (!this.grid || !this.crosshairVoxel) return
-    const worldLPS = voxelToWorldLPS(this.grid, this.crosshairVoxel)
+    if (this.visibilityPaused) {
+      this.renderDirtyWhileHidden = true
+      return
+    }
+    if (this.contextLost || !this.dimensionsXYZ || !this.crosshairVoxel) return
 
-    if (this.renderingEngine && this.renderMode === "cornerstone-webgl2") {
+    if (
+      this.grid &&
+      this.renderingEngine &&
+      this.renderMode === "cornerstone-webgl2"
+    ) {
+      const worldLPS = voxelToWorldLPS(this.grid, this.crosshairVoxel)
       const viewportIds: string[] = []
       for (const plane of MPR_PLANES) {
         const binding = this.planeBindings.get(plane)!
@@ -2078,7 +3367,11 @@ export class ViewerController {
 
   private renderAllPlanes(): void {
     if (this.disposed) return
-    if (this.renderMode !== "cornerstone-webgl2") {
+    if (this.visibilityPaused) {
+      this.renderDirtyWhileHidden = true
+      return
+    }
+    if (!this.contextLost && this.renderMode !== "cornerstone-webgl2") {
       for (const plane of MPR_PLANES) {
         if (this.isPlaneActive(plane) || plane === "axial") {
           this.paintStagePlane(plane)
@@ -2089,24 +3382,28 @@ export class ViewerController {
   }
 
   /**
-   * Paint real windowed CT pixels for a plane onto its 2D stage canvas (used for Stage 1
-   * immediate axial first frame and Canvas2D fallback when WebGL2 is unavailable).
+   * Paint real full-resolution windowed pixels for a plane onto its 2D stage canvas
+   * (used for Stage 1 immediate axial first frame, 2D-only mode, Canvas2D fallback,
+   * and Step-4 `local-fullres-reslice` degraded rendering).
    */
   private paintStagePlane(plane: MprPlane): boolean {
-    if (!this.grid || !this.sharedVolumeData || !this.crosshairVoxel) {
+    if (!this.dimensionsXYZ || !this.sharedVolumeData || !this.crosshairVoxel) {
       return false
     }
     const binding = this.planeBindings.get(plane)
     if (!binding) return false
 
-    const [nx, ny, nz] = this.grid.dimensionsXYZ
+    const [nx, ny, nz] = this.dimensionsXYZ
     const [vx, vy, vz] = this.crosshairVoxel
 
     if (plane === "axial" && this.hydratedSlices?.[vz] !== 1) {
       return false
     }
-    if (plane !== "axial" && this.hydratedSliceCount < nz) {
-      return false
+    if (plane !== "axial") {
+      if (this.geometryCapability === "2d-only") return false
+      if (this.hydratedSliceCount + this.missingSliceIndices.size < nz) {
+        return false
+      }
     }
 
     const sliceW = plane === "sagittal" ? ny : nx
@@ -2255,19 +3552,40 @@ export class ViewerController {
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, width, height)
 
-    if (this.disposed || !this.grid || !this.crosshairVoxel) return
+    if (this.disposed) return
 
-    const [nx, ny, nz] = this.grid.dimensionsXYZ
+    if (this.contextLost) {
+      ctx.fillStyle = "rgba(40, 10, 14, 0.88)"
+      ctx.fillRect(0, 0, width, height)
+      ctx.fillStyle = "#ff9ba3"
+      ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace"
+      ctx.textAlign = "center"
+      ctx.fillText(
+        "WEBGL CONTEXT LOST — Recovering from pinned revision...",
+        width / 2,
+        height / 2,
+      )
+      return
+    }
+
+    if (!this.dimensionsXYZ || !this.crosshairVoxel) return
+
+    const [nx, ny, nz] = this.dimensionsXYZ
     const [vx, vy, vz] = this.crosshairVoxel
     const active = this.isPlaneActive(plane)
     const labels = this.orientationLabels[plane]
 
     if (!active) {
-      ctx.fillStyle = "rgba(150, 174, 200, 0.85)"
+      ctx.fillStyle =
+        this.geometryCapability === "2d-only"
+          ? "#ffb86c"
+          : "rgba(150, 174, 200, 0.85)"
       ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace"
       ctx.textAlign = "center"
       ctx.fillText(
-        `${plane.toUpperCase()} · Hydrating shared volume (${this.hydratedSliceCount}/${nz})...`,
+        this.geometryCapability === "2d-only"
+          ? `${plane.toUpperCase()} · 2D Only — 3D Quantitative Disabled`
+          : `${plane.toUpperCase()} · Hydrating shared volume (${this.hydratedSliceCount}/${nz})...`,
         width / 2,
         height / 2,
       )
@@ -2276,14 +3594,18 @@ export class ViewerController {
 
     const sliceW = plane === "sagittal" ? ny : nx
     const sliceH = plane === "axial" ? ny : nz
-    const worldLPS = voxelToWorldLPS(this.grid, this.crosshairVoxel)
 
     let p00: [number, number]
     let p10: [number, number]
     let p01: [number, number]
     let crosshairCanvas: [number, number]
 
-    if (this.renderingEngine && this.renderMode === "cornerstone-webgl2") {
+    if (
+      this.grid &&
+      this.renderingEngine &&
+      this.renderMode === "cornerstone-webgl2"
+    ) {
+      const worldLPS = voxelToWorldLPS(this.grid, this.crosshairVoxel)
       const vp = this.renderingEngine.getViewport(
         binding.viewportId,
       ) as Types.IVolumeViewport | undefined
@@ -2321,7 +3643,7 @@ export class ViewerController {
       crosshairCanvas = mapPt((u + 0.5) / sliceW, (v + 0.5) / sliceH)
     }
 
-    // Draw independent overlapping segment masks (selected segment drawn last with crisp border)
+    // Draw independent overlapping segment masks
     const visibleSegments = this.segments
       .filter((s) => s.visible && s.opacity > 0.01)
       .sort((a, b) => {
@@ -2348,13 +3670,13 @@ export class ViewerController {
             for (let y = 0; y < ny; y += 1) {
               const pxRow = y * nx
               for (let x = 0; x < nx; x += 1) {
-                if (sampleSegmentAtVoxel(seg, this.grid, x, y, vz)) {
+                if (sampleSegmentAtVoxel(seg, nx, x, y, vz)) {
                   const isEdge =
                     isSelected &&
-                    (!sampleSegmentAtVoxel(seg, this.grid, x - 1, y, vz) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, x + 1, y, vz) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, x, y - 1, vz) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, x, y + 1, vz))
+                    (!sampleSegmentAtVoxel(seg, nx, x - 1, y, vz) ||
+                      !sampleSegmentAtVoxel(seg, nx, x + 1, y, vz) ||
+                      !sampleSegmentAtVoxel(seg, nx, x, y - 1, vz) ||
+                      !sampleSegmentAtVoxel(seg, nx, x, y + 1, vz))
                   if (isEdge) {
                     blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
                   } else {
@@ -2368,13 +3690,13 @@ export class ViewerController {
               const z = nz - 1 - v
               const pxRow = v * nx
               for (let x = 0; x < nx; x += 1) {
-                if (sampleSegmentAtVoxel(seg, this.grid, x, vy, z)) {
+                if (sampleSegmentAtVoxel(seg, nx, x, vy, z)) {
                   const isEdge =
                     isSelected &&
-                    (!sampleSegmentAtVoxel(seg, this.grid, x - 1, vy, z) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, x + 1, vy, z) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, x, vy, z - 1) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, x, vy, z + 1))
+                    (!sampleSegmentAtVoxel(seg, nx, x - 1, vy, z) ||
+                      !sampleSegmentAtVoxel(seg, nx, x + 1, vy, z) ||
+                      !sampleSegmentAtVoxel(seg, nx, x, vy, z - 1) ||
+                      !sampleSegmentAtVoxel(seg, nx, x, vy, z + 1))
                   if (isEdge) {
                     blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
                   } else {
@@ -2388,13 +3710,13 @@ export class ViewerController {
               const z = nz - 1 - v
               const pxRow = v * ny
               for (let y = 0; y < ny; y += 1) {
-                if (sampleSegmentAtVoxel(seg, this.grid, vx, y, z)) {
+                if (sampleSegmentAtVoxel(seg, nx, vx, y, z)) {
                   const isEdge =
                     isSelected &&
-                    (!sampleSegmentAtVoxel(seg, this.grid, vx, y - 1, z) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, vx, y + 1, z) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, vx, y, z - 1) ||
-                      !sampleSegmentAtVoxel(seg, this.grid, vx, y, z + 1))
+                    (!sampleSegmentAtVoxel(seg, nx, vx, y - 1, z) ||
+                      !sampleSegmentAtVoxel(seg, nx, vx, y + 1, z) ||
+                      !sampleSegmentAtVoxel(seg, nx, vx, y, z - 1) ||
+                      !sampleSegmentAtVoxel(seg, nx, vx, y, z + 1))
                   if (isEdge) {
                     blendRgbaPixel(rgba, pxRow + y, 255, 255, 255, 0.95)
                   } else {
@@ -2440,7 +3762,7 @@ export class ViewerController {
     ctx.lineTo(width, cy)
     ctx.stroke()
 
-    // Orientation markers (A/P/R/L/S/I)
+    // Orientation markers
     ctx.fillStyle = "#ffe596"
     ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace"
     ctx.textAlign = "center"
@@ -2470,10 +3792,34 @@ export class ViewerController {
       width - 10,
       16,
     )
+
+    // Explicit bottom status badges for 2D-only, degraded frame quality, or local-fullres-reslice
+    let badgeY = height - 26
+    const strategy = this.budgetManager.getRenderStrategy()
+    if (this.geometryCapability === "2d-only") {
+      ctx.textAlign = "left"
+      ctx.fillStyle = "#ffb86c"
+      ctx.fillText("2D Only — 3D Quantitative Disabled", 10, badgeY)
+      badgeY -= 14
+    } else if (strategy === "local-fullres-reslice") {
+      ctx.textAlign = "left"
+      ctx.fillStyle = "#ffd166"
+      ctx.fillText(
+        `DEGRADED L${this.budgetManager.getDegradationLevel()}: local-fullres-reslice (exact LPS/HU)`,
+        10,
+        badgeY,
+      )
+      badgeY -= 14
+    }
+    if (this.frameQuality !== "verified-lossless") {
+      ctx.textAlign = "left"
+      ctx.fillStyle = "#ff9ba3"
+      ctx.fillText(frameQualityLabel(this.frameQuality), 10, badgeY)
+    }
   }
 
   resize(): void {
-    if (this.disposed) return
+    if (this.disposed || this.visibilityPaused) return
     if (this.renderingEngine && this.renderMode === "cornerstone-webgl2") {
       this.renderingEngine.resize(true, false)
     }
@@ -2502,6 +3848,7 @@ export class ViewerController {
   }
 
   probePlaneLandmarks(): Record<MprPlane, PlaneLandmarkProbe> {
+    const renderStrategy = this.budgetManager.getRenderStrategy()
     const buildEmpty = (plane: MprPlane): PlaneLandmarkProbe => ({
       plane,
       active: false,
@@ -2516,6 +3863,7 @@ export class ViewerController {
       canvasPoint: null,
       worldFromCanvasLPS: null,
       roundtripErrorMm: null,
+      renderStrategy,
     })
 
     const out: Record<MprPlane, PlaneLandmarkProbe> = {
@@ -2523,14 +3871,18 @@ export class ViewerController {
       coronal: buildEmpty("coronal"),
       sagittal: buildEmpty("sagittal"),
     }
-    if (!this.grid || !this.crosshairVoxel || !this.sharedVolumeData) {
+    if (!this.dimensionsXYZ || !this.crosshairVoxel || !this.sharedVolumeData) {
       return out
     }
 
-    const [nx, ny, nz] = this.grid.dimensionsXYZ
+    const [nx, ny, nz] = this.dimensionsXYZ
     const [vx, vy, vz] = this.crosshairVoxel
-    const worldLPS = voxelToWorldLPS(this.grid, [vx, vy, vz])
-    const offset = flatOffsetZYX(this.grid, [vx, vy, vz])
+    const worldLPS = this.grid
+      ? voxelToWorldLPS(this.grid, [vx, vy, vz])
+      : null
+    const offset = this.grid
+      ? flatOffsetZYX(this.grid, [vx, vy, vz])
+      : vx + nx * (vy + ny * vz)
     const rawValue =
       this.hydratedSlices?.[vz] === 1 ? this.sharedVolumeData[offset] : null
     const rescale = this.sliceRescale[vz] ?? {
@@ -2543,7 +3895,7 @@ export class ViewerController {
         : null
 
     const hitSegmentIds = this.segments
-      .filter((s) => sampleSegmentAtVoxel(s, this.grid!, vx, vy, vz))
+      .filter((s) => sampleSegmentAtVoxel(s, nx, vx, vy, vz))
       .map((s) => s.segmentId)
 
     for (const plane of MPR_PLANES) {
@@ -2557,7 +3909,11 @@ export class ViewerController {
       let roundtripErrorMm: number | null = null
 
       if (active) {
-        if (this.renderingEngine && this.renderMode === "cornerstone-webgl2") {
+        if (
+          worldLPS &&
+          this.renderingEngine &&
+          this.renderMode === "cornerstone-webgl2"
+        ) {
           const vp = this.renderingEngine.getViewport(
             binding.viewportId,
           ) as Types.IVolumeViewport | undefined
@@ -2583,8 +3939,8 @@ export class ViewerController {
             widthPoint(w, binding.pan[0], binding.zoom, (u + 0.5) / sliceW),
             widthPoint(h, binding.pan[1], binding.zoom, (v + 0.5) / sliceH),
           ]
-          worldFromCanvasLPS = [...worldLPS]
-          roundtripErrorMm = 0
+          worldFromCanvasLPS = worldLPS ? [...worldLPS] : null
+          roundtripErrorMm = worldLPS ? 0 : null
         }
       }
 
@@ -2594,7 +3950,7 @@ export class ViewerController {
         sliceIndex,
         sliceCount,
         voxelXYZ: [vx, vy, vz],
-        worldLPS: [...worldLPS],
+        worldLPS: worldLPS ? [...worldLPS] : null,
         rawValue,
         hu,
         hitSegmentIds: [...hitSegmentIds],
@@ -2602,6 +3958,7 @@ export class ViewerController {
         canvasPoint,
         worldFromCanvasLPS,
         roundtripErrorMm,
+        renderStrategy,
       }
     }
 
@@ -2627,6 +3984,18 @@ export class ViewerController {
     }
   }
 
+  private countActiveListeners(): number {
+    if (this.disposed) return 0
+    let count = this.listeners.size
+    if (this.documentVisibilityListenerAttached) count += 1
+    if (this.hostAbortListenerAttached) count += 1
+    for (const binding of this.planeBindings.values()) {
+      if (!binding.listenerAbort.signal.aborted) count += 1
+    }
+    count += this.attachedWebglCanvases.length * 2
+    return count
+  }
+
   getTelemetrySnapshot(): ViewerTelemetry {
     const csVolumes = cache.getVolumes()
     const csCacheBytes = cache.getCacheSize()
@@ -2645,43 +4014,60 @@ export class ViewerController {
         ? cornerstoneCachedVolumeCount
         : sharedVolumeCount
 
-    let maskBufferBytes = 0
-    if (!this.disposed) {
-      for (const seg of this.segments) {
-        if (seg.volumeMask) {
-          maskBufferBytes += seg.volumeMask.maskData.byteLength
-        }
-        for (const sl of seg.axialSliceMasks.values()) {
-          maskBufferBytes += sl.byteLength
-        }
-      }
-    }
+    const sharedVolumeBytes =
+      !this.disposed && this.sharedVolumeData
+        ? this.sharedVolumeData.byteLength
+        : 0
+    const maskBufferBytes = this.computeMaskBufferBytes()
+    const stagingArrayBytes = this.computeStagingArrayBytes()
 
-    const activeViewportCount = this.disposed
-      ? 0
-      : this.stage === "mpr-ready"
-        ? this.layout === "axial"
-          ? 1
-          : 3
-        : this.interactive
-          ? 1
-          : 0
+    const budgetSnap = this.disposed
+      ? this.budgetManager.snapshot()
+      : this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
+
+    const activeViewportCount =
+      this.disposed || this.contextLost
+        ? 0
+        : this.stage === "mpr-ready" && this.geometryCapability !== "2d-only"
+          ? this.layout === "axial"
+            ? 1
+            : 3
+          : this.interactive
+            ? 1
+            : 0
 
     return {
       renderMode: this.renderMode,
+      renderStrategy: budgetSnap.renderStrategy,
       cachedVolumeCount,
       cornerstoneCachedVolumeCount,
       sharedVolumeCount,
       cornerstoneCacheBytes: csCacheBytes,
       cornerstoneGpuMemoryBytes: csGpuBytes,
-      sharedVolumeBytes:
-        !this.disposed && this.sharedVolumeData
-          ? this.sharedVolumeData.byteLength
-          : 0,
+      imageCacheBytes: budgetSnap.imageCacheBytes,
+      extraArrayBytes: budgetSnap.extraArrayBytes,
+      gpuTextureBytes: budgetSnap.gpuTextureBytes,
+      previewMeshBytes: budgetSnap.previewMeshBytes,
+      previewMeshLod: budgetSnap.previewMeshLod,
+      sharedVolumeBytes,
       maskBufferBytes,
+      stagingArrayBytes,
+      pinnedResourceCount: budgetSnap.pinnedResourceCount,
+      unpinnedResourceCount: budgetSnap.unpinnedResourceCount,
+      evictedUnpinnedCount: budgetSnap.evictedUnpinnedCount,
+      degradationLevel: budgetSnap.degradationLevel,
+      degradationReasons: budgetSnap.degradationReasons,
+      prefetchPaused: budgetSnap.prefetchPaused,
+      budgetLimits: budgetSnap.budgetLimits,
+      cpuTotalBytes: budgetSnap.cpuTotalBytes,
+      cpuUtilizationRatio: budgetSnap.cpuUtilizationRatio,
+      gpuUtilizationRatio: budgetSnap.gpuUtilizationRatio,
       activeViewportCount,
+      activeListenerCount: this.countActiveListeners(),
+      contextLossCount: this.contextLossCount,
+      contextRecoveryCount: this.contextRecoveryCount,
       hydratedSliceCount: this.hydratedSliceCount,
-      totalSliceCount: this.grid?.dimensionsXYZ[2] ?? 0,
+      totalSliceCount: this.dimensionsXYZ?.[2] ?? 0,
       reusedSliceCount: this.reusedSliceCount,
       jsHeapUsedBytes: readJsHeapUsedBytes(),
       driverLimits: { ...this.driverLimits },
@@ -2691,10 +4077,15 @@ export class ViewerController {
 
   snapshot(): ViewerState {
     let crosshair: ViewerCrosshairState | null = null
-    if (this.grid && this.crosshairVoxel && this.sharedVolumeData) {
+    if (this.dimensionsXYZ && this.crosshairVoxel && this.sharedVolumeData) {
+      const [nx, ny] = this.dimensionsXYZ
       const [vx, vy, vz] = this.crosshairVoxel
-      const worldLPS = voxelToWorldLPS(this.grid, [vx, vy, vz])
-      const offset = flatOffsetZYX(this.grid, [vx, vy, vz])
+      const worldLPS = this.grid
+        ? voxelToWorldLPS(this.grid, [vx, vy, vz])
+        : null
+      const offset = this.grid
+        ? flatOffsetZYX(this.grid, [vx, vy, vz])
+        : vx + nx * (vy + ny * vz)
       const isHydrated = this.hydratedSlices?.[vz] === 1
       const rawValue = isHydrated ? this.sharedVolumeData[offset] : null
       const rescale = this.sliceRescale[vz] ?? {
@@ -2709,7 +4100,7 @@ export class ViewerController {
           : null
 
       const hitSegments = this.segments
-        .filter((seg) => sampleSegmentAtVoxel(seg, this.grid!, vx, vy, vz))
+        .filter((seg) => sampleSegmentAtVoxel(seg, nx, vx, vy, vz))
         .map((seg) => ({
           segmentId: seg.segmentId,
           segmentNumber: seg.segmentNumber,
@@ -2727,7 +4118,7 @@ export class ViewerController {
       }
     }
 
-    const [nx, ny, nz] = this.grid?.dimensionsXYZ ?? [0, 0, 0]
+    const [nx, ny, nz] = this.dimensionsXYZ ?? [0, 0, 0]
     const [vx, vy, vz] = this.crosshairVoxel ?? [0, 0, 0]
 
     const makePlaneStatus = (plane: MprPlane): PlaneSliceStatus => {
@@ -2757,10 +4148,10 @@ export class ViewerController {
       volumeMm3: seg.volumeMm3,
       volumeMl: seg.volumeMl,
       hitAtCrosshair:
-        this.grid && this.crosshairVoxel
+        this.dimensionsXYZ && this.crosshairVoxel
           ? sampleSegmentAtVoxel(
               seg,
-              this.grid,
+              this.dimensionsXYZ[0],
               this.crosshairVoxel[0],
               this.crosshairVoxel[1],
               this.crosshairVoxel[2],
@@ -2775,6 +4166,23 @@ export class ViewerController {
       interactive: this.interactive,
       mounted: !this.disposed,
       disposed: this.disposed,
+      visibilityPaused: this.visibilityPaused,
+      contextLost: this.contextLost,
+      studySessionId: this.activeSession?.studySessionId ?? null,
+      openGeneration: this.openGeneration,
+      projectId: this.activeSession?.projectId ?? null,
+      workspaceId: this.activeSession?.workspaceId ?? null,
+      authSessionId: this.activeSession?.authSessionId ?? null,
+      activeStudyPermissions: this.activeSession
+        ? [...this.activeSession.permissions]
+        : [],
+      isolatedLateEventCount: this.isolatedLateEventCount,
+      isolatedLateEvents: [...this.isolatedLateEvents],
+      geometryCapability: this.geometryCapability,
+      missingGeometryFields: [...this.missingGeometryFields],
+      frameQuality: this.frameQuality,
+      frameQualityReason: this.frameQualityReason,
+      capabilities: this.computeCapabilities(),
       volumeRef: this.volumeRef ? { ...this.volumeRef } : null,
       volumeName: this.volumeName,
       segmentationRef: this.segmentationRef ? { ...this.segmentationRef } : null,
@@ -2827,6 +4235,7 @@ export class ViewerController {
   }
 
   private releaseCornerstoneResources(): void {
+    this.detachWebglContextListeners()
     if (this.renderingEngine) {
       try {
         this.renderingEngine.destroy()
@@ -2860,6 +4269,7 @@ export class ViewerController {
   private releaseActiveVolumeResources(): void {
     this.releaseCornerstoneResources()
     this.grid = null
+    this.dimensionsXYZ = null
     this.sharedVolumeData = null
     this.hydratedSlices = null
     this.hydratedSliceCount = 0
@@ -2878,13 +4288,21 @@ export class ViewerController {
     if (this.disposed) return
     this.disposed = true
     this.interactive = false
+    this.contextLost = false
+    this.visibilityPaused = false
     this.stage = "disposed"
 
     this.hostSignal?.removeEventListener("abort", this.onHostAbort)
+    this.hostAbortListenerAttached = false
+    this.documentVisibilityListenerAttached = false
     this.cancelInFlightOpen("ViewerController disposed.")
     this.lifecycleAbort.abort()
     this.scheduler.dispose()
     this.releaseActiveVolumeResources()
+    this.budgetManager.resetForRelease()
+    this.activeSession = null
+    this.defaultDataSource = null
+    this.pinnedRecoveryTarget = null
 
     for (const binding of this.planeBindings.values()) {
       binding.listenerAbort.abort()
