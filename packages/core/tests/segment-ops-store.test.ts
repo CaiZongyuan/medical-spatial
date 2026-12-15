@@ -795,4 +795,252 @@ describe("MS-22 Core Segment Ops Store & D03 Auth-First", () => {
     expect(store.verifyWorkspace().ok).toBe(true)
     store.close()
   })
+
+  it("enforces D03 assertAuthorized BEFORE idempotency for partitionGroup mutex neighbors and cross-project intensitySourceRef (Blockers 1 & 2)", async () => {
+    const wsDir = makeTempDir("ms22-core-b1b2-")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms22-core",
+    })
+    openStores.push(store)
+    store.createProject({ projectId: "proj-liver", name: "Liver" })
+    store.createProject({ projectId: "proj-secret", name: "Secret" })
+    const { segRef, grid } = seedMultiSegmentReference(store, "proj-liver")
+
+    // Seed a volume inside proj-secret to test cross-project intensitySourceRef rejection
+    const secretVol = store.putVolume({
+      projectId: "proj-secret",
+      artifactId: "vol-secret-1",
+      name: "Secret CT",
+      actorId: "seed-importer",
+      idempotencyKey: "seed-secret-vol",
+      grid,
+      bytes: new Uint8Array(32 * 32 * 8),
+    })
+    const secretVolRef = {
+      id: secretVol.revision.id,
+      revision: secretVol.revision.revision,
+    }
+
+    const { adapter } = makeFakeWorker()
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+      {
+        workerAdapter: {
+          executeProbeCompute: async () => ({
+            ok: false,
+            error: {
+              code: "UNSUPPORTED_OPERATION",
+              message: "unused",
+              retryable: false,
+            },
+          }),
+          ...adapter,
+        },
+      },
+    )
+
+    const writerFull = makePrincipal({
+      allowedSegments: ["seg-1-liver", "seg-2-zone-a", "seg-3-zone-b"],
+    })
+    const writerOnlyA = makePrincipal({
+      allowedSegments: ["seg-2-zone-a"],
+    })
+
+    await registry.execute({
+      operationId: "draft.create",
+      principal: writerFull,
+      workspaceId: "ws-ms22-core",
+      projectId: "proj-liver",
+      idempotencyKey: "b1b2-draft",
+      input: { base: segRef, draftId: "draft-b1b2" },
+    })
+
+    // Assign partitionGroup "couinaud-grp" to BOTH seg-2-zone-a and seg-3-zone-b
+    const semA = await registry.execute({
+      operationId: "segmentation.updateSegmentSemantics",
+      principal: writerFull,
+      workspaceId: "ws-ms22-core",
+      projectId: "proj-liver",
+      idempotencyKey: "b1b2-sem-a",
+      input: {
+        draftId: "draft-b1b2",
+        expectedHead: segRef,
+        segmentId: "seg-2-zone-a",
+        partitionGroup: "couinaud-grp",
+      },
+    })
+    const headAfterA = (
+      semA as { response: { data: { head: { id: string; revision: number } } } }
+    ).response.data.head
+
+    const semB = await registry.execute({
+      operationId: "segmentation.updateSegmentSemantics",
+      principal: writerFull,
+      workspaceId: "ws-ms22-core",
+      projectId: "proj-liver",
+      idempotencyKey: "b1b2-sem-b",
+      input: {
+        draftId: "draft-b1b2",
+        expectedHead: headAfterA,
+        segmentId: "seg-3-zone-b",
+        partitionGroup: "couinaud-grp",
+      },
+    })
+    const headAfterB = (
+      semB as { response: { data: { head: { id: string; revision: number } } } }
+    ).response.data.head
+
+    const poly = [
+      [-90, -40, 16],
+      [-80, -40, 16],
+      [-80, -30, 16],
+      [-90, -30, 16],
+    ]
+
+    // 1a. Commit contour using partitionGroup (NO explicit mutexSegmentIds!)
+    const contourInput = {
+      draftId: "draft-b1b2",
+      expectedHead: headAfterB,
+      segmentId: "seg-2-zone-a",
+      action: "fill",
+      plane: "axial",
+      sliceIndex: 3,
+      polygonLPS: poly,
+      normalLPS: [0, 0, 1],
+      partitionPolicy: {
+        mode: "mutually-exclusive",
+        partitionGroup: "couinaud-grp",
+      },
+    }
+    const cRes = await registry.execute({
+      operationId: "annotation.applyContour",
+      principal: writerFull,
+      workspaceId: "ws-ms22-core",
+      projectId: "proj-liver",
+      idempotencyKey: "k-pg-contour",
+      input: contourInput,
+    })
+    const headAfterC = (
+      cRes as { response: { data: { head: { id: string; revision: number } } } }
+    ).response.data.head
+
+    // Blocker-1 Replay check on applyContour: revoked seg-3-zone-b principal reuses SAME key -> MUST fail PERMISSION_DENIED!
+    await expect(
+      registry.execute({
+        operationId: "annotation.applyContour",
+        principal: writerOnlyA,
+        workspaceId: "ws-ms22-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-pg-contour",
+        input: contourInput,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: {
+        reason: "UNAUTHORIZED_NEIGHBOR_SEGMENT",
+        failedObjects: [expect.objectContaining({ segmentId: "seg-3-zone-b" })],
+      },
+    })
+
+    // 1b. Commit applyPatch using partitionGroup (NO explicit mutexSegmentIds!)
+    const patchInput = {
+      draftId: "draft-b1b2",
+      expectedHead: headAfterC,
+      segmentId: "seg-2-zone-a",
+      bboxIjk: [4, 16, 4, 16, 3, 4],
+      expectedBeforeDigestSha256: "a".repeat(64),
+      patchEncoding: "bitmap-xor",
+      payloadBase64: Buffer.alloc(24).toString("base64"),
+      partitionPolicy: {
+        mode: "mutually-exclusive",
+        partitionGroup: "couinaud-grp",
+      },
+    }
+    await registry.execute({
+      operationId: "segmentation.applyPatch",
+      principal: writerFull,
+      workspaceId: "ws-ms22-core",
+      projectId: "proj-liver",
+      idempotencyKey: "k-pg-patch",
+      input: patchInput,
+    })
+
+    // Blocker-1 Replay check on applyPatch: revoked seg-3-zone-b principal reuses SAME key -> MUST fail PERMISSION_DENIED!
+    await expect(
+      registry.execute({
+        operationId: "segmentation.applyPatch",
+        principal: writerOnlyA,
+        workspaceId: "ws-ms22-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-pg-patch",
+        input: patchInput,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: {
+        reason: "UNAUTHORIZED_NEIGHBOR_SEGMENT",
+        failedObjects: [expect.objectContaining({ segmentId: "seg-3-zone-b" })],
+      },
+    })
+
+    // 2. Blocker-2: Cross-project intensitySourceRef rejected in assertAuthorized BEFORE idempotency lookup!
+    // Even reusing an already-committed idempotencyKey ("b1b2-sem-a") MUST reject with PERMISSION_DENIED, not IDEMPOTENCY_CONFLICT!
+    await expect(
+      registry.execute({
+        operationId: "segmentation.updateSegmentSemantics",
+        principal: writerFull,
+        workspaceId: "ws-ms22-core",
+        projectId: "proj-liver",
+        idempotencyKey: "b1b2-sem-a",
+        input: {
+          draftId: "draft-b1b2",
+          expectedHead: headAfterC,
+          segmentId: "seg-2-zone-a",
+          intensitySourceRef: secretVolRef,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "CROSS_PROJECT_INTENSITY_SOURCE" },
+    })
+
+    // Also reject cross-project displayState.intensitySourceRef on applyContour and applyPatch BEFORE idempotency!
+    await expect(
+      registry.execute({
+        operationId: "annotation.applyContour",
+        principal: writerFull,
+        workspaceId: "ws-ms22-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-pg-contour",
+        input: {
+          ...contourInput,
+          displayState: { intensitySourceRef: secretVolRef },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "CROSS_PROJECT_INTENSITY_SOURCE" },
+    })
+
+    await expect(
+      registry.execute({
+        operationId: "segmentation.applyPatch",
+        principal: writerFull,
+        workspaceId: "ws-ms22-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-pg-patch",
+        input: {
+          ...patchInput,
+          displayState: { intensitySourceRef: secretVolRef },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "CROSS_PROJECT_INTENSITY_SOURCE" },
+    })
+
+    expect(store.verifyWorkspace().ok).toBe(true)
+    store.close()
+  })
 })

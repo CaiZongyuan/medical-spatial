@@ -825,3 +825,122 @@ def test_protocol_handle_message_contour_and_patch(tmp_path: pathlib.Path) -> No
     assert err_resp["error"]["code"] == "INVALID_ARGUMENT"
     assert err_resp["error"]["details"]["reason"] == "NON_COPLANAR_POLYGON"
     assert err_resp["error"]["details"]["failedObjects"][0]["segmentId"] == "seg-1"
+
+
+def test_blocker3_mutex_multi_object_patch_overlap_and_inline_rle_error_mapping(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Blocker-3 + Polish-1: conflicting multi-object mutex patch rejects atomically; bad inline rle-xor -> INVALID_ARGUMENT."""
+    grid = _make_grid((16, 16, 4), (1.0, 1.0, 1.0))
+    mask_a = np.zeros((4, 16, 16), dtype=np.uint8)
+    mask_b = np.zeros((4, 16, 16), dtype=np.uint8)
+    mask_a[1, 2:6, 2:6] = 1
+    mask_b[1, 10:14, 10:14] = 1
+
+    seg_a = _build_segment(mask_a, grid, seg_id="seg-a", seg_num=1, label="ZoneA", out_dir=tmp_path)
+    seg_b = _build_segment(mask_b, grid, seg_id="seg-b", seg_num=2, label="ZoneB", out_dir=tmp_path)
+
+    bbox = [6, 10, 6, 10, 1, 2]  # 4x4x1 empty in both seg-a and seg-b
+    before_sha_a = compute_region_packed_sha256(mask_a[1:2, 6:10, 6:10])
+    before_sha_b = compute_region_packed_sha256(mask_b[1:2, 6:10, 6:10])
+
+    # Both patches flip the exact same 2x2 = 4 voxels from 0 -> 1!
+    xor_crop = np.zeros((1, 4, 4), dtype=np.uint8)
+    xor_crop[0, 1:3, 1:3] = 1
+    patch_b64 = base64.b64encode(encode_rle_xor_patch(xor_crop)).decode("ascii")
+
+    out_conflict = tmp_path / "mutex_patch_conflict"
+    with pytest.raises(AnnotationError) as exc_conflict:
+        apply_patch_operation(
+            regular_grid=grid,
+            target_segments=[seg_a, seg_b],
+            mutex_segments=[],
+            other_segments=[],
+            existing_overlap_summary=[],
+            patch_request={
+                "commandId": "cmd-mutex-conflict",
+                "patches": [
+                    {
+                        "segmentId": "seg-a",
+                        "bboxIjk": bbox,
+                        "expectedBeforeDigestSha256": before_sha_a,
+                        "patchEncoding": "rle-xor",
+                        "payloadBase64": patch_b64,
+                    },
+                    {
+                        "segmentId": "seg-b",
+                        "bboxIjk": bbox,
+                        "expectedBeforeDigestSha256": before_sha_b,
+                        "patchEncoding": "rle-xor",
+                        "payloadBase64": patch_b64,
+                    },
+                ],
+                "partitionMode": "mutually-exclusive",
+                "mutexSegmentIds": ["seg-a", "seg-b"],
+            },
+            output_dir=out_conflict,
+        )
+    assert exc_conflict.value.code == "INVALID_ARGUMENT"
+    assert exc_conflict.value.details is not None
+    assert exc_conflict.value.details["reason"] == "MUTEX_PATCH_OVERLAP"
+    failed_ids = {f["segmentId"] for f in exc_conflict.value.details["failedObjects"]}
+    assert failed_ids == {"seg-a", "seg-b"}
+    assert all(f["details"]["overlapVoxelCount"] == 4 for f in exc_conflict.value.details["failedObjects"])
+    assert not out_conflict.exists()
+
+    # Polish-1: Malformed inline rle-xor payload maps to INVALID_ARGUMENT (not CORRUPT_ASSET)
+    bad_inline_b64 = base64.b64encode(b"MXP1\x01\x00\xff").decode("ascii")
+    with pytest.raises(AnnotationError) as exc_inline:
+        apply_patch_operation(
+            regular_grid=grid,
+            target_segments=[seg_a],
+            mutex_segments=[],
+            other_segments=[],
+            existing_overlap_summary=[],
+            patch_request={
+                "commandId": "cmd-bad-inline-rle",
+                "patches": [
+                    {
+                        "segmentId": "seg-a",
+                        "bboxIjk": bbox,
+                        "expectedBeforeDigestSha256": before_sha_a,
+                        "patchEncoding": "rle-xor",
+                        "payloadBase64": bad_inline_b64,
+                    }
+                ],
+                "partitionMode": "allow-overlap",
+                "mutexSegmentIds": [],
+            },
+            output_dir=tmp_path / "bad_inline_out",
+        )
+    assert exc_inline.value.code == "INVALID_ARGUMENT"
+    assert exc_inline.value.details["reason"] == "INVALID_PATCH_PAYLOAD"
+
+    # Stored CAS file corruption still reports CORRUPT_ASSET
+    corrupt_cas_file = tmp_path / "corrupt_cas.xor.bin"
+    corrupt_cas_file.write_bytes(b"MXP1\x01\x00\xff")
+    with pytest.raises(AnnotationError) as exc_cas:
+        apply_patch_operation(
+            regular_grid=grid,
+            target_segments=[seg_a],
+            mutex_segments=[],
+            other_segments=[],
+            existing_overlap_summary=[],
+            patch_request={
+                "commandId": "cmd-bad-cas-rle",
+                "patches": [
+                    {
+                        "segmentId": "seg-a",
+                        "bboxIjk": bbox,
+                        "expectedBeforeDigestSha256": before_sha_a,
+                        "patchEncoding": "rle-xor",
+                        "patchPayloadPath": str(corrupt_cas_file),
+                    }
+                ],
+                "partitionMode": "allow-overlap",
+                "mutexSegmentIds": [],
+            },
+            output_dir=tmp_path / "bad_cas_out",
+        )
+    assert exc_cas.value.code == "CORRUPT_ASSET"
+

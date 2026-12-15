@@ -361,6 +361,30 @@ describe("MS-22 E2E Contour, Scissors, Local Patch, Overlap & Mutually-Exclusive
     expect(semOutA.regularGrid).toEqual(grid)
     expect(hasLeakedPath(semJsonA)).toBe(false)
 
+    // Blocker-4 regression: TS updateSegmentSemantics digests on an integer-affine grid MUST match
+    // Python Spatial Worker's canonical JSON float serialization byte-for-byte on a subsequent no-op contour!
+    const emptyCornerPoly = rectPolygonLps(grid.voxelToWorld, 0, 1, 3, 1, 3)
+    const noopCheck = await project.drafts.applyContour({
+      draftId: draft.draft.draftId,
+      expectedHead: semOutA.head,
+      segmentId: "seg-zone-a",
+      action: "erase",
+      plane: "axial",
+      sliceIndex: 0,
+      polygonLPS: emptyCornerPoly,
+      normalLPS: [0, 0, 1],
+      idempotencyKey: "ms22-b4-digest-parity-noop",
+    })
+    expect(noopCheck.noChange).toBe(true)
+    expect(noopCheck.head).toEqual(semOutA.head)
+    expect(noopCheck.segmentPatches[0].beforeObjectDigestSha256).toBe(
+      semOutA.segment.objectDigestSha256,
+    )
+    expect(noopCheck.contentDigestSha256).toBe(semOutA.contentDigestSha256)
+    expect(noopCheck.segmentationLogicalDigestSha256).toBe(
+      semOutA.segmentationLogicalDigestSha256,
+    )
+
     const semOutB = await project.drafts.updateSegmentSemantics({
       draftId: draft.draft.draftId,
       expectedHead: semOutA.head,

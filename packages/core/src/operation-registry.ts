@@ -2036,6 +2036,11 @@ export function registerDefaultCoreOperations(
       typeof options.workerAdapter.executeSegmentationApplyPatch === "function"
         ? (options.workerAdapter as SegmentOpsWorkerAdapter)
         : undefined,
+    segReadMaskWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegReadMask === "function"
+        ? (options.workerAdapter as SegReadMaskWorkerAdapter)
+        : undefined,
   })
   registerBuiltinObservationOperations(registry, {
     observationWorkerAdapter:

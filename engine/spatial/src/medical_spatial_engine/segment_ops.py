@@ -1397,10 +1397,24 @@ def _decode_incoming_patch_bytes(
     declared_encoding: str,
     local_dims_xyz: tuple[int, int, int],
     segment_id: str,
+    is_inline: bool = True,
 ) -> np.ndarray:
     lx, ly, lz = local_dims_xyz
     if len(raw_bytes) >= 5 and raw_bytes[:4] == XOR_PATCH_MAGIC:
-        actual_enc, xor_crop = decode_xor_patch(raw_bytes, local_dims_xyz)
+        try:
+            actual_enc, xor_crop = decode_xor_patch(raw_bytes, local_dims_xyz)
+        except AnnotationError as exc:
+            err_code = "INVALID_ARGUMENT" if is_inline else exc.code
+            raise AnnotationError(
+                err_code,
+                exc.message,
+                details={
+                    "reason": "INVALID_PATCH_PAYLOAD",
+                    "failedObjects": [
+                        _obj_diag(segment_id, err_code, "INVALID_PATCH_PAYLOAD", exc.message)
+                    ],
+                },
+            ) from exc
         if actual_enc != declared_encoding:
             msg = (
                 f"Patch encoding mismatch for segment '{segment_id}': "
@@ -1439,13 +1453,14 @@ def _decode_incoming_patch_bytes(
         packed = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((lz, ly, row_stride))
         return np.ascontiguousarray(np.unpackbits(packed, axis=2, count=lx, bitorder="little"))
 
+    err_code = "INVALID_ARGUMENT" if is_inline else "CORRUPT_ASSET"
     msg = f"Invalid MXP1 {declared_encoding} patch payload for segment '{segment_id}'."
     raise AnnotationError(
-        "CORRUPT_ASSET",
+        err_code,
         msg,
         details={
             "reason": "INVALID_PATCH_PAYLOAD",
-            "failedObjects": [_obj_diag(segment_id, "CORRUPT_ASSET", "INVALID_PATCH_PAYLOAD", msg)],
+            "failedObjects": [_obj_diag(segment_id, err_code, "INVALID_PATCH_PAYLOAD", msg)],
         },
     )
 
@@ -1734,6 +1749,7 @@ def apply_patch_operation(
                 declared_encoding=declared_enc,
                 local_dims_xyz=(x1 - x0, y1 - y0, z1 - z0),
                 segment_id=sid,
+                is_inline=(patch_path is None),
             )
         except AnnotationError as exc:
             precheck_code = exc.code
@@ -1780,6 +1796,8 @@ def apply_patch_operation(
         combined_added |= (b_mask == 0) & (a_mask == 1)
 
     # Step 3: If mutually-exclusive mode (forward patch, not inverse), subtract newly added voxels from mutex neighbors
+    # and strictly enforce pairwise disjointness across ALL segments in the mutually-exclusive group before writing!
+    enforce_mutex_ids: list[str] | None = None
     if partition_mode == "mutually-exclusive" and not is_inverse:
         for m_seg in mutex_segments:
             m_id = str(m_seg["segmentId"])
@@ -1806,6 +1824,50 @@ def apply_patch_operation(
             m_after[combined_added] = 0
             after_masks[m_id] = m_after
 
+        enforce_mutex_ids = list(ordered_ids)
+        if len(enforce_mutex_ids) >= 2:
+            conflict_diags: list[dict[str, Any]] = []
+            seen_conflict_segs: set[str] = set()
+            for i in range(len(enforce_mutex_ids)):
+                for j in range(i + 1, len(enforce_mutex_ids)):
+                    sa, sb = enforce_mutex_ids[i], enforce_mutex_ids[j]
+                    ov = int(np.count_nonzero((after_masks[sa] > 0) & (after_masks[sb] > 0)))
+                    if ov > 0:
+                        if sa not in seen_conflict_segs:
+                            seen_conflict_segs.add(sa)
+                            conflict_diags.append(
+                                _obj_diag(
+                                    sa,
+                                    "INVALID_ARGUMENT",
+                                    "MUTEX_PATCH_OVERLAP",
+                                    f"Mutually-exclusive patch produces {ov} overlapping voxel(s) between '{sa}' and '{sb}'.",
+                                    {"conflictingSegmentId": sb, "overlapVoxelCount": ov},
+                                )
+                            )
+                        if sb not in seen_conflict_segs:
+                            seen_conflict_segs.add(sb)
+                            conflict_diags.append(
+                                _obj_diag(
+                                    sb,
+                                    "INVALID_ARGUMENT",
+                                    "MUTEX_PATCH_OVERLAP",
+                                    f"Mutually-exclusive patch produces {ov} overlapping voxel(s) between '{sb}' and '{sa}'.",
+                                    {"conflictingSegmentId": sa, "overlapVoxelCount": ov},
+                                )
+                            )
+            if conflict_diags:
+                raise AnnotationError(
+                    "INVALID_ARGUMENT",
+                    "Atomic rejection: mutually-exclusive patch batch produces overlapping voxels across partition members.",
+                    details={
+                        "reason": "MUTEX_PATCH_OVERLAP",
+                        "failedObjects": conflict_diags,
+                    },
+                    suggestions=[
+                        "Ensure patches targeting segments in the same mutually-exclusive partition group do not overlap."
+                    ],
+                )
+
     # Step 4: Finalize atomically across all affected segments
     finalized = _finalize_multi_segment_updates(
         canonical_grid=canonical_grid,
@@ -1829,7 +1891,7 @@ def apply_patch_operation(
         allowed_input_root=allowed_input_root,
         roi_tuple=roi_tuple,
         authorized_segment_ids=authorized_ids,
-        enforce_mutex_group_ids=None,
+        enforce_mutex_group_ids=enforce_mutex_ids,
     )
 
     if emit_stderr is not None:

@@ -29,6 +29,8 @@ import { SafeIdSchema } from "./store.js"
 
 // --- Partition Policy, Display Layer State & Per-Object Diagnostics ---
 
+export const MAX_INLINE_PATCH_BASE64_LENGTH = 11_184_812 as const
+
 export const PartitionModeSchema = z.enum([
   "allow-overlap",
   "mutually-exclusive",
@@ -311,6 +313,7 @@ export const LocalBinaryPatchSpecSchema = z
     expectedBeforeBitsBase64: z
       .string()
       .min(1)
+      .max(MAX_INLINE_PATCH_BASE64_LENGTH)
       .optional()
       .describe(
         "Optional explicit row-padded LSB-first bit-packed pre-value region bitmap verified bit-for-bit before applying XOR.",
@@ -321,11 +324,13 @@ export const LocalBinaryPatchSpecSchema = z
     payloadBase64: z
       .string()
       .min(1)
+      .max(MAX_INLINE_PATCH_BASE64_LENGTH)
       .optional()
       .describe("Base64-encoded MXP1 XOR patch payload (or raw packed bits for bitmap-xor)."),
     xorBitsBase64: z
       .string()
       .min(1)
+      .max(MAX_INLINE_PATCH_BASE64_LENGTH)
       .optional()
       .describe("Alias for payloadBase64 carrying XOR patch bits."),
     patchAssetId: SafeIdSchema.optional().describe(
@@ -381,6 +386,7 @@ export const ApplyPatchInputSchema = z
     expectedBeforeBitsBase64: z
       .string()
       .min(1)
+      .max(MAX_INLINE_PATCH_BASE64_LENGTH)
       .optional()
       .describe(
         "Optional explicit row-padded LSB-first packed pre-value bitmap verified before applying XOR.",
@@ -391,11 +397,13 @@ export const ApplyPatchInputSchema = z
     payloadBase64: z
       .string()
       .min(1)
+      .max(MAX_INLINE_PATCH_BASE64_LENGTH)
       .optional()
       .describe("Base64-encoded XOR patch payload."),
     xorBitsBase64: z
       .string()
       .min(1)
+      .max(MAX_INLINE_PATCH_BASE64_LENGTH)
       .optional()
       .describe("Alias for payloadBase64 carrying XOR patch payload."),
     patchAssetId: SafeIdSchema.optional().describe(

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import {
@@ -13,6 +13,7 @@ import {
   type ApplyPatchOutput,
   ApplyPatchOutputSchema,
   type ArtifactRef,
+  ArtifactRefSchema,
   type AssetRef,
   type AuthPrincipal,
   type ContourAction,
@@ -51,10 +52,79 @@ import {
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
-import { loadPinnedSegmentationForProject } from "./seg-operations.js"
+import {
+  type SegReadMaskWorkerAdapter,
+  loadPinnedSegmentationForProject,
+} from "./seg-operations.js"
 import type { StagedCasFileInput, WorkspaceStore } from "./store.js"
 
 const GRID_MATRIX_TOLERANCE = 1e-5
+const PYTHON_FLOAT_ARRAY_KEYS = new Set(["voxelToWorld"])
+
+function formatPythonFloat(value: number): string {
+  if (!Number.isFinite(value)) {
+    throw new TypeError("Canonical JSON cannot encode non-finite numbers.")
+  }
+  const norm = Object.is(value, -0) ? 0 : value
+  const str = String(norm)
+  if (
+    Number.isInteger(norm) &&
+    !str.includes(".") &&
+    !str.includes("e") &&
+    !str.includes("E")
+  ) {
+    return `${str}.0`
+  }
+  return str
+}
+
+function stringifyPythonCanonicalJson(
+  value: unknown,
+  forceFloat = false,
+): string {
+  if (value === null || value === undefined) {
+    return "null"
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false"
+  }
+  if (typeof value === "number") {
+    if (forceFloat) {
+      return formatPythonFloat(value)
+    }
+    if (!Number.isFinite(value)) {
+      throw new TypeError("Canonical JSON cannot encode non-finite numbers.")
+    }
+    return String(Object.is(value, -0) ? 0 : value)
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stringifyPythonCanonicalJson(item, forceFloat)).join(",")}]`
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>
+    const keys = Object.keys(rec)
+      .filter((k) => rec[k] !== undefined)
+      .sort()
+    const entries = keys.map(
+      (k) =>
+        `${JSON.stringify(k)}:${stringifyPythonCanonicalJson(
+          rec[k],
+          PYTHON_FLOAT_ARRAY_KEYS.has(k),
+        )}`,
+    )
+    return `{${entries.join(",")}}`
+  }
+  throw new TypeError(`Unsupported value type in canonical JSON: ${typeof value}`)
+}
+
+function sha256PythonCanonicalJson(value: unknown): string {
+  return createHash("sha256")
+    .update(stringifyPythonCanonicalJson(value), "utf8")
+    .digest("hex")
+}
 
 export interface SegmentOpsApplyContourWorkerRequest {
   readonly regularGrid: RegularGrid
@@ -122,6 +192,7 @@ export interface SegmentOpsWorkerAdapter {
 
 export interface SegmentOpsOperationsOptions {
   readonly segmentOpsWorkerAdapter?: SegmentOpsWorkerAdapter
+  readonly segReadMaskWorkerAdapter?: SegReadMaskWorkerAdapter
 }
 
 function planeToAxis(plane: AnnotationPlane): 0 | 1 | 2 {
@@ -387,6 +458,111 @@ function assertDraftProjectOwnedInAuthHook(params: {
       },
     )
   }
+}
+
+function assertIntensitySourcesProjectOwnedInAuthHook(params: {
+  readonly workspaceId: string
+  readonly projectId?: string
+  readonly rawRefs: readonly unknown[]
+  readonly resolveStore: (workspaceId: string) => WorkspaceStore
+}): void {
+  if (params.projectId === undefined) return
+  let store: WorkspaceStore | null = null
+  for (const rawRef of params.rawRefs) {
+    if (rawRef === undefined || rawRef === null) continue
+    const parsed = ArtifactRefSchema.safeParse(rawRef)
+    if (!parsed.success) continue
+    store ??= params.resolveStore(params.workspaceId)
+    const rev = store.getRevision(parsed.data)
+    if (rev && rev.projectId !== params.projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Intensity source ${parsed.data.id}@${parsed.data.revision} does not belong to project "${params.projectId}".`,
+        {
+          details: {
+            reason: "CROSS_PROJECT_INTENSITY_SOURCE",
+            intensitySourceRef: parsed.data,
+            projectId: params.projectId,
+          },
+        },
+      )
+    }
+  }
+}
+
+function resolveMutexNeighborIdsInAuthHook(params: {
+  readonly workspaceId: string
+  readonly projectId?: string
+  readonly rawDraftId: unknown
+  readonly rawExpectedHead: unknown
+  readonly rawPartitionPolicy: unknown
+  readonly primaryIds: readonly string[]
+  readonly resolveStore: (workspaceId: string) => WorkspaceStore
+}): string[] {
+  if (
+    params.rawPartitionPolicy === null ||
+    typeof params.rawPartitionPolicy !== "object"
+  ) {
+    return []
+  }
+  const policy = params.rawPartitionPolicy as {
+    mode?: unknown
+    mutexSegmentIds?: unknown
+    partitionGroup?: unknown
+  }
+  if (policy.mode !== "mutually-exclusive") {
+    return []
+  }
+
+  const primarySet = new Set(params.primaryIds)
+  const neighborSet = new Set<string>()
+  if (Array.isArray(policy.mutexSegmentIds)) {
+    for (const s of policy.mutexSegmentIds) {
+      if (typeof s === "string" && s.trim().length > 0 && !primarySet.has(s.trim())) {
+        neighborSet.add(s.trim())
+      }
+    }
+  }
+
+  if (
+    typeof policy.partitionGroup === "string" &&
+    policy.partitionGroup.trim().length > 0 &&
+    params.projectId !== undefined
+  ) {
+    const groupName = policy.partitionGroup.trim()
+    const parsedDraftId = SafeIdSchema.safeParse(params.rawDraftId)
+    if (parsedDraftId.success) {
+      const store = params.resolveStore(params.workspaceId)
+      const draft = store.getDraft(parsedDraftId.data)
+      if (draft && draft.projectId === params.projectId) {
+        const parsedExpected = ArtifactRefSchema.safeParse(params.rawExpectedHead)
+        const targetRef: ArtifactRef =
+          parsedExpected.success && parsedExpected.data.id === draft.artifactId
+            ? parsedExpected.data
+            : draft.head
+        const rev = store.getRevision(targetRef)
+        if (rev && rev.projectId === params.projectId) {
+          const rawSegments = (rev.payload as { segments?: unknown }).segments
+          if (Array.isArray(rawSegments)) {
+            for (const seg of rawSegments) {
+              if (seg === null || typeof seg !== "object") continue
+              const sRec = seg as { segmentId?: unknown; partitionGroup?: unknown }
+              if (
+                typeof sRec.segmentId === "string" &&
+                typeof sRec.partitionGroup === "string" &&
+                sRec.partitionGroup === groupName &&
+                !primarySet.has(sRec.segmentId)
+              ) {
+                neighborSet.add(sRec.segmentId)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return [...neighborSet]
 }
 
 function resolveSegmentCheckpointDiskPath(
@@ -701,7 +877,9 @@ export function registerBuiltinSegmentOpsOperations(
         segmentId?: unknown
         allowedSegmentIds?: unknown
         draftId?: unknown
-        partitionPolicy?: { mode?: unknown; mutexSegmentIds?: unknown }
+        expectedHead?: unknown
+        partitionPolicy?: unknown
+        displayState?: { intensitySourceRef?: unknown }
       }
       assertDraftProjectOwnedInAuthHook({
         workspaceId,
@@ -709,17 +887,25 @@ export function registerBuiltinSegmentOpsOperations(
         rawDraftId: rawObj.draftId,
         resolveStore,
       })
+      assertIntensitySourcesProjectOwnedInAuthHook({
+        workspaceId,
+        projectId,
+        rawRefs: [rawObj.displayState?.intensitySourceRef],
+        resolveStore,
+      })
       const primaryIds =
         typeof rawObj.segmentId === "string" && rawObj.segmentId.trim().length > 0
           ? [rawObj.segmentId.trim()]
           : []
-      const neighborIds =
-        rawObj.partitionPolicy?.mode === "mutually-exclusive" &&
-        Array.isArray(rawObj.partitionPolicy.mutexSegmentIds)
-          ? rawObj.partitionPolicy.mutexSegmentIds.filter(
-              (s): s is string => typeof s === "string" && s.trim().length > 0,
-            )
-          : []
+      const neighborIds = resolveMutexNeighborIdsInAuthHook({
+        workspaceId,
+        projectId,
+        rawDraftId: rawObj.draftId,
+        rawExpectedHead: rawObj.expectedHead,
+        rawPartitionPolicy: rawObj.partitionPolicy,
+        primaryIds,
+        resolveStore,
+      })
       const allowedList = Array.isArray(rawObj.allowedSegmentIds)
         ? rawObj.allowedSegmentIds.filter((s): s is string => typeof s === "string")
         : undefined
@@ -1405,12 +1591,20 @@ export function registerBuiltinSegmentOpsOperations(
         inverseOfPatchRevision?: unknown
         allowedSegmentIds?: unknown
         draftId?: unknown
-        partitionPolicy?: { mode?: unknown; mutexSegmentIds?: unknown }
+        expectedHead?: unknown
+        partitionPolicy?: unknown
+        displayState?: { intensitySourceRef?: unknown }
       }
       assertDraftProjectOwnedInAuthHook({
         workspaceId,
         projectId,
         rawDraftId: rawObj.draftId,
+        resolveStore,
+      })
+      assertIntensitySourcesProjectOwnedInAuthHook({
+        workspaceId,
+        projectId,
+        rawRefs: [rawObj.displayState?.intensitySourceRef],
         resolveStore,
       })
 
@@ -1466,13 +1660,15 @@ export function registerBuiltinSegmentOpsOperations(
         }
       }
 
-      const neighborIds =
-        rawObj.partitionPolicy?.mode === "mutually-exclusive" &&
-        Array.isArray(rawObj.partitionPolicy.mutexSegmentIds)
-          ? rawObj.partitionPolicy.mutexSegmentIds.filter(
-              (s): s is string => typeof s === "string" && s.trim().length > 0,
-            )
-          : []
+      const neighborIds = resolveMutexNeighborIdsInAuthHook({
+        workspaceId,
+        projectId,
+        rawDraftId: rawObj.draftId,
+        rawExpectedHead: rawObj.expectedHead,
+        rawPartitionPolicy: rawObj.partitionPolicy,
+        primaryIds,
+        resolveStore,
+      })
       const allowedList = Array.isArray(rawObj.allowedSegmentIds)
         ? rawObj.allowedSegmentIds.filter((s): s is string => typeof s === "string")
         : undefined
@@ -2105,11 +2301,22 @@ export function registerBuiltinSegmentOpsOperations(
         segmentId?: unknown
         allowedSegmentIds?: unknown
         draftId?: unknown
+        intensitySourceRef?: unknown
+        displayState?: { intensitySourceRef?: unknown }
       }
       assertDraftProjectOwnedInAuthHook({
         workspaceId,
         projectId,
         rawDraftId: rawObj.draftId,
+        resolveStore,
+      })
+      assertIntensitySourcesProjectOwnedInAuthHook({
+        workspaceId,
+        projectId,
+        rawRefs: [
+          rawObj.intensitySourceRef,
+          rawObj.displayState?.intensitySourceRef,
+        ],
         resolveStore,
       })
       const primaryIds =
@@ -2246,8 +2453,36 @@ export function registerBuiltinSegmentOpsOperations(
         canonicalJsonStringify(nextPropType) !==
           canonicalJsonStringify(targetSegment.segmentedPropertyType ?? null)
 
+      let effectiveSliceDigests = targetSegment.sliceDigestsSha256
+      if (
+        semanticDigestFieldsChanged &&
+        effectiveSliceDigests.length !== grid.dimensionsXYZ[2] &&
+        options?.segReadMaskWorkerAdapter
+      ) {
+        const ckptPath = resolveSegmentCheckpointDiskPath(
+          ctx.store,
+          targetSegment,
+        )
+        const readRes =
+          await options.segReadMaskWorkerAdapter.executeSegReadMask(
+            {
+              checkpointManifest: targetSegment.checkpointIndex,
+              checkpointPayloadPath: ckptPath,
+              allowedInputRoot: ctx.store.paths.assetsRootDir,
+              roiIjk: [0, 1, 0, 1, 0, grid.dimensionsXYZ[2]],
+              encoding: "packed-lsb",
+            },
+            { signal: ctx.signal },
+          )
+        if (readRes.ok) {
+          effectiveSliceDigests = readRes.result.sliceDigestsSha256.map(
+            (entry) => entry.fullSliceCanonicalDigestSha256,
+          )
+        }
+      }
+
       const nextObjectDigest = semanticDigestFieldsChanged
-        ? sha256CanonicalJson({
+        ? sha256PythonCanonicalJson({
             version: 1,
             grid,
             segmentId: targetSegment.segmentId,
@@ -2255,7 +2490,7 @@ export function registerBuiltinSegmentOpsOperations(
             label: nextLabel,
             segmentedPropertyCategory: nextCategory,
             segmentedPropertyType: nextPropType,
-            sliceDigestsSha256: targetSegment.sliceDigestsSha256,
+            sliceDigestsSha256: effectiveSliceDigests,
           })
         : targetSegment.objectDigestSha256
 
@@ -2267,6 +2502,7 @@ export function registerBuiltinSegmentOpsOperations(
           const baseCopy: Record<string, unknown> = {
             ...seg,
             label: nextLabel,
+            sliceDigestsSha256: effectiveSliceDigests,
             objectDigestSha256: nextObjectDigest,
           }
           if (nextDescription !== null) {
@@ -2306,11 +2542,13 @@ export function registerBuiltinSegmentOpsOperations(
         }))
 
       const nextContentDigest = semanticDigestFieldsChanged
-        ? sha256CanonicalJson({
+        ? sha256PythonCanonicalJson({
             version: 1,
             grid,
             segments: [...updatedSegments]
-              .sort((a, b) => a.segmentId.localeCompare(b.segmentId))
+              .sort((a, b) =>
+                a.segmentId < b.segmentId ? -1 : a.segmentId > b.segmentId ? 1 : 0,
+              )
               .map((s) => ({
                 segmentId: s.segmentId,
                 objectDigestSha256: s.objectDigestSha256,
@@ -2320,7 +2558,7 @@ export function registerBuiltinSegmentOpsOperations(
 
       const nextSegLogicalDigest =
         nextLabel !== targetSegment.label
-          ? sha256CanonicalJson({
+          ? sha256PythonCanonicalJson({
               version: 1,
               grid,
               segments: [...updatedSegments]

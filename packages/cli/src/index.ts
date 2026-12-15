@@ -3089,9 +3089,16 @@ export async function runMedicalCli(
           ?.split(",")
           .map((s) => s.trim())
           .filter(Boolean)
+        const partitionGroup = values["partition-group"]?.trim() || undefined
         const partitionPolicy: PartitionPolicy | undefined =
-          mutexIds && mutexIds.length > 0
-            ? { mode: "mutually-exclusive", mutexSegmentIds: mutexIds }
+          (mutexIds && mutexIds.length > 0) || partitionGroup
+            ? {
+                mode: "mutually-exclusive",
+                ...(mutexIds && mutexIds.length > 0
+                  ? { mutexSegmentIds: mutexIds }
+                  : {}),
+                ...(partitionGroup ? { partitionGroup } : {}),
+              }
             : undefined
 
         let result
