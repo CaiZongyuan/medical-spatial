@@ -1,8 +1,10 @@
 import {
   HealthResponseSchema,
   SCHEMA_VERSION,
+  SERVICE_PROTOCOL_VERSION,
   type HealthData,
   type HealthResponse,
+  type ServiceMode,
 } from "@medical-spatial/contracts"
 
 export const SERVER_VERSION = "0.1.0"
@@ -11,6 +13,10 @@ export function buildHealthResponse(params: {
   sqlite: HealthData["sqlite"]
   worker: HealthData["worker"]
   serviceVersion?: string
+  protocolVersion?: number
+  serviceId?: string
+  mode?: ServiceMode
+  workspaces?: string[]
   checkedAt?: string
 }): HealthResponse {
   const overallStatus =
@@ -29,6 +35,10 @@ export function buildHealthResponse(params: {
         version: params.serviceVersion ?? SERVER_VERSION,
         runtime: "node",
         nodeVersion: process.version,
+        protocolVersion: params.protocolVersion ?? SERVICE_PROTOCOL_VERSION,
+        ...(params.serviceId ? { serviceId: params.serviceId } : {}),
+        ...(params.mode ? { mode: params.mode } : {}),
+        ...(params.workspaces ? { workspaces: params.workspaces } : {}),
       },
       sqlite: params.sqlite,
       worker: params.worker,

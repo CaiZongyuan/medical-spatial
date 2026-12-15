@@ -1,5 +1,14 @@
+import { resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { serve } from "@hono/node-server"
 import { createServerRuntime } from "./app.js"
+import { assertLoopbackBindHost } from "./service-manager.js"
+
+export * from "./app.js"
+export * from "./auth.js"
+export * from "./health.js"
+export * from "./service-manager.js"
+export * from "./workspace-registry.js"
 
 function parseCliArgs(argv: string[]): { host: string; port: number } {
   let host = process.env.HOST ?? "127.0.0.1"
@@ -20,7 +29,7 @@ function parseCliArgs(argv: string[]): { host: string; port: number } {
     throw new Error(`Invalid port value: ${port}`)
   }
 
-  return { host, port }
+  return { host: assertLoopbackBindHost(host), port }
 }
 
 async function main(): Promise<void> {
@@ -63,4 +72,10 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown("SIGTERM"))
 }
 
-void main()
+const isDirectExecution =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+
+if (isDirectExecution) {
+  void main()
+}

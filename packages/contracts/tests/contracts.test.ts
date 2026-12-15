@@ -5,10 +5,12 @@ import {
   ArtifactRecordSchema,
   ArtifactRefSchema,
   AssetRefSchema,
+  AuthPrincipalSchema,
   CtDecodedSummarySchema,
   DicomDecodePairRequestSchema,
   DicomPairingProbeResultSchema,
   HealthResponseSchema,
+  HostLeaseSchema,
   HuSampleSchema,
   MASK_CHECKPOINT_ENCODING_VERSION,
   MaskCheckpointManifestSchema,
@@ -20,8 +22,12 @@ import {
   RegularGridSchema,
   RevisionRecordSchema,
   SCHEMA_VERSION,
+  SERVICE_PERMISSIONS,
+  SERVICE_PROTOCOL_VERSION,
   SegmentDecodedSummarySchema,
   SegmentOverlapEntrySchema,
+  ServiceDiscoveryRecordSchema,
+  ServiceRecoverySummarySchema,
   SourceFrameMappingSchema,
   SpatialReferenceSchema,
   StorageBenchmarkReportSchema,
@@ -1177,5 +1183,142 @@ describe("@medical-spatial/contracts", () => {
         },
       }).error.code,
     ).toBe("IDEMPOTENCY_CONFLICT")
+  })
+
+  it("validates MS-09 service discovery, auth principal, host lease, recovery summary schemas, and distinct service error codes", () => {
+    const exported = exportContractJsonSchemas()
+    for (const key of [
+      "ServiceDiscoveryRecord",
+      "AuthPrincipal",
+      "HostLease",
+      "ServiceRecoverySummary",
+    ] as const) {
+      expect(exported.schemas[key]).toMatchObject({ type: "object" })
+    }
+
+    const now = "2026-12-15T15:40:00.000Z"
+
+    const discovery = ServiceDiscoveryRecordSchema.parse({
+      schemaVersion: 1,
+      protocolVersion: SERVICE_PROTOCOL_VERSION,
+      serviceId: "svc-alpha-01",
+      pid: 4242,
+      host: "127.0.0.1",
+      port: 44101,
+      workspaceId: "ws-alpha",
+      mode: "host-managed",
+      startedAt: now,
+      heartbeatAt: now,
+      futureAdditiveField: "v1.1-ok",
+    }) as Record<string, unknown>
+    expect(discovery.serviceId).toBe("svc-alpha-01")
+    expect(discovery.futureAdditiveField).toBe("v1.1-ok")
+
+    // Reject secret/token fields, non-loopback host, and local paths in discovery record
+    expect(
+      ServiceDiscoveryRecordSchema.safeParse({
+        ...discovery,
+        authToken: "secret-bearer-token",
+      }).success,
+    ).toBe(false)
+    expect(
+      ServiceDiscoveryRecordSchema.safeParse({
+        ...discovery,
+        host: "0.0.0.0",
+      }).success,
+    ).toBe(false)
+    expect(
+      ServiceDiscoveryRecordSchema.safeParse({
+        ...discovery,
+        workspaceDir: "C:\\Users\\alice\\workspace",
+      }).success,
+    ).toBe(false)
+
+    // CLI principal & browser principal (browser MUST declare origin)
+    const cliPrincipal = AuthPrincipalSchema.parse({
+      schemaVersion: 1,
+      actorId: "cli-host-1",
+      principalKind: "cli",
+      allowedWorkspaces: ["ws-alpha"],
+      allowedProjects: ["proj-alpha"],
+      permissions: [
+        SERVICE_PERMISSIONS.WORKSPACE_READ,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      ],
+    })
+    expect(cliPrincipal.principalKind).toBe("cli")
+
+    const browserPrincipal = AuthPrincipalSchema.parse({
+      schemaVersion: 1,
+      actorId: "browser-host-1",
+      principalKind: "browser",
+      allowedWorkspaces: ["ws-alpha"],
+      allowedProjects: ["proj-alpha"],
+      permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ, SERVICE_PERMISSIONS.ASSET_READ],
+      origin: "http://127.0.0.1:43102",
+      expiresAt: "2026-12-16T15:40:00.000Z",
+    })
+    expect(browserPrincipal.origin).toBe("http://127.0.0.1:43102")
+
+    // Browser principal without origin MUST fail
+    expect(
+      AuthPrincipalSchema.safeParse({
+        schemaVersion: 1,
+        actorId: "browser-no-origin",
+        principalKind: "browser",
+        allowedWorkspaces: ["ws-alpha"],
+        allowedProjects: ["proj-alpha"],
+        permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
+      }).success,
+    ).toBe(false)
+
+    const lease = HostLeaseSchema.parse({
+      schemaVersion: 1,
+      leaseId: "lease-01",
+      hostName: "studio-host",
+      actorId: "browser-host-1",
+      workspaceId: "ws-alpha",
+      connectedAt: now,
+      lastSeenAt: now,
+    })
+    expect(lease.leaseId).toBe("lease-01")
+
+    const recovery = ServiceRecoverySummarySchema.parse({
+      schemaVersion: 1,
+      workspaceId: "ws-alpha",
+      status: "ok",
+      staleLockReclaimed: true,
+      previousOwnerPid: 99999,
+      previousServiceId: "svc-crashed-00",
+      verifiedReceiptCount: 3,
+      verifiedAssetCount: 2,
+      missingAssetCount: 0,
+      corruptAssetCount: 0,
+      staleStagingCount: 1,
+      orphanAssetCount: 0,
+      verifiedAt: now,
+      issues: [],
+    })
+    expect(recovery.staleLockReclaimed).toBe(true)
+
+    // Verify UNAUTHORIZED, PERMISSION_DENIED, and service error codes are distinct
+    for (const code of [
+      "UNAUTHORIZED",
+      "PERMISSION_DENIED",
+      "SERVICE_PROTOCOL_INCOMPATIBLE",
+      "SERVICE_UNREACHABLE",
+      "SERVICE_LOCK_CONFLICT",
+    ] as const) {
+      const parsedErr = ApiErrorResponseSchema.parse({
+        ok: false,
+        error: {
+          code,
+          message: `Failed with ${code}.`,
+          retryable: code === "SERVICE_UNREACHABLE",
+        },
+      })
+      expect(parsedErr.error.code).toBe(code)
+    }
   })
 })

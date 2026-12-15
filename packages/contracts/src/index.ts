@@ -38,16 +38,25 @@ import {
   ProjectRecordSchema,
   ProvenanceSchema,
   RevisionRecordSchema,
+  SafeIdSchema,
   StoreGcReportSchema,
   StoreVerifyReportSchema,
   VolumePayloadSchema,
   WorkspaceEventSchema,
   WorkspaceInfoSchema,
 } from "./store.js"
+import {
+  AuthPrincipalSchema,
+  HostLeaseSchema,
+  ServiceDiscoveryRecordSchema,
+  ServiceModeSchema,
+  ServiceRecoverySummarySchema,
+} from "./service.js"
 
 export * from "./dicom-decode.js"
 export * from "./mask-checkpoint.js"
 export * from "./paths.js"
+export * from "./service.js"
 export * from "./spatial.js"
 export * from "./store.js"
 export * from "./surface.js"
@@ -64,9 +73,13 @@ export const ErrorCodeSchema = z.enum([
   "RESOURCE_NOT_FOUND",
   "REVISION_CONFLICT",
   "STALE_OBSERVATION",
+  "UNAUTHORIZED",
   "PERMISSION_DENIED",
   "LIMIT_EXCEEDED",
   "IDEMPOTENCY_CONFLICT",
+  "SERVICE_PROTOCOL_INCOMPATIBLE",
+  "SERVICE_UNREACHABLE",
+  "SERVICE_LOCK_CONFLICT",
   "WORKER_FAILED",
   "WORKER_UNAVAILABLE",
   "WORKER_PROTOCOL_MISMATCH",
@@ -155,6 +168,10 @@ export const ServiceHealthSchema = z.object({
   version: z.string().min(1),
   runtime: z.literal("node"),
   nodeVersion: z.string().min(1),
+  protocolVersion: z.number().int().min(1).optional(),
+  serviceId: SafeIdSchema.optional(),
+  mode: ServiceModeSchema.optional(),
+  workspaces: z.array(SafeIdSchema).optional(),
 })
 
 export const SqliteHealthSchema = z.object({
@@ -237,6 +254,10 @@ export interface ContractJsonSchemas {
     WorkspaceInfo: Record<string, unknown>
     StoreGcReport: Record<string, unknown>
     StoreVerifyReport: Record<string, unknown>
+    ServiceDiscoveryRecord: Record<string, unknown>
+    AuthPrincipal: Record<string, unknown>
+    HostLease: Record<string, unknown>
+    ServiceRecoverySummary: Record<string, unknown>
   }
 }
 
@@ -368,6 +389,17 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ServiceDiscoveryRecord: z.toJSONSchema(
+        ServiceDiscoveryRecordSchema,
+      ) as Record<string, unknown>,
+      AuthPrincipal: z.toJSONSchema(AuthPrincipalSchema) as Record<
+        string,
+        unknown
+      >,
+      HostLease: z.toJSONSchema(HostLeaseSchema) as Record<string, unknown>,
+      ServiceRecoverySummary: z.toJSONSchema(
+        ServiceRecoverySummarySchema,
+      ) as Record<string, unknown>,
     },
   }
 }

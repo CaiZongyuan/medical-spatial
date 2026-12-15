@@ -1,19 +1,39 @@
-import { Hono } from "hono"
+import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
 import {
   ApiErrorResponseSchema,
+  type AuthPrincipal,
+  CreateProjectRequestSchema,
   type ErrorCode,
   GeometryProbeResponseSchema,
+  HostConnectRequestSchema,
+  HostDisconnectRequestSchema,
+  PutVolumeRequestSchema,
   SCHEMA_VERSION,
+  SERVICE_PERMISSIONS,
+  SERVICE_PROTOCOL_VERSION,
+  type ServiceMode,
   exportContractJsonSchemas,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
+import { CoreStoreError } from "@medical-spatial/core"
 import {
   SpatialValidationError,
   computeCrossRuntimeParity,
   runGeometryProbe,
   validateGeometryProbeRequest,
 } from "@medical-spatial/spatial"
+import {
+  AuthError,
+  AuthManager,
+  assertGlobalPermission,
+  assertProjectPermission,
+  assertWorkspacePermission,
+  hasPermission,
+  isAllowedLoopbackOrigin,
+  isProjectAllowed,
+  isValidLoopbackHostHeader,
+} from "./auth.js"
 import { buildHealthResponse } from "./health.js"
 import {
   registerM0ProbeRoutes,
@@ -21,27 +41,35 @@ import {
 } from "./m0-probe-routes.js"
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
+import { WorkspaceRegistry } from "./workspace-registry.js"
 
 export interface ServerAppOptions {
   persistentWorker?: boolean
   sqlitePath?: string
   workerOptions?: WorkerManagerOptions
   m0ProbeOptions?: M0ProbeRouteOptions
+  serviceId?: string
+  serviceMode?: ServiceMode
+  protocolVersion?: number
+  authManager?: AuthManager
+  workspaceRegistry?: WorkspaceRegistry
+  onShutdownRequested?: () => void
 }
 
 export interface ServerRuntime {
   app: Hono
   workerManager: WorkerManager
+  authManager: AuthManager
+  workspaceRegistry: WorkspaceRegistry
   close(): Promise<void>
 }
 
-function isAllowedLocalOrigin(origin: string): boolean {
-  try {
-    const parsed = new URL(origin)
-    return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"
-  } catch {
-    return false
-  }
+interface SafeParseSchema<T> {
+  safeParse(
+    data: unknown,
+  ):
+    | { success: true; data: T }
+    | { success: false; error: { issues: Array<{ message?: string }> } }
 }
 
 function httpStatusForSpatialError(code: ErrorCode): 400 | 422 | 502 | 503 {
@@ -58,39 +86,234 @@ function httpStatusForSpatialError(code: ErrorCode): 400 | 422 | 502 | 503 {
   }
 }
 
+function httpStatusForCoreError(
+  code: ErrorCode,
+): 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503 {
+  switch (code) {
+    case "UNAUTHORIZED":
+      return 401
+    case "PERMISSION_DENIED":
+      return 403
+    case "RESOURCE_NOT_FOUND":
+      return 404
+    case "REVISION_CONFLICT":
+    case "IDEMPOTENCY_CONFLICT":
+    case "SERVICE_LOCK_CONFLICT":
+    case "SERVICE_PROTOCOL_INCOMPATIBLE":
+      return 409
+    case "CORRUPT_ASSET":
+    case "SPATIAL_MISMATCH":
+    case "LIMIT_EXCEEDED":
+    case "UNSUPPORTED_FORMAT":
+    case "UNSUPPORTED_SCHEMA_VERSION":
+      return 422
+    case "SERVICE_UNREACHABLE":
+    case "WORKER_UNAVAILABLE":
+      return 503
+    case "INVALID_ARGUMENT":
+    case "UNSUPPORTED_OPERATION":
+      return 400
+    default:
+      return 500
+  }
+}
+
+function respondError(
+  c: Context,
+  err: unknown,
+  operationId?: string,
+): Response {
+  if (err instanceof AuthError) {
+    const body = ApiErrorResponseSchema.parse({
+      ok: false,
+      ...(operationId ? { operationId } : {}),
+      error: err.toApiError(),
+    })
+    return c.json(body, err.status)
+  }
+  if (err instanceof CoreStoreError) {
+    const body = ApiErrorResponseSchema.parse({
+      ok: false,
+      ...(operationId ? { operationId } : {}),
+      error: err.toApiError(),
+    })
+    return c.json(body, httpStatusForCoreError(err.code))
+  }
+  if (err instanceof SpatialValidationError) {
+    const body = ApiErrorResponseSchema.parse({
+      ok: false,
+      ...(operationId ? { operationId } : {}),
+      error: {
+        code: err.code,
+        message: sanitizePublicMessage(err.message, "Spatial validation failed."),
+        ...(err.details ? { details: err.details } : {}),
+        retryable: err.retryable,
+        ...(err.suggestions ? { suggestions: err.suggestions } : {}),
+      },
+    })
+    return c.json(body, httpStatusForSpatialError(err.code))
+  }
+  const body = ApiErrorResponseSchema.parse({
+    ok: false,
+    ...(operationId ? { operationId } : {}),
+    error: {
+      code: "INTERNAL_ERROR",
+      message: "An unexpected internal server error occurred.",
+      retryable: true,
+    },
+  })
+  return c.json(body, 500)
+}
+
+function authenticate(c: Context, authManager: AuthManager): AuthPrincipal {
+  return authManager.authenticateRequest(
+    {
+      host: c.req.header("host"),
+      origin: c.req.header("origin"),
+      authorization: c.req.header("authorization"),
+      sessionToken: c.req.header("x-ms-session"),
+      cookie: c.req.header("cookie"),
+    },
+    c.req.url,
+  )
+}
+
+async function parseJsonBody<T>(
+  c: Context,
+  schema: SafeParseSchema<T>,
+  operationId: string,
+): Promise<{ ok: true; data: T } | { ok: false; response: Response }> {
+  let raw: unknown
+  try {
+    raw = await c.req.json()
+  } catch {
+    const body = ApiErrorResponseSchema.parse({
+      ok: false,
+      operationId,
+      error: {
+        code: "INVALID_ARGUMENT",
+        message: "Request body must be valid JSON.",
+        retryable: false,
+      },
+    })
+    return { ok: false, response: c.json(body, 400) }
+  }
+
+  const parsed = schema.safeParse(raw)
+  if (!parsed.success) {
+    const body = ApiErrorResponseSchema.parse({
+      ok: false,
+      operationId,
+      error: {
+        code: "INVALID_ARGUMENT",
+        message: sanitizePublicMessage(
+          parsed.error.issues[0]?.message ?? "Request payload failed schema validation.",
+          "Request payload failed schema validation.",
+        ),
+        retryable: false,
+      },
+    })
+    return { ok: false, response: c.json(body, 400) }
+  }
+
+  return { ok: true, data: parsed.data }
+}
+
 export function createServerRuntime(options: ServerAppOptions = {}): ServerRuntime {
   const sqlitePath = options.sqlitePath ?? process.env.MS_SQLITE_PATH ?? ":memory:"
   const workerManager = new WorkerManager({
     persistent: options.persistentWorker ?? false,
     ...options.workerOptions,
   })
+  const authManager = options.authManager ?? new AuthManager()
+  const protocolVersion = options.protocolVersion ?? SERVICE_PROTOCOL_VERSION
+  const workspaceRegistry =
+    options.workspaceRegistry ??
+    new WorkspaceRegistry({
+      serviceId: options.serviceId,
+      mode: options.serviceMode,
+      protocolVersion,
+    })
+
+  const exposeServiceIdentity =
+    Boolean(options.serviceId) || Boolean(options.workspaceRegistry)
 
   const app = new Hono()
+
+  // Enforce strict loopback Host header validation on every /v1/* endpoint
+  app.use("/v1/*", async (c, next) => {
+    const hostHeader = c.req.header("host")
+    if (!isValidLoopbackHostHeader(hostHeader, c.req.url)) {
+      const body = ApiErrorResponseSchema.parse({
+        ok: false,
+        error: {
+          code: "PERMISSION_DENIED",
+          message: "Rejected request with non-loopback Host header.",
+          retryable: false,
+          suggestions: [
+            "Send requests only to loopback host 127.0.0.1, localhost, or [::1].",
+          ],
+        },
+      })
+      return c.json(body, 403)
+    }
+    await next()
+  })
 
   app.use(
     "/v1/*",
     cors({
-      origin: (origin) => (isAllowedLocalOrigin(origin) ? origin : ""),
+      origin: (origin) => (isAllowedLoopbackOrigin(origin) ? origin : ""),
       allowMethods: ["GET", "POST", "OPTIONS"],
-      allowHeaders: ["Content-Type"],
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-MS-Session",
+        "Idempotency-Key",
+      ],
+      exposeHeaders: ["X-MS-Cache", "X-MS-Asset-Sha256"],
     }),
   )
 
+  // Public unauthenticated discovery probe (ZERO tokens, ZERO host paths, ZERO workspace contents)
   app.get("/v1/health", async (c) => {
     const verifyImports = c.req.query("verifyImports") === "1"
     const sqlite = probeSqlite(sqlitePath)
     const worker = await workerManager.probe({ verifyImports })
-    const payload = buildHealthResponse({ sqlite, worker })
+    const payload = buildHealthResponse({
+      sqlite,
+      worker,
+      protocolVersion,
+      ...(exposeServiceIdentity
+        ? {
+            serviceId: options.serviceId ?? workspaceRegistry.serviceId,
+            mode: options.serviceMode ?? workspaceRegistry.mode,
+            workspaces: workspaceRegistry.listWorkspaceIds(),
+          }
+        : {}),
+    })
     return c.json(payload, 200)
   })
 
   app.post("/v1/worker/recover", async (c) => {
     const sqlite = probeSqlite(sqlitePath)
     const worker = await workerManager.recover()
-    const payload = buildHealthResponse({ sqlite, worker })
+    const payload = buildHealthResponse({
+      sqlite,
+      worker,
+      protocolVersion,
+      ...(exposeServiceIdentity
+        ? {
+            serviceId: options.serviceId ?? workspaceRegistry.serviceId,
+            mode: options.serviceMode ?? workspaceRegistry.mode,
+            workspaces: workspaceRegistry.listWorkspaceIds(),
+          }
+        : {}),
+    })
     return c.json(payload, 200)
   })
 
+  // Public unauthenticated schema catalog
   app.get("/v1/schemas", (c) => {
     return c.json(
       {
@@ -101,6 +324,422 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       200,
     )
   })
+
+  // --- Authenticated Host Lifecycle & Admin Endpoints (MS-09) ---
+
+  app.post("/v1/hosts/connect", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const parsed = await parseJsonBody(c, HostConnectRequestSchema, "hosts.connect")
+      if (!parsed.ok) return parsed.response
+
+      const lease = workspaceRegistry.connectHost({
+        principal,
+        hostName: parsed.data.hostName,
+        workspaceId: parsed.data.workspaceId,
+      })
+
+      return c.json(
+        {
+          ok: true,
+          operationId: "hosts.connect",
+          data: lease,
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "hosts.connect")
+    }
+  })
+
+  app.post("/v1/hosts/disconnect", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        HostDisconnectRequestSchema,
+        "hosts.disconnect",
+      )
+      if (!parsed.ok) return parsed.response
+
+      const result = workspaceRegistry.disconnectHost({
+        principal,
+        leaseId: parsed.data.leaseId,
+      })
+
+      return c.json(
+        {
+          ok: true,
+          operationId: "hosts.disconnect",
+          data: result,
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "hosts.disconnect")
+    }
+  })
+
+  app.get("/v1/hosts", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const leases = workspaceRegistry.listHostLeases(principal)
+      return c.json(
+        {
+          ok: true,
+          operationId: "hosts.list",
+          data: { leases },
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "hosts.list")
+    }
+  })
+
+  app.post("/v1/admin/shutdown", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)
+
+      if (options.onShutdownRequested) {
+        setTimeout(() => {
+          options.onShutdownRequested?.()
+        }, 15)
+      }
+
+      return c.json(
+        {
+          ok: true,
+          operationId: "admin.shutdown",
+          data: {
+            shuttingDown: true,
+            serviceId: options.serviceId ?? workspaceRegistry.serviceId,
+          },
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "admin.shutdown")
+    }
+  })
+
+  // --- Authenticated Workspace, Project, Volume, Asset & Event Endpoints (MS-09) ---
+
+  app.get("/v1/workspaces/:workspaceId", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.param("workspaceId")
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.WORKSPACE_READ,
+      )
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const allProjects = mounted.store.listProjects()
+      const authorizedProjects = allProjects.filter((p) =>
+        isProjectAllowed(principal, workspaceId, p.projectId),
+      )
+
+      return c.json(
+        {
+          ok: true,
+          operationId: "workspace.inspect",
+          data: {
+            workspace: mounted.store.getWorkspaceInfo(),
+            recovery: mounted.recoverySummary,
+            projects: authorizedProjects,
+          },
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "workspace.inspect")
+    }
+  })
+
+  app.post("/v1/workspaces/:workspaceId/projects", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.param("workspaceId")
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.PROJECT_WRITE,
+      )
+
+      const parsed = await parseJsonBody(
+        c,
+        CreateProjectRequestSchema,
+        "project.create",
+      )
+      if (!parsed.ok) return parsed.response
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const project = mounted.store.createProject({
+        projectId: parsed.data.projectId,
+        name: parsed.data.name,
+      })
+
+      return c.json(
+        {
+          ok: true,
+          operationId: "project.create",
+          data: project,
+        },
+        201,
+      )
+    } catch (err) {
+      return respondError(c, err, "project.create")
+    }
+  })
+
+  app.post("/v1/workspaces/:workspaceId/projects/:projectId/volumes", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.param("workspaceId")
+      const projectId = c.req.param("projectId")
+      assertProjectPermission(
+        principal,
+        workspaceId,
+        projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      )
+
+      const parsed = await parseJsonBody(
+        c,
+        PutVolumeRequestSchema,
+        "artifact.putVolume",
+      )
+      if (!parsed.ok) return parsed.response
+
+      const idempotencyKey =
+        parsed.data.idempotencyKey ?? c.req.header("idempotency-key")?.trim()
+      if (!idempotencyKey) {
+        const body = ApiErrorResponseSchema.parse({
+          ok: false,
+          operationId: "artifact.putVolume",
+          error: {
+            code: "INVALID_ARGUMENT",
+            message:
+              "idempotencyKey is required in body or Idempotency-Key header.",
+            retryable: false,
+          },
+        })
+        return c.json(body, 400)
+      }
+
+      const rawBuffer = Buffer.from(parsed.data.dataBase64, "base64")
+      const bytes = new Uint8Array(
+        rawBuffer.buffer,
+        rawBuffer.byteOffset,
+        rawBuffer.byteLength,
+      )
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const putResult = mounted.store.putVolume({
+        projectId,
+        artifactId: parsed.data.artifactId,
+        name: parsed.data.name,
+        actorId: principal.actorId,
+        idempotencyKey,
+        grid: parsed.data.grid,
+        bytes,
+        mediaType: parsed.data.mediaType,
+        expectedSha256: parsed.data.expectedSha256,
+        expectedByteLength: parsed.data.expectedByteLength,
+        parentRevision: parsed.data.parentRevision,
+        expectedLatestRevision: parsed.data.expectedLatestRevision,
+        sources: parsed.data.sources,
+        rescaleSlope: parsed.data.rescaleSlope,
+        rescaleIntercept: parsed.data.rescaleIntercept,
+        intensityUnit: parsed.data.intensityUnit,
+        metadata: parsed.data.metadata,
+      })
+
+      return c.json(
+        {
+          ok: true,
+          operationId: putResult.receipt.operationId,
+          data: putResult,
+        },
+        putResult.replayed ? 200 : 201,
+      )
+    } catch (err) {
+      return respondError(c, err, "artifact.putVolume")
+    }
+  })
+
+  app.get(
+    "/v1/workspaces/:workspaceId/projects/:projectId/artifacts/:artifactId/revisions/:revision",
+    (c) => {
+      try {
+        const principal = authenticate(c, authManager)
+        const workspaceId = c.req.param("workspaceId")
+        const projectId = c.req.param("projectId")
+        const artifactId = c.req.param("artifactId")
+        const revisionRaw = c.req.param("revision")
+
+        assertProjectPermission(
+          principal,
+          workspaceId,
+          projectId,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+        )
+
+        const revisionNum = Number(revisionRaw)
+        if (!Number.isInteger(revisionNum) || revisionNum < 1) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Revision number must be a positive integer.",
+          )
+        }
+
+        const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+        const revision = mounted.store.getRevision({
+          id: artifactId,
+          revision: revisionNum,
+        })
+        if (!revision) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Revision ${artifactId}@${revisionNum} does not exist in workspace "${workspaceId}".`,
+          )
+        }
+        if (revision.projectId !== projectId) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Revision ${artifactId}@${revisionNum} does not belong to project "${projectId}".`,
+            { details: { workspaceId, projectId, artifactId } },
+          )
+        }
+
+        return c.json(
+          {
+            ok: true,
+            operationId: "artifact.getRevision",
+            data: revision,
+          },
+          200,
+        )
+      } catch (err) {
+        return respondError(c, err, "artifact.getRevision")
+      }
+    },
+  )
+
+  app.get("/v1/workspaces/:workspaceId/assets/:assetId", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.param("workspaceId")
+      const assetId = c.req.param("assetId")
+      const requestedProjectId = c.req.query("projectId")
+
+      const readResult = workspaceRegistry.readAuthorizedAsset(
+        principal,
+        workspaceId,
+        assetId,
+        requestedProjectId,
+      )
+
+      const responseBytes = new Uint8Array(readResult.bytes)
+      return new Response(responseBytes, {
+        status: 200,
+        headers: {
+          "Content-Type": readResult.asset.mediaType,
+          "Content-Length": String(responseBytes.byteLength),
+          "X-MS-Cache": readResult.cacheStatus,
+          "X-MS-Asset-Sha256": readResult.asset.sha256,
+          "Cache-Control": "private, no-store",
+        },
+      })
+    } catch (err) {
+      return respondError(c, err, "asset.read")
+    }
+  })
+
+  app.get("/v1/workspaces/:workspaceId/events", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.param("workspaceId")
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.EVENTS_READ,
+      )
+
+      const projectId = c.req.query("projectId")
+      if (projectId && !isProjectAllowed(principal, workspaceId, projectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized to read events for project "${projectId}".`,
+          { details: { workspaceId, projectId } },
+        )
+      }
+
+      const afterSeqRaw = c.req.query("afterSequence")
+      const limitRaw = c.req.query("limit")
+      let afterSequence: number | undefined
+      let limit: number | undefined
+      if (afterSeqRaw !== undefined) {
+        afterSequence = Number(afterSeqRaw)
+        if (!Number.isInteger(afterSequence) || afterSequence < 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "afterSequence must be a non-negative integer.",
+          )
+        }
+      }
+      if (limitRaw !== undefined) {
+        limit = Number(limitRaw)
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "limit must be an integer between 1 and 1000.",
+          )
+        }
+      }
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const isAdmin = hasPermission(
+        principal,
+        SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+      )
+      const rawEvents = mounted.store.listEvents({
+        ...(projectId ? { projectId } : {}),
+        ...(afterSequence !== undefined ? { afterSequence } : {}),
+      })
+      const authorizedEvents = rawEvents.filter((evt) => {
+        if (evt.projectId === null) {
+          return isAdmin
+        }
+        return isProjectAllowed(principal, workspaceId, evt.projectId)
+      })
+      const sliced =
+        limit !== undefined
+          ? authorizedEvents.slice(0, limit)
+          : authorizedEvents
+
+      return c.json(
+        {
+          ok: true,
+          operationId: "workspace.events",
+          data: {
+            workspaceId,
+            events: sliced,
+          },
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "workspace.events")
+    }
+  })
+
+  // --- Existing M0 Geometry & Pairing Probe Routes ---
 
   app.post("/v1/probes/geometry", async (c) => {
     let rawBody: unknown
@@ -206,7 +845,10 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   return {
     app,
     workerManager,
+    authManager,
+    workspaceRegistry,
     async close() {
+      workspaceRegistry.close()
       await workerManager.close()
     },
   }

@@ -29,6 +29,9 @@ importers:
       '@medical-spatial/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@medical-spatial/core':
+        specifier: workspace:*
+        version: link:../../packages/core
       '@medical-spatial/spatial':
         specifier: workspace:*
         version: link:../../packages/spatial

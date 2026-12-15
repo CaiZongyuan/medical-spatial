@@ -1,0 +1,581 @@
+import { randomUUID } from "node:crypto"
+import {
+  type AssetRef,
+  type AuthPrincipal,
+  type HostLease,
+  HostLeaseSchema,
+  type LoopbackHost,
+  SCHEMA_VERSION,
+  SERVICE_PERMISSIONS,
+  SERVICE_PROTOCOL_VERSION,
+  type ServiceDiscoveryRecord,
+  type ServiceMode,
+  type ServiceRecoverySummary,
+} from "@medical-spatial/contracts"
+import {
+  CoreStoreError,
+  type WorkspaceLockHandle,
+  WorkspaceStore,
+  acquireOrDiscoverWorkspaceLock,
+  canonicalizeWorkspaceDir,
+} from "@medical-spatial/core"
+import {
+  AuthError,
+  assertWorkspacePermission,
+  hasPermission,
+  isProjectAllowed,
+  isWorkspaceAllowed,
+} from "./auth.js"
+
+const DEFAULT_CACHE_MAX_ENTRIES = 64
+const DEFAULT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000
+
+export interface MountedWorkspace {
+  readonly workspaceId: string
+  readonly canonicalDir: string
+  readonly canonicalKey: string
+  readonly store: WorkspaceStore
+  readonly lockHandle: WorkspaceLockHandle
+  readonly recoverySummary: ServiceRecoverySummary
+  discovery: ServiceDiscoveryRecord | null
+}
+
+interface CachedAssetEntry {
+  asset: AssetRef
+  bytes: Uint8Array
+}
+
+export interface MountWorkspaceOptions {
+  workspaceDir: string
+  workspaceId?: string
+  lockHandle?: WorkspaceLockHandle
+  staleLockReclaimed?: boolean
+  previousOwnerPid?: number | null
+  previousServiceId?: string | null
+  serviceId?: string
+  mode?: ServiceMode
+  host?: LoopbackHost
+  protocolVersion?: number
+}
+
+export interface AuthorizedAssetReadResult {
+  asset: AssetRef
+  bytes: Uint8Array
+  cacheStatus: "HIT" | "MISS"
+}
+
+export interface DisconnectHostResult {
+  disconnected: true
+  leaseId: string
+  remainingLeaseCount: number
+  inFlightJobCount: number
+  serviceContinuing: boolean
+}
+
+export class WorkspaceRegistry {
+  readonly serviceId: string
+  readonly mode: ServiceMode
+  readonly protocolVersion: number
+
+  private readonly workspacesById = new Map<string, MountedWorkspace>()
+  private readonly workspaceIdByCanonicalKey = new Map<string, string>()
+  private readonly assetCache = new Map<string, CachedAssetEntry>()
+  private readonly hostLeases = new Map<string, HostLease>()
+  private readonly heartbeatTimers = new Map<string, ReturnType<typeof setInterval>>()
+  private readonly maxCacheEntries: number
+  private readonly maxCacheBytes: number
+  private readonly heartbeatIntervalMs: number
+  private readonly autoShutdownWhenIdle: boolean
+  private readonly nowFn: () => string
+  private readonly onIdleShutdown?: () => void
+  private cachedTotalBytes = 0
+  private inFlightJobCount = 0
+  private closed = false
+
+  constructor(options?: {
+    serviceId?: string
+    mode?: ServiceMode
+    protocolVersion?: number
+    maxCacheEntries?: number
+    maxCacheBytes?: number
+    heartbeatIntervalMs?: number
+    autoShutdownWhenIdle?: boolean
+    now?: () => string
+    onIdleShutdown?: () => void
+  }) {
+    this.serviceId =
+      options?.serviceId ?? `svc-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    this.mode = options?.mode ?? "host-managed"
+    this.protocolVersion = options?.protocolVersion ?? SERVICE_PROTOCOL_VERSION
+    this.maxCacheEntries = options?.maxCacheEntries ?? DEFAULT_CACHE_MAX_ENTRIES
+    this.maxCacheBytes = options?.maxCacheBytes ?? DEFAULT_CACHE_MAX_BYTES
+    this.heartbeatIntervalMs =
+      options?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS
+    this.autoShutdownWhenIdle = options?.autoShutdownWhenIdle ?? false
+    this.nowFn = options?.now ?? (() => new Date().toISOString())
+    this.onIdleShutdown = options?.onIdleShutdown
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "WorkspaceRegistry has been closed.",
+      )
+    }
+  }
+
+  async mountWorkspace(options: MountWorkspaceOptions): Promise<MountedWorkspace> {
+    this.assertOpen()
+
+    const { canonicalDir, canonicalKey } = canonicalizeWorkspaceDir(
+      options.workspaceDir,
+      { createIfMissing: true },
+    )
+
+    const existingId = this.workspaceIdByCanonicalKey.get(canonicalKey)
+    if (existingId) {
+      const existing = this.workspacesById.get(existingId)
+      if (existing) {
+        return existing
+      }
+    }
+
+    let lockHandle = options.lockHandle
+    let staleLockReclaimed = options.staleLockReclaimed ?? false
+    let previousOwnerPid = options.previousOwnerPid ?? null
+    let previousServiceId = options.previousServiceId ?? null
+
+    if (!lockHandle) {
+      const acquired = await acquireOrDiscoverWorkspaceLock({
+        workspaceDir: canonicalDir,
+        serviceId: options.serviceId ?? this.serviceId,
+        mode: options.mode ?? this.mode,
+        host: options.host ?? "127.0.0.1",
+        protocolVersion: options.protocolVersion ?? this.protocolVersion,
+        expectedProtocolVersion: options.protocolVersion ?? this.protocolVersion,
+      })
+      if (acquired.status !== "acquired") {
+        throw new CoreStoreError(
+          "SERVICE_LOCK_CONFLICT",
+          `Workspace is already hosted by running Core service ${acquired.discovery.serviceId} on ${acquired.discovery.host}:${acquired.discovery.port}.`,
+          {
+            details: {
+              serviceId: acquired.discovery.serviceId,
+              workspaceId: acquired.discovery.workspaceId,
+              host: acquired.discovery.host,
+              port: acquired.discovery.port,
+            },
+            suggestions: [
+              "Connect to the existing Core service instead of mounting a duplicate writer.",
+            ],
+          },
+        )
+      }
+      lockHandle = acquired.handle
+      staleLockReclaimed = acquired.staleLockReclaimed
+      previousOwnerPid = acquired.previousOwnerPid
+      previousServiceId = acquired.previousServiceId
+    }
+
+    let store: WorkspaceStore | null = null
+    try {
+      store = WorkspaceStore.open({
+        workspaceDir: canonicalDir,
+        workspaceId: options.workspaceId,
+        now: this.nowFn,
+      })
+
+      if (this.workspacesById.has(store.workspaceId)) {
+        throw new CoreStoreError(
+          "SERVICE_LOCK_CONFLICT",
+          `Workspace ID "${store.workspaceId}" is already mounted in this Core service.`,
+          { details: { workspaceId: store.workspaceId } },
+        )
+      }
+
+      // Startup recovery verification BEFORE accepting any writes (AC-4)
+      const recoverySummary = store.verifyStartupRecovery({
+        staleLockReclaimed,
+        previousOwnerPid,
+        previousServiceId,
+      })
+
+      if (recoverySummary.status !== "ok") {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Workspace failed startup receipt and asset integrity verification; writes are blocked.",
+          {
+            retryable: false,
+            details: {
+              workspaceId: store.workspaceId,
+              missingAssetCount: recoverySummary.missingAssetCount,
+              corruptAssetCount: recoverySummary.corruptAssetCount,
+              issueCount: recoverySummary.issues.length,
+            },
+            suggestions: [
+              "Restore missing or corrupted immutable assets from a verified backup before reopening this workspace for writes.",
+            ],
+          },
+        )
+      }
+
+      const mounted: MountedWorkspace = {
+        workspaceId: store.workspaceId,
+        canonicalDir,
+        canonicalKey,
+        store,
+        lockHandle,
+        recoverySummary,
+        discovery: null,
+      }
+
+      this.workspacesById.set(mounted.workspaceId, mounted)
+      this.workspaceIdByCanonicalKey.set(canonicalKey, mounted.workspaceId)
+
+      const timer = setInterval(() => {
+        if (!this.closed) {
+          mounted.lockHandle.touchHeartbeat()
+        }
+      }, this.heartbeatIntervalMs)
+      timer.unref()
+      this.heartbeatTimers.set(mounted.workspaceId, timer)
+
+      return mounted
+    } catch (err) {
+      try {
+        store?.close()
+      } catch {
+        // ignore close failure
+      }
+      try {
+        lockHandle.release()
+      } catch {
+        // ignore release failure
+      }
+      throw err
+    }
+  }
+
+  publishDiscoveries(endpoint: {
+    host: LoopbackHost
+    port: number
+    startedAt?: string
+  }): ServiceDiscoveryRecord[] {
+    this.assertOpen()
+    const now = this.nowFn()
+    const startedAt = endpoint.startedAt ?? now
+    const published: ServiceDiscoveryRecord[] = []
+
+    for (const mounted of this.workspacesById.values()) {
+      const record = mounted.lockHandle.publishDiscovery({
+        schemaVersion: SCHEMA_VERSION,
+        protocolVersion: this.protocolVersion,
+        serviceId: this.serviceId,
+        pid: process.pid,
+        host: endpoint.host,
+        port: endpoint.port,
+        workspaceId: mounted.workspaceId,
+        mode: this.mode,
+        startedAt,
+        heartbeatAt: now,
+      })
+      mounted.discovery = record
+      published.push(record)
+    }
+
+    return published
+  }
+
+  listWorkspaceIds(): string[] {
+    return [...this.workspacesById.keys()].sort()
+  }
+
+  getMountedWorkspace(workspaceId: string): MountedWorkspace {
+    this.assertOpen()
+    const mounted = this.workspacesById.get(workspaceId)
+    if (!mounted) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Workspace "${workspaceId}" is not hosted by this Core service.`,
+        { details: { workspaceId } },
+      )
+    }
+    return mounted
+  }
+
+  /**
+   * Reads immutable asset bytes backed by a bounded in-memory read cache.
+   *
+   * Security invariant (ADR-0004 / MS-09 AC-3):
+   * Workspace, project, and permission authorization MUST be re-verified on EVERY
+   * request BEFORE consulting the read cache so a hot cache entry can NEVER leak
+   * across workspaces or projects.
+   */
+  readAuthorizedAsset(
+    principal: AuthPrincipal,
+    workspaceId: string,
+    assetId: string,
+    requestedProjectId?: string,
+  ): AuthorizedAssetReadResult {
+    this.assertOpen()
+
+    // 1. Verify workspace & asset.read permission BEFORE touching store or cache
+    assertWorkspacePermission(
+      principal,
+      workspaceId,
+      SERVICE_PERMISSIONS.ASSET_READ,
+    )
+
+    const mounted = this.getMountedWorkspace(workspaceId)
+    const ownerProjectIds = mounted.store.getAssetProjectIds(assetId)
+
+    // 2. Verify project-level ownership & scope BEFORE touching cache
+    if (requestedProjectId) {
+      if (!isProjectAllowed(principal, workspaceId, requestedProjectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for project "${requestedProjectId}" in workspace "${workspaceId}".`,
+          { details: { workspaceId, projectId: requestedProjectId } },
+        )
+      }
+      if (!ownerProjectIds.includes(requestedProjectId)) {
+        if (ownerProjectIds.length > 0) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Asset "${assetId}" does not belong to authorized project "${requestedProjectId}".`,
+            { details: { workspaceId, projectId: requestedProjectId, assetId } },
+          )
+        }
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Asset "${assetId}" does not exist in workspace "${workspaceId}".`,
+          { details: { workspaceId, assetId } },
+        )
+      }
+    } else if (ownerProjectIds.length > 0) {
+      const hasAuthorizedOwnerProject = ownerProjectIds.some((pid) =>
+        isProjectAllowed(principal, workspaceId, pid),
+      )
+      if (!hasAuthorizedOwnerProject) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for any project owning asset "${assetId}" in workspace "${workspaceId}".`,
+          { details: { workspaceId, assetId } },
+        )
+      }
+    } else {
+      // Asset has no revision project bindings (missing or unreferenced)
+      if (!hasPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Asset "${assetId}" is not accessible in workspace "${workspaceId}".`,
+          { details: { workspaceId, assetId } },
+        )
+      }
+    }
+
+    // 3. Only AFTER full workspace + project + permission authorization passes, check cache!
+    const cacheKey = `${workspaceId}:${assetId}`
+    const cached = this.assetCache.get(cacheKey)
+    if (cached) {
+      // Refresh LRU position
+      this.assetCache.delete(cacheKey)
+      this.assetCache.set(cacheKey, cached)
+      return {
+        asset: cached.asset,
+        bytes: cached.bytes,
+        cacheStatus: "HIT",
+      }
+    }
+
+    const loaded = mounted.store.readAsset(assetId)
+    this.putCacheEntry(cacheKey, loaded)
+    return {
+      asset: loaded.asset,
+      bytes: loaded.bytes,
+      cacheStatus: "MISS",
+    }
+  }
+
+  private putCacheEntry(key: string, entry: CachedAssetEntry): void {
+    const byteLength = entry.bytes.byteLength
+    if (byteLength > this.maxCacheBytes) {
+      return
+    }
+    const existing = this.assetCache.get(key)
+    if (existing) {
+      this.cachedTotalBytes -= existing.bytes.byteLength
+      this.assetCache.delete(key)
+    }
+    while (
+      this.assetCache.size >= this.maxCacheEntries ||
+      this.cachedTotalBytes + byteLength > this.maxCacheBytes
+    ) {
+      const oldestKey = this.assetCache.keys().next().value
+      if (!oldestKey) break
+      const oldest = this.assetCache.get(oldestKey)
+      this.assetCache.delete(oldestKey)
+      if (oldest) {
+        this.cachedTotalBytes -= oldest.bytes.byteLength
+      }
+    }
+    this.assetCache.set(key, entry)
+    this.cachedTotalBytes += byteLength
+  }
+
+  connectHost(input: {
+    principal: AuthPrincipal
+    hostName: string
+    workspaceId: string
+  }): HostLease {
+    this.assertOpen()
+
+    if (!isWorkspaceAllowed(input.principal, input.workspaceId)) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${input.principal.actorId}" is not authorized to connect host to workspace "${input.workspaceId}".`,
+        { details: { workspaceId: input.workspaceId } },
+      )
+    }
+    const canConnect =
+      hasPermission(input.principal, SERVICE_PERMISSIONS.HOSTS_MANAGE) ||
+      hasPermission(input.principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
+    if (!canConnect) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${input.principal.actorId}" lacks hosts.manage or workspace.read permission.`,
+      )
+    }
+
+    // Confirm workspace is actually hosted by this service
+    this.getMountedWorkspace(input.workspaceId)
+
+    const now = this.nowFn()
+    const lease = HostLeaseSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      leaseId: `lease-${randomUUID().replaceAll("-", "").slice(0, 16)}`,
+      hostName: input.hostName,
+      actorId: input.principal.actorId,
+      workspaceId: input.workspaceId,
+      connectedAt: now,
+      lastSeenAt: now,
+    })
+
+    this.hostLeases.set(lease.leaseId, lease)
+    return lease
+  }
+
+  disconnectHost(input: {
+    principal: AuthPrincipal
+    leaseId: string
+  }): DisconnectHostResult {
+    this.assertOpen()
+    const existing = this.hostLeases.get(input.leaseId)
+    if (!existing) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Host lease "${input.leaseId}" does not exist.`,
+        { details: { leaseId: input.leaseId } },
+      )
+    }
+
+    const isAdmin = hasPermission(
+      input.principal,
+      SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+    )
+    if (existing.actorId !== input.principal.actorId && !isAdmin) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${input.principal.actorId}" cannot disconnect lease "${input.leaseId}" owned by another host.`,
+        { details: { leaseId: input.leaseId } },
+      )
+    }
+
+    this.hostLeases.delete(input.leaseId)
+    const remainingLeaseCount = this.hostLeases.size
+    const shouldShutdown =
+      this.mode === "host-managed" &&
+      this.autoShutdownWhenIdle &&
+      remainingLeaseCount === 0 &&
+      this.inFlightJobCount === 0
+
+    if (shouldShutdown && this.onIdleShutdown) {
+      setTimeout(() => {
+        if (
+          !this.closed &&
+          this.hostLeases.size === 0 &&
+          this.inFlightJobCount === 0
+        ) {
+          this.onIdleShutdown?.()
+        }
+      }, 15)
+    }
+
+    return {
+      disconnected: true,
+      leaseId: input.leaseId,
+      remainingLeaseCount,
+      inFlightJobCount: this.inFlightJobCount,
+      serviceContinuing: !shouldShutdown,
+    }
+  }
+
+  listHostLeases(principal: AuthPrincipal): HostLease[] {
+    this.assertOpen()
+    const results: HostLease[] = []
+    for (const lease of this.hostLeases.values()) {
+      if (isWorkspaceAllowed(principal, lease.workspaceId)) {
+        results.push(lease)
+      }
+    }
+    return results.sort((a, b) => a.connectedAt.localeCompare(b.connectedAt))
+  }
+
+  getActiveLeaseCount(): number {
+    return this.hostLeases.size
+  }
+
+  setInFlightJobCount(count: number): void {
+    this.inFlightJobCount = Math.max(0, Math.trunc(count))
+  }
+
+  getInFlightJobCount(): number {
+    return this.inFlightJobCount
+  }
+
+  close(): void {
+    if (this.closed) return
+    this.closed = true
+
+    for (const timer of this.heartbeatTimers.values()) {
+      clearInterval(timer)
+    }
+    this.heartbeatTimers.clear()
+
+    for (const mounted of this.workspacesById.values()) {
+      try {
+        mounted.store.close()
+      } catch {
+        // best-effort close
+      }
+      try {
+        mounted.lockHandle.release()
+      } catch {
+        // best-effort release
+      }
+    }
+    this.workspacesById.clear()
+    this.workspaceIdByCanonicalKey.clear()
+    this.assetCache.clear()
+    this.cachedTotalBytes = 0
+    this.hostLeases.clear()
+  }
+}
