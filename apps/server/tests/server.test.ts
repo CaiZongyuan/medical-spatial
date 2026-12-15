@@ -189,7 +189,7 @@ describe("@medical-spatial/server public HTTP & worker lifecycle", () => {
     )
   })
 
-  it("returns structured ApiErrorResponse for unknown routes", async () => {
+  it("returns structured ApiErrorResponse for unknown routes and exposes versioned JSON schemas on GET /v1/schemas", async () => {
     const runtime = createServerRuntime({
       persistentWorker: false,
       workerOptions: { logger: () => {} },
@@ -201,6 +201,20 @@ describe("@medical-spatial/server public HTTP & worker lifecycle", () => {
     expect(res.status).toBe(404)
     const errBody = ApiErrorResponseSchema.parse(await res.json())
     expect(errBody.error.code).toBe("RESOURCE_NOT_FOUND")
+
+    const schemasRes = await fetch(`${live.baseUrl}/v1/schemas`)
+    expect(schemasRes.status).toBe(200)
+    const schemasBody = (await schemasRes.json()) as {
+      ok: boolean
+      operationId: string
+      data: { schemaVersion: number; schemas: Record<string, unknown> }
+    }
+    expect(schemasBody.ok).toBe(true)
+    expect(schemasBody.operationId).toBe("system.schemas")
+    expect(schemasBody.data.schemaVersion).toBe(1)
+    expect(schemasBody.data.schemas.MaskChunkIndexEntry).toMatchObject({ type: "object" })
+    expect(schemasBody.data.schemas.MaskCheckpointManifest).toMatchObject({ type: "object" })
+    expect(schemasBody.data.schemas.StorageBenchmarkReport).toMatchObject({ type: "object" })
   })
 
   it("matches live HTTP GET /v1/health semantics with @hono/cli request output", async () => {
