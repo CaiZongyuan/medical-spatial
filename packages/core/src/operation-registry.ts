@@ -21,16 +21,40 @@ import {
   ProbeSyncReadInputSchema,
   type ProbeSyncReadOutput,
   ProbeSyncReadOutputSchema,
+  type ProjectCatalogEntry,
+  ProjectCatalogEntrySchema,
+  type ProjectCreateInput,
+  ProjectCreateInputSchema,
+  type ProjectCreateOutput,
+  ProjectCreateOutputSchema,
+  type ProjectInspectInput,
+  ProjectInspectInputSchema,
+  type ProjectInspectOutput,
+  ProjectInspectOutputSchema,
+  type ProjectListInput,
+  ProjectListInputSchema,
+  type ProjectListOutput,
+  ProjectListOutputSchema,
   type RevisionRecord,
   type RuntimeOperationSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
+  SERVICE_PROTOCOL_VERSION,
   type ServicePermission,
   type SyncOperationResponse,
   SyncOperationResponseSchema,
+  WORKSPACE_SCOPE_SENTINEL,
   type WorkerProbeComputeData,
   type WorkerProgressMessage,
+  type WorkspaceInspectInput,
+  WorkspaceInspectInputSchema,
+  type WorkspaceInspectOutput,
+  WorkspaceInspectOutputSchema,
+  hasPrincipalPermission,
+  isProjectAllowedForPrincipal,
+  isWorkspaceAllowedForPrincipal,
   operationSchemaToJsonSchema,
+  resolveAuthorizedProjectIds,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { sha256CanonicalJson } from "./canonical.js"
@@ -46,6 +70,10 @@ export interface OperationExecutionContext {
   readonly jobId: string | null
   readonly stagingOpId: string | null
   readonly stagingDir: string | null
+  readonly idempotencyKey: string | null
+  readonly inputHash: string
+  readonly protocolVersion: number
+  readonly listAuthorizedOperationIds: () => string[]
   readonly signal: AbortSignal
   readonly reportProgress: (progress: {
     percent: number
@@ -53,6 +81,13 @@ export interface OperationExecutionContext {
     message?: string
   }) => void
   readonly isCancellationRequested: () => boolean
+}
+
+export interface SyncOperationWithReceiptResult<TOutput> {
+  readonly kind: "sync-with-receipt"
+  readonly output: TOutput
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 export interface StagedArtifactCommitSpec<TOutput extends Record<string, unknown>> {
@@ -87,12 +122,15 @@ export interface OperationDefinition<
   readonly permissions: readonly ServicePermission[]
   readonly idempotencyRequired: boolean
   readonly projectScoped?: boolean
+  readonly dedupScope?: "project" | "workspace"
   readonly resolveTargetArtifactId?: (input: TInput) => string | undefined
   execute(
     input: TInput,
     ctx: OperationExecutionContext,
   ): Promise<
-    TOutput | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
+    | TOutput
+    | SyncOperationWithReceiptResult<TOutput>
+    | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
   >
 }
 
@@ -166,35 +204,8 @@ export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
   readonly listWorkspaceIds?: () => string[]
   readonly onInFlightJobsChange?: (count: number) => void
+  readonly protocolVersion?: number
   readonly now?: () => string
-}
-
-function isWorkspaceAllowedForPrincipal(
-  principal: AuthPrincipal,
-  workspaceId: string,
-): boolean {
-  return principal.allowedWorkspaces.includes(workspaceId)
-}
-
-function isProjectAllowedForPrincipal(
-  principal: AuthPrincipal,
-  workspaceId: string,
-  projectId: string,
-): boolean {
-  if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
-    return false
-  }
-  return (
-    principal.allowedProjects.includes(`${workspaceId}:${projectId}`) ||
-    principal.allowedProjects.includes(projectId)
-  )
-}
-
-function hasPrincipalPermission(
-  principal: AuthPrincipal,
-  permission: string,
-): boolean {
-  return principal.permissions.includes(permission)
 }
 
 function isStagedArtifactCommitSpec(
@@ -204,6 +215,16 @@ function isStagedArtifactCommitSpec(
     value !== null &&
     typeof value === "object" &&
     (value as { kind?: unknown }).kind === "staged-artifact"
+  )
+}
+
+function isSyncOperationWithReceiptResult(
+  value: unknown,
+): value is SyncOperationWithReceiptResult<unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "sync-with-receipt"
   )
 }
 
@@ -247,11 +268,6 @@ export function deriveStructuredHelpFromDescriptor(
   }
 }
 
-interface SyncIdempotencyEntry {
-  readonly inputHash: string
-  readonly response: SyncOperationResponse
-}
-
 export class OperationRegistry {
   private readonly definitions = new Map<
     string,
@@ -261,10 +277,10 @@ export class OperationRegistry {
   private readonly resolveStore: (workspaceId: string) => WorkspaceStore
   private readonly listWorkspaceIds?: () => string[]
   private readonly onInFlightJobsChange?: (count: number) => void
+  private readonly protocolVersion: number
   private readonly nowFn: () => string
 
   private readonly syncInFlightByKey = new Map<string, Promise<unknown>>()
-  private readonly syncMemoryReceipts = new Map<string, SyncIdempotencyEntry>()
   private readonly activeJobControllers = new Map<string, AbortController>()
   private readonly activeJobPromises = new Map<string, Promise<void>>()
   private closed = false
@@ -273,6 +289,7 @@ export class OperationRegistry {
     this.resolveStore = options.resolveStore
     this.listWorkspaceIds = options.listWorkspaceIds
     this.onInFlightJobsChange = options.onInFlightJobsChange
+    this.protocolVersion = options.protocolVersion ?? SERVICE_PROTOCOL_VERSION
     this.nowFn = options.now ?? (() => new Date().toISOString())
   }
 
@@ -316,6 +333,14 @@ export class OperationRegistry {
     return [...this.descriptorCache.values()].sort((a, b) =>
       a.id.localeCompare(b.id),
     )
+  }
+
+  listAuthorizedOperationIds(principal: AuthPrincipal): string[] {
+    return this.listDescriptors()
+      .filter((desc) =>
+        desc.permissions.every((perm) => hasPrincipalPermission(principal, perm)),
+      )
+      .map((desc) => desc.id)
   }
 
   getDescriptor(operationId: string): OperationDescriptor | null {
@@ -455,11 +480,15 @@ export class OperationRegistry {
     }
 
     const store = this.resolveStore(req.workspaceId)
+    const dedupScope =
+      definition.dedupScope ?? (definition.projectScoped ? "project" : "workspace")
     const inputHash = sha256CanonicalJson({
       operationId: definition.id,
       operationVersion: definition.version,
       workspaceId: req.workspaceId,
-      projectId: req.projectId ?? null,
+      ...(dedupScope === "workspace"
+        ? { scopeKey: WORKSPACE_SCOPE_SENTINEL }
+        : { projectId: req.projectId ?? null }),
       input: parsedInput.data,
     })
 
@@ -471,6 +500,10 @@ export class OperationRegistry {
         validatedInput: parsedInput.data,
         idempotencyKey,
         inputHash,
+        scopeKey:
+          dedupScope === "workspace"
+            ? WORKSPACE_SCOPE_SENTINEL
+            : (req.projectId ?? WORKSPACE_SCOPE_SENTINEL),
       })
     }
 
@@ -491,64 +524,55 @@ export class OperationRegistry {
     validatedInput: unknown
     idempotencyKey?: string
     inputHash: string
+    scopeKey: string
   }): Promise<ExecuteOperationResult> {
-    const { definition, store, req, validatedInput, idempotencyKey, inputHash } =
-      params
+    const {
+      definition,
+      store,
+      req,
+      validatedInput,
+      idempotencyKey,
+      inputHash,
+      scopeKey,
+    } = params
 
     const dedupKey = idempotencyKey
-      ? `${req.workspaceId}\0${req.projectId ?? ""}\0${req.principal.actorId}\0${definition.id}\0${idempotencyKey}`
+      ? `${req.workspaceId}\0${scopeKey}\0${req.principal.actorId}\0${definition.id}\0${idempotencyKey}`
       : null
 
     const runBody = async (): Promise<ExecuteOperationResult> => {
-      // D03 Step 2: Check existing receipt BEFORE checking expectedLatestRevision
+      // D03 Step 2: Check existing persistent receipt BEFORE checking expectedLatestRevision
       if (idempotencyKey) {
-        if (req.projectId) {
-          const existing = store.findOperationReceipt({
-            projectId: req.projectId,
-            actorId: req.principal.actorId,
-            operationName: definition.id,
-            idempotencyKey,
-          })
-          if (existing) {
-            if (existing.inputHash !== inputHash) {
-              throw new CoreStoreError(
-                "IDEMPOTENCY_CONFLICT",
-                `Idempotency key "${idempotencyKey}" for operation "${definition.id}" was already used with different input parameters.`,
-                {
-                  details: {
-                    operationId: definition.id,
-                    idempotencyKey,
-                    existingOperationId: existing.operationId,
-                  },
+        const existing = store.findOperationReceipt({
+          scopeKey,
+          projectId: req.projectId,
+          actorId: req.principal.actorId,
+          operationName: definition.id,
+          idempotencyKey,
+        })
+        if (existing) {
+          if (existing.inputHash !== inputHash) {
+            throw new CoreStoreError(
+              "IDEMPOTENCY_CONFLICT",
+              `Idempotency key "${idempotencyKey}" for operation "${definition.id}" was already used with different input parameters.`,
+              {
+                details: {
+                  operationId: definition.id,
+                  idempotencyKey,
+                  existingOperationId: existing.operationId,
                 },
-              )
-            }
-            const response = SyncOperationResponseSchema.parse({
-              ok: true,
-              operationId: definition.id,
-              operationVersion: definition.version,
-              data: existing.result,
-              receipt: { ...existing, replayed: true },
-              replayed: true,
-            })
-            return { kind: "sync", httpStatus: 200, response }
+              },
+            )
           }
-        } else if (dedupKey) {
-          const mem = this.syncMemoryReceipts.get(dedupKey)
-          if (mem) {
-            if (mem.inputHash !== inputHash) {
-              throw new CoreStoreError(
-                "IDEMPOTENCY_CONFLICT",
-                `Idempotency key "${idempotencyKey}" for operation "${definition.id}" was already used with different input parameters.`,
-                { details: { operationId: definition.id, idempotencyKey } },
-              )
-            }
-            return {
-              kind: "sync",
-              httpStatus: 200,
-              response: { ...mem.response, replayed: true },
-            }
-          }
+          const response = SyncOperationResponseSchema.parse({
+            ok: true,
+            operationId: definition.id,
+            operationVersion: definition.version,
+            data: existing.result,
+            receipt: { ...existing, replayed: true },
+            replayed: true,
+          })
+          return { kind: "sync", httpStatus: 200, response }
         }
       }
 
@@ -580,27 +604,40 @@ export class OperationRegistry {
         jobId: null,
         stagingOpId: null,
         stagingDir: null,
+        idempotencyKey: idempotencyKey ?? null,
+        inputHash,
+        protocolVersion: this.protocolVersion,
+        listAuthorizedOperationIds: () =>
+          this.listAuthorizedOperationIds(req.principal),
         signal: controller.signal,
         reportProgress: () => {},
         isCancellationRequested: () => false,
       })
 
-      const validatedOutput = definition.outputSchema.parse(rawOutput)
-
+      let validatedOutput: unknown
       let receipt: OperationReceipt | undefined
       let replayed = false
-      if (idempotencyKey && req.projectId) {
-        const recorded = store.recordSyncOperationReceipt({
-          projectId: req.projectId,
-          actorId: req.principal.actorId,
-          operationName: definition.id,
-          operationVersion: definition.version,
-          idempotencyKey,
-          inputHash,
-          result: validatedOutput as Record<string, unknown>,
-        })
-        receipt = recorded.receipt
-        replayed = recorded.replayed
+
+      if (isSyncOperationWithReceiptResult(rawOutput)) {
+        validatedOutput = definition.outputSchema.parse(rawOutput.output)
+        receipt = rawOutput.receipt
+        replayed = rawOutput.replayed
+      } else {
+        validatedOutput = definition.outputSchema.parse(rawOutput)
+        if (idempotencyKey) {
+          const recorded = store.recordSyncOperationReceipt({
+            scopeKey,
+            projectId: req.projectId ?? null,
+            actorId: req.principal.actorId,
+            operationName: definition.id,
+            operationVersion: definition.version,
+            idempotencyKey,
+            inputHash,
+            result: validatedOutput as Record<string, unknown>,
+          })
+          receipt = recorded.receipt
+          replayed = recorded.replayed
+        }
       }
 
       const response = SyncOperationResponseSchema.parse({
@@ -611,10 +648,6 @@ export class OperationRegistry {
         ...(receipt ? { receipt } : {}),
         ...(idempotencyKey ? { replayed } : {}),
       })
-
-      if (dedupKey && !req.projectId) {
-        this.syncMemoryReceipts.set(dedupKey, { inputHash, response })
-      }
 
       return { kind: "sync", httpStatus: 200, response }
     }
@@ -769,6 +802,11 @@ export class OperationRegistry {
           jobId: job.jobId,
           stagingOpId,
           stagingDir,
+          idempotencyKey: job.idempotencyKey,
+          inputHash: job.inputHash ?? "",
+          protocolVersion: this.protocolVersion,
+          listAuthorizedOperationIds: () =>
+            this.listAuthorizedOperationIds(principal),
           signal: controller.signal,
           reportProgress: (p) => {
             store.updateJobProgress(job.jobId, p, principal.actorId)
@@ -1178,5 +1216,215 @@ export function registerBuiltinProbeOperations(
     },
   })
 
+  return registry
+}
+
+export function registerBuiltinProjectOperations(
+  registry: OperationRegistry,
+): OperationRegistry {
+  registry.register<ProjectCreateInput, ProjectCreateOutput>({
+    id: "project.create",
+    version: "1.0.0",
+    description:
+      "Creates a new research project within the target workspace with workspace-scoped idempotency deduplication.",
+    inputSchema: ProjectCreateInputSchema,
+    outputSchema: ProjectCreateOutputSchema,
+    mode: "sync",
+    effect: "project-write",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_WRITE],
+    idempotencyRequired: true,
+    projectScoped: false,
+    dedupScope: "workspace",
+    async execute(input, ctx) {
+      if (!ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "project.create" requires a non-empty idempotencyKey.',
+          { details: { operationId: "project.create", field: "idempotencyKey" } },
+        )
+      }
+      const created = ctx.store.createProjectIdempotent({
+        projectId: input.projectId,
+        name: input.name,
+        actorId: ctx.principal.actorId,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+      })
+      return {
+        kind: "sync-with-receipt",
+        output: ProjectCreateOutputSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId: created.project.projectId,
+          project: created.project,
+        }),
+        receipt: created.receipt,
+        replayed: created.replayed,
+      }
+    },
+  })
+
+  registry.register<ProjectListInput, ProjectListOutput>({
+    id: "project.list",
+    version: "1.0.0",
+    description:
+      "Lists projects in the target workspace that the authenticated principal is authorized to access.",
+    inputSchema: ProjectListInputSchema,
+    outputSchema: ProjectListOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+    idempotencyRequired: false,
+    projectScoped: false,
+    async execute(input, ctx) {
+      const allowed = resolveAuthorizedProjectIds(ctx.principal, ctx.workspaceId)
+      const page = ctx.store.listProjectsPage({
+        allowedProjectIds: allowed === "all" ? undefined : allowed,
+        limit: input.limit,
+        cursor: input.cursor,
+      })
+      return ProjectListOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        items: page.items,
+        totalCount: page.totalCount,
+        nextCursor: page.nextCursor,
+      })
+    },
+  })
+
+  registry.register<ProjectInspectInput, ProjectInspectOutput>({
+    id: "project.inspect",
+    version: "1.0.0",
+    description:
+      "Inspects an authorized project's metadata, entry scene reference, artifact catalog with pinned revisions and provenance, and available operations.",
+    inputSchema: ProjectInspectInputSchema,
+    outputSchema: ProjectInspectOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+    idempotencyRequired: false,
+    projectScoped: true,
+    async execute(input, ctx) {
+      const projectId = ctx.projectId
+      if (!projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "project.inspect" requires a projectId.',
+          { details: { operationId: "project.inspect", field: "projectId" } },
+        )
+      }
+      const project = ctx.store.getProject(projectId)
+      if (!project) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${projectId}" does not exist in workspace "${ctx.workspaceId}".`,
+          { details: { workspaceId: ctx.workspaceId, projectId } },
+        )
+      }
+
+      const entrySceneRef = ctx.store.getProjectEntrySceneRef(projectId)
+      const page = ctx.store.listArtifactsPage({
+        projectId,
+        kind: input.kind,
+        limit: input.limit,
+        cursor: input.cursor,
+      })
+
+      const catalogEntries: ProjectCatalogEntry[] = []
+      for (const artifact of page.items) {
+        const rev = ctx.store.getRevision({
+          id: artifact.id,
+          revision: artifact.latestRevision,
+        })
+        if (!rev) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Latest revision ${artifact.id}@${artifact.latestRevision} could not be loaded.`,
+            { details: { artifactId: artifact.id, revision: artifact.latestRevision } },
+          )
+        }
+        catalogEntries.push(
+          ProjectCatalogEntrySchema.parse({
+            schemaVersion: SCHEMA_VERSION,
+            artifact,
+            pinnedRef: { id: artifact.id, revision: artifact.latestRevision },
+            latestContentSha256: rev.contentSha256,
+            sources: rev.sources,
+            assets: rev.assets,
+            provenance: rev.provenance,
+          }),
+        )
+      }
+
+      return ProjectInspectOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId,
+        project,
+        entrySceneRef,
+        artifacts: catalogEntries,
+        totalArtifactCount: page.totalCount,
+        nextCursor: page.nextCursor,
+        availableOperationIds: ctx.listAuthorizedOperationIds(),
+      })
+    },
+  })
+
+  registry.register<WorkspaceInspectInput, WorkspaceInspectOutput>({
+    id: "workspace.inspect",
+    version: "1.0.0",
+    description:
+      "Inspects workspace metadata, protocol version, authorized projects, authorized active jobs, and available operations.",
+    inputSchema: WorkspaceInspectInputSchema,
+    outputSchema: WorkspaceInspectOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+    idempotencyRequired: false,
+    projectScoped: false,
+    async execute(input, ctx) {
+      const allowed = resolveAuthorizedProjectIds(ctx.principal, ctx.workspaceId)
+      const projectsPage = ctx.store.listProjectsPage({
+        allowedProjectIds: allowed === "all" ? undefined : allowed,
+        limit: input.projectLimit,
+        cursor: input.projectCursor,
+      })
+      const activeJobs = input.includeJobs
+        ? ctx.store.listJobs({
+            ...(allowed === "all" ? {} : { projectIds: allowed }),
+            statuses: ["queued", "running", "validating", "cancelling"],
+            limit: 50,
+          })
+        : []
+
+      return WorkspaceInspectOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        protocolVersion: ctx.protocolVersion,
+        workspaceId: ctx.workspaceId,
+        workspace: ctx.store.getWorkspaceInfo(),
+        projects: projectsPage.items,
+        totalProjectCount: projectsPage.totalCount,
+        nextProjectCursor: projectsPage.nextCursor,
+        activeJobs,
+        availableOperationIds: ctx.listAuthorizedOperationIds(),
+        latestEventSequence: ctx.store.getLatestEventSequence(),
+      })
+    },
+  })
+
+  return registry
+}
+
+export function registerDefaultCoreOperations(
+  registry: OperationRegistry,
+  options?: {
+    workerAdapter?: ProbeComputeWorkerAdapter
+    now?: () => string
+  },
+): OperationRegistry {
+  registerBuiltinProbeOperations(registry, options)
+  registerBuiltinProjectOperations(registry)
   return registry
 }

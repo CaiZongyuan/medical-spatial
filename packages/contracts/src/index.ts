@@ -72,10 +72,28 @@ import {
   WorkerProgressMessageSchema,
 } from "./operations.js"
 
+import {
+  ArtifactListDataSchema,
+  ArtifactListResponseSchema,
+  ArtifactRevisionDetailDataSchema,
+  ArtifactRevisionDetailResponseSchema,
+  ProjectCatalogEntrySchema,
+  ProjectCreateInputSchema,
+  ProjectCreateOutputSchema,
+  ProjectInspectInputSchema,
+  ProjectInspectOutputSchema,
+  ProjectListInputSchema,
+  ProjectListOutputSchema,
+  ProjectSummarySchema,
+  WorkspaceInspectInputSchema,
+  WorkspaceInspectOutputSchema,
+} from "./projects.js"
+
 export * from "./dicom-decode.js"
 export * from "./mask-checkpoint.js"
 export * from "./operations.js"
 export * from "./paths.js"
+export * from "./projects.js"
 export * from "./service.js"
 export * from "./spatial.js"
 export * from "./store.js"
@@ -295,6 +313,20 @@ export interface ContractJsonSchemas {
     WorkerProgressMessage: Record<string, unknown>
     WorkerProbeComputeData: Record<string, unknown>
     WorkerProbeComputeResponse: Record<string, unknown>
+    ProjectCreateInput: Record<string, unknown>
+    ProjectCreateOutput: Record<string, unknown>
+    ProjectSummary: Record<string, unknown>
+    ProjectListInput: Record<string, unknown>
+    ProjectListOutput: Record<string, unknown>
+    ProjectCatalogEntry: Record<string, unknown>
+    ProjectInspectInput: Record<string, unknown>
+    ProjectInspectOutput: Record<string, unknown>
+    WorkspaceInspectInput: Record<string, unknown>
+    WorkspaceInspectOutput: Record<string, unknown>
+    ArtifactListData: Record<string, unknown>
+    ArtifactListResponse: Record<string, unknown>
+    ArtifactRevisionDetailData: Record<string, unknown>
+    ArtifactRevisionDetailResponse: Record<string, unknown>
   }
 }
 
@@ -490,6 +522,56 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerProbeComputeResponse: z.toJSONSchema(
         WorkerProbeComputeResponseSchema,
+      ) as Record<string, unknown>,
+      ProjectCreateInput: z.toJSONSchema(ProjectCreateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectCreateOutput: z.toJSONSchema(ProjectCreateOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectSummary: z.toJSONSchema(ProjectSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectListInput: z.toJSONSchema(ProjectListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectListOutput: z.toJSONSchema(ProjectListOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectCatalogEntry: z.toJSONSchema(ProjectCatalogEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectInspectInput: z.toJSONSchema(ProjectInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectInspectOutput: z.toJSONSchema(
+        ProjectInspectOutputSchema,
+      ) as Record<string, unknown>,
+      WorkspaceInspectInput: z.toJSONSchema(
+        WorkspaceInspectInputSchema,
+      ) as Record<string, unknown>,
+      WorkspaceInspectOutput: z.toJSONSchema(
+        WorkspaceInspectOutputSchema,
+      ) as Record<string, unknown>,
+      ArtifactListData: z.toJSONSchema(ArtifactListDataSchema) as Record<
+        string,
+        unknown
+      >,
+      ArtifactListResponse: z.toJSONSchema(
+        ArtifactListResponseSchema,
+      ) as Record<string, unknown>,
+      ArtifactRevisionDetailData: z.toJSONSchema(
+        ArtifactRevisionDetailDataSchema,
+      ) as Record<string, unknown>,
+      ArtifactRevisionDetailResponse: z.toJSONSchema(
+        ArtifactRevisionDetailResponseSchema,
       ) as Record<string, unknown>,
     },
   }

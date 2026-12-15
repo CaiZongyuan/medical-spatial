@@ -232,6 +232,10 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     expect(sdkOps.map((o) => o.id)).toEqual([
       "probe.asyncCompute",
       "probe.syncRead",
+      "project.create",
+      "project.inspect",
+      "project.list",
+      "workspace.inspect",
     ])
     expect(hasLeakedPathInJson(cliListBody)).toBe(false)
 

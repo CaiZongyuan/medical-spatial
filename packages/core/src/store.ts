@@ -25,6 +25,8 @@ import {
   ArtifactRecordSchema,
   type ArtifactRef,
   ArtifactRefSchema,
+  type ArtifactRevisionDetailData,
+  ArtifactRevisionDetailDataSchema,
   type AssetRef,
   AssetRefSchema,
   type JobProgress,
@@ -38,6 +40,8 @@ import {
   type OperationReceiptStatus,
   type ProjectRecord,
   ProjectRecordSchema,
+  type ProjectSummary,
+  ProjectSummarySchema,
   type Provenance,
   ProvenanceSchema,
   type RegularGrid,
@@ -57,6 +61,7 @@ import {
   StoreVerifyReportSchema,
   type VolumePayload,
   VolumePayloadSchema,
+  WORKSPACE_SCOPE_SENTINEL,
   type WorkspaceEvent,
   WorkspaceEventSchema,
   type WorkspaceInfo,
@@ -259,7 +264,8 @@ interface RawJobRow {
 interface RawOperationRow {
   operation_id: string
   workspace_id: string
-  project_id: string
+  scope_key?: string | null
+  project_id: string | null
   actor_id: string
   operation_name: string
   operation_version: string
@@ -272,6 +278,90 @@ interface RawOperationRow {
   error_json: string | null
   created_at: string
   completed_at: string
+}
+
+export interface ListProjectsPageOptions {
+  allowedProjectIds?: readonly string[]
+  limit?: number
+  cursor?: string
+}
+
+export interface ListProjectsPageResult {
+  items: ProjectSummary[]
+  totalCount: number
+  nextCursor: string | null
+}
+
+export interface ListArtifactsPageOptions {
+  projectId?: string
+  allowedProjectIds?: readonly string[]
+  kind?: ArtifactKind
+  limit?: number
+  cursor?: string
+}
+
+export interface ListArtifactsPageResult {
+  items: ArtifactRecord[]
+  totalCount: number
+  nextCursor: string | null
+}
+
+export interface CreateProjectIdempotentInput {
+  projectId?: string
+  name: string
+  actorId: string
+  idempotencyKey: string
+  inputHash: string
+  operationVersion?: string
+}
+
+export interface CreateProjectIdempotentResult {
+  project: ProjectRecord
+  receipt: OperationReceipt
+  replayed: boolean
+}
+
+function encodeKeysetCursor(createdAt: string, id: string): string {
+  return Buffer.from(
+    JSON.stringify({ v: 1, t: createdAt, id }),
+    "utf8",
+  ).toString("base64url")
+}
+
+function decodeKeysetCursor(cursor: string): { createdAt: string; id: string } {
+  try {
+    const raw = Buffer.from(cursor, "base64url").toString("utf8")
+    const parsed = JSON.parse(raw) as { v?: unknown; t?: unknown; id?: unknown }
+    if (
+      parsed.v === 1 &&
+      typeof parsed.t === "string" &&
+      parsed.t.length > 0 &&
+      typeof parsed.id === "string" &&
+      parsed.id.length > 0
+    ) {
+      return { createdAt: parsed.t, id: parsed.id }
+    }
+  } catch {
+    // fall through to structured error
+  }
+  throw new CoreStoreError("INVALID_ARGUMENT", "Invalid pagination cursor.", {
+    details: { field: "cursor" },
+    suggestions: [
+      "Pass the exact opaque nextCursor returned by a previous page, or omit cursor to start from page 1.",
+    ],
+  })
+}
+
+function normalizePageLimit(limit: number | undefined): number {
+  const resolved = limit ?? 50
+  if (!Number.isInteger(resolved) || resolved < 1 || resolved > 200) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Pagination limit must be an integer between 1 and 200.",
+      { details: { field: "limit" } },
+    )
+  }
+  return resolved
 }
 
 interface RawRevisionRow {
@@ -623,6 +713,301 @@ export class WorkspaceStore {
         updatedAt: row.updated_at,
       }),
     )
+  }
+
+  getProjectEntrySceneRef(projectId: string): ArtifactRef | null {
+    this.assertOpen()
+    const row = this.db
+      .prepare(
+        `SELECT artifact_id, latest_revision
+         FROM artifacts
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND kind = 'scene'
+           AND latest_revision >= 1
+         ORDER BY updated_at DESC, artifact_id ASC
+         LIMIT 1`,
+      )
+      .get(this.workspaceId, projectId) as
+      | { artifact_id: string; latest_revision: number }
+      | undefined
+    return row
+      ? ArtifactRefSchema.parse({
+          id: row.artifact_id,
+          revision: row.latest_revision,
+        })
+      : null
+  }
+
+  listProjectsPage(options?: ListProjectsPageOptions): ListProjectsPageResult {
+    this.assertOpen()
+    const limit = normalizePageLimit(options?.limit)
+    const cursor = options?.cursor ? decodeKeysetCursor(options.cursor) : null
+
+    if (
+      options?.allowedProjectIds !== undefined &&
+      options.allowedProjectIds.length === 0
+    ) {
+      return { items: [], totalCount: 0, nextCursor: null }
+    }
+
+    const baseClauses: string[] = []
+    const baseParams: Array<string | number> = []
+
+    if (options?.allowedProjectIds && options.allowedProjectIds.length > 0) {
+      const ph = options.allowedProjectIds.map(() => "?").join(", ")
+      baseClauses.push(`p.project_id IN (${ph})`)
+      baseParams.push(...options.allowedProjectIds)
+    }
+
+    const baseWhereSql =
+      baseClauses.length > 0 ? `WHERE ${baseClauses.join(" AND ")}` : ""
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM projects p ${baseWhereSql}`)
+      .get(...baseParams) as { cnt?: number } | undefined
+    const totalCount = countRow?.cnt ?? 0
+
+    const pageClauses = [...baseClauses]
+    const pageParams: Array<string | number> = [...baseParams]
+    if (cursor) {
+      pageClauses.push(
+        "(p.created_at > ? OR (p.created_at = ? AND p.project_id > ?))",
+      )
+      pageParams.push(cursor.createdAt, cursor.createdAt, cursor.id)
+    }
+    const pageWhereSql =
+      pageClauses.length > 0 ? `WHERE ${pageClauses.join(" AND ")}` : ""
+
+    const rows = this.db
+      .prepare(
+        `SELECT p.project_id, p.name, p.created_at, p.updated_at,
+                (SELECT COUNT(*) FROM artifacts a WHERE a.workspace_id = ? AND a.project_id = p.project_id) AS artifact_count
+         FROM projects p
+         ${pageWhereSql}
+         ORDER BY p.created_at ASC, p.project_id ASC
+         LIMIT ?`,
+      )
+      .all(this.workspaceId, ...pageParams, limit + 1) as Array<{
+      project_id: string
+      name: string
+      created_at: string
+      updated_at: string
+      artifact_count: number
+    }>
+
+    const hasMore = rows.length > limit
+    const pageRows = hasMore ? rows.slice(0, limit) : rows
+    const items = pageRows.map((row) =>
+      ProjectSummarySchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: this.workspaceId,
+        projectId: row.project_id,
+        name: row.name,
+        artifactCount: row.artifact_count,
+        entrySceneRef: this.getProjectEntrySceneRef(row.project_id),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }),
+    )
+    const last = pageRows[pageRows.length - 1]
+    const nextCursor =
+      hasMore && last ? encodeKeysetCursor(last.created_at, last.project_id) : null
+
+    return { items, totalCount, nextCursor }
+  }
+
+  createProjectIdempotent(
+    input: CreateProjectIdempotentInput,
+  ): CreateProjectIdempotentResult {
+    this.assertOpen()
+    if (this.schemaUserVersion < 4) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        "Workspace-scoped project.create idempotency requires workspace schema version >= 4.",
+      )
+    }
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+        { details: { field: "idempotencyKey" } },
+      )
+    }
+    const name = input.name.trim()
+    if (!name) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Project name must be a non-empty string.",
+        { details: { field: "name" } },
+      )
+    }
+    const requestedProjectId = input.projectId
+      ? assertSafeSegment(input.projectId, "projectId")
+      : undefined
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+
+    let emittedEvent: WorkspaceEvent | null = null
+    let result!: CreateProjectIdempotentResult
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: WORKSPACE_SCOPE_SENTINEL,
+        actorId,
+        operationName: "project.create",
+        idempotencyKey,
+      })
+
+      if (existingReceipt) {
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "project.create" was already used with different input parameters.`,
+            {
+              retryable: false,
+              details: {
+                operationName: "project.create",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+              suggestions: [
+                "Use a new idempotencyKey for a different project creation request, or retry with the exact original input.",
+              ],
+            },
+          )
+        }
+        const existingProjectId = existingReceipt.project_id
+        const existingProject = existingProjectId
+          ? this.getProject(existingProjectId)
+          : null
+        if (!existingProject) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            "Project referenced by stored project.create receipt could not be found.",
+            { details: { operationId: existingReceipt.operation_id } },
+          )
+        }
+        this.db.exec("COMMIT;")
+        return {
+          project: existingProject,
+          receipt: this.rowToOperationReceipt(existingReceipt, true),
+          replayed: true,
+        }
+      }
+
+      const projectId =
+        requestedProjectId ??
+        `proj-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+
+      const existingProjectRow = this.db
+        .prepare("SELECT project_id FROM projects WHERE project_id = ?")
+        .get(projectId) as { project_id: string } | undefined
+      if (existingProjectRow) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Project "${projectId}" already exists in workspace "${this.workspaceId}".`,
+          { details: { workspaceId: this.workspaceId, projectId } },
+        )
+      }
+
+      const now = this.nowFn()
+      const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+
+      this.db
+        .prepare(
+          "INSERT INTO projects (project_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        )
+        .run(projectId, name, now, now)
+
+      const project = ProjectRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: this.workspaceId,
+        projectId,
+        name,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const outputPayload: Record<string, unknown> = {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: this.workspaceId,
+        projectId,
+        project,
+      }
+
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: WORKSPACE_SCOPE_SENTINEL,
+        projectId,
+        actorId,
+        operationName: "project.create",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: null,
+        artifactRevision: null,
+        resultJson: JSON.stringify(outputPayload),
+        createdAt: now,
+        completedAt: now,
+      })
+
+      emittedEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: "project.created",
+        operationId,
+        artifactRef: null,
+        actorId,
+        payload: {
+          projectId,
+          name,
+        },
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: "project.create",
+        operationVersion,
+        workspaceId: this.workspaceId,
+        projectId,
+        actorId,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: null,
+        result: outputPayload,
+        error: null,
+        replayed: false,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      result = { project, receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "SQLite transaction failed while creating project.",
+        { cause: err },
+      )
+    }
+
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return result
   }
 
   putVolume(
@@ -1399,29 +1784,21 @@ export class WorkspaceStore {
         contentSha256,
       }
 
-      this.db
-        .prepare(
-          `INSERT INTO operations (
-            operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
-            idempotency_key, input_hash, status, artifact_id, artifact_revision,
-            result_json, error_json, created_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, NULL, ?, ?)`,
-        )
-        .run(
-          operationId,
-          this.workspaceId,
-          projectId,
-          actorId,
-          operationName,
-          operationVersion,
-          idempotencyKey,
-          inputHash,
-          committedArtifactId,
-          committedRevisionNumber,
-          JSON.stringify(resultSummary),
-          startedAt,
-          committedAt,
-        )
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName,
+        operationVersion,
+        idempotencyKey,
+        inputHash,
+        artifactId: committedArtifactId,
+        artifactRevision: committedRevisionNumber,
+        resultJson: JSON.stringify(resultSummary),
+        createdAt: startedAt,
+        completedAt: committedAt,
+      })
 
       const insertEventResult = this.db
         .prepare(
@@ -1552,12 +1929,107 @@ export class WorkspaceStore {
     }
   }
 
+  private insertOperationRowInTx(params: {
+    operationId: string
+    scopeKey: string
+    projectId: string | null
+    actorId: string
+    operationName: string
+    operationVersion: string
+    idempotencyKey: string
+    inputHash: string
+    artifactId: string | null
+    artifactRevision: number | null
+    resultJson: string | null
+    createdAt: string
+    completedAt: string
+    replace?: boolean
+  }): void {
+    const verb = params.replace ? "INSERT OR REPLACE INTO" : "INSERT INTO"
+    if (this.schemaUserVersion >= 4) {
+      this.db
+        .prepare(
+          `${verb} operations (
+            operation_id, workspace_id, scope_key, project_id, actor_id, operation_name, operation_version,
+            idempotency_key, input_hash, status, artifact_id, artifact_revision,
+            result_json, error_json, created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          params.operationId,
+          this.workspaceId,
+          params.scopeKey,
+          params.projectId,
+          params.actorId,
+          params.operationName,
+          params.operationVersion,
+          params.idempotencyKey,
+          params.inputHash,
+          params.artifactId,
+          params.artifactRevision,
+          params.resultJson,
+          params.createdAt,
+          params.completedAt,
+        )
+      return
+    }
+    this.db
+      .prepare(
+        `${verb} operations (
+          operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+          idempotency_key, input_hash, status, artifact_id, artifact_revision,
+          result_json, error_json, created_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        params.operationId,
+        this.workspaceId,
+        params.projectId,
+        params.actorId,
+        params.operationName,
+        params.operationVersion,
+        params.idempotencyKey,
+        params.inputHash,
+        params.artifactId,
+        params.artifactRevision,
+        params.resultJson,
+        params.createdAt,
+        params.completedAt,
+      )
+  }
+
   private findOperationReceiptRow(query: {
-    projectId: string
+    scopeKey?: string
+    projectId?: string
     actorId: string
     operationName: string
     idempotencyKey: string
   }): RawOperationRow | undefined {
+    const effectiveScope = query.scopeKey ?? query.projectId
+    if (!effectiveScope) {
+      return undefined
+    }
+    if (this.schemaUserVersion >= 4) {
+      return this.db
+        .prepare(
+          `SELECT operation_id, workspace_id, scope_key, project_id, actor_id, operation_name, operation_version,
+                  idempotency_key, input_hash, status, artifact_id, artifact_revision,
+                  result_json, error_json, created_at, completed_at
+           FROM operations
+           WHERE workspace_id = ?
+             AND scope_key = ?
+             AND actor_id = ?
+             AND operation_name = ?
+             AND idempotency_key = ?`,
+        )
+        .get(
+          this.workspaceId,
+          effectiveScope,
+          query.actorId,
+          query.operationName,
+          query.idempotencyKey,
+        ) as RawOperationRow | undefined
+    }
     return this.db
       .prepare(
         `SELECT operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
@@ -1572,7 +2044,7 @@ export class WorkspaceStore {
       )
       .get(
         this.workspaceId,
-        query.projectId,
+        effectiveScope,
         query.actorId,
         query.operationName,
         query.idempotencyKey,
@@ -1589,7 +2061,7 @@ export class WorkspaceStore {
       operationName: row.operation_name,
       operationVersion: row.operation_version,
       workspaceId: row.workspace_id,
-      projectId: row.project_id,
+      projectId: row.project_id ?? row.scope_key ?? WORKSPACE_SCOPE_SENTINEL,
       actorId: row.actor_id,
       idempotencyKey: row.idempotency_key,
       inputHash: row.input_hash,
@@ -1802,6 +2274,135 @@ export class WorkspaceStore {
         updatedAt: row.updated_at,
       }),
     )
+  }
+
+  listArtifactsPage(options?: ListArtifactsPageOptions): ListArtifactsPageResult {
+    this.assertOpen()
+    const limit = normalizePageLimit(options?.limit)
+    const cursor = options?.cursor ? decodeKeysetCursor(options.cursor) : null
+    const kind = options?.kind ? ArtifactKindSchema.parse(options.kind) : undefined
+
+    if (options?.allowedProjectIds !== undefined) {
+      if (options.allowedProjectIds.length === 0) {
+        return { items: [], totalCount: 0, nextCursor: null }
+      }
+      if (
+        options.projectId &&
+        !options.allowedProjectIds.includes(options.projectId)
+      ) {
+        return { items: [], totalCount: 0, nextCursor: null }
+      }
+    }
+
+    const baseClauses: string[] = ["a.workspace_id = ?"]
+    const baseParams: Array<string | number> = [this.workspaceId]
+
+    if (options?.projectId) {
+      baseClauses.push("a.project_id = ?")
+      baseParams.push(options.projectId)
+    } else if (
+      options?.allowedProjectIds &&
+      options.allowedProjectIds.length > 0
+    ) {
+      const ph = options.allowedProjectIds.map(() => "?").join(", ")
+      baseClauses.push(`a.project_id IN (${ph})`)
+      baseParams.push(...options.allowedProjectIds)
+    }
+
+    if (kind) {
+      baseClauses.push("a.kind = ?")
+      baseParams.push(kind)
+    }
+
+    const baseWhereSql = `WHERE ${baseClauses.join(" AND ")}`
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM artifacts a ${baseWhereSql}`)
+      .get(...baseParams) as { cnt?: number } | undefined
+    const totalCount = countRow?.cnt ?? 0
+
+    const pageClauses = [...baseClauses]
+    const pageParams: Array<string | number> = [...baseParams]
+    if (cursor) {
+      pageClauses.push(
+        "(a.created_at > ? OR (a.created_at = ? AND a.artifact_id > ?))",
+      )
+      pageParams.push(cursor.createdAt, cursor.createdAt, cursor.id)
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT a.artifact_id, a.workspace_id, a.project_id, a.kind, a.name,
+                a.latest_revision, a.created_at, a.updated_at,
+                h.approved_revision
+         FROM artifacts a
+         LEFT JOIN approved_heads h ON h.artifact_id = a.artifact_id
+         WHERE ${pageClauses.join(" AND ")}
+         ORDER BY a.created_at ASC, a.artifact_id ASC
+         LIMIT ?`,
+      )
+      .all(...pageParams, limit + 1) as Array<{
+      artifact_id: string
+      workspace_id: string
+      project_id: string
+      kind: string
+      name: string
+      latest_revision: number
+      created_at: string
+      updated_at: string
+      approved_revision: number | null
+    }>
+
+    const hasMore = rows.length > limit
+    const pageRows = hasMore ? rows.slice(0, limit) : rows
+    const items = pageRows.map((row) =>
+      ArtifactRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: row.workspace_id,
+        projectId: row.project_id,
+        id: row.artifact_id,
+        kind: row.kind,
+        name: row.name,
+        latestRevision: row.latest_revision,
+        approvedRevision: row.approved_revision ?? null,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }),
+    )
+    const last = pageRows[pageRows.length - 1]
+    const nextCursor =
+      hasMore && last
+        ? encodeKeysetCursor(last.created_at, last.artifact_id)
+        : null
+
+    return { items, totalCount, nextCursor }
+  }
+
+  getArtifactRevisionDetail(query: {
+    artifactId: string
+    revision: number
+  }): ArtifactRevisionDetailData | null {
+    this.assertOpen()
+    const validRef = ArtifactRefSchema.parse({
+      id: query.artifactId,
+      revision: query.revision,
+    })
+    const artifact = this.getArtifact(validRef.id)
+    if (!artifact) return null
+    const revision = this.getRevision(validRef)
+    if (!revision) return null
+
+    return ArtifactRevisionDetailDataSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: this.workspaceId,
+      projectId: revision.projectId,
+      artifactRef: validRef,
+      artifact,
+      revision,
+      assets: revision.assets,
+      sources: revision.sources,
+      provenance: revision.provenance,
+      payload: revision.payload,
+    })
   }
 
   private hydrateRevisionRow(row: RawRevisionRow): RevisionRecord {
@@ -2251,7 +2852,8 @@ export class WorkspaceStore {
   }
 
   findOperationReceipt(key: {
-    projectId: string
+    scopeKey?: string
+    projectId?: string
     actorId: string
     operationName: string
     idempotencyKey: string
@@ -2263,7 +2865,8 @@ export class WorkspaceStore {
   }
 
   recordSyncOperationReceipt(input: {
-    projectId: string
+    scopeKey?: string
+    projectId: string | null
     actorId: string
     operationName: string
     operationVersion: string
@@ -2272,7 +2875,14 @@ export class WorkspaceStore {
     result: Record<string, unknown>
   }): { receipt: OperationReceipt; replayed: boolean } {
     this.assertOpen()
-    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const projectId =
+      input.projectId !== null
+        ? assertSafeSegment(input.projectId, "projectId")
+        : null
+    const scopeKey = assertSafeSegment(
+      input.scopeKey ?? projectId ?? WORKSPACE_SCOPE_SENTINEL,
+      "scopeKey",
+    )
     const actorId = assertSafeSegment(input.actorId, "actorId")
     const now = this.nowFn()
     const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
@@ -2280,7 +2890,8 @@ export class WorkspaceStore {
     this.db.exec("BEGIN IMMEDIATE;")
     try {
       const existing = this.findOperationReceiptRow({
-        projectId,
+        scopeKey,
+        projectId: projectId ?? undefined,
         actorId,
         operationName: input.operationName,
         idempotencyKey: input.idempotencyKey,
@@ -2310,41 +2921,39 @@ export class WorkspaceStore {
         }
       }
 
-      const projectRow = this.db
-        .prepare("SELECT project_id FROM projects WHERE project_id = ?")
-        .get(projectId) as { project_id: string } | undefined
-      if (!projectRow) {
-        throw new CoreStoreError(
-          "RESOURCE_NOT_FOUND",
-          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
-          {
-            details: { workspaceId: this.workspaceId, projectId },
-            suggestions: ["Create the project before recording operation receipts into it."],
-          },
-        )
+      if (projectId !== null) {
+        const projectRow = this.db
+          .prepare("SELECT project_id FROM projects WHERE project_id = ?")
+          .get(projectId) as { project_id: string } | undefined
+        if (!projectRow) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+            {
+              details: { workspaceId: this.workspaceId, projectId },
+              suggestions: [
+                "Create the project before recording operation receipts into it.",
+              ],
+            },
+          )
+        }
       }
 
-      this.db
-        .prepare(
-          `INSERT INTO operations (
-            operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
-            idempotency_key, input_hash, status, artifact_id, artifact_revision,
-            result_json, error_json, created_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
-        )
-        .run(
-          operationId,
-          this.workspaceId,
-          projectId,
-          actorId,
-          input.operationName,
-          input.operationVersion,
-          input.idempotencyKey,
-          input.inputHash,
-          JSON.stringify(input.result),
-          now,
-          now,
-        )
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey,
+        projectId,
+        actorId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: null,
+        artifactRevision: null,
+        resultJson: JSON.stringify(input.result),
+        createdAt: now,
+        completedAt: now,
+      })
 
       this.db.exec("COMMIT;")
 
@@ -2354,7 +2963,7 @@ export class WorkspaceStore {
         operationName: input.operationName,
         operationVersion: input.operationVersion,
         workspaceId: this.workspaceId,
-        projectId,
+        projectId: projectId ?? scopeKey,
         actorId,
         idempotencyKey: input.idempotencyKey,
         inputHash: input.inputHash,
@@ -3388,29 +3997,22 @@ export class WorkspaceStore {
           revision,
         })
 
-        this.db
-          .prepare(
-            `INSERT OR REPLACE INTO operations (
-              operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
-              idempotency_key, input_hash, status, artifact_id, artifact_revision,
-              result_json, error_json, created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, NULL, ?, ?)`,
-          )
-          .run(
-            operationId,
-            this.workspaceId,
-            projectId,
-            actorId,
-            operationName,
-            operationVersion,
-            idempotencyKey,
-            inputHash,
-            artifactId,
-            revisionNumber,
-            JSON.stringify(finalResult),
-            jobRow.created_at,
-            committedAt,
-          )
+        this.insertOperationRowInTx({
+          operationId,
+          scopeKey: projectId,
+          projectId,
+          actorId,
+          operationName,
+          operationVersion,
+          idempotencyKey,
+          inputHash,
+          artifactId,
+          artifactRevision: revisionNumber,
+          resultJson: JSON.stringify(finalResult),
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+          replace: true,
+        })
 
         const receipt = OperationReceiptSchema.parse({
           schemaVersion: SCHEMA_VERSION,
@@ -3606,27 +4208,22 @@ export class WorkspaceStore {
           jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
         const actorId = jobRow.actor_id || input.actorId
 
-        this.db
-          .prepare(
-            `INSERT OR REPLACE INTO operations (
-              operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
-              idempotency_key, input_hash, status, artifact_id, artifact_revision,
-              result_json, error_json, created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
-          )
-          .run(
-            operationId,
-            this.workspaceId,
-            jobRow.project_id,
-            actorId,
-            operationName,
-            operationVersion,
-            idempotencyKey,
-            inputHash,
-            JSON.stringify(input.result),
-            jobRow.created_at,
-            committedAt,
-          )
+        this.insertOperationRowInTx({
+          operationId,
+          scopeKey: jobRow.project_id,
+          projectId: jobRow.project_id,
+          actorId,
+          operationName,
+          operationVersion,
+          idempotencyKey,
+          inputHash,
+          artifactId: null,
+          artifactRevision: null,
+          resultJson: JSON.stringify(input.result),
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+          replace: true,
+        })
 
         const receipt = OperationReceiptSchema.parse({
           schemaVersion: SCHEMA_VERSION,
