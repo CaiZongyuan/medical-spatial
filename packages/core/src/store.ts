@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import {
   closeSync,
   existsSync,
@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -92,6 +93,11 @@ import {
   resolveExistingWorkspaceDbPath,
   stagingDirPath,
 } from "./paths.js"
+import {
+  hashFileStreamingSync,
+  isUploadSessionExpired,
+  readUploadSessionRecord,
+} from "./uploads.js"
 
 export const CORE_ENGINE_VERSION = "0.1.0" as const
 const MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i
@@ -172,6 +178,58 @@ export interface ReadAssetResult {
   bytes: Uint8Array
 }
 
+export interface ReadAssetRangeResult {
+  asset: AssetRef
+  bytes: Uint8Array
+  start: number
+  end: number
+  totalByteLength: number
+}
+
+export interface StagedCasFileInput {
+  readonly key: string
+  readonly sourcePath: string
+  readonly expectedSha256: string
+  readonly expectedByteLength: number
+  readonly mediaType: string
+  readonly role: string
+  /** If true, sourcePath is already inside staging/<stagingOpId>/ and can be renamed directly into CAS. */
+  readonly moveSource?: boolean
+}
+
+export interface StagedMultiArtifactEntry {
+  readonly key: string
+  readonly artifactId?: string
+  readonly kind: ArtifactKind
+  readonly name: string
+  readonly spatial?: SpatialReference
+  readonly sourceKeys?: readonly string[]
+  readonly externalSources?: readonly ArtifactRef[]
+  readonly assetKeys: readonly string[]
+  readonly buildPayload: (ctx: {
+    readonly refsByKey: Readonly<Record<string, ArtifactRef>>
+    readonly assetsByKey: Readonly<Record<string, AssetRef>>
+  }) => Record<string, unknown>
+}
+
+export interface CompleteJobWithStagedArtifactsInput {
+  readonly jobId: string
+  readonly actorId: string
+  readonly stagingOpId: string
+  readonly files: readonly StagedCasFileInput[]
+  readonly artifacts: readonly StagedMultiArtifactEntry[]
+  readonly primaryArtifactKey: string
+  readonly expectedLatestRevision?: number
+  readonly expectedRevisionArtifactKey?: string
+  readonly assertPublishAuthorized?: () => void
+  readonly faults?: StoreFaultHooks
+  readonly buildResult: (published: {
+    readonly refsByKey: Readonly<Record<string, ArtifactRef>>
+    readonly revisionsByKey: Readonly<Record<string, RevisionRecord>>
+    readonly assetsByKey: Readonly<Record<string, AssetRef>>
+  }) => Record<string, unknown>
+}
+
 export interface GcOptions {
   dryRun?: boolean
   stagingMaxAgeMs?: number
@@ -207,6 +265,7 @@ export interface EnqueueOperationJobInput {
   input?: Record<string, unknown> | null
   expectedLatestRevision?: number
   targetArtifactId?: string
+  beforeEnqueue?: () => void
 }
 
 export interface CompleteJobWithStagedArtifactInput {
@@ -427,6 +486,69 @@ function writeFileDurably(filePath: string, bytes: Uint8Array): void {
   } finally {
     closeSync(fd)
   }
+}
+
+function streamCopyAndHashSync(
+  sourcePath: string,
+  destPath: string,
+  faults?: StoreFaultHooks,
+): { sha256: string; byteLength: number } {
+  const CHUNK_SIZE = 1024 * 1024
+  const buf = Buffer.allocUnsafe(CHUNK_SIZE)
+  const hash = createHash("sha256")
+  let byteLength = 0
+  let srcFd: number | null = null
+  let dstFd: number | null = null
+
+  try {
+    srcFd = openSync(sourcePath, "r")
+    dstFd = openSync(destPath, "wx")
+
+    if (faults?.simulateEnospc) {
+      throw Object.assign(new Error("ENOSPC: no space left on device, write"), {
+        code: "ENOSPC",
+      })
+    }
+
+    while (true) {
+      const nRead = readSync(srcFd, buf, 0, buf.length, null)
+      if (nRead <= 0) break
+      const slice = buf.subarray(0, nRead)
+      hash.update(slice)
+      let writtenTotal = 0
+      while (writtenTotal < nRead) {
+        const written = writeSync(
+          dstFd,
+          slice,
+          writtenTotal,
+          nRead - writtenTotal,
+        )
+        if (written <= 0) {
+          throw new Error("Short write during streaming CAS staging.")
+        }
+        writtenTotal += written
+      }
+      byteLength += nRead
+    }
+    fsyncSync(dstFd)
+  } finally {
+    if (srcFd !== null) {
+      try {
+        closeSync(srcFd)
+      } catch {
+        // ignore
+      }
+    }
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd)
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return { sha256: hash.digest("hex"), byteLength }
 }
 
 function tryRemoveDir(dirPath: string): void {
@@ -2538,6 +2660,128 @@ export class WorkspaceStore {
     return rows.map((row) => this.hydrateRevisionRow(row))
   }
 
+  getAssetMetadata(assetId: string): AssetRef | null {
+    this.assertOpen()
+    const row = this.db
+      .prepare(
+        "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE asset_id = ?",
+      )
+      .get(assetId) as
+      | {
+          asset_id: string
+          sha256: string
+          media_type: string
+          byte_length: number
+        }
+      | undefined
+    if (!row) return null
+    return AssetRefSchema.parse({
+      assetId: row.asset_id,
+      sha256: row.sha256,
+      mediaType: row.media_type,
+      byteLength: row.byte_length,
+    })
+  }
+
+  readAssetRange(
+    assetId: string,
+    start: number,
+    end: number,
+  ): ReadAssetRangeResult {
+    this.assertOpen()
+    const asset = this.getAssetMetadata(assetId)
+    if (!asset) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Asset "${assetId}" does not exist in workspace catalog.`,
+        { details: { assetId } },
+      )
+    }
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end >= asset.byteLength
+    ) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Requested byte range ${start}-${end} is out of bounds for asset length ${asset.byteLength}.`,
+        {
+          details: {
+            assetId,
+            start,
+            end,
+            totalByteLength: asset.byteLength,
+          },
+        },
+      )
+    }
+
+    const diskPath = assetDiskPath(this.paths.rootDir, asset.sha256)
+    if (!existsSync(diskPath)) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Referenced asset payload is missing from immutable storage.",
+        {
+          retryable: false,
+          details: {
+            assetId: asset.assetId,
+            expectedSha256: asset.sha256,
+            expectedByteLength: asset.byteLength,
+            relativeRef: assetRelativeRef(asset.sha256),
+            reason: "missing_file",
+          },
+        },
+      )
+    }
+
+    const st = statSync(diskPath)
+    if (st.size !== asset.byteLength) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Referenced asset byte length on disk disagrees with catalog metadata.",
+        {
+          retryable: false,
+          details: {
+            assetId: asset.assetId,
+            expectedByteLength: asset.byteLength,
+            actualByteLength: st.size,
+            relativeRef: assetRelativeRef(asset.sha256),
+          },
+        },
+      )
+    }
+
+    const length = end - start + 1
+    const buf = Buffer.allocUnsafe(length)
+    const fd = openSync(diskPath, "r")
+    try {
+      let offset = 0
+      while (offset < length) {
+        const nRead = readSync(fd, buf, offset, length - offset, start + offset)
+        if (nRead <= 0) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            "Unexpected EOF while reading byte range from immutable asset.",
+            { details: { assetId, start, end } },
+          )
+        }
+        offset += nRead
+      }
+    } finally {
+      closeSync(fd)
+    }
+
+    return {
+      asset,
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      start,
+      end,
+      totalByteLength: asset.byteLength,
+    }
+  }
+
   readAsset(assetId: string): ReadAssetResult {
     this.assertOpen()
     const row = this.db
@@ -3243,6 +3487,9 @@ export class WorkspaceStore {
           )
         }
       }
+
+      // D03 step 3b: validate operation-specific preconditions ONLY for genuinely new submissions
+      input.beforeEnqueue?.()
 
       this.db
         .prepare(
@@ -4167,6 +4414,708 @@ export class WorkspaceStore {
     return { committed, job: committedJob, revision: committedRevision }
   }
 
+  /**
+   * Streams multiple source files through staging/<stagingOpId>/, independently verifies
+   * every file's SHA-256 and byteLength, deduplicates and atomically renames into
+   * assets/sha256/<ab>/<cd>/<sha256>, and commits ALL artifacts, revisions, asset bindings,
+   * source edges, idempotency receipt, job state, and events in ONE atomic SQLite transaction.
+   *
+   * On any failure (ENOSPC, hash mismatch, auth revocation, cancellation race, SQLite error),
+   * rolls back the transaction, cleans staging, and deletes any newly created unreferenced CAS
+   * files so ZERO partial studies or volumes are ever published.
+   */
+  completeJobWithStagedArtifacts(
+    input: CompleteJobWithStagedArtifactsInput,
+  ): {
+    committed: boolean
+    job: JobRecord
+    revisionsByKey: Record<string, RevisionRecord>
+  } {
+    this.assertOpen()
+    const stageDir = stagingDirPath(this.paths.rootDir, input.stagingOpId)
+    const createdPhysicalFiles: Array<{ sha256: string; path: string }> = []
+
+    const cleanupUnreferencedCreatedFiles = (): void => {
+      for (const created of createdPhysicalFiles) {
+        if (!existsSync(created.path)) continue
+        try {
+          const refRow = this.db
+            .prepare("SELECT asset_id FROM assets WHERE sha256 = ?")
+            .get(created.sha256)
+          if (!refRow) {
+            unlinkSync(created.path)
+            pruneEmptyParentShardDirs(this.paths.assetsRootDir, created.path)
+          }
+        } catch {
+          // best-effort cleanup
+        }
+      }
+    }
+
+    const stagedFilesByKey = new Map<
+      string,
+      {
+        key: string
+        assetId: string
+        sha256: string
+        byteLength: number
+        mediaType: string
+        role: string
+      }
+    >()
+
+    try {
+      mkdirSync(stageDir, { recursive: true })
+      const seenShaInBatch = new Set<string>()
+
+      for (let i = 0; i < input.files.length; i += 1) {
+        const fileSpec = input.files[i]
+        const expectedSha256 = normalizeSha256(
+          fileSpec.expectedSha256,
+          "expectedSha256",
+        )
+        const mediaType = validateMediaType(fileSpec.mediaType)
+        const role = assertSafeSegment(fileSpec.role, "assetRole")
+
+        if (!existsSync(fileSpec.sourcePath)) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged source file for "${fileSpec.key}" is missing.`,
+            { details: { jobId: input.jobId, fileKey: fileSpec.key } },
+          )
+        }
+
+        let stagedPathToRename: string
+        let actualSha256: string
+        let actualByteLength: number
+
+        if (fileSpec.moveSource) {
+          if (input.faults?.simulateEnospc) {
+            throw new CoreStoreError(
+              "LIMIT_EXCEEDED",
+              "Storage write failed during staging: insufficient disk space (ENOSPC).",
+              {
+                retryable: true,
+                details: { errno: "ENOSPC", stage: "staging" },
+                suggestions: [
+                  "Free disk space or run store GC to reclaim unreferenced files, then retry.",
+                ],
+              },
+            )
+          }
+          const verified = hashFileStreamingSync(fileSpec.sourcePath)
+          actualSha256 = verified.sha256
+          actualByteLength = verified.byteLength
+          stagedPathToRename = fileSpec.sourcePath
+        } else {
+          const tempName = `cas-${i}-${randomUUID().replaceAll("-", "").slice(0, 12)}.tmp`
+          const tempPath = resolveContainedPath(
+            this.paths.rootDir,
+            "staging",
+            input.stagingOpId,
+            tempName,
+          )
+          try {
+            const copied = streamCopyAndHashSync(
+              fileSpec.sourcePath,
+              tempPath,
+              input.faults,
+            )
+            actualSha256 = copied.sha256
+            actualByteLength = copied.byteLength
+            stagedPathToRename = tempPath
+          } catch (copyErr) {
+            if (existsSync(tempPath)) {
+              try {
+                unlinkSync(tempPath)
+              } catch {
+                // ignore
+              }
+            }
+            if (isErrnoException(copyErr) && copyErr.code === "ENOSPC") {
+              throw new CoreStoreError(
+                "LIMIT_EXCEEDED",
+                "Storage write failed during staging: insufficient disk space (ENOSPC).",
+                {
+                  retryable: true,
+                  details: { errno: "ENOSPC", stage: "staging" },
+                  suggestions: [
+                    "Free disk space or run store GC to reclaim unreferenced files, then retry.",
+                  ],
+                  cause: copyErr,
+                },
+              )
+            }
+            throw new CoreStoreError(
+              "INTERNAL_ERROR",
+              `Failed to stage source file "${fileSpec.key}" into workspace staging.`,
+              { retryable: true, cause: copyErr },
+            )
+          }
+        }
+
+        if (
+          actualByteLength !== fileSpec.expectedByteLength ||
+          actualSha256 !== expectedSha256
+        ) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged file "${fileSpec.key}" failed independent byte-length or SHA-256 verification.`,
+            {
+              details: {
+                jobId: input.jobId,
+                fileKey: fileSpec.key,
+                expectedSha256,
+                actualSha256,
+                expectedByteLength: fileSpec.expectedByteLength,
+                actualByteLength,
+              },
+            },
+          )
+        }
+
+        const targetAssetPath = assetDiskPath(this.paths.rootDir, actualSha256)
+        const targetParentDir = resolveContainedPath(
+          this.paths.rootDir,
+          "assets",
+          "sha256",
+          actualSha256.slice(0, 2),
+          actualSha256.slice(2, 4),
+        )
+        mkdirSync(targetParentDir, { recursive: true })
+
+        if (existsSync(targetAssetPath)) {
+          if (!seenShaInBatch.has(actualSha256)) {
+            const existing = hashFileStreamingSync(targetAssetPath)
+            if (
+              existing.byteLength !== actualByteLength ||
+              existing.sha256 !== actualSha256
+            ) {
+              throw new CoreStoreError(
+                "CORRUPT_ASSET",
+                "Existing content-addressed asset on disk failed integrity check during deduplication.",
+                {
+                  details: {
+                    expectedSha256: actualSha256,
+                    actualSha256: existing.sha256,
+                  },
+                },
+              )
+            }
+          }
+          if (existsSync(stagedPathToRename)) {
+            unlinkSync(stagedPathToRename)
+          }
+        } else {
+          try {
+            renameSync(stagedPathToRename, targetAssetPath)
+            createdPhysicalFiles.push({
+              sha256: actualSha256,
+              path: targetAssetPath,
+            })
+          } catch (renameErr) {
+            if (existsSync(targetAssetPath)) {
+              const existing = hashFileStreamingSync(targetAssetPath)
+              if (
+                existing.byteLength === actualByteLength &&
+                existing.sha256 === actualSha256
+              ) {
+                if (existsSync(stagedPathToRename)) {
+                  unlinkSync(stagedPathToRename)
+                }
+              } else {
+                throw new CoreStoreError(
+                  "CORRUPT_ASSET",
+                  "Existing content-addressed asset failed checksum after concurrent rename.",
+                  { cause: renameErr },
+                )
+              }
+            } else {
+              throw new CoreStoreError(
+                "INTERNAL_ERROR",
+                "Atomic rename from staging into content-addressed asset store failed.",
+                { retryable: true, cause: renameErr },
+              )
+            }
+          }
+        }
+
+        seenShaInBatch.add(actualSha256)
+        stagedFilesByKey.set(fileSpec.key, {
+          key: fileSpec.key,
+          assetId: assetIdFromSha256(actualSha256),
+          sha256: actualSha256,
+          byteLength: actualByteLength,
+          mediaType,
+          role,
+        })
+      }
+    } catch (err) {
+      tryRemoveDir(stageDir)
+      cleanupUnreferencedCreatedFiles()
+      throw err
+    }
+
+    const committedAt = this.nowFn()
+    const emittedEvents: WorkspaceEvent[] = []
+    let committedJob!: JobRecord
+    const revisionsByKey: Record<string, RevisionRecord> = {}
+    let committed = false
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const jobRow = this.selectJobRow(input.jobId)
+      if (!jobRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${input.jobId}" does not exist.`,
+          { details: { jobId: input.jobId } },
+        )
+      }
+
+      if (jobRow.status === "cancelling" || jobRow.status === "cancelled") {
+        const cancelError: ApiError = {
+          code: "CANCELLED",
+          message:
+            "Job cancellation raced with commit; publication aborted cleanly.",
+          details: { jobId: input.jobId },
+          retryable: false,
+        }
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        emittedEvents.push(
+          this.insertEventRowInTx({
+            projectId: jobRow.project_id,
+            eventType: "job.cancelled",
+            operationId: jobRow.operation_name,
+            actorId: input.actorId,
+            payload: {
+              jobId: input.jobId,
+              operationId: jobRow.operation_name,
+              status: "cancelled",
+            },
+            createdAt: committedAt,
+          }),
+        )
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = false
+      } else {
+        // Re-verify live authorization inside the atomic commit transaction (D03)
+        input.assertPublishAuthorized?.()
+
+        const projectId = jobRow.project_id
+        const operationId =
+          jobRow.operation_id ||
+          `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+        const operationName = jobRow.operation_name
+        const operationVersion = jobRow.operation_version || "1.0.0"
+        const idempotencyKey = jobRow.idempotency_key || input.jobId
+        const inputHash =
+          jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
+        const actorId = jobRow.actor_id || input.actorId
+
+        // Deduplicate & insert all assets in SQLite
+        const assetsByKey: Record<string, AssetRef> = {}
+        for (const [key, staged] of stagedFilesByKey.entries()) {
+          const existingAsset = this.db
+            .prepare("SELECT asset_id, byte_length FROM assets WHERE sha256 = ?")
+            .get(staged.sha256) as
+            | { asset_id: string; byte_length: number }
+            | undefined
+          const canonicalAssetId = existingAsset?.asset_id ?? staged.assetId
+          if (existingAsset) {
+            if (existingAsset.byte_length !== staged.byteLength) {
+              throw new CoreStoreError(
+                "CORRUPT_ASSET",
+                "Deduplicated asset metadata byteLength disagrees with verified bytes.",
+                {
+                  details: {
+                    assetId: existingAsset.asset_id,
+                    recordedByteLength: existingAsset.byte_length,
+                    verifiedByteLength: staged.byteLength,
+                  },
+                },
+              )
+            }
+          } else {
+            this.db
+              .prepare(
+                "INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at, verified_at) VALUES (?, ?, ?, ?, ?, ?)",
+              )
+              .run(
+                canonicalAssetId,
+                staged.sha256,
+                staged.mediaType,
+                staged.byteLength,
+                committedAt,
+                committedAt,
+              )
+          }
+          assetsByKey[key] = AssetRefSchema.parse({
+            assetId: canonicalAssetId,
+            sha256: staged.sha256,
+            mediaType: staged.mediaType,
+            byteLength: staged.byteLength,
+          })
+        }
+
+        const refsByKey: Record<string, ArtifactRef> = {}
+        const provenance = ProvenanceSchema.parse({
+          operationId,
+          operationVersion,
+          engineVersion: CORE_ENGINE_VERSION,
+          parametersHash: inputHash,
+          actorId,
+          createdAt: committedAt,
+        })
+
+        for (const entry of input.artifacts) {
+          const kind = ArtifactKindSchema.parse(entry.kind)
+          const name = entry.name.trim()
+          if (!name) {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              `Artifact "${entry.key}" name must be non-empty.`,
+            )
+          }
+          const artifactId = entry.artifactId
+            ? assertSafeSegment(entry.artifactId, "artifactId")
+            : `${kind.slice(0, 3)}-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+
+          const existingArtifact = this.db
+            .prepare(
+              "SELECT artifact_id, project_id, kind, latest_revision FROM artifacts WHERE artifact_id = ?",
+            )
+            .get(artifactId) as
+            | {
+                artifact_id: string
+                project_id: string
+                kind: string
+                latest_revision: number
+              }
+            | undefined
+
+          const checkExpectedRev =
+            input.expectedLatestRevision !== undefined &&
+            (input.expectedRevisionArtifactKey ?? input.primaryArtifactKey) ===
+              entry.key
+          if (checkExpectedRev) {
+            const actualLatest = existingArtifact?.latest_revision ?? 0
+            if (actualLatest !== input.expectedLatestRevision) {
+              throw new CoreStoreError(
+                "REVISION_CONFLICT",
+                `Artifact "${artifactId}" is at revision ${actualLatest}, expected ${input.expectedLatestRevision}.`,
+                {
+                  retryable: false,
+                  details: {
+                    artifactId,
+                    expectedLatestRevision: input.expectedLatestRevision,
+                    actualLatestRevision: actualLatest,
+                  },
+                },
+              )
+            }
+          }
+
+          let revisionNumber = 1
+          let parentRevision: number | null = null
+          if (existingArtifact) {
+            if (existingArtifact.project_id !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Artifact "${artifactId}" belongs to a different project.`,
+              )
+            }
+            if (existingArtifact.kind !== kind) {
+              throw new CoreStoreError(
+                "INVALID_ARGUMENT",
+                `Artifact "${artifactId}" has kind "${existingArtifact.kind}", cannot commit "${kind}".`,
+              )
+            }
+            parentRevision = existingArtifact.latest_revision
+            revisionNumber = existingArtifact.latest_revision + 1
+            this.db
+              .prepare(
+                "UPDATE artifacts SET latest_revision = ?, name = ?, updated_at = ? WHERE artifact_id = ?",
+              )
+              .run(revisionNumber, name, committedAt, artifactId)
+          } else {
+            this.db
+              .prepare(
+                "INSERT INTO artifacts (artifact_id, workspace_id, project_id, kind, name, latest_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              )
+              .run(
+                artifactId,
+                this.workspaceId,
+                projectId,
+                kind,
+                name,
+                revisionNumber,
+                committedAt,
+                committedAt,
+              )
+          }
+
+          const sources: ArtifactRef[] = []
+          for (const srcKey of entry.sourceKeys ?? []) {
+            const resolvedRef = refsByKey[srcKey]
+            if (!resolvedRef) {
+              throw new CoreStoreError(
+                "INTERNAL_ERROR",
+                `Source artifact key "${srcKey}" was not committed before "${entry.key}".`,
+              )
+            }
+            sources.push(resolvedRef)
+          }
+          for (const extSrc of entry.externalSources ?? []) {
+            sources.push(ArtifactRefSchema.parse(extSrc))
+          }
+
+          const spatial = entry.spatial
+            ? SpatialReferenceSchema.parse(entry.spatial)
+            : undefined
+          const payload = entry.buildPayload({ refsByKey, assetsByKey })
+
+          const bindings: RevisionAssetBinding[] = []
+          const assetRefs: AssetRef[] = []
+          for (const assetKey of entry.assetKeys) {
+            const staged = stagedFilesByKey.get(assetKey)
+            const assetRef = assetsByKey[assetKey]
+            if (!staged || !assetRef) {
+              throw new CoreStoreError(
+                "INTERNAL_ERROR",
+                `Missing staged asset "${assetKey}" for artifact "${entry.key}".`,
+              )
+            }
+            bindings.push({ role: staged.role, asset: assetRef })
+            assetRefs.push(assetRef)
+          }
+
+          const contentSha256 = sha256CanonicalJson({
+            kind,
+            payload,
+            sources,
+            spatial: spatial ?? null,
+            assets: bindings.map((b) => ({
+              role: b.role,
+              sha256: b.asset.sha256,
+              byteLength: b.asset.byteLength,
+              mediaType: b.asset.mediaType,
+            })),
+          })
+
+          this.db
+            .prepare(
+              `INSERT INTO revisions (
+                artifact_id, revision, workspace_id, project_id, kind, name,
+                parent_revision, restored_from_artifact_id, restored_from_revision,
+                spatial_json, payload_json, provenance_json, content_sha256, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              artifactId,
+              revisionNumber,
+              this.workspaceId,
+              projectId,
+              kind,
+              name,
+              parentRevision,
+              spatial ? JSON.stringify(spatial) : null,
+              JSON.stringify(payload),
+              JSON.stringify(provenance),
+              contentSha256,
+              committedAt,
+            )
+
+          const insertRevAsset = this.db.prepare(
+            "INSERT OR IGNORE INTO revision_assets (artifact_id, revision, role, asset_id, media_type) VALUES (?, ?, ?, ?, ?)",
+          )
+          for (const binding of bindings) {
+            insertRevAsset.run(
+              artifactId,
+              revisionNumber,
+              binding.role,
+              binding.asset.assetId,
+              binding.asset.mediaType,
+            )
+          }
+
+          const insertSourceEdge = this.db.prepare(
+            "INSERT OR IGNORE INTO source_edges (artifact_id, revision, source_artifact_id, source_revision, relation) VALUES (?, ?, ?, ?, 'derived-from')",
+          )
+          for (const src of sources) {
+            insertSourceEdge.run(artifactId, revisionNumber, src.id, src.revision)
+          }
+
+          const artifactRef: ArtifactRef = {
+            id: artifactId,
+            revision: revisionNumber,
+          }
+          refsByKey[entry.key] = artifactRef
+          revisionsByKey[entry.key] = RevisionRecordSchema.parse({
+            schemaVersion: SCHEMA_VERSION,
+            workspaceId: this.workspaceId,
+            projectId,
+            id: artifactId,
+            revision: revisionNumber,
+            kind,
+            name,
+            parentRevision,
+            restoredFrom: null,
+            sources,
+            assets: assetRefs,
+            assetBindings: bindings,
+            ...(spatial ? { spatial } : {}),
+            provenance,
+            payload,
+            contentSha256,
+          })
+
+          emittedEvents.push(
+            this.insertEventRowInTx({
+              projectId,
+              eventType: "artifact.revision.committed",
+              operationId,
+              artifactRef,
+              actorId,
+              payload: {
+                kind,
+                jobId: input.jobId,
+                assetCount: assetRefs.length,
+                contentSha256,
+              },
+              createdAt: committedAt,
+            }),
+          )
+        }
+
+        const primaryRef = refsByKey[input.primaryArtifactKey]
+        if (!primaryRef) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            `Primary artifact key "${input.primaryArtifactKey}" was not committed.`,
+          )
+        }
+
+        const finalResult = input.buildResult({
+          refsByKey,
+          revisionsByKey,
+          assetsByKey,
+        })
+
+        this.insertOperationRowInTx({
+          operationId,
+          scopeKey: projectId,
+          projectId,
+          actorId,
+          operationName,
+          operationVersion,
+          idempotencyKey,
+          inputHash,
+          artifactId: primaryRef.id,
+          artifactRevision: primaryRef.revision,
+          resultJson: JSON.stringify(finalResult),
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+          replace: true,
+        })
+
+        const receipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          operationName,
+          operationVersion,
+          workspaceId: this.workspaceId,
+          projectId,
+          actorId,
+          idempotencyKey,
+          inputHash,
+          status: "succeeded",
+          artifactRef: primaryRef,
+          result: finalResult,
+          error: null,
+          replayed: false,
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+        })
+
+        const doneProgress = JobProgressSchema.parse({
+          percent: 100,
+          phase: "succeeded",
+          message: "Verified artifacts committed.",
+          updatedAt: committedAt,
+        })
+
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'succeeded',
+                 progress_json = ?,
+                 result_json = ?,
+                 receipt_json = ?,
+                 error_json = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE job_id = ?`,
+          )
+          .run(
+            JSON.stringify(doneProgress),
+            JSON.stringify(finalResult),
+            JSON.stringify(receipt),
+            committedAt,
+            committedAt,
+            input.jobId,
+          )
+
+        emittedEvents.push(
+          this.insertEventRowInTx({
+            projectId,
+            eventType: "job.succeeded",
+            operationId: operationName,
+            artifactRef: primaryRef,
+            actorId,
+            payload: {
+              jobId: input.jobId,
+              operationId: operationName,
+              status: "succeeded",
+              artifactRef: primaryRef,
+              progress: doneProgress,
+            },
+            createdAt: committedAt,
+          }),
+        )
+
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        committed = true
+        this.db.exec("COMMIT;")
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      tryRemoveDir(stageDir)
+      cleanupUnreferencedCreatedFiles()
+      throw err
+    }
+
+    tryRemoveDir(stageDir)
+    if (!committed) {
+      cleanupUnreferencedCreatedFiles()
+    }
+
+    for (const evt of emittedEvents) {
+      this.emitEventToListeners(evt)
+    }
+
+    return { committed, job: committedJob, revisionsByKey }
+  }
+
   completeJobResult(
     input: CompleteJobResultInput,
   ): { committed: boolean; job: JobRecord } {
@@ -4627,12 +5576,29 @@ export class WorkspaceStore {
 
     const protectedSets = this.collectProtectedAssetSets(nowIso)
 
-    // 1. Clean expired staging entries while protecting active jobs and fresh staging dirs
+    // 1. Clean expired staging entries while protecting active jobs, active upload sessions, and fresh staging dirs
     const removedStagingIds: string[] = []
     let stagingProtectedCount = 0
     if (existsSync(this.paths.stagingRootDir)) {
       for (const entry of readdirSync(this.paths.stagingRootDir)) {
         const full = join(this.paths.stagingRootDir, entry)
+        if (entry === "uploads" && statSync(full).isDirectory()) {
+          for (const uploadId of readdirSync(full)) {
+            const uploadDir = join(full, uploadId)
+            const session = readUploadSessionRecord(this.paths.rootDir, uploadId)
+            const expired = !session || isUploadSessionExpired(session, nowMs)
+            const isPinned = protectedSets.activeStagingOpIds.has(uploadId)
+            if (!expired || isPinned) {
+              stagingProtectedCount += 1
+              continue
+            }
+            if (!dryRun) {
+              rmSync(uploadDir, { recursive: true, force: true })
+            }
+            removedStagingIds.push(uploadId)
+          }
+          continue
+        }
         const st = statSync(full)
         const ageMs = Math.max(0, nowMs - st.mtimeMs)
         const isJobPinned = protectedSets.activeStagingOpIds.has(entry)
@@ -4749,8 +5715,8 @@ export class WorkspaceStore {
         continue
       }
 
-      const bytes = readFileSync(diskPath)
-      if (bytes.byteLength !== row.byte_length) {
+      const streamed = hashFileStreamingSync(diskPath)
+      if (streamed.byteLength !== row.byte_length) {
         corruptAssetCount += 1
         issues.push({
           code: "BYTE_LENGTH_MISMATCH",
@@ -4758,13 +5724,12 @@ export class WorkspaceStore {
           assetId: row.asset_id,
           sha256: row.sha256,
           relativeRef: relRef,
-          message: `Asset ${row.asset_id} byteLength ${bytes.byteLength} does not match expected ${row.byte_length}.`,
+          message: `Asset ${row.asset_id} byteLength ${streamed.byteLength} does not match expected ${row.byte_length}.`,
         })
         continue
       }
 
-      const actualSha = sha256Bytes(bytes)
-      if (actualSha !== row.sha256) {
+      if (streamed.sha256 !== row.sha256) {
         corruptAssetCount += 1
         issues.push({
           code: "CORRUPT_ASSET",
@@ -4796,10 +5761,28 @@ export class WorkspaceStore {
       }
     }
 
-    // Detect stale staging entries not tied to active jobs
+    // Detect stale staging entries not tied to active jobs (or expired upload sessions)
     let staleStagingCount = 0
+    const verifyNowMs = Date.parse(checkedAt)
     if (existsSync(this.paths.stagingRootDir)) {
       for (const entry of readdirSync(this.paths.stagingRootDir)) {
+        const entryFull = join(this.paths.stagingRootDir, entry)
+        if (entry === "uploads" && statSync(entryFull).isDirectory()) {
+          for (const uploadId of readdirSync(entryFull)) {
+            const session = readUploadSessionRecord(this.paths.rootDir, uploadId)
+            const expired = !session || isUploadSessionExpired(session, verifyNowMs)
+            if (expired && !protectedSets.activeStagingOpIds.has(uploadId)) {
+              staleStagingCount += 1
+              issues.push({
+                code: "STALE_STAGING",
+                severity: "warning",
+                relativeRef: `staging/uploads/${uploadId}`,
+                message: "Expired upload staging session awaiting garbage collection.",
+              })
+            }
+          }
+          continue
+        }
         if (!protectedSets.activeStagingOpIds.has(entry)) {
           staleStagingCount += 1
           issues.push({

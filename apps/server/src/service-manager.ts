@@ -12,6 +12,8 @@ import {
 } from "@medical-spatial/contracts"
 import {
   CoreStoreError,
+  type StoreFaultHooks,
+  type UploadQuotaConfig,
   acquireOrDiscoverWorkspaceLock,
   formatLoopbackBaseUrl,
 } from "@medical-spatial/core"
@@ -40,6 +42,10 @@ export interface EnsureWorkspaceServiceOptions {
   autoShutdownWhenIdle?: boolean
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
+  allowedImportRoots?: readonly string[]
+  uploadLimits?: UploadQuotaConfig
+  nowMs?: () => number
+  getFaultHooks?: () => StoreFaultHooks | undefined
   eventRetentionLimit?: number
   onShutdown?: () => void
 }
@@ -90,6 +96,10 @@ export interface StartMultiWorkspaceServiceOptions {
   autoShutdownWhenIdle?: boolean
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
+  allowedImportRoots?: readonly string[]
+  uploadLimits?: UploadQuotaConfig
+  nowMs?: () => number
+  getFaultHooks?: () => StoreFaultHooks | undefined
   eventRetentionLimit?: number
   onShutdown?: () => void
 }
@@ -124,7 +134,13 @@ export function assertLoopbackBindHost(host: string): LoopbackHost {
   return parsed.data
 }
 
-function bindLoopbackHttpServer(params: {
+// WHATWG Fetch Standard blocked ports >= 1024 that Undici/browsers reject with "bad port".
+const FETCH_BLOCKED_EPHEMERAL_PORTS = new Set<number>([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666,
+  6667, 6668, 6669, 6697, 10080,
+])
+
+function bindOnceLoopbackHttpServer(params: {
   runtime: ServerRuntime
   host: LoopbackHost
   port: number
@@ -153,6 +169,27 @@ function bindLoopbackHttpServer(params: {
       rejectStart(err)
     })
   })
+}
+
+async function bindLoopbackHttpServer(params: {
+  runtime: ServerRuntime
+  host: LoopbackHost
+  port: number
+}): Promise<{
+  port: number
+  closeHttp: () => Promise<void>
+}> {
+  if (params.port !== 0) {
+    return bindOnceLoopbackHttpServer(params)
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const bound = await bindOnceLoopbackHttpServer(params)
+    if (!FETCH_BLOCKED_EPHEMERAL_PORTS.has(bound.port)) {
+      return bound
+    }
+    await bound.closeHttp()
+  }
+  return bindOnceLoopbackHttpServer(params)
 }
 
 /**
@@ -244,6 +281,10 @@ export async function ensureWorkspaceService(
   const runtime = createServerRuntime({
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
+    allowedImportRoots: options.allowedImportRoots,
+    uploadLimits: options.uploadLimits,
+    nowMs: options.nowMs,
+    getFaultHooks: options.getFaultHooks,
     eventRetentionLimit: options.eventRetentionLimit,
     serviceId,
     serviceMode: mode,
@@ -362,6 +403,10 @@ export async function startMultiWorkspaceService(
   const runtime = createServerRuntime({
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
+    allowedImportRoots: options.allowedImportRoots,
+    uploadLimits: options.uploadLimits,
+    nowMs: options.nowMs,
+    getFaultHooks: options.getFaultHooks,
     eventRetentionLimit: options.eventRetentionLimit,
     serviceId,
     serviceMode: mode,

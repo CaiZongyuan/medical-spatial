@@ -35,6 +35,8 @@ Commands:
   project list                          List authorized projects in the workspace
   project use <projectId>               Select active project in caller-local CLI context file
   project inspect                       Inspect project metadata, entry scene, artifact catalog, and available operations
+  study import                          Import a single-frame CT DICOM directory via study.import
+  volume slice                          Read a single axial CT slice via authorized HTTP Range with on-demand HU rescale
   artifacts list                        List authorized artifacts with pagination and optional kind/project filter
   artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
   assets read <assetId>                 Read authorized asset bytes (supports HTTP Range and --out)
@@ -63,7 +65,11 @@ Project & Query Options:
   --limit <n>                           Page size limit (1..200)
   --cursor <cursor>                     Opaque pagination cursor
   --range <start-end>                   Byte range for 'assets read' (e.g. 0-63 or bytes=0-63)
-  --out <file>                          Write raw asset bytes to file (for 'assets read')
+  --out <file>                          Write raw bytes to file (for 'assets read' or 'volume slice')
+  --path <dir>                          Authorized local DICOM directory path (for 'study import')
+  --volume <id>@<rev>                   Pinned volume artifact reference (for 'volume slice')
+  --index <z>                           Zero-based axial slice index (for 'volume slice')
+  --sample-xy <x,y>                     Optional zero-based in-slice coordinate to evaluate world LPS & HU
 
 Run Options:
   --input <json|@file>                  JSON input payload (or @path to JSON file)
@@ -436,6 +442,10 @@ export async function runMedicalCli(
         cursor: { type: "string" },
         range: { type: "string" },
         out: { type: "string" },
+        path: { type: "string" },
+        volume: { type: "string" },
+        index: { type: "string" },
+        "sample-xy": { type: "string" },
         input: { type: "string" },
         "idempotency-key": { type: "string" },
         "expected-latest-revision": { type: "string" },
@@ -707,6 +717,243 @@ export async function runMedicalCli(
         httpStatus: 400,
         retryable: false,
       })
+    }
+
+    if (cmd === "study") {
+      const sub = positionals[1]
+      if (sub !== "import") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Unknown study subcommand "${sub ?? ""}". Expected "import".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const rawDir = values.path?.trim()
+      if (!rawDir) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: 'Flag "--path <dir>" is required for "medical study import".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const directoryPath = resolve(rawDir)
+      const idempotencyKey =
+        values["idempotency-key"]?.trim() ||
+        `cli-study-import-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+      const name = values.name?.trim() || undefined
+
+      const submitRes = await client.executeOperation(
+        "study.import",
+        {
+          source: { kind: "directory", directoryPath },
+          ...(name ? { name } : {}),
+        },
+        {
+          workspaceId: wsId,
+          projectId: projId,
+          idempotencyKey,
+        },
+      )
+
+      if (isAsyncOperationResponse(submitRes) && values.wait) {
+        io.stderr(
+          `[medical] waiting for study.import job ${submitRes.jobId}...\n`,
+        )
+        const finalJob = await client.waitForJob(submitRes.jobId, {
+          workspaceId: wsId,
+          timeoutMs: 120_000,
+          onProgress: (job) => {
+            if (job.progress) {
+              io.stderr(
+                `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+              )
+            }
+          },
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: finalJob.status === "succeeded",
+                operationId: finalJob.operationId,
+                jobId: finalJob.jobId,
+                replayed: submitRes.replayed ?? false,
+                data: finalJob,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(formatJobSummary(finalJob))
+        }
+
+        if (finalJob.status === "succeeded") {
+          return 0
+        }
+        const errCode =
+          finalJob.error?.code ??
+          (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+        return exitCodeForErrorCode(errCode)
+      }
+
+      if (jsonMode) {
+        io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+      } else if (isAsyncOperationResponse(submitRes)) {
+        io.stdout(
+          `Accepted study.import job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+        )
+      } else {
+        io.stdout(`Completed study.import\n`)
+      }
+      return 0
+    }
+
+    if (cmd === "volume") {
+      const sub = positionals[1]
+      if (sub !== "slice") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Unknown volume subcommand "${sub ?? ""}". Expected "slice".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const volumeArg = values.volume?.trim() || positionals[2]?.trim()
+      if (!volumeArg) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message:
+            'Flag "--volume <artifactId>@<revision>" is required for "medical volume slice".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      if (values.index === undefined) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: 'Flag "--index <z>" is required for "medical volume slice".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const volumeRef = parsePinnedArtifactRef(volumeArg)
+      const sliceIndex = parseIntArg(values.index, "index")
+
+      let sampleCoords: [number, number] | undefined
+      const sampleRaw = values["sample-xy"]?.trim()
+      if (sampleRaw) {
+        const parts = sampleRaw.split(",").map((p) => p.trim())
+        if (parts.length !== 2) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--sample-xy" must use "<x>,<y>" integer syntax (e.g. 124,167).',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sx = Number(parts[0])
+        const sy = Number(parts[1])
+        if (!Number.isInteger(sx) || sx < 0 || !Number.isInteger(sy) || sy < 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--sample-xy" coordinates must be non-negative integers.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        sampleCoords = [sx, sy]
+      }
+
+      const slice = await client.projects
+        .open(projId, { workspaceId: wsId })
+        .volumes.readAxialSlice(volumeRef.id, volumeRef.revision, sliceIndex)
+
+      const sample = sampleCoords
+        ? slice.samplePoint(sampleCoords[0], sampleCoords[1])
+        : undefined
+
+      const sliceSha256 = createHash("sha256")
+        .update(slice.rawBytes)
+        .digest("hex")
+
+      let rawMin = Number.POSITIVE_INFINITY
+      let rawMax = Number.NEGATIVE_INFINITY
+      let huMin = Number.POSITIVE_INFINITY
+      let huMax = Number.NEGATIVE_INFINITY
+      for (let i = 0; i < slice.rawInt16.length; i += 1) {
+        const r = slice.rawInt16[i]
+        const h = slice.huFloat32[i]
+        if (r < rawMin) rawMin = r
+        if (r > rawMax) rawMax = r
+        if (h < huMin) huMin = h
+        if (h > huMax) huMax = h
+      }
+
+      const outFile = values.out?.trim()
+      if (outFile) {
+        const resolvedOut = resolve(outFile)
+        mkdirSync(dirname(resolvedOut), { recursive: true })
+        writeFileSync(resolvedOut, slice.rawBytes)
+      }
+
+      const dataPayload = {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: wsId,
+        projectId: projId,
+        volumeRef: slice.volumeRef,
+        computeAssetId: slice.computeAssetId,
+        sliceIndex: slice.sliceIndex,
+        width: slice.width,
+        height: slice.height,
+        dtype: slice.dtype,
+        endianness: slice.endianness,
+        byteOffset: slice.byteOffset,
+        byteLength: slice.byteLength,
+        httpStatus: slice.httpStatus,
+        contentRange: slice.contentRange,
+        sliceSha256,
+        sliceOriginLPS: slice.sliceOriginLPS,
+        rescaleSlope: slice.rescaleSlope,
+        rescaleIntercept: slice.rescaleIntercept,
+        sopInstanceUid: slice.sopInstanceUid,
+        rawAssetId: slice.rawAssetId,
+        rawRange: { min: rawMin, max: rawMax },
+        huRange: { min: huMin, max: huMax },
+        writtenToOutput: Boolean(outFile),
+        ...(sample ? { sample } : {}),
+      }
+
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: true,
+              operationId: "volume.slice",
+              data: dataPayload,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Volume: ${slice.volumeRef.id}@${slice.volumeRef.revision} z=${slice.sliceIndex} (${slice.width}x${slice.height} ${slice.dtype} ${slice.endianness})\n` +
+            `Range: ${slice.contentRange ?? "-"} (${slice.byteLength}B, sha256=${sliceSha256.slice(0, 12)}...)\n` +
+            `Origin LPS (mm): [${slice.sliceOriginLPS.join(", ")}] | slope=${slice.rescaleSlope} intercept=${slice.rescaleIntercept}\n` +
+            (sample
+              ? `Sample [${sample.voxelXYZ.join(",")}]: raw=${sample.rawValue} HU=${sample.hu} LPS=[${sample.worldLPS.join(", ")}]\n`
+              : ""),
+        )
+      }
+      return 0
     }
 
     if (cmd === "artifacts") {

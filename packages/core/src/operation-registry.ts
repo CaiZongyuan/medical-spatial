@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs"
+import { resolve } from "node:path"
 import {
   type ApiError,
   type ArtifactKind,
@@ -7,6 +8,9 @@ import {
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
   type AuthPrincipal,
+  type CtSliceRescaleEntry,
+  CtSliceRescaleEntrySchema,
+  CtVolumePayloadSchema,
   type JobRecord,
   type OperationDescriptor,
   OperationDescriptorSchema,
@@ -41,9 +45,15 @@ import {
   SERVICE_PERMISSIONS,
   SERVICE_PROTOCOL_VERSION,
   type ServicePermission,
+  type StudyImportInput,
+  StudyImportInputSchema,
+  type StudyImportOutput,
+  StudyImportOutputSchema,
+  StudyPayloadSchema,
   type SyncOperationResponse,
   SyncOperationResponseSchema,
   WORKSPACE_SCOPE_SENTINEL,
+  type WorkerDicomDecodeCtData,
   type WorkerProbeComputeData,
   type WorkerProgressMessage,
   type WorkspaceInspectInput,
@@ -60,7 +70,18 @@ import {
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import { stagingDirPath } from "./paths.js"
-import type { WorkspaceStore } from "./store.js"
+import type {
+  StagedCasFileInput,
+  StagedMultiArtifactEntry,
+  StoreFaultHooks,
+  WorkspaceStore,
+} from "./store.js"
+import {
+  assertDirectoryPathWithinAllowedRoots,
+  readUploadSessionRecord,
+  resolveAuthorizedImportDirectory,
+  validateUploadSessionForImport,
+} from "./uploads.js"
 
 export interface OperationExecutionContext {
   readonly workspaceId: string
@@ -108,6 +129,22 @@ export interface StagedArtifactCommitSpec<TOutput extends Record<string, unknown
   }) => TOutput
 }
 
+export interface StagedMultiArtifactCommitSpec<
+  TOutput extends Record<string, unknown>,
+> {
+  readonly kind: "staged-artifacts"
+  readonly files: readonly StagedCasFileInput[]
+  readonly artifacts: readonly StagedMultiArtifactEntry[]
+  readonly primaryArtifactKey: string
+  readonly expectedRevisionArtifactKey?: string
+  readonly faults?: StoreFaultHooks
+  readonly buildOutput: (published: {
+    readonly refsByKey: Readonly<Record<string, ArtifactRef>>
+    readonly revisionsByKey: Readonly<Record<string, RevisionRecord>>
+    readonly assetsByKey: Readonly<Record<string, AssetRef>>
+  }) => TOutput
+}
+
 export interface OperationDefinition<
   TInput = unknown,
   TOutput = unknown,
@@ -128,7 +165,17 @@ export interface OperationDefinition<
     readonly workspaceId: string
     readonly projectId?: string
     readonly rawInput: unknown
+    readonly resolveStore: (workspaceId: string) => WorkspaceStore
   }) => void
+  readonly validateBeforeEnqueue?: (
+    input: TInput,
+    ctx: {
+      readonly store: WorkspaceStore
+      readonly principal: AuthPrincipal
+      readonly workspaceId: string
+      readonly projectId: string
+    },
+  ) => void
   readonly isAdvertisedForPrincipal?: (
     principal: AuthPrincipal,
     workspaceId: string,
@@ -141,6 +188,7 @@ export interface OperationDefinition<
     | TOutput
     | SyncOperationWithReceiptResult<TOutput>
     | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
+    | StagedMultiArtifactCommitSpec<TOutput & Record<string, unknown>>
   >
 }
 
@@ -210,6 +258,32 @@ export interface ProbeComputeWorkerAdapter {
   ): Promise<ProbeComputeWorkerResult>
 }
 
+export interface DicomCtDecodeWorkerRequest {
+  readonly ctDir: string
+  readonly outputDir: string
+  readonly allowedRoot?: string
+  readonly allowedInputRoot?: string
+  readonly allowedOutputRoot?: string
+}
+
+export type DicomCtDecodeWorkerResult =
+  | { readonly ok: true; readonly result: WorkerDicomDecodeCtData }
+  | { readonly ok: false; readonly error: ApiError }
+
+export interface DicomCtDecodeWorkerAdapter {
+  executeDicomDecodeCt(
+    request: DicomCtDecodeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<DicomCtDecodeWorkerResult>
+}
+
+export interface CoreOperationsWorkerAdapter
+  extends ProbeComputeWorkerAdapter,
+    Partial<DicomCtDecodeWorkerAdapter> {}
+
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
   readonly listWorkspaceIds?: () => string[]
@@ -225,6 +299,16 @@ function isStagedArtifactCommitSpec(
     value !== null &&
     typeof value === "object" &&
     (value as { kind?: unknown }).kind === "staged-artifact"
+  )
+}
+
+function isStagedMultiArtifactCommitSpec(
+  value: unknown,
+): value is StagedMultiArtifactCommitSpec<Record<string, unknown>> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "staged-artifacts"
   )
 }
 
@@ -432,6 +516,7 @@ export class OperationRegistry {
       workspaceId,
       projectId,
       rawInput,
+      resolveStore: this.resolveStore,
     })
   }
 
@@ -750,6 +835,15 @@ export class OperationRegistry {
           : { value: validatedInput },
       expectedLatestRevision: req.expectedLatestRevision,
       targetArtifactId,
+      beforeEnqueue: definition.validateBeforeEnqueue
+        ? () =>
+            definition.validateBeforeEnqueue!(validatedInput, {
+              store,
+              principal: req.principal,
+              workspaceId: req.workspaceId,
+              projectId,
+            })
+        : undefined,
     })
 
     if (!enqueued.replayed) {
@@ -903,6 +997,26 @@ export class OperationRegistry {
             mediaType: outcome.mediaType,
             assetRole: outcome.assetRole,
             payload: outcome.payload,
+            buildResult: (published) => {
+              const built = outcome.buildOutput(published)
+              return definition.outputSchema.parse(built) as Record<
+                string,
+                unknown
+              >
+            },
+          })
+        } else if (isStagedMultiArtifactCommitSpec(outcome)) {
+          store.completeJobWithStagedArtifacts({
+            jobId: job.jobId,
+            actorId: principal.actorId,
+            stagingOpId,
+            files: outcome.files,
+            artifacts: outcome.artifacts,
+            primaryArtifactKey: outcome.primaryArtifactKey,
+            expectedLatestRevision,
+            expectedRevisionArtifactKey: outcome.expectedRevisionArtifactKey,
+            assertPublishAuthorized,
+            faults: outcome.faults,
             buildResult: (published) => {
               const built = outcome.buildOutput(published)
               return definition.outputSchema.parse(built) as Record<
@@ -1478,14 +1592,373 @@ export function registerBuiltinProjectOperations(
   return registry
 }
 
+export interface StudyImportOperationOptions {
+  readonly ctWorkerAdapter?: DicomCtDecodeWorkerAdapter
+  readonly allowedImportRoots?: readonly string[]
+  readonly nowMs?: () => number
+  readonly getFaultHooks?: () => StoreFaultHooks | undefined
+}
+
+export function registerBuiltinStudyImportOperation(
+  registry: OperationRegistry,
+  options?: StudyImportOperationOptions,
+): OperationRegistry {
+  const allowedImportRoots = options?.allowedImportRoots ?? []
+
+  registry.register<StudyImportInput, StudyImportOutput>({
+    id: "study.import",
+    version: "1.0.0",
+    description:
+      "Imports a single-frame CT DICOM series from an authorized local directory or active upload session, sorting slices physically and committing immutable study and CT volume revisions atomically.",
+    inputSchema: StudyImportInputSchema,
+    outputSchema: StudyImportOutputSchema,
+    mode: "job",
+    effect: "import",
+    permissions: [
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+    ],
+    idempotencyRequired: true,
+    projectScoped: true,
+    resolveTargetArtifactId: (input) => input.volumeArtifactId,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (rawInput === null || typeof rawInput !== "object") return
+      const source = (rawInput as { source?: unknown }).source
+      if (source === null || typeof source !== "object") return
+      const kind = (source as { kind?: unknown }).kind
+
+      if (kind === "directory") {
+        const dirPath = (source as { directoryPath?: unknown }).directoryPath
+        if (typeof dirPath === "string" && dirPath.trim().length > 0) {
+          assertDirectoryPathWithinAllowedRoots(dirPath, allowedImportRoots)
+        }
+      } else if (kind === "uploadSession") {
+        const uploadSessionId = (source as { uploadSessionId?: unknown })
+          .uploadSessionId
+        if (
+          typeof uploadSessionId === "string" &&
+          uploadSessionId.trim().length > 0
+        ) {
+          const store = resolveStore(workspaceId)
+          const session = readUploadSessionRecord(
+            store.paths.rootDir,
+            uploadSessionId.trim(),
+          )
+          if (
+            session &&
+            (session.workspaceId !== workspaceId ||
+              (projectId !== undefined && session.projectId !== projectId) ||
+              session.actorId !== principal.actorId)
+          ) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Upload session "${uploadSessionId.trim()}" is not accessible for this project or caller.`,
+              {
+                details: {
+                  reason: "UPLOAD_SESSION_FORBIDDEN",
+                  uploadSessionId: uploadSessionId.trim(),
+                },
+              },
+            )
+          }
+        }
+      }
+    },
+    validateBeforeEnqueue: (input, ctx) => {
+      if (input.source.kind === "directory") {
+        resolveAuthorizedImportDirectory(
+          input.source.directoryPath,
+          allowedImportRoots,
+        )
+      } else {
+        validateUploadSessionForImport(ctx.store, {
+          uploadSessionId: input.source.uploadSessionId,
+          projectId: ctx.projectId,
+          actorId: ctx.principal.actorId,
+          nowMs: options?.nowMs,
+          verifyFileDigests: false,
+        })
+      }
+    },
+    async execute(input, ctx) {
+      if (!options?.ctWorkerAdapter) {
+        throw new CoreStoreError(
+          "WORKER_UNAVAILABLE",
+          "Spatial worker CT decode adapter is not configured for study.import.",
+          { retryable: true },
+        )
+      }
+      if (!ctx.stagingDir || !ctx.projectId) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Missing job staging directory or projectId for study.import.",
+        )
+      }
+
+      let ctDir: string
+      let allowedInputRoot: string
+      if (input.source.kind === "directory") {
+        const resolved = resolveAuthorizedImportDirectory(
+          input.source.directoryPath,
+          allowedImportRoots,
+        )
+        ctDir = resolved.canonicalDir
+        allowedInputRoot = resolved.matchedRoot
+      } else {
+        const validated = validateUploadSessionForImport(ctx.store, {
+          uploadSessionId: input.source.uploadSessionId,
+          projectId: ctx.projectId,
+          actorId: ctx.principal.actorId,
+          nowMs: options.nowMs,
+          verifyFileDigests: true,
+        })
+        ctDir = validated.filesDir
+        allowedInputRoot = validated.filesDir
+      }
+
+      const workerResult = await options.ctWorkerAdapter.executeDicomDecodeCt(
+        {
+          ctDir,
+          outputDir: ctx.stagingDir,
+          allowedInputRoot,
+          allowedOutputRoot: ctx.stagingDir,
+        },
+        {
+          signal: ctx.signal,
+          onProgress: (msg) => {
+            ctx.reportProgress({
+              percent: msg.progress,
+              phase: msg.phase,
+              ...(msg.message ? { message: msg.message } : {}),
+            })
+          },
+        },
+      )
+
+      if (!workerResult.ok) {
+        throw new CoreStoreError(
+          workerResult.error.code,
+          workerResult.error.message,
+          {
+            retryable: workerResult.error.retryable,
+            details: workerResult.error.details,
+            suggestions: workerResult.error.suggestions,
+          },
+        )
+      }
+
+      const decoded = workerResult.result
+      const projectId = ctx.projectId
+      const displayName =
+        input.name?.trim() ||
+        `CT Study (${decoded.seriesInstanceUid.slice(-12)})`
+
+      const stagedFiles: StagedCasFileInput[] = []
+      const rawSliceKeys: string[] = []
+      for (const slice of decoded.slices) {
+        const key = `raw-slice-${slice.zIndex}`
+        rawSliceKeys.push(key)
+        stagedFiles.push({
+          key,
+          sourcePath: resolve(ctDir, slice.sourceFileName),
+          expectedSha256: slice.sha256,
+          expectedByteLength: slice.byteLength,
+          mediaType: "application/dicom",
+          role: "raw-dicom-slice",
+          moveSource: false,
+        })
+      }
+
+      const computeFileKey = "ct-volume-binary"
+      stagedFiles.push({
+        key: computeFileKey,
+        sourcePath: resolve(ctx.stagingDir, decoded.stagedBinaryFileName),
+        expectedSha256: decoded.ctRawBinarySha256,
+        expectedByteLength: decoded.ctRawBinaryByteLength,
+        mediaType: "application/octet-stream",
+        role: "volume-data",
+        moveSource: true,
+      })
+
+      const buildSliceRescale = (
+        assetsByKey: Readonly<Record<string, AssetRef>>,
+      ): CtSliceRescaleEntry[] =>
+        decoded.slices.map((slice) => {
+          const rawAsset = assetsByKey[`raw-slice-${slice.zIndex}`]
+          return CtSliceRescaleEntrySchema.parse({
+            zIndex: slice.zIndex,
+            sopInstanceUid: slice.sopInstanceUid,
+            instanceNumber: slice.instanceNumber,
+            imagePositionPatient: slice.imagePositionPatient,
+            slope: slice.rescaleSlope,
+            intercept: slice.rescaleIntercept,
+            rawAssetId: rawAsset.assetId,
+            sourceSha256: slice.sha256,
+            sourceByteLength: slice.byteLength,
+            sourceFileName: slice.sourceFileName,
+          })
+        })
+
+      return {
+        kind: "staged-artifacts",
+        files: stagedFiles,
+        primaryArtifactKey: "volume",
+        expectedRevisionArtifactKey: "volume",
+        faults: options.getFaultHooks?.(),
+        artifacts: [
+          {
+            key: "study",
+            artifactId: input.studyArtifactId,
+            kind: "study",
+            name: displayName,
+            spatial: decoded.regularGrid.spatial,
+            assetKeys: rawSliceKeys,
+            buildPayload: ({ assetsByKey }) =>
+              StudyPayloadSchema.parse({
+                schemaVersion: SCHEMA_VERSION,
+                kind: "study",
+                studyInstanceUid: decoded.studyInstanceUid,
+                seriesInstanceUid: decoded.seriesInstanceUid,
+                frameOfReferenceUid: decoded.frameOfReferenceUid,
+                modality: "CT",
+                ...(decoded.patientId ? { patientId: decoded.patientId } : {}),
+                importSourceKind: input.source.kind,
+                rawSliceCount: decoded.sliceCount,
+                sourceSeriesDigestSha256: decoded.sourceSeriesDigestSha256,
+                series: [
+                  {
+                    seriesInstanceUid: decoded.seriesInstanceUid,
+                    modality: "CT",
+                    frameOfReferenceUid: decoded.frameOfReferenceUid,
+                    transferSyntaxUid: decoded.transferSyntaxUid,
+                    sliceCount: decoded.sliceCount,
+                    sourceSeriesDigestSha256: decoded.sourceSeriesDigestSha256,
+                    rawSlices: decoded.slices.map((slice) => {
+                      const rawAsset = assetsByKey[`raw-slice-${slice.zIndex}`]
+                      return {
+                        zIndex: slice.zIndex,
+                        sopInstanceUid: slice.sopInstanceUid,
+                        instanceNumber: slice.instanceNumber,
+                        imagePositionPatient: slice.imagePositionPatient,
+                        rawAssetId: rawAsset.assetId,
+                        sha256: slice.sha256,
+                        byteLength: slice.byteLength,
+                        sourceFileName: slice.sourceFileName,
+                      }
+                    }),
+                  },
+                ],
+              }),
+          },
+          {
+            key: "volume",
+            artifactId: input.volumeArtifactId,
+            kind: "volume",
+            name: `${displayName} — CT Volume`,
+            spatial: decoded.regularGrid.spatial,
+            sourceKeys: ["study"],
+            assetKeys: [computeFileKey],
+            buildPayload: ({ refsByKey, assetsByKey }) => {
+              const studyRef = refsByKey.study
+              const computeAsset = assetsByKey[computeFileKey]
+              const sliceRescale = buildSliceRescale(assetsByKey)
+              return CtVolumePayloadSchema.parse({
+                schemaVersion: SCHEMA_VERSION,
+                kind: "volume",
+                studyRef,
+                grid: decoded.regularGrid,
+                regularGrid: decoded.regularGrid,
+                arrayDescriptor: decoded.arrayDescriptor,
+                computeAssetId: computeAsset.assetId,
+                ctRawBinarySha256: decoded.ctRawBinarySha256,
+                sourceSeriesDigestSha256: decoded.sourceSeriesDigestSha256,
+                studyInstanceUid: decoded.studyInstanceUid,
+                seriesInstanceUid: decoded.seriesInstanceUid,
+                frameOfReferenceUid: decoded.frameOfReferenceUid,
+                modality: "CT",
+                transferSyntaxUid: decoded.transferSyntaxUid,
+                rescaleUniform: decoded.rescaleUniform,
+                ...(decoded.rescaleUniform
+                  ? {
+                      rescaleSlope: decoded.rescaleSlopeRange[0],
+                      rescaleIntercept: decoded.rescaleInterceptRange[0],
+                    }
+                  : {}),
+                intensityUnit: "HU",
+                huRange: decoded.huRange,
+                displayWindowLevelAppliedToRawSamples: false,
+                physicalSliceSpacingMm: decoded.physicalSliceSpacingMm,
+                sliceThicknessTagMm: decoded.sliceThicknessTagMm,
+                instanceNumberOrderRelativeToNormal:
+                  decoded.instanceNumberOrderRelativeToNormal,
+                fovComparison: decoded.fovComparison,
+                sliceRescale,
+              })
+            },
+          },
+        ],
+        buildOutput: ({ refsByKey, assetsByKey }) => {
+          const study = refsByKey.study
+          const volume = refsByKey.volume
+          const computeAsset = assetsByKey[computeFileKey]
+          const sliceRescale = buildSliceRescale(assetsByKey)
+          return StudyImportOutputSchema.parse({
+            schemaVersion: SCHEMA_VERSION,
+            workspaceId: ctx.workspaceId,
+            projectId,
+            study,
+            volume,
+            studyInstanceUid: decoded.studyInstanceUid,
+            seriesInstanceUid: decoded.seriesInstanceUid,
+            frameOfReferenceUid: decoded.frameOfReferenceUid,
+            regularGrid: decoded.regularGrid,
+            arrayDescriptor: decoded.arrayDescriptor,
+            computeAsset,
+            rawSliceCount: decoded.sliceCount,
+            sourceSeriesDigestSha256: decoded.sourceSeriesDigestSha256,
+            ctRawBinarySha256: decoded.ctRawBinarySha256,
+            huRange: decoded.huRange,
+            physicalSliceSpacingMm: decoded.physicalSliceSpacingMm,
+            sliceThicknessTagMm: decoded.sliceThicknessTagMm,
+            instanceNumberOrderRelativeToNormal:
+              decoded.instanceNumberOrderRelativeToNormal,
+            sliceRescale,
+          })
+        },
+      }
+    },
+  })
+
+  return registry
+}
+
 export function registerDefaultCoreOperations(
   registry: OperationRegistry,
   options?: {
-    workerAdapter?: ProbeComputeWorkerAdapter
+    workerAdapter?: CoreOperationsWorkerAdapter
+    allowedImportRoots?: readonly string[]
     now?: () => string
+    nowMs?: () => number
+    getFaultHooks?: () => StoreFaultHooks | undefined
   },
 ): OperationRegistry {
   registerBuiltinProbeOperations(registry, options)
   registerBuiltinProjectOperations(registry)
+  registerBuiltinStudyImportOperation(registry, {
+    ctWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeDicomDecodeCt === "function"
+        ? (options.workerAdapter as DicomCtDecodeWorkerAdapter)
+        : undefined,
+    allowedImportRoots: options?.allowedImportRoots,
+    nowMs: options?.nowMs,
+    getFaultHooks: options?.getFaultHooks,
+  })
   return registry
 }

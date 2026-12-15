@@ -65,6 +65,15 @@ export interface AuthorizedAssetReadResult {
   cacheStatus: "HIT" | "MISS"
 }
 
+export interface AuthorizedAssetRangeReadResult {
+  asset: AssetRef
+  bytes: Uint8Array
+  start: number
+  end: number
+  totalByteLength: number
+  cacheStatus: "HIT" | "MISS"
+}
+
 export interface DisconnectHostResult {
   disconnected: true
   leaseId: string
@@ -305,20 +314,12 @@ export class WorkspaceRegistry {
     return mounted
   }
 
-  /**
-   * Reads immutable asset bytes backed by a bounded in-memory read cache.
-   *
-   * Security invariant (ADR-0004 / MS-09 AC-3):
-   * Workspace, project, and permission authorization MUST be re-verified on EVERY
-   * request BEFORE consulting the read cache so a hot cache entry can NEVER leak
-   * across workspaces or projects.
-   */
-  readAuthorizedAsset(
+  private authorizeAssetAccess(
     principal: AuthPrincipal,
     workspaceId: string,
     assetId: string,
     requestedProjectId?: string,
-  ): AuthorizedAssetReadResult {
+  ): MountedWorkspace {
     this.assertOpen()
 
     // 1. Verify workspace & asset.read permission BEFORE touching store or cache
@@ -378,6 +379,105 @@ export class WorkspaceRegistry {
         )
       }
     }
+
+    return mounted
+  }
+
+  getAuthorizedAssetMetadata(
+    principal: AuthPrincipal,
+    workspaceId: string,
+    assetId: string,
+    requestedProjectId?: string,
+  ): { asset: AssetRef; cacheStatus: "HIT" | "MISS" } {
+    const mounted = this.authorizeAssetAccess(
+      principal,
+      workspaceId,
+      assetId,
+      requestedProjectId,
+    )
+    const cacheKey = `${workspaceId}:${assetId}`
+    const cached = this.assetCache.get(cacheKey)
+    if (cached) {
+      return { asset: cached.asset, cacheStatus: "HIT" }
+    }
+    const asset = mounted.store.getAssetMetadata(assetId)
+    if (!asset) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Asset "${assetId}" does not exist in workspace "${workspaceId}".`,
+        { details: { workspaceId, assetId } },
+      )
+    }
+    return { asset, cacheStatus: "MISS" }
+  }
+
+  /**
+   * Reads a single authorized byte range directly from cache (if hot) or via
+   * positional file I/O (openSync + readSync) so reading one axial slice of a
+   * large CT volume never buffers the entire volume in memory.
+   */
+  readAuthorizedAssetRange(
+    principal: AuthPrincipal,
+    workspaceId: string,
+    assetId: string,
+    start: number,
+    end: number,
+    requestedProjectId?: string,
+  ): AuthorizedAssetRangeReadResult {
+    const mounted = this.authorizeAssetAccess(
+      principal,
+      workspaceId,
+      assetId,
+      requestedProjectId,
+    )
+
+    const cacheKey = `${workspaceId}:${assetId}`
+    const cached = this.assetCache.get(cacheKey)
+    if (cached) {
+      this.assetCache.delete(cacheKey)
+      this.assetCache.set(cacheKey, cached)
+      const slice = cached.bytes.slice(start, end + 1)
+      return {
+        asset: cached.asset,
+        bytes: slice,
+        start,
+        end,
+        totalByteLength: cached.bytes.byteLength,
+        cacheStatus: "HIT",
+      }
+    }
+
+    const loaded = mounted.store.readAssetRange(assetId, start, end)
+    return {
+      asset: loaded.asset,
+      bytes: loaded.bytes,
+      start: loaded.start,
+      end: loaded.end,
+      totalByteLength: loaded.totalByteLength,
+      cacheStatus: "MISS",
+    }
+  }
+
+  /**
+   * Reads immutable asset bytes backed by a bounded in-memory read cache.
+   *
+   * Security invariant (ADR-0004 / MS-09 AC-3):
+   * Workspace, project, and permission authorization MUST be re-verified on EVERY
+   * request BEFORE consulting the read cache so a hot cache entry can NEVER leak
+   * across workspaces or projects.
+   */
+  readAuthorizedAsset(
+    principal: AuthPrincipal,
+    workspaceId: string,
+    assetId: string,
+    requestedProjectId?: string,
+  ): AuthorizedAssetReadResult {
+    const mounted = this.authorizeAssetAccess(
+      principal,
+      workspaceId,
+      assetId,
+      requestedProjectId,
+    )
 
     // 3. Only AFTER full workspace + project + permission authorization passes, check cache!
     const cacheKey = `${workspaceId}:${assetId}`

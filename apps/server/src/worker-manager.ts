@@ -9,6 +9,8 @@ import {
   type GeometryProbeRuntimeResult,
   SCHEMA_VERSION,
   WORKER_PROTOCOL_VERSION,
+  WorkerDicomDecodeCtRequestSchema,
+  WorkerDicomDecodeCtResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
   WorkerOperationRequestSchema,
@@ -23,6 +25,9 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import type {
+  DicomCtDecodeWorkerAdapter,
+  DicomCtDecodeWorkerRequest,
+  DicomCtDecodeWorkerResult,
   ProbeComputeWorkerAdapter,
   ProbeComputeWorkerRequest,
   ProbeComputeWorkerResult,
@@ -202,7 +207,9 @@ function parseWorkerProbeLine(rawLine: string): WorkerHealth {
   )
 }
 
-export class WorkerManager implements ProbeComputeWorkerAdapter {
+export class WorkerManager
+  implements ProbeComputeWorkerAdapter, DicomCtDecodeWorkerAdapter
+{
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
   private readonly envOverrides: Record<string, string | undefined>
@@ -626,9 +633,10 @@ export class WorkerManager implements ProbeComputeWorkerAdapter {
     }
   }
 
-  async executeGeometryProbe(
-    payload: GeometryProbeRequest,
-  ): Promise<WorkerGeometryProbeCallResult> {
+  private async withWorkerProcess<T extends { ok: true } | { ok: false; error: ApiError }>(
+    operationLabel: string,
+    fn: (proc: WorkerProcessHandle) => Promise<T>,
+  ): Promise<T> {
     if (!this.persistent) {
       let proc: WorkerProcessHandle
       try {
@@ -638,11 +646,10 @@ export class WorkerManager implements ProbeComputeWorkerAdapter {
           ok: false,
           error: {
             code: "WORKER_UNAVAILABLE",
-            message:
-              "Spatial worker process could not be started for geometry.probe.",
+            message: `Spatial worker process could not be started for ${operationLabel}.`,
             retryable: true,
           },
-        }
+        } as T
       }
 
       this.ephemeralProcesses.add(proc)
@@ -655,9 +662,9 @@ export class WorkerManager implements ProbeComputeWorkerAdapter {
               message: "Spatial worker manager is shutting down.",
               retryable: true,
             },
-          }
+          } as T
         }
-        return await this.runGeometryProbeOnProcess(proc, payload)
+        return await fn(proc)
       } finally {
         try {
           await proc.terminate()
@@ -672,12 +679,11 @@ export class WorkerManager implements ProbeComputeWorkerAdapter {
         ok: false,
         error: {
           code: "WORKER_UNAVAILABLE",
-          message:
-            "Spatial worker exited unexpectedly. Recover the worker before probing.",
+          message: `Spatial worker exited unexpectedly. Recover the worker before running ${operationLabel}.`,
           retryable: true,
           suggestions: ["Call POST /v1/worker/recover to restart the worker."],
         },
-      }
+      } as T
     }
 
     let proc: WorkerProcessHandle
@@ -688,14 +694,21 @@ export class WorkerManager implements ProbeComputeWorkerAdapter {
         ok: false,
         error: {
           code: "WORKER_UNAVAILABLE",
-          message:
-            "Spatial worker process could not be started for geometry.probe.",
+          message: `Spatial worker process could not be started for ${operationLabel}.`,
           retryable: true,
         },
-      }
+      } as T
     }
 
-    return this.runGeometryProbeOnProcess(proc, payload)
+    return fn(proc)
+  }
+
+  async executeGeometryProbe(
+    payload: GeometryProbeRequest,
+  ): Promise<WorkerGeometryProbeCallResult> {
+    return this.withWorkerProcess("geometry.probe", (proc) =>
+      this.runGeometryProbeOnProcess(proc, payload),
+    )
   }
 
   private parseProbeComputeLine(rawLine: string): ProbeComputeWorkerResult {
@@ -801,73 +814,119 @@ export class WorkerManager implements ProbeComputeWorkerAdapter {
       signal?: AbortSignal
     },
   ): Promise<ProbeComputeWorkerResult> {
-    if (!this.persistent) {
-      let proc: WorkerProcessHandle
-      try {
-        proc = await this.spawnWorkerProcess()
-      } catch {
-        return {
-          ok: false,
-          error: {
-            code: "WORKER_UNAVAILABLE",
-            message:
-              "Spatial worker process could not be started for probe.compute.",
-            retryable: true,
-          },
-        }
-      }
+    return this.withWorkerProcess("probe.compute", (proc) =>
+      this.runProbeComputeOnProcess(proc, payload, options),
+    )
+  }
 
-      this.ephemeralProcesses.add(proc)
-      try {
-        if (this.closed) {
-          return {
-            ok: false,
-            error: {
-              code: "WORKER_UNAVAILABLE",
-              message: "Spatial worker manager is shutting down.",
-              retryable: true,
-            },
-          }
-        }
-        return await this.runProbeComputeOnProcess(proc, payload, options)
-      } finally {
-        try {
-          await proc.terminate()
-        } finally {
-          this.ephemeralProcesses.delete(proc)
-        }
-      }
-    }
-
-    if (this.unexpectedExit && !this.activeProcess && !this.spawnPromise) {
-      return {
-        ok: false,
-        error: {
-          code: "WORKER_UNAVAILABLE",
-          message:
-            "Spatial worker exited unexpectedly. Recover the worker before running probe.compute.",
-          retryable: true,
-          suggestions: ["Call POST /v1/worker/recover to restart the worker."],
-        },
-      }
-    }
-
-    let proc: WorkerProcessHandle
+  private parseDicomDecodeCtLine(rawLine: string): DicomCtDecodeWorkerResult {
+    let decoded: unknown
     try {
-      proc = await this.ensurePersistentProcess()
+      decoded = JSON.parse(rawLine)
     } catch {
       return {
         ok: false,
         error: {
-          code: "WORKER_UNAVAILABLE",
+          code: "WORKER_FAILED",
           message:
-            "Spatial worker process could not be started for probe.compute.",
+            "Spatial worker returned malformed JSON for dicom.decodeCtSeries.",
           retryable: true,
         },
       }
     }
 
-    return this.runProbeComputeOnProcess(proc, payload, options)
+    const parsedOk = WorkerDicomDecodeCtResponseSchema.safeParse(decoded)
+    if (parsedOk.success) {
+      return { ok: true, result: parsedOk.data.result }
+    }
+
+    const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+    if (parsedErr.success) {
+      return {
+        ok: false,
+        error: {
+          ...parsedErr.data.error,
+          message: sanitizePublicMessage(
+            parsedErr.data.error.message,
+            "Spatial worker rejected dicom.decodeCtSeries request.",
+          ),
+        },
+      }
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "WORKER_FAILED",
+        message:
+          "Spatial worker returned an invalid dicom.decodeCtSeries response schema.",
+        retryable: true,
+      },
+    }
+  }
+
+  private async runDicomDecodeCtOnProcess(
+    proc: WorkerProcessHandle,
+    payload: DicomCtDecodeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<DicomCtDecodeWorkerResult> {
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "CANCELLED",
+          message: "dicom.decodeCtSeries was cancelled before worker dispatch.",
+          retryable: false,
+        },
+      }
+    }
+
+    const requestId = `dicom-ct-${++this.sequence}`
+    const request = WorkerDicomDecodeCtRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: requestId,
+      type: "operation",
+      operation: "dicom.decodeCtSeries",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+
+    const timeoutMs = Math.max(this.probeTimeoutMs, 120_000)
+    try {
+      const rawLine = await proc.sendRequest(request, timeoutMs, {
+        onProgress: options?.onProgress,
+      })
+      return this.parseDicomDecodeCtLine(rawLine)
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
+      return {
+        ok: false,
+        error: {
+          code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+          message: isTimeout
+            ? "Spatial worker timed out while executing dicom.decodeCtSeries."
+            : "Spatial worker exited unexpectedly during dicom.decodeCtSeries.",
+          retryable: true,
+        },
+      }
+    }
+  }
+
+  async executeDicomDecodeCt(
+    payload: DicomCtDecodeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<DicomCtDecodeWorkerResult> {
+    return this.withWorkerProcess("dicom.decodeCtSeries", (proc) =>
+      this.runDicomDecodeCtOnProcess(proc, payload, options),
+    )
   }
 
   async recover(): Promise<WorkerHealth> {

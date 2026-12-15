@@ -235,6 +235,7 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
       "project.create",
       "project.inspect",
       "project.list",
+      "study.import",
       "workspace.inspect",
     ])
     expect(hasLeakedPathInJson(cliListBody)).toBe(false)
