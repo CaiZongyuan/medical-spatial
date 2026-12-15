@@ -11,7 +11,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@medical-spatial/contracts": "workspace:*"
+    "@medical-spatial/contracts": "workspace:*",
+    "@medical-spatial/imaging": "workspace:*",
+    "@medical-spatial/spatial": "workspace:*"
   },
   "devDependencies": {
     "happy-dom": "20.11.4",

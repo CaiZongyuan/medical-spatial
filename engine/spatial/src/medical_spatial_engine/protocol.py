@@ -191,6 +191,50 @@ def handle_message(payload: Any) -> tuple[dict[str, Any], bool]:
                 False,
             )
 
+        if operation == "spatial.reconstructSurface":
+            from .surface import (
+                SurfaceReconstructionError,
+                run_reconstruct_surface_operation,
+            )
+
+            try:
+                result = run_reconstruct_surface_operation(payload.get("payload"))
+            except SurfaceReconstructionError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.reconstructSurface.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.reconstructSurface",
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

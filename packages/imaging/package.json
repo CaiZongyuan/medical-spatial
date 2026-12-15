@@ -1,0 +1,32 @@
+{
+  "name": "@medical-spatial/imaging",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@cornerstonejs/core": "5.29.5",
+    "@medical-spatial/contracts": "workspace:*",
+    "@medical-spatial/spatial": "workspace:*"
+  },
+  "devDependencies": {
+    "happy-dom": "20.11.4"
+  }
+}

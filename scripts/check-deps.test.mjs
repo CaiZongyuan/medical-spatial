@@ -21,8 +21,16 @@ test("passes on the real Medical Spatial workspace", () => {
     ["@medical-spatial/contracts"],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/imaging"].workspaceDependencies,
+    ["@medical-spatial/contracts", "@medical-spatial/spatial"],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/host-example"].workspaceDependencies,
-    ["@medical-spatial/contracts"],
+    [
+      "@medical-spatial/contracts",
+      "@medical-spatial/imaging",
+      "@medical-spatial/spatial",
+    ],
   )
 })
 
@@ -101,6 +109,24 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { readFileSync } from "node:fs"\nexport const bad = readFileSync\n',
     )
 
+    // 6. imaging importing react, studio, hono, and node:path
+    write(
+      "packages/imaging/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/imaging",
+        dependencies: {
+          "@medical-spatial/contracts": "workspace:*",
+          "@medical-spatial/spatial": "workspace:*",
+          "@medical-spatial/studio": "workspace:*",
+          react: "^19.0.0",
+        },
+      }),
+    )
+    write(
+      "packages/imaging/src/index.ts",
+      'import { join } from "node:path"\nimport { Hono } from "hono"\nexport const badImg = [join, Hono]\n',
+    )
+
     const result = checkWorkspaceDependencies(fixtureRoot)
     assert.equal(result.ok, false)
 
@@ -114,6 +140,10 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/spatial:@medical-spatial/server"))
     assert.ok(reasons.includes("@medical-spatial/spatial:hono"))
     assert.ok(reasons.includes("@medical-spatial/spatial:node:fs"))
+    assert.ok(reasons.includes("@medical-spatial/imaging:@medical-spatial/studio"))
+    assert.ok(reasons.includes("@medical-spatial/imaging:react"))
+    assert.ok(reasons.includes("@medical-spatial/imaging:node:path"))
+    assert.ok(reasons.includes("@medical-spatial/imaging:hono"))
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }
