@@ -482,6 +482,29 @@ def test_history_diff_and_restore_patch_emission(tmp_path: pathlib.Path) -> None
     assert diff_res["totals"]["volumeDeltaMl"] == pytest.approx(0.005)
     assert diff_res["segments"][0]["changedSlices"] == [2, 5]
     assert diff_res["segments"][0]["changedBboxIjk"] == [6, 17, 6, 17, 2, 6]
+    per_slice = diff_res["segments"][0]["perSliceDiffs"]
+    assert per_slice == [
+        {
+            "zIndex": 2,
+            "addedVoxels": 0,
+            "removedVoxels": 4,
+            "netDeltaVoxels": -4,
+            "voxelCountBefore": 36,
+            "voxelCountAfter": 32,
+            "changedBbox2d": [6, 8, 6, 8],
+        },
+        {
+            "zIndex": 5,
+            "addedVoxels": 9,
+            "removedVoxels": 0,
+            "netDeltaVoxels": 9,
+            "voxelCountBefore": 0,
+            "voxelCountAfter": 9,
+            "changedBbox2d": [14, 17, 14, 17],
+        },
+    ]
+    assert sum(s["addedVoxels"] for s in per_slice) == diff_res["segments"][0]["addedVoxels"]
+    assert sum(s["removedVoxels"] for s in per_slice) == diff_res["segments"][0]["removedVoxels"]
 
     # 2. Identical diff a -> a returns unchanged=True
     same_res = run_history_diff_operation(
@@ -496,6 +519,43 @@ def test_history_diff_and_restore_patch_emission(tmp_path: pathlib.Path) -> None
     )
     assert same_res["unchanged"] is True
     assert same_res["totals"]["changedSegmentCount"] == 0
+    assert same_res["segments"][0]["perSliceDiffs"] == []
+
+    # 2b. verifyMasks=True forces real decode & independent recount even when from == to
+    verified_res = run_history_diff_operation(
+        {
+            "schemaVersion": 1,
+            "regularGrid": grid,
+            "fromSegments": [seg_a],
+            "toSegments": [seg_a],
+            "emitPatches": False,
+            "verifyMasks": True,
+            "allowedRoot": str(tmp_path),
+        }
+    )
+    assert verified_res["unchanged"] is True
+    assert verified_res["segments"][0]["voxelCountAfter"] == 72
+    assert verified_res["segments"][0]["afterDigestSha256"] == seg_a["logicalMaskSha256"]
+
+    # 2c. verifyMasks=True catches corrupted checkpoint on disk even when from == to
+    corrupt_copy = tmp_path / "corrupt_seg_a.d05.bin"
+    raw_bytes = bytearray(pathlib.Path(seg_a["checkpointPayloadPath"]).read_bytes())
+    raw_bytes[0] ^= 0xFF
+    corrupt_copy.write_bytes(bytes(raw_bytes))
+    seg_a_corrupt = {**seg_a, "checkpointPayloadPath": str(corrupt_copy)}
+    with pytest.raises(AnnotationError) as corrupt_exc:
+        run_history_diff_operation(
+            {
+                "schemaVersion": 1,
+                "regularGrid": grid,
+                "fromSegments": [seg_a_corrupt],
+                "toSegments": [seg_a_corrupt],
+                "emitPatches": False,
+                "verifyMasks": True,
+                "allowedRoot": str(tmp_path),
+            }
+        )
+    assert corrupt_exc.value.code == "CORRUPT_ASSET"
 
     # 3. Restore patch emission (b -> a) stages reversible XOR patch!
     restore_dir = tmp_path / "restore_out"

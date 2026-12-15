@@ -23,6 +23,8 @@ import {
   type PartitionPolicy,
   type PatchEncoding,
   PatchEncodingSchema,
+  type ReviewStatus,
+  ReviewStatusSchema,
   SCHEMA_VERSION,
   type StrokeOperation,
   StrokeOperationSchema,
@@ -65,6 +67,10 @@ Commands:
   draft contour                         Apply a closed vector contour (fill/erase/scissors) with overlap or mutex policy
   draft apply-patch                     Apply a local binary XOR patch (or invert a prior patch revision) with pre-value check
   draft semantics                       Update segment label, description, partitionGroup, or display metadata preserving grid
+  draft submit-review                   Freeze an open draft head into an immutable pending ReviewRequest
+  review validate                       Run independent spatial/asset/mask/job validation on a pinned candidate revision
+  review inspect                        Inspect an immutable ReviewRequest, its validation report, and per-object/per-slice diffs
+  review list                           List review requests in a project (filterable by status, artifact, or draft)
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
@@ -122,8 +128,15 @@ Project & Query Options:
   --bbox2d <x0,x1,y0,y1>                Optional half-open 2D ROI (for 'segmentation read-mask')
   --roi <x0,x1,y0,y1,z0,z1>             Half-open 3D ROI (for 'segmentation read-mask' or 'draft stroke')
   --from <segId>@<rev>                  Pinned base segmentation reference (for 'draft create')
-  --draft <draftId>                     Draft identifier (for 'draft inspect', 'draft stroke')
+  --draft <draftId>                     Draft identifier (for 'draft inspect', 'draft stroke', 'draft submit-review')
   --draft-id <draftId>                  Optional explicit draft identifier (for 'draft create')
+  --candidate <segId>@<rev>             Pinned candidate segmentation ref (for 'review validate', 'draft submit-review')
+  --validation <validationId>           Passed validationId from 'review validate' (for 'draft submit-review')
+  --content-hash <sha256>               Optional expected collection contentHash (for 'draft submit-review')
+  --review <reviewId>                   Review request identifier (for 'review inspect')
+  --review-id <reviewId>                Optional explicit review request identifier (for 'draft submit-review')
+  --note <text>                         Optional submission note (for 'draft submit-review')
+  --per-slice / --no-per-slice          Include or omit per-slice diff breakdown (for 'review inspect')
   --artifact <segId>                    Optional artifactId filter (for 'draft list')
   --status <open|submitted|closed>      Optional status filter (for 'draft list')
   --expected-head <segId>@<rev>         Expected current draft head (for 'draft stroke')
@@ -912,6 +925,14 @@ export async function runMedicalCli(
         decimate: { type: "string" },
         "no-vtp": { type: "boolean" },
         "no-binary": { type: "boolean" },
+        candidate: { type: "string" },
+        validation: { type: "string" },
+        "content-hash": { type: "string" },
+        review: { type: "string" },
+        "review-id": { type: "string" },
+        note: { type: "string" },
+        "per-slice": { type: "boolean" },
+        "no-per-slice": { type: "boolean" },
       },
     })
 
@@ -3810,9 +3831,209 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "submit-review") {
+        const draftId = values.draft?.trim()
+        const candidateRaw =
+          values.candidate?.trim() || values["expected-head"]?.trim()
+        if (!draftId || !candidateRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft <draftId>" and "--candidate <segId>@<rev>" are required for "medical draft submit-review".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedCandidate = parsePinnedArtifactRef(candidateRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-submit-review-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.drafts.submitReview({
+          draftId,
+          expectedCandidate,
+          validationId: values.validation?.trim() || undefined,
+          expectedContentHash: values["content-hash"]?.trim() || undefined,
+          reviewId: values["review-id"]?.trim() || undefined,
+          note: values.note?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "draft.submitReview",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `ReviewRequest: ${data.reviewId} status=${data.review.status} draft=${data.draftId} (${data.draft.status}) candidate=${data.review.candidate.id}@${data.review.candidate.revision} baseline=${data.review.comparisonBaseline.id}@${data.review.comparisonBaseline.revision} baseApproved=${data.review.baseApproved ? `${data.review.baseApproved.id}@${data.review.baseApproved.revision}` : "null"} changedSegments=${data.review.summary.changedSegmentCount}/${data.review.summary.totalSegmentCount} (+${data.review.summary.totalAddedVoxels}/-${data.review.summary.totalRemovedVoxels}, emptyDiff=${data.review.summary.isEmptyDiff})${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "undo", "redo", "checkpoint", "contour", "apply-patch", or "semantics".`,
+        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "undo", "redo", "checkpoint", "contour", "apply-patch", "semantics", or "submit-review".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "review") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      if (sub === "validate") {
+        const candidateRaw =
+          values.candidate?.trim() || positionals[2]?.trim()
+        if (!candidateRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--candidate <segId>@<rev>" is required for "medical review validate".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const candidate = parsePinnedArtifactRef(candidateRaw)
+        const result = await projectClient.reviews.validateCandidate({
+          candidate,
+          draftId: values.draft?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.validateCandidate",
+                data: result,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Validation: ${result.validationId} candidate=${result.candidate.id}@${result.candidate.revision} passed=${result.passed} contentHash=${result.contentHash}\n`,
+          )
+          for (const chk of result.report.checks) {
+            io.stdout(
+              `  [${chk.passed ? "PASS" : "FAIL"}] ${chk.kind} (${chk.checkId}): ${chk.message}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        if (!reviewId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--review <reviewId>" is required for "medical review inspect".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const includeSliceBreakdown = values["no-per-slice"] ? false : true
+        const inspected = await projectClient.reviews.inspect(reviewId, {
+          includeSliceBreakdown,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.inspect",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          const r = inspected.review
+          io.stdout(
+            `Review: ${r.reviewId} status=${r.status} draft=${r.draftId} submittedBy=${r.submittedBy}\n` +
+              `Candidate: ${r.candidate.id}@${r.candidate.revision} | Base: ${r.base.id}@${r.base.revision} | BaseApproved: ${r.baseApproved ? `${r.baseApproved.id}@${r.baseApproved.revision}` : "null"} | Baseline: ${r.comparisonBaseline.id}@${r.comparisonBaseline.revision} | StaleBaseline: ${inspected.isBaselineStale}\n` +
+              `ContentHash: ${r.contentHash} | ValidationId: ${r.validationId} (passed=${r.validationReport.passed})\n` +
+              `Summary: changedSegments=${r.summary.changedSegmentCount}/${r.summary.totalSegmentCount} +${r.summary.totalAddedVoxels}/-${r.summary.totalRemovedVoxels} netDeltaMl=${r.summary.netVolumeDeltaMl} isEmptyDiff=${r.summary.isEmptyDiff}\n`,
+          )
+          for (const seg of r.perSegmentDiffs) {
+            io.stdout(
+              `  ${seg.segmentId} (${seg.label}): unchanged=${seg.unchanged} +${seg.addedVoxels}/-${seg.removedVoxels} volDeltaMl=${seg.volumeDeltaMl} changedSlices=[${seg.changedSlices.join(",")}]\n`,
+            )
+            if (includeSliceBreakdown && seg.perSliceDiffs && seg.perSliceDiffs.length > 0) {
+              for (const sl of seg.perSliceDiffs) {
+                io.stdout(
+                  `    z=${sl.zIndex}: +${sl.addedVoxels}/-${sl.removedVoxels} (${sl.voxelCountBefore}->${sl.voxelCountAfter})\n`,
+                )
+              }
+            }
+          }
+        }
+        return 0
+      }
+
+      if (sub === "list") {
+        let status: ReviewStatus | undefined
+        if (values.status !== undefined) {
+          const parsedStatus = ReviewStatusSchema.safeParse(values.status.trim())
+          if (!parsedStatus.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--status" must be "pending", "approved", or "rejected".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          status = parsedStatus.data
+        }
+        const listed = await projectClient.reviews.list({
+          status,
+          artifactId: values.artifact?.trim() || undefined,
+          draftId: values.draft?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.list",
+                data: listed,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (listed.items.length === 0) {
+          io.stdout(`No review requests found in project ${listed.projectId}.\n`)
+        } else {
+          for (const r of listed.items) {
+            io.stdout(
+              `${r.reviewId}\t${r.status}\tdraft=${r.draftId}\tcandidate=${r.candidate.id}@${r.candidate.revision}\tchanged=${r.summary.changedSegmentCount}/${r.summary.totalSegmentCount}\temptyDiff=${r.summary.isEmptyDiff}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown review subcommand "${sub ?? ""}". Expected "validate", "inspect", or "list".`,
         httpStatus: 400,
         retryable: false,
       })
