@@ -341,4 +341,31 @@ describe("@medical-spatial/server public HTTP & worker lifecycle", () => {
       expect(isPidAlive(pid)).toBe(false)
     }
   }, 30_000)
+
+  it("exposes versioned MS-08 store contracts via GET /v1/schemas", async () => {
+    const runtime = createServerRuntime({ persistentWorker: false })
+    const res = await runtime.app.request("/v1/schemas")
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as {
+      ok: boolean
+      data: { schemaVersion: number; schemas: Record<string, unknown> }
+    }
+    expect(body.ok).toBe(true)
+    expect(body.data.schemaVersion).toBe(1)
+    for (const key of [
+      "ProjectRecord",
+      "ArtifactRecord",
+      "RevisionRecord",
+      "VolumePayload",
+      "Provenance",
+      "OperationReceipt",
+      "WorkspaceEvent",
+      "WorkspaceInfo",
+      "StoreGcReport",
+      "StoreVerifyReport",
+    ]) {
+      expect(body.data.schemas[key]).toBeDefined()
+    }
+    await runtime.close()
+  })
 })
