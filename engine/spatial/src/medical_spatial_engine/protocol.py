@@ -821,6 +821,60 @@ def handle_message(
                 False,
             )
 
+        if operation in ("annotation.applyContour", "segmentation.applyPatch"):
+            from .annotation import AnnotationError
+            from .segment_ops import (
+                run_annotation_apply_contour_operation,
+                run_segmentation_apply_patch_operation,
+            )
+
+            try:
+                if operation == "annotation.applyContour":
+                    result = run_annotation_apply_contour_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+                else:
+                    result = run_segmentation_apply_patch_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+            except AnnotationError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": f"Spatial worker failed while executing {operation}.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
         if operation in ("image.slice", "image.crop", "image.sample", "segmentation.overlay"):
             from .observation import (
                 ObservationError,

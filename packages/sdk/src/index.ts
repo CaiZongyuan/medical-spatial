@@ -1,6 +1,10 @@
 import {
   type AnnotationPlane,
   ApiErrorResponseSchema,
+  type ApplyContourOutput,
+  ApplyContourOutputSchema,
+  type ApplyPatchOutput,
+  ApplyPatchOutputSchema,
   type ApplyStrokeOutput,
   ApplyStrokeOutputSchema,
   type ArtifactKind,
@@ -13,8 +17,11 @@ import {
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
   type ClientPatchInput,
+  type ContourAction,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
+  type DicomCodedEntry,
+  type DisplayLayerState,
   type DraftCreateOutput,
   DraftCreateOutputSchema,
   type DraftInspectOutput,
@@ -35,6 +42,7 @@ import {
   ImageSliceOutputSchema,
   type JobRecord,
   JobRecordSchema,
+  type LocalBinaryPatchSpec,
   type NiftiImportMaskOutput,
   NiftiImportMaskOutputSchema,
   type NiftiImportSource,
@@ -51,6 +59,8 @@ import {
   OperationDescriptorSchema,
   type OperationReceipt,
   OperationReceiptSchema,
+  type PartitionPolicy,
+  type PatchEncoding,
   type ProjectCreateOutput,
   ProjectCreateOutputSchema,
   type ProjectInspectOutput,
@@ -72,6 +82,7 @@ import {
   type SegmentationSegmentRecord,
   type SegmentationOverlapEntry,
   type SegmentationPatchRecord,
+  type SegmentPatchEntry,
   type SegmentationSourceMetadata,
   type SliceObservation,
   type SliceObservationPlaneMapping,
@@ -86,6 +97,8 @@ import {
   StudyImportOutputSchema,
   type SyncOperationResponse,
   SyncOperationResponseSchema,
+  type UpdateSegmentSemanticsOutput,
+  UpdateSegmentSemanticsOutputSchema,
   type UploadFileResponse,
   UploadFileResponseSchema,
   type UploadFileStageData,
@@ -588,6 +601,94 @@ export interface ApplyStrokeResult extends ApplyStrokeOutput {
   readonly replayed: boolean
 }
 
+export interface ApplyContourOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId: string
+  readonly action: ContourAction
+  readonly plane: AnnotationPlane
+  readonly sliceIndex: number
+  readonly polygonLPS: readonly Vec3[]
+  readonly normalLPS: Vec3
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly roiIjk?: [number, number, number, number, number, number]
+  readonly allowedSegmentIds?: readonly string[]
+  readonly partitionPolicy?: PartitionPolicy
+  readonly displayState?: DisplayLayerState
+  readonly preserveVectorAnnotation?: boolean
+  readonly annotationName?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyContourResult extends ApplyContourOutput {
+  readonly segmentPatches: SegmentPatchEntry[]
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ApplyPatchOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId?: string
+  readonly bboxIjk?: [number, number, number, number, number, number]
+  readonly expectedBeforeDigestSha256?: string
+  readonly expectedBeforeBitsBase64?: string
+  readonly patchEncoding?: PatchEncoding
+  readonly payloadBase64?: string
+  readonly xorBitsBase64?: string
+  readonly patchAssetId?: string
+  readonly segmentPatches?: readonly LocalBinaryPatchSpec[]
+  readonly inverseOfPatchRevision?: number
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly roiIjk?: [number, number, number, number, number, number]
+  readonly allowedSegmentIds?: readonly string[]
+  readonly partitionPolicy?: PartitionPolicy
+  readonly displayState?: DisplayLayerState
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyPatchResult extends ApplyPatchOutput {
+  readonly segmentPatches: SegmentPatchEntry[]
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface UpdateSegmentSemanticsOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId: string
+  readonly label?: string
+  readonly description?: string | null
+  readonly codedEntry?: DicomCodedEntry
+  readonly segmentedPropertyCategory?: DicomCodedEntry
+  readonly segmentedPropertyType?: DicomCodedEntry
+  readonly partitionGroup?: string | null
+  readonly selected?: boolean
+  readonly displayState?: DisplayLayerState
+  readonly intensitySourceRef?: ArtifactRef
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly allowedSegmentIds?: readonly string[]
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface UpdateSegmentSemanticsResult
+  extends UpdateSegmentSemanticsOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
 export interface ImageSliceOptions {
   readonly volume: ArtifactRef
   readonly plane?: ObservationPlane
@@ -908,6 +1009,11 @@ export class ProjectClient {
     ) => Promise<DraftInspectOutput>
     list: (options?: DraftListOptions) => Promise<DraftListOutput>
     applyStroke: (options: ApplyStrokeOptions) => Promise<ApplyStrokeResult>
+    applyContour: (options: ApplyContourOptions) => Promise<ApplyContourResult>
+    applyPatch: (options: ApplyPatchOptions) => Promise<ApplyPatchResult>
+    updateSegmentSemantics: (
+      options: UpdateSegmentSemanticsOptions,
+    ) => Promise<UpdateSegmentSemanticsResult>
   }
 
   readonly observations: {
@@ -1054,6 +1160,10 @@ export class ProjectClient {
         this.inspectDraft(draftId, options),
       list: (options?: DraftListOptions) => this.listDrafts(options),
       applyStroke: (options: ApplyStrokeOptions) => this.applyStroke(options),
+      applyContour: (options: ApplyContourOptions) => this.applyContour(options),
+      applyPatch: (options: ApplyPatchOptions) => this.applyPatch(options),
+      updateSegmentSemantics: (options: UpdateSegmentSemanticsOptions) =>
+        this.updateSegmentSemantics(options),
     })
 
     this.observations = Object.freeze({
@@ -1182,6 +1292,224 @@ export class ProjectClient {
         httpStatus: 200,
         retryable: false,
         operationId: "annotation.applyStroke",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async applyContour(options: ApplyContourOptions): Promise<ApplyContourResult> {
+    const res = await this.executeOperation<ApplyContourOutput>(
+      "annotation.applyContour",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        segmentId: options.segmentId,
+        action: options.action,
+        plane: options.plane,
+        sliceIndex: options.sliceIndex,
+        polygonLPS: [...options.polygonLPS],
+        normalLPS: options.normalLPS,
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.partitionPolicy !== undefined
+          ? { partitionPolicy: options.partitionPolicy }
+          : {}),
+        ...(options.displayState !== undefined
+          ? { displayState: options.displayState }
+          : {}),
+        ...(options.preserveVectorAnnotation !== undefined
+          ? { preserveVectorAnnotation: options.preserveVectorAnnotation }
+          : {}),
+        ...(options.annotationName !== undefined
+          ? { annotationName: options.annotationName }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "annotation.applyContour")
+    const data = ApplyContourOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in annotation.applyContour response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "annotation.applyContour",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async applyPatch(options: ApplyPatchOptions): Promise<ApplyPatchResult> {
+    const res = await this.executeOperation<ApplyPatchOutput>(
+      "segmentation.applyPatch",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        ...(options.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        ...(options.bboxIjk !== undefined ? { bboxIjk: [...options.bboxIjk] } : {}),
+        ...(options.expectedBeforeDigestSha256 !== undefined
+          ? { expectedBeforeDigestSha256: options.expectedBeforeDigestSha256 }
+          : {}),
+        ...(options.expectedBeforeBitsBase64 !== undefined
+          ? { expectedBeforeBitsBase64: options.expectedBeforeBitsBase64 }
+          : {}),
+        ...(options.patchEncoding !== undefined
+          ? { patchEncoding: options.patchEncoding }
+          : {}),
+        ...(options.payloadBase64 !== undefined
+          ? { payloadBase64: options.payloadBase64 }
+          : {}),
+        ...(options.xorBitsBase64 !== undefined
+          ? { xorBitsBase64: options.xorBitsBase64 }
+          : {}),
+        ...(options.patchAssetId !== undefined
+          ? { patchAssetId: options.patchAssetId }
+          : {}),
+        ...(options.segmentPatches !== undefined
+          ? { segmentPatches: [...options.segmentPatches] }
+          : {}),
+        ...(options.inverseOfPatchRevision !== undefined
+          ? { inverseOfPatchRevision: options.inverseOfPatchRevision }
+          : {}),
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.partitionPolicy !== undefined
+          ? { partitionPolicy: options.partitionPolicy }
+          : {}),
+        ...(options.displayState !== undefined
+          ? { displayState: options.displayState }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "segmentation.applyPatch")
+    const data = ApplyPatchOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in segmentation.applyPatch response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "segmentation.applyPatch",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async updateSegmentSemantics(
+    options: UpdateSegmentSemanticsOptions,
+  ): Promise<UpdateSegmentSemanticsResult> {
+    const res = await this.executeOperation<UpdateSegmentSemanticsOutput>(
+      "segmentation.updateSegmentSemantics",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        segmentId: options.segmentId,
+        ...(options.label !== undefined ? { label: options.label } : {}),
+        ...(options.description !== undefined
+          ? { description: options.description }
+          : {}),
+        ...(options.codedEntry !== undefined
+          ? { codedEntry: options.codedEntry }
+          : {}),
+        ...(options.segmentedPropertyCategory !== undefined
+          ? { segmentedPropertyCategory: options.segmentedPropertyCategory }
+          : {}),
+        ...(options.segmentedPropertyType !== undefined
+          ? { segmentedPropertyType: options.segmentedPropertyType }
+          : {}),
+        ...(options.partitionGroup !== undefined
+          ? { partitionGroup: options.partitionGroup }
+          : {}),
+        ...(options.selected !== undefined ? { selected: options.selected } : {}),
+        ...(options.displayState !== undefined
+          ? { displayState: options.displayState }
+          : {}),
+        ...(options.intensitySourceRef !== undefined
+          ? { intensitySourceRef: options.intensitySourceRef }
+          : {}),
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "segmentation.updateSegmentSemantics",
+    )
+    const data = UpdateSegmentSemanticsOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in segmentation.updateSegmentSemantics response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "segmentation.updateSegmentSemantics",
       })
     }
     return {

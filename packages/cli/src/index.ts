@@ -9,6 +9,8 @@ import {
   type AnnotationPlane,
   AnnotationPlaneSchema,
   ArtifactKindSchema,
+  type ContourAction,
+  ContourActionSchema,
   type DraftStatus,
   DraftStatusSchema,
   type ErrorCode,
@@ -18,6 +20,9 @@ import {
   type ObservationPlane,
   type ObservationRotateDeg,
   type OperationDescriptor,
+  type PartitionPolicy,
+  type PatchEncoding,
+  PatchEncodingSchema,
   SCHEMA_VERSION,
   type StrokeOperation,
   StrokeOperationSchema,
@@ -54,6 +59,9 @@ Commands:
   draft inspect                         Inspect a draft's base, head, approvedHead, edits, added/removed voxels & receipts
   draft list                            List drafts in a project (optionally filtered by artifact or status)
   draft stroke                          Apply a physical-mm paint/erase stroke inside an open draft
+  draft contour                         Apply a closed vector contour (fill/erase/scissors) with overlap or mutex policy
+  draft apply-patch                     Apply a local binary XOR patch (or invert a prior patch revision) with pre-value check
+  draft semantics                       Update segment label, description, partitionGroup, or display metadata preserving grid
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
@@ -754,6 +762,8 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--center-lps",
   "--point-lps",
   "--points",
+  "--polygon",
+  "--normal",
   "--voxel",
   "--scale",
 ])
@@ -867,6 +877,20 @@ export async function runMedicalCli(
         points: { type: "string" },
         "radius-mm": { type: "string" },
         "expected-frame-id": { type: "string" },
+        action: { type: "string" },
+        polygon: { type: "string" },
+        normal: { type: "string" },
+        mutex: { type: "string" },
+        "partition-group": { type: "string" },
+        "hidden-segments": { type: "string" },
+        bbox: { type: "string" },
+        "before-sha256": { type: "string" },
+        "payload-b64": { type: "string" },
+        "patch-asset": { type: "string" },
+        "inverse-of": { type: "string" },
+        label: { type: "string" },
+        description: { type: "string" },
+        "intensity-source": { type: "string" },
       },
     })
 
@@ -2840,9 +2864,411 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "contour") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        const segmentRaw = values.segment?.[0]?.trim()
+        const actionRaw = values.action?.trim()
+        const planeRaw = values.plane?.trim()
+        const sliceRaw = values.slice?.trim()
+        const polygonRaw = values.polygon?.trim()
+        const normalRaw = values.normal?.trim()
+
+        if (
+          !draftId ||
+          !expectedHeadRaw ||
+          !segmentRaw ||
+          !actionRaw ||
+          !planeRaw ||
+          sliceRaw === undefined ||
+          !polygonRaw ||
+          !normalRaw
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft", "--expected-head", "--segment", "--action", "--plane", "--slice", "--polygon", and "--normal" are required for "medical draft contour".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const parsedAction = ContourActionSchema.safeParse(actionRaw)
+        if (!parsedAction.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--action" must be "fill", "erase", "scissors-keep-inside", or "scissors-cut-inside".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const parsedPlane = AnnotationPlaneSchema.safeParse(planeRaw)
+        if (!parsedPlane.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--plane" must be "axial", "coronal", or "sagittal".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sliceIndex = parseIntArg(sliceRaw, "slice")
+
+        const polygonLPS: Vec3[] = polygonRaw
+          .split(";")
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .map((triple) => {
+            const parts = triple.split(",").map((s) => Number(s.trim()))
+            if (parts.length !== 3 || !parts.every((n) => Number.isFinite(n))) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--polygon" must be semicolon-separated "x,y,z" LPS mm coordinates.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            return [parts[0], parts[1], parts[2]] as Vec3
+          })
+
+        const normalParts = normalRaw.split(",").map((s) => Number(s.trim()))
+        if (
+          normalParts.length !== 3 ||
+          !normalParts.every((n) => Number.isFinite(n))
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--normal" must be 3 finite numbers "nx,ny,nz".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const normalLPS: Vec3 = [normalParts[0], normalParts[1], normalParts[2]]
+
+        let roiIjk: [number, number, number, number, number, number] | undefined
+        if (values.roi?.trim()) {
+          const roiParts = values.roi
+            .trim()
+            .split(",")
+            .map((s) => Number(s.trim()))
+          if (
+            roiParts.length !== 6 ||
+            !roiParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--roi" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          roiIjk = [
+            roiParts[0],
+            roiParts[1],
+            roiParts[2],
+            roiParts[3],
+            roiParts[4],
+            roiParts[5],
+          ]
+        }
+
+        const mutexIds = values.mutex
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const partitionGroup = values["partition-group"]?.trim() || undefined
+        let partitionPolicy: PartitionPolicy | undefined
+        if ((mutexIds && mutexIds.length > 0) || partitionGroup) {
+          partitionPolicy = {
+            mode: "mutually-exclusive",
+            ...(mutexIds && mutexIds.length > 0 ? { mutexSegmentIds: mutexIds } : {}),
+            ...(partitionGroup ? { partitionGroup } : {}),
+          }
+        }
+
+        const hiddenIds = values["hidden-segments"]
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-contour-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        const result = await projectClient.drafts.applyContour({
+          draftId,
+          expectedHead,
+          segmentId: segmentRaw,
+          action: parsedAction.data as ContourAction,
+          plane: parsedPlane.data as AnnotationPlane,
+          sliceIndex,
+          polygonLPS,
+          normalLPS,
+          ...(roiIjk ? { roiIjk } : {}),
+          ...(partitionPolicy ? { partitionPolicy } : {}),
+          ...(hiddenIds && hiddenIds.length > 0
+            ? { displayState: { hiddenSegmentIds: hiddenIds } }
+            : {}),
+          ...(values["expected-frame-id"]?.trim()
+            ? { expectedFrameId: values["expected-frame-id"].trim() }
+            : {}),
+          idempotencyKey,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "annotation.applyContour",
+                replayed: result.replayed,
+                data: result,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Contour ${result.commandId} draft=${result.draftId} seg=${result.segmentId} action=${result.action} head=${result.head.id}@${result.head.revision} affected=[${result.affectedSegmentIds.join(",")}]${result.vectorAnnotationRef ? ` annotation=${result.vectorAnnotationRef.id}@${result.vectorAnnotationRef.revision}` : ""}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "apply-patch") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        if (!draftId || !expectedHeadRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft" and "--expected-head" are required for "medical draft apply-patch".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-patch-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        let roiIjk: [number, number, number, number, number, number] | undefined
+        if (values.roi?.trim()) {
+          const roiParts = values.roi
+            .trim()
+            .split(",")
+            .map((s) => Number(s.trim()))
+          if (
+            roiParts.length !== 6 ||
+            !roiParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--roi" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          roiIjk = [
+            roiParts[0],
+            roiParts[1],
+            roiParts[2],
+            roiParts[3],
+            roiParts[4],
+            roiParts[5],
+          ]
+        }
+
+        const mutexIds = values.mutex
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const partitionPolicy: PartitionPolicy | undefined =
+          mutexIds && mutexIds.length > 0
+            ? { mode: "mutually-exclusive", mutexSegmentIds: mutexIds }
+            : undefined
+
+        let result
+        if (values["inverse-of"]?.trim()) {
+          const inverseOfPatchRevision = parseIntArg(
+            values["inverse-of"].trim(),
+            "inverse-of",
+          )
+          result = await projectClient.drafts.applyPatch({
+            draftId,
+            expectedHead,
+            inverseOfPatchRevision,
+            ...(roiIjk ? { roiIjk } : {}),
+            ...(values["expected-frame-id"]?.trim()
+              ? { expectedFrameId: values["expected-frame-id"].trim() }
+              : {}),
+            idempotencyKey,
+          })
+        } else {
+          const segmentRaw = values.segment?.[0]?.trim()
+          const bboxRaw = values.bbox?.trim()
+          const beforeSha = values["before-sha256"]?.trim()
+          const encRaw = values.encoding?.trim()
+          const payloadB64 = values["payload-b64"]?.trim()
+          const patchAssetId = values["patch-asset"]?.trim()
+          if (
+            !segmentRaw ||
+            !bboxRaw ||
+            !beforeSha ||
+            !encRaw ||
+            (!payloadB64 && !patchAssetId)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flags "--segment", "--bbox", "--before-sha256", "--encoding", and "--payload-b64" (or "--patch-asset"), or "--inverse-of <rev>", are required for "medical draft apply-patch".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const parsedEnc = PatchEncodingSchema.safeParse(encRaw)
+          if (!parsedEnc.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--encoding" must be "rle-xor" or "bitmap-xor".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const bboxParts = bboxRaw.split(",").map((s) => Number(s.trim()))
+          if (
+            bboxParts.length !== 6 ||
+            !bboxParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--bbox" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          result = await projectClient.drafts.applyPatch({
+            draftId,
+            expectedHead,
+            segmentId: segmentRaw,
+            bboxIjk: [
+              bboxParts[0],
+              bboxParts[1],
+              bboxParts[2],
+              bboxParts[3],
+              bboxParts[4],
+              bboxParts[5],
+            ],
+            expectedBeforeDigestSha256: beforeSha,
+            patchEncoding: parsedEnc.data as PatchEncoding,
+            ...(payloadB64 ? { payloadBase64: payloadB64 } : {}),
+            ...(patchAssetId ? { patchAssetId } : {}),
+            ...(roiIjk ? { roiIjk } : {}),
+            ...(partitionPolicy ? { partitionPolicy } : {}),
+            ...(values["expected-frame-id"]?.trim()
+              ? { expectedFrameId: values["expected-frame-id"].trim() }
+              : {}),
+            idempotencyKey,
+          })
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "segmentation.applyPatch",
+                replayed: result.replayed,
+                data: result,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Patch ${result.commandId} draft=${result.draftId} head=${result.head.id}@${result.head.revision} affected=[${result.affectedSegmentIds.join(",")}]${result.inverseOfPatchRevision ? ` inverseOf=@${result.inverseOfPatchRevision}` : ""}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "semantics") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        const segmentRaw = values.segment?.[0]?.trim()
+        if (!draftId || !expectedHeadRaw || !segmentRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft", "--expected-head", and "--segment" are required for "medical draft semantics".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-sem-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const hiddenIds = values["hidden-segments"]
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const intensitySourceRef = values["intensity-source"]?.trim()
+          ? parsePinnedArtifactRef(values["intensity-source"].trim())
+          : undefined
+
+        const result = await projectClient.drafts.updateSegmentSemantics({
+          draftId,
+          expectedHead,
+          segmentId: segmentRaw,
+          ...(values.label?.trim() ? { label: values.label.trim() } : {}),
+          ...(values.description !== undefined
+            ? { description: values.description }
+            : {}),
+          ...(values["partition-group"] !== undefined
+            ? { partitionGroup: values["partition-group"].trim() || null }
+            : {}),
+          ...(intensitySourceRef ? { intensitySourceRef } : {}),
+          ...(hiddenIds && hiddenIds.length > 0
+            ? { displayState: { hiddenSegmentIds: hiddenIds } }
+            : {}),
+          idempotencyKey,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "segmentation.updateSegmentSemantics",
+                replayed: result.replayed,
+                data: result,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Semantics ${result.commandId} draft=${result.draftId} seg=${result.segmentId} label="${result.segment.label}" head=${result.head.id}@${result.head.revision} gridPreserved=${result.gridPreserved}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", or "stroke".`,
+        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "contour", "apply-patch", or "semantics".`,
         httpStatus: 400,
         retryable: false,
       })

@@ -402,6 +402,24 @@ export interface CreateDraftResult {
   readonly replayed: boolean
 }
 
+export interface CompanionAnnotationSpec {
+  readonly artifactId?: string
+  readonly name: string
+  readonly spatial?: SpatialReference
+  readonly assetKey?: string
+  readonly relation?: string
+  readonly sources?: readonly {
+    readonly ref: ArtifactRef
+    readonly relation: string
+  }[]
+  readonly buildPayload: (ctx: {
+    readonly annotationRef: ArtifactRef
+    readonly resultingRevision: ArtifactRef
+    readonly assetsByKey: Readonly<Record<string, AssetRef>>
+    readonly committedAt: string
+  }) => Record<string, unknown>
+}
+
 export interface CommitDraftRevisionInput {
   readonly projectId: string
   readonly draftId: string
@@ -424,10 +442,13 @@ export interface CommitDraftRevisionInput {
   }[]
   readonly spatial?: SpatialReference
   readonly artifactName: string
+  readonly eventType?: string
+  readonly companionAnnotation?: CompanionAnnotationSpec
   readonly buildRevisionPayloadAndOutput: (ctx: {
     readonly resultingRevision: ArtifactRef
     readonly assetsByKey: Readonly<Record<string, AssetRef>>
     readonly committedAt: string
+    readonly companionAnnotationRef: ArtifactRef | null
   }) => {
     readonly payload: Record<string, unknown>
     readonly output: Record<string, unknown>
@@ -7032,12 +7053,6 @@ export class WorkspaceStore {
         })
       }
 
-      const built = input.buildRevisionPayloadAndOutput({
-        resultingRevision,
-        assetsByKey,
-        committedAt,
-      })
-
       const provenance = ProvenanceSchema.parse({
         operationId,
         operationVersion: input.operationVersion,
@@ -7045,6 +7060,97 @@ export class WorkspaceStore {
         parametersHash: input.inputHash,
         actorId,
         createdAt: committedAt,
+      })
+
+      let companionAnnotationRef: ArtifactRef | null = null
+      const companionAssetKey = input.companionAnnotation?.assetKey
+      if (input.companionAnnotation) {
+        const annId = input.companionAnnotation.artifactId
+          ? assertSafeSegment(
+              input.companionAnnotation.artifactId,
+              "annotationArtifactId",
+            )
+          : `ann-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+        companionAnnotationRef = { id: annId, revision: 1 }
+
+        this.db
+          .prepare(
+            "INSERT INTO artifacts (artifact_id, workspace_id, project_id, kind, name, latest_revision, created_at, updated_at) VALUES (?, ?, ?, 'annotation', ?, 1, ?, ?)",
+          )
+          .run(
+            annId,
+            this.workspaceId,
+            projectId,
+            input.companionAnnotation.name,
+            committedAt,
+            committedAt,
+          )
+
+        const annPayload = input.companionAnnotation.buildPayload({
+          annotationRef: companionAnnotationRef,
+          resultingRevision,
+          assetsByKey,
+          committedAt,
+        })
+        const annContentSha = sha256CanonicalJson({
+          artifactId: annId,
+          revision: 1,
+          kind: "annotation",
+          payload: annPayload,
+        })
+
+        this.db
+          .prepare(
+            `INSERT INTO revisions (
+              artifact_id, revision, workspace_id, project_id, kind, name,
+              parent_revision, spatial_json, payload_json, provenance_json,
+              content_sha256, created_at
+            ) VALUES (?, 1, ?, ?, 'annotation', ?, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            annId,
+            this.workspaceId,
+            projectId,
+            input.companionAnnotation.name,
+            input.companionAnnotation.spatial
+              ? JSON.stringify(input.companionAnnotation.spatial)
+              : null,
+            JSON.stringify(annPayload),
+            JSON.stringify(provenance),
+            annContentSha,
+            committedAt,
+          )
+
+        if (companionAssetKey) {
+          const annStaged = stagedByKey.get(companionAssetKey)
+          const annAsset = assetsByKey[companionAssetKey]
+          if (annStaged && annAsset) {
+            this.db
+              .prepare(
+                `INSERT OR IGNORE INTO revision_assets (artifact_id, revision, role, asset_id, media_type)
+                 VALUES (?, 1, ?, ?, ?)`,
+              )
+              .run(annId, annStaged.role, annAsset.assetId, annAsset.mediaType)
+          }
+        }
+
+        if (input.companionAnnotation.sources) {
+          const insertAnnSource = this.db.prepare(
+            `INSERT OR IGNORE INTO source_edges (
+              artifact_id, revision, source_artifact_id, source_revision, relation
+            ) VALUES (?, 1, ?, ?, ?)`,
+          )
+          for (const src of input.companionAnnotation.sources) {
+            insertAnnSource.run(annId, src.ref.id, src.ref.revision, src.relation)
+          }
+        }
+      }
+
+      const built = input.buildRevisionPayloadAndOutput({
+        resultingRevision,
+        assetsByKey,
+        committedAt,
+        companionAnnotationRef,
       })
 
       const contentSha256 = sha256CanonicalJson({
@@ -7096,6 +7202,9 @@ export class WorkspaceStore {
         )
       }
       for (const staged of stagedByKey.values()) {
+        if (companionAssetKey && staged.key === companionAssetKey) {
+          continue
+        }
         const canonical = assetsByKey[staged.key]
         insertRevAsset.run(
           draftRow.artifact_id,
@@ -7118,6 +7227,15 @@ export class WorkspaceStore {
           src.ref.id,
           src.ref.revision,
           src.relation,
+        )
+      }
+      if (companionAnnotationRef) {
+        insertSourceEdge.run(
+          draftRow.artifact_id,
+          nextRevision,
+          companionAnnotationRef.id,
+          companionAnnotationRef.revision,
+          input.companionAnnotation?.relation ?? "derived-from-annotation",
         )
       }
 
@@ -7143,6 +7261,7 @@ export class WorkspaceStore {
         completedAt: committedAt,
       })
 
+      const eventType = input.eventType ?? "draft.stroke.applied"
       const eventRes = this.db
         .prepare(
           `INSERT INTO events (
@@ -7153,7 +7272,7 @@ export class WorkspaceStore {
         .run(
           this.workspaceId,
           projectId,
-          "draft.stroke.applied",
+          eventType,
           operationId,
           draftRow.artifact_id,
           nextRevision,
@@ -7169,7 +7288,7 @@ export class WorkspaceStore {
         sequence: Number(eventRes.lastInsertRowid),
         workspaceId: this.workspaceId,
         projectId,
-        eventType: "draft.stroke.applied",
+        eventType,
         operationId,
         artifactRef: resultingRevision,
         actorId,

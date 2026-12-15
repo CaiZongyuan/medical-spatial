@@ -9,6 +9,8 @@ import {
   type GeometryProbeRuntimeResult,
   SCHEMA_VERSION,
   WORKER_PROTOCOL_VERSION,
+  WorkerAnnotationApplyContourRequestSchema,
+  WorkerAnnotationApplyContourResponseSchema,
   WorkerAnnotationApplyStrokeRequestSchema,
   WorkerAnnotationApplyStrokeResponseSchema,
   WorkerDicomDecodeCtRequestSchema,
@@ -42,6 +44,8 @@ import {
   WorkerSegImportResponseSchema,
   WorkerSegReadMaskRequestSchema,
   WorkerSegReadMaskResponseSchema,
+  WorkerSegmentationApplyPatchRequestSchema,
+  WorkerSegmentationApplyPatchResponseSchema,
   type WorkerSegmentationOverlayPayload,
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
@@ -75,6 +79,11 @@ import type {
   SegReadMaskWorkerAdapter,
   SegReadMaskWorkerRequest,
   SegReadMaskWorkerResult,
+  SegmentOpsApplyContourWorkerRequest,
+  SegmentOpsApplyContourWorkerResult,
+  SegmentOpsApplyPatchWorkerRequest,
+  SegmentOpsApplyPatchWorkerResult,
+  SegmentOpsWorkerAdapter,
 } from "@medical-spatial/core"
 
 export type WorkerHealth = HealthData["worker"]
@@ -259,6 +268,7 @@ export class WorkerManager
     SegReadMaskWorkerAdapter,
     NiftiWorkerAdapter,
     AnnotationWorkerAdapter,
+    SegmentOpsWorkerAdapter,
     ObservationWorkerAdapter
 {
   private readonly persistent: boolean
@@ -1213,6 +1223,52 @@ export class WorkerManager
       operation: "annotation.applyStroke",
       request,
       responseSchema: WorkerAnnotationApplyStrokeResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeAnnotationApplyContour(
+    payload: SegmentOpsApplyContourWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<SegmentOpsApplyContourWorkerResult> {
+    const request = WorkerAnnotationApplyContourRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `ann-contour-${++this.sequence}`,
+      type: "operation",
+      operation: "annotation.applyContour",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "annotation.applyContour",
+      request,
+      responseSchema: WorkerAnnotationApplyContourResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeSegmentationApplyPatch(
+    payload: SegmentOpsApplyPatchWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<SegmentOpsApplyPatchWorkerResult> {
+    const request = WorkerSegmentationApplyPatchRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `seg-patch-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.applyPatch",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.applyPatch",
+      request,
+      responseSchema: WorkerSegmentationApplyPatchResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
       options,
     })

@@ -88,6 +88,10 @@ import {
   type SegReadMaskWorkerAdapter,
   registerBuiltinSegmentationOperations,
 } from "./seg-operations.js"
+import {
+  type SegmentOpsWorkerAdapter,
+  registerBuiltinSegmentOpsOperations,
+} from "./segment-ops-operations.js"
 import type {
   StagedCasFileInput,
   StagedMultiArtifactEntry,
@@ -305,6 +309,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SegReadMaskWorkerAdapter>,
     Partial<NiftiWorkerAdapter>,
     Partial<AnnotationWorkerAdapter>,
+    Partial<SegmentOpsWorkerAdapter>,
     Partial<ObservationWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
@@ -2022,6 +2027,14 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeAnnotationApplyStroke === "function"
         ? (options.workerAdapter as AnnotationWorkerAdapter)
+        : undefined,
+  })
+  registerBuiltinSegmentOpsOperations(registry, {
+    segmentOpsWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeAnnotationApplyContour === "function" &&
+      typeof options.workerAdapter.executeSegmentationApplyPatch === "function"
+        ? (options.workerAdapter as SegmentOpsWorkerAdapter)
         : undefined,
   })
   registerBuiltinObservationOperations(registry, {
