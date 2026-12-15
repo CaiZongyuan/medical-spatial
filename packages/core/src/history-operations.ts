@@ -992,7 +992,7 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown }
+      const rawObj = rawInput as { draftId?: unknown; expectedHead?: unknown }
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -1001,7 +1001,22 @@ export function registerBuiltinHistoryOperations(
       )
       if (draft && getPrincipalAllowedSegments(principal) !== null) {
         const store = resolveStore(workspaceId)
-        const stack = deriveDraftHistoryStack(store, draft)
+        let effectiveHead = draft.head
+        const parsedHead = ArtifactRefSchema.safeParse(rawObj.expectedHead)
+        if (
+          parsedHead.success &&
+          parsedHead.data.id === draft.artifactId &&
+          projectId !== undefined
+        ) {
+          const headRev = store.getRevision(parsedHead.data)
+          if (headRev && headRev.projectId === projectId) {
+            effectiveHead = parsedHead.data
+          }
+        }
+        const stack = deriveDraftHistoryStack(store, {
+          ...draft,
+          head: effectiveHead,
+        })
         const top = stack.undoStack[stack.undoStack.length - 1]
         if (top) {
           const segIds = extractRevisionPatches(top).map((p) => p.segmentId)
@@ -1506,7 +1521,7 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown }
+      const rawObj = rawInput as { draftId?: unknown; expectedHead?: unknown }
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -1515,7 +1530,22 @@ export function registerBuiltinHistoryOperations(
       )
       if (draft && getPrincipalAllowedSegments(principal) !== null) {
         const store = resolveStore(workspaceId)
-        const stack = deriveDraftHistoryStack(store, draft)
+        let effectiveHead = draft.head
+        const parsedHead = ArtifactRefSchema.safeParse(rawObj.expectedHead)
+        if (
+          parsedHead.success &&
+          parsedHead.data.id === draft.artifactId &&
+          projectId !== undefined
+        ) {
+          const headRev = store.getRevision(parsedHead.data)
+          if (headRev && headRev.projectId === projectId) {
+            effectiveHead = parsedHead.data
+          }
+        }
+        const stack = deriveDraftHistoryStack(store, {
+          ...draft,
+          head: effectiveHead,
+        })
         const top = stack.redoStack[stack.redoStack.length - 1]
         if (top) {
           const segIds = extractRevisionPatches(top).map((p) => p.segmentId)
@@ -2003,11 +2033,39 @@ export function registerBuiltinHistoryOperations(
         rawObj.to,
         "Target segmentation",
       )
-      if (Array.isArray(rawObj.segmentIds)) {
-        const segIds = rawObj.segmentIds.filter(
-          (v): v is string => typeof v === "string",
-        )
-        assertPrincipalSegmentsAuthorized(principal, segIds)
+      const explicitSegIds = Array.isArray(rawObj.segmentIds)
+        ? rawObj.segmentIds.filter((v): v is string => typeof v === "string")
+        : []
+      if (explicitSegIds.length > 0) {
+        assertPrincipalSegmentsAuthorized(principal, explicitSegIds)
+      } else if (
+        projectId !== undefined &&
+        getPrincipalAllowedSegments(principal) !== null
+      ) {
+        const store = resolveStore(workspaceId)
+        const allSegIds = new Set<string>()
+        for (const rawRef of [rawObj.from, rawObj.to]) {
+          const parsedRef = ArtifactRefSchema.safeParse(rawRef)
+          if (!parsedRef.success) continue
+          const rev = store.getRevision(parsedRef.data)
+          if (
+            rev &&
+            rev.kind === "segmentation" &&
+            rev.projectId === projectId
+          ) {
+            const loaded = loadPinnedSegmentationForProject(
+              store,
+              projectId,
+              parsedRef.data,
+            )
+            for (const seg of loaded.segPayload.segments) {
+              allSegIds.add(seg.segmentId)
+            }
+          }
+        }
+        if (allSegIds.size > 0) {
+          assertPrincipalSegmentsAuthorized(principal, [...allSegIds])
+        }
       }
     },
     async execute(input, ctx) {
@@ -2122,7 +2180,11 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown; restoreFrom?: unknown }
+      const rawObj = rawInput as {
+        draftId?: unknown
+        expectedHead?: unknown
+        restoreFrom?: unknown
+      }
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -2144,35 +2206,55 @@ export function registerBuiltinHistoryOperations(
         const parsedFrom = ArtifactRefSchema.safeParse(rawObj.restoreFrom)
         if (parsedFrom.success) {
           const store = resolveStore(workspaceId)
-          const headRev = store.getRevision(draft.head)
+          let effectiveHead = draft.head
+          const parsedHead = ArtifactRefSchema.safeParse(rawObj.expectedHead)
+          if (
+            parsedHead.success &&
+            parsedHead.data.id === draft.artifactId
+          ) {
+            const candidateHeadRev = store.getRevision(parsedHead.data)
+            if (candidateHeadRev && candidateHeadRev.projectId === projectId) {
+              effectiveHead = parsedHead.data
+            }
+          }
+          const headRev = store.getRevision(effectiveHead)
           const srcRev = store.getRevision(parsedFrom.data)
           if (
             headRev &&
             srcRev &&
             headRev.kind === "segmentation" &&
             srcRev.kind === "segmentation" &&
+            headRev.projectId === projectId &&
             srcRev.projectId === projectId
           ) {
             const headLoaded = loadPinnedSegmentationForProject(
               store,
               projectId,
-              draft.head,
+              effectiveHead,
             )
             const srcLoaded = loadPinnedSegmentationForProject(
               store,
               projectId,
               parsedFrom.data,
             )
-            const changedSegIds: string[] = []
+            const changedSegIds = new Set<string>()
             for (const hSeg of headLoaded.segPayload.segments) {
               const sSeg = srcLoaded.segPayload.segments.find(
                 (x) => x.segmentId === hSeg.segmentId,
               )
-              if (sSeg && sSeg.logicalMaskSha256 !== hSeg.logicalMaskSha256) {
-                changedSegIds.push(hSeg.segmentId)
+              if (!sSeg || sSeg.logicalMaskSha256 !== hSeg.logicalMaskSha256) {
+                changedSegIds.add(hSeg.segmentId)
               }
             }
-            assertPrincipalSegmentsAuthorized(principal, changedSegIds)
+            for (const sSeg of srcLoaded.segPayload.segments) {
+              const hSeg = headLoaded.segPayload.segments.find(
+                (x) => x.segmentId === sSeg.segmentId,
+              )
+              if (!hSeg) {
+                changedSegIds.add(sSeg.segmentId)
+              }
+            }
+            assertPrincipalSegmentsAuthorized(principal, [...changedSegIds])
           }
         }
       }
@@ -2635,10 +2717,16 @@ export function registerBuiltinHistoryOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
-    assertAuthorized: ({ workspaceId, projectId, rawInput, resolveStore }) => {
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
       if (rawInput === null || typeof rawInput !== "object") return
       const rawObj = rawInput as { draftId?: unknown; targetRevision?: unknown }
-      assertDraftOwnedByProject(
+      const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
         projectId,
@@ -2651,6 +2739,37 @@ export function registerBuiltinHistoryOperations(
         rawObj.targetRevision,
         "Compaction target segmentation",
       )
+      if (
+        draft &&
+        projectId !== undefined &&
+        getPrincipalAllowedSegments(principal) !== null
+      ) {
+        const store = resolveStore(workspaceId)
+        let targetRef = draft.head
+        const parsedTarget = ArtifactRefSchema.safeParse(rawObj.targetRevision)
+        if (
+          parsedTarget.success &&
+          parsedTarget.data.id === draft.artifactId
+        ) {
+          targetRef = parsedTarget.data
+        }
+        const targetRev = store.getRevision(targetRef)
+        if (
+          targetRev &&
+          targetRev.kind === "segmentation" &&
+          targetRev.projectId === projectId
+        ) {
+          const loaded = loadPinnedSegmentationForProject(
+            store,
+            projectId,
+            targetRef,
+          )
+          assertPrincipalSegmentsAuthorized(
+            principal,
+            loaded.segPayload.segments.map((s) => s.segmentId),
+          )
+        }
+      }
     },
     validateBeforeEnqueue: (input, ctx) => {
       const draft = ctx.store.getDraft(input.draftId)
@@ -2958,6 +3077,7 @@ export function registerBuiltinHistoryOperations(
               },
             )
           }
+          let promotedAssetId: string | null = null
           if (
             seg.stagedCheckpointFileName !== null &&
             seg.checkpointFileSha256 !== null &&
@@ -2997,6 +3117,17 @@ export function registerBuiltinHistoryOperations(
                 },
               )
             }
+            const promotedAsset = ctx.store.promoteVerifiedStagedAssetToCas({
+              stagedPath,
+              sha256: seg.checkpointFileSha256,
+              byteLength: seg.checkpointFileByteLength,
+              mediaType: "application/vnd.medical-spatial.mask-checkpoint+bin",
+              bindToRevision: {
+                ref: targetRef,
+                role: `mask-checkpoint.${seg.segmentId}`,
+              },
+            })
+            promotedAssetId = promotedAsset.assetId
           }
 
           return {
@@ -3006,10 +3137,7 @@ export function registerBuiltinHistoryOperations(
             patchesReplayed: seg.patchesReplayed,
             patchBytesReplayed: seg.patchBytesReplayed,
             checkpointByteLength: seg.checkpointFileByteLength,
-            checkpointAssetId:
-              seg.checkpointFileSha256 !== null
-                ? `asset-${seg.checkpointFileSha256}`
-                : null,
+            checkpointAssetId: promotedAssetId,
             logicalMaskSha256: seg.logicalMaskSha256,
             objectDigestSha256: seg.objectDigestSha256,
             sliceDigestsVerified: seg.sliceDigestsVerified,

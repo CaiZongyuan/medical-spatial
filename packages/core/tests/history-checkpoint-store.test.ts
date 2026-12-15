@@ -1822,7 +1822,7 @@ describe("MS-21 Core History, Auditable Undo/Redo, Restore & Checkpoint Compacti
   })
 
   it("enforces D03 auth-first (assertAuthorized BEFORE idempotency lookup) across read-only tokens, cross-project refs, and unauthorized segments", async () => {
-    const { registry, alice, readOnly, segRef, otherSegRef } = setupCore({
+    const { store, registry, alice, readOnly, segRef, otherSegRef } = setupCore({
       checkpointPolicy: { autoTrigger: false },
     })
 
@@ -1874,12 +1874,13 @@ describe("MS-21 Core History, Auditable Undo/Redo, Restore & Checkpoint Compacti
       ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
     }
 
-    // 2. Principal restricted to seg-1-liver ONLY -> rejected BEFORE idempotency lookup when undoing seg-2-tumor!
+    // 2. Principal restricted to seg-1-liver ONLY -> rejected BEFORE idempotency lookup on ALL 5 history operations!
     const liverOnlyAlice = makePrincipal({
       actorId: "researcher-alice",
       allowedSegments: ["seg-1-liver"],
     })
-    // First execute undo with full alice to record idempotency key "reused-undo-key"
+
+    // 2a. draft.undo: commit with full alice (r2 -> r3), then replay exact same idempotencyKey + expectedHead with liverOnlyAlice -> 403 PERMISSION_DENIED (NEVER 200 replayed!)
     const legitUndo = await registry.execute({
       operationId: "draft.undo",
       principal: alice,
@@ -1890,15 +1891,116 @@ describe("MS-21 Core History, Auditable Undo/Redo, Restore & Checkpoint Compacti
     })
     const r3 = (legitUndo.kind === "sync" ? (legitUndo.response.data as DraftUndoOutput).head : r2)
 
-    // Restricted principal reusing same key on draft.redo for seg-2-tumor -> PERMISSION_DENIED (NOT replay/conflict!)
+    await expect(
+      registry.execute({
+        operationId: "draft.undo",
+        principal: liverOnlyAlice,
+        workspaceId: "ws-ms21-core",
+        projectId: "proj-liver",
+        idempotencyKey: "reused-undo-key",
+        input: { draftId, expectedHead: r2 },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "SEGMENT_NOT_AUTHORIZED", segmentId: "seg-2-tumor" },
+    })
+
+    // 2b. draft.redo: commit with full alice (r3 -> r4), then replay exact same idempotencyKey + expectedHead with liverOnlyAlice -> 403 PERMISSION_DENIED!
+    const legitRedo = await registry.execute({
+      operationId: "draft.redo",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "reused-redo-key",
+      input: { draftId, expectedHead: r3 },
+    })
+    const r4 = (legitRedo.kind === "sync" ? (legitRedo.response.data as DraftRedoOutput).head : r3)
+
     await expect(
       registry.execute({
         operationId: "draft.redo",
         principal: liverOnlyAlice,
         workspaceId: "ws-ms21-core",
         projectId: "proj-liver",
-        idempotencyKey: "reused-undo-key",
+        idempotencyKey: "reused-redo-key",
         input: { draftId, expectedHead: r3 },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "SEGMENT_NOT_AUTHORIZED", segmentId: "seg-2-tumor" },
+    })
+
+    // 2c. history.restore: commit with full alice (r4 -> r5 restoring segRef), then replay exact same idempotencyKey + expectedHead with liverOnlyAlice -> 403 PERMISSION_DENIED!
+    const legitRestore = await registry.execute({
+      operationId: "history.restore",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "reused-restore-key",
+      input: { draftId, expectedHead: r4, restoreFrom: segRef },
+    })
+    expect(legitRestore.kind).toBe("sync")
+
+    await expect(
+      registry.execute({
+        operationId: "history.restore",
+        principal: liverOnlyAlice,
+        workspaceId: "ws-ms21-core",
+        projectId: "proj-liver",
+        idempotencyKey: "reused-restore-key",
+        input: { draftId, expectedHead: r4, restoreFrom: segRef },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "SEGMENT_NOT_AUTHORIZED", segmentId: "seg-2-tumor" },
+    })
+
+    // 2d. history.diff: omitting segmentIds MUST reject restricted principal when unauthorized segments exist!
+    await expect(
+      registry.execute({
+        operationId: "history.diff",
+        principal: liverOnlyAlice,
+        workspaceId: "ws-ms21-core",
+        projectId: "proj-liver",
+        input: { from: segRef, to: r2 },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "SEGMENT_NOT_AUTHORIZED", segmentId: "seg-2-tumor" },
+    })
+
+    // Explicit authorized segmentIds ONLY -> allowed!
+    const allowedDiff = await registry.execute({
+      operationId: "history.diff",
+      principal: liverOnlyAlice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      input: { from: segRef, to: r2, segmentIds: ["seg-1-liver"] },
+    })
+    expect(allowedDiff.kind).toBe("sync")
+
+    // 2e. checkpoint.compact: commit with full alice, then replay exact same idempotencyKey with liverOnlyAlice -> 403 PERMISSION_DENIED (NEVER 202 replayed!)
+    const legitCompact = await registry.execute({
+      operationId: "checkpoint.compact",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "reused-compact-key",
+      input: { draftId },
+    })
+    expect(legitCompact.kind).toBe("job")
+    if (legitCompact.kind === "job") {
+      await waitForJobTerminal(store, legitCompact.job.jobId)
+    }
+
+    await expect(
+      registry.execute({
+        operationId: "checkpoint.compact",
+        principal: liverOnlyAlice,
+        workspaceId: "ws-ms21-core",
+        projectId: "proj-liver",
+        idempotencyKey: "reused-compact-key",
+        input: { draftId },
       }),
     ).rejects.toMatchObject({
       code: "PERMISSION_DENIED",
@@ -1952,5 +2054,124 @@ describe("MS-21 Core History, Auditable Undo/Redo, Restore & Checkpoint Compacti
         input: { draftId },
       }),
     ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+  })
+
+  it("5. checkpoint.compact atomically repairs/persists verified D05 checkpoint into CAS & SQLite assets", async () => {
+    const { wsDir, store, registry, alice, segRef } = setupCore({
+      checkpointPolicy: { autoTrigger: false },
+    })
+
+    const created = await registry.execute({
+      operationId: "draft.create",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "cas-create",
+      input: { base: segRef },
+    })
+    const draftId = (created.kind === "sync" ? (created.response.data as { draft: { draftId: string } }).draft.draftId : "")
+
+    // Stroke 1 on seg-2-tumor -> r2
+    const s1 = await registry.execute({
+      operationId: "annotation.applyStroke",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "cas-s1",
+      input: {
+        draftId,
+        expectedHead: segRef,
+        segmentId: "seg-2-tumor",
+        operation: "paint",
+        plane: "axial",
+        sliceIndex: 1,
+        pointsLPS: [[-45, -35, 12]],
+        radiusMm: 0.4,
+      },
+    })
+    const r2 = (s1.kind === "sync" ? (s1.response.data as { head: { id: string; revision: number } }).head : segRef)
+
+    // Stroke 2 on seg-2-tumor at a distinct voxel -> r3 (so r3's full checkpoint SHA-256 is distinct from every XOR patch!)
+    const s2Init = await registry.execute({
+      operationId: "annotation.applyStroke",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "cas-s2-init",
+      input: {
+        draftId,
+        expectedHead: r2,
+        segmentId: "seg-2-tumor",
+        operation: "paint",
+        plane: "axial",
+        sliceIndex: 2,
+        pointsLPS: [[-44, -34, 14]],
+        radiusMm: 0.4,
+      },
+    })
+    const r3 = (s2Init.kind === "sync" ? (s2Init.response.data as { head: { id: string; revision: number } }).head : r2)
+
+    // Corrupt r3's seg-2-tumor CAS file on disk with a 1-byte bit-flip!
+    const r3Rev = store.getRevision(r3)!
+    const tumorSegR3 = (r3Rev.payload as { segments: Array<{ segmentId: string; checkpointAssetId: string }> }).segments.find(
+      (s) => s.segmentId === "seg-2-tumor",
+    )!
+    const origAssetBytes = readFileSync(store.getAssetDiskPath(tumorSegR3.checkpointAssetId)!.diskPath)
+    const r3Sha = tumorSegR3.checkpointAssetId.replace(/^asset-/, "")
+    const r3CasPath = join(wsDir, "assets", "sha256", r3Sha.slice(0, 2), r3Sha.slice(2, 4), r3Sha)
+    const flipped = Buffer.from(origAssetBytes)
+    flipped[0] ^= 0xff
+    writeFileSync(r3CasPath, flipped)
+
+    // Confirm workspace integrity is broken before compaction
+    expect(store.verifyWorkspace().ok).toBe(false)
+
+    // Run checkpoint.compact on r3 -> replays intact r1 + 2 patches -> verifies & atomically repairs/persists CAS + SQLite assets!
+    const compact = await registry.execute({
+      operationId: "checkpoint.compact",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "cas-compact-repair",
+      input: { draftId, targetRevision: r3 },
+    })
+    expect(compact.kind).toBe("job")
+    const compactJob = await waitForJobTerminal(
+      store,
+      compact.kind === "job" ? compact.job.jobId : "",
+    )
+    expect(compactJob.error).toBeNull()
+    expect(compactJob.status).toBe("succeeded")
+    const compactOut = compactJob.result as CheckpointCompactOutput
+    const compactedTumor = compactOut.segments.find((s) => s.segmentId === "seg-2-tumor")!
+    expect(compactedTumor.checkpointAssetId).toBe(tumorSegR3.checkpointAssetId)
+
+    // (a) Workspace integrity is 100% repaired!
+    expect(store.verifyWorkspace().ok).toBe(true)
+
+    // (b) Asset bytes in CAS match exact verified checkpoint bytes & project ownership is bound!
+    const repairedBytes = readFileSync(store.getAssetDiskPath(compactedTumor.checkpointAssetId!)!.diskPath)
+    expect(repairedBytes.equals(origAssetBytes)).toBe(true)
+    expect(store.getAssetProjectIds(compactedTumor.checkpointAssetId!)).toContain("proj-liver")
+
+    // (c) Subsequent stroke on draft.head (r3 -> r4) succeeds cleanly!
+    const s3 = await registry.execute({
+      operationId: "annotation.applyStroke",
+      principal: alice,
+      workspaceId: "ws-ms21-core",
+      projectId: "proj-liver",
+      idempotencyKey: "cas-s3-after-repair",
+      input: {
+        draftId,
+        expectedHead: r3,
+        segmentId: "seg-2-tumor",
+        operation: "paint",
+        plane: "axial",
+        sliceIndex: 3,
+        pointsLPS: [[-43, -33, 16]],
+        radiusMm: 0.4,
+      },
+    })
+    expect(s3.kind).toBe("sync")
   })
 })

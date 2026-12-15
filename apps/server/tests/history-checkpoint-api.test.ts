@@ -24,6 +24,7 @@ import {
   type Vec3,
   containsLocalFilesystemPath,
 } from "@medical-spatial/contracts"
+import { WorkspaceStore } from "@medical-spatial/core"
 import {
   createClient,
   isAsyncOperationResponse,
@@ -658,9 +659,33 @@ describe("MS-21 End-to-End Auditable Undo/Redo, Diff/Restore, Background Compact
       expect(recoveredUndo.recoveryDiagnostics[0].fallbackAnchorRevision).toBe(9)
       expect(hasLeakedPath(recoveredUndo)).toBe(false)
 
-      // Restore r10 CAS bytes so workspace store integrity is clean for restart & compaction
-      writeFileSync(r10DiskPath, r10OrigBytes)
+      // Repair corrupted r10 CAS file exclusively through checkpoint.compact (NO manual file restore!)
       faultMode = "none"
+      const repairCompact = await aliceProj.drafts.compactCheckpoint({
+        draftId,
+        targetRevision: stroke5.head,
+        idempotencyKey: "ms21-compact-repair-r10",
+      })
+      expect(repairCompact.status).toBe("succeeded")
+      expect(repairCompact.output.compactedRevision).toEqual(stroke5.head)
+      const repairedR10Seg = repairCompact.output.segments.find(
+        (s) => s.segmentId === "seg-2-tumor-1",
+      )!
+      expect(repairedR10Seg.checkpointAssetId).toBe(r10TumorAssetId)
+
+      // Verify GET /v1/assets/<checkpointAssetId> returns the exact repaired verified D05 checkpoint bytes!
+      const assetHttpRes = await fetch(
+        `${first.baseUrl}/v1/assets/${encodeURIComponent(repairedR10Seg.checkpointAssetId!)}?workspaceId=ws-ms21-e2e`,
+        {
+          headers: {
+            Authorization: `Bearer ${first.readonlyToken}`,
+            "X-MS-Protocol-Version": "1",
+          },
+        },
+      )
+      expect(assetHttpRes.status).toBe(200)
+      const fetchedR10Bytes = Buffer.from(await assetHttpRes.arrayBuffer())
+      expect(fetchedR10Bytes.equals(r10OrigBytes)).toBe(true)
 
       // Explicit CLI checkpoint compaction on r11
       const cliCkpt = await runCli(
@@ -681,9 +706,42 @@ describe("MS-21 End-to-End Auditable Undo/Redo, Diff/Restore, Background Compact
       expect(cliCkptBody.data.compactedRevision).toEqual({ id: segBase.id, revision: 11 })
       expect(hasLeakedPath(cliCkptBody)).toBe(false)
 
-      // --- 12. STOP CORE SERVICE, WIPE DERIVED CACHE, RESTART & RE-VERIFY ---
+      // Subsequent stroke on r11 succeeds cleanly after compaction & CAS repair!
+      const strokeAfterRepair = await aliceProj.drafts.applyStroke({
+        draftId,
+        expectedHead: recoveredUndo.head,
+        segmentId: "seg-2-tumor-1",
+        operation: "paint",
+        plane: "axial",
+        sliceIndex: 7,
+        pointsLPS: [voxelToLps(grid.voxelToWorld, 34, 24, 7)],
+        radiusMm: 1.5,
+        idempotencyKey: "ms21-stroke-after-repair-r12",
+      })
+      expect(strokeAfterRepair.head).toEqual({ id: segBase.id, revision: 12 })
+
+      // Undo r12 -> r13 so final head matches r9 / r11 logical digest cleanly
+      const undoAfterRepair = await aliceProj.drafts.undo({
+        draftId,
+        expectedHead: strokeAfterRepair.head,
+        idempotencyKey: "ms21-undo-after-repair-r13",
+      })
+      expect(undoAfterRepair.head).toEqual({ id: segBase.id, revision: 13 })
+
+      // --- 12. STOP CORE SERVICE, VERIFY CAS INTEGRITY, WIPE DERIVED CACHE, RESTART & RE-VERIFY ---
       await first.svc.stop()
       runningServices.pop()
+
+      const verifyStore = WorkspaceStore.open({
+        workspaceDir: wsDir,
+        workspaceId: "ws-ms21-e2e",
+      })
+      try {
+        expect(verifyStore.verifyWorkspace().ok).toBe(true)
+      } finally {
+        verifyStore.close()
+      }
+
       rmSync(join(wsDir, "cache", "derived"), { recursive: true, force: true })
 
       const restarted = await startHistoryService({
@@ -708,7 +766,7 @@ describe("MS-21 End-to-End Auditable Undo/Redo, Diff/Restore, Background Compact
       const inspectAfter = DraftInspectOutputSchema.parse(
         JSON.parse(cliInspectRestarted.stdout).data,
       )
-      expect(inspectAfter.draft.head).toEqual({ id: segBase.id, revision: 11 })
+      expect(inspectAfter.draft.head).toEqual({ id: segBase.id, revision: 13 })
       expect(hasLeakedPath(inspectAfter)).toBe(false)
 
       // Verify historical revisions r1, r2, r3, r8 (with restoredFrom!), r11 all remain readable with 100% identical digests!

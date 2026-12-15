@@ -7898,6 +7898,165 @@ export class WorkspaceStore {
     return null
   }
 
+  promoteVerifiedStagedAssetToCas(input: {
+    readonly stagedPath: string
+    readonly sha256: string
+    readonly byteLength: number
+    readonly mediaType: string
+    readonly bindToRevision?: {
+      readonly ref: ArtifactRef
+      readonly role: string
+    }
+  }): AssetRef {
+    this.assertOpen()
+    if (!existsSync(input.stagedPath)) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Staged asset file is missing prior to CAS promotion.",
+        { details: { expectedSha256: input.sha256 } },
+      )
+    }
+    const stagedBytes = readFileSync(input.stagedPath)
+    const stagedSha = sha256Bytes(stagedBytes)
+    if (
+      stagedBytes.byteLength !== input.byteLength ||
+      stagedSha !== input.sha256
+    ) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Staged asset failed SHA-256 verification prior to CAS promotion.",
+        {
+          details: {
+            expectedSha256: input.sha256,
+            actualSha256: stagedSha,
+            expectedByteLength: input.byteLength,
+            actualByteLength: stagedBytes.byteLength,
+          },
+        },
+      )
+    }
+
+    const targetAssetPath = assetDiskPath(this.paths.rootDir, input.sha256)
+    const targetParentDir = resolveContainedPath(
+      this.paths.rootDir,
+      "assets",
+      "sha256",
+      input.sha256.slice(0, 2),
+      input.sha256.slice(2, 4),
+    )
+    mkdirSync(targetParentDir, { recursive: true })
+
+    let needsWrite = true
+    if (existsSync(targetAssetPath)) {
+      try {
+        const existingBytes = readFileSync(targetAssetPath)
+        if (
+          existingBytes.byteLength === input.byteLength &&
+          sha256Bytes(existingBytes) === input.sha256
+        ) {
+          needsWrite = false
+        }
+      } catch {
+        needsWrite = true
+      }
+    }
+
+    if (needsWrite) {
+      const tmpPath = join(
+        targetParentDir,
+        `${input.sha256}.promote-${randomUUID().replaceAll("-", "").slice(0, 12)}.tmp`,
+      )
+      try {
+        const fd = openSync(tmpPath, "w")
+        try {
+          writeSync(fd, stagedBytes)
+          fsyncSync(fd)
+        } finally {
+          closeSync(fd)
+        }
+        renameSync(tmpPath, targetAssetPath)
+      } catch (err) {
+        try {
+          if (existsSync(tmpPath)) {
+            unlinkSync(tmpPath)
+          }
+        } catch {
+          // ignore cleanup failure
+        }
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Failed to atomically promote verified staged asset into CAS.",
+          { cause: err },
+        )
+      }
+    }
+
+    const nowIso = this.nowFn()
+    const candidateAssetId = `asset-${input.sha256}`
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at, verified_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET verified_at = excluded.verified_at`,
+        )
+        .run(
+          candidateAssetId,
+          input.sha256,
+          input.mediaType,
+          input.byteLength,
+          nowIso,
+          nowIso,
+        )
+      const row = this.db
+        .prepare(
+          "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE sha256 = ?",
+        )
+        .get(input.sha256) as {
+        asset_id: string
+        sha256: string
+        media_type: string
+        byte_length: number
+      }
+      if (input.bindToRevision) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO revision_assets (artifact_id, revision, role, asset_id, media_type)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.bindToRevision.ref.id,
+            input.bindToRevision.ref.revision,
+            input.bindToRevision.role,
+            row.asset_id,
+            input.mediaType,
+          )
+      }
+      this.db.exec("COMMIT;")
+      return AssetRefSchema.parse({
+        assetId: row.asset_id,
+        sha256: row.sha256,
+        mediaType: row.media_type,
+        byteLength: row.byte_length,
+      })
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to register promoted CAS asset in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
   recordWorkspaceEvent(params: {
     readonly projectId: string | null
     readonly eventType: string
