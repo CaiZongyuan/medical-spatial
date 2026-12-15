@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "@hono/cli": "1.0.1",
+    "@medical-spatial/sdk": "workspace:*",
     "tsx": "4.23.16"
   }
 }

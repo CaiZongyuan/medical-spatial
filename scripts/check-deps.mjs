@@ -8,8 +8,6 @@ const SKIP_DIRS = new Set(["node_modules", "dist", ".venv", ".git", "coverage"])
 
 const CORE_NODE_PACKAGES = new Set([
   "@medical-spatial/server",
-  "@medical-spatial/sdk",
-  "@medical-spatial/cli",
 ])
 
 const FORBIDDEN_RULES = {
@@ -61,6 +59,32 @@ const FORBIDDEN_RULES = {
     /^shadcn(\/|$)/,
     /^better-sqlite3$/,
   ],
+  sdk: [
+    /^@medical-spatial\/(?!contracts$)/,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^react(\/|$)/,
+    /^react-dom(\/|$)/,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^node:/,
+    /^better-sqlite3$/,
+  ],
+  cli: [
+    /^@medical-spatial\/(?!(?:contracts|sdk)$)/,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^react(\/|$)/,
+    /^react-dom(\/|$)/,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^node:sqlite$/,
+    /^better-sqlite3$/,
+  ],
   coreNode: [
     /^react(\/|$)/,
     /^react-dom(\/|$)/,
@@ -99,6 +123,8 @@ function getForbiddenPatterns(pkgName) {
   if (pkgName === "@medical-spatial/spatial") return FORBIDDEN_RULES.spatial
   if (pkgName === "@medical-spatial/imaging") return FORBIDDEN_RULES.imaging
   if (pkgName === "@medical-spatial/core") return FORBIDDEN_RULES.core
+  if (pkgName === "@medical-spatial/sdk") return FORBIDDEN_RULES.sdk
+  if (pkgName === "@medical-spatial/cli") return FORBIDDEN_RULES.cli
   if (CORE_NODE_PACKAGES.has(pkgName)) return FORBIDDEN_RULES.coreNode
   if (pkgName === "@medical-spatial/host-example") return FORBIDDEN_RULES.hostExample
   if (pkgName === "@medical-spatial/studio") return FORBIDDEN_RULES.studio

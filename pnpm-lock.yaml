@@ -42,6 +42,9 @@ importers:
       '@hono/cli':
         specifier: 1.0.1
         version: 1.0.1(@types/node@24.19.5)
+      '@medical-spatial/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
       tsx:
         specifier: 4.23.16
         version: 4.23.16
@@ -153,6 +156,15 @@ importers:
         specifier: ^8
         version: 8.4.3(@types/node@24.19.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)
 
+  packages/cli:
+    dependencies:
+      '@medical-spatial/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@medical-spatial/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+
   packages/contracts:
     dependencies:
       zod:
@@ -183,6 +195,12 @@ importers:
       happy-dom:
         specifier: 20.11.4
         version: 20.11.4
+
+  packages/sdk:
+    dependencies:
+      '@medical-spatial/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
   packages/spatial:
     dependencies:

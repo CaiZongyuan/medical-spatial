@@ -1,6 +1,7 @@
 export * from "./canonical.js"
 export * from "./errors.js"
 export * from "./migrations.js"
+export * from "./operation-registry.js"
 export * from "./paths.js"
 export * from "./service-lock.js"
 export * from "./store.js"

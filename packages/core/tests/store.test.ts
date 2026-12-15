@@ -115,7 +115,7 @@ describe("@medical-spatial/core WorkspaceStore", () => {
       expect(info.sqlite.synchronousMode).toBe("FULL")
       expect(info.sqlite.busyTimeoutMs).toBe(5000)
       expect(info.sqlite.schemaUserVersion).toBe(CURRENT_STORE_SCHEMA_VERSION)
-      expect(info.appliedMigrations.map((m) => m.version)).toEqual([1, 2])
+      expect(info.appliedMigrations.map((m) => m.version)).toEqual([1, 2, 3])
       expect(containsLocalFilesystemPath(JSON.stringify(info))).toBe(false)
 
       // Verify recorded policy in workspace_meta directly
@@ -186,8 +186,8 @@ describe("@medical-spatial/core WorkspaceStore", () => {
     try {
       const info = v2Store.getWorkspaceInfo()
       expect(info.workspaceId).toBe("ws-v1-legacy")
-      expect(info.sqlite.schemaUserVersion).toBe(2)
-      expect(info.appliedMigrations.map((m) => m.version)).toEqual([1, 2])
+      expect(info.sqlite.schemaUserVersion).toBe(CURRENT_STORE_SCHEMA_VERSION)
+      expect(info.appliedMigrations.map((m) => m.version)).toEqual([1, 2, 3])
 
       const rev = v2Store.getRevision({ id: "vol-legacy", revision: 1 })
       expect(rev).not.toBeNull()

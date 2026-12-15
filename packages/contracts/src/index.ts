@@ -52,9 +52,29 @@ import {
   ServiceModeSchema,
   ServiceRecoverySummarySchema,
 } from "./service.js"
+import {
+  AsyncOperationResponseSchema,
+  JobProgressSchema,
+  JobRecordSchema,
+  OperationDescriptorSchema,
+  OperationEffectSchema,
+  OperationExecuteRequestSchema,
+  OperationModeSchema,
+  ProbeAsyncComputeInputSchema,
+  ProbeAsyncComputeOutputSchema,
+  ProbeSyncReadInputSchema,
+  ProbeSyncReadOutputSchema,
+  SseEventEnvelopeSchema,
+  SseResyncSnapshotSchema,
+  SyncOperationResponseSchema,
+  WorkerProbeComputeDataSchema,
+  WorkerProbeComputeResponseSchema,
+  WorkerProgressMessageSchema,
+} from "./operations.js"
 
 export * from "./dicom-decode.js"
 export * from "./mask-checkpoint.js"
+export * from "./operations.js"
 export * from "./paths.js"
 export * from "./service.js"
 export * from "./spatial.js"
@@ -258,6 +278,23 @@ export interface ContractJsonSchemas {
     AuthPrincipal: Record<string, unknown>
     HostLease: Record<string, unknown>
     ServiceRecoverySummary: Record<string, unknown>
+    OperationMode: Record<string, unknown>
+    OperationEffect: Record<string, unknown>
+    OperationDescriptor: Record<string, unknown>
+    OperationExecuteRequest: Record<string, unknown>
+    SyncOperationResponse: Record<string, unknown>
+    AsyncOperationResponse: Record<string, unknown>
+    JobProgress: Record<string, unknown>
+    JobRecord: Record<string, unknown>
+    SseEventEnvelope: Record<string, unknown>
+    SseResyncSnapshot: Record<string, unknown>
+    ProbeSyncReadInput: Record<string, unknown>
+    ProbeSyncReadOutput: Record<string, unknown>
+    ProbeAsyncComputeInput: Record<string, unknown>
+    ProbeAsyncComputeOutput: Record<string, unknown>
+    WorkerProgressMessage: Record<string, unknown>
+    WorkerProbeComputeData: Record<string, unknown>
+    WorkerProbeComputeResponse: Record<string, unknown>
   }
 }
 
@@ -399,6 +436,60 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       HostLease: z.toJSONSchema(HostLeaseSchema) as Record<string, unknown>,
       ServiceRecoverySummary: z.toJSONSchema(
         ServiceRecoverySummarySchema,
+      ) as Record<string, unknown>,
+      OperationMode: z.toJSONSchema(OperationModeSchema) as Record<
+        string,
+        unknown
+      >,
+      OperationEffect: z.toJSONSchema(OperationEffectSchema) as Record<
+        string,
+        unknown
+      >,
+      OperationDescriptor: z.toJSONSchema(OperationDescriptorSchema) as Record<
+        string,
+        unknown
+      >,
+      OperationExecuteRequest: z.toJSONSchema(
+        OperationExecuteRequestSchema,
+      ) as Record<string, unknown>,
+      SyncOperationResponse: z.toJSONSchema(
+        SyncOperationResponseSchema,
+      ) as Record<string, unknown>,
+      AsyncOperationResponse: z.toJSONSchema(
+        AsyncOperationResponseSchema,
+      ) as Record<string, unknown>,
+      JobProgress: z.toJSONSchema(JobProgressSchema) as Record<string, unknown>,
+      JobRecord: z.toJSONSchema(JobRecordSchema) as Record<string, unknown>,
+      SseEventEnvelope: z.toJSONSchema(SseEventEnvelopeSchema) as Record<
+        string,
+        unknown
+      >,
+      SseResyncSnapshot: z.toJSONSchema(SseResyncSnapshotSchema) as Record<
+        string,
+        unknown
+      >,
+      ProbeSyncReadInput: z.toJSONSchema(ProbeSyncReadInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProbeSyncReadOutput: z.toJSONSchema(ProbeSyncReadOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProbeAsyncComputeInput: z.toJSONSchema(
+        ProbeAsyncComputeInputSchema,
+      ) as Record<string, unknown>,
+      ProbeAsyncComputeOutput: z.toJSONSchema(
+        ProbeAsyncComputeOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerProgressMessage: z.toJSONSchema(
+        WorkerProgressMessageSchema,
+      ) as Record<string, unknown>,
+      WorkerProbeComputeData: z.toJSONSchema(
+        WorkerProbeComputeDataSchema,
+      ) as Record<string, unknown>,
+      WorkerProbeComputeResponse: z.toJSONSchema(
+        WorkerProbeComputeResponseSchema,
       ) as Record<string, unknown>,
     },
   }

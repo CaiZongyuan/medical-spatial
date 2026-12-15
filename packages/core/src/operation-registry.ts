@@ -1,0 +1,1182 @@
+import { mkdirSync } from "node:fs"
+import {
+  type ApiError,
+  type ArtifactKind,
+  type ArtifactRef,
+  type AssetRef,
+  type AsyncOperationResponse,
+  AsyncOperationResponseSchema,
+  type AuthPrincipal,
+  type JobRecord,
+  type OperationDescriptor,
+  OperationDescriptorSchema,
+  type OperationEffect,
+  type OperationMode,
+  type OperationReceipt,
+  type ProbeAsyncComputeInput,
+  ProbeAsyncComputeInputSchema,
+  type ProbeAsyncComputeOutput,
+  ProbeAsyncComputeOutputSchema,
+  type ProbeSyncReadInput,
+  ProbeSyncReadInputSchema,
+  type ProbeSyncReadOutput,
+  ProbeSyncReadOutputSchema,
+  type RevisionRecord,
+  type RuntimeOperationSchema,
+  SCHEMA_VERSION,
+  SERVICE_PERMISSIONS,
+  type ServicePermission,
+  type SyncOperationResponse,
+  SyncOperationResponseSchema,
+  type WorkerProbeComputeData,
+  type WorkerProgressMessage,
+  operationSchemaToJsonSchema,
+  sanitizePublicMessage,
+} from "@medical-spatial/contracts"
+import { sha256CanonicalJson } from "./canonical.js"
+import { CoreStoreError } from "./errors.js"
+import { stagingDirPath } from "./paths.js"
+import type { WorkspaceStore } from "./store.js"
+
+export interface OperationExecutionContext {
+  readonly workspaceId: string
+  readonly projectId: string | null
+  readonly principal: AuthPrincipal
+  readonly store: WorkspaceStore
+  readonly jobId: string | null
+  readonly stagingOpId: string | null
+  readonly stagingDir: string | null
+  readonly signal: AbortSignal
+  readonly reportProgress: (progress: {
+    percent: number
+    phase: string
+    message?: string
+  }) => void
+  readonly isCancellationRequested: () => boolean
+}
+
+export interface StagedArtifactCommitSpec<TOutput extends Record<string, unknown>> {
+  readonly kind: "staged-artifact"
+  readonly stagedFileName: string
+  readonly expectedSha256: string
+  readonly expectedByteLength: number
+  readonly artifactId?: string
+  readonly artifactKind: ArtifactKind
+  readonly artifactName: string
+  readonly mediaType: string
+  readonly assetRole?: string
+  readonly payload: Record<string, unknown>
+  readonly buildOutput: (published: {
+    artifactRef: ArtifactRef
+    asset: AssetRef
+    revision: RevisionRecord
+  }) => TOutput
+}
+
+export interface OperationDefinition<
+  TInput = unknown,
+  TOutput = unknown,
+> {
+  readonly id: string
+  readonly version: string
+  readonly description: string
+  readonly inputSchema: RuntimeOperationSchema<TInput>
+  readonly outputSchema: RuntimeOperationSchema<TOutput>
+  readonly mode: OperationMode
+  readonly effect: OperationEffect
+  readonly permissions: readonly ServicePermission[]
+  readonly idempotencyRequired: boolean
+  readonly projectScoped?: boolean
+  readonly resolveTargetArtifactId?: (input: TInput) => string | undefined
+  execute(
+    input: TInput,
+    ctx: OperationExecutionContext,
+  ): Promise<
+    TOutput | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
+  >
+}
+
+export interface OperationParameterHelp {
+  readonly name: string
+  readonly type: string
+  readonly required: boolean
+  readonly description?: string
+  readonly defaultValue?: unknown
+}
+
+export interface OperationStructuredHelp {
+  readonly id: string
+  readonly version: string
+  readonly description: string
+  readonly mode: OperationMode
+  readonly effect: OperationEffect
+  readonly permissions: readonly ServicePermission[]
+  readonly idempotencyRequired: boolean
+  readonly parameters: readonly OperationParameterHelp[]
+}
+
+export interface ExecuteOperationInput {
+  readonly operationId: string
+  readonly principal: AuthPrincipal
+  readonly workspaceId: string
+  readonly projectId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly input: unknown
+  readonly assertPublishAuthorized?: () => void
+}
+
+export type ExecuteOperationResult =
+  | {
+      readonly kind: "sync"
+      readonly httpStatus: 200
+      readonly response: SyncOperationResponse
+    }
+  | {
+      readonly kind: "job"
+      readonly httpStatus: 202
+      readonly response: AsyncOperationResponse
+      readonly job: JobRecord
+    }
+
+export interface ProbeComputeWorkerRequest {
+  readonly seed: string
+  readonly byteCount: number
+  readonly delayMs: number
+  readonly simulateFailure: boolean
+  readonly outputDir: string
+  readonly allowedRoot: string
+}
+
+export type ProbeComputeWorkerResult =
+  | { readonly ok: true; readonly data: WorkerProbeComputeData }
+  | { readonly ok: false; readonly error: ApiError }
+
+export interface ProbeComputeWorkerAdapter {
+  executeProbeCompute(
+    request: ProbeComputeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ProbeComputeWorkerResult>
+}
+
+export interface OperationRegistryOptions {
+  readonly resolveStore: (workspaceId: string) => WorkspaceStore
+  readonly listWorkspaceIds?: () => string[]
+  readonly onInFlightJobsChange?: (count: number) => void
+  readonly now?: () => string
+}
+
+function isWorkspaceAllowedForPrincipal(
+  principal: AuthPrincipal,
+  workspaceId: string,
+): boolean {
+  return principal.allowedWorkspaces.includes(workspaceId)
+}
+
+function isProjectAllowedForPrincipal(
+  principal: AuthPrincipal,
+  workspaceId: string,
+  projectId: string,
+): boolean {
+  if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
+    return false
+  }
+  return (
+    principal.allowedProjects.includes(`${workspaceId}:${projectId}`) ||
+    principal.allowedProjects.includes(projectId)
+  )
+}
+
+function hasPrincipalPermission(
+  principal: AuthPrincipal,
+  permission: string,
+): boolean {
+  return principal.permissions.includes(permission)
+}
+
+function isStagedArtifactCommitSpec(
+  value: unknown,
+): value is StagedArtifactCommitSpec<Record<string, unknown>> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "staged-artifact"
+  )
+}
+
+export function deriveStructuredHelpFromDescriptor(
+  descriptor: OperationDescriptor,
+): OperationStructuredHelp {
+  const schema = descriptor.inputJsonSchema as {
+    properties?: Record<
+      string,
+      {
+        type?: string | string[]
+        description?: string
+        default?: unknown
+      }
+    >
+    required?: string[]
+  }
+  const requiredSet = new Set(schema.required ?? [])
+  const parameters: OperationParameterHelp[] = []
+  for (const [name, prop] of Object.entries(schema.properties ?? {})) {
+    const typeLabel = Array.isArray(prop.type)
+      ? prop.type.join(" | ")
+      : prop.type ?? "unknown"
+    parameters.push({
+      name,
+      type: typeLabel,
+      required: requiredSet.has(name),
+      ...(prop.description ? { description: prop.description } : {}),
+      ...(prop.default !== undefined ? { defaultValue: prop.default } : {}),
+    })
+  }
+  return {
+    id: descriptor.id,
+    version: descriptor.version,
+    description: descriptor.description,
+    mode: descriptor.mode,
+    effect: descriptor.effect,
+    permissions: descriptor.permissions,
+    idempotencyRequired: descriptor.idempotencyRequired,
+    parameters,
+  }
+}
+
+interface SyncIdempotencyEntry {
+  readonly inputHash: string
+  readonly response: SyncOperationResponse
+}
+
+export class OperationRegistry {
+  private readonly definitions = new Map<
+    string,
+    OperationDefinition<unknown, unknown>
+  >()
+  private readonly descriptorCache = new Map<string, OperationDescriptor>()
+  private readonly resolveStore: (workspaceId: string) => WorkspaceStore
+  private readonly listWorkspaceIds?: () => string[]
+  private readonly onInFlightJobsChange?: (count: number) => void
+  private readonly nowFn: () => string
+
+  private readonly syncInFlightByKey = new Map<string, Promise<unknown>>()
+  private readonly syncMemoryReceipts = new Map<string, SyncIdempotencyEntry>()
+  private readonly activeJobControllers = new Map<string, AbortController>()
+  private readonly activeJobPromises = new Map<string, Promise<void>>()
+  private closed = false
+
+  constructor(options: OperationRegistryOptions) {
+    this.resolveStore = options.resolveStore
+    this.listWorkspaceIds = options.listWorkspaceIds
+    this.onInFlightJobsChange = options.onInFlightJobsChange
+    this.nowFn = options.now ?? (() => new Date().toISOString())
+  }
+
+  register<TInput, TOutput>(
+    definition: OperationDefinition<TInput, TOutput>,
+  ): this {
+    if (this.definitions.has(definition.id)) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Operation "${definition.id}" is already registered.`,
+        { details: { operationId: definition.id } },
+      )
+    }
+
+    const descriptor = OperationDescriptorSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: definition.id,
+      version: definition.version,
+      description: definition.description,
+      mode: definition.mode,
+      effect: definition.effect,
+      permissions: [...definition.permissions],
+      idempotencyRequired: definition.idempotencyRequired,
+      inputJsonSchema: operationSchemaToJsonSchema(definition.inputSchema, {
+        io: "input",
+      }),
+      outputJsonSchema: operationSchemaToJsonSchema(definition.outputSchema, {
+        io: "output",
+      }),
+    })
+
+    this.definitions.set(
+      definition.id,
+      definition as OperationDefinition<unknown, unknown>,
+    )
+    this.descriptorCache.set(definition.id, descriptor)
+    return this
+  }
+
+  listDescriptors(): OperationDescriptor[] {
+    return [...this.descriptorCache.values()].sort((a, b) =>
+      a.id.localeCompare(b.id),
+    )
+  }
+
+  getDescriptor(operationId: string): OperationDescriptor | null {
+    return this.descriptorCache.get(operationId) ?? null
+  }
+
+  describeHelp(operationId: string): OperationStructuredHelp | null {
+    const descriptor = this.getDescriptor(operationId)
+    return descriptor ? deriveStructuredHelpFromDescriptor(descriptor) : null
+  }
+
+  getActiveJobCount(): number {
+    return this.activeJobPromises.size
+  }
+
+  private assertAuthorizedForOperation(
+    definition: OperationDefinition<unknown, unknown>,
+    principal: AuthPrincipal,
+    workspaceId: string,
+    projectId: string | undefined,
+  ): void {
+    // D03 Step 1: Re-verify current principal workspace, project & permissions FIRST!
+    if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" is not authorized for workspace "${workspaceId}".`,
+        { details: { workspaceId, operationId: definition.id } },
+      )
+    }
+
+    for (const perm of definition.permissions) {
+      if (!hasPrincipalPermission(principal, perm)) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" lacks required permission "${perm}" for operation "${definition.id}".`,
+          {
+            details: {
+              workspaceId,
+              operationId: definition.id,
+              requiredPermission: perm,
+            },
+          },
+        )
+      }
+    }
+
+    if (projectId !== undefined) {
+      if (!isProjectAllowedForPrincipal(principal, workspaceId, projectId)) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for project "${projectId}" in workspace "${workspaceId}".`,
+          { details: { workspaceId, projectId, operationId: definition.id } },
+        )
+      }
+    }
+  }
+
+  async execute(req: ExecuteOperationInput): Promise<ExecuteOperationResult> {
+    if (this.closed) {
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "OperationRegistry is shutting down.",
+        { retryable: true },
+      )
+    }
+
+    const definition = this.definitions.get(req.operationId)
+    if (!definition) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Operation "${req.operationId}" is not registered.`,
+        {
+          details: { operationId: req.operationId },
+          suggestions: ["Query GET /v1/operations to discover registered operations."],
+        },
+      )
+    }
+
+    // D03 Step 1: Verify principal permissions & workspace/project scope BEFORE any idempotency replay!
+    this.assertAuthorizedForOperation(
+      definition,
+      req.principal,
+      req.workspaceId,
+      req.projectId,
+    )
+
+    if (definition.projectScoped && !req.projectId) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Operation "${definition.id}" requires a projectId.`,
+        {
+          details: { operationId: definition.id, field: "projectId" },
+          suggestions: [
+            `Provide projectId in the request body (or --project <projectId> in CLI) for "${definition.id}".`,
+          ],
+        },
+      )
+    }
+
+    const idempotencyKey = req.idempotencyKey?.trim() || undefined
+    if (definition.idempotencyRequired && !idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Operation "${definition.id}" requires a non-empty idempotencyKey.`,
+        {
+          details: { operationId: definition.id, field: "idempotencyKey" },
+          suggestions: [
+            "Pass idempotencyKey in the JSON body or Idempotency-Key HTTP header.",
+          ],
+        },
+      )
+    }
+
+    // Validate input against single-source runtime Zod schema
+    const parsedInput = definition.inputSchema.safeParse(req.input)
+    if (!parsedInput.success) {
+      const firstIssue = parsedInput.error.issues[0]
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        sanitizePublicMessage(
+          firstIssue?.message ?? `Input failed schema validation for "${definition.id}".`,
+          `Input failed schema validation for "${definition.id}".`,
+        ),
+        {
+          details: {
+            operationId: definition.id,
+            issues: parsedInput.error.issues.map((issue) => ({
+              path: issue.path.map(String),
+              message: sanitizePublicMessage(issue.message, "Invalid input field."),
+            })),
+          },
+          suggestions: [
+            `Inspect GET /v1/operations/${definition.id} for required input schema fields.`,
+          ],
+        },
+      )
+    }
+
+    const store = this.resolveStore(req.workspaceId)
+    const inputHash = sha256CanonicalJson({
+      operationId: definition.id,
+      operationVersion: definition.version,
+      workspaceId: req.workspaceId,
+      projectId: req.projectId ?? null,
+      input: parsedInput.data,
+    })
+
+    if (definition.mode === "sync") {
+      return this.executeSyncOperation({
+        definition,
+        store,
+        req,
+        validatedInput: parsedInput.data,
+        idempotencyKey,
+        inputHash,
+      })
+    }
+
+    return this.executeAsyncOperation({
+      definition,
+      store,
+      req,
+      validatedInput: parsedInput.data,
+      idempotencyKey,
+      inputHash,
+    })
+  }
+
+  private async executeSyncOperation(params: {
+    definition: OperationDefinition<unknown, unknown>
+    store: WorkspaceStore
+    req: ExecuteOperationInput
+    validatedInput: unknown
+    idempotencyKey?: string
+    inputHash: string
+  }): Promise<ExecuteOperationResult> {
+    const { definition, store, req, validatedInput, idempotencyKey, inputHash } =
+      params
+
+    const dedupKey = idempotencyKey
+      ? `${req.workspaceId}\0${req.projectId ?? ""}\0${req.principal.actorId}\0${definition.id}\0${idempotencyKey}`
+      : null
+
+    const runBody = async (): Promise<ExecuteOperationResult> => {
+      // D03 Step 2: Check existing receipt BEFORE checking expectedLatestRevision
+      if (idempotencyKey) {
+        if (req.projectId) {
+          const existing = store.findOperationReceipt({
+            projectId: req.projectId,
+            actorId: req.principal.actorId,
+            operationName: definition.id,
+            idempotencyKey,
+          })
+          if (existing) {
+            if (existing.inputHash !== inputHash) {
+              throw new CoreStoreError(
+                "IDEMPOTENCY_CONFLICT",
+                `Idempotency key "${idempotencyKey}" for operation "${definition.id}" was already used with different input parameters.`,
+                {
+                  details: {
+                    operationId: definition.id,
+                    idempotencyKey,
+                    existingOperationId: existing.operationId,
+                  },
+                },
+              )
+            }
+            const response = SyncOperationResponseSchema.parse({
+              ok: true,
+              operationId: definition.id,
+              operationVersion: definition.version,
+              data: existing.result,
+              receipt: { ...existing, replayed: true },
+              replayed: true,
+            })
+            return { kind: "sync", httpStatus: 200, response }
+          }
+        } else if (dedupKey) {
+          const mem = this.syncMemoryReceipts.get(dedupKey)
+          if (mem) {
+            if (mem.inputHash !== inputHash) {
+              throw new CoreStoreError(
+                "IDEMPOTENCY_CONFLICT",
+                `Idempotency key "${idempotencyKey}" for operation "${definition.id}" was already used with different input parameters.`,
+                { details: { operationId: definition.id, idempotencyKey } },
+              )
+            }
+            return {
+              kind: "sync",
+              httpStatus: 200,
+              response: { ...mem.response, replayed: true },
+            }
+          }
+        }
+      }
+
+      // D03 Step 3: Validate preconditions for new request
+      const targetArtifactId = definition.resolveTargetArtifactId?.(validatedInput)
+      if (req.expectedLatestRevision !== undefined && targetArtifactId) {
+        const actual = store.getArtifactLatestRevision(targetArtifactId)
+        if (actual !== req.expectedLatestRevision) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Artifact "${targetArtifactId}" is at revision ${actual}, expected ${req.expectedLatestRevision}.`,
+            {
+              details: {
+                artifactId: targetArtifactId,
+                expectedLatestRevision: req.expectedLatestRevision,
+                actualLatestRevision: actual,
+              },
+            },
+          )
+        }
+      }
+
+      const controller = new AbortController()
+      const rawOutput = await definition.execute(validatedInput, {
+        workspaceId: req.workspaceId,
+        projectId: req.projectId ?? null,
+        principal: req.principal,
+        store,
+        jobId: null,
+        stagingOpId: null,
+        stagingDir: null,
+        signal: controller.signal,
+        reportProgress: () => {},
+        isCancellationRequested: () => false,
+      })
+
+      const validatedOutput = definition.outputSchema.parse(rawOutput)
+
+      let receipt: OperationReceipt | undefined
+      let replayed = false
+      if (idempotencyKey && req.projectId) {
+        const recorded = store.recordSyncOperationReceipt({
+          projectId: req.projectId,
+          actorId: req.principal.actorId,
+          operationName: definition.id,
+          operationVersion: definition.version,
+          idempotencyKey,
+          inputHash,
+          result: validatedOutput as Record<string, unknown>,
+        })
+        receipt = recorded.receipt
+        replayed = recorded.replayed
+      }
+
+      const response = SyncOperationResponseSchema.parse({
+        ok: true,
+        operationId: definition.id,
+        operationVersion: definition.version,
+        data: validatedOutput,
+        ...(receipt ? { receipt } : {}),
+        ...(idempotencyKey ? { replayed } : {}),
+      })
+
+      if (dedupKey && !req.projectId) {
+        this.syncMemoryReceipts.set(dedupKey, { inputHash, response })
+      }
+
+      return { kind: "sync", httpStatus: 200, response }
+    }
+
+    if (!dedupKey) {
+      return runBody()
+    }
+
+    // Serialize concurrent first submissions with identical idempotency key (loop so retries after an initial failure also serialize)
+    while (true) {
+      const inFlight = this.syncInFlightByKey.get(dedupKey)
+      if (inFlight) {
+        await inFlight.catch(() => {})
+        continue
+      }
+
+      const executionPromise = runBody()
+      this.syncInFlightByKey.set(dedupKey, executionPromise)
+      try {
+        return await executionPromise
+      } finally {
+        if (this.syncInFlightByKey.get(dedupKey) === executionPromise) {
+          this.syncInFlightByKey.delete(dedupKey)
+        }
+      }
+    }
+  }
+
+  private async executeAsyncOperation(params: {
+    definition: OperationDefinition<unknown, unknown>
+    store: WorkspaceStore
+    req: ExecuteOperationInput
+    validatedInput: unknown
+    idempotencyKey?: string
+    inputHash: string
+  }): Promise<ExecuteOperationResult> {
+    const { definition, store, req, validatedInput, idempotencyKey, inputHash } =
+      params
+
+    const projectId = req.projectId
+    if (!projectId) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Async operation "${definition.id}" requires projectId.`,
+        { details: { operationId: definition.id, field: "projectId" } },
+      )
+    }
+
+    const targetArtifactId = definition.resolveTargetArtifactId?.(validatedInput)
+
+    // Atomic SQLite enqueue enforces D03 ordering & UNIQUE idempotency constraint under concurrency!
+    const enqueued = store.enqueueOperationJob({
+      projectId,
+      actorId: req.principal.actorId,
+      operationId: definition.id,
+      operationVersion: definition.version,
+      idempotencyKey: idempotencyKey ?? null,
+      inputHash,
+      input:
+        validatedInput !== null && typeof validatedInput === "object"
+          ? (validatedInput as Record<string, unknown>)
+          : { value: validatedInput },
+      expectedLatestRevision: req.expectedLatestRevision,
+      targetArtifactId,
+    })
+
+    if (!enqueued.replayed) {
+      this.launchJobExecution({
+        definition,
+        store,
+        job: enqueued.job,
+        stagingOpId: enqueued.stagingOpId,
+        principal: req.principal,
+        validatedInput,
+        expectedLatestRevision: req.expectedLatestRevision,
+        assertPublishAuthorized: req.assertPublishAuthorized,
+      })
+    }
+
+    const response = AsyncOperationResponseSchema.parse({
+      ok: true,
+      operationId: definition.id,
+      operationVersion: definition.version,
+      jobId: enqueued.job.jobId,
+      status: enqueued.job.status,
+      replayed: enqueued.replayed,
+    })
+
+    return {
+      kind: "job",
+      httpStatus: 202,
+      response,
+      job: enqueued.job,
+    }
+  }
+
+  private launchJobExecution(params: {
+    definition: OperationDefinition<unknown, unknown>
+    store: WorkspaceStore
+    job: JobRecord
+    stagingOpId: string
+    principal: AuthPrincipal
+    validatedInput: unknown
+    expectedLatestRevision?: number
+    assertPublishAuthorized?: () => void
+  }): void {
+    const {
+      definition,
+      store,
+      job,
+      stagingOpId,
+      principal,
+      validatedInput,
+      expectedLatestRevision,
+      assertPublishAuthorized,
+    } = params
+    const controller = new AbortController()
+    this.activeJobControllers.set(job.jobId, controller)
+
+    const runPromise = (async () => {
+      try {
+        const started = store.transitionJobState(
+          job.jobId,
+          ["queued"],
+          "running",
+          {
+            progress: {
+              percent: 0,
+              phase: "running",
+              message: `Starting ${definition.id}.`,
+              updatedAt: this.nowFn(),
+            },
+            eventType: "job.started",
+            actorId: principal.actorId,
+          },
+        )
+        if (!started.transitioned) {
+          if (started.job.status === "cancelling") {
+            store.finalizeJobCancelled(job.jobId, principal.actorId)
+          }
+          return
+        }
+
+        const stagingDir = stagingDirPath(store.paths.rootDir, stagingOpId)
+        mkdirSync(stagingDir, { recursive: true })
+
+        const ctx: OperationExecutionContext = {
+          workspaceId: job.workspaceId,
+          projectId: job.projectId,
+          principal,
+          store,
+          jobId: job.jobId,
+          stagingOpId,
+          stagingDir,
+          signal: controller.signal,
+          reportProgress: (p) => {
+            store.updateJobProgress(job.jobId, p, principal.actorId)
+          },
+          isCancellationRequested: () => {
+            if (controller.signal.aborted) return true
+            const latest = store.getJob(job.jobId)
+            return (
+              latest?.status === "cancelling" || latest?.status === "cancelled"
+            )
+          },
+        }
+
+        const outcome = await definition.execute(validatedInput, ctx)
+
+        if (ctx.isCancellationRequested()) {
+          store.finalizeJobCancelled(job.jobId, principal.actorId)
+          return
+        }
+
+        const validating = store.transitionJobState(
+          job.jobId,
+          ["running"],
+          "validating",
+          {
+            progress: {
+              percent: 95,
+              phase: "validating",
+              message: "Verifying staged output before atomic commit.",
+              updatedAt: this.nowFn(),
+            },
+            eventType: "job.validating",
+            actorId: principal.actorId,
+          },
+        )
+        if (!validating.transitioned) {
+          if (validating.job.status === "cancelling") {
+            store.finalizeJobCancelled(job.jobId, principal.actorId)
+          }
+          return
+        }
+
+        if (isStagedArtifactCommitSpec(outcome)) {
+          store.completeJobWithStagedArtifact({
+            jobId: job.jobId,
+            actorId: principal.actorId,
+            stagingOpId,
+            stagedFileName: outcome.stagedFileName,
+            expectedSha256: outcome.expectedSha256,
+            expectedByteLength: outcome.expectedByteLength,
+            expectedLatestRevision,
+            assertPublishAuthorized,
+            artifactId: outcome.artifactId,
+            kind: outcome.artifactKind,
+            name: outcome.artifactName,
+            mediaType: outcome.mediaType,
+            assetRole: outcome.assetRole,
+            payload: outcome.payload,
+            buildResult: (published) => {
+              const built = outcome.buildOutput(published)
+              return definition.outputSchema.parse(built) as Record<
+                string,
+                unknown
+              >
+            },
+          })
+        } else {
+          const validated = definition.outputSchema.parse(outcome) as Record<
+            string,
+            unknown
+          >
+          store.completeJobResult({
+            jobId: job.jobId,
+            actorId: principal.actorId,
+            result: validated,
+            assertPublishAuthorized,
+          })
+        }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          try {
+            store.finalizeJobCancelled(job.jobId, principal.actorId)
+          } catch {
+            // ignore if store closed
+          }
+          return
+        }
+        const apiError: ApiError =
+          err instanceof CoreStoreError
+            ? err.toApiError()
+            : {
+                code: "WORKER_FAILED",
+                message: sanitizePublicMessage(
+                  err instanceof Error ? err.message : "Async job execution failed.",
+                  "Async job execution failed.",
+                ),
+                retryable: false,
+              }
+        try {
+          store.failJob(job.jobId, apiError, principal.actorId)
+        } catch {
+          // ignore if store closed during shutdown
+        }
+      } finally {
+        this.activeJobControllers.delete(job.jobId)
+        this.activeJobPromises.delete(job.jobId)
+        this.onInFlightJobsChange?.(this.activeJobPromises.size)
+      }
+    })()
+
+    this.activeJobPromises.set(job.jobId, runPromise)
+    this.onInFlightJobsChange?.(this.activeJobPromises.size)
+  }
+
+  private resolveJobStoreAndRecord(params: {
+    principal: AuthPrincipal
+    jobId: string
+    workspaceId?: string
+  }): { store: WorkspaceStore; job: JobRecord } {
+    const { principal, jobId, workspaceId } = params
+
+    if (workspaceId) {
+      if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for workspace "${workspaceId}".`,
+          { details: { workspaceId, jobId } },
+        )
+      }
+      const store = this.resolveStore(workspaceId)
+      const job = store.getJob(jobId)
+      if (!job) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${jobId}" does not exist in workspace "${workspaceId}".`,
+          { details: { workspaceId, jobId } },
+        )
+      }
+      return { store, job }
+    }
+
+    const candidates = this.listWorkspaceIds?.() ?? principal.allowedWorkspaces
+    for (const wsId of candidates) {
+      let store: WorkspaceStore
+      try {
+        store = this.resolveStore(wsId)
+      } catch {
+        continue
+      }
+      const job = store.getJob(jobId)
+      if (job) {
+        if (!isWorkspaceAllowedForPrincipal(principal, wsId)) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Principal "${principal.actorId}" is not authorized for job "${jobId}".`,
+            { details: { jobId } },
+          )
+        }
+        return { store, job }
+      }
+    }
+
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Job "${jobId}" does not exist.`,
+      { details: { jobId } },
+    )
+  }
+
+  getJob(params: {
+    principal: AuthPrincipal
+    jobId: string
+    workspaceId?: string
+  }): JobRecord {
+    const { job } = this.resolveJobStoreAndRecord(params)
+    const canRead =
+      hasPrincipalPermission(params.principal, SERVICE_PERMISSIONS.WORKSPACE_READ) ||
+      hasPrincipalPermission(params.principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) ||
+      hasPrincipalPermission(params.principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)
+    if (!canRead) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${params.principal.actorId}" lacks permission to inspect jobs.`,
+        { details: { jobId: params.jobId } },
+      )
+    }
+    if (
+      job.projectId &&
+      !isProjectAllowedForPrincipal(params.principal, job.workspaceId, job.projectId)
+    ) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${params.principal.actorId}" is not authorized for job "${job.jobId}".`,
+        { details: { jobId: job.jobId } },
+      )
+    }
+    return job
+  }
+
+  cancelJob(params: {
+    principal: AuthPrincipal
+    jobId: string
+    workspaceId?: string
+  }): JobRecord {
+    const { store, job } = this.resolveJobStoreAndRecord(params)
+    const canCancel =
+      hasPrincipalPermission(params.principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) ||
+      hasPrincipalPermission(params.principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)
+    if (!canCancel) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${params.principal.actorId}" lacks permission to cancel jobs.`,
+        { details: { jobId: params.jobId } },
+      )
+    }
+    if (
+      job.projectId &&
+      !isProjectAllowedForPrincipal(params.principal, job.workspaceId, job.projectId)
+    ) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${params.principal.actorId}" is not authorized for job "${job.jobId}".`,
+        { details: { jobId: job.jobId } },
+      )
+    }
+
+    const cancelled = store.requestJobCancellation(
+      job.jobId,
+      params.principal.actorId,
+    )
+    if (cancelled.job.status === "cancelling") {
+      this.activeJobControllers.get(job.jobId)?.abort()
+    }
+    return cancelled.job
+  }
+
+  async waitForAllJobs(): Promise<void> {
+    await Promise.allSettled([...this.activeJobPromises.values()])
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    for (const controller of this.activeJobControllers.values()) {
+      controller.abort()
+    }
+    await this.waitForAllJobs()
+  }
+}
+
+export function registerBuiltinProbeOperations(
+  registry: OperationRegistry,
+  options?: {
+    workerAdapter?: ProbeComputeWorkerAdapter
+    now?: () => string
+  },
+): OperationRegistry {
+  const nowFn = options?.now ?? (() => new Date().toISOString())
+
+  registry.register<ProbeSyncReadInput, ProbeSyncReadOutput>({
+    id: "probe.syncRead",
+    version: "1.0.0",
+    description:
+      "Synchronously reads authorized workspace summary, projects, and latest event sequence with a deterministic echo.",
+    inputSchema: ProbeSyncReadInputSchema,
+    outputSchema: ProbeSyncReadOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+    idempotencyRequired: false,
+    projectScoped: false,
+    async execute(input, ctx) {
+      if (ctx.projectId && !ctx.store.getProject(ctx.projectId)) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${ctx.projectId}" does not exist in workspace "${ctx.workspaceId}".`,
+          {
+            details: {
+              workspaceId: ctx.workspaceId,
+              projectId: ctx.projectId,
+            },
+          },
+        )
+      }
+
+      const authorizedProjects = input.includeProjects
+        ? ctx.store
+            .listProjects()
+            .filter((p) =>
+              isProjectAllowedForPrincipal(
+                ctx.principal,
+                ctx.workspaceId,
+                p.projectId,
+              ),
+            )
+            .map((p) => p.projectId)
+        : []
+
+      return {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        actorId: ctx.principal.actorId,
+        echo: input.echo,
+        projectCount: authorizedProjects.length,
+        projects: authorizedProjects,
+        latestEventSequence: ctx.store.getLatestEventSequence(),
+        serverTime: nowFn(),
+      }
+    },
+  })
+
+  registry.register<ProbeAsyncComputeInput, ProbeAsyncComputeOutput>({
+    id: "probe.asyncCompute",
+    version: "1.0.0",
+    description:
+      "Asynchronously executes a deterministic Python spatial worker probe that streams JSONL progress, stages a verified binary artifact, and commits an immutable revision.",
+    inputSchema: ProbeAsyncComputeInputSchema,
+    outputSchema: ProbeAsyncComputeOutputSchema,
+    mode: "job",
+    effect: "derive",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_WRITE],
+    idempotencyRequired: true,
+    projectScoped: true,
+    resolveTargetArtifactId: (input) => input.artifactId,
+    async execute(input, ctx) {
+      if (!options?.workerAdapter) {
+        throw new CoreStoreError(
+          "WORKER_UNAVAILABLE",
+          "Spatial worker adapter is not configured for probe.asyncCompute.",
+          { retryable: true },
+        )
+      }
+      if (!ctx.stagingDir || !ctx.projectId) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Missing job staging directory or projectId for probe.asyncCompute.",
+        )
+      }
+
+      const workerResult = await options.workerAdapter.executeProbeCompute(
+        {
+          seed: input.seed,
+          byteCount: input.byteCount,
+          delayMs: input.delayMs,
+          simulateFailure: input.simulateFailure,
+          outputDir: ctx.stagingDir,
+          allowedRoot: ctx.stagingDir,
+        },
+        {
+          signal: ctx.signal,
+          onProgress: (msg) => {
+            ctx.reportProgress({
+              percent: msg.progress,
+              phase: msg.phase,
+              ...(msg.message ? { message: msg.message } : {}),
+            })
+          },
+        },
+      )
+
+      if (!workerResult.ok) {
+        throw new CoreStoreError(
+          workerResult.error.code,
+          workerResult.error.message,
+          {
+            retryable: workerResult.error.retryable,
+            details: workerResult.error.details,
+            suggestions: workerResult.error.suggestions,
+          },
+        )
+      }
+
+      const workerData = workerResult.data
+      const projectId = ctx.projectId
+      return {
+        kind: "staged-artifact",
+        stagedFileName: workerData.stagedFileName,
+        expectedSha256: workerData.sha256,
+        expectedByteLength: workerData.byteLength,
+        artifactId: input.artifactId,
+        artifactKind: "measurement",
+        artifactName: `Probe Compute (${input.seed})`,
+        mediaType: "application/octet-stream",
+        assetRole: "probe-binary",
+        payload: {
+          schemaVersion: SCHEMA_VERSION,
+          kind: "probe.asyncCompute",
+          seed: input.seed,
+          byteLength: workerData.byteLength,
+          sha256: workerData.sha256,
+          checksumHex: workerData.checksumHex,
+          stepsCompleted: workerData.stepsCompleted,
+        },
+        buildOutput: ({ artifactRef, asset }) => ({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId,
+          artifactRef,
+          asset,
+          stagedFileName: workerData.stagedFileName,
+          byteLength: workerData.byteLength,
+          sha256: workerData.sha256,
+          checksumHex: workerData.checksumHex,
+          stepsCompleted: workerData.stepsCompleted,
+        }),
+      }
+    },
+  })
+
+  return registry
+}
