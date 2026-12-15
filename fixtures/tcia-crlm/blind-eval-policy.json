@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "policyVersion": "1.0.0",
+  "collection": "Colorectal-Liver-Metastases",
+  "doi": "10.7937/QXK2-QG03",
+  "visibleDefaultCase": {
+    "fixtureId": "tcia-crlm-1005",
+    "manifestPath": "fixtures/tcia-crlm/manifest.json",
+    "patientId": "CRLM-CT-1005",
+    "role": "default-visible-public-case",
+    "allowedUses": [
+      "M0 cross-runtime geometry, MPR, overlay, VTK mesh, and 3D Slicer 5.12.4 verification",
+      "M1-M5 deterministic Core/SDK/CLI/Studio development and regression testing",
+      "Offline default workspace case packaging with CC BY 4.0 attribution and modification notice",
+      "Controlled perturbation tests (M4 Alpha 2) where known edits are injected into a copy"
+    ],
+    "prohibitedUses": [
+      "Must not be counted as an unseen blind evaluation holdout case in §16.4 Agent benchmarks",
+      "Must not be substituted by cropped/windowed prototype WebP/mesh/mask files (e.g. liver-atlas derivatives)"
+    ]
+  },
+  "blindEvalHoldout": {
+    "role": "blind-evaluation-holdout",
+    "reservedPatientIdPrefix": "CRLM-CT-",
+    "reservedPatientNumberMin": 1150,
+    "reservedPatientNumberMax": 1198,
+    "designatedHoldoutCohortExamples": [
+      "CRLM-CT-1151",
+      "CRLM-CT-1160",
+      "CRLM-CT-1175"
+    ],
+    "groundTruthCommittedInRepo": false,
+    "isolationRules": [
+      "Raw reference DICOM SEG labels, voxel statistics, and landmarks for holdout cases MUST NOT be committed into fixtures/tcia-crlm/ or fetched into the default visible workspace directory.",
+      "fixtures/tcia-crlm/fetch.py refuses any manifest whose patientId falls inside the reserved holdout range (CRLM-CT-1150..CRLM-CT-1198) or whose role is not default-visible-public-case.",
+      "During Agent blind evaluation (docs/plan.md §16.4), the evaluator mounts reference SEG ground truth in an isolated read-only directory outside the Agent workspace; the Agent receives only controlled CT inputs (and perturbed/blank draft masks where applicable).",
+      "Reference-guided experiments and blind (unseen) evaluations MUST be reported separately and never mixed.",
+      "Any future replacement of the visible default case must update manifest.json manifestVersion and must select a PatientID outside the reserved holdout range."
+    ]
+  },
+  "prototypeInputProhibition": {
+    "prohibitedSources": [
+      "liver-atlas cropped/windowed WebP slices",
+      "liver-atlas relative-coordinate .mesh files",
+      "liver-atlas pre-cropped .mask files"
+    ],
+    "rule": "Prototype cropped derivatives may serve only as interaction/UX precedents and must never stand in for raw DICOM CT or BINARY DICOM SEG inputs."
+  }
+}
