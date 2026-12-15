@@ -19,6 +19,9 @@ import {
   type ServiceMode,
   SseEventEnvelopeSchema,
   SseResyncSnapshotSchema,
+  UploadFileResponseSchema,
+  UploadSessionCreateRequestSchema,
+  UploadSessionResponseSchema,
   type WorkspaceEvent,
   exportContractJsonSchemas,
   resolveAuthorizedProjectIds,
@@ -27,7 +30,12 @@ import {
 import {
   CoreStoreError,
   OperationRegistry,
+  type StoreFaultHooks,
+  type UploadQuotaConfig,
+  createUploadSession,
+  readUploadSessionRecord,
   registerDefaultCoreOperations,
+  stageUploadFileFromStream,
 } from "@medical-spatial/core"
 import {
   SpatialValidationError,
@@ -54,10 +62,7 @@ import {
 } from "./m0-probe-routes.js"
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
-import {
-  type AuthorizedAssetReadResult,
-  WorkspaceRegistry,
-} from "./workspace-registry.js"
+import { WorkspaceRegistry } from "./workspace-registry.js"
 
 export interface ServerAppOptions {
   persistentWorker?: boolean
@@ -70,6 +75,10 @@ export interface ServerAppOptions {
   authManager?: AuthManager
   workspaceRegistry?: WorkspaceRegistry
   operationRegistry?: OperationRegistry
+  allowedImportRoots?: readonly string[]
+  uploadLimits?: UploadQuotaConfig
+  nowMs?: () => number
+  getFaultHooks?: () => StoreFaultHooks | undefined
   eventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdownRequested?: () => void
@@ -328,21 +337,41 @@ function parseSingleByteRangeHeader(
   return { ok: true, start, end }
 }
 
-function buildAssetHttpResponse(
-  readResult: AuthorizedAssetReadResult,
-  rangeHeader: string | undefined,
-  protocolVersion: number,
-): Response {
-  const totalLength = readResult.bytes.byteLength
-  const baseHeaders: Record<string, string> = {
-    "Accept-Ranges": "bytes",
-    "X-MS-Cache": readResult.cacheStatus,
-    "X-MS-Asset-Sha256": readResult.asset.sha256,
-    "X-MS-Protocol-Version": String(protocolVersion),
-    "Cache-Control": "private, no-store",
-  }
+function respondAuthorizedAsset(params: {
+  workspaceRegistry: WorkspaceRegistry
+  principal: AuthPrincipal
+  workspaceId: string
+  assetId: string
+  requestedProjectId?: string
+  rangeHeader: string | undefined
+  protocolVersion: number
+}): Response {
+  const {
+    workspaceRegistry,
+    principal,
+    workspaceId,
+    assetId,
+    requestedProjectId,
+    rangeHeader,
+    protocolVersion,
+  } = params
 
   if (rangeHeader !== undefined && rangeHeader.trim() !== "") {
+    const meta = workspaceRegistry.getAuthorizedAssetMetadata(
+      principal,
+      workspaceId,
+      assetId,
+      requestedProjectId,
+    )
+    const totalLength = meta.asset.byteLength
+    const baseHeaders: Record<string, string> = {
+      "Accept-Ranges": "bytes",
+      "X-MS-Cache": meta.cacheStatus,
+      "X-MS-Asset-Sha256": meta.asset.sha256,
+      "X-MS-Protocol-Version": String(protocolVersion),
+      "Cache-Control": "private, no-store",
+    }
+
     const parsedRange = parseSingleByteRangeHeader(rangeHeader, totalLength)
     if (!parsedRange.ok) {
       const errorBody = ApiErrorResponseSchema.parse({
@@ -372,23 +401,42 @@ function buildAssetHttpResponse(
       })
     }
 
-    const slice = readResult.bytes.slice(parsedRange.start, parsedRange.end + 1)
-    return new Response(slice, {
+    const rangeRead = workspaceRegistry.readAuthorizedAssetRange(
+      principal,
+      workspaceId,
+      assetId,
+      parsedRange.start,
+      parsedRange.end,
+      requestedProjectId,
+    )
+    const sliceCopy = new Uint8Array(rangeRead.bytes)
+    return new Response(sliceCopy, {
       status: 206,
       headers: {
         ...baseHeaders,
-        "Content-Type": readResult.asset.mediaType,
-        "Content-Length": String(slice.byteLength),
-        "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalLength}`,
+        "X-MS-Cache": rangeRead.cacheStatus,
+        "Content-Type": rangeRead.asset.mediaType,
+        "Content-Length": String(sliceCopy.byteLength),
+        "Content-Range": `bytes ${rangeRead.start}-${rangeRead.end}/${rangeRead.totalByteLength}`,
       },
     })
   }
 
+  const readResult = workspaceRegistry.readAuthorizedAsset(
+    principal,
+    workspaceId,
+    assetId,
+    requestedProjectId,
+  )
   const fullBytes = new Uint8Array(readResult.bytes)
   return new Response(fullBytes, {
     status: 200,
     headers: {
-      ...baseHeaders,
+      "Accept-Ranges": "bytes",
+      "X-MS-Cache": readResult.cacheStatus,
+      "X-MS-Asset-Sha256": readResult.asset.sha256,
+      "X-MS-Protocol-Version": String(protocolVersion),
+      "Cache-Control": "private, no-store",
       "Content-Type": readResult.asset.mediaType,
       "Content-Length": String(fullBytes.byteLength),
     },
@@ -422,7 +470,12 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           workspaceRegistry.setInFlightJobCount(count),
         protocolVersion,
       }),
-      { workerAdapter: workerManager },
+      {
+        workerAdapter: workerManager,
+        allowedImportRoots: options.allowedImportRoots,
+        nowMs: options.nowMs,
+        getFaultHooks: options.getFaultHooks,
+      },
     )
 
   const eventRetentionLimit = options.eventRetentionLimit ?? 10_000
@@ -525,6 +578,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "Range",
         "X-MS-Protocol-Version",
         "X-MS-Schema-Version",
+        "X-MS-File-Name",
+        "X-MS-Workspace-Id",
+        "X-MS-Project-Id",
       ],
       exposeHeaders: [
         "X-MS-Cache",
@@ -1043,6 +1099,224 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     }
   })
 
+  // --- Streaming Upload Staging Endpoints (§9.2 / MS-12) ---
+
+  const resolveUploadSessionAndStore = (params: {
+    principal: AuthPrincipal
+    uploadSessionId: string
+    workspaceId?: string
+    projectId?: string
+  }) => {
+    const candidateWorkspaceIds = params.workspaceId
+      ? [params.workspaceId]
+      : workspaceRegistry.listWorkspaceIds()
+
+    for (const wsId of candidateWorkspaceIds) {
+      let mounted
+      try {
+        mounted = workspaceRegistry.getMountedWorkspace(wsId)
+      } catch {
+        if (params.workspaceId) throw new CoreStoreError("RESOURCE_NOT_FOUND", `Workspace "${wsId}" is not hosted by this Core service.`, { details: { workspaceId: wsId } })
+        continue
+      }
+      const session = readUploadSessionRecord(
+        mounted.store.paths.rootDir,
+        params.uploadSessionId,
+      )
+      if (!session) continue
+
+      if (!isWorkspaceAllowed(params.principal, session.workspaceId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${params.principal.actorId}" is not authorized for upload session "${params.uploadSessionId}".`,
+          { details: { uploadSessionId: params.uploadSessionId } },
+        )
+      }
+      if (
+        !isProjectAllowed(params.principal, session.workspaceId, session.projectId) ||
+        session.actorId !== params.principal.actorId ||
+        (params.projectId !== undefined && params.projectId !== session.projectId)
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${params.principal.actorId}" is not authorized to access upload session "${params.uploadSessionId}".`,
+          { details: { uploadSessionId: params.uploadSessionId } },
+        )
+      }
+      return { mounted, session }
+    }
+
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Upload session "${params.uploadSessionId}" does not exist.`,
+      { details: { uploadSessionId: params.uploadSessionId } },
+    )
+  }
+
+  app.post("/v1/uploads", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        UploadSessionCreateRequestSchema,
+        "uploads.createSession",
+      )
+      if (!parsed.ok) return parsed.response
+
+      const { workspaceId, projectId, ttlSeconds } = parsed.data
+      assertProjectPermission(
+        principal,
+        workspaceId,
+        projectId,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      )
+      assertProjectPermission(
+        principal,
+        workspaceId,
+        projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      )
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const session = createUploadSession(mounted.store, {
+        projectId,
+        actorId: principal.actorId,
+        ttlSeconds,
+        limits: options.uploadLimits,
+        nowMs: options.nowMs,
+      })
+
+      const body = UploadSessionResponseSchema.parse({
+        ok: true,
+        operationId: "uploads.createSession",
+        data: session,
+      })
+      return c.json(body, 201)
+    } catch (err) {
+      return respondError(c, err, "uploads.createSession")
+    }
+  })
+
+  app.post("/v1/uploads/:uploadSessionId/files", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const uploadSessionId = c.req.param("uploadSessionId")
+      const workspaceId =
+        c.req.query("workspaceId")?.trim() ||
+        c.req.header("x-ms-workspace-id")?.trim() ||
+        undefined
+      const requestedProjectId =
+        c.req.query("projectId")?.trim() ||
+        c.req.header("x-ms-project-id")?.trim() ||
+        undefined
+
+      const { mounted, session } = resolveUploadSessionAndStore({
+        principal,
+        uploadSessionId,
+        workspaceId,
+        projectId: requestedProjectId,
+      })
+
+      assertProjectPermission(
+        principal,
+        session.workspaceId,
+        session.projectId,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      )
+      assertProjectPermission(
+        principal,
+        session.workspaceId,
+        session.projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      )
+
+      const fileName =
+        c.req.header("x-ms-file-name")?.trim() ||
+        c.req.query("fileName")?.trim() ||
+        ""
+      const contentLengthHeader = c.req.header("content-length")?.trim()
+      const expectedContentLength =
+        contentLengthHeader !== undefined && contentLengthHeader !== ""
+          ? Number(contentLengthHeader)
+          : undefined
+      if (
+        expectedContentLength !== undefined &&
+        (!Number.isInteger(expectedContentLength) || expectedContentLength < 0)
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Invalid Content-Length header.",
+          { details: { field: "Content-Length" } },
+        )
+      }
+
+      const staged = await stageUploadFileFromStream(mounted.store, {
+        uploadSessionId: session.uploadSessionId,
+        fileName,
+        mediaType: c.req.header("content-type") ?? "application/dicom",
+        stream: c.req.raw.body,
+        expectedContentLength,
+        nowMs: options.nowMs,
+        faults: options.getFaultHooks?.(),
+      })
+
+      const body = UploadFileResponseSchema.parse({
+        ok: true,
+        operationId: "uploads.stageFile",
+        data: staged,
+      })
+      return c.json(body, 201)
+    } catch (err) {
+      return respondError(c, err, "uploads.stageFile")
+    }
+  })
+
+  app.get("/v1/uploads/:uploadSessionId", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const uploadSessionId = c.req.param("uploadSessionId")
+      const workspaceId =
+        c.req.query("workspaceId")?.trim() ||
+        c.req.header("x-ms-workspace-id")?.trim() ||
+        undefined
+      const requestedProjectId =
+        c.req.query("projectId")?.trim() ||
+        c.req.header("x-ms-project-id")?.trim() ||
+        undefined
+
+      const { session } = resolveUploadSessionAndStore({
+        principal,
+        uploadSessionId,
+        workspaceId,
+        projectId: requestedProjectId,
+      })
+
+      const canInspect =
+        hasPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ) ||
+        hasPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) ||
+        hasPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_WRITE)
+      if (!canInspect) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" lacks permission to inspect upload session "${uploadSessionId}".`,
+          { details: { uploadSessionId } },
+        )
+      }
+
+      const body = UploadSessionResponseSchema.parse({
+        ok: true,
+        operationId: "uploads.getSession",
+        data: session,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "uploads.getSession")
+    }
+  })
+
   // --- Standard Artifact Catalog, Fixed Revision & Asset Endpoints (§9.2 / MS-11) ---
 
   app.get("/v1/artifacts", (c) => {
@@ -1262,18 +1536,15 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const assetId = c.req.param("assetId")
       const requestedProjectId = c.req.query("projectId")?.trim() || undefined
 
-      const readResult = workspaceRegistry.readAuthorizedAsset(
+      return respondAuthorizedAsset({
+        workspaceRegistry,
         principal,
         workspaceId,
         assetId,
         requestedProjectId,
-      )
-
-      return buildAssetHttpResponse(
-        readResult,
-        c.req.header("range"),
+        rangeHeader: c.req.header("range"),
         protocolVersion,
-      )
+      })
     } catch (err) {
       return respondError(c, err, "asset.read")
     }
@@ -1618,18 +1889,15 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const assetId = c.req.param("assetId")
       const requestedProjectId = c.req.query("projectId")?.trim() || undefined
 
-      const readResult = workspaceRegistry.readAuthorizedAsset(
+      return respondAuthorizedAsset({
+        workspaceRegistry,
         principal,
         workspaceId,
         assetId,
         requestedProjectId,
-      )
-
-      return buildAssetHttpResponse(
-        readResult,
-        c.req.header("range"),
+        rangeHeader: c.req.header("range"),
         protocolVersion,
-      )
+      })
     } catch (err) {
       return respondError(c, err, "asset.read")
     }

@@ -3,11 +3,16 @@ import {
   type ArtifactKind,
   type ArtifactListData,
   ArtifactListResponseSchema,
+  type ArtifactRef,
   type ArtifactRevisionDetailData,
   ArtifactRevisionDetailResponseSchema,
+  type AssetRef,
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
+  type CtSliceRescaleEntry,
+  CtVolumePayloadSchema,
   type ErrorCode,
+  ErrorCodeSchema,
   type HealthResponse,
   HealthResponseSchema,
   type JobRecord,
@@ -23,13 +28,24 @@ import {
   type ProjectListOutput,
   ProjectListOutputSchema,
   type ProjectRecord,
+  type RegularGrid,
   SERVICE_PROTOCOL_VERSION,
   type SseEventEnvelope,
   SseEventEnvelopeSchema,
   type SseResyncSnapshot,
   SseResyncSnapshotSchema,
+  type StudyImportOutput,
+  StudyImportOutputSchema,
   type SyncOperationResponse,
   SyncOperationResponseSchema,
+  type UploadFileResponse,
+  UploadFileResponseSchema,
+  type UploadFileStageData,
+  type UploadSession,
+  UploadSessionResponseSchema,
+  type Vec3,
+  type VolumeArrayDescriptor,
+  VolumePayloadSchema,
   type WorkspaceInspectOutput,
   WorkspaceInspectOutputSchema,
 } from "@medical-spatial/contracts"
@@ -225,6 +241,112 @@ export interface EventsSnapshotResult {
   readonly lastEventId: number | null
 }
 
+export interface CreateUploadSessionOptions {
+  readonly workspaceId?: string
+  readonly projectId: string
+  readonly ttlSeconds?: number
+  readonly signal?: AbortSignal
+}
+
+export interface UploadSessionFileOptions {
+  readonly fileName: string
+  readonly data: Uint8Array | ArrayBuffer | Blob | ReadableStream<Uint8Array>
+  readonly mediaType?: string
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface GetUploadSessionOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface StudyImportFromDirectoryOptions {
+  readonly directoryPath: string
+  readonly name?: string
+  readonly studyArtifactId?: string
+  readonly volumeArtifactId?: string
+  readonly idempotencyKey: string
+  readonly expectedLatestRevision?: number
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface StudyImportFromUploadOptions {
+  readonly uploadSessionId: string
+  readonly name?: string
+  readonly studyArtifactId?: string
+  readonly volumeArtifactId?: string
+  readonly idempotencyKey: string
+  readonly expectedLatestRevision?: number
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface StudyImportResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly output: StudyImportOutput
+  readonly study: ArtifactRef
+  readonly volume: ArtifactRef
+  readonly studyInstanceUid: string
+  readonly seriesInstanceUid: string
+  readonly frameOfReferenceUid: string
+  readonly regularGrid: RegularGrid
+  readonly arrayDescriptor: VolumeArrayDescriptor
+  readonly computeAsset: AssetRef
+  readonly rawSliceCount: number
+  readonly sourceSeriesDigestSha256: string
+  readonly ctRawBinarySha256: string
+  readonly sliceRescale: CtSliceRescaleEntry[]
+}
+
+export interface ReadAxialSliceOptions {
+  readonly signal?: AbortSignal
+}
+
+export interface AxialSliceSamplePoint {
+  readonly voxelXYZ: [number, number, number]
+  readonly worldLPS: Vec3
+  readonly rawValue: number
+  readonly rescaleSlope: number
+  readonly rescaleIntercept: number
+  readonly hu: number
+}
+
+export interface AxialSliceReadResult {
+  readonly volumeRef: ArtifactRef
+  readonly computeAssetId: string
+  readonly sliceIndex: number
+  readonly width: number
+  readonly height: number
+  readonly dtype: "int16"
+  readonly endianness: "little"
+  readonly byteOffset: number
+  readonly byteLength: number
+  readonly contentRange: string | null
+  readonly httpStatus: number
+  readonly rawBytes: Uint8Array
+  readonly rawInt16: Int16Array
+  readonly huFloat32: Float32Array
+  readonly sliceOriginLPS: Vec3
+  readonly rescaleSlope: number
+  readonly rescaleIntercept: number
+  readonly sopInstanceUid: string | null
+  readonly rawAssetId: string | null
+  readonly regularGrid: RegularGrid
+  readonly sampleHu: (x: number, y: number) => number
+  readonly samplePoint: (x: number, y: number) => AxialSliceSamplePoint
+}
+
 function isTerminalJobStatus(status: JobRecord["status"]): boolean {
   return status === "succeeded" || status === "failed" || status === "cancelled"
 }
@@ -312,6 +434,48 @@ function formatRangeHeader(range: ByteRangeSpec): string {
     : `bytes=${range.start}-`
 }
 
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value
+}
+
+function roundCoord(value: number): number {
+  return normalizeZero(Math.round(value * 1e6) / 1e6)
+}
+
+function voxelToWorldLPS(
+  voxelToWorld: readonly number[],
+  x: number,
+  y: number,
+  z: number,
+): Vec3 {
+  const lx =
+    voxelToWorld[0] * x +
+    voxelToWorld[1] * y +
+    voxelToWorld[2] * z +
+    voxelToWorld[3]
+  const ly =
+    voxelToWorld[4] * x +
+    voxelToWorld[5] * y +
+    voxelToWorld[6] * z +
+    voxelToWorld[7]
+  const lz =
+    voxelToWorld[8] * x +
+    voxelToWorld[9] * y +
+    voxelToWorld[10] * z +
+    voxelToWorld[11]
+  return [roundCoord(lx), roundCoord(ly), roundCoord(lz)]
+}
+
+function isReadableStreamLike(
+  value: unknown,
+): value is ReadableStream<Uint8Array> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as ReadableStream<Uint8Array>).getReader === "function"
+  )
+}
+
 export class ProjectClient {
   readonly workspaceId: string
   readonly projectId: string
@@ -333,6 +497,24 @@ export class ProjectClient {
       assetId: string,
       options?: Omit<ReadAssetOptions, "workspaceId" | "projectId">,
     ) => Promise<ReadAssetResponse>
+  }
+
+  readonly studies: {
+    importFromDirectory: (
+      options: StudyImportFromDirectoryOptions,
+    ) => Promise<StudyImportResult>
+    importFromUpload: (
+      options: StudyImportFromUploadOptions,
+    ) => Promise<StudyImportResult>
+  }
+
+  readonly volumes: {
+    readAxialSlice: (
+      volumeId: string,
+      revision: number,
+      sliceIndex: number,
+      options?: ReadAxialSliceOptions,
+    ) => Promise<AxialSliceReadResult>
   }
 
   constructor(
@@ -375,7 +557,336 @@ export class ProjectClient {
         }),
     })
 
+    this.studies = Object.freeze({
+      importFromDirectory: (options: StudyImportFromDirectoryOptions) =>
+        this.runStudyImport(
+          {
+            source: {
+              kind: "directory",
+              directoryPath: options.directoryPath,
+            },
+            ...(options.name !== undefined ? { name: options.name } : {}),
+            ...(options.studyArtifactId !== undefined
+              ? { studyArtifactId: options.studyArtifactId }
+              : {}),
+            ...(options.volumeArtifactId !== undefined
+              ? { volumeArtifactId: options.volumeArtifactId }
+              : {}),
+          },
+          options,
+        ),
+      importFromUpload: (options: StudyImportFromUploadOptions) =>
+        this.runStudyImport(
+          {
+            source: {
+              kind: "uploadSession",
+              uploadSessionId: options.uploadSessionId,
+            },
+            ...(options.name !== undefined ? { name: options.name } : {}),
+            ...(options.studyArtifactId !== undefined
+              ? { studyArtifactId: options.studyArtifactId }
+              : {}),
+            ...(options.volumeArtifactId !== undefined
+              ? { volumeArtifactId: options.volumeArtifactId }
+              : {}),
+          },
+          options,
+        ),
+    })
+
+    this.volumes = Object.freeze({
+      readAxialSlice: (
+        volumeId: string,
+        revision: number,
+        sliceIndex: number,
+        options?: ReadAxialSliceOptions,
+      ) => this.readAxialSlice(volumeId, revision, sliceIndex, options),
+    })
+
     Object.freeze(this)
+  }
+
+  private async runStudyImport(
+    input: Record<string, unknown>,
+    options: {
+      readonly idempotencyKey: string
+      readonly expectedLatestRevision?: number
+      readonly pollIntervalMs?: number
+      readonly timeoutMs?: number
+      readonly onProgress?: (job: JobRecord) => void
+      readonly signal?: AbortSignal
+    },
+  ): Promise<StudyImportResult> {
+    const res = await this.executeOperation("study.import", input, {
+      idempotencyKey: options.idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from study.import.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "study.import",
+      })
+    }
+    const job = await this.client.waitForJob(res.jobId, {
+      workspaceId: this.workspaceId,
+      pollIntervalMs: options.pollIntervalMs ?? 50,
+      timeoutMs: options.timeoutMs ?? 120_000,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+    if (job.status !== "succeeded" || !job.result) {
+      const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+      const fallbackCode: ErrorCode =
+        job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+      throw new MedicalSpatialApiError({
+        code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+        message:
+          job.error?.message ??
+          `study.import job "${job.jobId}" ended with status "${job.status}".`,
+        httpStatus: 422,
+        retryable: job.error?.retryable ?? false,
+        details: job.error?.details,
+        suggestions: job.error?.suggestions,
+        operationId: "study.import",
+      })
+    }
+
+    const output = StudyImportOutputSchema.parse(job.result)
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      replayed: Boolean(res.replayed),
+      job,
+      output,
+      study: output.study,
+      volume: output.volume,
+      studyInstanceUid: output.studyInstanceUid,
+      seriesInstanceUid: output.seriesInstanceUid,
+      frameOfReferenceUid: output.frameOfReferenceUid,
+      regularGrid: output.regularGrid,
+      arrayDescriptor: output.arrayDescriptor,
+      computeAsset: output.computeAsset,
+      rawSliceCount: output.rawSliceCount,
+      sourceSeriesDigestSha256: output.sourceSeriesDigestSha256,
+      ctRawBinarySha256: output.ctRawBinarySha256,
+      sliceRescale: output.sliceRescale,
+    }
+  }
+
+  private async readAxialSlice(
+    volumeId: string,
+    revision: number,
+    sliceIndex: number,
+    options?: ReadAxialSliceOptions,
+  ): Promise<AxialSliceReadResult> {
+    if (!Number.isInteger(sliceIndex) || sliceIndex < 0) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: "sliceIndex must be a non-negative integer.",
+        httpStatus: 400,
+        retryable: false,
+        operationId: "volume.readAxialSlice",
+      })
+    }
+
+    const detail = await this.artifacts.getRevision(volumeId, revision, {
+      signal: options?.signal,
+    })
+    if (detail.artifact.kind !== "volume") {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Artifact ${volumeId}@${revision} has kind "${detail.artifact.kind}", expected "volume".`,
+        httpStatus: 400,
+        retryable: false,
+        operationId: "volume.readAxialSlice",
+      })
+    }
+
+    const ctParsed = CtVolumePayloadSchema.safeParse(detail.revision.payload)
+    let grid: RegularGrid
+    let arrayDescriptor: VolumeArrayDescriptor
+    let computeAssetId: string | undefined
+    let rescaleSlope = 1
+    let rescaleIntercept = 0
+    let sopInstanceUid: string | null = null
+    let rawAssetId: string | null = null
+
+    if (ctParsed.success) {
+      grid = ctParsed.data.regularGrid
+      arrayDescriptor = ctParsed.data.arrayDescriptor
+      computeAssetId = ctParsed.data.computeAssetId
+      const sliceEntry = ctParsed.data.sliceRescale.find(
+        (s) => s.zIndex === sliceIndex,
+      )
+      if (sliceEntry) {
+        rescaleSlope = sliceEntry.slope
+        rescaleIntercept = sliceEntry.intercept
+        sopInstanceUid = sliceEntry.sopInstanceUid
+        rawAssetId = sliceEntry.rawAssetId
+      } else {
+        rescaleSlope = ctParsed.data.rescaleSlope ?? 1
+        rescaleIntercept = ctParsed.data.rescaleIntercept ?? 0
+      }
+    } else {
+      const volParsed = VolumePayloadSchema.safeParse(detail.revision.payload)
+      if (!volParsed.success) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Volume ${volumeId}@${revision} payload does not conform to VolumePayloadSchema.`,
+          httpStatus: 400,
+          retryable: false,
+          operationId: "volume.readAxialSlice",
+        })
+      }
+      grid = volParsed.data.grid
+      arrayDescriptor = volParsed.data.arrayDescriptor
+      rescaleSlope = volParsed.data.rescaleSlope ?? 1
+      rescaleIntercept = volParsed.data.rescaleIntercept ?? 0
+    }
+
+    const [nx, ny, nz] = grid.dimensionsXYZ
+    if (sliceIndex >= nz) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `sliceIndex ${sliceIndex} is out of bounds for volume depth nz=${nz} (valid 0..${nz - 1}).`,
+        httpStatus: 400,
+        retryable: false,
+        details: { sliceIndex, nz },
+        operationId: "volume.readAxialSlice",
+      })
+    }
+
+    if (
+      arrayDescriptor.memoryOrder !== "zyx" ||
+      arrayDescriptor.storageOrder !== "x-fastest" ||
+      arrayDescriptor.endianness !== "little" ||
+      arrayDescriptor.dtype !== "int16" ||
+      grid.dtype !== "int16"
+    ) {
+      throw new MedicalSpatialApiError({
+        code: "UNSUPPORTED_FORMAT",
+        message: `Unsupported CT array layout for axial int16 slice read (dtype=${arrayDescriptor.dtype}, endianness=${arrayDescriptor.endianness}, order=${arrayDescriptor.memoryOrder}/${arrayDescriptor.storageOrder}).`,
+        httpStatus: 422,
+        retryable: false,
+        operationId: "volume.readAxialSlice",
+      })
+    }
+
+    const resolvedAssetId =
+      computeAssetId ??
+      detail.revision.assetBindings.find((b) => b.role === "volume-data")?.asset
+        .assetId ??
+      detail.assets[0]?.assetId
+    if (!resolvedAssetId) {
+      throw new MedicalSpatialApiError({
+        code: "CORRUPT_ASSET",
+        message: `Volume ${volumeId}@${revision} has no compute data asset binding.`,
+        httpStatus: 422,
+        retryable: false,
+        operationId: "volume.readAxialSlice",
+      })
+    }
+
+    const sliceVoxelCount = nx * ny
+    const sliceByteLength = sliceVoxelCount * 2
+    const baseOffset = arrayDescriptor.byteOffset ?? 0
+    const rangeStart = baseOffset + sliceIndex * sliceByteLength
+    const rangeEnd = rangeStart + sliceByteLength - 1
+
+    const assetRead = await this.assets.read(resolvedAssetId, {
+      range: { start: rangeStart, end: rangeEnd },
+      signal: options?.signal,
+    })
+
+    if (assetRead.byteLength !== sliceByteLength) {
+      throw new MedicalSpatialApiError({
+        code: "CORRUPT_ASSET",
+        message: `Axial slice Range read returned ${assetRead.byteLength} bytes, expected ${sliceByteLength} bytes.`,
+        httpStatus: 500,
+        retryable: false,
+        details: {
+          sliceIndex,
+          expectedByteLength: sliceByteLength,
+          actualByteLength: assetRead.byteLength,
+        },
+        operationId: "volume.readAxialSlice",
+      })
+    }
+
+    // Explicit little-endian int16 decoding (endianness-independent) without mutating raw bytes
+    const view = new DataView(
+      assetRead.bytes.buffer,
+      assetRead.bytes.byteOffset,
+      assetRead.bytes.byteLength,
+    )
+    const rawInt16 = new Int16Array(sliceVoxelCount)
+    const huFloat32 = new Float32Array(sliceVoxelCount)
+    for (let i = 0; i < sliceVoxelCount; i += 1) {
+      const raw = view.getInt16(i * 2, true)
+      rawInt16[i] = raw
+      huFloat32[i] = raw * rescaleSlope + rescaleIntercept
+    }
+
+    const sliceOriginLPS = voxelToWorldLPS(grid.voxelToWorld, 0, 0, sliceIndex)
+
+    const samplePoint = (x: number, y: number): AxialSliceSamplePoint => {
+      if (
+        !Number.isInteger(x) ||
+        !Number.isInteger(y) ||
+        x < 0 ||
+        x >= nx ||
+        y < 0 ||
+        y >= ny
+      ) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Sample coordinate (${x}, ${y}) is out of bounds for slice dimensions (${nx}x${ny}).`,
+          httpStatus: 400,
+          retryable: false,
+          details: { x, y, width: nx, height: ny },
+          operationId: "volume.readAxialSlice",
+        })
+      }
+      const rawValue = rawInt16[x + nx * y]
+      const hu = normalizeZero(rawValue * rescaleSlope + rescaleIntercept)
+      return {
+        voxelXYZ: [x, y, sliceIndex],
+        worldLPS: voxelToWorldLPS(grid.voxelToWorld, x, y, sliceIndex),
+        rawValue,
+        rescaleSlope,
+        rescaleIntercept,
+        hu,
+      }
+    }
+
+    return {
+      volumeRef: detail.artifactRef,
+      computeAssetId: resolvedAssetId,
+      sliceIndex,
+      width: nx,
+      height: ny,
+      dtype: "int16",
+      endianness: "little",
+      byteOffset: rangeStart,
+      byteLength: sliceByteLength,
+      contentRange: assetRead.contentRange,
+      httpStatus: assetRead.status,
+      rawBytes: assetRead.bytes,
+      rawInt16,
+      huFloat32,
+      sliceOriginLPS,
+      rescaleSlope,
+      rescaleIntercept,
+      sopInstanceUid,
+      rawAssetId,
+      regularGrid: grid,
+      sampleHu: (x: number, y: number) => samplePoint(x, y).hu,
+      samplePoint,
+    }
   }
 
   async inspect(
@@ -464,6 +975,18 @@ export class MedicalSpatialClient {
     ) => Promise<ReadAssetResponse>
   }
 
+  readonly uploads: {
+    createSession: (options: CreateUploadSessionOptions) => Promise<UploadSession>
+    uploadFile: (
+      uploadSessionId: string,
+      options: UploadSessionFileOptions,
+    ) => Promise<UploadFileStageData>
+    getSession: (
+      uploadSessionId: string,
+      options?: GetUploadSessionOptions,
+    ) => Promise<UploadSession>
+  }
+
   constructor(options: MedicalSpatialClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "")
     this.token = options.token
@@ -496,6 +1019,15 @@ export class MedicalSpatialClient {
     this.assets = Object.freeze({
       read: (assetId: string, opts?: ReadAssetOptions) =>
         this.readAsset(assetId, opts),
+    })
+
+    this.uploads = Object.freeze({
+      createSession: (opts: CreateUploadSessionOptions) =>
+        this.createUploadSession(opts),
+      uploadFile: (uploadSessionId: string, opts: UploadSessionFileOptions) =>
+        this.uploadSessionFile(uploadSessionId, opts),
+      getSession: (uploadSessionId: string, opts?: GetUploadSessionOptions) =>
+        this.getUploadSession(uploadSessionId, opts),
     })
   }
 
@@ -846,6 +1378,92 @@ export class MedicalSpatialClient {
       contentRange: res.headers.get("content-range"),
       acceptRanges: res.headers.get("accept-ranges"),
     }
+  }
+
+  private async createUploadSession(
+    options: CreateUploadSessionOptions,
+  ): Promise<UploadSession> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "uploads.createSession",
+    )
+    const { json } = await this.requestJson("/v1/uploads", {
+      method: "POST",
+      body: {
+        workspaceId,
+        projectId: options.projectId,
+        ...(options.ttlSeconds !== undefined
+          ? { ttlSeconds: options.ttlSeconds }
+          : {}),
+      },
+      signal: options.signal,
+      operationId: "uploads.createSession",
+    })
+    return UploadSessionResponseSchema.parse(json).data
+  }
+
+  private async uploadSessionFile(
+    uploadSessionId: string,
+    options: UploadSessionFileOptions,
+  ): Promise<UploadFileStageData> {
+    const workspaceId = options.workspaceId ?? this.defaultWorkspaceId
+    const projectId = options.projectId ?? this.defaultProjectId
+    const params = new URLSearchParams()
+    if (workspaceId) params.set("workspaceId", workspaceId)
+    if (projectId) params.set("projectId", projectId)
+    params.set("fileName", options.fileName)
+
+    const isStream = isReadableStreamLike(options.data)
+    const bodyInit: BodyInit =
+      options.data instanceof Uint8Array
+        ? new Uint8Array(options.data)
+        : (options.data as BodyInit)
+
+    const init: RequestInit & { duplex?: "half" } = {
+      method: "POST",
+      headers: this.buildHeaders({
+        Accept: "application/json",
+        "Content-Type": options.mediaType ?? "application/dicom",
+        "X-MS-File-Name": options.fileName,
+        ...(workspaceId ? { "X-MS-Workspace-Id": workspaceId } : {}),
+        ...(projectId ? { "X-MS-Project-Id": projectId } : {}),
+      }),
+      body: bodyInit,
+      signal: options.signal,
+      ...(isStream ? { duplex: "half" as const } : {}),
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/v1/uploads/${encodeURIComponent(uploadSessionId)}/files?${params.toString()}`,
+      init,
+    )
+    if (!res.ok) {
+      await this.throwForErrorResponse(res, "uploads.stageFile")
+    }
+    const json = (await res.json()) as unknown
+    const parsed: UploadFileResponse = UploadFileResponseSchema.parse(json)
+    return parsed.data
+  }
+
+  private async getUploadSession(
+    uploadSessionId: string,
+    options?: GetUploadSessionOptions,
+  ): Promise<UploadSession> {
+    const workspaceId = options?.workspaceId ?? this.defaultWorkspaceId
+    const projectId = options?.projectId ?? this.defaultProjectId
+    const params = new URLSearchParams()
+    if (workspaceId) params.set("workspaceId", workspaceId)
+    if (projectId) params.set("projectId", projectId)
+    const qs = params.toString() ? `?${params.toString()}` : ""
+    const { json } = await this.requestJson(
+      `/v1/uploads/${encodeURIComponent(uploadSessionId)}${qs}`,
+      {
+        method: "GET",
+        signal: options?.signal,
+        operationId: "uploads.getSession",
+      },
+    )
+    return UploadSessionResponseSchema.parse(json).data
   }
 
   async listOperations(options?: {

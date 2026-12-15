@@ -89,7 +89,26 @@ import {
   WorkspaceInspectOutputSchema,
 } from "./projects.js"
 
+import {
+  CtSliceRescaleEntrySchema,
+  CtVolumePayloadSchema,
+  DicomDecodeCtRequestSchema,
+  StudyImportInputSchema,
+  StudyImportOutputSchema,
+  StudyImportSourceSchema,
+  StudyPayloadSchema,
+  UploadFileResponseSchema,
+  UploadSessionCreateRequestSchema,
+  UploadSessionResponseSchema,
+  UploadSessionSchema,
+  UploadStagedFileSchema,
+  WorkerDicomDecodeCtDataSchema,
+  WorkerDicomDecodeCtRequestSchema,
+  WorkerDicomDecodeCtResponseSchema,
+} from "./io-ct.js"
+
 export * from "./dicom-decode.js"
+export * from "./io-ct.js"
 export * from "./mask-checkpoint.js"
 export * from "./operations.js"
 export * from "./paths.js"
@@ -327,6 +346,21 @@ export interface ContractJsonSchemas {
     ArtifactListResponse: Record<string, unknown>
     ArtifactRevisionDetailData: Record<string, unknown>
     ArtifactRevisionDetailResponse: Record<string, unknown>
+    UploadStagedFile: Record<string, unknown>
+    UploadSession: Record<string, unknown>
+    UploadSessionCreateRequest: Record<string, unknown>
+    UploadSessionResponse: Record<string, unknown>
+    UploadFileResponse: Record<string, unknown>
+    StudyImportSource: Record<string, unknown>
+    StudyImportInput: Record<string, unknown>
+    StudyImportOutput: Record<string, unknown>
+    StudyPayload: Record<string, unknown>
+    CtSliceRescaleEntry: Record<string, unknown>
+    CtVolumePayload: Record<string, unknown>
+    DicomDecodeCtRequest: Record<string, unknown>
+    WorkerDicomDecodeCtData: Record<string, unknown>
+    WorkerDicomDecodeCtRequest: Record<string, unknown>
+    WorkerDicomDecodeCtResponse: Record<string, unknown>
   }
 }
 
@@ -572,6 +606,60 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       ArtifactRevisionDetailResponse: z.toJSONSchema(
         ArtifactRevisionDetailResponseSchema,
+      ) as Record<string, unknown>,
+      UploadStagedFile: z.toJSONSchema(UploadStagedFileSchema) as Record<
+        string,
+        unknown
+      >,
+      UploadSession: z.toJSONSchema(UploadSessionSchema) as Record<
+        string,
+        unknown
+      >,
+      UploadSessionCreateRequest: z.toJSONSchema(
+        UploadSessionCreateRequestSchema,
+      ) as Record<string, unknown>,
+      UploadSessionResponse: z.toJSONSchema(
+        UploadSessionResponseSchema,
+      ) as Record<string, unknown>,
+      UploadFileResponse: z.toJSONSchema(UploadFileResponseSchema) as Record<
+        string,
+        unknown
+      >,
+      StudyImportSource: z.toJSONSchema(StudyImportSourceSchema) as Record<
+        string,
+        unknown
+      >,
+      StudyImportInput: z.toJSONSchema(StudyImportInputSchema) as Record<
+        string,
+        unknown
+      >,
+      StudyImportOutput: z.toJSONSchema(StudyImportOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      StudyPayload: z.toJSONSchema(StudyPayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      CtSliceRescaleEntry: z.toJSONSchema(CtSliceRescaleEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      CtVolumePayload: z.toJSONSchema(CtVolumePayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      DicomDecodeCtRequest: z.toJSONSchema(
+        DicomDecodeCtRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerDicomDecodeCtData: z.toJSONSchema(
+        WorkerDicomDecodeCtDataSchema,
+      ) as Record<string, unknown>,
+      WorkerDicomDecodeCtRequest: z.toJSONSchema(
+        WorkerDicomDecodeCtRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerDicomDecodeCtResponse: z.toJSONSchema(
+        WorkerDicomDecodeCtResponseSchema,
       ) as Record<string, unknown>,
     },
   }

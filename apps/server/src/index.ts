@@ -1,4 +1,4 @@
-import { resolve } from "node:path"
+import { delimiter, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { serve } from "@hono/node-server"
 import { createServerRuntime } from "./app.js"
@@ -34,7 +34,14 @@ function parseCliArgs(argv: string[]): { host: string; port: number } {
 
 async function main(): Promise<void> {
   const { host, port } = parseCliArgs(process.argv.slice(2))
-  const runtime = createServerRuntime({ persistentWorker: true })
+  const allowedImportRoots = (process.env.MS_ALLOWED_IMPORT_ROOTS ?? "")
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+  const runtime = createServerRuntime({
+    persistentWorker: true,
+    ...(allowedImportRoots.length > 0 ? { allowedImportRoots } : {}),
+  })
 
   // Warm up worker on boot so status & PID are observable immediately.
   const initialWorker = await runtime.workerManager.probe()

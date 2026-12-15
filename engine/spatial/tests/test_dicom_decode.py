@@ -937,3 +937,226 @@ def test_enforces_sample_voxels_max_256_cap_and_strict_probe_verify_imports_bool
     assert rc_cli == 1
     assert res_cli["error"]["code"] == "INVALID_ARGUMENT"
     assert res_cli["error"]["details"]["maxSampleVoxels"] == 256
+
+
+def test_worker_dicom_decode_ct_series_shuffled_parity_progress_and_sandbox(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Offline stdio JSONL worker tests for standalone `dicom.decodeCtSeries` (MS-12)."""
+    orig_dir = tmp_path / "ct_orig"
+    shuf_dir = tmp_path / "ct_shuf"
+    out_orig = tmp_path / "out_orig"
+    out_shuf = tmp_path / "out_shuf"
+    orig_dir.mkdir()
+    shuf_dir.mkdir()
+
+    nz, ny, nx = 6, 16, 20
+    dz = 1.5
+    slices_meta = []
+    for z in range(nz):
+        sop_uid = f"1.2.826.0.1.3680043.8.498.5500.{z + 1}"
+        # Per-slice varying RescaleIntercept to prove per-slice rescale traceability
+        ds = _make_ct_slice(
+            z_index=z,
+            sop_uid=sop_uid,
+            ipp=(-10.0, -20.0, -100.0 + z * dz),
+            rows=ny,
+            cols=nx,
+            instance_number=100 - z,  # descending InstanceNumber vs +Z
+            rescale_slope=1.0,
+            rescale_intercept=-1024.0 + (z % 2) * 24.0,
+            slice_thickness=2.5,  # differs from true physical dz=1.5
+        )
+        orig_path = orig_dir / f"slice_{z:03d}.dcm"
+        pydicom.dcmwrite(orig_path, ds, enforce_file_format=True)
+        slices_meta.append((z, sop_uid, orig_path.read_bytes()))
+
+    rng = random.Random(20261215)
+    shuffled = list(slices_meta)
+    rng.shuffle(shuffled)
+    for idx, (_z, _sop, raw) in enumerate(shuffled):
+        (shuf_dir / f"rand_{idx:03d}.dcm").write_bytes(raw)
+
+    responses, stderr, rc = _run_worker(
+        [
+            {
+                "schemaVersion": 1,
+                "id": "ct-orig",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(orig_dir),
+                    "outputDir": str(out_orig),
+                    "allowedInputRoot": str(orig_dir),
+                    "allowedOutputRoot": str(out_orig),
+                },
+            },
+            {
+                "schemaVersion": 1,
+                "id": "ct-shuf",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(shuf_dir),
+                    "outputDir": str(out_shuf),
+                    "allowedInputRoot": str(shuf_dir),
+                    "allowedOutputRoot": str(out_shuf),
+                },
+            },
+            {
+                "schemaVersion": 1,
+                "id": "ct-escape-in",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(orig_dir),
+                    "outputDir": str(out_orig),
+                    "allowedInputRoot": str(shuf_dir),
+                    "allowedOutputRoot": str(out_orig),
+                },
+            },
+            {
+                "schemaVersion": 1,
+                "id": "ct-escape-out",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {
+                    "schemaVersion": 1,
+                    "ctDir": str(orig_dir),
+                    "outputDir": str(out_shuf),
+                    "allowedInputRoot": str(orig_dir),
+                    "allowedOutputRoot": str(out_orig),
+                },
+            },
+            {"id": "bye", "type": "shutdown"},
+        ],
+        extra_env={"MS_WORKER_ALLOWED_ROOT": str(tmp_path)},
+    )
+    assert rc == 0, stderr
+    assert "dicom.decodeCtSeries" in stderr
+
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for msg in responses:
+        by_id.setdefault(str(msg.get("id")), []).append(msg)
+
+    orig_msgs = by_id["ct-orig"]
+    shuf_msgs = by_id["ct-shuf"]
+    assert any(m.get("type") == "progress" for m in orig_msgs)
+    orig_res = [m for m in orig_msgs if m.get("type") != "progress"][-1]
+    shuf_res = [m for m in shuf_msgs if m.get("type") != "progress"][-1]
+    assert orig_res["ok"] is True
+    assert shuf_res["ok"] is True
+
+    d_orig = orig_res["result"]
+    d_shuf = shuf_res["result"]
+    assert d_orig["stagedBinaryFileName"] == "ct.int16.bin"
+    assert d_orig["ctRawBinarySha256"] == d_shuf["ctRawBinarySha256"]
+    assert d_orig["sourceSeriesDigestSha256"] == d_shuf["sourceSeriesDigestSha256"]
+    assert d_orig["regularGrid"] == d_shuf["regularGrid"]
+    assert d_orig["arrayDescriptor"] == d_shuf["arrayDescriptor"]
+    assert d_orig["physicalSliceSpacingMm"] == 1.5
+    assert d_orig["sliceThicknessTagMm"] == 2.5
+    assert d_orig["instanceNumberOrderRelativeToNormal"] == "descending"
+    assert d_orig["rescaleUniform"] is False
+    assert (out_orig / "ct.int16.bin").read_bytes() == (out_shuf / "ct.int16.bin").read_bytes()
+    assert len(d_shuf["slices"]) == nz
+    for z in range(nz):
+        assert d_shuf["slices"][z]["zIndex"] == z
+        assert d_shuf["slices"][z]["sopInstanceUid"] == d_orig["slices"][z]["sopInstanceUid"]
+        assert d_shuf["slices"][z]["rescaleIntercept"] == -1024.0 + (z % 2) * 24.0
+        assert d_shuf["slices"][z]["sourceFileName"].startswith("rand_")
+
+    # Sandbox boundary rejections
+    esc_in = [m for m in by_id["ct-escape-in"] if m.get("type") != "progress"][-1]
+    esc_out = [m for m in by_id["ct-escape-out"] if m.get("type") != "progress"][-1]
+    assert esc_in["ok"] is False and esc_in["error"]["code"] == "PERMISSION_DENIED"
+    assert esc_out["ok"] is False and esc_out["error"]["code"] == "PERMISSION_DENIED"
+
+
+def test_worker_dicom_decode_ct_series_negative_cases(tmp_path: pathlib.Path) -> None:
+    """Verify dicom.decodeCtSeries explicitly rejects bad geometry, unsupported formats, and non-DICOM."""
+    out_dir = tmp_path / "out"
+
+    # 1. Missing slice gap
+    gap_dir = tmp_path / "gap_ct"
+    gap_dir.mkdir()
+    for z in (0, 1, 3, 4):
+        ds = _make_ct_slice(z_index=z, sop_uid=f"1.2.826.0.1.3680043.8.498.6100.{z}", ipp=(0.0, 0.0, z * 1.5))
+        pydicom.dcmwrite(gap_dir / f"s{z}.dcm", ds, enforce_file_format=True)
+
+    # 2. Non-DICOM garbage file
+    bad_dir = tmp_path / "bad_ct"
+    bad_dir.mkdir()
+    (bad_dir / "a.dcm").write_bytes(b"not a dicom file")
+    (bad_dir / "b.dcm").write_bytes(b"also not dicom")
+
+    # 3. Non-CT modality (MR)
+    mr_dir = tmp_path / "mr_ct"
+    mr_dir.mkdir()
+    for z in (0, 1):
+        ds = _make_ct_slice(z_index=z, sop_uid=f"1.2.826.0.1.3680043.8.498.6200.{z}", ipp=(0.0, 0.0, z * 1.5))
+        ds.Modality = "MR"
+        pydicom.dcmwrite(mr_dir / f"m{z}.dcm", ds, enforce_file_format=True)
+
+    # 4. Compressed TransferSyntaxUID (JPEG2000)
+    comp_dir = tmp_path / "comp_ct"
+    comp_dir.mkdir()
+    for z in (0, 1):
+        ds = _make_ct_slice(
+            z_index=z,
+            sop_uid=f"1.2.826.0.1.3680043.8.498.6300.{z}",
+            ipp=(0.0, 0.0, z * 1.5),
+            transfer_syntax_uid="1.2.840.10008.1.2.4.90",
+        )
+        ds.PixelData = encapsulate([b"\x00\x01\x02\x03"])
+        pydicom.dcmwrite(comp_dir / f"c{z}.dcm", ds, enforce_file_format=True)
+
+    responses, stderr, rc = _run_worker(
+        [
+            {
+                "schemaVersion": 1,
+                "id": "gap",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {"schemaVersion": 1, "ctDir": str(gap_dir), "outputDir": str(out_dir)},
+            },
+            {
+                "schemaVersion": 1,
+                "id": "bad",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {"schemaVersion": 1, "ctDir": str(bad_dir), "outputDir": str(out_dir)},
+            },
+            {
+                "schemaVersion": 1,
+                "id": "mr",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {"schemaVersion": 1, "ctDir": str(mr_dir), "outputDir": str(out_dir)},
+            },
+            {
+                "schemaVersion": 1,
+                "id": "comp",
+                "type": "operation",
+                "operation": "dicom.decodeCtSeries",
+                "payload": {"schemaVersion": 1, "ctDir": str(comp_dir), "outputDir": str(out_dir)},
+            },
+            {"id": "bye", "type": "shutdown"},
+        ]
+    )
+    assert rc == 0, stderr
+    final = {m["id"]: m for m in responses if m.get("type") != "progress"}
+    assert final["gap"]["ok"] is False
+    assert final["gap"]["error"]["code"] == "SPATIAL_MISMATCH"
+    assert final["gap"]["error"]["details"]["reason"] == "MISSING_SLICE_GAP"
+    assert final["bad"]["ok"] is False
+    assert final["bad"]["error"]["code"] == "INVALID_ARGUMENT"
+    assert final["mr"]["ok"] is False
+    assert final["mr"]["error"]["code"] == "UNSUPPORTED_FORMAT"
+    assert final["mr"]["error"]["details"]["reason"] == "UNSUPPORTED_MODALITY"
+    assert final["comp"]["ok"] is False
+    assert final["comp"]["error"]["code"] == "UNSUPPORTED_FORMAT"
+    assert final["comp"]["error"]["details"]["reason"] == "UNSUPPORTED_TRANSFER_SYNTAX"

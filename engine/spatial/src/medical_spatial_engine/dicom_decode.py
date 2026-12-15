@@ -15,12 +15,14 @@ Implements Medical Spatial M0 spatial & storage invariants (docs/plan.md ยง5.3โ€
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import os
 import pathlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -129,13 +131,31 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _atomic_write_bytes(target: pathlib.Path, data: bytes) -> str:
-    target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
         with tmp_path.open("wb") as fh:
             fh.write(data)
             fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, target)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise DicomDecodeError(
+                "LIMIT_EXCEEDED",
+                "Insufficient disk space (ENOSPC) while writing decoded binary output.",
+                details={"errno": "ENOSPC", "stage": "worker_output"},
+                retryable=True,
+                suggestions=[
+                    "Free disk space in the workspace staging directory and retry.",
+                ],
+            ) from exc
+        raise DicomDecodeError(
+            "WORKER_FAILED",
+            "Failed to write decoded binary output to staging directory.",
+            details={"osError": type(exc).__name__},
+            retryable=True,
+        ) from exc
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -152,6 +172,7 @@ def _resolve_authorized_path(
     *,
     allowed_root: str | pathlib.Path | None,
     label: str,
+    extra_roots: list[tuple[str, str | pathlib.Path]] | None = None,
 ) -> pathlib.Path:
     if isinstance(raw_path, str):
         if not raw_path.strip():
@@ -178,6 +199,8 @@ def _resolve_authorized_path(
         boundary_roots.append(("MS_WORKER_ALLOWED_ROOT", env_root.strip()))
     if allowed_root is not None:
         boundary_roots.append(("allowedRoot", allowed_root))
+    if extra_roots:
+        boundary_roots.extend(extra_roots)
 
     for root_label, raw_root in boundary_roots:
         try:
@@ -299,6 +322,8 @@ def compute_canonical_logical_mask_sha256(mask_zyx: np.ndarray) -> str:
 @dataclass
 class _CtSliceRecord:
     dataset: pydicom.Dataset
+    source_file_name: str
+    source_byte_length: int
     source_sha256: str
     sop_uid: str
     series_uid: str
@@ -333,6 +358,7 @@ def _read_ct_series(
     np.ndarray,
     np.ndarray,
     tuple[float, float],
+    list[dict[str, Any]],
 ]:
     if not ct_dir.exists() or not ct_dir.is_dir():
         raise DicomDecodeError(
@@ -356,7 +382,21 @@ def _read_ct_series(
     for idx, fpath in enumerate(candidate_files):
         ctx = f"ct-file[{idx}]"
         try:
-            ds = pydicom.dcmread(fpath, force=False)
+            resolved_file = fpath.resolve()
+        except OSError as exc:
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                f"Unable to resolve DICOM file at {ctx}.",
+                details={"context": ctx, "errorType": type(exc).__name__},
+            ) from exc
+        if not resolved_file.is_relative_to(ct_dir):
+            raise DicomDecodeError(
+                "PERMISSION_DENIED",
+                f"DICOM file at {ctx} escapes the authorized CT input directory.",
+                details={"context": ctx, "reason": "SYMLINK_ESCAPE"},
+            )
+        try:
+            ds = pydicom.dcmread(resolved_file, force=False)
         except Exception as exc:
             raise DicomDecodeError(
                 "INVALID_ARGUMENT",
@@ -491,7 +531,9 @@ def _read_ct_series(
         records.append(
             _CtSliceRecord(
                 dataset=ds,
-                source_sha256=_sha256_file(fpath),
+                source_file_name=fpath.name,
+                source_byte_length=int(resolved_file.stat().st_size),
+                source_sha256=_sha256_file(resolved_file),
                 sop_uid=sop_uid,
                 series_uid=series_uid,
                 study_uid=study_uid,
@@ -748,6 +790,7 @@ def _read_ct_series(
     sop_to_ipp: dict[str, np.ndarray] = {}
     rescale_per_z: list[tuple[float, float]] = []
     slice_order: list[dict[str, Any]] = []
+    slice_files: list[dict[str, Any]] = []
 
     hu_min = math.inf
     hu_max = -math.inf
@@ -792,6 +835,19 @@ def _read_ct_series(
                 "rescaleSlope": rec.rescale_slope,
                 "rescaleIntercept": rec.rescale_intercept,
                 "sourceSha256": rec.source_sha256,
+            }
+        )
+        slice_files.append(
+            {
+                "zIndex": z,
+                "sopInstanceUid": rec.sop_uid,
+                "instanceNumber": rec.instance_number,
+                "imagePositionPatient": _round_list(rec.ipp.tolist(), 6),
+                "rescaleSlope": rec.rescale_slope,
+                "rescaleIntercept": rec.rescale_intercept,
+                "sourceFileName": rec.source_file_name,
+                "sha256": rec.source_sha256,
+                "byteLength": rec.source_byte_length,
             }
         )
 
@@ -898,6 +954,7 @@ def _read_ct_series(
         voxel_to_world,
         ref.iop,
         ref.pixel_spacing_yx,
+        slice_files,
     )
 
 
@@ -1577,6 +1634,7 @@ def decode_ct_and_binary_seg(
         voxel_to_world,
         ct_iop,
         ct_pixel_spacing_yx,
+        _slice_files,
     ) = _read_ct_series(resolved_ct_dir, max_allocation_bytes=max_allocation_bytes)
 
     voxel_volume_mm3 = abs(float(np.linalg.det(voxel_to_world[:3, :3])))
@@ -1729,4 +1787,148 @@ def run_dicom_decode_pair_operation(payload: Any) -> dict[str, Any]:
         out_dir=out_dir,
         allowed_root=allowed_root,
         sample_voxels=sample_voxels,
+    )
+
+
+def decode_ct_series(
+    ct_dir: str | pathlib.Path,
+    output_dir: str | pathlib.Path,
+    *,
+    allowed_root: str | pathlib.Path | None = None,
+    allowed_input_root: str | pathlib.Path | None = None,
+    allowed_output_root: str | pathlib.Path | None = None,
+    max_allocation_bytes: int = DEFAULT_MAX_ALLOCATION_BYTES * 2,
+    emit_progress: Callable[[int, str, str], None] | None = None,
+    emit_stderr: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Decode a standalone single-frame CT DICOM directory into contiguous little-endian raw bytes."""
+    input_extra: list[tuple[str, str | pathlib.Path]] = []
+    if allowed_input_root is not None:
+        input_extra.append(("allowedInputRoot", allowed_input_root))
+    output_extra: list[tuple[str, str | pathlib.Path]] = []
+    if allowed_output_root is not None:
+        output_extra.append(("allowedOutputRoot", allowed_output_root))
+
+    resolved_ct_dir = _resolve_authorized_path(
+        ct_dir,
+        allowed_root=allowed_root,
+        label="ctDir",
+        extra_roots=input_extra or None,
+    )
+    resolved_output_dir = _resolve_authorized_path(
+        output_dir,
+        allowed_root=allowed_root,
+        label="outputDir",
+        extra_roots=output_extra or None,
+    )
+
+    if emit_stderr is not None:
+        emit_stderr("[spatial-worker] dicom.decodeCtSeries reading and sorting CT slices")
+    if emit_progress is not None:
+        emit_progress(10, "decoding", "Reading and validating single-frame CT DICOM series.")
+
+    (
+        ct_raw,
+        ct_summary,
+        _sop_to_z,
+        _sop_to_ipp,
+        _rescale_per_z,
+        _voxel_to_world,
+        _ct_iop,
+        _ct_pixel_spacing_yx,
+        slice_files,
+    ) = _read_ct_series(resolved_ct_dir, max_allocation_bytes=max_allocation_bytes)
+
+    if emit_progress is not None:
+        emit_progress(
+            70,
+            "staging",
+            f"Writing contiguous little-endian CT volume ({ct_summary['sliceCount']} slices).",
+        )
+
+    dtype_name = str(ct_summary["grid"]["dtype"])
+    staged_binary_name = f"ct.{dtype_name}.bin"
+    raw_bytes = ct_raw.tobytes(order="C")
+    ct_bin_sha = _atomic_write_bytes(resolved_output_dir / staged_binary_name, raw_bytes)
+
+    if emit_stderr is not None:
+        emit_stderr(
+            f"[spatial-worker] dicom.decodeCtSeries staged {staged_binary_name} "
+            f"slices={ct_summary['sliceCount']} bytes={len(raw_bytes)} sha256={ct_bin_sha[:12]}"
+        )
+    if emit_progress is not None:
+        emit_progress(90, "staged", "Decoded CT binary staged for Core verification.")
+
+    result: dict[str, Any] = {
+        "schemaVersion": SCHEMA_VERSION,
+        "status": "ok",
+        **({"patientId": ct_summary["patientId"]} if "patientId" in ct_summary else {}),
+        "studyInstanceUid": ct_summary["studyInstanceUID"],
+        "seriesInstanceUid": ct_summary["seriesInstanceUID"],
+        "frameOfReferenceUid": ct_summary["frameOfReferenceUID"],
+        "modality": "CT",
+        "transferSyntaxUid": ct_summary["transferSyntaxUID"],
+        "sliceCount": ct_summary["sliceCount"],
+        "sliceThicknessTagMm": ct_summary["sliceThicknessTagMm"],
+        "physicalSliceSpacingMm": ct_summary["physicalSliceSpacingMm"],
+        "physicalSpacingMaxDeviationMm": ct_summary["physicalSpacingMaxDeviationMm"],
+        "maxLateralDriftMm": ct_summary["maxLateralDriftMm"],
+        "instanceNumberOrderRelativeToNormal": ct_summary["instanceNumberOrderRelativeToNormal"],
+        "regularGrid": ct_summary["grid"],
+        "arrayDescriptor": ct_summary["arrayDescriptor"],
+        "stagedBinaryFileName": staged_binary_name,
+        "ctRawBinarySha256": ct_bin_sha,
+        "ctRawBinaryByteLength": int(len(raw_bytes)),
+        "sourceSeriesDigestSha256": ct_summary["sourceSeriesDigestSha256"],
+        "rescaleUniform": ct_summary["rescaleUniform"],
+        "rescaleSlopeRange": ct_summary["rescaleSlopeRange"],
+        "rescaleInterceptRange": ct_summary["rescaleInterceptRange"],
+        "huRange": ct_summary["huRange"],
+        "fovComparison": ct_summary["fovComparison"],
+        "slices": slice_files,
+    }
+    return result
+
+
+def run_dicom_decode_ct_operation(
+    payload: Any,
+    *,
+    emit_progress: Callable[[int, str, str], None] | None = None,
+    emit_stderr: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute worker stdio JSONL operation `dicom.decodeCtSeries`."""
+    try:
+        check_schema_version(payload, SCHEMA_VERSION)
+    except Exception as exc:
+        code = getattr(exc, "code", "INVALID_ARGUMENT")
+        message = getattr(exc, "message", "Invalid dicom.decodeCtSeries request payload.")
+        details = getattr(exc, "details", None)
+        suggestions = getattr(exc, "suggestions", None)
+        raise DicomDecodeError(code, message, details=details, suggestions=suggestions) from exc
+
+    ct_dir = payload.get("ctDir")
+    output_dir = payload.get("outputDir")
+    allowed_root = payload.get("allowedRoot")
+    allowed_input_root = payload.get("allowedInputRoot")
+    allowed_output_root = payload.get("allowedOutputRoot")
+
+    if not isinstance(ct_dir, str) or not ct_dir.strip():
+        raise DicomDecodeError("INVALID_ARGUMENT", "ctDir must be a non-empty string.")
+    if not isinstance(output_dir, str) or not output_dir.strip():
+        raise DicomDecodeError("INVALID_ARGUMENT", "outputDir must be a non-empty string.")
+    if allowed_root is not None and (not isinstance(allowed_root, str) or not allowed_root.strip()):
+        raise DicomDecodeError("INVALID_ARGUMENT", "allowedRoot must be a non-empty string when provided.")
+    if allowed_input_root is not None and (not isinstance(allowed_input_root, str) or not allowed_input_root.strip()):
+        raise DicomDecodeError("INVALID_ARGUMENT", "allowedInputRoot must be a non-empty string when provided.")
+    if allowed_output_root is not None and (not isinstance(allowed_output_root, str) or not allowed_output_root.strip()):
+        raise DicomDecodeError("INVALID_ARGUMENT", "allowedOutputRoot must be a non-empty string when provided.")
+
+    return decode_ct_series(
+        ct_dir=ct_dir,
+        output_dir=output_dir,
+        allowed_root=allowed_root,
+        allowed_input_root=allowed_input_root,
+        allowed_output_root=allowed_output_root,
+        emit_progress=emit_progress,
+        emit_stderr=emit_stderr,
     )
