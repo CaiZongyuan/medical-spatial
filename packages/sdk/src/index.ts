@@ -1,5 +1,10 @@
 import {
   ApiErrorResponseSchema,
+  type ArtifactKind,
+  type ArtifactListData,
+  ArtifactListResponseSchema,
+  type ArtifactRevisionDetailData,
+  ArtifactRevisionDetailResponseSchema,
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
   type ErrorCode,
@@ -9,12 +14,24 @@ import {
   JobRecordSchema,
   type OperationDescriptor,
   OperationDescriptorSchema,
+  type OperationReceipt,
+  OperationReceiptSchema,
+  type ProjectCreateOutput,
+  ProjectCreateOutputSchema,
+  type ProjectInspectOutput,
+  ProjectInspectOutputSchema,
+  type ProjectListOutput,
+  ProjectListOutputSchema,
+  type ProjectRecord,
+  SERVICE_PROTOCOL_VERSION,
   type SseEventEnvelope,
   SseEventEnvelopeSchema,
   type SseResyncSnapshot,
   SseResyncSnapshotSchema,
   type SyncOperationResponse,
   SyncOperationResponseSchema,
+  type WorkspaceInspectOutput,
+  WorkspaceInspectOutputSchema,
 } from "@medical-spatial/contracts"
 
 export class MedicalSpatialApiError extends Error {
@@ -67,8 +84,87 @@ export interface MedicalSpatialClientOptions {
   readonly origin?: string
   readonly workspaceId?: string
   readonly projectId?: string
+  readonly protocolVersion?: number | string
   readonly fetch?: typeof globalThis.fetch
   readonly headers?: Record<string, string>
+}
+
+export interface WorkspaceInspectOptions {
+  readonly workspaceId?: string
+  readonly includeJobs?: boolean
+  readonly projectLimit?: number
+  readonly projectCursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface CreateProjectOptions {
+  readonly name: string
+  readonly projectId?: string
+  readonly idempotencyKey: string
+  readonly workspaceId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface CreateProjectResult {
+  readonly workspaceId: string
+  readonly projectId: string
+  readonly project: ProjectRecord
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ListProjectsOptions {
+  readonly workspaceId?: string
+  readonly limit?: number
+  readonly cursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ProjectInspectOptions {
+  readonly kind?: ArtifactKind
+  readonly limit?: number
+  readonly cursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ListArtifactsOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly kind?: ArtifactKind
+  readonly limit?: number
+  readonly cursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface GetArtifactRevisionOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly signal?: AbortSignal
+}
+
+export type ByteRangeSpec =
+  | string
+  | { readonly start: number; readonly end?: number }
+
+export interface ReadAssetOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly range?: ByteRangeSpec
+  readonly signal?: AbortSignal
+}
+
+export interface ReadAssetResponse {
+  readonly assetId: string
+  readonly workspaceId: string
+  readonly projectId: string | null
+  readonly status: number
+  readonly mediaType: string
+  readonly byteLength: number
+  readonly bytes: Uint8Array
+  readonly sha256: string | null
+  readonly cacheStatus: string | null
+  readonly contentRange: string | null
+  readonly acceptRanges: string | null
 }
 
 export interface ExecuteOperationOptions {
@@ -188,6 +284,153 @@ function parseSseFrame(rawBlock: string): ParsedSseBlock | null {
   }
 }
 
+function assertSyncOperationResponse<TData>(
+  res: SyncOperationResponse<TData> | AsyncOperationResponse,
+  operationId: string,
+): SyncOperationResponse<TData> {
+  if (isAsyncOperationResponse(res)) {
+    throw new MedicalSpatialApiError({
+      code: "INTERNAL_ERROR",
+      message: `Unexpected async response from ${operationId}.`,
+      httpStatus: 202,
+      retryable: false,
+      operationId,
+    })
+  }
+  return res
+}
+
+function formatRangeHeader(range: ByteRangeSpec): string {
+  if (typeof range === "string") {
+    const trimmed = range.trim()
+    return trimmed.toLowerCase().startsWith("bytes=")
+      ? trimmed
+      : `bytes=${trimmed}`
+  }
+  return range.end !== undefined
+    ? `bytes=${range.start}-${range.end}`
+    : `bytes=${range.start}-`
+}
+
+export class ProjectClient {
+  readonly workspaceId: string
+  readonly projectId: string
+  private readonly client: MedicalSpatialClient
+
+  readonly artifacts: {
+    list: (
+      options?: Omit<ListArtifactsOptions, "workspaceId" | "projectId">,
+    ) => Promise<ArtifactListData>
+    getRevision: (
+      artifactId: string,
+      revision: number,
+      options?: Omit<GetArtifactRevisionOptions, "workspaceId" | "projectId">,
+    ) => Promise<ArtifactRevisionDetailData>
+  }
+
+  readonly assets: {
+    read: (
+      assetId: string,
+      options?: Omit<ReadAssetOptions, "workspaceId" | "projectId">,
+    ) => Promise<ReadAssetResponse>
+  }
+
+  constructor(
+    client: MedicalSpatialClient,
+    workspaceId: string,
+    projectId: string,
+  ) {
+    this.client = client
+    this.workspaceId = workspaceId
+    this.projectId = projectId
+
+    this.artifacts = Object.freeze({
+      list: (options?: Omit<ListArtifactsOptions, "workspaceId" | "projectId">) =>
+        this.client.artifacts.list({
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      getRevision: (
+        artifactId: string,
+        revision: number,
+        options?: Omit<GetArtifactRevisionOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.artifacts.getRevision(artifactId, revision, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+    })
+
+    this.assets = Object.freeze({
+      read: (
+        assetId: string,
+        options?: Omit<ReadAssetOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.assets.read(assetId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+    })
+
+    Object.freeze(this)
+  }
+
+  async inspect(
+    options?: ProjectInspectOptions,
+  ): Promise<ProjectInspectOutput> {
+    const res = await this.client.executeOperation<ProjectInspectOutput>(
+      "project.inspect",
+      {
+        ...(options?.kind !== undefined ? { kind: options.kind } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+      },
+      {
+        workspaceId: this.workspaceId,
+        projectId: this.projectId,
+        signal: options?.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "project.inspect")
+    return ProjectInspectOutputSchema.parse(syncRes.data)
+  }
+
+  executeOperation<TData = unknown>(
+    operationId: string,
+    input: unknown,
+    options?: Omit<ExecuteOperationOptions, "workspaceId" | "projectId">,
+  ): Promise<SyncOperationResponse<TData> | AsyncOperationResponse> {
+    return this.client.executeOperation<TData>(operationId, input, {
+      ...options,
+      workspaceId: this.workspaceId,
+      projectId: this.projectId,
+    })
+  }
+
+  readEventsSnapshot(
+    options?: Omit<ReadEventsSnapshotOptions, "workspaceId" | "projectId">,
+  ): Promise<EventsSnapshotResult> {
+    return this.client.readEventsSnapshot({
+      ...options,
+      workspaceId: this.workspaceId,
+      projectId: this.projectId,
+    })
+  }
+
+  subscribeEvents(
+    options?: Omit<SubscribeEventsOptions, "workspaceId" | "projectId">,
+  ): AsyncGenerator<SseStreamItem, void, unknown> {
+    return this.client.subscribeEvents({
+      ...options,
+      workspaceId: this.workspaceId,
+      projectId: this.projectId,
+    })
+  }
+}
+
 export class MedicalSpatialClient {
   private readonly baseUrl: string
   private readonly token?: string
@@ -195,8 +438,31 @@ export class MedicalSpatialClient {
   private readonly origin?: string
   private readonly defaultWorkspaceId?: string
   private readonly defaultProjectId?: string
+  private readonly protocolVersion: string
   private readonly fetchImpl: typeof globalThis.fetch
   private readonly extraHeaders: Record<string, string>
+
+  readonly projects: {
+    create: (options: CreateProjectOptions) => Promise<CreateProjectResult>
+    list: (options?: ListProjectsOptions) => Promise<ProjectListOutput>
+    open: (projectId: string, options?: { workspaceId?: string }) => ProjectClient
+  }
+
+  readonly artifacts: {
+    list: (options?: ListArtifactsOptions) => Promise<ArtifactListData>
+    getRevision: (
+      artifactId: string,
+      revision: number,
+      options?: GetArtifactRevisionOptions,
+    ) => Promise<ArtifactRevisionDetailData>
+  }
+
+  readonly assets: {
+    read: (
+      assetId: string,
+      options?: ReadAssetOptions,
+    ) => Promise<ReadAssetResponse>
+  }
 
   constructor(options: MedicalSpatialClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "")
@@ -205,14 +471,59 @@ export class MedicalSpatialClient {
     this.origin = options.origin
     this.defaultWorkspaceId = options.workspaceId
     this.defaultProjectId = options.projectId
+    this.protocolVersion = String(
+      options.protocolVersion ?? SERVICE_PROTOCOL_VERSION,
+    )
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis)
     this.extraHeaders = { ...(options.headers ?? {}) }
+
+    this.projects = Object.freeze({
+      create: (opts: CreateProjectOptions) => this.createProject(opts),
+      list: (opts?: ListProjectsOptions) => this.listProjects(opts),
+      open: (projectId: string, opts?: { workspaceId?: string }) =>
+        this.openProject(projectId, opts),
+    })
+
+    this.artifacts = Object.freeze({
+      list: (opts?: ListArtifactsOptions) => this.listArtifacts(opts),
+      getRevision: (
+        artifactId: string,
+        revision: number,
+        opts?: GetArtifactRevisionOptions,
+      ) => this.getArtifactRevision(artifactId, revision, opts),
+    })
+
+    this.assets = Object.freeze({
+      read: (assetId: string, opts?: ReadAssetOptions) =>
+        this.readAsset(assetId, opts),
+    })
+  }
+
+  private resolveRequiredWorkspaceId(
+    explicitWorkspaceId: string | undefined,
+    operationId: string,
+  ): string {
+    const workspaceId = explicitWorkspaceId ?? this.defaultWorkspaceId
+    if (!workspaceId) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message:
+          "workspaceId must be provided either in client options or call options.",
+        httpStatus: 400,
+        retryable: false,
+        operationId,
+      })
+    }
+    return workspaceId
   }
 
   private buildHeaders(
     additional?: Record<string, string | undefined>,
   ): Record<string, string> {
-    const headers: Record<string, string> = { ...this.extraHeaders }
+    const headers: Record<string, string> = {
+      "X-MS-Protocol-Version": this.protocolVersion,
+      ...this.extraHeaders,
+    }
     if (this.token) {
       headers["Authorization"] = `Bearer ${this.token}`
     } else if (this.sessionToken) {
@@ -310,6 +621,233 @@ export class MedicalSpatialClient {
     return HealthResponseSchema.parse(json)
   }
 
+  async workspaceInspect(
+    options?: WorkspaceInspectOptions,
+  ): Promise<WorkspaceInspectOutput> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "workspace.inspect",
+    )
+    const res = await this.executeOperation<WorkspaceInspectOutput>(
+      "workspace.inspect",
+      {
+        ...(options?.includeJobs !== undefined
+          ? { includeJobs: options.includeJobs }
+          : {}),
+        ...(options?.projectLimit !== undefined
+          ? { projectLimit: options.projectLimit }
+          : {}),
+        ...(options?.projectCursor !== undefined
+          ? { projectCursor: options.projectCursor }
+          : {}),
+      },
+      {
+        workspaceId,
+        projectId: undefined,
+        signal: options?.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "workspace.inspect")
+    return WorkspaceInspectOutputSchema.parse(syncRes.data)
+  }
+
+  private async createProject(
+    options: CreateProjectOptions,
+  ): Promise<CreateProjectResult> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "project.create",
+    )
+    const res = await this.executeOperation<ProjectCreateOutput>(
+      "project.create",
+      {
+        name: options.name,
+        ...(options.projectId !== undefined
+          ? { projectId: options.projectId }
+          : {}),
+      },
+      {
+        workspaceId,
+        projectId: undefined,
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "project.create")
+    const parsedData = ProjectCreateOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing operation receipt from project.create.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "project.create",
+      })
+    }
+    const parsedReceipt = OperationReceiptSchema.parse(syncRes.receipt)
+    return {
+      workspaceId: parsedData.workspaceId,
+      projectId: parsedData.projectId,
+      project: parsedData.project,
+      receipt: parsedReceipt,
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  private async listProjects(
+    options?: ListProjectsOptions,
+  ): Promise<ProjectListOutput> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "project.list",
+    )
+    const res = await this.executeOperation<ProjectListOutput>(
+      "project.list",
+      {
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+      },
+      {
+        workspaceId,
+        projectId: undefined,
+        signal: options?.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "project.list")
+    return ProjectListOutputSchema.parse(syncRes.data)
+  }
+
+  private openProject(
+    projectId: string,
+    options?: { workspaceId?: string },
+  ): ProjectClient {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "project.open",
+    )
+    const trimmedProjectId = projectId.trim()
+    if (!trimmedProjectId) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: "projectId must be a non-empty string.",
+        httpStatus: 400,
+        retryable: false,
+        operationId: "project.open",
+      })
+    }
+    return new ProjectClient(this, workspaceId, trimmedProjectId)
+  }
+
+  private async listArtifacts(
+    options?: ListArtifactsOptions,
+  ): Promise<ArtifactListData> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "artifacts.list",
+    )
+    const projectId =
+      options && "projectId" in options
+        ? options.projectId
+        : this.defaultProjectId
+    const params = new URLSearchParams()
+    params.set("workspaceId", workspaceId)
+    if (projectId) params.set("projectId", projectId)
+    if (options?.kind) params.set("kind", options.kind)
+    if (options?.limit !== undefined) params.set("limit", String(options.limit))
+    if (options?.cursor) params.set("cursor", options.cursor)
+
+    const { json } = await this.requestJson(
+      `/v1/artifacts?${params.toString()}`,
+      {
+        method: "GET",
+        signal: options?.signal,
+        operationId: "artifacts.list",
+      },
+    )
+    return ArtifactListResponseSchema.parse(json).data
+  }
+
+  private async getArtifactRevision(
+    artifactId: string,
+    revision: number,
+    options?: GetArtifactRevisionOptions,
+  ): Promise<ArtifactRevisionDetailData> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "artifacts.getRevision",
+    )
+    const projectId =
+      options && "projectId" in options
+        ? options.projectId
+        : this.defaultProjectId
+    const params = new URLSearchParams()
+    params.set("workspaceId", workspaceId)
+    if (projectId) params.set("projectId", projectId)
+
+    const { json } = await this.requestJson(
+      `/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(String(revision))}?${params.toString()}`,
+      {
+        method: "GET",
+        signal: options?.signal,
+        operationId: "artifacts.getRevision",
+      },
+    )
+    return ArtifactRevisionDetailResponseSchema.parse(json).data
+  }
+
+  private async readAsset(
+    assetId: string,
+    options?: ReadAssetOptions,
+  ): Promise<ReadAssetResponse> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "asset.read",
+    )
+    const projectId =
+      options && "projectId" in options
+        ? options.projectId
+        : this.defaultProjectId
+    const params = new URLSearchParams()
+    params.set("workspaceId", workspaceId)
+    if (projectId) params.set("projectId", projectId)
+
+    const headers = this.buildHeaders(
+      options?.range !== undefined
+        ? { Range: formatRangeHeader(options.range) }
+        : undefined,
+    )
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/v1/assets/${encodeURIComponent(assetId)}?${params.toString()}`,
+      {
+        method: "GET",
+        headers,
+        signal: options?.signal,
+      },
+    )
+
+    if (!res.ok) {
+      await this.throwForErrorResponse(res, "asset.read")
+    }
+
+    const buffer = await res.arrayBuffer()
+    const bytes = new Uint8Array(buffer)
+    return {
+      assetId,
+      workspaceId,
+      projectId: projectId ?? null,
+      status: res.status,
+      mediaType:
+        res.headers.get("content-type") ?? "application/octet-stream",
+      byteLength: bytes.byteLength,
+      bytes,
+      sha256: res.headers.get("x-ms-asset-sha256"),
+      cacheStatus: res.headers.get("x-ms-cache"),
+      contentRange: res.headers.get("content-range"),
+      acceptRanges: res.headers.get("accept-ranges"),
+    }
+  }
+
   async listOperations(options?: {
     signal?: AbortSignal
   }): Promise<OperationDescriptor[]> {
@@ -365,7 +903,10 @@ export class MedicalSpatialClient {
       })
     }
 
-    const projectId = options?.projectId ?? this.defaultProjectId
+    const projectId =
+      options && "projectId" in options
+        ? options.projectId
+        : this.defaultProjectId
     const { status, json } = await this.requestJson(
       `/v1/operations/${encodeURIComponent(operationId)}`,
       {
@@ -515,7 +1056,10 @@ export class MedicalSpatialClient {
       })
     }
 
-    const projectId = options?.projectId ?? this.defaultProjectId
+    const projectId =
+      options && "projectId" in options
+        ? options.projectId
+        : this.defaultProjectId
     const follow = options?.follow ?? true
     const reconnect = options?.reconnect ?? false
     const reconnectDelayMs = options?.reconnectDelayMs ?? 150

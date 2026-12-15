@@ -62,10 +62,15 @@ export const SyncOperationResponseSchema = z.looseObject({
   receipt: OperationReceiptSchema.optional(),
   replayed: z.boolean().optional(),
 })
-export type SyncOperationResponse<TData = unknown> = Omit<
-  z.infer<typeof SyncOperationResponseSchema>,
-  "data"
-> & { data: TData }
+export type SyncOperationResponse<TData = unknown> = {
+  [key: string]: unknown
+  ok: true
+  operationId: string
+  operationVersion: string
+  data: TData
+  receipt?: z.infer<typeof OperationReceiptSchema>
+  replayed?: boolean
+}
 
 export const AsyncOperationResponseSchema = z.looseObject({
   ok: z.literal(true),

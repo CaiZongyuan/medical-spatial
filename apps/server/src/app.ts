@@ -2,6 +2,9 @@ import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
 import {
   ApiErrorResponseSchema,
+  ArtifactKindSchema,
+  ArtifactListResponseSchema,
+  ArtifactRevisionDetailResponseSchema,
   type AuthPrincipal,
   CreateProjectRequestSchema,
   type ErrorCode,
@@ -18,12 +21,13 @@ import {
   SseResyncSnapshotSchema,
   type WorkspaceEvent,
   exportContractJsonSchemas,
+  resolveAuthorizedProjectIds,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
   CoreStoreError,
   OperationRegistry,
-  registerBuiltinProbeOperations,
+  registerDefaultCoreOperations,
 } from "@medical-spatial/core"
 import {
   SpatialValidationError,
@@ -50,7 +54,10 @@ import {
 } from "./m0-probe-routes.js"
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
-import { WorkspaceRegistry } from "./workspace-registry.js"
+import {
+  type AuthorizedAssetReadResult,
+  WorkspaceRegistry,
+} from "./workspace-registry.js"
 
 export interface ServerAppOptions {
   persistentWorker?: boolean
@@ -235,6 +242,159 @@ async function parseJsonBody<T>(
   return { ok: true, data: parsed.data }
 }
 
+type ParsedByteRangeResult =
+  | { ok: true; start: number; end: number }
+  | { ok: false; message: string }
+
+function parseSingleByteRangeHeader(
+  rangeHeader: string,
+  totalLength: number,
+): ParsedByteRangeResult {
+  const trimmed = rangeHeader.trim()
+  if (!trimmed.toLowerCase().startsWith("bytes=")) {
+    return {
+      ok: false,
+      message: 'Range header must use the "bytes=" unit (e.g. bytes=0-63).',
+    }
+  }
+  const spec = trimmed.slice(6).trim()
+  if (!spec || spec.includes(",")) {
+    return {
+      ok: false,
+      message: "Range header must specify a single contiguous byte range.",
+    }
+  }
+  if (totalLength <= 0) {
+    return {
+      ok: false,
+      message: "Requested byte range cannot be satisfied for an empty asset.",
+    }
+  }
+
+  const match = /^(\d*)-(\d*)$/.exec(spec)
+  if (!match || (!match[1] && !match[2])) {
+    return {
+      ok: false,
+      message: `Malformed byte range "${spec}". Expected bytes=<start>-<end>.`,
+    }
+  }
+
+  const startRaw = match[1]
+  const endRaw = match[2]
+
+  if (!startRaw && endRaw) {
+    const suffixLength = Number(endRaw)
+    if (
+      !Number.isSafeInteger(suffixLength) ||
+      suffixLength < 1 ||
+      suffixLength > totalLength
+    ) {
+      return {
+        ok: false,
+        message: `Requested suffix byte range "-${endRaw}" is out of bounds for asset length ${totalLength}.`,
+      }
+    }
+    return {
+      ok: true,
+      start: totalLength - suffixLength,
+      end: totalLength - 1,
+    }
+  }
+
+  const start = Number(startRaw)
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalLength) {
+    return {
+      ok: false,
+      message: `Requested byte range start ${startRaw} is out of bounds for asset length ${totalLength}.`,
+    }
+  }
+
+  if (!endRaw) {
+    return { ok: true, start, end: totalLength - 1 }
+  }
+
+  const end = Number(endRaw)
+  if (
+    !Number.isSafeInteger(end) ||
+    end < start ||
+    end >= totalLength
+  ) {
+    return {
+      ok: false,
+      message: `Requested byte range ${start}-${endRaw} is out of bounds for asset length ${totalLength}.`,
+    }
+  }
+
+  return { ok: true, start, end }
+}
+
+function buildAssetHttpResponse(
+  readResult: AuthorizedAssetReadResult,
+  rangeHeader: string | undefined,
+  protocolVersion: number,
+): Response {
+  const totalLength = readResult.bytes.byteLength
+  const baseHeaders: Record<string, string> = {
+    "Accept-Ranges": "bytes",
+    "X-MS-Cache": readResult.cacheStatus,
+    "X-MS-Asset-Sha256": readResult.asset.sha256,
+    "X-MS-Protocol-Version": String(protocolVersion),
+    "Cache-Control": "private, no-store",
+  }
+
+  if (rangeHeader !== undefined && rangeHeader.trim() !== "") {
+    const parsedRange = parseSingleByteRangeHeader(rangeHeader, totalLength)
+    if (!parsedRange.ok) {
+      const errorBody = ApiErrorResponseSchema.parse({
+        ok: false,
+        operationId: "asset.read",
+        error: {
+          code: "INVALID_ARGUMENT",
+          message: parsedRange.message,
+          details: {
+            totalByteLength: totalLength,
+          },
+          retryable: false,
+          suggestions: [
+            totalLength > 0
+              ? `Request a valid byte range within 0-${totalLength - 1} (e.g. Range: bytes=0-${Math.min(totalLength - 1, 63)}).`
+              : "Omit the Range header when reading a 0-byte asset.",
+          ],
+        },
+      })
+      return new Response(JSON.stringify(errorBody), {
+        status: 416,
+        headers: {
+          ...baseHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Range": `bytes */${totalLength}`,
+        },
+      })
+    }
+
+    const slice = readResult.bytes.slice(parsedRange.start, parsedRange.end + 1)
+    return new Response(slice, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        "Content-Type": readResult.asset.mediaType,
+        "Content-Length": String(slice.byteLength),
+        "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalLength}`,
+      },
+    })
+  }
+
+  const fullBytes = new Uint8Array(readResult.bytes)
+  return new Response(fullBytes, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      "Content-Type": readResult.asset.mediaType,
+      "Content-Length": String(fullBytes.byteLength),
+    },
+  })
+}
+
 export function createServerRuntime(options: ServerAppOptions = {}): ServerRuntime {
   const sqlitePath = options.sqlitePath ?? process.env.MS_SQLITE_PATH ?? ":memory:"
   const workerManager = new WorkerManager({
@@ -253,13 +413,14 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
   const operationRegistry =
     options.operationRegistry ??
-    registerBuiltinProbeOperations(
+    registerDefaultCoreOperations(
       new OperationRegistry({
         resolveStore: (workspaceId) =>
           workspaceRegistry.getMountedWorkspace(workspaceId).store,
         listWorkspaceIds: () => workspaceRegistry.listWorkspaceIds(),
         onInFlightJobsChange: (count) =>
           workspaceRegistry.setInFlightJobCount(count),
+        protocolVersion,
       }),
       { workerAdapter: workerManager },
     )
@@ -273,8 +434,10 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
   const app = new Hono()
 
-  // Enforce strict loopback Host header validation on every /v1/* endpoint
+  // Enforce strict loopback Host header validation and protocol version negotiation on every /v1/* endpoint
   app.use("/v1/*", async (c, next) => {
+    c.header("X-MS-Protocol-Version", String(protocolVersion))
+
     const hostHeader = c.req.header("host")
     if (!isValidLoopbackHostHeader(hostHeader, c.req.url)) {
       const body = ApiErrorResponseSchema.parse({
@@ -290,6 +453,61 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       })
       return c.json(body, 403)
     }
+
+    const requestedProtocol = c.req.header("x-ms-protocol-version")?.trim()
+    if (
+      requestedProtocol !== undefined &&
+      requestedProtocol !== "" &&
+      requestedProtocol !== String(protocolVersion)
+    ) {
+      const body = ApiErrorResponseSchema.parse({
+        ok: false,
+        error: {
+          code: "SERVICE_PROTOCOL_INCOMPATIBLE",
+          message: `Unsupported Medical Spatial protocol version "${sanitizePublicMessage(requestedProtocol, "unknown")}". Service supports protocol version ${protocolVersion}.`,
+          details: {
+            requestedProtocolVersion: sanitizePublicMessage(
+              requestedProtocol,
+              "unknown",
+            ),
+            supportedProtocolVersion: protocolVersion,
+          },
+          retryable: false,
+          suggestions: [
+            `Send X-MS-Protocol-Version: ${protocolVersion} or upgrade/downgrade the client to match protocol version ${protocolVersion}.`,
+          ],
+        },
+      })
+      return c.json(body, 426)
+    }
+
+    const requestedSchema = c.req.header("x-ms-schema-version")?.trim()
+    if (
+      requestedSchema !== undefined &&
+      requestedSchema !== "" &&
+      requestedSchema !== String(SCHEMA_VERSION)
+    ) {
+      const body = ApiErrorResponseSchema.parse({
+        ok: false,
+        error: {
+          code: "UNSUPPORTED_SCHEMA_VERSION",
+          message: `Unsupported contract schema version "${sanitizePublicMessage(requestedSchema, "unknown")}". Service supports schema version ${SCHEMA_VERSION}.`,
+          details: {
+            requestedSchemaVersion: sanitizePublicMessage(
+              requestedSchema,
+              "unknown",
+            ),
+            supportedSchemaVersion: SCHEMA_VERSION,
+          },
+          retryable: false,
+          suggestions: [
+            `Use schema version ${SCHEMA_VERSION} or inspect GET /v1/schemas.`,
+          ],
+        },
+      })
+      return c.json(body, 426)
+    }
+
     await next()
   })
 
@@ -304,8 +522,17 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "X-MS-Session",
         "Idempotency-Key",
         "Last-Event-ID",
+        "Range",
+        "X-MS-Protocol-Version",
+        "X-MS-Schema-Version",
       ],
-      exposeHeaders: ["X-MS-Cache", "X-MS-Asset-Sha256"],
+      exposeHeaders: [
+        "X-MS-Cache",
+        "X-MS-Asset-Sha256",
+        "X-MS-Protocol-Version",
+        "Accept-Ranges",
+        "Content-Range",
+      ],
     }),
   )
 
@@ -808,10 +1035,247 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
           "X-Accel-Buffering": "no",
+          "X-MS-Protocol-Version": String(protocolVersion),
         },
       })
     } catch (err) {
       return respondError(c, err, "events.stream")
+    }
+  })
+
+  // --- Standard Artifact Catalog, Fixed Revision & Asset Endpoints (§9.2 / MS-11) ---
+
+  app.get("/v1/artifacts", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/artifacts.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const projectId = c.req.query("projectId")?.trim() || undefined
+      if (projectId && !isProjectAllowed(principal, workspaceId, projectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized to list artifacts for project "${projectId}".`,
+          { details: { workspaceId, projectId } },
+        )
+      }
+
+      const kindRaw = c.req.query("kind")?.trim() || undefined
+      let kind: ReturnType<typeof ArtifactKindSchema.parse> | undefined
+      if (kindRaw !== undefined) {
+        const parsedKind = ArtifactKindSchema.safeParse(kindRaw)
+        if (!parsedKind.success) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            `Invalid artifact kind "${sanitizePublicMessage(kindRaw, "unknown")}".`,
+            { details: { field: "kind" } },
+          )
+        }
+        kind = parsedKind.data
+      }
+
+      const limitRaw = c.req.query("limit")?.trim()
+      let limit: number | undefined
+      if (limitRaw !== undefined && limitRaw !== "") {
+        const parsedLimit = Number(limitRaw)
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Query parameter limit must be an integer between 1 and 200.",
+            { details: { field: "limit" } },
+          )
+        }
+        limit = parsedLimit
+      }
+
+      const cursor = c.req.query("cursor")?.trim() || undefined
+      if (cursor !== undefined && cursor.length > 512) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter cursor must not exceed 512 characters.",
+          { details: { field: "cursor", maxLength: 512 } },
+        )
+      }
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const allowed = resolveAuthorizedProjectIds(principal, workspaceId)
+
+      const page = mounted.store.listArtifactsPage({
+        projectId,
+        allowedProjectIds:
+          projectId !== undefined
+            ? [projectId]
+            : allowed === "all"
+              ? undefined
+              : allowed,
+        kind,
+        limit,
+        cursor,
+      })
+
+      const body = ArtifactListResponseSchema.parse({
+        ok: true,
+        operationId: "artifacts.list",
+        data: {
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId,
+          ...(projectId ? { projectId } : {}),
+          ...(kind ? { kind } : {}),
+          items: page.items,
+          totalCount: page.totalCount,
+          nextCursor: page.nextCursor,
+        },
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "artifacts.list")
+    }
+  })
+
+  app.get("/v1/artifacts/:id/revisions/:rev", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/artifacts/:id/revisions/:rev.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const requestedProjectId = c.req.query("projectId")?.trim() || undefined
+      if (
+        requestedProjectId &&
+        !isProjectAllowed(principal, workspaceId, requestedProjectId)
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for project "${requestedProjectId}" in workspace "${workspaceId}".`,
+          { details: { workspaceId, projectId: requestedProjectId } },
+        )
+      }
+
+      const artifactId = c.req.param("id")
+      const revRaw = c.req.param("rev")
+      const revNum = Number(revRaw)
+      if (!Number.isInteger(revNum) || revNum < 1) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Revision number must be a positive integer.",
+          { details: { field: "rev" } },
+        )
+      }
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const detail = mounted.store.getArtifactRevisionDetail({
+        artifactId,
+        revision: revNum,
+      })
+
+      if (!detail) {
+        const artifact = mounted.store.getArtifact(artifactId)
+        if (artifact) {
+          if (!isProjectAllowed(principal, workspaceId, artifact.projectId)) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Principal "${principal.actorId}" is not authorized to access artifact "${artifactId}".`,
+              { details: { workspaceId, artifactId } },
+            )
+          }
+          if (requestedProjectId && artifact.projectId !== requestedProjectId) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Artifact "${artifactId}" is not accessible in project "${requestedProjectId}".`,
+              { details: { workspaceId, projectId: requestedProjectId, artifactId } },
+            )
+          }
+        }
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Revision ${artifactId}@${revNum} does not exist in workspace "${workspaceId}".`,
+          { details: { workspaceId, artifactId, revision: revNum } },
+        )
+      }
+
+      if (!isProjectAllowed(principal, workspaceId, detail.projectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized to access artifact "${artifactId}".`,
+          { details: { workspaceId, artifactId } },
+        )
+      }
+
+      if (requestedProjectId && detail.projectId !== requestedProjectId) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Artifact "${artifactId}" is not accessible in project "${requestedProjectId}".`,
+          { details: { workspaceId, projectId: requestedProjectId, artifactId } },
+        )
+      }
+
+      const body = ArtifactRevisionDetailResponseSchema.parse({
+        ok: true,
+        operationId: "artifacts.getRevision",
+        data: detail,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "artifacts.getRevision")
+    }
+  })
+
+  app.get("/v1/assets/:assetId", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/assets/:assetId.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+      const assetId = c.req.param("assetId")
+      const requestedProjectId = c.req.query("projectId")?.trim() || undefined
+
+      const readResult = workspaceRegistry.readAuthorizedAsset(
+        principal,
+        workspaceId,
+        assetId,
+        requestedProjectId,
+      )
+
+      return buildAssetHttpResponse(
+        readResult,
+        c.req.header("range"),
+        protocolVersion,
+      )
+    } catch (err) {
+      return respondError(c, err, "asset.read")
     }
   })
 
@@ -978,6 +1442,21 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       )
       if (!parsed.ok) return parsed.response
 
+      if (resolveAuthorizedProjectIds(principal, workspaceId) !== "all") {
+        const requestedProjectId = parsed.data.projectId?.trim()
+        if (
+          !requestedProjectId ||
+          !isProjectAllowed(principal, workspaceId, requestedProjectId)
+        ) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Principal "${principal.actorId}" is not authorized to create projects outside its authorized project scope in workspace "${workspaceId}".`,
+            { details: { workspaceId } },
+          )
+        }
+      }
+
       const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
       const project = mounted.store.createProject({
         projectId: parsed.data.projectId,
@@ -1137,7 +1616,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const principal = authenticate(c, authManager)
       const workspaceId = c.req.param("workspaceId")
       const assetId = c.req.param("assetId")
-      const requestedProjectId = c.req.query("projectId")
+      const requestedProjectId = c.req.query("projectId")?.trim() || undefined
 
       const readResult = workspaceRegistry.readAuthorizedAsset(
         principal,
@@ -1146,17 +1625,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         requestedProjectId,
       )
 
-      const responseBytes = new Uint8Array(readResult.bytes)
-      return new Response(responseBytes, {
-        status: 200,
-        headers: {
-          "Content-Type": readResult.asset.mediaType,
-          "Content-Length": String(responseBytes.byteLength),
-          "X-MS-Cache": readResult.cacheStatus,
-          "X-MS-Asset-Sha256": readResult.asset.sha256,
-          "Cache-Control": "private, no-store",
-        },
-      })
+      return buildAssetHttpResponse(
+        readResult,
+        c.req.header("range"),
+        protocolVersion,
+      )
     } catch (err) {
       return respondError(c, err, "asset.read")
     }

@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 3 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 4 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -239,6 +239,50 @@ CREATE INDEX IF NOT EXISTS idx_jobs_workspace_updated
   ON jobs(workspace_id, updated_at DESC);
 `
 
+const V4_WORKSPACE_SCOPED_OPERATIONS_SQL = `
+CREATE TABLE operations_v4 (
+  operation_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(project_id),
+  actor_id TEXT NOT NULL,
+  operation_name TEXT NOT NULL,
+  operation_version TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  input_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
+  artifact_id TEXT,
+  artifact_revision INTEGER,
+  result_json TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  UNIQUE (workspace_id, scope_key, actor_id, operation_name, idempotency_key),
+  FOREIGN KEY (artifact_id, artifact_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+INSERT INTO operations_v4 (
+  operation_id, workspace_id, scope_key, project_id, actor_id, operation_name, operation_version,
+  idempotency_key, input_hash, status, artifact_id, artifact_revision,
+  result_json, error_json, created_at, completed_at
+)
+SELECT
+  operation_id, workspace_id, project_id, project_id, actor_id, operation_name, operation_version,
+  idempotency_key, input_hash, status, artifact_id, artifact_revision,
+  result_json, error_json, created_at, completed_at
+FROM operations;
+
+DROP TABLE operations;
+ALTER TABLE operations_v4 RENAME TO operations;
+
+CREATE INDEX IF NOT EXISTS idx_operations_workspace_project
+  ON operations(workspace_id, project_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_workspace_project_kind_order
+  ON artifacts(workspace_id, project_id, kind, created_at, artifact_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_workspace_order
+  ON artifacts(workspace_id, created_at, artifact_id);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -254,6 +298,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 3,
     name: "v3_jobs_operation_lifecycle",
     sql: V3_JOBS_OPERATION_LIFECYCLE_SQL,
+  },
+  {
+    version: 4,
+    name: "v4_workspace_scoped_operations",
+    sql: V4_WORKSPACE_SCOPED_OPERATIONS_SQL,
   },
 ]
 

@@ -4,6 +4,7 @@ import { ArtifactRefSchema, RegularGridSchema, SCHEMA_VERSION } from "./spatial.
 import { SafeIdSchema, StoreVerifyIssueSchema } from "./store.js"
 
 export const SERVICE_PROTOCOL_VERSION = 1 as const
+export const WORKSPACE_SCOPE_SENTINEL = "__workspace__" as const
 
 export const SERVICE_PERMISSIONS = {
   WORKSPACE_READ: "workspace.read",
@@ -187,7 +188,9 @@ export const HostDisconnectRequestSchema = z.object({
 export type HostDisconnectRequest = z.infer<typeof HostDisconnectRequestSchema>
 
 export const CreateProjectRequestSchema = z.object({
-  projectId: SafeIdSchema.optional(),
+  projectId: SafeIdSchema.refine((value) => value !== WORKSPACE_SCOPE_SENTINEL, {
+    message: `Project identifier "${WORKSPACE_SCOPE_SENTINEL}" is reserved.`,
+  }).optional(),
   name: z.string().min(1).max(256),
 })
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>
@@ -210,3 +213,65 @@ export const PutVolumeRequestSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).optional(),
 })
 export type PutVolumeRequest = z.infer<typeof PutVolumeRequestSchema>
+
+export function isWorkspaceAllowedForPrincipal(
+  principal: AuthPrincipal,
+  workspaceId: string,
+): boolean {
+  return principal.allowedWorkspaces.includes(workspaceId)
+}
+
+export function isProjectAllowedForPrincipal(
+  principal: AuthPrincipal,
+  workspaceId: string,
+  projectId: string,
+): boolean {
+  if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
+    return false
+  }
+  return (
+    principal.allowedProjects.includes("*") ||
+    principal.allowedProjects.includes(`${workspaceId}:*`) ||
+    principal.allowedProjects.includes(`${workspaceId}:${projectId}`) ||
+    principal.allowedProjects.includes(projectId)
+  )
+}
+
+export function hasPrincipalPermission(
+  principal: AuthPrincipal,
+  permission: string,
+): boolean {
+  return principal.permissions.includes(permission)
+}
+
+/**
+ * Resolves the authorized project scope for a principal inside a specific workspace.
+ * Returns `"all"` only when the principal explicitly holds `"*"` or `"<workspaceId>:*"`.
+ * Otherwise returns the deduplicated list of project IDs authorized in `workspaceId`
+ * (ignoring entries explicitly qualified for other workspaces).
+ */
+export function resolveAuthorizedProjectIds(
+  principal: AuthPrincipal,
+  workspaceId: string,
+): string[] | "all" {
+  if (!isWorkspaceAllowedForPrincipal(principal, workspaceId)) {
+    return []
+  }
+  if (
+    principal.allowedProjects.includes("*") ||
+    principal.allowedProjects.includes(`${workspaceId}:*`)
+  ) {
+    return "all"
+  }
+  const prefix = `${workspaceId}:`
+  const allowed = new Set<string>()
+  for (const entry of principal.allowedProjects) {
+    if (entry.startsWith(prefix)) {
+      const bare = entry.slice(prefix.length)
+      if (bare.length > 0) allowed.add(bare)
+    } else if (!entry.includes(":")) {
+      allowed.add(entry)
+    }
+  }
+  return [...allowed].sort()
+}

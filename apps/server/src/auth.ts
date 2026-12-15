@@ -5,6 +5,9 @@ import {
   type AuthPrincipal,
   AuthPrincipalSchema,
   SCHEMA_VERSION,
+  hasPrincipalPermission,
+  isProjectAllowedForPrincipal,
+  isWorkspaceAllowedForPrincipal,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 
@@ -354,7 +357,7 @@ export function isWorkspaceAllowed(
   principal: AuthPrincipal,
   workspaceId: string,
 ): boolean {
-  return principal.allowedWorkspaces.includes(workspaceId)
+  return isWorkspaceAllowedForPrincipal(principal, workspaceId)
 }
 
 export function isProjectAllowed(
@@ -362,21 +365,14 @@ export function isProjectAllowed(
   workspaceId: string,
   projectId: string,
 ): boolean {
-  if (!isWorkspaceAllowed(principal, workspaceId)) {
-    return false
-  }
-  const qualified = `${workspaceId}:${projectId}`
-  return (
-    principal.allowedProjects.includes(qualified) ||
-    principal.allowedProjects.includes(projectId)
-  )
+  return isProjectAllowedForPrincipal(principal, workspaceId, projectId)
 }
 
 export function hasPermission(
   principal: AuthPrincipal,
   permission: string,
 ): boolean {
-  return principal.permissions.includes(permission)
+  return hasPrincipalPermission(principal, permission)
 }
 
 export function assertWorkspacePermission(

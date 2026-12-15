@@ -1,12 +1,16 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { createHash, randomUUID } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import {
+  ArtifactKindSchema,
   type ErrorCode,
   type JobRecord,
   type OperationDescriptor,
+  SCHEMA_VERSION,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
@@ -25,41 +29,60 @@ export interface MedicalCliIo {
 const USAGE_TEXT = `Usage: medical <command> [options]
 
 Commands:
-  health                          Check Core service, SQLite, and Python worker health
-  operations list                 List registered operations and their metadata
-  operations describe <id>        Inspect runtime schema, permissions, and parameters for an operation
-  run <operationId>               Execute a synchronous or asynchronous operation
-  jobs status <jobId>             Query persistent job status, progress, and committed result
-  jobs cancel <jobId>             Request cancellation of an active job
-  events tail                     Stream workspace SSE events (with cursor replay & resync)
-  help                            Show this help message
+  health                                Check Core service, SQLite, and Python worker health
+  workspace inspect                     Inspect workspace metadata, authorized projects, active jobs, and operations
+  project create                        Create a project (workspace-scoped idempotent)
+  project list                          List authorized projects in the workspace
+  project use <projectId>               Select active project in caller-local CLI context file
+  project inspect                       Inspect project metadata, entry scene, artifact catalog, and available operations
+  artifacts list                        List authorized artifacts with pagination and optional kind/project filter
+  artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
+  assets read <assetId>                 Read authorized asset bytes (supports HTTP Range and --out)
+  operations list                       List registered operations and their metadata
+  operations describe <id>              Inspect runtime schema, permissions, and parameters for an operation
+  run <operationId>                     Execute a synchronous or asynchronous operation
+  jobs status <jobId>                   Query persistent job status, progress, and committed result
+  jobs cancel <jobId>                   Request cancellation of an active job
+  events tail                           Stream workspace SSE events (with cursor replay & resync)
+  help                                  Show this help message
 
 Common Options:
-  --url <url>                     Core service URL (or MS_SERVICE_URL)
-  --token <token>                 CLI Bearer token (or MS_TOKEN)
-  --workspace <id>                Workspace ID (or MS_WORKSPACE_ID)
-  --project <id>                  Project ID (or MS_PROJECT_ID)
-  --json                          Emit strict machine-readable JSON on stdout (diagnostics on stderr)
-  -h, --help                      Show help
+  --url <url>                           Core service URL (or MS_SERVICE_URL)
+  --token <token>                       CLI Bearer token (or MS_TOKEN)
+  --workspace <id>                      Workspace ID (or MS_WORKSPACE_ID)
+  --project <id>                        Project ID (overrides MS_PROJECT_ID and local context file)
+  --context-file <path>                 Caller-local CLI context file path (or MS_CONTEXT_FILE)
+  --protocol-version <v>                Protocol version header override (or MS_PROTOCOL_VERSION)
+  --json                                Emit strict machine-readable JSON on stdout (diagnostics on stderr)
+  -h, --help                            Show help
+
+Project & Query Options:
+  --name <name>                         Project display name (for 'project create')
+  --project-id <id>                     Optional explicit project ID (for 'project create')
+  --kind <kind>                         Artifact kind filter (study, volume, segmentation, mesh, scene, ...)
+  --limit <n>                           Page size limit (1..200)
+  --cursor <cursor>                     Opaque pagination cursor
+  --range <start-end>                   Byte range for 'assets read' (e.g. 0-63 or bytes=0-63)
+  --out <file>                          Write raw asset bytes to file (for 'assets read')
 
 Run Options:
-  --input <json|@file>            JSON input payload (or @path to JSON file)
-  --idempotency-key <key>         Idempotency key for write/derive operations
-  --expected-latest-revision <n>  Expected latest artifact revision precondition
-  --wait                          Wait for async job completion and print final job record
+  --input <json|@file>                  JSON input payload (or @path to JSON file)
+  --idempotency-key <key>               Idempotency key for write/derive operations
+  --expected-latest-revision <n>        Expected latest artifact revision precondition
+  --wait                                Wait for async job completion and print final job record
 
 Events Options:
-  --after-seq <n>                 Resume after event sequence number (or send Last-Event-ID)
-  --last-event-id <n>             Send explicit Last-Event-ID header on SSE reconnect
-  --max-events <n>                Stop after receiving N SSE events/resyncs
-  --no-follow                     Read catch-up/resync snapshot and exit immediately
+  --after-seq <n>                       Resume after event sequence number (or send Last-Event-ID)
+  --last-event-id <n>                   Send explicit Last-Event-ID header on SSE reconnect
+  --max-events <n>                      Stop after receiving N SSE events/resyncs
+  --no-follow                           Read catch-up/resync snapshot and exit immediately
 
 Exit Codes:
   0  Success
   2  INVALID_ARGUMENT / UNSUPPORTED_OPERATION
   3  UNAUTHORIZED / PERMISSION_DENIED
   4  RESOURCE_NOT_FOUND / CORRUPT_ASSET
-  5  IDEMPOTENCY_CONFLICT / REVISION_CONFLICT / SERVICE_LOCK_CONFLICT
+  5  IDEMPOTENCY_CONFLICT / REVISION_CONFLICT / SERVICE_LOCK_CONFLICT / SERVICE_PROTOCOL_INCOMPATIBLE
   6  UNSUPPORTED_SCHEMA_VERSION / UNSUPPORTED_FORMAT / SPATIAL_MISMATCH
   7  LIMIT_EXCEEDED / WORKER_FAILED / WORKER_UNAVAILABLE / CANCELLED
   1  INTERNAL_ERROR
@@ -209,18 +232,161 @@ function resolveToken(
   return flagToken?.trim() || env.MS_TOKEN?.trim() || undefined
 }
 
+interface CliContextRecord {
+  schemaVersion: 1
+  workspaceId: string
+  projectId: string
+  updatedAt: string
+}
+
+function resolveContextFilePath(
+  flagContextFile: string | undefined,
+  env: NodeJS.ProcessEnv,
+): string {
+  const explicit = flagContextFile?.trim() || env.MS_CONTEXT_FILE?.trim()
+  if (explicit) {
+    return resolve(explicit)
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
+  return join(home, ".medical-spatial", "cli-context.json")
+}
+
+function readCliContext(contextFilePath: string): CliContextRecord | null {
+  if (!existsSync(contextFilePath)) {
+    return null
+  }
+  try {
+    const raw = JSON.parse(readFileSync(contextFilePath, "utf8")) as Partial<CliContextRecord>
+    if (
+      raw &&
+      raw.schemaVersion === 1 &&
+      typeof raw.workspaceId === "string" &&
+      raw.workspaceId.trim().length > 0 &&
+      typeof raw.projectId === "string" &&
+      raw.projectId.trim().length > 0
+    ) {
+      return {
+        schemaVersion: 1,
+        workspaceId: raw.workspaceId.trim(),
+        projectId: raw.projectId.trim(),
+        updatedAt:
+          typeof raw.updatedAt === "string"
+            ? raw.updatedAt
+            : new Date().toISOString(),
+      }
+    }
+  } catch {
+    // ignore malformed local context file
+  }
+  return null
+}
+
+function writeCliContext(
+  contextFilePath: string,
+  record: CliContextRecord,
+): void {
+  mkdirSync(dirname(contextFilePath), { recursive: true })
+  writeFileSync(contextFilePath, `${JSON.stringify(record, null, 2)}\n`, "utf8")
+}
+
+function parsePinnedArtifactRef(raw: string): { id: string; revision: number } {
+  const atIndex = raw.lastIndexOf("@")
+  if (atIndex <= 0 || atIndex === raw.length - 1) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message:
+        'Pinned artifact reference must use "<artifactId>@<revision>" syntax (e.g. vol-001@1).',
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  const id = raw.slice(0, atIndex).trim()
+  const revRaw = raw.slice(atIndex + 1).trim()
+  const revision = Number(revRaw)
+  if (!id || !Number.isInteger(revision) || revision < 1) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message:
+        'Pinned artifact reference revision must be a positive integer ("<artifactId>@<revision>").',
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  return { id, revision }
+}
+
+function parseArtifactKindFlag(
+  raw: string | undefined,
+): ReturnType<typeof ArtifactKindSchema.parse> | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  const parsed = ArtifactKindSchema.safeParse(trimmed)
+  if (!parsed.success) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Invalid --kind value "${sanitizePublicMessage(trimmed, "unknown")}".`,
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  return parsed.data
+}
+
 function resolveWorkspace(
   flagWorkspace: string | undefined,
   env: NodeJS.ProcessEnv,
+  context: CliContextRecord | null,
 ): string | undefined {
-  return flagWorkspace?.trim() || env.MS_WORKSPACE_ID?.trim() || undefined
+  return (
+    flagWorkspace?.trim() ||
+    env.MS_WORKSPACE_ID?.trim() ||
+    context?.workspaceId ||
+    undefined
+  )
 }
 
 function resolveProject(
   flagProject: string | undefined,
   env: NodeJS.ProcessEnv,
+  context: CliContextRecord | null,
+  activeWorkspaceId: string | undefined,
 ): string | undefined {
-  return flagProject?.trim() || env.MS_PROJECT_ID?.trim() || undefined
+  const explicit = flagProject?.trim()
+  if (explicit) return explicit
+  const envProject = env.MS_PROJECT_ID?.trim()
+  if (envProject) return envProject
+  if (
+    context &&
+    (!activeWorkspaceId || context.workspaceId === activeWorkspaceId)
+  ) {
+    return context.projectId
+  }
+  return undefined
+}
+
+function requireWorkspaceId(workspaceId: string | undefined): string {
+  if (!workspaceId) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: "Workspace ID is required via --workspace <id> or MS_WORKSPACE_ID.",
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  return workspaceId
+}
+
+function requireProjectId(projectId: string | undefined): string {
+  if (!projectId) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message:
+        "Project ID is required via --project <id>, MS_PROJECT_ID, or 'medical project use <projectId>'.",
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  return projectId
 }
 
 function formatJobSummary(job: JobRecord): string {
@@ -261,6 +427,15 @@ export async function runMedicalCli(
         token: { type: "string" },
         workspace: { type: "string" },
         project: { type: "string" },
+        "context-file": { type: "string" },
+        "protocol-version": { type: "string" },
+        name: { type: "string" },
+        "project-id": { type: "string" },
+        kind: { type: "string" },
+        limit: { type: "string" },
+        cursor: { type: "string" },
+        range: { type: "string" },
+        out: { type: "string" },
         input: { type: "string" },
         "idempotency-key": { type: "string" },
         "expected-latest-revision": { type: "string" },
@@ -290,14 +465,26 @@ export async function runMedicalCli(
 
     const baseUrl = requireUrl(values.url, env)
     const token = resolveToken(values.token, env)
-    const workspaceId = resolveWorkspace(values.workspace, env)
-    const projectId = resolveProject(values.project, env)
+    const contextFilePath = resolveContextFilePath(values["context-file"], env)
+    const cliContext = readCliContext(contextFilePath)
+    const workspaceId = resolveWorkspace(values.workspace, env, cliContext)
+    const projectId = resolveProject(
+      values.project,
+      env,
+      cliContext,
+      workspaceId,
+    )
+    const protocolVersion =
+      values["protocol-version"]?.trim() ||
+      env.MS_PROTOCOL_VERSION?.trim() ||
+      undefined
 
     const client = createClient({
       baseUrl,
       token,
       workspaceId,
       projectId,
+      ...(protocolVersion !== undefined ? { protocolVersion } : {}),
       fetch: io.fetch,
     })
 
@@ -310,6 +497,362 @@ export async function runMedicalCli(
       } else {
         io.stdout(
           `Status: ${health.data.status} (sqlite=${health.data.sqlite.status}, worker=${health.data.worker.status})\n`,
+        )
+      }
+      return 0
+    }
+
+    if (cmd === "workspace") {
+      const sub = positionals[1]
+      if (sub !== "inspect") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Unknown workspace subcommand "${sub ?? ""}". Expected "inspect".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const wsId = requireWorkspaceId(workspaceId)
+      const projectLimit =
+        values.limit !== undefined ? parseIntArg(values.limit, "limit") : undefined
+      const info = await client.workspaceInspect({
+        workspaceId: wsId,
+        projectLimit,
+        projectCursor: values.cursor?.trim() || undefined,
+      })
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            { ok: true, operationId: "workspace.inspect", data: info },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Workspace: ${info.workspaceId} (protocol=v${info.protocolVersion}, schema=v${info.schemaVersion})\n` +
+            `Authorized projects (${info.totalProjectCount}): ${info.projects.map((p) => `${p.projectId} (${p.name})`).join(", ") || "(none)"}\n` +
+            `Active jobs: ${info.activeJobs.length} | Available ops: ${info.availableOperationIds.join(", ")}\n`,
+        )
+      }
+      return 0
+    }
+
+    if (cmd === "project") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+
+      if (sub === "create") {
+        const name = values.name?.trim()
+        if (!name) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--name <name>" is required for "medical project create".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-proj-create-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const created = await client.projects.create({
+          workspaceId: wsId,
+          name,
+          projectId: values["project-id"]?.trim() || undefined,
+          idempotencyKey,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.create",
+                replayed: created.replayed,
+                data: {
+                  schemaVersion: SCHEMA_VERSION,
+                  workspaceId: created.workspaceId,
+                  projectId: created.projectId,
+                  project: created.project,
+                },
+                receipt: created.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Project: ${created.projectId} (${created.project.name}) workspace=${created.workspaceId}${created.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "list") {
+        const limit =
+          values.limit !== undefined ? parseIntArg(values.limit, "limit") : undefined
+        const listed = await client.projects.list({
+          workspaceId: wsId,
+          limit,
+          cursor: values.cursor?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "project.list", data: listed },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (listed.items.length === 0) {
+          io.stdout(`No authorized projects in workspace ${listed.workspaceId}.\n`)
+        } else {
+          for (const proj of listed.items) {
+            io.stdout(
+              `${proj.projectId}\t${proj.name}\tartifacts=${proj.artifactCount}${proj.entrySceneRef ? `\tscene=${proj.entrySceneRef.id}@${proj.entrySceneRef.revision}` : ""}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "use") {
+        const targetProjectId = positionals[2]?.trim()
+        if (!targetProjectId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Missing <projectId> for "medical project use <projectId>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        // Verify project exists and caller is authorized BEFORE persisting local CLI context
+        const inspected = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .inspect({ limit: 1 })
+        const updatedAt = new Date().toISOString()
+        writeCliContext(contextFilePath, {
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: inspected.workspaceId,
+          projectId: inspected.projectId,
+          updatedAt,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.use",
+                data: {
+                  schemaVersion: SCHEMA_VERSION,
+                  workspaceId: inspected.workspaceId,
+                  projectId: inspected.projectId,
+                  project: inspected.project,
+                  persisted: true,
+                  updatedAt,
+                },
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Selected project ${inspected.projectId} (${inspected.project.name}) in workspace ${inspected.workspaceId} (local CLI context only).\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const targetProjectId = requireProjectId(
+          positionals[2]?.trim() || projectId,
+        )
+        const kind = parseArtifactKindFlag(values.kind)
+        const limit =
+          values.limit !== undefined ? parseIntArg(values.limit, "limit") : undefined
+        const inspected = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .inspect({
+            kind,
+            limit,
+            cursor: values.cursor?.trim() || undefined,
+          })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "project.inspect", data: inspected },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Project: ${inspected.projectId} (${inspected.project.name}) workspace=${inspected.workspaceId}\n` +
+              `Entry scene: ${inspected.entrySceneRef ? `${inspected.entrySceneRef.id}@${inspected.entrySceneRef.revision}` : "(none)"}\n` +
+              `Artifacts (${inspected.totalArtifactCount}):\n`,
+          )
+          for (const entry of inspected.artifacts) {
+            io.stdout(
+              `  - ${entry.pinnedRef.id}@${entry.pinnedRef.revision} [${entry.artifact.kind}] "${entry.artifact.name}" sha256=${entry.latestContentSha256.slice(0, 12)}...\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", or "inspect".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "artifacts") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+
+      if (sub === "list") {
+        const kind = parseArtifactKindFlag(values.kind)
+        const limit =
+          values.limit !== undefined ? parseIntArg(values.limit, "limit") : undefined
+        const listed = await client.artifacts.list({
+          workspaceId: wsId,
+          projectId,
+          kind,
+          limit,
+          cursor: values.cursor?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "artifacts.list", data: listed },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (listed.items.length === 0) {
+          io.stdout(`No artifacts found in workspace ${listed.workspaceId}.\n`)
+        } else {
+          for (const art of listed.items) {
+            io.stdout(
+              `${art.id}@${art.latestRevision}\t[${art.kind}]\t${art.projectId}\t"${art.name}"\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "get") {
+        const refArg = positionals[2]?.trim()
+        if (!refArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <artifactId>@<revision> for "medical artifacts get <artifactId>@<revision>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const ref = parsePinnedArtifactRef(refArg)
+        const detail = await client.artifacts.getRevision(ref.id, ref.revision, {
+          workspaceId: wsId,
+          projectId,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "artifacts.getRevision", data: detail },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Artifact: ${detail.artifactRef.id}@${detail.artifactRef.revision} [${detail.artifact.kind}] "${detail.artifact.name}"\n` +
+              `Scope: workspace=${detail.workspaceId} project=${detail.projectId}\n` +
+              `Content SHA-256: ${detail.revision.contentSha256}\n` +
+              `Assets: ${detail.assets.map((a) => `${a.assetId} (${a.byteLength}B, sha256=${a.sha256.slice(0, 12)}...)`).join(", ") || "(none)"}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown artifacts subcommand "${sub ?? ""}". Expected "list" or "get".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "assets") {
+      const sub = positionals[1]
+      if (sub !== "read") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Unknown assets subcommand "${sub ?? ""}". Expected "read".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const wsId = requireWorkspaceId(workspaceId)
+      const assetId = positionals[2]?.trim()
+      if (!assetId) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: 'Missing <assetId> for "medical assets read <assetId>".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+
+      const result = await client.assets.read(assetId, {
+        workspaceId: wsId,
+        projectId,
+        range: values.range?.trim() || undefined,
+      })
+      const sliceSha256 = createHash("sha256").update(result.bytes).digest("hex")
+      const outFile = values.out?.trim()
+      if (outFile) {
+        const resolvedOut = resolve(outFile)
+        mkdirSync(dirname(resolvedOut), { recursive: true })
+        writeFileSync(resolvedOut, result.bytes)
+      }
+
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: true,
+              operationId: "asset.read",
+              data: {
+                schemaVersion: SCHEMA_VERSION,
+                workspaceId: result.workspaceId,
+                projectId: result.projectId,
+                assetId: result.assetId,
+                status: result.status,
+                mediaType: result.mediaType,
+                byteLength: result.byteLength,
+                sha256: result.sha256,
+                sliceSha256,
+                cacheStatus: result.cacheStatus,
+                contentRange: result.contentRange,
+                acceptRanges: result.acceptRanges,
+                writtenToOutput: Boolean(outFile),
+                ...(!outFile
+                  ? { dataBase64: Buffer.from(result.bytes).toString("base64") }
+                  : {}),
+              },
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Asset: ${result.assetId} status=${result.status} bytes=${result.byteLength} cache=${result.cacheStatus ?? "-"} sha256=${result.sha256 ?? "-"} sliceSha256=${sliceSha256}${result.contentRange ? ` range=${result.contentRange}` : ""}\n`,
         )
       }
       return 0
@@ -372,15 +915,7 @@ export async function runMedicalCli(
           retryable: false,
         })
       }
-      if (!workspaceId) {
-        throw new MedicalSpatialApiError({
-          code: "INVALID_ARGUMENT",
-          message: "Workspace ID is required via --workspace <id> or MS_WORKSPACE_ID.",
-          httpStatus: 400,
-          retryable: false,
-        })
-      }
-
+      const wsId = requireWorkspaceId(workspaceId)
       const inputPayload = parseJsonInputArg(values.input)
       const expectedLatestRevision =
         values["expected-latest-revision"] !== undefined
@@ -391,7 +926,7 @@ export async function runMedicalCli(
           : undefined
 
       const result = await client.executeOperation(opId, inputPayload, {
-        workspaceId,
+        workspaceId: wsId,
         projectId,
         idempotencyKey: values["idempotency-key"],
         expectedLatestRevision,
@@ -402,7 +937,7 @@ export async function runMedicalCli(
           `[medical] waiting for job ${result.jobId} (${result.operationId})...\n`,
         )
         const finalJob = await client.waitForJob(result.jobId, {
-          workspaceId,
+          workspaceId: wsId,
           onProgress: (job) => {
             if (job.progress) {
               io.stderr(
@@ -507,14 +1042,7 @@ export async function runMedicalCli(
           retryable: false,
         })
       }
-      if (!workspaceId) {
-        throw new MedicalSpatialApiError({
-          code: "INVALID_ARGUMENT",
-          message: "Workspace ID is required via --workspace <id> or MS_WORKSPACE_ID.",
-          httpStatus: 400,
-          retryable: false,
-        })
-      }
+      const wsId = requireWorkspaceId(workspaceId)
 
       const afterSeq =
         values["after-seq"] !== undefined
@@ -534,9 +1062,9 @@ export async function runMedicalCli(
       const collectedResyncs = []
       let latestId: number | null = null
 
-      io.stderr(`[medical] subscribing to SSE events for workspace=${workspaceId}\n`)
+      io.stderr(`[medical] subscribing to SSE events for workspace=${wsId}\n`)
       for await (const item of client.subscribeEvents({
-        workspaceId,
+        workspaceId: wsId,
         projectId,
         afterSeq,
         lastEventId,
