@@ -417,10 +417,19 @@ def transform_ras_points_to_world_lps(
     points_ras: list[Any],
     transforms_in_application_order: list[Any],
 ) -> dict[str, Any]:
-    if not isinstance(points_ras, list) or len(points_ras) < 2:
+    if not isinstance(points_ras, list) or len(points_ras) < 2 or len(points_ras) > 128:
         raise GeometryValidationError(
             "INVALID_ARGUMENT",
-            "At least two RAS points are required for landmark transform verification.",
+            "pointsRAS must contain between 2 and 128 3D coordinates.",
+        )
+    if (
+        not isinstance(transforms_in_application_order, list)
+        or len(transforms_in_application_order) < 1
+        or len(transforms_in_application_order) > 32
+    ):
+        raise GeometryValidationError(
+            "INVALID_ARGUMENT",
+            "transformsRAS must contain between 1 and 32 invertible 4x4 affine matrices.",
         )
     composite = compose_transform_chain(transforms_in_application_order)
     transformed_ras = [apply_affine_4x4(composite, _vec3(pt, "pointRAS")) for pt in points_ras]
@@ -598,6 +607,8 @@ def generate_anisotropic_phantom_array(
 def compute_solid_block_volume(
     dimensions_xyz: list[int],
     spacing_mm: list[float],
+    *,
+    max_allocation_bytes: int = DEFAULT_MAX_ALLOCATION_BYTES,
 ) -> dict[str, Any]:
     nx, ny, nz = validate_dimensions_xyz(dimensions_xyz, "solidBlock.dimensionsXYZ")
     if not isinstance(spacing_mm, (list, tuple)) or len(spacing_mm) != 3:
@@ -614,14 +625,38 @@ def compute_solid_block_volume(
             )
         sp.append(float(value))
 
+    # Solid block SimpleITK verification allocates a uint8 mask (1 byte/voxel);
+    # enforce pre-allocation ceiling BEFORE any computation or allocation.
     voxel_count = nx * ny * nz
+    if voxel_count <= 0 or voxel_count > max_allocation_bytes:
+        raise GeometryValidationError(
+            "LIMIT_EXCEEDED",
+            f"Requested solid block ({voxel_count} uint8 bytes) exceeds pre-allocation limit ({max_allocation_bytes} bytes).",
+            details={
+                "dimensionsXYZ": [nx, ny, nz],
+                "dtype": "uint8",
+                "requestedBytes": voxel_count,
+                "maxAllocationBytes": max_allocation_bytes,
+            },
+            suggestions=[
+                "Reduce solidBlock.dimensionsXYZ so the uint8 verification mask stays within the pre-allocation memory budget."
+            ],
+        )
+
     voxel_vol = sp[0] * sp[1] * sp[2]
     vol_mm3 = voxel_count * voxel_vol
+    vol_ml = vol_mm3 / 1000.0
+    if not (math.isfinite(voxel_vol) and math.isfinite(vol_mm3) and math.isfinite(vol_ml)):
+        raise GeometryValidationError(
+            "INVALID_ARGUMENT",
+            "Solid block volume calculation overflowed finite floating-point range.",
+        )
+
     return {
         "voxelCount": voxel_count,
         "voxelVolumeMm3": voxel_vol,
         "volumeMm3": vol_mm3,
-        "volumeMl": vol_mm3 / 1000.0,
+        "volumeMl": vol_ml,
     }
 
 
@@ -713,6 +748,8 @@ def _run_simpleitk_verification(
     parent_arr: np.ndarray | None,
     subgrid_info: tuple[dict[str, Any], list[list[float]], list[dict[str, Any]], np.ndarray | None] | None,
     solid_block: dict[str, Any] | None,
+    *,
+    max_allocation_bytes: int = DEFAULT_MAX_ALLOCATION_BYTES,
 ) -> dict[str, Any]:
     mat = np.asarray(grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
     ok, origin, spacing, direction, reason = _decompose_orthogonal_affine(mat)
@@ -779,6 +816,11 @@ def _run_simpleitk_verification(
         result["subgridPoints"] = sitk_subgrid_points
 
     if solid_block is not None:
+        compute_solid_block_volume(
+            solid_block.get("dimensionsXYZ"),
+            solid_block.get("spacingMm"),
+            max_allocation_bytes=max_allocation_bytes,
+        )
         bnx, bny, bnz = validate_dimensions_xyz(
             solid_block["dimensionsXYZ"], "solidBlock.dimensionsXYZ"
         )
@@ -864,23 +906,22 @@ def run_geometry_probe(
             "voxelIndicesXYZ must be a non-empty list of 1..1024 3D coordinates.",
         )
     indices_xyz = [_vec3(pt, f"voxelIndicesXYZ[{i}]") for i, pt in enumerate(raw_indices)]
-    sample_phantom = bool(request.get("samplePhantom", True))
+    raw_sample = request.get("samplePhantom", True)
+    if not isinstance(raw_sample, bool):
+        raise GeometryValidationError(
+            "INVALID_ARGUMENT",
+            "samplePhantom must be a boolean.",
+            details={"field": "samplePhantom"},
+        )
+    sample_phantom = raw_sample
 
-    # Pre-allocation validation & memory-cap enforcement BEFORE any NumPy/SimpleITK buffer creation.
+    # Pre-allocation validation of ALL request sections, bounds, and memory caps
+    # BEFORE any NumPy or SimpleITK buffer is allocated.
     array_descriptor = describe_volume_array(grid, max_allocation_bytes=max_allocation_bytes)
     mat = np.asarray(grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
     voxel_volume_mm3 = abs(float(np.linalg.det(mat[:3, :3])))
 
-    parent_arr: np.ndarray | None = None
-    if sample_phantom:
-        _, parent_arr = generate_anisotropic_phantom_array(
-            grid, max_allocation_bytes=max_allocation_bytes
-        )
-
-    points = _probe_points_numpy(grid, indices_xyz, parent_arr)
-
-    subgrid_payload: dict[str, Any] | None = None
-    subgrid_for_sitk: tuple[dict[str, Any], list[list[float]], list[dict[str, Any]], np.ndarray | None] | None = None
+    validated_subgrid: tuple[dict[str, Any], dict[str, Any], list[list[float]], tuple[int, int, int]] | None = None
     raw_sub = request.get("subgrid")
     if raw_sub is not None:
         if not isinstance(raw_sub, dict):
@@ -901,22 +942,12 @@ def run_geometry_probe(
                 _vec3(pt, f"subgridVoxelIndicesXYZ[{i}]")
                 for i, pt in enumerate(raw_sub_indices)
             ]
-
-        sub_arr: np.ndarray | None = None
-        if sample_phantom:
-            ox, oy, oz = (int(raw_sub["offsetXYZ"][0]), int(raw_sub["offsetXYZ"][1]), int(raw_sub["offsetXYZ"][2]))
-            snx, sny, snz = sub_grid["dimensionsXYZ"]
-            assert parent_arr is not None
-            # Slice parent ZYX buffer directly so subgrid pixels provably match parent voxels.
-            sub_arr = np.ascontiguousarray(parent_arr[oz : oz + snz, oy : oy + sny, ox : ox + snx])
-
-        sub_points = _probe_points_numpy(sub_grid, sub_indices, sub_arr)
-        subgrid_payload = {
-            "grid": sub_grid,
-            "arrayDescriptor": sub_desc,
-            "points": sub_points,
-        }
-        subgrid_for_sitk = (sub_grid, sub_indices, sub_points, sub_arr)
+        offsets = (
+            int(raw_sub["offsetXYZ"][0]),
+            int(raw_sub["offsetXYZ"][1]),
+            int(raw_sub["offsetXYZ"][2]),
+        )
+        validated_subgrid = (sub_grid, sub_desc, sub_indices, offsets)
 
     grid_comparison: dict[str, Any] | None = None
     if request.get("compareGrid") is not None:
@@ -925,8 +956,11 @@ def run_geometry_probe(
     spatial_ref_checks: list[dict[str, Any]] | None = None
     raw_refs = request.get("spatialReferences")
     if raw_refs is not None:
-        if not isinstance(raw_refs, list):
-            raise GeometryValidationError("INVALID_ARGUMENT", "spatialReferences must be a list.")
+        if not isinstance(raw_refs, list) or len(raw_refs) > 32:
+            raise GeometryValidationError(
+                "INVALID_ARGUMENT",
+                "spatialReferences must be a list of at most 32 entries.",
+            )
         spatial_ref_checks = []
         for raw_ref in raw_refs:
             valid_ref = validate_spatial_reference(raw_ref)
@@ -942,8 +976,11 @@ def run_geometry_probe(
     landmark_results: list[dict[str, Any]] | None = None
     raw_landmarks = request.get("landmarkCases")
     if raw_landmarks is not None:
-        if not isinstance(raw_landmarks, list):
-            raise GeometryValidationError("INVALID_ARGUMENT", "landmarkCases must be a list.")
+        if not isinstance(raw_landmarks, list) or len(raw_landmarks) > 16:
+            raise GeometryValidationError(
+                "INVALID_ARGUMENT",
+                "landmarkCases must be a list of at most 16 entries.",
+            )
         landmark_results = []
         for item in raw_landmarks:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
@@ -964,7 +1001,36 @@ def run_geometry_probe(
         solid_block_result = compute_solid_block_volume(
             raw_block.get("dimensionsXYZ"),
             raw_block.get("spacingMm"),
+            max_allocation_bytes=max_allocation_bytes,
         )
+
+    # All validations & pre-allocation caps passed; now allocate buffers.
+    parent_arr: np.ndarray | None = None
+    if sample_phantom:
+        _, parent_arr = generate_anisotropic_phantom_array(
+            grid, max_allocation_bytes=max_allocation_bytes
+        )
+
+    points = _probe_points_numpy(grid, indices_xyz, parent_arr)
+
+    subgrid_payload: dict[str, Any] | None = None
+    subgrid_for_sitk: tuple[dict[str, Any], list[list[float]], list[dict[str, Any]], np.ndarray | None] | None = None
+    if validated_subgrid is not None:
+        sub_grid, sub_desc, sub_indices, (ox, oy, oz) = validated_subgrid
+        sub_arr: np.ndarray | None = None
+        if sample_phantom:
+            snx, sny, snz = sub_grid["dimensionsXYZ"]
+            assert parent_arr is not None
+            # Slice parent ZYX buffer directly so subgrid pixels provably match parent voxels.
+            sub_arr = np.ascontiguousarray(parent_arr[oz : oz + snz, oy : oy + sny, ox : ox + snx])
+
+        sub_points = _probe_points_numpy(sub_grid, sub_indices, sub_arr)
+        subgrid_payload = {
+            "grid": sub_grid,
+            "arrayDescriptor": sub_desc,
+            "points": sub_points,
+        }
+        subgrid_for_sitk = (sub_grid, sub_indices, sub_points, sub_arr)
 
     simpleitk_result = _run_simpleitk_verification(
         grid,
@@ -973,6 +1039,7 @@ def run_geometry_probe(
         parent_arr,
         subgrid_for_sitk,
         raw_block,
+        max_allocation_bytes=max_allocation_bytes,
     )
 
     out: dict[str, Any] = {

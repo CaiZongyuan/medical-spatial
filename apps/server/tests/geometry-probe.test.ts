@@ -239,6 +239,32 @@ describe("@medical-spatial/server POST /v1/probes/geometry cross-runtime probe",
       expect(body.error.code, invalidCase.name).toBe(invalidCase.expectedCode)
     }
 
+    // Oversized solidBlock dimensions (both >256 MiB and >MAX_SAFE_INTEGER) return 422 LIMIT_EXCEEDED pre-allocation
+    for (const hugeDims of [
+      [100000, 100000, 100000],
+      [10000000, 10000000, 10000000],
+    ]) {
+      const res = await fetch(`${live.baseUrl}/v1/probes/geometry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          grid: vectors.anisotropicPhantomCase.grid,
+          voxelIndicesXYZ: [[0, 0, 0]],
+          solidBlock: {
+            dimensionsXYZ: hugeDims,
+            spacingMm: [1, 1, 1],
+          },
+          samplePhantom: true,
+        }),
+      })
+      expect(res.status, `solidBlock ${hugeDims.join("x")}`).toBe(422)
+      const raw = await res.text()
+      expect(containsLocalFilesystemPath(raw)).toBe(false)
+      const body = ApiErrorResponseSchema.parse(JSON.parse(raw))
+      expect(body.error.code).toBe("LIMIT_EXCEEDED")
+    }
+
     // Verify GET /v1/schemas exposes all new spatial schemas
     const schemasRes = await fetch(`${live.baseUrl}/v1/schemas`)
     expect(schemasRes.status).toBe(200)

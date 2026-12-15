@@ -131,44 +131,31 @@ export function runGeometryProbe(
   const request = validateGeometryProbeRequest(requestInput)
   const samplePhantom = request.samplePhantom ?? true
 
-  // Validate grid & array allocation budget BEFORE creating any buffer.
+  // Validate ALL request sections, bounds, and allocation budgets BEFORE creating any buffer.
   const arrayDescriptor = describeVolumeArray(request.grid, maxAllocationBytes)
   const voxelVolumeMm3 = computeGridVoxelVolumeMm3(request.grid)
 
-  const parentBuffer = samplePhantom
-    ? generateAnisotropicPhantomBuffer(request.grid, { maxAllocationBytes })
-    : null
-  const points = probePointsOnGrid(
-    request.grid,
-    request.voxelIndicesXYZ,
-    parentBuffer?.data ?? null,
-  )
-
-  let subgridResult: GeometryProbeRuntimeResult["subgrid"]
-  if (request.subgrid) {
-    const subGrid = createSubgrid(
-      request.grid,
-      request.subgrid.offsetXYZ,
-      request.subgrid.dimensionsXYZ,
-    )
-    const subDescriptor = describeVolumeArray(subGrid, maxAllocationBytes)
-    const subBuffer = samplePhantom
-      ? generateAnisotropicPhantomBuffer(subGrid, {
-          maxAllocationBytes,
-          sourceOffsetXYZ: request.subgrid.offsetXYZ,
-        })
-      : null
-    const subIndices =
-      request.subgridVoxelIndicesXYZ && request.subgridVoxelIndicesXYZ.length > 0
-        ? request.subgridVoxelIndicesXYZ
-        : ([[0, 0, 0]] as Vec3[])
-
-    subgridResult = {
-      grid: subGrid,
-      arrayDescriptor: subDescriptor,
-      points: probePointsOnGrid(subGrid, subIndices, subBuffer?.data ?? null),
-    }
-  }
+  const validatedSubgrid = request.subgrid
+    ? (() => {
+        const subGrid = createSubgrid(
+          request.grid,
+          request.subgrid.offsetXYZ,
+          request.subgrid.dimensionsXYZ,
+        )
+        const subDescriptor = describeVolumeArray(subGrid, maxAllocationBytes)
+        const subIndices =
+          request.subgridVoxelIndicesXYZ &&
+          request.subgridVoxelIndicesXYZ.length > 0
+            ? request.subgridVoxelIndicesXYZ
+            : ([[0, 0, 0]] as Vec3[])
+        return {
+          offsetXYZ: request.subgrid.offsetXYZ,
+          subGrid,
+          subDescriptor,
+          subIndices,
+        }
+      })()
+    : undefined
 
   const gridComparison = request.compareGrid
     ? compareGrids(request.grid, request.compareGrid)
@@ -189,8 +176,39 @@ export function runGeometryProbe(
     ? computeSolidBlockVolume(
         request.solidBlock.dimensionsXYZ,
         request.solidBlock.spacingMm,
+        maxAllocationBytes,
       )
     : undefined
+
+  // All validations & pre-allocation caps passed; now allocate buffers if requested.
+  const parentBuffer = samplePhantom
+    ? generateAnisotropicPhantomBuffer(request.grid, { maxAllocationBytes })
+    : null
+  const points = probePointsOnGrid(
+    request.grid,
+    request.voxelIndicesXYZ,
+    parentBuffer?.data ?? null,
+  )
+
+  let subgridResult: GeometryProbeRuntimeResult["subgrid"]
+  if (validatedSubgrid) {
+    const subBuffer = samplePhantom
+      ? generateAnisotropicPhantomBuffer(validatedSubgrid.subGrid, {
+          maxAllocationBytes,
+          sourceOffsetXYZ: validatedSubgrid.offsetXYZ,
+        })
+      : null
+
+    subgridResult = {
+      grid: validatedSubgrid.subGrid,
+      arrayDescriptor: validatedSubgrid.subDescriptor,
+      points: probePointsOnGrid(
+        validatedSubgrid.subGrid,
+        validatedSubgrid.subIndices,
+        subBuffer?.data ?? null,
+      ),
+    }
+  }
 
   return GeometryProbeRuntimeResultSchema.parse({
     schemaVersion: SPATIAL_SCHEMA_VERSION,

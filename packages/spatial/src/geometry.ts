@@ -655,6 +655,7 @@ export function sampleAnisotropicPhantom(
 export function computeSolidBlockVolume(
   dimensionsXYZ: DimensionsXYZ,
   spacingMm: readonly [number, number, number],
+  maxAllocationBytes: number = DEFAULT_MAX_ALLOCATION_BYTES,
 ): SolidBlockVolumeResult {
   const [nx, ny, nz] = dimensionsXYZ
   const [sx, sy, sz] = spacingMm
@@ -684,10 +685,45 @@ export function computeSolidBlockVolume(
     }
   }
 
+  // Solid block verification materializes a uint8 mask (1 byte/voxel) in SimpleITK;
+  // enforce safe-integer & memory cap BEFORE any computation or allocation.
   const voxelCount = nx * ny * nz
+  if (
+    !Number.isSafeInteger(voxelCount) ||
+    voxelCount <= 0 ||
+    voxelCount > maxAllocationBytes
+  ) {
+    throw new SpatialValidationError(
+      "LIMIT_EXCEEDED",
+      `Requested solid block (${voxelCount} uint8 bytes) exceeds pre-allocation limit (${maxAllocationBytes} bytes).`,
+      {
+        details: {
+          dimensionsXYZ: [nx, ny, nz],
+          dtype: "uint8",
+          requestedBytes: Number.isFinite(voxelCount) ? voxelCount : null,
+          maxAllocationBytes,
+        },
+        suggestions: [
+          "Reduce solidBlock.dimensionsXYZ so the uint8 verification mask stays within the pre-allocation memory budget.",
+        ],
+      },
+    )
+  }
+
   const voxelVolumeMm3 = sx * sy * sz
   const volumeMm3 = voxelCount * voxelVolumeMm3
   const volumeMl = volumeMm3 / 1000
+
+  if (
+    !Number.isFinite(voxelVolumeMm3) ||
+    !Number.isFinite(volumeMm3) ||
+    !Number.isFinite(volumeMl)
+  ) {
+    throw new SpatialValidationError(
+      "INVALID_ARGUMENT",
+      "Solid block volume calculation overflowed finite floating-point range.",
+    )
+  }
 
   return {
     voxelCount,

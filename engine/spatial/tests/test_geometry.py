@@ -279,3 +279,102 @@ def test_version_compatibility_and_pre_allocation_rejections() -> None:
         with pytest.raises(GeometryValidationError) as exc_info:
             generate_anisotropic_phantom_array(bad_grid)
         assert exc_info.value.code == "INVALID_ARGUMENT"
+
+    # Oversized solidBlock dimensions, non-bool samplePhantom, invalid transformsRAS count,
+    # and out-of-bounds subgrid fail pre-allocation via worker stdio JSONL without path leaks.
+    identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    extra_checks = [
+        (
+            "solid_block_100k_cube",
+            "LIMIT_EXCEEDED",
+            {
+                "schemaVersion": 1,
+                "grid": base_grid,
+                "voxelIndicesXYZ": [[0, 0, 0]],
+                "solidBlock": {"dimensionsXYZ": [100000, 100000, 100000], "spacingMm": [1, 1, 1]},
+                "samplePhantom": True,
+            },
+        ),
+        (
+            "solid_block_10m_cube",
+            "LIMIT_EXCEEDED",
+            {
+                "schemaVersion": 1,
+                "grid": base_grid,
+                "voxelIndicesXYZ": [[0, 0, 0]],
+                "solidBlock": {
+                    "dimensionsXYZ": [10000000, 10000000, 10000000],
+                    "spacingMm": [1, 1, 1],
+                },
+                "samplePhantom": True,
+            },
+        ),
+        (
+            "non_bool_sample_phantom",
+            "INVALID_ARGUMENT",
+            {
+                "schemaVersion": 1,
+                "grid": base_grid,
+                "voxelIndicesXYZ": [[0, 0, 0]],
+                "samplePhantom": "yes",
+            },
+        ),
+        (
+            "empty_transforms_ras",
+            "INVALID_ARGUMENT",
+            {
+                "schemaVersion": 1,
+                "grid": base_grid,
+                "voxelIndicesXYZ": [[0, 0, 0]],
+                "landmarkCases": [
+                    {"name": "empty", "pointsRAS": [[0, 0, 0], [1, 0, 0]], "transformsRAS": []}
+                ],
+            },
+        ),
+        (
+            "too_many_transforms_ras",
+            "INVALID_ARGUMENT",
+            {
+                "schemaVersion": 1,
+                "grid": base_grid,
+                "voxelIndicesXYZ": [[0, 0, 0]],
+                "landmarkCases": [
+                    {
+                        "name": "too-many",
+                        "pointsRAS": [[0, 0, 0], [1, 0, 0]],
+                        "transformsRAS": [identity] * 33,
+                    }
+                ],
+            },
+        ),
+        (
+            "out_of_bounds_subgrid",
+            "INVALID_ARGUMENT",
+            {
+                "schemaVersion": 1,
+                "grid": base_grid,
+                "voxelIndicesXYZ": [[0, 0, 0]],
+                "subgrid": {"offsetXYZ": [15, 0, 0], "dimensionsXYZ": [5, 1, 1]},
+            },
+        ),
+    ]
+    extra_messages = [
+        {
+            "schemaVersion": 1,
+            "id": name,
+            "type": "operation",
+            "operation": "geometry.probe",
+            "payload": payload,
+        }
+        for name, _code, payload in extra_checks
+    ]
+    extra_messages.append({"schemaVersion": 1, "id": "bye-4", "type": "shutdown"})
+    extra_responses, _stderr, extra_rc = _run_worker(extra_messages)
+    assert extra_rc == 0
+    for idx, (name, expected_code, _payload) in enumerate(extra_checks):
+        resp = extra_responses[idx]
+        assert resp["ok"] is False, name
+        assert resp["error"]["code"] == expected_code, name
+        raw_line = json.dumps(resp)
+        assert not WINDOWS_PATH_RE.search(raw_line), name
+        assert not POSIX_HOME_RE.search(raw_line), name

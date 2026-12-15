@@ -344,5 +344,46 @@ describe("@medical-spatial/spatial geometry engine", () => {
         spatial: slideRef,
       }),
     ).toThrowError(SpatialValidationError)
+
+    // Oversized solidBlock dimensions (both >256 MiB and >MAX_SAFE_INTEGER) fail with LIMIT_EXCEEDED pre-allocation
+    for (const hugeDims of [
+      [100000, 100000, 100000] as [number, number, number],
+      [10000000, 10000000, 10000000] as [number, number, number],
+    ]) {
+      try {
+        runGeometryProbe({
+          schemaVersion: 1,
+          grid: baseGrid,
+          voxelIndicesXYZ: [[0, 0, 0]],
+          solidBlock: {
+            dimensionsXYZ: hugeDims,
+            spacingMm: [1, 1, 1],
+          },
+          samplePhantom: true,
+        })
+        throw new Error(`Expected LIMIT_EXCEEDED for solidBlock ${hugeDims.join("x")}`)
+      } catch (err) {
+        expect(err).toBeInstanceOf(SpatialValidationError)
+        expect((err as SpatialValidationError).code).toBe("LIMIT_EXCEEDED")
+      }
+    }
+
+    // Out-of-bounds subgrid fails BEFORE allocating parent buffer
+    try {
+      runGeometryProbe({
+        schemaVersion: 1,
+        grid: baseGrid,
+        voxelIndicesXYZ: [[0, 0, 0]],
+        subgrid: {
+          offsetXYZ: [15, 0, 0],
+          dimensionsXYZ: [5, 1, 1],
+        },
+        samplePhantom: true,
+      })
+      throw new Error("Expected INVALID_ARGUMENT for out-of-bounds subgrid")
+    } catch (err) {
+      expect(err).toBeInstanceOf(SpatialValidationError)
+      expect((err as SpatialValidationError).code).toBe("INVALID_ARGUMENT")
+    }
   })
 })
