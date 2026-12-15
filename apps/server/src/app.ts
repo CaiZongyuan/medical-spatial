@@ -15,6 +15,10 @@ import {
   validateGeometryProbeRequest,
 } from "@medical-spatial/spatial"
 import { buildHealthResponse } from "./health.js"
+import {
+  registerM0ProbeRoutes,
+  type M0ProbeRouteOptions,
+} from "./m0-probe-routes.js"
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
 
@@ -22,6 +26,7 @@ export interface ServerAppOptions {
   persistentWorker?: boolean
   sqlitePath?: string
   workerOptions?: WorkerManagerOptions
+  m0ProbeOptions?: M0ProbeRouteOptions
 }
 
 export interface ServerRuntime {
@@ -170,6 +175,8 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     })
     return c.json(response, 200)
   })
+
+  registerM0ProbeRoutes(app, options.m0ProbeOptions)
 
   app.notFound((c) => {
     const body = ApiErrorResponseSchema.parse({

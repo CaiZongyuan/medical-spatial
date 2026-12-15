@@ -16,12 +16,16 @@ import {
   SegmentOverlapEntrySchema,
   SourceFrameMappingSchema,
   SpatialReferenceSchema,
+  SurfaceReconstructionRequestSchema,
+  SurfaceReconstructionResultSchema,
   VolumeArrayDescriptorSchema,
   WORKER_PROTOCOL_VERSION,
   WorkerDicomDecodePairRequestSchema,
   WorkerDicomDecodePairResponseSchema,
   WorkerProbeRequestSchema,
   WorkerProbeResponseSchema,
+  WorkerSurfaceReconstructRequestSchema,
+  WorkerSurfaceReconstructResponseSchema,
   checkSchemaVersion,
   containsLocalFilesystemPath,
   exportContractJsonSchemas,
@@ -504,5 +508,105 @@ describe("@medical-spatial/contracts", () => {
       })
       expect(err.error.code).toBe(code)
     }
+  })
+
+  it("validates SurfaceReconstruction schemas and exports them in JSON Schema bundle", () => {
+    const exported = exportContractJsonSchemas()
+    expect(exported.schemas.SurfaceReconstructionRequest).toBeDefined()
+    expect(exported.schemas.SurfaceReconstructionResult).toBeDefined()
+    expect(exported.schemas.SurfaceCropGeometry).toBeDefined()
+
+    const req = SurfaceReconstructionRequestSchema.parse({
+      schemaVersion: 1,
+      decodedDir: "m0-decoded",
+      segmentNumber: 5,
+      isoValue: 0.5,
+      padBackgroundVoxels: 1,
+    })
+    expect(req.segmentNumber).toBe(5)
+
+    const workerReq = WorkerSurfaceReconstructRequestSchema.parse({
+      schemaVersion: 1,
+      id: "surf-1",
+      type: "operation",
+      operation: "spatial.reconstructSurface",
+      payload: req,
+    })
+    expect(workerReq.operation).toBe("spatial.reconstructSurface")
+
+    const sampleResult = {
+      schemaVersion: 1 as const,
+      status: "ok" as const,
+      algorithm: "vtkFlyingEdges3D" as const,
+      vtkVersion: "9.7.2",
+      isoValue: 0.5,
+      segmentNumber: 5,
+      segmentLabel: "Tumor_1",
+      spatial: {
+        kind: "patient" as const,
+        frameId: "frame-1",
+        coordinateSystem: "LPS" as const,
+        unit: "mm" as const,
+      },
+      sourceGrid: {
+        schemaVersion: 1 as const,
+        spatial: {
+          kind: "patient" as const,
+          frameId: "frame-1",
+          coordinateSystem: "LPS" as const,
+          unit: "mm" as const,
+        },
+        dimensionsXYZ: [16, 14, 12] as [number, number, number],
+        voxelToWorld: [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          0, 0, 0, 1,
+        ],
+        storageOrder: "x-fastest" as const,
+        dtype: "int16" as const,
+      },
+      sourceMaskSha256: "a".repeat(64),
+      maskVoxelCount: 480,
+      maskVolumeMm3: 360,
+      maskVolumeMl: 0.36,
+      emptyMask: false,
+      cropGeometry: {
+        croppedOffsetXYZ: [1, 1, 1] as [number, number, number],
+        croppedDimensionsXYZ: [10, 8, 6] as [number, number, number],
+        paddedOffsetXYZ: [0, 0, 0] as [number, number, number],
+        paddedDimensionsXYZ: [12, 10, 8] as [number, number, number],
+        padBackgroundVoxels: 1,
+        paddedOriginLPS: [0, 0, 0] as [number, number, number],
+        spacingMm: [0.5, 0.75, 2.0] as [number, number, number],
+        directionMatrix: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+        affineDeterminantSign: 1 as const,
+        touchedGridBoundary: false,
+      },
+      vertexCount: 100,
+      triangleCount: 196,
+      rawDegenerateTriangleCount: 0,
+      degenerateTriangleCount: 0,
+      boundsLPS: {
+        minLPS: [0, 0, 0] as [number, number, number],
+        maxLPS: [5, 6, 12] as [number, number, number],
+      },
+      surfaceEnclosedVolumeMm3: 351.5,
+      surfaceEnclosedVolumeMl: 0.3515,
+      surfaceAreaMm2: 303.0,
+      volumeMeasurementNote: "Surface enclosed volume does not replace mask volume.",
+      surfaceSha256: "b".repeat(64),
+      files: null,
+    }
+    expect(SurfaceReconstructionResultSchema.parse(sampleResult).triangleCount).toBe(196)
+    expect(
+      WorkerSurfaceReconstructResponseSchema.parse({
+        schemaVersion: 1,
+        id: "surf-1",
+        ok: true,
+        operation: "spatial.reconstructSurface",
+        result: sampleResult,
+      }).ok,
+    ).toBe(true)
   })
 })

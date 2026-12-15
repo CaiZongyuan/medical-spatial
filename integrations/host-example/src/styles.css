@@ -1,31 +1,34 @@
 :root {
   color-scheme: dark;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #0f1115;
-  color: #eceef2;
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #0b0f16;
+  color: #e4ecf5;
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  padding: 24px;
+  min-height: 100vh;
 }
 
 .host-shell {
-  max-width: 880px;
+  max-width: 1480px;
   margin: 0 auto;
+  padding: 16px 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 .host-header {
   display: flex;
-  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  border-bottom: 1px solid #262b36;
-  padding-bottom: 12px;
+  gap: 16px;
+  flex-wrap: wrap;
 }
 
 .host-header h1 {
@@ -35,8 +38,8 @@ body {
 
 .subtitle {
   margin: 4px 0 0;
-  color: #9aa3b2;
-  font-size: 0.875rem;
+  font-size: 0.85rem;
+  color: #93a7be;
 }
 
 .host-actions {
@@ -44,122 +47,242 @@ body {
   gap: 8px;
 }
 
-button {
-  background: #1f2633;
-  color: #eceef2;
-  border: 1px solid #394356;
+button,
+select {
+  background: #182334;
+  color: #e4ecf5;
+  border: 1px solid #2b3c55;
   border-radius: 6px;
-  padding: 6px 12px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
   cursor: pointer;
-  font-size: 0.875rem;
 }
 
 button:hover:not(:disabled) {
-  background: #2b3446;
+  background: #213149;
 }
 
 button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .host-meta {
   display: flex;
   gap: 20px;
-  font-size: 0.875rem;
-  color: #b7c0cf;
-}
-
-.viewport-mount-target {
-  min-height: 360px;
-  border: 1px dashed #2e3645;
-  border-radius: 10px;
-  padding: 16px;
-  background: #141821;
+  font-size: 0.84rem;
+  color: #9cb0c8;
+  padding: 8px 12px;
+  border: 1px solid #1d2a3d;
+  border-radius: 8px;
+  background: #101723;
 }
 
 .ms-demo-viewport {
   display: grid;
-  grid-template-columns: 280px 1fr;
-  gap: 20px;
+  grid-template-columns: minmax(640px, 1.85fr) minmax(320px, 1fr);
+  gap: 14px;
   align-items: start;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 1080px) {
   .ms-demo-viewport {
     grid-template-columns: 1fr;
   }
 }
 
-.ms-canvas-panel {
+.ms-viewport-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.ms-vp-cell {
+  background: #06090f;
+  border: 1px solid #223045;
+  border-radius: 8px;
+  overflow: hidden;
+  aspect-ratio: 1 / 1;
+  min-height: 320px;
+  position: relative;
+}
+
+.ms-vp-canvas-host {
+  width: 100%;
+  height: 100%;
+  position: relative;
+}
+
+.ms-inspector {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.ms-canvas-panel canvas {
-  width: 256px;
-  height: 256px;
-  border-radius: 6px;
-  border: 1px solid #2f3848;
-  background: #000;
+.ms-quant-banner {
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: 1px solid transparent;
 }
 
-.ms-controls {
+.ms-quant-ready {
+  background: rgba(34, 139, 94, 0.16);
+  border-color: rgba(66, 185, 131, 0.5);
+  color: #79e6b2;
+}
+
+.ms-quant-blocked {
+  background: rgba(214, 69, 69, 0.18);
+  border-color: rgba(242, 85, 96, 0.65);
+  color: #ff9ba3;
+}
+
+.ms-card {
+  background: #101723;
+  border: 1px solid #1f2d42;
+  border-radius: 8px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 0.85rem;
 }
 
-.ms-health-panel {
+.ms-card h2 {
+  margin: 0;
+  font-size: 0.86rem;
+  color: #bdd0e6;
+  letter-spacing: 0.02em;
+}
+
+.ms-control-row {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: #a9bdd4;
+}
+
+.ms-landmark-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ms-lm-btn {
+  font-size: 0.74rem;
+  padding: 4px 8px;
+}
+
+.ms-readout-dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 112px 1fr;
+  gap: 4px 8px;
+  font-size: 0.78rem;
+}
+
+.ms-readout-dl dt {
+  color: #889eb8;
+}
+
+.ms-readout-dl dd {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #e6f0fa;
+}
+
+.ms-segments-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ms-seg-row {
+  padding: 7px 8px;
+  background: #0b111b;
+  border: 1px solid #1e2b3f;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ms-seg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ms-seg-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.ms-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.ms-seg-metrics {
+  font-size: 0.74rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #a9bdd4;
 }
 
 .ms-status-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .ms-pill {
-  display: inline-block;
-  padding: 2px 10px;
+  padding: 2px 8px;
   border-radius: 999px;
-  font-size: 0.78rem;
+  font-size: 0.75rem;
   font-weight: 600;
   text-transform: uppercase;
+  background: #243347;
 }
 
 .ms-pill[data-status="ok"] {
-  background: #143927;
-  color: #7ee2b8;
-  border: 1px solid #256f4d;
+  background: rgba(34, 139, 94, 0.25);
+  color: #79e6b2;
 }
 
-.ms-pill[data-status="degraded"] {
-  background: #422c12;
-  color: #f6c477;
-  border: 1px solid #8c5a18;
+.ms-pill[data-status="degraded"],
+.ms-pill[data-status="error"] {
+  background: rgba(214, 69, 69, 0.25);
+  color: #ff9ba3;
 }
 
-.ms-pill[data-status="error"],
-.ms-pill[data-status="loading"] {
-  background: #3a1d24;
-  color: #f49da8;
-  border: 1px solid #7d3240;
+.ms-health-summary {
+  font-size: 0.76rem;
+  color: #9cb0c8;
 }
 
 .ms-details {
   margin: 0;
-  padding: 12px;
+  padding: 8px;
+  background: #080d14;
+  border: 1px solid #1b2738;
   border-radius: 6px;
-  background: #0d1017;
-  border: 1px solid #232938;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-height: 180px;
+  overflow: auto;
+  color: #c7d9ec;
+}
+
+.ms-muted {
+  margin: 0;
   font-size: 0.78rem;
-  overflow-x: auto;
-  white-space: pre-wrap;
+  color: #8ea3bc;
 }

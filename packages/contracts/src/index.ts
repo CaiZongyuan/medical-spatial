@@ -20,10 +20,18 @@ import {
   SpatialReferenceSchema,
   VolumeArrayDescriptorSchema,
 } from "./spatial.js"
+import {
+  SurfaceBoundsLPSSchema,
+  SurfaceCropGeometrySchema,
+  SurfaceMeshFilesSchema,
+  SurfaceReconstructionRequestSchema,
+  SurfaceReconstructionResultSchema,
+} from "./surface.js"
 
 export * from "./dicom-decode.js"
 export * from "./paths.js"
 export * from "./spatial.js"
+export * from "./surface.js"
 
 export const WORKER_PROTOCOL_VERSION = 1 as const
 
@@ -191,6 +199,11 @@ export interface ContractJsonSchemas {
     SegmentOverlapEntry: Record<string, unknown>
     HuSample: Record<string, unknown>
     SourceFrameMapping: Record<string, unknown>
+    SurfaceBoundsLPS: Record<string, unknown>
+    SurfaceCropGeometry: Record<string, unknown>
+    SurfaceMeshFiles: Record<string, unknown>
+    SurfaceReconstructionRequest: Record<string, unknown>
+    SurfaceReconstructionResult: Record<string, unknown>
   }
 }
 
@@ -257,6 +270,24 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      SurfaceBoundsLPS: z.toJSONSchema(SurfaceBoundsLPSSchema) as Record<
+        string,
+        unknown
+      >,
+      SurfaceCropGeometry: z.toJSONSchema(SurfaceCropGeometrySchema) as Record<
+        string,
+        unknown
+      >,
+      SurfaceMeshFiles: z.toJSONSchema(SurfaceMeshFilesSchema) as Record<
+        string,
+        unknown
+      >,
+      SurfaceReconstructionRequest: z.toJSONSchema(
+        SurfaceReconstructionRequestSchema,
+      ) as Record<string, unknown>,
+      SurfaceReconstructionResult: z.toJSONSchema(
+        SurfaceReconstructionResultSchema,
+      ) as Record<string, unknown>,
     },
   }
 }
