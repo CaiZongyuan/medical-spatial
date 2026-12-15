@@ -9,6 +9,9 @@ import {
   DicomPairingProbeResultSchema,
   HealthResponseSchema,
   HuSampleSchema,
+  MASK_CHECKPOINT_ENCODING_VERSION,
+  MaskCheckpointManifestSchema,
+  MaskChunkIndexEntrySchema,
   PatientSpatialReferenceSchema,
   RegularGridSchema,
   SCHEMA_VERSION,
@@ -16,6 +19,7 @@ import {
   SegmentOverlapEntrySchema,
   SourceFrameMappingSchema,
   SpatialReferenceSchema,
+  StorageBenchmarkReportSchema,
   SurfaceReconstructionRequestSchema,
   SurfaceReconstructionResultSchema,
   VolumeArrayDescriptorSchema,
@@ -608,5 +612,322 @@ describe("@medical-spatial/contracts", () => {
         result: sampleResult,
       }).ok,
     ).toBe(true)
+  })
+
+  it("validates MaskChunkIndexEntry, MaskCheckpointManifest, StorageBenchmarkReport, and rejects path leaks and encodingVersion mismatches", () => {
+    const exported = exportContractJsonSchemas()
+    expect(exported.schemas.MaskChunkIndexEntry).toMatchObject({ type: "object" })
+    expect(exported.schemas.MaskCheckpointManifest).toMatchObject({ type: "object" })
+    expect(exported.schemas.StorageBenchmarkReport).toMatchObject({ type: "object" })
+    expect(MaskCheckpointManifestSchema["~standard"].version).toBe(1)
+    expect(StorageBenchmarkReportSchema["~standard"].version).toBe(1)
+
+    const shaA = "a".repeat(64)
+    const shaB = "b".repeat(64)
+    const shaC = "c".repeat(64)
+
+    const referenceGrid = {
+      schemaVersion: 1 as const,
+      spatial: {
+        kind: "patient" as const,
+        frameId: "frame-crlm-1005",
+        coordinateSystem: "LPS" as const,
+        unit: "mm" as const,
+      },
+      dimensionsXYZ: [32, 24, 16] as [number, number, number],
+      voxelToWorld: [
+        0.77, 0, 0, -197.5,
+        0, 0.77, 0, -213.5,
+        0, 0, 1.5, -423.0,
+        0, 0, 0, 1,
+      ],
+      storageOrder: "x-fastest" as const,
+      dtype: "int16" as const,
+    }
+
+    // Non-empty manifest with non-multiple-of-8 width (lx = 13 -> rowStrideBytes = 2) and tail chunk (lz = 11 -> 8 + 3)
+    const chunk0 = MaskChunkIndexEntrySchema.parse({
+      chunkIndex: 0,
+      localZStart: 0,
+      localZEnd: 8,
+      globalZStart: 2,
+      globalZEnd: 10,
+      byteOffset: 0,
+      compressedByteLength: 42,
+      uncompressedByteLength: 8 * 10 * 2,
+      compressedSha256: shaA,
+      uncompressedSha256: shaB,
+    })
+    const chunk1 = MaskChunkIndexEntrySchema.parse({
+      chunkIndex: 1,
+      localZStart: 8,
+      localZEnd: 11,
+      globalZStart: 10,
+      globalZEnd: 13,
+      byteOffset: 42,
+      compressedByteLength: 20,
+      uncompressedByteLength: 3 * 10 * 2,
+      compressedSha256: shaB,
+      uncompressedSha256: shaC,
+    })
+
+    const nonEmptyManifest = MaskCheckpointManifestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      encodingVersion: MASK_CHECKPOINT_ENCODING_VERSION,
+      codec: "zstd",
+      compressionLevel: 1,
+      chunkDepthZ: 8,
+      segmentNumber: 5,
+      segmentLabel: "Tumor_1",
+      referenceGrid,
+      empty: false,
+      bboxXYZ: [5, 18, 4, 14, 2, 13],
+      localDimsXYZ: [13, 10, 11],
+      rowStrideBytes: 2,
+      voxelCount: 150,
+      logicalMaskSha256: shaC,
+      payloadByteLength: 62,
+      indexByteLength: 420,
+      chunks: [chunk0, chunk1],
+      futureAdditiveField: "v1.1-ok",
+    }) as Record<string, unknown>
+    expect(nonEmptyManifest.rowStrideBytes).toBe(2)
+    expect(nonEmptyManifest.futureAdditiveField).toBe("v1.1-ok")
+
+    // Empty mask manifest (metadata only)
+    const emptyManifest = MaskCheckpointManifestSchema.parse({
+      schemaVersion: 1,
+      encodingVersion: 1,
+      codec: "zstd",
+      compressionLevel: 1,
+      chunkDepthZ: 8,
+      segmentNumber: 1,
+      segmentLabel: "Empty_Obj",
+      referenceGrid,
+      empty: true,
+      bboxXYZ: null,
+      localDimsXYZ: [0, 0, 0],
+      rowStrideBytes: 0,
+      voxelCount: 0,
+      logicalMaskSha256: shaA,
+      payloadByteLength: 0,
+      indexByteLength: 0,
+      chunks: [],
+    })
+    expect(emptyManifest.empty).toBe(true)
+
+    // Reject unknown encodingVersion: 2, chunk coverage gap, and wrong rowStrideBytes
+    expect(
+      MaskCheckpointManifestSchema.safeParse({
+        ...nonEmptyManifest,
+        encodingVersion: 2,
+      }).success,
+    ).toBe(false)
+    expect(
+      MaskCheckpointManifestSchema.safeParse({
+        ...nonEmptyManifest,
+        chunks: [chunk0],
+      }).success,
+    ).toBe(false)
+    expect(
+      MaskCheckpointManifestSchema.safeParse({
+        ...nonEmptyManifest,
+        rowStrideBytes: 1,
+      }).success,
+    ).toBe(false)
+
+    // Validate CORRUPT_ASSET in ApiErrorResponseSchema
+    expect(
+      ApiErrorResponseSchema.parse({
+        ok: false,
+        error: {
+          code: "CORRUPT_ASSET",
+          message: "Chunk SHA-256 verification failed.",
+          retryable: false,
+        },
+      }).error.code,
+    ).toBe("CORRUPT_ASSET")
+
+    // Validate StorageBenchmarkReportSchema & recursive path-leak guard
+    const sampleReport = {
+      schemaVersion: 1 as const,
+      status: "ok" as const,
+      mode: "synthetic" as const,
+      generatedAt: "2026-12-15T14:00:00.000Z",
+      seed: 20261215,
+      runCount: 3,
+      traceSummary: {
+        traceVersion: 1 as const,
+        seed: 20261215,
+        ctReadsPerPlane: 32,
+        maskReadsPerObject: 32,
+        traceSha256: shaA,
+      },
+      environment: {
+        osPlatform: "Windows-11",
+        osRelease: "11",
+        cpuModel: "Intel Core i7-12700H",
+        logicalCpuCount: 20,
+        totalMemoryGiB: 31.73,
+        storageNote: "Local NVMe SSD",
+        pythonVersion: "3.12.13",
+        numpyVersion: "2.5.5",
+        pydicomVersion: "3.0.2",
+        zstandardVersion: "0.26.0",
+        libzstdVersion: "1.6.0",
+        zlibVersion: "1.3.2",
+        seed: 20261215,
+        runCount: 3,
+        measurementBoundaryNote: "Local worker decode and disk read microbenchmark only.",
+      },
+      ct: {
+        caseId: "synthetic-smoke",
+        shapeZYX: [16, 24, 32] as [number, number, number],
+        dimensionsXYZ: [32, 24, 16] as [number, number, number],
+        dtype: "int16" as const,
+        volumeByteLength: 16 * 24 * 32 * 2,
+        rawBinarySha256: shaA,
+        rawDicomDecode: null,
+        coldRead: {
+          method: "win32-file-flag-no-buffering",
+          pageCacheBoundaryNote: "Bypasses OS page cache via FILE_FLAG_NO_BUFFERING.",
+          runCount: 3,
+          perRunMs: [1.1, 1.0, 1.2],
+          medianMs: 1.1,
+          throughputMiBPerSec: 100.0,
+          verifiedSha256Match: true,
+          peakRssDeltaMiB: 0.5,
+          tracemallocPeakMiB: 0.2,
+        },
+        warmMemmapRead: {
+          runCount: 3,
+          perRunFullScanMs: [0.2, 0.2, 0.2],
+          medianFullScanMs: 0.2,
+          throughputMiBPerSec: 500.0,
+          verifiedSha256Match: true,
+          peakRssDeltaMiB: 0.1,
+          tracemallocPeakMiB: 0.05,
+        },
+        planeSliceCopy: [
+          {
+            plane: "axial" as const,
+            sliceShape: [24, 32] as [number, number],
+            sliceByteLength: 24 * 32 * 2,
+            sampleCountPerRun: 32,
+            checksumVerifiedCountPerRun: 32,
+            perRunP50Ms: [0.01, 0.01, 0.01],
+            perRunP95Ms: [0.02, 0.02, 0.02],
+            medianOfRunsP50Ms: 0.01,
+            medianOfRunsP95Ms: 0.02,
+            minMs: 0.005,
+            maxMs: 0.03,
+          },
+          {
+            plane: "coronal" as const,
+            sliceShape: [16, 32] as [number, number],
+            sliceByteLength: 16 * 32 * 2,
+            sampleCountPerRun: 32,
+            checksumVerifiedCountPerRun: 32,
+            perRunP50Ms: [0.02, 0.02, 0.02],
+            perRunP95Ms: [0.03, 0.03, 0.03],
+            medianOfRunsP50Ms: 0.02,
+            medianOfRunsP95Ms: 0.03,
+            minMs: 0.01,
+            maxMs: 0.04,
+          },
+          {
+            plane: "sagittal" as const,
+            sliceShape: [16, 24] as [number, number],
+            sliceByteLength: 16 * 24 * 2,
+            sampleCountPerRun: 32,
+            checksumVerifiedCountPerRun: 32,
+            perRunP50Ms: [0.03, 0.03, 0.03],
+            perRunP95Ms: [0.04, 0.04, 0.04],
+            medianOfRunsP50Ms: 0.03,
+            medianOfRunsP95Ms: 0.04,
+            minMs: 0.01,
+            maxMs: 0.05,
+          },
+        ],
+        peakMemory: {
+          processRssBeforeMiB: 40.0,
+          processRssPeakMiB: 45.0,
+          tracemallocPeakMiB: 1.5,
+        },
+      },
+      maskBaseline: {
+        objectCount: 1,
+        totalVoxelCount: 150,
+        uint8FullVolumeBytes: 32 * 24 * 16,
+        fullGridBitPackedBytes: 4 * 24 * 16,
+        bboxBitPackedBytes: 220,
+      },
+      maskLayouts: [
+        {
+          layoutId: "zstd-l1-d8",
+          codec: "zstd" as const,
+          compressionLevel: 1,
+          chunkDepthZ: 8,
+          isDefault: true,
+          totalPayloadBytes: 62,
+          totalIndexBytes: 420,
+          totalChunkCount: 2,
+          compressionRatioVsUint8: 198.19,
+          compressionRatioVsBboxPacked: 3.55,
+          encodeMedianMs: 0.25,
+          peakDecompressKiB: 12.5,
+          perRunP50Us: [40.0, 41.0, 42.0],
+          perRunP95Us: [75.0, 76.0, 77.0],
+          medianOfRunsP50Us: 41.0,
+          medianOfRunsP95Us: 76.0,
+          totalReadsPerRun: 32,
+          allBitExactXorZero: true,
+          allLogicalSha256Match: true,
+          perObject: [
+            {
+              segmentNumber: 1,
+              segmentLabel: "Tumor_1",
+              voxelCount: 150,
+              bboxXYZ: [5, 18, 4, 14, 2, 13] as [number, number, number, number, number, number],
+              localDimsXYZ: [13, 10, 11] as [number, number, number],
+              rowStrideBytes: 2,
+              chunkCount: 2,
+              hasTailChunk: true,
+              nonMultipleOf8Width: true,
+              payloadByteLength: 62,
+              indexByteLength: 420,
+              encodeMedianMs: 0.25,
+              peakDecompressKiB: 12.5,
+              randomSliceP50Us: 41.0,
+              randomSliceP95Us: 76.0,
+              bitExactXorCount: 0,
+              logicalMaskSha256: shaC,
+              matchesReferenceLogicalSha256: true,
+            },
+          ],
+        },
+      ],
+      edgeCases: [],
+      corruptionCases: [],
+    }
+
+    expect(StorageBenchmarkReportSchema.parse(sampleReport).mode).toBe("synthetic")
+
+    // Reject path leaks anywhere inside StorageBenchmarkReport (including additive fields)
+    expect(
+      StorageBenchmarkReportSchema.safeParse({
+        ...sampleReport,
+        environment: {
+          ...sampleReport.environment,
+          storageNote: "NVMe at D:\\Projects\\secret\\ct.int16.bin",
+        },
+      }).success,
+    ).toBe(false)
+    expect(
+      StorageBenchmarkReportSchema.safeParse({
+        ...sampleReport,
+        extraLeak: "/Users/alice/private/report.json",
+      }).success,
+    ).toBe(false)
   })
 })

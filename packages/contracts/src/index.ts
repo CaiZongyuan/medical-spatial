@@ -21,6 +21,11 @@ import {
   VolumeArrayDescriptorSchema,
 } from "./spatial.js"
 import {
+  MaskCheckpointManifestSchema,
+  MaskChunkIndexEntrySchema,
+  StorageBenchmarkReportSchema,
+} from "./mask-checkpoint.js"
+import {
   SurfaceBoundsLPSSchema,
   SurfaceCropGeometrySchema,
   SurfaceMeshFilesSchema,
@@ -29,6 +34,7 @@ import {
 } from "./surface.js"
 
 export * from "./dicom-decode.js"
+export * from "./mask-checkpoint.js"
 export * from "./paths.js"
 export * from "./spatial.js"
 export * from "./surface.js"
@@ -39,6 +45,7 @@ export const ErrorCodeSchema = z.enum([
   "INVALID_ARGUMENT",
   "SPATIAL_MISMATCH",
   "UNSUPPORTED_FORMAT",
+  "CORRUPT_ASSET",
   "UNSUPPORTED_OPERATION",
   "UNSUPPORTED_SCHEMA_VERSION",
   "RESOURCE_NOT_FOUND",
@@ -204,6 +211,9 @@ export interface ContractJsonSchemas {
     SurfaceMeshFiles: Record<string, unknown>
     SurfaceReconstructionRequest: Record<string, unknown>
     SurfaceReconstructionResult: Record<string, unknown>
+    MaskChunkIndexEntry: Record<string, unknown>
+    MaskCheckpointManifest: Record<string, unknown>
+    StorageBenchmarkReport: Record<string, unknown>
   }
 }
 
@@ -287,6 +297,16 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       SurfaceReconstructionResult: z.toJSONSchema(
         SurfaceReconstructionResultSchema,
+      ) as Record<string, unknown>,
+      MaskChunkIndexEntry: z.toJSONSchema(MaskChunkIndexEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      MaskCheckpointManifest: z.toJSONSchema(
+        MaskCheckpointManifestSchema,
+      ) as Record<string, unknown>,
+      StorageBenchmarkReport: z.toJSONSchema(
+        StorageBenchmarkReportSchema,
       ) as Record<string, unknown>,
     },
   }
