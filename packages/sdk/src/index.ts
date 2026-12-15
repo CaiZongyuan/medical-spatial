@@ -114,10 +114,20 @@ import {
   type MeshPayload,
   type MeshRole,
   SURFACE_BINARY_FORMAT_VERSION,
+  type SpatialCompareGridsOutput,
+  SpatialCompareGridsOutputSchema,
+  type SpatialExplicitTransformSpec,
   type SpatialInspectMeshOutput,
   SpatialInspectMeshOutputSchema,
   type SpatialReconstructOutput,
   SpatialReconstructOutputSchema,
+  type SpatialResampleOutput,
+  SpatialResampleOutputSchema,
+  type SpatialTransformPointOutput,
+  SpatialTransformPointOutputSchema,
+  type SpatialAffineTransformStep,
+  type ResampleInterpolation,
+  type TransformDirection,
   type SpatialVolumeOutput,
   SpatialVolumeOutputSchema,
   type SpatialVolumeSegmentResult,
@@ -1115,6 +1125,87 @@ export interface SegmentationComponentsJobHandle {
   ) => Promise<SegmentationComponentsResult>
 }
 
+export interface SpatialCompareGridsOptions {
+  readonly source: ArtifactRef
+  readonly target: ArtifactRef
+  readonly toleranceMm?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialTransformPointOptions {
+  readonly points: readonly Vec3[]
+  readonly sourceFrameId?: string
+  readonly targetFrameId?: string
+  readonly sourceArtifact?: ArtifactRef
+  readonly targetArtifact?: ArtifactRef
+  readonly unit?: "mm"
+  readonly coordinateSystem?: "LPS"
+  readonly direction?: TransformDirection
+  readonly transforms?: readonly SpatialAffineTransformStep[]
+  readonly verifyInverse?: boolean
+  readonly inverseToleranceMm?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialResampleOptions {
+  readonly source: ArtifactRef
+  readonly targetGrid?: RegularGrid
+  readonly targetGridArtifact?: ArtifactRef
+  readonly transform?: SpatialExplicitTransformSpec
+  readonly interpolation?: ResampleInterpolation
+  readonly outsideValue?: number
+  readonly toleranceMm?: number
+  readonly outputDtype?: VoxelDtype
+  readonly name?: string
+  readonly outputArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialResampleWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialResampleResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialResampleOutput
+  readonly artifact: ArtifactRef
+  readonly source: ArtifactRef
+  readonly sourceKind: SpatialResampleOutput["sourceKind"]
+  readonly outputKind: SpatialResampleOutput["outputKind"]
+  readonly targetGridArtifact: ArtifactRef | null
+  readonly interpolation: ResampleInterpolation
+  readonly outsideValue: number
+  readonly toleranceMm: number
+  readonly sourceGrid: RegularGrid
+  readonly targetGrid: RegularGrid
+  readonly transform: SpatialResampleOutput["transform"]
+  readonly sourceContentSha256: string
+  readonly outputContentSha256: string
+  readonly volumeSummary?: SpatialResampleOutput["volumeSummary"]
+  readonly segmentationSummary?: SpatialResampleOutput["segmentationSummary"]
+  readonly computedAt: string
+}
+
+export interface SpatialResampleJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialResampleWaitOptions,
+  ) => Promise<SpatialResampleResult>
+}
+
 export interface DecodedSurfaceBinaryGeometry {
   readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
   readonly vertexCount: number
@@ -1536,6 +1627,15 @@ export class ProjectClient {
       mesh: ArtifactRef,
       options?: { signal?: AbortSignal },
     ) => Promise<SpatialInspectMeshOutput>
+    compareGrids: (
+      options: SpatialCompareGridsOptions,
+    ) => Promise<SpatialCompareGridsOutput>
+    transformPoint: (
+      options: SpatialTransformPointOptions,
+    ) => Promise<SpatialTransformPointOutput>
+    resample: (
+      options: SpatialResampleOptions,
+    ) => Promise<SpatialResampleJobHandle>
   }
 
   constructor(
@@ -1710,6 +1810,12 @@ export class ProjectClient {
         this.submitSpatialReconstruct(options),
       inspectMesh: (mesh: ArtifactRef, options?: { signal?: AbortSignal }) =>
         this.inspectMesh(mesh, options),
+      compareGrids: (options: SpatialCompareGridsOptions) =>
+        this.compareGrids(options),
+      transformPoint: (options: SpatialTransformPointOptions) =>
+        this.transformPoint(options),
+      resample: (options: SpatialResampleOptions) =>
+        this.submitSpatialResample(options),
     })
 
     Object.freeze(this)
@@ -2252,6 +2358,200 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "spatial.inspectMesh")
     return SpatialInspectMeshOutputSchema.parse(syncRes.data)
+  }
+
+  async compareGrids(
+    options: SpatialCompareGridsOptions,
+  ): Promise<SpatialCompareGridsOutput> {
+    const res = await this.executeOperation<SpatialCompareGridsOutput>(
+      "spatial.compareGrids",
+      {
+        schemaVersion: 1,
+        source: options.source,
+        target: options.target,
+        ...(options.toleranceMm !== undefined
+          ? { toleranceMm: options.toleranceMm }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "spatial.compareGrids")
+    return SpatialCompareGridsOutputSchema.parse(syncRes.data)
+  }
+
+  async transformPoint(
+    options: SpatialTransformPointOptions,
+  ): Promise<SpatialTransformPointOutput> {
+    const res = await this.executeOperation<SpatialTransformPointOutput>(
+      "spatial.transformPoint",
+      {
+        schemaVersion: 1,
+        points: options.points,
+        ...(options.sourceFrameId !== undefined
+          ? { sourceFrameId: options.sourceFrameId }
+          : {}),
+        ...(options.targetFrameId !== undefined
+          ? { targetFrameId: options.targetFrameId }
+          : {}),
+        ...(options.sourceArtifact !== undefined
+          ? { sourceArtifact: options.sourceArtifact }
+          : {}),
+        ...(options.targetArtifact !== undefined
+          ? { targetArtifact: options.targetArtifact }
+          : {}),
+        ...(options.unit !== undefined ? { unit: options.unit } : {}),
+        ...(options.coordinateSystem !== undefined
+          ? { coordinateSystem: options.coordinateSystem }
+          : {}),
+        ...(options.direction !== undefined
+          ? { direction: options.direction }
+          : {}),
+        ...(options.transforms !== undefined
+          ? { transforms: options.transforms }
+          : {}),
+        ...(options.verifyInverse !== undefined
+          ? { verifyInverse: options.verifyInverse }
+          : {}),
+        ...(options.inverseToleranceMm !== undefined
+          ? { inverseToleranceMm: options.inverseToleranceMm }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "spatial.transformPoint")
+    return SpatialTransformPointOutputSchema.parse(syncRes.data)
+  }
+
+  async submitSpatialResample(
+    options: SpatialResampleOptions,
+  ): Promise<SpatialResampleJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-resample-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      source: options.source,
+      ...(options.targetGrid !== undefined
+        ? { targetGrid: options.targetGrid }
+        : {}),
+      ...(options.targetGridArtifact !== undefined
+        ? { targetGridArtifact: options.targetGridArtifact }
+        : {}),
+      ...(options.transform !== undefined
+        ? { transform: options.transform }
+        : {}),
+      ...(options.interpolation !== undefined
+        ? { interpolation: options.interpolation }
+        : {}),
+      ...(options.outsideValue !== undefined
+        ? { outsideValue: options.outsideValue }
+        : {}),
+      ...(options.toleranceMm !== undefined
+        ? { toleranceMm: options.toleranceMm }
+        : {}),
+      ...(options.outputDtype !== undefined
+        ? { outputDtype: options.outputDtype }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.outputArtifactId !== undefined
+        ? { outputArtifactId: options.outputArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.resample", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from spatial.resample.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.resample",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialResampleWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.resample job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.resample",
+          })
+        }
+        const output = SpatialResampleOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          artifact: output.output,
+          source: output.source,
+          sourceKind: output.sourceKind,
+          outputKind: output.outputKind,
+          targetGridArtifact: output.targetGridArtifact,
+          interpolation: output.interpolation,
+          outsideValue: output.outsideValue,
+          toleranceMm: output.toleranceMm,
+          sourceGrid: output.sourceGrid,
+          targetGrid: output.targetGrid,
+          transform: output.transform,
+          sourceContentSha256: output.sourceContentSha256,
+          outputContentSha256: output.outputContentSha256,
+          volumeSummary: output.volumeSummary,
+          segmentationSummary: output.segmentationSummary,
+          computedAt: output.computedAt,
+        }
+      },
+    }
+  }
+
+  async resample(
+    options: SpatialResampleOptions & SpatialResampleWaitOptions,
+  ): Promise<SpatialResampleResult> {
+    const handle = await this.submitSpatialResample(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
   }
 
   async createDraft(options: DraftCreateOptions): Promise<DraftCreateResult> {
