@@ -130,8 +130,30 @@ import {
   WorkerSegReadMaskResponseSchema,
 } from "./io-seg.js"
 
+import {
+  NiftiHeaderCalibrationSchema,
+  NiftiImportMaskInputSchema,
+  NiftiImportMaskOutputSchema,
+  NiftiImportSourceSchema,
+  NiftiImportVolumeInputSchema,
+  NiftiImportVolumeOutputSchema,
+  NiftiInspectHeaderInputSchema,
+  NiftiInspectHeaderOutputSchema,
+  NiftiSegmentationPayloadSchema,
+  NiftiVolumePayloadSchema,
+  WorkerNiftiDecodeMaskSetDataSchema,
+  WorkerNiftiDecodeMaskSetRequestSchema,
+  WorkerNiftiDecodeMaskSetResponseSchema,
+  WorkerNiftiDecodeVolumeDataSchema,
+  WorkerNiftiDecodeVolumeRequestSchema,
+  WorkerNiftiDecodeVolumeResponseSchema,
+  WorkerNiftiInspectHeaderRequestSchema,
+  WorkerNiftiInspectHeaderResponseSchema,
+} from "./io-nifti.js"
+
 export * from "./dicom-decode.js"
 export * from "./io-ct.js"
+export * from "./io-nifti.js"
 export * from "./io-seg.js"
 export * from "./mask-checkpoint.js"
 export * from "./operations.js"
@@ -405,6 +427,24 @@ export interface ContractJsonSchemas {
     WorkerSegReadMaskData: Record<string, unknown>
     WorkerSegReadMaskRequest: Record<string, unknown>
     WorkerSegReadMaskResponse: Record<string, unknown>
+    NiftiImportSource: Record<string, unknown>
+    NiftiHeaderCalibration: Record<string, unknown>
+    NiftiInspectHeaderInput: Record<string, unknown>
+    NiftiInspectHeaderOutput: Record<string, unknown>
+    NiftiVolumePayload: Record<string, unknown>
+    NiftiImportVolumeInput: Record<string, unknown>
+    NiftiImportVolumeOutput: Record<string, unknown>
+    NiftiSegmentationPayload: Record<string, unknown>
+    NiftiImportMaskInput: Record<string, unknown>
+    NiftiImportMaskOutput: Record<string, unknown>
+    WorkerNiftiInspectHeaderRequest: Record<string, unknown>
+    WorkerNiftiInspectHeaderResponse: Record<string, unknown>
+    WorkerNiftiDecodeVolumeData: Record<string, unknown>
+    WorkerNiftiDecodeVolumeRequest: Record<string, unknown>
+    WorkerNiftiDecodeVolumeResponse: Record<string, unknown>
+    WorkerNiftiDecodeMaskSetData: Record<string, unknown>
+    WorkerNiftiDecodeMaskSetRequest: Record<string, unknown>
+    WorkerNiftiDecodeMaskSetResponse: Record<string, unknown>
   }
 }
 
@@ -767,6 +807,63 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSegReadMaskResponse: z.toJSONSchema(
         WorkerSegReadMaskResponseSchema,
+      ) as Record<string, unknown>,
+      NiftiImportSource: z.toJSONSchema(NiftiImportSourceSchema) as Record<
+        string,
+        unknown
+      >,
+      NiftiHeaderCalibration: z.toJSONSchema(
+        NiftiHeaderCalibrationSchema,
+      ) as Record<string, unknown>,
+      NiftiInspectHeaderInput: z.toJSONSchema(
+        NiftiInspectHeaderInputSchema,
+      ) as Record<string, unknown>,
+      NiftiInspectHeaderOutput: z.toJSONSchema(
+        NiftiInspectHeaderOutputSchema,
+      ) as Record<string, unknown>,
+      NiftiVolumePayload: z.toJSONSchema(NiftiVolumePayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      NiftiImportVolumeInput: z.toJSONSchema(
+        NiftiImportVolumeInputSchema,
+      ) as Record<string, unknown>,
+      NiftiImportVolumeOutput: z.toJSONSchema(
+        NiftiImportVolumeOutputSchema,
+      ) as Record<string, unknown>,
+      NiftiSegmentationPayload: z.toJSONSchema(
+        NiftiSegmentationPayloadSchema,
+      ) as Record<string, unknown>,
+      NiftiImportMaskInput: z.toJSONSchema(NiftiImportMaskInputSchema) as Record<
+        string,
+        unknown
+      >,
+      NiftiImportMaskOutput: z.toJSONSchema(
+        NiftiImportMaskOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiInspectHeaderRequest: z.toJSONSchema(
+        WorkerNiftiInspectHeaderRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiInspectHeaderResponse: z.toJSONSchema(
+        WorkerNiftiInspectHeaderResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiDecodeVolumeData: z.toJSONSchema(
+        WorkerNiftiDecodeVolumeDataSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiDecodeVolumeRequest: z.toJSONSchema(
+        WorkerNiftiDecodeVolumeRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiDecodeVolumeResponse: z.toJSONSchema(
+        WorkerNiftiDecodeVolumeResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiDecodeMaskSetData: z.toJSONSchema(
+        WorkerNiftiDecodeMaskSetDataSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiDecodeMaskSetRequest: z.toJSONSchema(
+        WorkerNiftiDecodeMaskSetRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerNiftiDecodeMaskSetResponse: z.toJSONSchema(
+        WorkerNiftiDecodeMaskSetResponseSchema,
       ) as Record<string, unknown>,
     },
   }

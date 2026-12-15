@@ -230,6 +230,9 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     expect(httpOps).toEqual(sdkOps)
     expect(cliOps).toEqual(sdkOps)
     expect(sdkOps.map((o) => o.id)).toEqual([
+      "nifti.importMask",
+      "nifti.importVolume",
+      "nifti.inspectHeader",
       "probe.asyncCompute",
       "probe.syncRead",
       "project.create",
@@ -794,7 +797,7 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     const cliSchemas = await execFileAsync(
       process.execPath,
       [honoCliJs, "request", "/v1/schemas", "src/app.ts"],
-      { cwd: serverDir, timeout: 20_000 },
+      { cwd: serverDir, timeout: 20_000, maxBuffer: 10 * 1024 * 1024 },
     )
     const cliSchemasEnvelope = JSON.parse(cliSchemas.stdout.trim()) as {
       ok: boolean

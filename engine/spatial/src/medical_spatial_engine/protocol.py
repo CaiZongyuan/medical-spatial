@@ -702,6 +702,78 @@ def handle_message(
                 False,
             )
 
+        if operation in ("nifti.inspectHeader", "nifti.decodeVolume", "nifti.decodeMaskSet"):
+            from .nifti_io import (
+                NiftiIoError,
+                run_nifti_decode_mask_set_operation,
+                run_nifti_decode_volume_operation,
+                run_nifti_inspect_header_operation,
+            )
+
+            def _emit_nifti_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                if operation == "nifti.inspectHeader":
+                    result = run_nifti_inspect_header_operation(payload.get("payload"))
+                elif operation == "nifti.decodeVolume":
+                    result = run_nifti_decode_volume_operation(
+                        payload.get("payload"),
+                        emit_progress=_emit_nifti_progress,
+                        emit_stderr=emit_stderr,
+                    )
+                else:
+                    result = run_nifti_decode_mask_set_operation(
+                        payload.get("payload"),
+                        emit_progress=_emit_nifti_progress,
+                        emit_stderr=emit_stderr,
+                    )
+            except NiftiIoError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": f"Spatial worker failed while executing {operation}.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

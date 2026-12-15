@@ -276,6 +276,46 @@ export function resolveAuthorizedImportFilePath(
   )
 }
 
+export function resolveAuthorizedImportPath(
+  rawPath: string,
+  allowedImportRoots: readonly string[],
+): { canonicalPath: string; matchedRoot: string; isDirectory: boolean } {
+  const { canonicalCandidate, matchedRoot } =
+    assertDirectoryPathWithinAllowedRoots(rawPath, allowedImportRoots)
+
+  if (!existsSync(canonicalCandidate)) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      "Authorized import path does not exist.",
+      { details: { reason: "IMPORT_PATH_NOT_FOUND" } },
+    )
+  }
+
+  const stat = statSync(canonicalCandidate)
+  if (!stat.isDirectory() && !stat.isFile()) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Authorized import path must be a regular file or directory.",
+      { details: { reason: "IMPORT_PATH_INVALID_TYPE" } },
+    )
+  }
+
+  const realTarget = realpathSync(canonicalCandidate)
+  if (!isPathContainedInCanonicalRoot(matchedRoot, realTarget)) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      "Import path escapes configured authorized import roots.",
+      { details: { reason: "IMPORT_PATH_NOT_AUTHORIZED" } },
+    )
+  }
+
+  return {
+    canonicalPath: realTarget,
+    matchedRoot,
+    isDirectory: stat.isDirectory(),
+  }
+}
+
 export function hashFileStreamingSync(filePath: string): {
   sha256: string
   byteLength: number
@@ -934,7 +974,7 @@ export function validateUploadSessionForImport(
   if (session.files.length < minFiles) {
     throw new CoreStoreError(
       "INVALID_ARGUMENT",
-      `Upload session "${safeId}" contains fewer than ${minFiles} staged DICOM file(s) (${session.files.length} staged).`,
+      `Upload session "${safeId}" contains fewer than ${minFiles} staged file(s) (${session.files.length} staged).`,
       {
         details: {
           reason: "INCOMPLETE_UPLOAD",
@@ -943,9 +983,7 @@ export function validateUploadSessionForImport(
           minFiles,
         },
         suggestions: [
-          minFiles === 1
-            ? "Upload the required DICOM file before triggering import."
-            : "Upload all single-frame CT DICOM slices before triggering study.import.",
+          `Upload at least ${minFiles} file(s) before triggering import.`,
         ],
       },
     )
