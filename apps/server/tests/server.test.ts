@@ -246,4 +246,85 @@ describe("@medical-spatial/server public HTTP & worker lifecycle", () => {
     })
     expect(normalize(cliBody)).toEqual(normalize(httpBody))
   }, 30_000)
+
+  it("coalesces concurrent health/recover calls and leaks zero worker processes after close", async () => {
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const spawnedPids: number[] = []
+    const runtime = createServerRuntime({
+      persistentWorker: true,
+      workerOptions: {
+        logger: () => {},
+        onWorkerSpawn: (pid) => spawnedPids.push(pid),
+      },
+    })
+    const live = await startLiveServer(runtime)
+    cleanups.push(() => live.stop())
+
+    // 1. Fire 5 concurrent GET /v1/health on a fresh runtime -> must spawn exactly 1 worker
+    const healthResponses = await Promise.all(
+      Array.from({ length: 5 }, () => fetch(`${live.baseUrl}/v1/health`)),
+    )
+    for (const res of healthResponses) {
+      expect(res.status).toBe(200)
+      const parsed = HealthResponseSchema.parse(await res.json())
+      expect(parsed.data.status).toBe("ok")
+    }
+    expect(spawnedPids).toHaveLength(1)
+    const firstPid = spawnedPids[0]
+
+    // 2. Fire 3 concurrent POST /v1/worker/recover -> must coalesce to 1 replacement worker
+    const recoverResponses = await Promise.all(
+      Array.from({ length: 3 }, () =>
+        fetch(`${live.baseUrl}/v1/worker/recover`, { method: "POST" }),
+      ),
+    )
+    for (const res of recoverResponses) {
+      expect(res.status).toBe(200)
+      const parsed = HealthResponseSchema.parse(await res.json())
+      expect(parsed.data.status).toBe("ok")
+    }
+    expect(spawnedPids).toHaveLength(2)
+    expect(spawnedPids[1]).not.toBe(firstPid)
+    expect(isPidAlive(firstPid)).toBe(false)
+
+    // 3. Stop server & close runtime -> ZERO spawned PIDs may remain alive
+    await live.stop()
+    for (const pid of spawnedPids) {
+      expect(isPidAlive(pid)).toBe(false)
+    }
+
+    // 4. Also verify persistent: false concurrent probes isolate & clean up every child
+    const oneShotPids: number[] = []
+    const oneShotRuntime = createServerRuntime({
+      persistentWorker: false,
+      workerOptions: {
+        logger: () => {},
+        onWorkerSpawn: (pid) => oneShotPids.push(pid),
+      },
+    })
+    const oneShotLive = await startLiveServer(oneShotRuntime)
+    cleanups.push(() => oneShotLive.stop())
+
+    const oneShotResponses = await Promise.all(
+      Array.from({ length: 3 }, () => fetch(`${oneShotLive.baseUrl}/v1/health`)),
+    )
+    for (const res of oneShotResponses) {
+      expect(res.status).toBe(200)
+      const parsed = HealthResponseSchema.parse(await res.json())
+      expect(parsed.data.status).toBe("ok")
+    }
+    await oneShotLive.stop()
+    expect(oneShotPids.length).toBeGreaterThanOrEqual(1)
+    for (const pid of oneShotPids) {
+      expect(isPidAlive(pid)).toBe(false)
+    }
+  }, 30_000)
 })

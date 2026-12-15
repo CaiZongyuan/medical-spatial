@@ -5,7 +5,7 @@ export const WORKER_PROTOCOL_VERSION = 1 as const
 
 const WINDOWS_PATH_PATTERN = /(?:^|[\s"'`(])([A-Za-z]:\\[^\s"'`)]+)/
 const UNC_PATH_PATTERN = /\\\\[A-Za-z0-9._-]+\\[^\s"'`)]+/
-const POSIX_USER_PATH_PATTERN = /\/(?:Users|home|root|var|tmp|opt|etc)\/[^\s"'`)]+/
+const POSIX_USER_PATH_PATTERN = /\/(?:Users|home|root|var|tmp|opt|etc|usr)\/[^\s"'`)]+/
 
 export function containsLocalFilesystemPath(text: string): boolean {
   return (

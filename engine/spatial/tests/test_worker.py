@@ -105,3 +105,17 @@ def test_protocol_version_override_for_incompatibility_testing() -> None:
     assert returncode == 0
     assert responses[0]["ok"] is True
     assert responses[0]["protocolVersion"] == 99
+
+
+def test_utf8_bom_prefixed_line_is_accepted() -> None:
+    responses, stderr, returncode = _run_worker(
+        [
+            "\ufeff" + json.dumps({"id": "probe-bom", "type": "probe"}),
+            json.dumps({"id": "bye-bom", "type": "shutdown"}),
+        ]
+    )
+
+    assert returncode == 0, stderr
+    assert len(responses) == 2
+    assert responses[0]["ok"] is True
+    assert responses[0]["id"] == "probe-bom"

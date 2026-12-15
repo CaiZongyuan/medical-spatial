@@ -96,6 +96,7 @@ describe("@medical-spatial/contracts", () => {
     expect(containsLocalFilesystemPath("C:\\Users\\alice\\app")).toBe(true)
     expect(containsLocalFilesystemPath("/Users/alice/app")).toBe(true)
     expect(containsLocalFilesystemPath("/home/alice/app")).toBe(true)
+    expect(containsLocalFilesystemPath("/usr/local/bin/python3")).toBe(true)
     expect(containsLocalFilesystemPath("Spatial worker unavailable.")).toBe(false)
     expect(
       sanitizePublicMessage("Failed at C:\\Users\\alice\\x.py", "Safe fallback"),

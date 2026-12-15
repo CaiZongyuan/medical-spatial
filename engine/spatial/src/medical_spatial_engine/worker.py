@@ -13,7 +13,7 @@ from .protocol import handle_message
 def run_stdio_loop(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     """Serve line-delimited JSON requests until EOF or explicit shutdown."""
     for raw_line in stdin:
-        line = raw_line.strip()
+        line = raw_line.lstrip("\ufeff").strip()
         if not line:
             continue
 
