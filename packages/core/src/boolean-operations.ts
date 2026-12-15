@@ -36,15 +36,18 @@ import {
   type WorkerBooleanExistingSegmentInput,
   type WorkerBooleanSegmentInput,
   type WorkerProgressMessage,
+  type WorkerResourceLimits,
   type WorkerSegmentationBooleanData,
   type WorkerSegmentationComponentsData,
   type WorkerStagedSegmentResult,
 } from "@medical-spatial/contracts"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
-import type {
-  CoreResourceBudget,
-  OperationRegistry,
+import {
+  type CoreResourceBudget,
+  type OperationRegistry,
+  evaluateHeavyMemoryBudget,
+  resolveCoreResourceBudget,
 } from "./operation-registry.js"
 import { assetDiskPath } from "./paths.js"
 import {
@@ -77,6 +80,7 @@ export interface SegmentationBooleanWorkerRequest {
   readonly allowedRoot?: string
   readonly allowedInputRoot?: string
   readonly allowedOutputRoot?: string
+  readonly limits?: WorkerResourceLimits
 }
 
 export type SegmentationBooleanWorkerResult =
@@ -98,6 +102,7 @@ export interface SegmentationComponentsWorkerRequest {
   readonly allowedRoot?: string
   readonly allowedInputRoot?: string
   readonly allowedOutputRoot?: string
+  readonly limits?: WorkerResourceLimits
 }
 
 export type SegmentationComponentsWorkerResult =
@@ -714,6 +719,66 @@ function opSymbol(op: BooleanOperationKind): string {
   return "minus"
 }
 
+export function estimateBooleanMemoryBytes(
+  operation: BooleanOperationKind,
+  grid: RegularGrid,
+  leftSeg: SegmentationSegmentRecord,
+  rightSeg: SegmentationSegmentRecord,
+): number {
+  const [nx, ny] = grid.dimensionsXYZ
+  const lb = leftSeg.checkpointIndex.bboxXYZ
+  const rb = rightSeg.checkpointIndex.bboxXYZ
+  let candLx = 0
+  let candLy = 0
+  let candLz = 0
+
+  if (operation === "union") {
+    if (lb && rb) {
+      candLx = Math.max(lb[1], rb[1]) - Math.min(lb[0], rb[0])
+      candLy = Math.max(lb[3], rb[3]) - Math.min(lb[2], rb[2])
+      candLz = Math.max(lb[5], rb[5]) - Math.min(lb[4], rb[4])
+    } else if (lb) {
+      candLx = lb[1] - lb[0]
+      candLy = lb[3] - lb[2]
+      candLz = lb[5] - lb[4]
+    } else if (rb) {
+      candLx = rb[1] - rb[0]
+      candLy = rb[3] - rb[2]
+      candLz = rb[5] - rb[4]
+    }
+  } else if (operation === "intersect") {
+    if (lb && rb) {
+      candLx = Math.max(0, Math.min(lb[1], rb[1]) - Math.max(lb[0], rb[0]))
+      candLy = Math.max(0, Math.min(lb[3], rb[3]) - Math.max(lb[2], rb[2]))
+      candLz = Math.max(0, Math.min(lb[5], rb[5]) - Math.max(lb[4], rb[4]))
+    }
+  } else if (lb) {
+    candLx = lb[1] - lb[0]
+    candLy = lb[3] - lb[2]
+    candLz = lb[5] - lb[4]
+  }
+
+  return Math.max(4096, candLx * candLy * candLz + 3 * candLx * candLy + nx * ny)
+}
+
+export function estimateComponentsMemoryBytes(
+  grid: RegularGrid,
+  seg: SegmentationSegmentRecord,
+  connectivity: ConnectivityRule,
+): number {
+  const [nx, ny] = grid.dimensionsXYZ
+  const bbox = seg.checkpointIndex.bboxXYZ
+  if (!bbox || seg.checkpointIndex.empty) {
+    return 4096
+  }
+  const lx = bbox[1] - bbox[0]
+  const ly = bbox[3] - bbox[2]
+  const lz = bbox[5] - bbox[4]
+  const cropVoxels = lx * ly * lz
+  const mult = connectivity === "18-edge" ? 10 : 6
+  return Math.max(4096, cropVoxels * mult + seg.voxelCount * 32 + nx * ny)
+}
+
 // --- Operation Registration ---
 
 function registerSingleBooleanOperation(
@@ -766,6 +831,7 @@ function registerSingleBooleanOperation(
         right?: { segmentation?: unknown; segmentId?: unknown }
         segmentationArtifactId?: unknown
         draftId?: unknown
+        expectedHead?: unknown
         outputMode?: unknown
         outputSegmentId?: unknown
       }
@@ -782,6 +848,12 @@ function registerSingleBooleanOperation(
         rawRef: body.right?.segmentation,
         label: "Right segmentation",
       })
+      assertSegRefProjectOwnedInAuthHook({
+        store,
+        projectId,
+        rawRef: body.expectedHead,
+        label: "Expected head segmentation",
+      })
       assertArtifactIdProjectOwnedInAuthHook({
         store,
         projectId,
@@ -797,10 +869,7 @@ function registerSingleBooleanOperation(
       assertPrincipalSegmentsAllowed(principal, [
         typeof body.left?.segmentId === "string" ? body.left.segmentId : undefined,
         typeof body.right?.segmentId === "string" ? body.right.segmentId : undefined,
-        body.outputMode === "draft-segment" &&
-        typeof body.outputSegmentId === "string"
-          ? body.outputSegmentId
-          : undefined,
+        typeof body.outputSegmentId === "string" ? body.outputSegmentId : undefined,
       ])
     },
     validateBeforeEnqueue: (input, ctx) => {
@@ -978,6 +1047,29 @@ function registerSingleBooleanOperation(
         ctx.store.pinJobAssets(ctx.jobId, pinnedAssetIds)
       }
 
+      // Pre-allocation resource budget guard (plan §8.3)
+      const resolvedBudget = resolveCoreResourceBudget(options?.resourceBudget)
+      const estimatedBytes = estimateBooleanMemoryBytes(
+        operation,
+        leftPayload.regularGrid,
+        leftSeg,
+        rightSeg,
+      )
+      const budgetPlan = evaluateHeavyMemoryBudget({
+        estimatedBytes,
+        budget: resolvedBudget,
+        contextLabel: `${opId} (${leftSeg.segmentId}, ${rightSeg.segmentId})`,
+        details: {
+          operation,
+          leftVoxelCount: leftSeg.voxelCount,
+          rightVoxelCount: rightSeg.voxelCount,
+        },
+        suggestions: [
+          "Increase worker memory budget (maxWorkerBytes) or reduce reservedInteractiveBytes.",
+          "Operate on smaller regions or crop masks before running heavy boolean set operations.",
+        ],
+      })
+
       const workerResult =
         await options.spatialBooleanWorkerAdapter.executeSegmentationBoolean(
           {
@@ -995,6 +1087,11 @@ function registerSingleBooleanOperation(
             outputDir: ctx.stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: ctx.stagingDir,
+            limits: {
+              maxMemoryBytes: resolvedBudget.maxWorkerBytes,
+              reservedInteractiveBytes: resolvedBudget.reservedInteractiveBytes,
+              chunkBatchSize: budgetPlan.effectiveBatchSize,
+            },
           },
           {
             signal: ctx.signal,
@@ -1250,7 +1347,9 @@ export function registerBuiltinSpatialBooleanOperations(
         segmentId?: unknown
         measurementArtifactId?: unknown
         componentArtifactId?: unknown
+        componentSegmentId?: unknown
         draftId?: unknown
+        expectedHead?: unknown
       }
 
       assertSegRefProjectOwnedInAuthHook({
@@ -1258,6 +1357,12 @@ export function registerBuiltinSpatialBooleanOperations(
         projectId,
         rawRef: body.segmentation,
         label: "Source segmentation",
+      })
+      assertSegRefProjectOwnedInAuthHook({
+        store,
+        projectId,
+        rawRef: body.expectedHead,
+        label: "Expected head segmentation",
       })
       assertArtifactIdProjectOwnedInAuthHook({
         store,
@@ -1279,6 +1384,9 @@ export function registerBuiltinSpatialBooleanOperations(
 
       assertPrincipalSegmentsAllowed(principal, [
         typeof body.segmentId === "string" ? body.segmentId : undefined,
+        typeof body.componentSegmentId === "string"
+          ? body.componentSegmentId
+          : undefined,
       ])
     },
     validateBeforeEnqueue: (input, ctx) => {
@@ -1435,17 +1543,27 @@ export function registerBuiltinSpatialBooleanOperations(
           const existingIds = new Set(
             existingDraftInfo.draftPayload.segments.map((s) => s.segmentId),
           )
-          const maxNum = existingDraftInfo.draftPayload.segments.reduce(
-            (acc, s) => Math.max(acc, s.segmentNumber),
-            0,
-          )
-          extractSegmentNumber = maxNum + 1
-          extractSegmentId =
-            input.componentSegmentId?.trim() ||
-            makeUniqueSegmentId(
-              `seg-${extractSegmentNumber}-${makeSlug(extractSegmentLabel)}`,
-              existingIds,
+          const existingMatch = input.componentSegmentId
+            ? existingDraftInfo.draftPayload.segments.find(
+                (s) => s.segmentId === input.componentSegmentId,
+              )
+            : undefined
+          if (existingMatch) {
+            extractSegmentId = existingMatch.segmentId
+            extractSegmentNumber = existingMatch.segmentNumber
+          } else {
+            const maxNum = existingDraftInfo.draftPayload.segments.reduce(
+              (acc, s) => Math.max(acc, s.segmentNumber),
+              0,
             )
+            extractSegmentNumber = maxNum + 1
+            extractSegmentId =
+              input.componentSegmentId?.trim() ||
+              makeUniqueSegmentId(
+                `seg-${extractSegmentNumber}-${makeSlug(extractSegmentLabel)}`,
+                existingIds,
+              )
+          }
           existingDraftWorkerSegs = resolveExistingDraftWorkerSegments(
             ctx.store,
             input.expectedHead,
@@ -1481,6 +1599,27 @@ export function registerBuiltinSpatialBooleanOperations(
         ctx.store.pinJobAssets(ctx.jobId, pinnedAssetIds)
       }
 
+      // Pre-allocation resource budget guard (plan §8.3)
+      const resolvedBudget = resolveCoreResourceBudget(options?.resourceBudget)
+      const estimatedBytes = estimateComponentsMemoryBytes(
+        segPayload.regularGrid,
+        targetSeg,
+        input.connectivity,
+      )
+      const budgetPlan = evaluateHeavyMemoryBudget({
+        estimatedBytes,
+        budget: resolvedBudget,
+        contextLabel: `segmentation.components (${targetSeg.segmentId}, ${input.connectivity})`,
+        details: {
+          connectivity: input.connectivity,
+          voxelCount: targetSeg.voxelCount,
+        },
+        suggestions: [
+          "Increase worker memory budget (maxWorkerBytes) or reduce reservedInteractiveBytes.",
+          "Use 6-face connectivity or crop the target mask before labeling connected components.",
+        ],
+      })
+
       const workerResult =
         await options.spatialBooleanWorkerAdapter.executeSegmentationComponents(
           {
@@ -1503,6 +1642,11 @@ export function registerBuiltinSpatialBooleanOperations(
             outputDir: ctx.stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: ctx.stagingDir,
+            limits: {
+              maxMemoryBytes: resolvedBudget.maxWorkerBytes,
+              reservedInteractiveBytes: resolvedBudget.reservedInteractiveBytes,
+              chunkBatchSize: budgetPlan.effectiveBatchSize,
+            },
           },
           {
             signal: ctx.signal,

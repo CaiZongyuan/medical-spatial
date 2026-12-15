@@ -14,6 +14,7 @@ import {
   MaskCheckpointManifestSchema,
   SafePublicStringSchema,
 } from "./mask-checkpoint.js"
+import { WorkerResourceLimitsSchema } from "./scheduler.js"
 import { DisplayLayerStateSchema } from "./segment-ops.js"
 import {
   ArtifactRefSchema,
@@ -537,6 +538,7 @@ export const WorkerSegmentationBooleanPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerResourceLimitsSchema.optional(),
 })
 export type WorkerSegmentationBooleanPayload = z.infer<
   typeof WorkerSegmentationBooleanPayloadSchema
@@ -600,6 +602,7 @@ export const WorkerSegmentationComponentsPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerResourceLimitsSchema.optional(),
 })
 export type WorkerSegmentationComponentsPayload = z.infer<
   typeof WorkerSegmentationComponentsPayloadSchema

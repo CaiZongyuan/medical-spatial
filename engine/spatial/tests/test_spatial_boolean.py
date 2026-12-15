@@ -591,3 +591,85 @@ def test_components_edge_cases_empty_min_voxels_all_6_edge_directions_and_cancel
         )
     assert exc_cancel.value.code == "CANCELLED"
 
+
+def test_pre_allocation_memory_budget_limit_exceeded_and_micro_ct_precision(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify LIMIT_EXCEEDED pre-allocation guards (0 staged files) and micro-CT non-zero volumeMl precision."""
+    # 1. Pre-allocation LIMIT_EXCEEDED on boolean and components
+    grid = _make_grid((16, 16, 12), spacing=(1.0, 1.0, 1.0))
+    nx, ny, nz = grid["dimensionsXYZ"]
+    mask_a = np.zeros((nz, ny, nx), dtype=np.uint8)
+    mask_a[1:10, 1:14, 1:14] = 1
+    seg_a = _stage_segment(tmp_path, mask_a, grid, seg_id="big-a", seg_num=1, label="BigA")
+
+    tight_limits = {"maxMemoryBytes": 2048, "reservedInteractiveBytes": 1024}
+
+    bool_out = tmp_path / "bool-oom"
+    with pytest.raises(SpatialBooleanError) as exc_bool:
+        run_segmentation_boolean_operation(
+            {
+                "schemaVersion": 1,
+                "operation": "union",
+                "leftGrid": grid,
+                "rightGrid": grid,
+                "leftSegment": seg_a,
+                "rightSegment": seg_a,
+                "outputSegmentId": "out-oom",
+                "outputSegmentNumber": 1,
+                "outputSegmentLabel": "OutOOM",
+                "outputDir": str(bool_out),
+                "allowedRoot": str(tmp_path),
+                "limits": tight_limits,
+            }
+        )
+    assert exc_bool.value.code == "LIMIT_EXCEEDED"
+    assert exc_bool.value.details["reason"] == "RESOURCE_BUDGET_EXCEEDED"
+    assert exc_bool.value.details["estimatedBytes"] > exc_bool.value.details["availableHeavyBytes"]
+    assert exc_bool.value.suggestions
+    assert not bool_out.exists()
+
+    cc_out = tmp_path / "cc-oom"
+    with pytest.raises(SpatialBooleanError) as exc_cc:
+        run_segmentation_components_operation(
+            {
+                "schemaVersion": 1,
+                "sourceSegmentation": {"id": "seg-oom", "revision": 1},
+                "grid": grid,
+                "segment": seg_a,
+                "connectivity": "18-edge",
+                "minVoxels": 1,
+                "outputDir": str(cc_out),
+                "allowedRoot": str(tmp_path),
+                "limits": tight_limits,
+            }
+        )
+    assert exc_cc.value.code == "LIMIT_EXCEEDED"
+    assert exc_cc.value.details["reason"] == "RESOURCE_BUDGET_EXCEEDED"
+    assert exc_cc.value.details["estimatedBytes"] > exc_cc.value.details["availableHeavyBytes"]
+    assert exc_cc.value.suggestions
+    assert not cc_out.exists()
+
+    # 2. High-resolution micro-CT grid: spacing 0.01 mm -> voxelVol = 1e-6 mm^3 -> 1 voxel = 1e-9 mL (must remain > 0!)
+    micro_grid = _make_grid((8, 8, 8), spacing=(0.01, 0.01, 0.01))
+    micro_mask = np.zeros((8, 8, 8), dtype=np.uint8)
+    micro_mask[3, 3, 3] = 1
+    seg_micro = _stage_segment(tmp_path, micro_mask, micro_grid, seg_id="micro", seg_num=1, label="Micro1")
+    res_micro = run_segmentation_components_operation(
+        {
+            "schemaVersion": 1,
+            "sourceSegmentation": {"id": "seg-micro", "revision": 1},
+            "grid": micro_grid,
+            "segment": seg_micro,
+            "connectivity": "6-face",
+            "minVoxels": 1,
+            "outputDir": str(tmp_path / "cc-micro"),
+            "allowedRoot": str(tmp_path),
+        }
+    )
+    assert res_micro["filteredComponentCount"] == 1
+    comp = res_micro["components"][0]
+    assert comp["volumeMm3"] == pytest.approx(1e-6, rel=1e-6)
+    assert comp["volumeMl"] > 0.0
+    assert comp["volumeMl"] == pytest.approx(1e-9, rel=1e-6)
+

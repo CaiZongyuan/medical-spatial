@@ -66,6 +66,7 @@ from .spatial_compute import (
     SpatialComputeError,
     _validate_standardized_regular_grid,
     cleanup_staging_temp_files,
+    resolve_worker_memory_budget,
 )
 
 SEGMENTATION_BOOLEAN_ALGORITHM_ID = "segmentation.boolean.binary-set-op"
@@ -134,7 +135,42 @@ def _round_coord(value: float) -> float:
 
 
 def _round_volume(value: float) -> float:
-    return _norm_zero(round(float(value), 6))
+    """Preserve exact finite float volume precision without underflowing micro-CT volumes to 0."""
+    return _norm_zero(float(value))
+
+
+def _check_memory_budget_or_raise(
+    estimated_bytes: int,
+    raw_limits: Any,
+    *,
+    context_label: str,
+    extra_details: dict[str, Any] | None = None,
+    suggestions: list[str] | None = None,
+) -> None:
+    """Enforce heavy-worker memory budget BEFORE allocating 3D buffers (plan §8.3)."""
+    budget_bytes, reserved_bytes, available_heavy, _batch = resolve_worker_memory_budget(raw_limits)
+    if estimated_bytes > available_heavy:
+        raise SpatialBooleanError(
+            "LIMIT_EXCEEDED",
+            (
+                f"{context_label} estimated {estimated_bytes} bytes exceeds available heavy worker "
+                f"budget of {available_heavy} bytes (total={budget_bytes}, reservedInteractive={reserved_bytes})."
+            ),
+            retryable=False,
+            details={
+                "reason": "RESOURCE_BUDGET_EXCEEDED",
+                "estimatedBytes": int(estimated_bytes),
+                "budgetBytes": int(budget_bytes),
+                "reservedInteractiveBytes": int(reserved_bytes),
+                "availableHeavyBytes": int(available_heavy),
+                **(extra_details or {}),
+            },
+            suggestions=suggestions
+            or [
+                "Increase worker memory budget (maxMemoryBytes) or reduce reservedInteractiveBytes.",
+                "Crop or narrow the segmentation region before running heavy 3D operations.",
+            ],
+        )
 
 
 def _sha256_hex(data: bytes | memoryview) -> str:
@@ -921,6 +957,19 @@ def run_segmentation_boolean_operation(
                 cand_lx = cand_x1 - cand_x0
                 cand_ly = cand_y1 - cand_y0
                 cand_lz = active_z_end - active_z_start
+                estimated_bytes = max(
+                    4096,
+                    cand_lx * cand_ly * cand_lz + 3 * cand_lx * cand_ly + nx * ny,
+                )
+                _check_memory_budget_or_raise(
+                    estimated_bytes,
+                    payload.get("limits"),
+                    context_label=f"segmentation.{operation} ({cand_lx}x{cand_ly}x{cand_lz})",
+                    extra_details={
+                        "operation": operation,
+                        "candidateDimsXYZ": [cand_lx, cand_ly, cand_lz],
+                    },
+                )
                 cand_buf = np.zeros((cand_lz, cand_ly, cand_lx), dtype=np.uint8)
                 scratch_full_plane = np.zeros((ny, nx), dtype=np.uint8)
                 left_plane_buf = np.zeros((cand_ly, cand_lx), dtype=np.uint8)
@@ -1253,6 +1302,26 @@ def run_segmentation_components_operation(
             total_source_voxels = _verify_reader_logical_digest(
                 reader, expected_sha, nx, ny, nz, "segment"
             )
+            if not reader.reader.empty and reader.reader.bbox is not None:
+                crop_voxels = reader.reader.lx * reader.reader.ly * reader.reader.lz
+                per_voxel_mult = 10 if connectivity == "18-edge" else 6
+                estimated_bytes = max(
+                    4096,
+                    crop_voxels * per_voxel_mult + total_source_voxels * 32 + nx * ny,
+                )
+                _check_memory_budget_or_raise(
+                    estimated_bytes,
+                    payload.get("limits"),
+                    context_label=(
+                        f"segmentation.components ({connectivity}, "
+                        f"{reader.reader.lx}x{reader.reader.ly}x{reader.reader.lz})"
+                    ),
+                    extra_details={
+                        "connectivity": connectivity,
+                        "cropDimsXYZ": [reader.reader.lx, reader.reader.ly, reader.reader.lz],
+                        "voxelCount": total_source_voxels,
+                    },
+                )
             decoded = reader.decode_crop_3d()
     except MaskCodecError as exc:
         raise SpatialBooleanError(

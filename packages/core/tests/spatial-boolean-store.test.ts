@@ -548,7 +548,10 @@ describe("MS-49 Boolean Set Ops & Connected Components Core Store Tests", () => 
     }
   })
 
-  function setupWorkspace(adapter?: SpatialBooleanWorkerAdapter) {
+  function setupWorkspace(
+    adapter?: SpatialBooleanWorkerAdapter,
+    resourceBudget?: { maxWorkerBytes?: number; reservedInteractiveBytes?: number },
+  ) {
     const dir = mkdtempSync(join(tmpdir(), "ms49-core-"))
     tempDirs.push(dir)
     const store = WorkspaceStore.open({
@@ -560,6 +563,7 @@ describe("MS-49 Boolean Set Ops & Connected Components Core Store Tests", () => 
     store.createProject({ projectId: "proj-b", name: "Project B" })
     const registry = new OperationRegistry({ resolveStore: () => store })
     registerDefaultCoreOperations(registry, {
+      resourceBudget,
       workerAdapter: {
         executeProbeCompute: async () => ({
           ok: false,
@@ -703,6 +707,81 @@ describe("MS-49 Boolean Set Ops & Connected Components Core Store Tests", () => 
         input: {
           segmentation: segA.segRef,
           segmentId: "seg-2-tumor",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+    })
+
+    // 5. Additional D03 auth-before-idempotency vectors:
+    // 5a. Cross-project expectedHead with reused idempotencyKey -> PERMISSION_DENIED (never IDEMPOTENCY_CONFLICT)
+    await expect(
+      registry.execute({
+        operationId: "segmentation.subtract",
+        principal: WRITER_PRINCIPAL,
+        workspaceId: "ws-ms49-store",
+        projectId: "proj-a",
+        idempotencyKey: "k-auth-first-bool",
+        input: {
+          left: { segmentation: segA.segRef, segmentId: "seg-1-liver" },
+          right: { segmentation: segA.segRef, segmentId: "seg-2-tumor" },
+          outputMode: "draft-segment",
+          draftId: "draft-dummy",
+          expectedHead: segB.segRef,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    await expect(
+      registry.execute({
+        operationId: "segmentation.components",
+        principal: WRITER_PRINCIPAL,
+        workspaceId: "ws-ms49-store",
+        projectId: "proj-a",
+        idempotencyKey: "k-auth-first-cc",
+        input: {
+          segmentation: segA.segRef,
+          segmentId: "seg-1-liver",
+          createDraftFromComponentRank: 1,
+          expectedHead: segB.segRef,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    // 5b. Unauthorized outputSegmentId even in derived-segmentation mode -> PERMISSION_DENIED (SEGMENT_NOT_AUTHORIZED)
+    await expect(
+      registry.execute({
+        operationId: "segmentation.subtract",
+        principal: restrictedPrincipal,
+        workspaceId: "ws-ms49-store",
+        projectId: "proj-a",
+        idempotencyKey: "k-auth-first-bool",
+        input: {
+          left: { segmentation: segA.segRef, segmentId: "seg-1-liver" },
+          right: { segmentation: segA.segRef, segmentId: "seg-1-liver" },
+          outputMode: "derived-segmentation",
+          outputSegmentId: "seg-2-tumor",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+    })
+
+    // 5c. Unauthorized componentSegmentId on segmentation.components -> PERMISSION_DENIED (SEGMENT_NOT_AUTHORIZED)
+    await expect(
+      registry.execute({
+        operationId: "segmentation.components",
+        principal: restrictedPrincipal,
+        workspaceId: "ws-ms49-store",
+        projectId: "proj-a",
+        idempotencyKey: "k-auth-first-cc",
+        input: {
+          segmentation: segA.segRef,
+          segmentId: "seg-1-liver",
+          createDraftFromComponentRank: 1,
+          componentSegmentId: "seg-2-tumor",
         },
       }),
     ).rejects.toMatchObject({
@@ -987,5 +1066,101 @@ describe("MS-49 Boolean Set Ops & Connected Components Core Store Tests", () => 
     ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" })
 
     expect(store.verifyWorkspace().ok).toBe(true)
+  })
+
+  it("enforces pre-allocation LIMIT_EXCEEDED memory budgets before calling worker and preserves segmentNumber when replacing draft segment", async () => {
+    // 1. Pre-allocation LIMIT_EXCEEDED in Core before dispatching worker
+    let boolWorkerCalls = 0
+    let ccWorkerCalls = 0
+    const tight = setupWorkspace(
+      makeStubBooleanAdapter({
+        onBooleanCall: () => {
+          boolWorkerCalls += 1
+        },
+        onComponentsCall: () => {
+          ccWorkerCalls += 1
+        },
+      }),
+      { maxWorkerBytes: 2048, reservedInteractiveBytes: 1024 },
+    )
+    const segTight = seedSegmentationRevision(tight.store, { artifactId: "seg-tight" })
+
+    const boolExec = await tight.registry.execute({
+      operationId: "segmentation.union",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms49-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-core-oom-bool",
+      input: {
+        left: { segmentation: segTight.segRef, segmentId: "seg-1-liver" },
+        right: { segmentation: segTight.segRef, segmentId: "seg-2-tumor" },
+      },
+    })
+    const ccExec = await tight.registry.execute({
+      operationId: "segmentation.components",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms49-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-core-oom-cc",
+      input: {
+        segmentation: segTight.segRef,
+        segmentId: "seg-1-liver",
+        connectivity: "18-edge",
+      },
+    })
+    await tight.registry.waitForAllJobs()
+    expect(boolWorkerCalls).toBe(0)
+    expect(ccWorkerCalls).toBe(0)
+
+    const boolJob = tight.store.getJob(boolExec.kind === "job" ? boolExec.job.jobId : "")!
+    expect(boolJob.status).toBe("failed")
+    expect(boolJob.error?.code).toBe("LIMIT_EXCEEDED")
+    expect(boolJob.error?.details?.reason).toBe("RESOURCE_BUDGET_EXCEEDED")
+
+    const ccJob = tight.store.getJob(ccExec.kind === "job" ? ccExec.job.jobId : "")!
+    expect(ccJob.status).toBe("failed")
+    expect(ccJob.error?.code).toBe("LIMIT_EXCEEDED")
+    expect(ccJob.error?.details?.reason).toBe("RESOURCE_BUDGET_EXCEEDED")
+
+    // 2. Preserves existing segmentNumber when componentSegmentId replaces an existing segment in an open draft
+    const normal = setupWorkspace()
+    const segNormal = seedSegmentationRevision(normal.store, { artifactId: "seg-replace" })
+    const draft = normal.store.createDraft({
+      projectId: "proj-a",
+      base: segNormal.segRef,
+      actorId: WRITER_PRINCIPAL.actorId,
+      idempotencyKey: "k-draft-replace",
+      inputHash: sha256Hex("k-draft-replace"),
+    })
+
+    const replaceExec = await normal.registry.execute({
+      operationId: "segmentation.components",
+      principal: WRITER_PRINCIPAL,
+      workspaceId: "ws-ms49-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-cc-replace-existing",
+      input: {
+        segmentation: segNormal.segRef,
+        segmentId: "seg-1-liver",
+        connectivity: "6-face",
+        createDraftFromComponentRank: 1,
+        draftId: draft.draft.draftId,
+        expectedHead: draft.draft.head,
+        componentSegmentId: "seg-2-tumor", // existing segmentNumber === 2!
+        componentSegmentLabel: "Replaced Tumor From Comp 1",
+      },
+    })
+    await normal.registry.waitForAllJobs()
+    const replaceJob = normal.store.getJob(
+      replaceExec.kind === "job" ? replaceExec.job.jobId : "",
+    )!
+    expect(replaceJob.error).toBeNull()
+    expect(replaceJob.status).toBe("succeeded")
+    const replaceOut = SegmentationComponentsOutputSchema.parse(replaceJob.result)
+    const rev = normal.store.getRevision(replaceOut.componentSegmentation!)!
+    const segs = (rev.payload as { segments: Array<{ segmentId: string; segmentNumber: number }> }).segments
+    expect(segs).toHaveLength(2)
+    expect(segs.find((s) => s.segmentId === "seg-2-tumor")?.segmentNumber).toBe(2)
+    expect(normal.store.verifyWorkspace().ok).toBe(true)
   })
 })
