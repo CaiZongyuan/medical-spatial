@@ -7,6 +7,7 @@ import {
   type ApplyStrokeOutput,
   ApplyStrokeOutputSchema,
   type ArtifactRef,
+  ArtifactRefSchema,
   type AssetRef,
   type DraftCreateInput,
   DraftCreateInputSchema,
@@ -26,6 +27,7 @@ import {
   type RegularGrid,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
+  SafeIdSchema,
   type SegmentationOverlapEntry,
   type SegmentationPatchRecord,
   SegmentationPatchRecordSchema,
@@ -416,15 +418,23 @@ function validateObservationAndResolvePointsLPS(params: {
       obs.stepVLPS[1],
       obs.stepVLPS[2],
     )
+    const crossX =
+      obs.stepULPS[1] * obs.stepVLPS[2] - obs.stepULPS[2] * obs.stepVLPS[1]
+    const crossY =
+      obs.stepULPS[2] * obs.stepVLPS[0] - obs.stepULPS[0] * obs.stepVLPS[2]
+    const crossZ =
+      obs.stepULPS[0] * obs.stepVLPS[1] - obs.stepULPS[1] * obs.stepVLPS[0]
+    const crossNorm = Math.hypot(crossX, crossY, crossZ)
     if (
       stepUNorm <= 1e-9 ||
       stepVNorm <= 1e-9 ||
+      crossNorm <= 1e-9 ||
       Math.abs(stepUIjk[axis]) > OBSERVATION_SLICE_TOLERANCE_VOXELS ||
       Math.abs(stepVIjk[axis]) > OBSERVATION_SLICE_TOLERANCE_VOXELS
     ) {
       throw new CoreStoreError(
         "STALE_OBSERVATION",
-        "Observation stepULPS/stepVLPS axes are degenerate or not coplanar with the target slice.",
+        "Observation stepULPS/stepVLPS axes are degenerate, collinear, or not coplanar with the target slice.",
         {
           details: {
             reason: "STALE_SLICE_ORIENTATION",
@@ -575,6 +585,28 @@ export function registerBuiltinAnnotationOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
+    assertAuthorized: ({ workspaceId, projectId, rawInput, resolveStore }) => {
+      if (rawInput === null || typeof rawInput !== "object") return
+      const parsedBase = ArtifactRefSchema.safeParse(
+        (rawInput as { base?: unknown }).base,
+      )
+      if (!parsedBase.success || projectId === undefined) return
+      const store = resolveStore(workspaceId)
+      const rev = store.getRevision(parsedBase.data)
+      if (rev && rev.projectId !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Base segmentation ${parsedBase.data.id}@${parsedBase.data.revision} does not belong to project "${projectId}".`,
+          {
+            details: {
+              projectId,
+              artifactId: parsedBase.data.id,
+              revision: parsedBase.data.revision,
+            },
+          },
+        )
+      }
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(
@@ -753,6 +785,81 @@ export function registerBuiltinAnnotationOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (rawInput === null || typeof rawInput !== "object") return
+      const rawObj = rawInput as {
+        segmentId?: unknown
+        allowedSegmentIds?: unknown
+        draftId?: unknown
+      }
+
+      if (
+        typeof rawObj.segmentId === "string" &&
+        rawObj.segmentId.trim().length > 0
+      ) {
+        const segmentId = rawObj.segmentId.trim()
+        const principalAllowedSegments = (
+          principal as { allowedSegments?: unknown }
+        ).allowedSegments
+        if (
+          Array.isArray(principalAllowedSegments) &&
+          !principalAllowedSegments.includes(segmentId)
+        ) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Principal "${principal.actorId}" is not authorized to edit segment "${segmentId}".`,
+            {
+              details: {
+                reason: "SEGMENT_NOT_AUTHORIZED",
+                segmentId,
+              },
+            },
+          )
+        }
+        if (
+          Array.isArray(rawObj.allowedSegmentIds) &&
+          !rawObj.allowedSegmentIds.includes(segmentId)
+        ) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Segment "${segmentId}" is outside the authorized segment scope for this edit.`,
+            {
+              details: {
+                reason: "SEGMENT_NOT_AUTHORIZED",
+                segmentId,
+                allowedSegmentIds: rawObj.allowedSegmentIds,
+              },
+            },
+          )
+        }
+      }
+
+      if (projectId !== undefined) {
+        const parsedDraftId = SafeIdSchema.safeParse(rawObj.draftId)
+        if (parsedDraftId.success) {
+          const store = resolveStore(workspaceId)
+          const draft = store.getDraft(parsedDraftId.data)
+          if (draft && draft.projectId !== projectId) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Draft "${parsedDraftId.data}" does not belong to project "${projectId}".`,
+              {
+                details: {
+                  draftId: parsedDraftId.data,
+                  projectId,
+                },
+              },
+            )
+          }
+        }
+      }
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(

@@ -325,9 +325,6 @@ export function loadPinnedSegmentationForProject(
 
   const parsedSeg = SegmentationPayloadSchema.safeParse(rev.payload)
   if (parsedSeg.success) {
-    const rawSourceNifti = (
-      rev.payload as { sourceNifti?: SegmentationSourceNiftiSummary }
-    ).sourceNifti
     return {
       revision: rev,
       segPayload: {
@@ -337,7 +334,9 @@ export function loadPinnedSegmentationForProject(
         targetVolume: parsedSeg.data.targetVolume,
         regularGrid: parsedSeg.data.regularGrid,
         sourceSeg: parsedSeg.data.sourceSeg,
-        ...(rawSourceNifti ? { sourceNifti: rawSourceNifti } : {}),
+        ...(parsedSeg.data.sourceNifti
+          ? { sourceNifti: parsedSeg.data.sourceNifti }
+          : {}),
         segmentCount: parsedSeg.data.segmentCount,
         segments: parsedSeg.data.segments,
         overlapSummary: parsedSeg.data.overlapSummary,

@@ -1034,4 +1034,226 @@ describe("MS-20 Core Draft Store & Annotation Operations", () => {
     expect(store.getDraft(draftId)?.head).toEqual({ id: "seg-ref-1", revision: 2 })
     store.close()
   })
+
+  it("enforces D03 Step 1 assertAuthorized BEFORE idempotency replay/conflict and rejects collinear observation step vectors", async () => {
+    const wsDir = makeTempDir("ms20-core-d03-step1-ws-")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms20-core",
+    })
+    store.createProject({ projectId: "proj-liver", name: "Liver" })
+    store.createProject({ projectId: "proj-other", name: "Other" })
+    const { segRef, grid } = seedReferenceSegmentation(store, "proj-liver")
+
+    // Also seed an independent segmentation in proj-other so proj-other can commit a receipt with a shared key
+    const otherVol = store.putVolume({
+      projectId: "proj-other",
+      artifactId: "vol-other-1",
+      name: "Other CT",
+      actorId: "seed-importer",
+      idempotencyKey: "seed-other-vol",
+      grid,
+      bytes: new Uint8Array(32 * 32 * 10),
+    })
+    const otherSeg = store.putArtifact({
+      projectId: "proj-other",
+      artifactId: "seg-other-1",
+      kind: "segmentation",
+      name: "Other SEG",
+      actorId: "seed-importer",
+      idempotencyKey: "seed-other-seg",
+      operationName: "segmentation.import",
+      bytes: Buffer.from("other-seg"),
+      mediaType: "application/dicom",
+      assetRole: "source-seg",
+      sources: [{ id: otherVol.revision.id, revision: otherVol.revision.revision }],
+      spatial: grid.spatial,
+      payload: store.getRevision(segRef)!.payload,
+    })
+
+    const { adapter } = makeDeterministicStrokeAdapter()
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+      {
+        workerAdapter: {
+          executeProbeCompute: async () => ({
+            ok: false,
+            error: { code: "WORKER_UNAVAILABLE", message: "unused", retryable: false },
+          }),
+          executeAnnotationApplyStroke: (req, opts) =>
+            adapter.executeAnnotationApplyStroke(req, opts),
+        },
+      },
+    )
+
+    const writerAllSegs = makePrincipal({
+      actorId: "actor-revokable",
+      allowedProjects: ["ws-ms20-core:proj-liver", "ws-ms20-core:proj-other"],
+      allowedSegments: ["seg-1-liver", "seg-2-tumor"],
+    })
+    const writerRevokedTumor = makePrincipal({
+      actorId: "actor-revokable",
+      allowedProjects: ["ws-ms20-core:proj-liver", "ws-ms20-core:proj-other"],
+      allowedSegments: ["seg-1-liver"], // seg-2-tumor revoked!
+    })
+
+    // Open draft in proj-liver and commit stroke with key "k-stroke-1" while authorized for seg-2-tumor
+    const draftLiverRes = await registry.execute({
+      operationId: "draft.create",
+      principal: writerAllSegs,
+      workspaceId: "ws-ms20-core",
+      projectId: "proj-liver",
+      idempotencyKey: "k-draft-shared",
+      input: { base: segRef },
+    })
+    const draftLiverId = (
+      (draftLiverRes.kind === "sync" ? draftLiverRes.response.data : null) as {
+        draft: { draftId: string }
+      }
+    ).draft.draftId
+
+    const originalStrokeInput = {
+      draftId: draftLiverId,
+      expectedHead: segRef,
+      segmentId: "seg-2-tumor",
+      operation: "paint" as const,
+      plane: "axial" as const,
+      sliceIndex: 4,
+      pointsLPS: [[-88, -38, 16]],
+      radiusMm: 2.0,
+    }
+    const firstStroke = await registry.execute({
+      operationId: "annotation.applyStroke",
+      principal: writerAllSegs,
+      workspaceId: "ws-ms20-core",
+      projectId: "proj-liver",
+      idempotencyKey: "k-stroke-1",
+      input: originalStrokeInput,
+    })
+    expect(firstStroke.kind).toBe("sync")
+
+    // Case 1: Revoked principal.allowedSegments replaying IDENTICAL idempotencyKey -> PERMISSION_DENIED (NOT 200 replayed!)
+    await expect(
+      registry.execute({
+        operationId: "annotation.applyStroke",
+        principal: writerRevokedTumor,
+        workspaceId: "ws-ms20-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-stroke-1",
+        input: originalStrokeInput,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "SEGMENT_NOT_AUTHORIZED" },
+    })
+
+    // Case 2: Revoked principal.allowedSegments reusing idempotencyKey with MODIFIED input -> PERMISSION_DENIED (NOT IDEMPOTENCY_CONFLICT!)
+    await expect(
+      registry.execute({
+        operationId: "annotation.applyStroke",
+        principal: writerRevokedTumor,
+        workspaceId: "ws-ms20-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-stroke-1",
+        input: { ...originalStrokeInput, radiusMm: 4.0 },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "SEGMENT_NOT_AUTHORIZED" },
+    })
+
+    // Seed a valid draft & stroke receipt in proj-other under keys "k-other-draft" and "k-other-stroke"
+    const draftOtherRes = await registry.execute({
+      operationId: "draft.create",
+      principal: writerAllSegs,
+      workspaceId: "ws-ms20-core",
+      projectId: "proj-other",
+      idempotencyKey: "k-other-draft",
+      input: { base: { id: otherSeg.revision.id, revision: otherSeg.revision.revision } },
+    })
+    const draftOtherId = (
+      (draftOtherRes.kind === "sync" ? draftOtherRes.response.data : null) as {
+        draft: { draftId: string }
+      }
+    ).draft.draftId
+
+    await registry.execute({
+      operationId: "annotation.applyStroke",
+      principal: writerAllSegs,
+      workspaceId: "ws-ms20-core",
+      projectId: "proj-other",
+      idempotencyKey: "k-other-stroke",
+      input: {
+        draftId: draftOtherId,
+        expectedHead: { id: otherSeg.revision.id, revision: otherSeg.revision.revision },
+        segmentId: "seg-1-liver",
+        operation: "paint",
+        plane: "axial",
+        sliceIndex: 4,
+        pointsLPS: [[-88, -38, 16]],
+        radiusMm: 2.0,
+      },
+    })
+
+    // Case 3: Cross-project draftId on annotation.applyStroke with reused idempotencyKey -> PERMISSION_DENIED (NOT IDEMPOTENCY_CONFLICT!)
+    await expect(
+      registry.execute({
+        operationId: "annotation.applyStroke",
+        principal: writerAllSegs,
+        workspaceId: "ws-ms20-core",
+        projectId: "proj-other",
+        idempotencyKey: "k-other-stroke",
+        input: {
+          ...originalStrokeInput,
+          draftId: draftLiverId, // belongs to proj-liver, called in proj-other!
+        },
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    // Case 4: Cross-project base on draft.create with reused idempotencyKey -> PERMISSION_DENIED (NOT IDEMPOTENCY_CONFLICT!)
+    await expect(
+      registry.execute({
+        operationId: "draft.create",
+        principal: writerAllSegs,
+        workspaceId: "ws-ms20-core",
+        projectId: "proj-other",
+        idempotencyKey: "k-other-draft",
+        input: { base: segRef }, // belongs to proj-liver, called in proj-other!
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    // Polish: Collinear stepULPS / stepVLPS rejected with STALE_OBSERVATION
+    await expect(
+      registry.execute({
+        operationId: "annotation.applyStroke",
+        principal: writerAllSegs,
+        workspaceId: "ws-ms20-core",
+        projectId: "proj-liver",
+        idempotencyKey: "k-collinear-obs",
+        input: {
+          draftId: draftLiverId,
+          expectedHead: { id: segRef.id, revision: 2 },
+          segmentId: "seg-2-tumor",
+          operation: "paint",
+          plane: "axial",
+          sliceIndex: 4,
+          pointsPixel: [[12, 12]],
+          observation: {
+            plane: "axial",
+            sliceIndex: 4,
+            frameId: grid.spatial.frameId,
+            originLPS: [-100, -50, 10 + 4 * 1.5],
+            stepULPS: [1, 0, 0],
+            stepVLPS: [2, 0, 0], // collinear with stepULPS!
+          },
+          radiusMm: 2.0,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "STALE_OBSERVATION",
+      details: { reason: "STALE_SLICE_ORIENTATION" },
+    })
+
+    store.close()
+  })
 })
