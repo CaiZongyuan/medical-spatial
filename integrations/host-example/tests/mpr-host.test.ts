@@ -485,8 +485,10 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
       autoOpen: false,
     })
 
-    const stage1 = await handle.openCore()
+    const stage1 = await handle.openCore({ windowWidth: 150, windowLevel: 30 })
     expect(stage1?.interactive).toBe(true)
+    expect(stage1?.windowLevel.width).toBe(150)
+    expect(stage1?.windowLevel.level).toBe(30)
     expect(handle.getFirstFrameEvents().length).toBe(1)
     expect(handle.getFirstFrameEvents()[0].sliceIndex).toBe(2)
     // First Range request MUST be strictly the single initial axial slice z=2 (bytes 256-383)
@@ -523,6 +525,11 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
 
     // Independent overlapping segment controls + non-mutating view interactions
     const digestBefore = handle.getDataIntegrityDigest()!
+    const opacitySliderBefore = container.querySelector(
+      '[data-testid="mpr-seg-opacity-seg-5-tumor"]',
+    )
+    expect(opacitySliderBefore).not.toBeNull()
+
     const viewer = handle.getViewer()!
     viewer.setWindowPreset("bone")
     viewer.setZoom(1.75)
@@ -531,6 +538,12 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
     viewer.setSegmentColor("seg-5-tumor", [10, 220, 240])
     viewer.setSegmentOpacity("seg-5-tumor", 0.9)
     viewer.setSelectedSegment("seg-5-tumor")
+
+    // Verify in-place DOM update preserves slider element identity during drag/updates
+    const opacitySliderAfter = container.querySelector(
+      '[data-testid="mpr-seg-opacity-seg-5-tumor"]',
+    )
+    expect(opacitySliderAfter).toBe(opacitySliderBefore)
 
     const after = handle.getState()!
     expect(after.segments.find((s) => s.segmentId === "seg-1-liver")?.visible).toBe(false)

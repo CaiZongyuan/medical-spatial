@@ -371,6 +371,19 @@ export function mountMprHostView(
   segList.setAttribute("data-testid", "mpr-segments-list")
   segCard.append(segH2, segList)
 
+  interface SegmentRowDom {
+    readonly row: HTMLDivElement
+    readonly cb: HTMLInputElement
+    readonly title: HTMLElement
+    readonly selectBtn: HTMLButtonElement
+    readonly colorInput: HTMLInputElement
+    readonly opacityInput: HTMLInputElement
+    readonly opSpan: HTMLSpanElement
+    readonly metrics: HTMLDivElement
+  }
+  const segmentRowDomById = new Map<string, SegmentRowDom>()
+  let renderedSegmentIdsKey = ""
+
   sidebar.append(timingCard.card, crosshairCard.card, viewCard, segCard)
   mainGrid.append(viewerCard, sidebar)
   root.append(banner, connCard, mainGrid)
@@ -496,84 +509,112 @@ export function mountMprHostView(
       wlSelect.value = state.windowLevel.presetId
     }
 
-    // Segments controls (visibility, color, opacity, selection)
-    segList.replaceChildren()
+    // Segments controls (update in-place when segment IDs match so active range/color drags stay intact)
+    const nextIdsKey = state.segments.map((s) => s.segmentId).join("|")
     if (state.segments.length === 0) {
-      const p = document.createElement("p")
-      p.className = "ms-muted"
-      p.textContent = "No segmentation loaded."
-      segList.append(p)
+      if (renderedSegmentIdsKey !== "__empty__") {
+        segmentRowDomById.clear()
+        renderedSegmentIdsKey = "__empty__"
+        const p = document.createElement("p")
+        p.className = "ms-muted"
+        p.textContent = "No segmentation loaded."
+        segList.replaceChildren(p)
+      }
     } else {
+      if (renderedSegmentIdsKey !== nextIdsKey) {
+        segmentRowDomById.clear()
+        renderedSegmentIdsKey = nextIdsKey
+        const rows: HTMLElement[] = []
+        for (const seg of state.segments) {
+          const segId = seg.segmentId
+          const row = document.createElement("div")
+          row.setAttribute("data-testid", `mpr-seg-row-${segId}`)
+
+          const header = document.createElement("div")
+          header.className = "ms-seg-header"
+
+          const toggleLabel = document.createElement("label")
+          toggleLabel.className = "ms-seg-toggle"
+          const cb = document.createElement("input")
+          cb.type = "checkbox"
+          cb.setAttribute("data-testid", `mpr-seg-toggle-${segId}`)
+          cb.addEventListener("change", () => {
+            viewer?.setSegmentVisibility(segId, cb.checked)
+          })
+
+          const title = document.createElement("strong")
+          toggleLabel.append(cb, title)
+
+          const selectBtn = document.createElement("button")
+          selectBtn.type = "button"
+          selectBtn.className = "ms-lm-btn"
+          selectBtn.setAttribute("data-testid", `mpr-seg-select-${segId}`)
+          selectBtn.addEventListener("click", () => {
+            const currentSelected = viewer?.snapshot().selectedSegmentId
+            viewer?.setSelectedSegment(currentSelected === segId ? null : segId)
+          })
+
+          header.append(toggleLabel, selectBtn)
+
+          const controls = document.createElement("div")
+          controls.className = "ms-core-actions"
+
+          const colorInput = document.createElement("input")
+          colorInput.type = "color"
+          colorInput.setAttribute("data-testid", `mpr-seg-color-${segId}`)
+          colorInput.addEventListener("input", () => {
+            viewer?.setSegmentColor(segId, hexToRgb(colorInput.value))
+          })
+
+          const opacityInput = document.createElement("input")
+          opacityInput.type = "range"
+          opacityInput.min = "0"
+          opacityInput.max = "1"
+          opacityInput.step = "0.05"
+          opacityInput.setAttribute("data-testid", `mpr-seg-opacity-${segId}`)
+          opacityInput.addEventListener("input", () => {
+            viewer?.setSegmentOpacity(segId, Number(opacityInput.value))
+          })
+
+          const opSpan = document.createElement("span")
+          opSpan.className = "ms-seg-metrics"
+
+          controls.append(colorInput, opacityInput, opSpan)
+
+          const metrics = document.createElement("div")
+          metrics.className = "ms-seg-metrics"
+
+          row.append(header, controls, metrics)
+          segmentRowDomById.set(segId, {
+            row,
+            cb,
+            title,
+            selectBtn,
+            colorInput,
+            opacityInput,
+            opSpan,
+            metrics,
+          })
+          rows.push(row)
+        }
+        segList.replaceChildren(...rows)
+      }
+
       for (const seg of state.segments) {
-        const row = document.createElement("div")
-        row.className = seg.selected ? "ms-seg-row ms-row-selected" : "ms-seg-row"
-        row.setAttribute("data-testid", `mpr-seg-row-${seg.segmentId}`)
-
-        const header = document.createElement("div")
-        header.className = "ms-seg-header"
-
-        const toggleLabel = document.createElement("label")
-        toggleLabel.className = "ms-seg-toggle"
-        const cb = document.createElement("input")
-        cb.type = "checkbox"
-        cb.checked = seg.visible
-        cb.setAttribute("data-testid", `mpr-seg-toggle-${seg.segmentId}`)
-        cb.addEventListener("change", () => {
-          viewer?.setSegmentVisibility(seg.segmentId, cb.checked)
-        })
-
-        const title = document.createElement("strong")
-        title.textContent = `#${seg.segmentNumber} ${seg.label}${seg.hitAtCrosshair ? " [HIT]" : ""}`
-        toggleLabel.append(cb, title)
-
-        const selectBtn = document.createElement("button")
-        selectBtn.type = "button"
-        selectBtn.className = "ms-lm-btn"
-        selectBtn.textContent = seg.selected ? "Selected" : "Select"
-        selectBtn.setAttribute("data-testid", `mpr-seg-select-${seg.segmentId}`)
-        selectBtn.addEventListener("click", () => {
-          viewer?.setSelectedSegment(seg.selected ? null : seg.segmentId)
-        })
-
-        header.append(toggleLabel, selectBtn)
-
-        const controls = document.createElement("div")
-        controls.className = "ms-core-actions"
-
-        const colorInput = document.createElement("input")
-        colorInput.type = "color"
-        colorInput.value = rgbToHex(seg.colorRgb)
-        colorInput.setAttribute("data-testid", `mpr-seg-color-${seg.segmentId}`)
-        colorInput.addEventListener("input", () => {
-          viewer?.setSegmentColor(seg.segmentId, hexToRgb(colorInput.value))
-        })
-
-        const opacityInput = document.createElement("input")
-        opacityInput.type = "range"
-        opacityInput.min = "0"
-        opacityInput.max = "1"
-        opacityInput.step = "0.05"
-        opacityInput.value = String(seg.opacity)
-        opacityInput.setAttribute(
-          "data-testid",
-          `mpr-seg-opacity-${seg.segmentId}`,
-        )
-        opacityInput.addEventListener("input", () => {
-          viewer?.setSegmentOpacity(seg.segmentId, Number(opacityInput.value))
-        })
-
-        const opSpan = document.createElement("span")
-        opSpan.className = "ms-seg-metrics"
-        opSpan.textContent = `${Math.round(seg.opacity * 100)}%`
-
-        controls.append(colorInput, opacityInput, opSpan)
-
-        const metrics = document.createElement("div")
-        metrics.className = "ms-seg-metrics"
-        metrics.textContent = `${seg.voxelCount.toLocaleString()} vox (${seg.volumeMl.toFixed(3)} mL) · 3D=${seg.maskLoaded3D ? "ready" : "slice"}`
-
-        row.append(header, controls, metrics)
-        segList.append(row)
+        const dom = segmentRowDomById.get(seg.segmentId)
+        if (!dom) continue
+        dom.row.className = seg.selected
+          ? "ms-seg-row ms-row-selected"
+          : "ms-seg-row"
+        dom.cb.checked = seg.visible
+        dom.title.textContent = `#${seg.segmentNumber} ${seg.label}${seg.hitAtCrosshair ? " [HIT]" : ""}`
+        dom.selectBtn.textContent = seg.selected ? "Selected" : "Select"
+        const hex = rgbToHex(seg.colorRgb)
+        if (dom.colorInput.value !== hex) dom.colorInput.value = hex
+        const opStr = String(seg.opacity)
+        if (dom.opacityInput.value !== opStr) dom.opacityInput.value = opStr
+        dom.opSpan.textContent = `${Math.round(seg.opacity * 100)}%`
+        dom.metrics.textContent = `${seg.voxelCount.toLocaleString()} vox (${seg.volumeMl.toFixed(3)} mL) · 3D=${seg.maskLoaded3D ? "ready" : "slice"}`
       }
     }
 
@@ -623,11 +664,15 @@ export function mountMprHostView(
       readonly initialSliceIndex?: number
       readonly hydrateMpr?: boolean
       readonly waitForMpr?: boolean
+      readonly windowWidth?: number
+      readonly windowLevel?: number
     },
   ): Promise<ViewerState | null> => {
     if (disposed) return null
     const ctrl = mountFreshViewer(dataSource, {
       hydrateMpr: openOpts?.hydrateMpr ?? true,
+      windowWidth: openOpts?.windowWidth,
+      windowLevel: openOpts?.windowLevel,
     })
     try {
       const state = await ctrl.open(volumeRef, {
@@ -728,6 +773,8 @@ export function mountMprHostView(
         initialCrosshairVoxel: cfg.landmarkVoxel,
         initialSliceIndex: cfg.initialSliceIndex,
         hydrateMpr: cfg.hydrateMpr,
+        windowWidth: cfg.windowWidth,
+        windowLevel: cfg.windowLevel,
       })
     } catch (err) {
       const msg =
@@ -789,7 +836,20 @@ export function mountMprHostView(
     sliders[plane].input.addEventListener(
       "input",
       () => {
-        void viewer?.setSlice(plane, Number(sliders[plane].input.value))
+        void viewer
+          ?.setSlice(plane, Number(sliders[plane].input.value))
+          .catch((err) => {
+            if (
+              err instanceof Error &&
+              (err.name === "AbortError" ||
+                err.message.toLowerCase().includes("aborted"))
+            ) {
+              return
+            }
+            const msg =
+              err instanceof Error ? err.message : "Failed to switch slice."
+            renderStateToDom(viewer?.snapshot() ?? lastState, msg)
+          })
       },
       listenerOpts,
     )

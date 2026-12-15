@@ -649,4 +649,412 @@ describe("@medical-spatial/imaging ViewerController (MS-17)", () => {
     controller.dispose()
     container.remove()
   })
+
+  it("produces ZERO unhandled rejections on Stage-2 per-slice abort, Stage-2 batch abort, and hydrateMpr:false seg-load abort/error", async () => {
+    const nodeProcess = (
+      globalThis as unknown as {
+        process?: {
+          on(event: "unhandledRejection", fn: (reason: unknown) => void): void
+          off(event: "unhandledRejection", fn: (reason: unknown) => void): void
+        }
+      }
+    ).process
+    expect(nodeProcess).toBeDefined()
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    nodeProcess!.on("unhandledRejection", onUnhandled)
+
+    const flushEventLoop = async () => {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+
+    try {
+      // Scenario A & B: Stage-2 per-slice abort AND Stage-2 batch abort while seg load rejects on abort
+      for (const useBatchReader of [false, true]) {
+        const container = document.createElement("div")
+        document.body.append(container)
+
+        let releaseGate!: () => void
+        const gate = new Promise<void>((resolve) => {
+          releaseGate = resolve
+        })
+
+        const base = createSyntheticFixture({
+          useBatchReader,
+          delayBySlice: new Map([[0, gate]]),
+        })
+        const dataSource: ViewerDataSource = {
+          ...base.dataSource,
+          ...(useBatchReader
+            ? {
+                async readAxialSliceBatch(vol, indices, opts) {
+                  await new Promise<void>((resolve, reject) => {
+                    const onAbort = () => {
+                      const err = new Error("Batch aborted")
+                      err.name = "AbortError"
+                      reject(err)
+                    }
+                    if (opts?.signal?.aborted) {
+                      onAbort()
+                      return
+                    }
+                    opts?.signal?.addEventListener("abort", onAbort, { once: true })
+                    gate.then(() => {
+                      opts?.signal?.removeEventListener("abort", onAbort)
+                      resolve()
+                    })
+                  })
+                  return base.dataSource.readAxialSliceBatch!(vol, indices, opts)
+                },
+              }
+            : {}),
+          async getSegmentationMetadata(seg, opts) {
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => {
+                const err = new Error("Seg metadata aborted")
+                err.name = "AbortError"
+                reject(err)
+              }
+              if (opts?.signal?.aborted) {
+                onAbort()
+                return
+              }
+              opts?.signal?.addEventListener("abort", onAbort, { once: true })
+              gate.then(() => {
+                opts?.signal?.removeEventListener("abort", onAbort)
+                resolve()
+              })
+            })
+            return base.dataSource.getSegmentationMetadata!(seg, opts)
+          },
+        }
+
+        const hostAbort = new AbortController()
+        const controller = mountViewer({
+          container,
+          dataSource,
+          signal: hostAbort.signal,
+          autoHydrateMpr: true,
+        })
+
+        await controller.open(VOL_REF, {
+          segmentation: SEG_REF,
+          initialCrosshairVoxel: [7, 6, 5],
+        })
+        // Allow Stage 2 hydration + segPromise to start in parallel
+        await Promise.resolve()
+        await Promise.resolve()
+
+        // Abort mid-hydration while both CT and segPromise are in-flight
+        hostAbort.abort()
+        releaseGate()
+        await flushEventLoop()
+
+        expect(controller.snapshot().disposed).toBe(true)
+        container.remove()
+      }
+
+      // Scenario C: hydrateMpr: false seg-load abort AND non-abort failure
+      {
+        const container = document.createElement("div")
+        document.body.append(container)
+        let releaseSeg!: () => void
+        const segGate = new Promise<void>((resolve) => {
+          releaseSeg = resolve
+        })
+        const base = createSyntheticFixture()
+        const dataSource: ViewerDataSource = {
+          ...base.dataSource,
+          async getSegmentationMetadata(_seg, opts) {
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => {
+                const err = new Error("Seg aborted")
+                err.name = "AbortError"
+                reject(err)
+              }
+              if (opts?.signal?.aborted) {
+                onAbort()
+                return
+              }
+              opts?.signal?.addEventListener("abort", onAbort, { once: true })
+              segGate.then(() => {
+                opts?.signal?.removeEventListener("abort", onAbort)
+                resolve()
+              })
+            })
+            throw new Error("Simulated seg metadata failure")
+          },
+        }
+
+        const hostAbort = new AbortController()
+        const cAbort = mountViewer({
+          container,
+          dataSource,
+          signal: hostAbort.signal,
+          autoHydrateMpr: false,
+        })
+        await cAbort.open(VOL_REF, {
+          segmentation: SEG_REF,
+          initialSliceIndex: 5,
+          hydrateMpr: false,
+        })
+        await Promise.resolve()
+        hostAbort.abort()
+        releaseSeg()
+        await flushEventLoop()
+
+        // Non-abort seg error with hydrateMpr: false -> routed to onError without unhandled rejection
+        const errors: string[] = []
+        const cErr = mountViewer({
+          container,
+          dataSource: {
+            ...base.dataSource,
+            async getSegmentationMetadata() {
+              throw new Error("Simulated seg failure")
+            },
+          },
+          autoHydrateMpr: false,
+          onError: (ev) => errors.push(`${ev.code}:${ev.message}`),
+        })
+        await cErr.open(VOL_REF, {
+          segmentation: SEG_REF,
+          initialSliceIndex: 5,
+          hydrateMpr: false,
+        })
+        await flushEventLoop()
+        expect(errors).toEqual(["SEGMENTATION_LOAD_FAILED:Simulated seg failure"])
+        cErr.dispose()
+        container.remove()
+      }
+
+      expect(unhandled).toEqual([])
+    } finally {
+      nodeProcess!.off("unhandledRejection", onUnhandled)
+    }
+  })
+
+  it("superseding open(volB) during Stage 1 or Stage 2 resolves volB whenMprReady cleanly and never leaks stale volA events", async () => {
+    const VOL_A: ArtifactRef = { id: "vol-A", revision: 1 }
+    const VOL_B: ArtifactRef = { id: "vol-B", revision: 1 }
+
+    // Case 1: Supersede during Stage 1 (volA first slice still pending)
+    {
+      const container = document.createElement("div")
+      document.body.append(container)
+
+      let releaseA!: () => void
+      const gateA = new Promise<void>((resolve) => {
+        releaseA = resolve
+      })
+      const base = createSyntheticFixture()
+      const dataSource: ViewerDataSource = {
+        ...base.dataSource,
+        async getVolumeMetadata(vol, opts) {
+          const meta = await base.dataSource.getVolumeMetadata(vol, opts)
+          return { ...meta, volumeRef: vol }
+        },
+        async readAxialSlice(vol, z, opts) {
+          if (vol.id === "vol-A") {
+            await gateA
+            if (opts?.signal?.aborted) {
+              const err = new Error("Aborted")
+              err.name = "AbortError"
+              throw err
+            }
+          }
+          return base.dataSource.readAxialSlice(vol, z, opts)
+        },
+      }
+
+      const firstFrames: FirstFrameEvent[] = []
+      const controller = mountViewer({
+        container,
+        dataSource,
+        autoHydrateMpr: true,
+        onFirstFrame: (ev) => firstFrames.push(ev),
+      })
+
+      const openA = controller.open(VOL_A, { initialSliceIndex: 5 })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const openB = controller.open(VOL_B, { initialSliceIndex: 5 })
+      const mprBPromise = controller.whenMprReady()
+      releaseA()
+
+      await expect(openA).rejects.toThrow(/abort/i)
+      await openB
+      const mprB = await mprBPromise
+
+      expect(firstFrames.map((f) => f.volume.id)).toEqual(["vol-B"])
+      expect(mprB.volume.id).toBe("vol-B")
+      expect(controller.snapshot().volumeRef?.id).toBe("vol-B")
+      expect(controller.snapshot().stage).toBe("mpr-ready")
+
+      controller.dispose()
+      container.remove()
+    }
+
+    // Case 2: Supersede during Stage 2 (volA hydrating MPR)
+    {
+      const container = document.createElement("div")
+      document.body.append(container)
+
+      let releaseAStage2!: () => void
+      const gateAStage2 = new Promise<void>((resolve) => {
+        releaseAStage2 = resolve
+      })
+      const base = createSyntheticFixture()
+      const dataSource: ViewerDataSource = {
+        ...base.dataSource,
+        async getVolumeMetadata(vol, opts) {
+          const meta = await base.dataSource.getVolumeMetadata(vol, opts)
+          return { ...meta, volumeRef: vol }
+        },
+        async readAxialSlice(vol, z, opts) {
+          if (vol.id === "vol-A" && z !== 5) {
+            await gateAStage2
+            if (opts?.signal?.aborted) {
+              const err = new Error("Aborted")
+              err.name = "AbortError"
+              throw err
+            }
+          }
+          return base.dataSource.readAxialSlice(vol, z, opts)
+        },
+      }
+
+      const controller = mountViewer({
+        container,
+        dataSource,
+        autoHydrateMpr: true,
+      })
+
+      await controller.open(VOL_A, { initialSliceIndex: 5 })
+      const mprAPromise = controller.whenMprReady()
+      await Promise.resolve()
+
+      // Supersede volA with volB while volA is in Stage 2 hydration
+      await controller.open(VOL_B, { initialSliceIndex: 5 })
+      const mprBPromise = controller.whenMprReady()
+
+      // Release stale volA Stage 2 after volB has already started
+      releaseAStage2()
+
+      await expect(mprAPromise).rejects.toThrow(/abort|superseded|cancelled/i)
+      const mprB = await mprBPromise
+      expect(mprB.volume.id).toBe("vol-B")
+      expect(controller.snapshot().stage).toBe("mpr-ready")
+      expect(controller.snapshot().volumeRef?.id).toBe("vol-B")
+
+      controller.dispose()
+      container.remove()
+    }
+  })
+
+  it("rejects mismatched dtype / Uint8Array spoofed byteLength on an int16 grid without firing onFirstFrame", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const base = createSyntheticFixture()
+    const nx = 16
+    const ny = 14
+
+    // Case A: Uint8Array rawValues with spoofed byteLength = nx*ny*2 and slice.dtype = "int16"
+    let firstFrameCalls = 0
+    const v1 = mountViewer({
+      container,
+      dataSource: {
+        ...base.dataSource,
+        async readAxialSlice(_vol, z) {
+          return {
+            sliceIndex: z,
+            width: nx,
+            height: ny,
+            dtype: "int16",
+            rawValues: new Uint8Array(nx * ny),
+            rescaleSlope: 1,
+            rescaleIntercept: -1024,
+            byteLength: nx * ny * 2,
+          }
+        },
+      },
+      onFirstFrame: () => {
+        firstFrameCalls += 1
+      },
+    })
+    await expect(
+      v1.open(VOL_REF, { initialSliceIndex: 5, hydrateMpr: false }),
+    ).rejects.toThrow(/typed-array byte mismatch/i)
+    expect(firstFrameCalls).toBe(0)
+    v1.dispose()
+
+    // Case B: Mismatched slice.dtype ("uint8") for an "int16" grid
+    const v2 = mountViewer({
+      container,
+      dataSource: {
+        ...base.dataSource,
+        async readAxialSlice(_vol, z) {
+          return {
+            sliceIndex: z,
+            width: nx,
+            height: ny,
+            dtype: "uint8",
+            rawValues: new Int16Array(nx * ny),
+            rescaleSlope: 1,
+            rescaleIntercept: -1024,
+            byteLength: nx * ny * 2,
+          }
+        },
+      },
+      onFirstFrame: () => {
+        firstFrameCalls += 1
+      },
+    })
+    await expect(
+      v2.open(VOL_REF, { initialSliceIndex: 5, hydrateMpr: false }),
+    ).rejects.toThrow(/dtype mismatch/i)
+    expect(firstFrameCalls).toBe(0)
+    v2.dispose()
+    container.remove()
+  })
+
+  it("cancels superseded in-flight user slice read when jumping back to an already-hydrated slice", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    let releaseSlice9!: () => void
+    const delay9 = new Promise<void>((resolve) => {
+      releaseSlice9 = resolve
+    })
+    const { dataSource } = createSyntheticFixture({
+      delayBySlice: new Map([[9, delay9]]),
+    })
+
+    const controller = mountViewer({
+      container,
+      dataSource,
+      autoHydrateMpr: false,
+      prefetchRadius: 0,
+    })
+
+    await controller.open(VOL_REF, { initialSliceIndex: 5, hydrateMpr: false })
+
+    // Jump to unhydrated slice 9, then jump back to already-hydrated slice 5 before 9 completes
+    const p9 = controller.setSlice("axial", 9)
+    await Promise.resolve()
+    await controller.setSlice("axial", 5)
+    releaseSlice9()
+    await Promise.allSettled([p9])
+
+    const snap = controller.snapshot()
+    expect(snap.crosshair?.voxelXYZ[2]).toBe(5)
+    expect(snap.telemetry.fetchMetrics.finalDisplayedSlice).toBe(5)
+    expect(snap.telemetry.fetchMetrics.abortedCount).toBeGreaterThanOrEqual(1)
+
+    controller.dispose()
+    container.remove()
+  })
 })

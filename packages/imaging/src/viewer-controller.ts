@@ -225,13 +225,27 @@ function validateAxialSlice(
       `Axial slice dimensions mismatch for z=${expectedZ}: expected ${nx}x${ny}, received ${slice.width}x${slice.height}.`,
     )
   }
+  if (slice.dtype !== dtype) {
+    throw new Error(
+      `Axial slice dtype mismatch for z=${expectedZ}: expected "${dtype}", received "${slice.dtype}".`,
+    )
+  }
   const expectedPixels = nx * ny
+  const expectedBpv = bytesPerVoxelForDtype(dtype)
+  const minBytes = expectedPixels * expectedBpv
   if (!slice.rawValues || slice.rawValues.length !== expectedPixels) {
     throw new Error(
       `Axial slice pixel length mismatch for z=${expectedZ}: expected ${expectedPixels}, received ${slice.rawValues?.length ?? 0}.`,
     )
   }
-  const minBytes = expectedPixels * bytesPerVoxelForDtype(dtype)
+  if (
+    slice.rawValues.BYTES_PER_ELEMENT !== expectedBpv ||
+    slice.rawValues.byteLength < minBytes
+  ) {
+    throw new Error(
+      `Axial slice typed-array byte mismatch for z=${expectedZ}: expected ${expectedBpv} B/voxel (>=${minBytes} B), received ${slice.rawValues.BYTES_PER_ELEMENT} B/voxel (${slice.rawValues.byteLength} B).`,
+    )
+  }
   if (!Number.isFinite(slice.byteLength) || slice.byteLength < minBytes) {
     throw new Error(
       `Axial slice byteLength truncated for z=${expectedZ}: expected >=${minBytes}, received ${slice.byteLength}.`,
@@ -619,7 +633,9 @@ export class ViewerController {
           return
         }
         const delta = ev.deltaY > 0 ? 1 : -1
-        void this.stepSlice(binding.plane, delta)
+        void this.stepSlice(binding.plane, delta).catch((err) => {
+          this.handleBackgroundSliceError(err)
+        })
       },
       { ...opts, passive: false },
     )
@@ -707,7 +723,12 @@ export class ViewerController {
       this.sharedVolumeData &&
       this.driverLimits.webgl2Available
     ) {
-      await this.setupCornerstoneSharedVolume(this.grid, this.sharedVolumeData)
+      await this.setupCornerstoneSharedVolume(
+        this.grid,
+        this.sharedVolumeData,
+        this.openGeneration,
+        this.activeOpenAbort?.signal,
+      )
     }
     this.renderAllPlanes()
   }
@@ -963,15 +984,44 @@ export class ViewerController {
     } catch (err) {
       cleanupSignals()
       if (isAbortLikeError(err) || this.isStaleOrAborted(gen, openAbort.signal)) {
-        this.rejectMprReady?.(err)
+        if (gen === this.openGeneration) {
+          this.rejectCurrentMprReady(err)
+        }
         throw err
       }
       const message =
         err instanceof Error ? err.message : "Failed to open volume."
-      this.emitError("VIEWER_OPEN_FAILED", message)
-      this.rejectMprReady?.(err)
+      if (gen === this.openGeneration) {
+        this.emitError("VIEWER_OPEN_FAILED", message)
+        this.rejectCurrentMprReady(err)
+      }
       throw err
     }
+  }
+
+  private rejectCurrentMprReady(reason: unknown): void {
+    const rejectFn = this.rejectMprReady
+    this.resolveMprReady = null
+    this.rejectMprReady = null
+    rejectFn?.(reason)
+  }
+
+  private resolveCurrentMprReady(event: MprReadyEvent): void {
+    const resolveFn = this.resolveMprReady
+    this.resolveMprReady = null
+    this.rejectMprReady = null
+    resolveFn?.(event)
+  }
+
+  private handleBackgroundSliceError(err: unknown): void {
+    if (isAbortLikeError(err) || this.disposed) return
+    const message =
+      err instanceof Error ? err.message : "Failed to load requested slice."
+    this.onErrorCb?.({
+      code: "SLICE_LOAD_FAILED",
+      message,
+      stage: this.stage,
+    })
   }
 
   private resetMprReadyPromise(): void {
@@ -1033,10 +1083,15 @@ export class ViewerController {
     this.emit()
 
     try {
-      // Load segmentation metadata + 3D cropped masks in parallel with CT slice hydration
-      const segPromise = segRef
-        ? this.loadSegmentation3D(gen, segRef, signal)
-        : Promise.resolve()
+      // Load segmentation metadata + 3D cropped masks in parallel with CT slice hydration.
+      // Attach rejection capture immediately so early CT hydration aborts/errors never leave
+      // an unhandled rejection on segPromise.
+      const segPromise: Promise<{ readonly err: unknown } | null> = segRef
+        ? this.loadSegmentation3D(gen, segRef, signal).then(
+            () => null,
+            (err) => ({ err }),
+          )
+        : Promise.resolve(null)
 
       // Identify missing slices, reusing already-fetched slices (including first frame & any user jumps)
       const missingSlices: number[] = []
@@ -1181,18 +1236,29 @@ export class ViewerController {
         this.commitAxialSliceIntoSharedVolume(validSlice)
       }
 
-      await segPromise
+      const segOutcome = await segPromise
       if (this.isStaleOrAborted(gen, signal)) return
+      if (segOutcome) {
+        throw segOutcome.err
+      }
 
       // Activate single shared Cornerstone3D volume across Axial + Coronal + Sagittal when WebGL2 is available
       if (this.driverLimits.webgl2Available) {
-        await this.setupCornerstoneSharedVolume(grid, this.sharedVolumeData)
+        await this.setupCornerstoneSharedVolume(
+          grid,
+          this.sharedVolumeData,
+          gen,
+          signal,
+        )
       } else {
+        if (this.isStaleOrAborted(gen, signal)) return
         this.renderMode = "canvas2d-fallback"
       }
 
       if (this.isStaleOrAborted(gen, signal)) {
-        this.releaseCornerstoneResources()
+        if (gen === this.openGeneration) {
+          this.releaseCornerstoneResources()
+        }
         return
       }
 
@@ -1219,17 +1285,21 @@ export class ViewerController {
       }
 
       this.onMprReadyCb?.(mprEvent)
-      this.resolveMprReady?.(mprEvent)
+      this.resolveCurrentMprReady(mprEvent)
       this.emit()
     } catch (err) {
       if (isAbortLikeError(err) || this.isStaleOrAborted(gen, signal)) {
-        this.rejectMprReady?.(err)
+        if (gen === this.openGeneration) {
+          this.rejectCurrentMprReady(err)
+        }
         return
       }
       const message =
         err instanceof Error ? err.message : "Failed to hydrate 3-plane MPR."
-      this.emitError("MPR_HYDRATION_FAILED", message)
-      this.rejectMprReady?.(err)
+      if (gen === this.openGeneration) {
+        this.emitError("MPR_HYDRATION_FAILED", message)
+        this.rejectCurrentMprReady(err)
+      }
     }
   }
 
@@ -1240,29 +1310,48 @@ export class ViewerController {
     signal: AbortSignal,
   ): Promise<void> {
     if (!this.dataSource.getSegmentationMetadata) return
-    const segDesc = await this.dataSource.getSegmentationMetadata(segRef, {
-      signal,
-    })
-    if (this.isStaleOrAborted(gen, signal)) return
+    try {
+      const segDesc = await this.dataSource.getSegmentationMetadata(segRef, {
+        signal,
+      })
+      if (this.isStaleOrAborted(gen, signal)) return
 
-    this.initSegmentsFromDescriptor(segDesc)
-    if (this.dataSource.readSegmentMaskSlice) {
-      await Promise.all(
-        this.segments.map(async (seg) => {
-          const sliceMask = await this.dataSource.readSegmentMaskSlice!(
-            segRef,
-            seg.segmentId,
-            zSlice,
-            { signal },
-          )
-          if (this.isStaleOrAborted(gen, signal)) return
-          seg.axialSliceMasks.set(zSlice, sliceMask.maskU8)
-        }),
-      )
+      this.initSegmentsFromDescriptor(segDesc)
+      if (this.dataSource.readSegmentMaskSlice) {
+        await Promise.all(
+          this.segments.map(async (seg) => {
+            const sliceMask = await this.dataSource.readSegmentMaskSlice!(
+              segRef,
+              seg.segmentId,
+              zSlice,
+              { signal },
+            )
+            if (this.isStaleOrAborted(gen, signal)) return
+            seg.axialSliceMasks.set(zSlice, sliceMask.maskU8)
+          }),
+        )
+      }
+      if (this.isStaleOrAborted(gen, signal)) return
+      this.renderAllPlanes()
+      this.emit()
+    } catch (err) {
+      if (isAbortLikeError(err) || this.isStaleOrAborted(gen, signal)) {
+        return
+      }
+      if (gen === this.openGeneration && !this.disposed) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Failed to load segmentation slice."
+        this.lastError = {
+          code: "SEGMENTATION_LOAD_FAILED",
+          message,
+          stage: this.stage,
+        }
+        this.onErrorCb?.(this.lastError)
+        this.emit()
+      }
     }
-    if (this.isStaleOrAborted(gen, signal)) return
-    this.renderAllPlanes()
-    this.emit()
   }
 
   private async loadSegmentation3D(
@@ -1364,16 +1453,25 @@ export class ViewerController {
   private async setupCornerstoneSharedVolume(
     grid: RegularGrid,
     scalarData: TypedVolumeArray,
+    gen: number,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!isCornerstoneInitialized()) {
       await initCornerstone()
     }
-    if (this.disposed) return
+    if (
+      this.disposed ||
+      gen !== this.openGeneration ||
+      signal?.aborted ||
+      this.lifecycleAbort.signal.aborted
+    ) {
+      return
+    }
 
     this.releaseCornerstoneResources()
 
     const geom = decomposeGridForCornerstone(grid)
-    const volumeId = `ms-shared-volume-${this.instanceId}-${Date.now()}`
+    const volumeId = `ms-shared-volume-${this.instanceId}-${gen}-${Date.now()}`
     const rowCos: Vec3 = [
       geom.direction[0],
       geom.direction[1],
@@ -1419,10 +1517,11 @@ export class ViewerController {
       },
     })
 
-    this.activeVolumeId = volumeId
-    this.activeVolumeImageIds = [...(localVolume.imageIds ?? [])]
+    const localImageIds = [...(localVolume.imageIds ?? [])]
+    const engine = new RenderingEngine(`${this.renderingEngineId}-${gen}`)
 
-    const engine = new RenderingEngine(this.renderingEngineId)
+    this.activeVolumeId = volumeId
+    this.activeVolumeImageIds = localImageIds
     this.renderingEngine = engine
 
     const viewportInputs: Types.PublicViewportInput[] = MPR_PLANES.map(
@@ -1444,8 +1543,38 @@ export class ViewerController {
     const viewportIds = viewportInputs.map((v) => v.viewportId)
     await setVolumesForViewports(engine, [{ volumeId }], viewportIds)
 
-    if (this.disposed) {
-      this.releaseCornerstoneResources()
+    if (
+      this.disposed ||
+      gen !== this.openGeneration ||
+      signal?.aborted ||
+      this.lifecycleAbort.signal.aborted
+    ) {
+      // Tear down ONLY resources created by this stale generation without touching newer generations
+      if (this.renderingEngine === engine) {
+        this.releaseCornerstoneResources()
+      } else {
+        try {
+          engine.destroy()
+        } catch {
+          // Ignore best-effort stale engine cleanup
+        }
+        try {
+          if (cache.getVolumeLoadObject(volumeId)) {
+            cache.removeVolumeLoadObject(volumeId)
+          }
+        } catch {
+          // Already evicted
+        }
+        for (const imageId of localImageIds) {
+          try {
+            if (cache.isLoaded(imageId)) {
+              cache.removeImageLoadObject(imageId, { force: true })
+            }
+          } catch {
+            // Already evicted
+          }
+        }
+      }
       return
     }
 
@@ -1557,11 +1686,13 @@ export class ViewerController {
 
     // If axial slice is not yet hydrated, fetch it through SliceFetchScheduler
     if (this.hydratedSlices && this.hydratedSlices[nextZ] === 0) {
-      void this.setSlice("axial", nextZ)
+      void this.setSlice("axial", nextZ).catch((err) => {
+        this.handleBackgroundSliceError(err)
+      })
       return
     }
 
-    this.scheduler.markDisplayed(nextZ)
+    this.scheduler.cancelSupersededUserRequests(nextZ)
     this.syncCrosshairToViewports()
     this.emit()
   }
@@ -1614,7 +1745,7 @@ export class ViewerController {
 
     if (this.hydratedSlices && this.hydratedSlices[targetZ] === 1) {
       this.crosshairVoxel = [vx, vy, targetZ]
-      this.scheduler.markDisplayed(targetZ)
+      this.scheduler.cancelSupersededUserRequests(targetZ)
       this.syncCrosshairToViewports()
       this.emit()
       return
@@ -2684,12 +2815,15 @@ export class ViewerController {
     )
   }
 
-  private cancelInFlightOpen(): void {
+  private cancelInFlightOpen(
+    reason = "Volume open cancelled or superseded.",
+  ): void {
     if (this.activeOpenAbort) {
       this.activeOpenAbort.abort()
       this.activeOpenAbort = null
     }
     this.scheduler.cancelAll()
+    this.rejectCurrentMprReady(createAbortError(reason))
   }
 
   private releaseCornerstoneResources(): void {
@@ -2747,7 +2881,7 @@ export class ViewerController {
     this.stage = "disposed"
 
     this.hostSignal?.removeEventListener("abort", this.onHostAbort)
-    this.cancelInFlightOpen()
+    this.cancelInFlightOpen("ViewerController disposed.")
     this.lifecycleAbort.abort()
     this.scheduler.dispose()
     this.releaseActiveVolumeResources()
@@ -2762,7 +2896,6 @@ export class ViewerController {
     }
     this.container.replaceChildren()
 
-    this.rejectMprReady?.(createAbortError("ViewerController disposed."))
     this.emit()
     this.listeners.clear()
   }

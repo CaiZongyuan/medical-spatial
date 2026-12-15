@@ -66,6 +66,24 @@ export class SliceFetchScheduler<TSlice> {
     this.finalDisplayedSlice = sliceIndex
   }
 
+  /**
+   * Called when a user jumps directly to an already-hydrated slice: updates target/displayed
+   * slice markers and cancels any superseded in-flight user target reads for other slices.
+   */
+  cancelSupersededUserRequests(targetSliceIndex: number): void {
+    this.targetSlice = targetSliceIndex
+    this.finalDisplayedSlice = targetSliceIndex
+    for (const [idx, entry] of this.inFlight.entries()) {
+      if (idx === targetSliceIndex || entry.priority !== "user") continue
+      if (!entry.controller.signal.aborted) {
+        entry.abortedByScheduler = true
+        this.abortedCount += 1
+        entry.controller.abort()
+      }
+      this.inFlight.delete(idx)
+    }
+  }
+
   getTargetSlice(): number | null {
     return this.targetSlice
   }
