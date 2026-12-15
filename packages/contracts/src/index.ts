@@ -1,6 +1,15 @@
 import { z } from "zod"
 import { containsLocalFilesystemPath } from "./paths.js"
 import {
+  CtDecodedSummarySchema,
+  DicomDecodePairRequestSchema,
+  DicomPairingProbeResultSchema,
+  HuSampleSchema,
+  SegmentDecodedSummarySchema,
+  SegmentOverlapEntrySchema,
+  SourceFrameMappingSchema,
+} from "./dicom-decode.js"
+import {
   ArtifactRefSchema,
   AssetRefSchema,
   GeometryProbeRequestSchema,
@@ -12,6 +21,7 @@ import {
   VolumeArrayDescriptorSchema,
 } from "./spatial.js"
 
+export * from "./dicom-decode.js"
 export * from "./paths.js"
 export * from "./spatial.js"
 
@@ -174,6 +184,13 @@ export interface ContractJsonSchemas {
     VolumeArrayDescriptor: Record<string, unknown>
     GeometryProbeRequest: Record<string, unknown>
     GeometryProbeResponse: Record<string, unknown>
+    DicomDecodePairRequest: Record<string, unknown>
+    DicomPairingProbeResult: Record<string, unknown>
+    CtDecodedSummary: Record<string, unknown>
+    SegmentDecodedSummary: Record<string, unknown>
+    SegmentOverlapEntry: Record<string, unknown>
+    HuSample: Record<string, unknown>
+    SourceFrameMapping: Record<string, unknown>
   }
 }
 
@@ -218,6 +235,28 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       GeometryProbeResponse: z.toJSONSchema(
         GeometryProbeResponseSchema,
       ) as Record<string, unknown>,
+      DicomDecodePairRequest: z.toJSONSchema(
+        DicomDecodePairRequestSchema,
+      ) as Record<string, unknown>,
+      DicomPairingProbeResult: z.toJSONSchema(
+        DicomPairingProbeResultSchema,
+      ) as Record<string, unknown>,
+      CtDecodedSummary: z.toJSONSchema(CtDecodedSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentDecodedSummary: z.toJSONSchema(
+        SegmentDecodedSummarySchema,
+      ) as Record<string, unknown>,
+      SegmentOverlapEntry: z.toJSONSchema(SegmentOverlapEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      HuSample: z.toJSONSchema(HuSampleSchema) as Record<string, unknown>,
+      SourceFrameMapping: z.toJSONSchema(SourceFrameMappingSchema) as Record<
+        string,
+        unknown
+      >,
     },
   }
 }
