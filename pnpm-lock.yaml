@@ -145,6 +145,9 @@ importers:
       '@medical-spatial/imaging':
         specifier: workspace:*
         version: link:../../packages/imaging
+      '@medical-spatial/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
       '@medical-spatial/spatial':
         specifier: workspace:*
         version: link:../../packages/spatial

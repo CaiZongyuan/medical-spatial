@@ -13,6 +13,7 @@
   "dependencies": {
     "@medical-spatial/contracts": "workspace:*",
     "@medical-spatial/imaging": "workspace:*",
+    "@medical-spatial/sdk": "workspace:*",
     "@medical-spatial/spatial": "workspace:*"
   },
   "devDependencies": {

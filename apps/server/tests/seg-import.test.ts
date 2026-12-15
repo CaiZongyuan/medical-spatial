@@ -898,15 +898,17 @@ describe("MS-13 E2E: multi-frame BINARY SEG import, D05 local decode, mismatch r
 
       // Persist clean evidence summary (zero host paths) in gitignored .scratch/ms-13/
       mkdirSync(tcia.scratchOutDir, { recursive: true })
+      expect(inspectedAfter.sourceSeg).not.toBeNull()
+      const sourceSegAfter = inspectedAfter.sourceSeg!
       const summary = {
         targetVolume: ctRes.volume,
         segmentationDirImport: segRef,
         segmentationUploadImport: uploadSegRes.segmentation,
         approvedHead: inspectedAfter.approvedHead,
-        sourceSegSopInstanceUid: inspectedAfter.sourceSeg.sopInstanceUid,
-        sourceSegSeriesInstanceUid: inspectedAfter.sourceSeg.seriesInstanceUid,
-        sourceSegSha256: inspectedAfter.sourceSeg.sourceSha256,
-        rawSegAssetId: inspectedAfter.sourceSeg.rawAsset.assetId,
+        sourceSegSopInstanceUid: sourceSegAfter.sopInstanceUid,
+        sourceSegSeriesInstanceUid: sourceSegAfter.seriesInstanceUid,
+        sourceSegSha256: sourceSegAfter.sourceSha256,
+        rawSegAssetId: sourceSegAfter.rawAsset.assetId,
         contentDigestSha256: inspectedAfter.contentDigestSha256,
         segmentationLogicalDigestSha256:
           inspectedAfter.segmentationLogicalDigestSha256,

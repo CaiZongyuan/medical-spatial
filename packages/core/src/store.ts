@@ -4664,6 +4664,14 @@ export class WorkspaceStore {
           )
         }
 
+        if (input.faults?.failAfterStage) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            "Injected failure after staging prior to atomic asset promotion.",
+            { retryable: true, details: { stage: "after-stage" } },
+          )
+        }
+
         const targetAssetPath = assetDiskPath(this.paths.rootDir, actualSha256)
         const targetParentDir = resolveContainedPath(
           this.paths.rootDir,
@@ -4739,6 +4747,14 @@ export class WorkspaceStore {
           mediaType,
           role,
         })
+      }
+
+      if (input.faults?.failAfterRename) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Injected failure after atomic asset rename prior to SQLite commit.",
+          { retryable: true, details: { stage: "after-rename" } },
+        )
       }
     } catch (err) {
       tryRemoveDir(stageDir)

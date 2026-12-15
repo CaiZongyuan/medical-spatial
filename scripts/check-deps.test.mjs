@@ -53,6 +53,7 @@ test("passes on the real Medical Spatial workspace", () => {
     [
       "@medical-spatial/contracts",
       "@medical-spatial/imaging",
+      "@medical-spatial/sdk",
       "@medical-spatial/spatial",
     ],
   )

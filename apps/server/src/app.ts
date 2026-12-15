@@ -577,6 +577,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "Last-Event-ID",
         "Range",
         "X-MS-Protocol-Version",
+        "X-MS-Client-Protocol",
         "X-MS-Schema-Version",
         "X-MS-File-Name",
         "X-MS-Workspace-Id",
@@ -588,6 +589,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "X-MS-Protocol-Version",
         "Accept-Ranges",
         "Content-Range",
+        "ETag",
       ],
     }),
   )
