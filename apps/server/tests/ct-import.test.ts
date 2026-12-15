@@ -987,4 +987,137 @@ describe("MS-12 End-to-End CT DICOM Import, Streaming Upload Staging, Range Slic
     // Store integrity verification passes with 0 errors
     expect(mounted.store.verifyWorkspace().ok).toBe(true)
   }, 90_000)
+
+  it("enforces upload quotas under concurrent HTTP uploads, rejects Windows ADS/reserved/dot filenames with 400 and zero disk files, and returns 403 for unauthorized workspaceId without leaking mount status", async () => {
+    const wsDir = makeTempDir("ms12-http-sec-")
+    const svc = (await ensureWorkspaceService({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms12-sec",
+      hostName: "ms12-sec-test",
+      port: 0,
+      persistentWorker: false,
+      uploadLimits: {
+        maxBytes: 1000,
+        maxFileBytes: 800,
+        maxFiles: 2,
+      },
+      initialCredentials: [
+        {
+          token: "ms12_sec_actor_token",
+          principal: {
+            actorId: "sec-actor",
+            principalKind: "cli",
+            allowedWorkspaces: ["ws-ms12-sec"],
+            allowedProjects: ["ws-ms12-sec:proj-sec"],
+            permissions: [
+              SERVICE_PERMISSIONS.WORKSPACE_READ,
+              SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+              SERVICE_PERMISSIONS.ARTIFACT_READ,
+              SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+            ],
+          },
+        },
+      ],
+    })) as OwnedWorkspaceService
+    runningServices.push(svc)
+
+    const mounted = svc.workspaceRegistry.getMountedWorkspace("ws-ms12-sec")
+    mounted.store.createProject({ projectId: "proj-sec", name: "Sec Project" })
+
+    const sdk = createClient({
+      baseUrl: svc.baseUrl,
+      token: "ms12_sec_actor_token",
+      workspaceId: "ws-ms12-sec",
+    })
+
+    // 1. Unsafe filenames over HTTP (foo:bar.dcm, C:evil.dcm, .hidden.dcm) -> HTTP 400 INVALID_ARGUMENT, zero files on disk
+    const nameSess = await sdk.uploads.createSession({
+      projectId: "proj-sec",
+      ttlSeconds: 300,
+    })
+    for (const unsafeName of ["foo:bar.dcm", "C:evil.dcm", ".hidden.dcm"]) {
+      await expect(
+        sdk.uploads.uploadFile(nameSess.uploadSessionId, {
+          fileName: unsafeName,
+          data: new Uint8Array([1, 2, 3, 4]),
+        }),
+      ).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        httpStatus: 400,
+        details: { reason: "INVALID_FILE_NAME" },
+      })
+    }
+    const nameFilesDir = join(
+      mounted.store.paths.rootDir,
+      "staging",
+      "uploads",
+      nameSess.uploadSessionId,
+      "files",
+    )
+    expect(readdirSync(nameFilesDir)).toEqual([])
+
+    // 2. Concurrent HTTP uploads race: 3 x 600 B into maxBytes=1000, maxFiles=2
+    const raceSess = await sdk.uploads.createSession({
+      projectId: "proj-sec",
+      ttlSeconds: 300,
+    })
+    const payload600 = new Uint8Array(600).fill(0x5a)
+    const results = await Promise.allSettled([
+      sdk.uploads.uploadFile(raceSess.uploadSessionId, {
+        fileName: "slice_1.dcm",
+        data: payload600,
+      }),
+      sdk.uploads.uploadFile(raceSess.uploadSessionId, {
+        fileName: "slice_2.dcm",
+        data: payload600,
+      }),
+      sdk.uploads.uploadFile(raceSess.uploadSessionId, {
+        fileName: "slice_3.dcm",
+        data: payload600,
+      }),
+    ])
+    const succeeded = results.filter((r) => r.status === "fulfilled")
+    const failed = results.filter((r) => r.status === "rejected")
+    expect(succeeded.length).toBe(1)
+    expect(failed.length).toBe(2)
+    for (const f of failed) {
+      expect(f.reason).toBeInstanceOf(MedicalSpatialApiError)
+      expect((f.reason as MedicalSpatialApiError).code).toBe("LIMIT_EXCEEDED")
+      expect((f.reason as MedicalSpatialApiError).httpStatus).toBe(422)
+    }
+
+    const inspected = await sdk.uploads.getSession(raceSess.uploadSessionId)
+    expect(inspected.fileCount).toBe(1)
+    expect(inspected.totalBytes).toBe(600)
+    const raceFilesDir = join(
+      mounted.store.paths.rootDir,
+      "staging",
+      "uploads",
+      raceSess.uploadSessionId,
+      "files",
+    )
+    expect(readdirSync(raceFilesDir)).toEqual(
+      inspected.files.map((f) => f.fileName),
+    )
+
+    // 3. Unauthorized workspaceId query param returns 403 PERMISSION_DENIED without leaking whether workspace is mounted
+    await expect(
+      sdk.uploads.getSession(raceSess.uploadSessionId, {
+        workspaceId: "ws-secret-unmounted",
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      httpStatus: 403,
+    })
+    await expect(
+      sdk.uploads.uploadFile(raceSess.uploadSessionId, {
+        fileName: "ok.dcm",
+        data: new Uint8Array([1, 2, 3, 4]),
+        workspaceId: "ws-secret-unmounted",
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      httpStatus: 403,
+    })
+  }, 30_000)
 })

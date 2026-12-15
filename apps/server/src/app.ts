@@ -1107,6 +1107,23 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     workspaceId?: string
     projectId?: string
   }) => {
+    if (
+      params.workspaceId &&
+      !isWorkspaceAllowed(params.principal, params.workspaceId)
+    ) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${params.principal.actorId}" is not authorized for workspace "${params.workspaceId}".`,
+        {
+          details: {
+            workspaceId: params.workspaceId,
+            uploadSessionId: params.uploadSessionId,
+          },
+        },
+      )
+    }
+
     const candidateWorkspaceIds = params.workspaceId
       ? [params.workspaceId]
       : workspaceRegistry.listWorkspaceIds()

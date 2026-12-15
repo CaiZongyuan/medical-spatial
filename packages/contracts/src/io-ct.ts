@@ -17,20 +17,23 @@ import {
 import { SafeIdSchema } from "./store.js"
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+const WINDOWS_RESERVED_FILE_CHARS_RE = /[<>:"|?*]/
 
 export function isSafeUploadFileName(value: string): boolean {
   if (!value || value.length > 255) return false
-  if (value === "." || value === "..") return false
+  if (value.trim() !== value) return false
+  if (value.startsWith(".") || value.endsWith(".")) return false
   if (
     value.includes("/") ||
     value.includes("\\") ||
     value.includes("..") ||
     CONTROL_CHAR_RE.test(value) ||
+    WINDOWS_RESERVED_FILE_CHARS_RE.test(value) ||
     containsLocalFilesystemPath(value)
   ) {
     return false
   }
-  return value.trim() === value
+  return true
 }
 
 export const SafeUploadFileNameSchema = z

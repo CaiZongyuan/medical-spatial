@@ -38,6 +38,9 @@ export const DEFAULT_UPLOAD_MAX_FILES = 2048
 const STREAM_HASH_CHUNK_BYTES = 1024 * 1024
 const MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i
 
+// Tracks currently streaming in-flight bytes per upload session so concurrent over-quota streams fail fast.
+const inFlightUploadBytesBySession = new Map<string, number>()
+
 export interface UploadQuotaConfig {
   readonly defaultTtlSeconds?: number
   readonly maxBytes?: number
@@ -434,6 +437,9 @@ export async function stageUploadFileFromStream(
 
   const baseBytesWithoutReplaced =
     session.totalBytes - (existingFile?.byteLength ?? 0)
+  const sessionFlightKey = `${store.paths.rootDir}\0${safeSessionId}`
+  const currentInFlightAtStart =
+    inFlightUploadBytesBySession.get(sessionFlightKey) ?? 0
 
   if (
     input.expectedContentLength !== undefined &&
@@ -459,7 +465,12 @@ export async function stageUploadFileFromStream(
         },
       )
     }
-    if (baseBytesWithoutReplaced + input.expectedContentLength > session.maxBytes) {
+    if (
+      baseBytesWithoutReplaced +
+        currentInFlightAtStart +
+        input.expectedContentLength >
+      session.maxBytes
+    ) {
       throw new CoreStoreError(
         "LIMIT_EXCEEDED",
         `Upload session exceeds total byte quota of ${session.maxBytes} bytes.`,
@@ -504,8 +515,24 @@ export async function stageUploadFileFromStream(
 
   const hash = createHash("sha256")
   let byteLength = 0
+  let reservedInFlightBytes = 0
   let fd: number | null = null
   const reader = input.stream.getReader()
+
+  const releaseInFlightBytes = (): void => {
+    if (reservedInFlightBytes <= 0) return
+    const next =
+      (inFlightUploadBytesBySession.get(sessionFlightKey) ?? 0) -
+      reservedInFlightBytes
+    reservedInFlightBytes = 0
+    if (next <= 0) {
+      inFlightUploadBytesBySession.delete(sessionFlightKey)
+    } else {
+      inFlightUploadBytesBySession.set(sessionFlightKey, next)
+    }
+  }
+
+  let committedStageData: UploadFileStageData
 
   try {
     fd = openSync(tmpFilePath, "wx")
@@ -534,8 +561,8 @@ export async function stageUploadFileFromStream(
         )
       }
 
-      byteLength += chunk.byteLength
-      if (byteLength > session.maxFileBytes) {
+      const nextFileBytes = byteLength + chunk.byteLength
+      if (nextFileBytes > session.maxFileBytes) {
         throw new CoreStoreError(
           "LIMIT_EXCEEDED",
           `Uploaded file exceeds per-file limit of ${session.maxFileBytes} bytes.`,
@@ -547,7 +574,10 @@ export async function stageUploadFileFromStream(
           },
         )
       }
-      if (baseBytesWithoutReplaced + byteLength > session.maxBytes) {
+      const projectedInFlight =
+        (inFlightUploadBytesBySession.get(sessionFlightKey) ?? 0) +
+        chunk.byteLength
+      if (baseBytesWithoutReplaced + projectedInFlight > session.maxBytes) {
         throw new CoreStoreError(
           "LIMIT_EXCEEDED",
           `Upload session exceeds total byte quota of ${session.maxBytes} bytes.`,
@@ -559,6 +589,9 @@ export async function stageUploadFileFromStream(
           },
         )
       }
+      inFlightUploadBytesBySession.set(sessionFlightKey, projectedInFlight)
+      reservedInFlightBytes += chunk.byteLength
+      byteLength = nextFileBytes
 
       hash.update(chunk)
       let offset = 0
@@ -601,8 +634,113 @@ export async function stageUploadFileFromStream(
     fsyncSync(fd)
     closeSync(fd)
     fd = null
+
+    // Synchronous post-stream commit section (ZERO awaits until after session.json update):
+    // Re-read authoritative latestSession and enforce existence, expiry, maxFiles, and maxBytes
+    // BEFORE renaming tmpFilePath into files/ or mutating session.json.
+    const latestSession = readUploadSessionRecord(
+      store.paths.rootDir,
+      safeSessionId,
+    )
+    if (!latestSession) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Upload session "${safeSessionId}" no longer exists.`,
+        {
+          details: {
+            uploadSessionId: safeSessionId,
+            reason: "UPLOAD_SESSION_NOT_FOUND",
+          },
+        },
+      )
+    }
+
+    const commitNowMs = input.nowMs ? input.nowMs() : Date.now()
+    if (isUploadSessionExpired(latestSession, commitNowMs)) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Upload session "${safeSessionId}" has expired.`,
+        {
+          details: {
+            reason: "UPLOAD_EXPIRED",
+            uploadSessionId: safeSessionId,
+            expiresAt: latestSession.expiresAt,
+          },
+          suggestions: ["Create a new upload session via POST /v1/uploads."],
+        },
+      )
+    }
+
+    const sha256 = hash.digest("hex")
+    const uploadedAt = new Date(commitNowMs).toISOString()
+    const stagedFile: UploadStagedFile = UploadStagedFileSchema.parse({
+      fileName,
+      sha256,
+      byteLength,
+      mediaType,
+      uploadedAt,
+    })
+
+    const updatedFiles = [
+      ...latestSession.files.filter((f) => f.fileName !== fileName),
+      stagedFile,
+    ].sort((a, b) => a.fileName.localeCompare(b.fileName))
+
+    if (updatedFiles.length > latestSession.maxFiles) {
+      throw new CoreStoreError(
+        "LIMIT_EXCEEDED",
+        `Upload session exceeds maximum file limit of ${latestSession.maxFiles}.`,
+        {
+          details: {
+            reason: "UPLOAD_FILE_LIMIT_EXCEEDED",
+            maxFiles: latestSession.maxFiles,
+            currentFileCount: latestSession.fileCount,
+          },
+        },
+      )
+    }
+
+    const totalBytes = updatedFiles.reduce((acc, f) => acc + f.byteLength, 0)
+    if (totalBytes > latestSession.maxBytes) {
+      throw new CoreStoreError(
+        "LIMIT_EXCEEDED",
+        `Upload session exceeds total byte quota of ${latestSession.maxBytes} bytes.`,
+        {
+          details: {
+            reason: "UPLOAD_QUOTA_EXCEEDED",
+            maxBytes: latestSession.maxBytes,
+            currentTotalBytes: latestSession.totalBytes,
+          },
+        },
+      )
+    }
+
+    const updatedSession = UploadSessionSchema.parse({
+      ...latestSession,
+      totalBytes,
+      fileCount: updatedFiles.length,
+      files: updatedFiles,
+    })
+
     renameSync(tmpFilePath, targetFilePath)
+    writeJsonAtomically(
+      uploadSessionMetaPath(store.paths.rootDir, safeSessionId),
+      updatedSession,
+    )
+    releaseInFlightBytes()
+
+    committedStageData = UploadFileStageDataSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      uploadSessionId: safeSessionId,
+      workspaceId: updatedSession.workspaceId,
+      projectId: updatedSession.projectId,
+      file: stagedFile,
+      totalBytes: updatedSession.totalBytes,
+      fileCount: updatedSession.fileCount,
+      expiresAt: updatedSession.expiresAt,
+    })
   } catch (err) {
+    releaseInFlightBytes()
     if (fd !== null) {
       try {
         closeSync(fd)
@@ -642,49 +780,11 @@ export async function stageUploadFileFromStream(
       { retryable: true, cause: err },
     )
   } finally {
+    releaseInFlightBytes()
     reader.releaseLock()
   }
 
-  const sha256 = hash.digest("hex")
-  const uploadedAt = new Date(nowMs).toISOString()
-  const stagedFile: UploadStagedFile = UploadStagedFileSchema.parse({
-    fileName,
-    sha256,
-    byteLength,
-    mediaType,
-    uploadedAt,
-  })
-
-  // Re-read latest session metadata right before atomic update so sequential/near-concurrent uploads stay consistent
-  const latestSession =
-    readUploadSessionRecord(store.paths.rootDir, safeSessionId) ?? session
-  const updatedFiles = [
-    ...latestSession.files.filter((f) => f.fileName !== fileName),
-    stagedFile,
-  ].sort((a, b) => a.fileName.localeCompare(b.fileName))
-  const totalBytes = updatedFiles.reduce((acc, f) => acc + f.byteLength, 0)
-
-  const updatedSession = UploadSessionSchema.parse({
-    ...latestSession,
-    totalBytes,
-    fileCount: updatedFiles.length,
-    files: updatedFiles,
-  })
-  writeJsonAtomically(
-    uploadSessionMetaPath(store.paths.rootDir, safeSessionId),
-    updatedSession,
-  )
-
-  return UploadFileStageDataSchema.parse({
-    schemaVersion: SCHEMA_VERSION,
-    uploadSessionId: safeSessionId,
-    workspaceId: updatedSession.workspaceId,
-    projectId: updatedSession.projectId,
-    file: stagedFile,
-    totalBytes: updatedSession.totalBytes,
-    fileCount: updatedSession.fileCount,
-    expiresAt: updatedSession.expiresAt,
-  })
+  return committedStageData
 }
 
 export function validateUploadSessionForImport(

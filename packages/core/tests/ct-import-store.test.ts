@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -11,6 +11,7 @@ import {
   readUploadSessionRecord,
   resolveAuthorizedImportDirectory,
   stageUploadFileFromStream,
+  uploadSessionFilesDir,
   validateUploadSessionForImport,
 } from "../src/index.js"
 
@@ -390,6 +391,192 @@ describe("MS-12 Core upload staging, allowedImportRoots, Range reads, and atomic
       "actor-1",
     )
     expect(store.verifyWorkspace().ok).toBe(true)
+    store.close()
+  })
+
+  it("enforces maxBytes, maxFiles, and expiry under concurrent uploads and rejects Windows ADS/reserved/dot filenames with zero disk artifacts", async () => {
+    const wsDir = makeTempDir("ms12-core-conc-")
+    let fakeNowMs = Date.parse("2026-12-15T15:00:00.000Z")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms12-conc",
+      now: () => new Date(fakeNowMs).toISOString(),
+    })
+    store.createProject({ projectId: "proj-conc", name: "Concurrency Test" })
+
+    // 1. Unsafe filenames (NTFS ADS colon, drive-relative, hidden dotfile, trailing dot, reserved chars)
+    const nameSession = createUploadSession(store, {
+      projectId: "proj-conc",
+      actorId: "actor-1",
+      ttlSeconds: 300,
+      nowMs: () => fakeNowMs,
+    })
+    const badNames = [
+      "foo:bar.dcm",
+      "C:evil.dcm",
+      ".hidden.dcm",
+      "trailing.",
+      "bad*name.dcm",
+      "bad?name.dcm",
+      'bad"name.dcm',
+      "bad<name>.dcm",
+      "bad|name.dcm",
+      " leading.dcm",
+      "trailing.dcm ",
+    ]
+    for (const badName of badNames) {
+      await expect(
+        stageUploadFileFromStream(store, {
+          uploadSessionId: nameSession.uploadSessionId,
+          fileName: badName,
+          stream: bytesToStream(new Uint8Array([1, 2, 3, 4])),
+          nowMs: () => fakeNowMs,
+        }),
+      ).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        details: { reason: "INVALID_FILE_NAME" },
+      })
+    }
+    expect(
+      readdirSync(
+        uploadSessionFilesDir(store.paths.rootDir, nameSession.uploadSessionId),
+      ),
+    ).toEqual([])
+
+    // 2. Concurrent maxBytes race: 3 x 600 B uploads into maxBytes=1000, maxFiles=2
+    const byteSession = createUploadSession(store, {
+      projectId: "proj-conc",
+      actorId: "actor-1",
+      ttlSeconds: 300,
+      limits: { maxBytes: 1000, maxFileBytes: 800, maxFiles: 2 },
+      nowMs: () => fakeNowMs,
+    })
+    const buf600 = new Uint8Array(600).fill(0x41)
+    const byteResults = await Promise.allSettled([
+      stageUploadFileFromStream(store, {
+        uploadSessionId: byteSession.uploadSessionId,
+        fileName: "a.dcm",
+        stream: bytesToStream(buf600, 120),
+        nowMs: () => fakeNowMs,
+      }),
+      stageUploadFileFromStream(store, {
+        uploadSessionId: byteSession.uploadSessionId,
+        fileName: "b.dcm",
+        stream: bytesToStream(buf600, 120),
+        nowMs: () => fakeNowMs,
+      }),
+      stageUploadFileFromStream(store, {
+        uploadSessionId: byteSession.uploadSessionId,
+        fileName: "c.dcm",
+        stream: bytesToStream(buf600, 120),
+        nowMs: () => fakeNowMs,
+      }),
+    ])
+    const byteFulfilled = byteResults.filter((r) => r.status === "fulfilled")
+    const byteRejected = byteResults.filter((r) => r.status === "rejected")
+    expect(byteFulfilled.length).toBe(1)
+    expect(byteRejected.length).toBe(2)
+    for (const rej of byteRejected) {
+      expect(rej.reason).toMatchObject({ code: "LIMIT_EXCEEDED" })
+    }
+    const byteSessionAfter = readUploadSessionRecord(
+      store.paths.rootDir,
+      byteSession.uploadSessionId,
+    )!
+    expect(byteSessionAfter.fileCount).toBe(1)
+    expect(byteSessionAfter.totalBytes).toBe(600)
+    const byteDiskFiles = readdirSync(
+      uploadSessionFilesDir(store.paths.rootDir, byteSession.uploadSessionId),
+    )
+    expect(byteDiskFiles).toEqual(byteSessionAfter.files.map((f) => f.fileName))
+
+    // 3. Concurrent maxFiles race: 3 x 100 B uploads into maxBytes=1000, maxFiles=2
+    const countSession = createUploadSession(store, {
+      projectId: "proj-conc",
+      actorId: "actor-1",
+      ttlSeconds: 300,
+      limits: { maxBytes: 1000, maxFileBytes: 500, maxFiles: 2 },
+      nowMs: () => fakeNowMs,
+    })
+    const buf100 = new Uint8Array(100).fill(0x42)
+    const countResults = await Promise.allSettled([
+      stageUploadFileFromStream(store, {
+        uploadSessionId: countSession.uploadSessionId,
+        fileName: "f1.dcm",
+        stream: bytesToStream(buf100, 25),
+        nowMs: () => fakeNowMs,
+      }),
+      stageUploadFileFromStream(store, {
+        uploadSessionId: countSession.uploadSessionId,
+        fileName: "f2.dcm",
+        stream: bytesToStream(buf100, 25),
+        nowMs: () => fakeNowMs,
+      }),
+      stageUploadFileFromStream(store, {
+        uploadSessionId: countSession.uploadSessionId,
+        fileName: "f3.dcm",
+        stream: bytesToStream(buf100, 25),
+        nowMs: () => fakeNowMs,
+      }),
+    ])
+    const countFulfilled = countResults.filter((r) => r.status === "fulfilled")
+    const countRejected = countResults.filter((r) => r.status === "rejected")
+    expect(countFulfilled.length).toBe(2)
+    expect(countRejected.length).toBe(1)
+    expect(countRejected[0].reason).toMatchObject({
+      code: "LIMIT_EXCEEDED",
+      details: { reason: "UPLOAD_FILE_LIMIT_EXCEEDED" },
+    })
+    const countSessionAfter = readUploadSessionRecord(
+      store.paths.rootDir,
+      countSession.uploadSessionId,
+    )!
+    expect(countSessionAfter.fileCount).toBe(2)
+    expect(countSessionAfter.totalBytes).toBe(200)
+    const countDiskFiles = readdirSync(
+      uploadSessionFilesDir(store.paths.rootDir, countSession.uploadSessionId),
+    ).sort()
+    expect(countDiskFiles).toEqual(
+      countSessionAfter.files.map((f) => f.fileName).sort(),
+    )
+
+    // 4. Mid-stream expiry check: session expires while stream is still delivering chunks
+    const expSession = createUploadSession(store, {
+      projectId: "proj-conc",
+      actorId: "actor-1",
+      ttlSeconds: 10,
+      nowMs: () => fakeNowMs,
+    })
+    let chunkIdx = 0
+    const expiringStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunkIdx === 0) {
+          chunkIdx += 1
+          controller.enqueue(new Uint8Array([1, 2, 3, 4]))
+          // Advance clock past TTL before stream finishes
+          fakeNowMs += 15_000
+          return
+        }
+        controller.close()
+      },
+    })
+    await expect(
+      stageUploadFileFromStream(store, {
+        uploadSessionId: expSession.uploadSessionId,
+        fileName: "expiring.dcm",
+        stream: expiringStream,
+        nowMs: () => fakeNowMs,
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      details: { reason: "UPLOAD_EXPIRED" },
+    })
+    expect(
+      readdirSync(
+        uploadSessionFilesDir(store.paths.rootDir, expSession.uploadSessionId),
+      ),
+    ).toEqual([])
+
     store.close()
   })
 })
