@@ -899,6 +899,60 @@ def handle_message(
                 False,
             )
 
+        if operation in ("annotation.applyContour", "segmentation.applyPatch"):
+            from .annotation import AnnotationError
+            from .segment_ops import (
+                run_annotation_apply_contour_operation,
+                run_segmentation_apply_patch_operation,
+            )
+
+            try:
+                if operation == "annotation.applyContour":
+                    result = run_annotation_apply_contour_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+                else:
+                    result = run_segmentation_apply_patch_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+            except AnnotationError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": f"Spatial worker failed while executing {operation}.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
         if operation in ("image.slice", "image.crop", "image.sample", "segmentation.overlay"):
             from .observation import (
                 ObservationError,
@@ -960,6 +1014,126 @@ def handle_message(
                     "id": msg_id,
                     "ok": True,
                     "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
+        if operation == "spatial.volume":
+            from .spatial_compute import (
+                SpatialComputeError,
+                run_spatial_volume_operation,
+            )
+
+            def _emit_volume_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_spatial_volume_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_volume_progress,
+                    emit_stderr=emit_stderr,
+                )
+            except SpatialComputeError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.volume.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.volume",
+                    "result": result,
+                },
+                False,
+            )
+
+        if operation == "spatial.reconstruct":
+            from .surface import SurfaceReconstructionError
+            from .surface_reconstruct import run_spatial_reconstruct_operation
+
+            def _emit_reconstruct_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_spatial_reconstruct_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_reconstruct_progress,
+                    emit_stderr=emit_stderr,
+                )
+            except SurfaceReconstructionError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.reconstruct.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.reconstruct",
                     "result": result,
                 },
                 False,

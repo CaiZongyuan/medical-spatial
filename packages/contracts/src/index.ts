@@ -26,11 +26,23 @@ import {
   StorageBenchmarkReportSchema,
 } from "./mask-checkpoint.js"
 import {
+  MeshBoundsLPSTupleSchema,
+  MeshParametersSchema,
+  MeshPayloadSchema,
+  MeshRoleSchema,
+  SpatialInspectMeshInputSchema,
+  SpatialInspectMeshOutputSchema,
+  SpatialReconstructInputSchema,
+  SpatialReconstructOutputSchema,
   SurfaceBoundsLPSSchema,
   SurfaceCropGeometrySchema,
   SurfaceMeshFilesSchema,
   SurfaceReconstructionRequestSchema,
   SurfaceReconstructionResultSchema,
+  WorkerSpatialReconstructDataSchema,
+  WorkerSpatialReconstructPayloadSchema,
+  WorkerSpatialReconstructRequestSchema,
+  WorkerSpatialReconstructResponseSchema,
 } from "./surface.js"
 import {
   ArtifactRecordSchema,
@@ -215,6 +227,39 @@ import {
   WorkerHistoryDiffRequestSchema,
   WorkerHistoryDiffResponseSchema,
 } from "./history.js"
+import {
+  ApplyContourInputSchema,
+  ApplyContourOutputSchema,
+  ApplyPatchInputSchema,
+  ApplyPatchOutputSchema,
+  DisplayLayerStateSchema,
+  LocalBinaryPatchSpecSchema,
+  ObjectFailureDiagnosticSchema,
+  PartitionPolicySchema,
+  SegmentPatchEntrySchema,
+  UpdateSegmentSemanticsInputSchema,
+  UpdateSegmentSemanticsOutputSchema,
+  VectorContourAnnotationPayloadSchema,
+  WorkerAnnotationApplyContourDataSchema,
+  WorkerAnnotationApplyContourPayloadSchema,
+  WorkerAnnotationApplyContourRequestSchema,
+  WorkerAnnotationApplyContourResponseSchema,
+  WorkerSegmentationApplyPatchDataSchema,
+  WorkerSegmentationApplyPatchPayloadSchema,
+  WorkerSegmentationApplyPatchRequestSchema,
+  WorkerSegmentationApplyPatchResponseSchema,
+} from "./segment-ops.js"
+import {
+  MeasurementPayloadSchema,
+  SpatialVolumeInputSchema,
+  SpatialVolumeOutputSchema,
+  SpatialVolumeSegmentResultSchema,
+  WorkerSpatialVolumeDataSchema,
+  WorkerSpatialVolumePayloadSchema,
+  WorkerSpatialVolumeRequestSchema,
+  WorkerSpatialVolumeResponseSchema,
+  WorkerSpatialVolumeSegmentInputSchema,
+} from "./spatial-compute.js"
 
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
@@ -227,7 +272,9 @@ export * from "./obs.js"
 export * from "./operations.js"
 export * from "./paths.js"
 export * from "./projects.js"
+export * from "./segment-ops.js"
 export * from "./service.js"
+export * from "./spatial-compute.js"
 export * from "./spatial.js"
 export * from "./store.js"
 export * from "./surface.js"
@@ -570,6 +617,47 @@ export interface ContractJsonSchemas {
     WorkerHistoryDiffResponse: Record<string, unknown>
     WorkerHistoryCompactRequest: Record<string, unknown>
     WorkerHistoryCompactResponse: Record<string, unknown>
+    PartitionPolicy: Record<string, unknown>
+    DisplayLayerState: Record<string, unknown>
+    ObjectFailureDiagnostic: Record<string, unknown>
+    SegmentPatchEntry: Record<string, unknown>
+    VectorContourAnnotationPayload: Record<string, unknown>
+    ApplyContourInput: Record<string, unknown>
+    ApplyContourOutput: Record<string, unknown>
+    LocalBinaryPatchSpec: Record<string, unknown>
+    ApplyPatchInput: Record<string, unknown>
+    ApplyPatchOutput: Record<string, unknown>
+    UpdateSegmentSemanticsInput: Record<string, unknown>
+    UpdateSegmentSemanticsOutput: Record<string, unknown>
+    WorkerAnnotationApplyContourPayload: Record<string, unknown>
+    WorkerAnnotationApplyContourData: Record<string, unknown>
+    WorkerAnnotationApplyContourRequest: Record<string, unknown>
+    WorkerAnnotationApplyContourResponse: Record<string, unknown>
+    WorkerSegmentationApplyPatchPayload: Record<string, unknown>
+    WorkerSegmentationApplyPatchData: Record<string, unknown>
+    WorkerSegmentationApplyPatchRequest: Record<string, unknown>
+    WorkerSegmentationApplyPatchResponse: Record<string, unknown>
+    SpatialVolumeInput: Record<string, unknown>
+    SpatialVolumeSegmentResult: Record<string, unknown>
+    MeasurementPayload: Record<string, unknown>
+    SpatialVolumeOutput: Record<string, unknown>
+    WorkerSpatialVolumeSegmentInput: Record<string, unknown>
+    WorkerSpatialVolumePayload: Record<string, unknown>
+    WorkerSpatialVolumeData: Record<string, unknown>
+    WorkerSpatialVolumeRequest: Record<string, unknown>
+    WorkerSpatialVolumeResponse: Record<string, unknown>
+    MeshRole: Record<string, unknown>
+    MeshBoundsLPSTuple: Record<string, unknown>
+    MeshParameters: Record<string, unknown>
+    SpatialReconstructInput: Record<string, unknown>
+    MeshPayload: Record<string, unknown>
+    SpatialReconstructOutput: Record<string, unknown>
+    SpatialInspectMeshInput: Record<string, unknown>
+    SpatialInspectMeshOutput: Record<string, unknown>
+    WorkerSpatialReconstructPayload: Record<string, unknown>
+    WorkerSpatialReconstructData: Record<string, unknown>
+    WorkerSpatialReconstructRequest: Record<string, unknown>
+    WorkerSpatialReconstructResponse: Record<string, unknown>
   }
 }
 
@@ -1179,6 +1267,137 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerHistoryCompactResponse: z.toJSONSchema(
         WorkerHistoryCompactResponseSchema,
+      ) as Record<string, unknown>,
+      PartitionPolicy: z.toJSONSchema(PartitionPolicySchema) as Record<
+        string,
+        unknown
+      >,
+      DisplayLayerState: z.toJSONSchema(DisplayLayerStateSchema) as Record<
+        string,
+        unknown
+      >,
+      ObjectFailureDiagnostic: z.toJSONSchema(
+        ObjectFailureDiagnosticSchema,
+      ) as Record<string, unknown>,
+      SegmentPatchEntry: z.toJSONSchema(SegmentPatchEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      VectorContourAnnotationPayload: z.toJSONSchema(
+        VectorContourAnnotationPayloadSchema,
+      ) as Record<string, unknown>,
+      ApplyContourInput: z.toJSONSchema(ApplyContourInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ApplyContourOutput: z.toJSONSchema(ApplyContourOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      LocalBinaryPatchSpec: z.toJSONSchema(
+        LocalBinaryPatchSpecSchema,
+      ) as Record<string, unknown>,
+      ApplyPatchInput: z.toJSONSchema(ApplyPatchInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ApplyPatchOutput: z.toJSONSchema(ApplyPatchOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      UpdateSegmentSemanticsInput: z.toJSONSchema(
+        UpdateSegmentSemanticsInputSchema,
+      ) as Record<string, unknown>,
+      UpdateSegmentSemanticsOutput: z.toJSONSchema(
+        UpdateSegmentSemanticsOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyContourPayload: z.toJSONSchema(
+        WorkerAnnotationApplyContourPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyContourData: z.toJSONSchema(
+        WorkerAnnotationApplyContourDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyContourRequest: z.toJSONSchema(
+        WorkerAnnotationApplyContourRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyContourResponse: z.toJSONSchema(
+        WorkerAnnotationApplyContourResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationApplyPatchPayload: z.toJSONSchema(
+        WorkerSegmentationApplyPatchPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationApplyPatchData: z.toJSONSchema(
+        WorkerSegmentationApplyPatchDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationApplyPatchRequest: z.toJSONSchema(
+        WorkerSegmentationApplyPatchRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationApplyPatchResponse: z.toJSONSchema(
+        WorkerSegmentationApplyPatchResponseSchema,
+      ) as Record<string, unknown>,
+      SpatialVolumeInput: z.toJSONSchema(SpatialVolumeInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialVolumeSegmentResult: z.toJSONSchema(
+        SpatialVolumeSegmentResultSchema,
+      ) as Record<string, unknown>,
+      MeasurementPayload: z.toJSONSchema(MeasurementPayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialVolumeOutput: z.toJSONSchema(SpatialVolumeOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerSpatialVolumeSegmentInput: z.toJSONSchema(
+        WorkerSpatialVolumeSegmentInputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumePayload: z.toJSONSchema(
+        WorkerSpatialVolumePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumeData: z.toJSONSchema(
+        WorkerSpatialVolumeDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumeRequest: z.toJSONSchema(
+        WorkerSpatialVolumeRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialVolumeResponse: z.toJSONSchema(
+        WorkerSpatialVolumeResponseSchema,
+      ) as Record<string, unknown>,
+      MeshRole: z.toJSONSchema(MeshRoleSchema) as Record<string, unknown>,
+      MeshBoundsLPSTuple: z.toJSONSchema(MeshBoundsLPSTupleSchema) as Record<
+        string,
+        unknown
+      >,
+      MeshParameters: z.toJSONSchema(MeshParametersSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialReconstructInput: z.toJSONSchema(
+        SpatialReconstructInputSchema,
+      ) as Record<string, unknown>,
+      MeshPayload: z.toJSONSchema(MeshPayloadSchema) as Record<string, unknown>,
+      SpatialReconstructOutput: z.toJSONSchema(
+        SpatialReconstructOutputSchema,
+      ) as Record<string, unknown>,
+      SpatialInspectMeshInput: z.toJSONSchema(
+        SpatialInspectMeshInputSchema,
+      ) as Record<string, unknown>,
+      SpatialInspectMeshOutput: z.toJSONSchema(
+        SpatialInspectMeshOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructPayload: z.toJSONSchema(
+        WorkerSpatialReconstructPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructData: z.toJSONSchema(
+        WorkerSpatialReconstructDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructRequest: z.toJSONSchema(
+        WorkerSpatialReconstructRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialReconstructResponse: z.toJSONSchema(
+        WorkerSpatialReconstructResponseSchema,
       ) as Record<string, unknown>,
     },
   }

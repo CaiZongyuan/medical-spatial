@@ -131,26 +131,28 @@ export function computeCheckpointPatchBytesThreshold(
   )
 }
 
-export type HistoryApplyPatchWorkerRequest = Omit<
-  WorkerHistoryApplyPatchPayload,
-  "schemaVersion"
->
+type OmitSchemaVersion<T> = {
+  [K in keyof T as K extends "schemaVersion"
+    ? never
+    : string extends K
+      ? never
+      : K]: T[K]
+}
+
+export type HistoryApplyPatchWorkerRequest =
+  OmitSchemaVersion<WorkerHistoryApplyPatchPayload>
 export type HistoryApplyPatchWorkerResult =
   | { readonly ok: true; readonly result: WorkerHistoryApplyPatchData }
   | { readonly ok: false; readonly error: ApiError }
 
-export type HistoryDiffWorkerRequest = Omit<
-  WorkerHistoryDiffPayload,
-  "schemaVersion"
->
+export type HistoryDiffWorkerRequest =
+  OmitSchemaVersion<WorkerHistoryDiffPayload>
 export type HistoryDiffWorkerResult =
   | { readonly ok: true; readonly result: WorkerHistoryDiffData }
   | { readonly ok: false; readonly error: ApiError }
 
-export type HistoryCompactCheckpointWorkerRequest = Omit<
-  WorkerHistoryCompactPayload,
-  "schemaVersion"
->
+export type HistoryCompactCheckpointWorkerRequest =
+  OmitSchemaVersion<WorkerHistoryCompactPayload>
 export type HistoryCompactCheckpointWorkerResult =
   | { readonly ok: true; readonly result: WorkerHistoryCompactData }
   | { readonly ok: false; readonly error: ApiError }

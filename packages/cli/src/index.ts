@@ -9,6 +9,8 @@ import {
   type AnnotationPlane,
   AnnotationPlaneSchema,
   ArtifactKindSchema,
+  type ContourAction,
+  ContourActionSchema,
   type DraftStatus,
   DraftStatusSchema,
   type ErrorCode,
@@ -18,6 +20,9 @@ import {
   type ObservationPlane,
   type ObservationRotateDeg,
   type OperationDescriptor,
+  type PartitionPolicy,
+  type PatchEncoding,
+  PatchEncodingSchema,
   SCHEMA_VERSION,
   type StrokeOperation,
   StrokeOperationSchema,
@@ -57,9 +62,15 @@ Commands:
   draft undo                            Auditably undo the top edit step in an open draft into a new child revision
   draft redo                            Branch-safe redo of the last undone step in an open draft
   draft checkpoint                      Compact a draft's XOR patch chain into a verified D05 checkpoint
+  draft contour                         Apply a closed vector contour (fill/erase/scissors) with overlap or mutex policy
+  draft apply-patch                     Apply a local binary XOR patch (or invert a prior patch revision) with pre-value check
+  draft semantics                       Update segment label, description, partitionGroup, or display metadata preserving grid
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
+  spatial volume                        Compute physical volume(s) (mm^3, mL) for a pinned segmentation in background
+  spatial reconstruct                   Reconstruct a patient-LPS VTK Flying Edges 3D surface for a pinned segment
+  spatial inspect-mesh                  Inspect a pinned mesh@rev artifact and its live historical status
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -150,6 +161,8 @@ Run Options:
   --idempotency-key <key>               Idempotency key for write/derive operations
   --expected-latest-revision <n>        Expected latest artifact revision precondition
   --wait                                Wait for async job completion and print final job record
+  --no-wait                             Submit async spatial job and exit immediately with jobId (202)
+  --artifact-id <id>                    Optional explicit artifact ID for derived measurement artifact
 
 Events Options:
   --after-seq <n>                       Resume after event sequence number (or send Last-Event-ID)
@@ -759,6 +772,8 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--center-lps",
   "--point-lps",
   "--points",
+  "--polygon",
+  "--normal",
   "--voxel",
   "--scale",
 ])
@@ -855,7 +870,9 @@ export async function runMedicalCli(
         input: { type: "string" },
         "idempotency-key": { type: "string" },
         "expected-latest-revision": { type: "string" },
+        "artifact-id": { type: "string" },
         wait: { type: "boolean" },
+        "no-wait": { type: "boolean" },
         "verify-imports": { type: "boolean" },
         "after-seq": { type: "string" },
         "last-event-id": { type: "string" },
@@ -864,7 +881,6 @@ export async function runMedicalCli(
         from: { type: "string" },
         to: { type: "string" },
         target: { type: "string" },
-        "no-wait": { type: "boolean" },
         draft: { type: "string" },
         "draft-id": { type: "string" },
         artifact: { type: "string" },
@@ -875,6 +891,27 @@ export async function runMedicalCli(
         points: { type: "string" },
         "radius-mm": { type: "string" },
         "expected-frame-id": { type: "string" },
+        action: { type: "string" },
+        polygon: { type: "string" },
+        normal: { type: "string" },
+        mutex: { type: "string" },
+        "partition-group": { type: "string" },
+        "hidden-segments": { type: "string" },
+        bbox: { type: "string" },
+        "before-sha256": { type: "string" },
+        "payload-b64": { type: "string" },
+        "patch-asset": { type: "string" },
+        "inverse-of": { type: "string" },
+        label: { type: "string" },
+        description: { type: "string" },
+        "intensity-source": { type: "string" },
+        mesh: { type: "string" },
+        role: { type: "string" },
+        smooth: { type: "string" },
+        "pass-band": { type: "string" },
+        decimate: { type: "string" },
+        "no-vtp": { type: "boolean" },
+        "no-binary": { type: "boolean" },
       },
     })
 
@@ -2290,6 +2327,370 @@ export async function runMedicalCli(
       return 0
     }
 
+    if (cmd === "spatial") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+
+      if (sub === "volume") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical spatial volume".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const segmentFlags = [
+          ...(values.segment ?? []).map((s) => s.trim()).filter(Boolean),
+          ...(values.segments
+            ? values.segments
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : []),
+        ]
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-volume-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+        const name = values.name?.trim() || undefined
+        const measurementArtifactId = values["artifact-id"]?.trim() || undefined
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: segRef,
+          ...(segmentFlags.length > 0 ? { segmentIds: segmentFlags } : {}),
+          ...(name ? { name } : {}),
+          ...(measurementArtifactId ? { measurementArtifactId } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "spatial.volume",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+            expectedLatestRevision,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.volume job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 120_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  measurement?: { id: string; revision: number }
+                  segments?: Array<{
+                    segmentId: string
+                    label: string
+                    voxelCount: number
+                    volumeMm3: number
+                    volumeMl: number
+                  }>
+                }
+              | null
+            if (resObj?.measurement) {
+              io.stdout(
+                `Measurement: ${resObj.measurement.id}@${resObj.measurement.revision}\n`,
+              )
+            }
+            for (const seg of resObj?.segments ?? []) {
+              io.stdout(
+                `  - ${seg.segmentId} "${seg.label}": ${seg.voxelCount} voxels | ${seg.volumeMm3.toFixed(6)} mm^3 | ${seg.volumeMl.toFixed(6)} mL\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.volume job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.volume\n`)
+        }
+        return 0
+      }
+
+      if (sub === "reconstruct") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical spatial reconstruct".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const segmentFlags = (values.segment ?? []).map((s) => s.trim()).filter(Boolean)
+        if (segmentFlags.length !== 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Exactly one "--segment <segmentId>" flag is required for "medical spatial reconstruct".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segmentId = segmentFlags[0]
+        const rawRole = values.role?.trim()
+        if (rawRole !== undefined && rawRole !== "formal" && rawRole !== "preview") {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--role" must be "formal" or "preview".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const smoothingIterations =
+          values.smooth !== undefined
+            ? parseIntArg(values.smooth, "smooth")
+            : undefined
+        const smoothingPassBand =
+          values["pass-band"] !== undefined
+            ? Number(values["pass-band"].trim())
+            : undefined
+        if (
+          smoothingPassBand !== undefined &&
+          (!Number.isFinite(smoothingPassBand) ||
+            smoothingPassBand <= 0 ||
+            smoothingPassBand > 2)
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--pass-band" must be a finite number in (0, 2].',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const decimationTargetReduction =
+          values.decimate !== undefined
+            ? Number(values.decimate.trim())
+            : undefined
+        if (
+          decimationTargetReduction !== undefined &&
+          (!Number.isFinite(decimationTargetReduction) ||
+            decimationTargetReduction < 0 ||
+            decimationTargetReduction > 0.9)
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--decimate" must be a finite number in [0, 0.9].',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-reconstruct-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+        const name = values.name?.trim() || undefined
+        const meshArtifactId = values["artifact-id"]?.trim() || undefined
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: segRef,
+          segmentId,
+          ...(rawRole !== undefined ? { meshRole: rawRole } : {}),
+          ...(smoothingIterations !== undefined
+            ? { smoothingIterations }
+            : {}),
+          ...(smoothingPassBand !== undefined ? { smoothingPassBand } : {}),
+          ...(decimationTargetReduction !== undefined
+            ? { decimationTargetReduction }
+            : {}),
+          ...(values["no-vtp"] ? { includeVtp: false } : {}),
+          ...(values["no-binary"] ? { includeBrowserBinary: false } : {}),
+          ...(name ? { name } : {}),
+          ...(meshArtifactId ? { meshArtifactId } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "spatial.reconstruct",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+            expectedLatestRevision,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.reconstruct job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  mesh?: { id: string; revision: number }
+                  meshRole?: string
+                  cacheHit?: boolean
+                  isHistorical?: boolean
+                  vertexCount?: number
+                  triangleCount?: number
+                  sourceMaskVolumeMm3?: number
+                  meshEnclosedVolumeMm3?: number
+                }
+              | null
+            if (resObj?.mesh) {
+              io.stdout(
+                `Mesh: ${resObj.mesh.id}@${resObj.mesh.revision} [${resObj.meshRole ?? "formal"}] verts=${resObj.vertexCount ?? 0} tris=${resObj.triangleCount ?? 0} cacheHit=${Boolean(resObj.cacheHit)} historical=${Boolean(resObj.isHistorical)}\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.reconstruct job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.reconstruct\n`)
+        }
+        return 0
+      }
+
+      if (sub === "inspect-mesh") {
+        const meshArg = values.mesh?.trim() || positionals[2]?.trim()
+        if (!meshArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--mesh <artifactId>@<revision>" is required for "medical spatial inspect-mesh".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const meshRef = parsePinnedArtifactRef(meshArg)
+        const inspected = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .spatial.inspectMesh(meshRef)
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "spatial.inspectMesh", data: inspected },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Mesh: ${inspected.mesh.id}@${inspected.mesh.revision} [${inspected.meshRole}] "${inspected.name}"\n` +
+              `Source: ${inspected.sourceSegmentation.id}@${inspected.sourceSegmentation.revision} (latest=${inspected.latestSourceRevision}, isHistorical=${inspected.isHistorical}) segment=${inspected.segmentId}\n` +
+              `Geometry: ${inspected.vertexCount} verts, ${inspected.triangleCount} tris, degenerate=${inspected.degenerateTriangleCount}, surfaceArea=${inspected.surfaceAreaMm2} mm^2, maskVol=${inspected.sourceMaskVolumeMm3} mm^3\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", or "inspect-mesh".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
     if (cmd === "operations") {
       const sub = positionals[1]
       if (sub === "list") {
@@ -3000,9 +3401,418 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "contour") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        const segmentRaw = values.segment?.[0]?.trim()
+        const actionRaw = values.action?.trim()
+        const planeRaw = values.plane?.trim()
+        const sliceRaw = values.slice?.trim()
+        const polygonRaw = values.polygon?.trim()
+        const normalRaw = values.normal?.trim()
+
+        if (
+          !draftId ||
+          !expectedHeadRaw ||
+          !segmentRaw ||
+          !actionRaw ||
+          !planeRaw ||
+          sliceRaw === undefined ||
+          !polygonRaw ||
+          !normalRaw
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft", "--expected-head", "--segment", "--action", "--plane", "--slice", "--polygon", and "--normal" are required for "medical draft contour".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const parsedAction = ContourActionSchema.safeParse(actionRaw)
+        if (!parsedAction.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--action" must be "fill", "erase", "scissors-keep-inside", or "scissors-cut-inside".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const parsedPlane = AnnotationPlaneSchema.safeParse(planeRaw)
+        if (!parsedPlane.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--plane" must be "axial", "coronal", or "sagittal".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sliceIndex = parseIntArg(sliceRaw, "slice")
+
+        const polygonLPS: Vec3[] = polygonRaw
+          .split(";")
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .map((triple) => {
+            const parts = triple.split(",").map((s) => Number(s.trim()))
+            if (parts.length !== 3 || !parts.every((n) => Number.isFinite(n))) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--polygon" must be semicolon-separated "x,y,z" LPS mm coordinates.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            return [parts[0], parts[1], parts[2]] as Vec3
+          })
+
+        const normalParts = normalRaw.split(",").map((s) => Number(s.trim()))
+        if (
+          normalParts.length !== 3 ||
+          !normalParts.every((n) => Number.isFinite(n))
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--normal" must be 3 finite numbers "nx,ny,nz".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const normalLPS: Vec3 = [normalParts[0], normalParts[1], normalParts[2]]
+
+        let roiIjk: [number, number, number, number, number, number] | undefined
+        if (values.roi?.trim()) {
+          const roiParts = values.roi
+            .trim()
+            .split(",")
+            .map((s) => Number(s.trim()))
+          if (
+            roiParts.length !== 6 ||
+            !roiParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--roi" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          roiIjk = [
+            roiParts[0],
+            roiParts[1],
+            roiParts[2],
+            roiParts[3],
+            roiParts[4],
+            roiParts[5],
+          ]
+        }
+
+        const mutexIds = values.mutex
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const partitionGroup = values["partition-group"]?.trim() || undefined
+        let partitionPolicy: PartitionPolicy | undefined
+        if ((mutexIds && mutexIds.length > 0) || partitionGroup) {
+          partitionPolicy = {
+            mode: "mutually-exclusive",
+            ...(mutexIds && mutexIds.length > 0 ? { mutexSegmentIds: mutexIds } : {}),
+            ...(partitionGroup ? { partitionGroup } : {}),
+          }
+        }
+
+        const hiddenIds = values["hidden-segments"]
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-contour-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        const result = await projectClient.drafts.applyContour({
+          draftId,
+          expectedHead,
+          segmentId: segmentRaw,
+          action: parsedAction.data as ContourAction,
+          plane: parsedPlane.data as AnnotationPlane,
+          sliceIndex,
+          polygonLPS,
+          normalLPS,
+          ...(roiIjk ? { roiIjk } : {}),
+          ...(partitionPolicy ? { partitionPolicy } : {}),
+          ...(hiddenIds && hiddenIds.length > 0
+            ? { displayState: { hiddenSegmentIds: hiddenIds } }
+            : {}),
+          ...(values["expected-frame-id"]?.trim()
+            ? { expectedFrameId: values["expected-frame-id"].trim() }
+            : {}),
+          idempotencyKey,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "annotation.applyContour",
+                replayed: result.replayed,
+                data: result,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Contour ${result.commandId} draft=${result.draftId} seg=${result.segmentId} action=${result.action} head=${result.head.id}@${result.head.revision} affected=[${result.affectedSegmentIds.join(",")}]${result.vectorAnnotationRef ? ` annotation=${result.vectorAnnotationRef.id}@${result.vectorAnnotationRef.revision}` : ""}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "apply-patch") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        if (!draftId || !expectedHeadRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft" and "--expected-head" are required for "medical draft apply-patch".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-patch-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        let roiIjk: [number, number, number, number, number, number] | undefined
+        if (values.roi?.trim()) {
+          const roiParts = values.roi
+            .trim()
+            .split(",")
+            .map((s) => Number(s.trim()))
+          if (
+            roiParts.length !== 6 ||
+            !roiParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--roi" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          roiIjk = [
+            roiParts[0],
+            roiParts[1],
+            roiParts[2],
+            roiParts[3],
+            roiParts[4],
+            roiParts[5],
+          ]
+        }
+
+        const mutexIds = values.mutex
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const partitionGroup = values["partition-group"]?.trim() || undefined
+        const partitionPolicy: PartitionPolicy | undefined =
+          (mutexIds && mutexIds.length > 0) || partitionGroup
+            ? {
+                mode: "mutually-exclusive",
+                ...(mutexIds && mutexIds.length > 0
+                  ? { mutexSegmentIds: mutexIds }
+                  : {}),
+                ...(partitionGroup ? { partitionGroup } : {}),
+              }
+            : undefined
+
+        let result
+        if (values["inverse-of"]?.trim()) {
+          const inverseOfPatchRevision = parseIntArg(
+            values["inverse-of"].trim(),
+            "inverse-of",
+          )
+          result = await projectClient.drafts.applyPatch({
+            draftId,
+            expectedHead,
+            inverseOfPatchRevision,
+            ...(roiIjk ? { roiIjk } : {}),
+            ...(values["expected-frame-id"]?.trim()
+              ? { expectedFrameId: values["expected-frame-id"].trim() }
+              : {}),
+            idempotencyKey,
+          })
+        } else {
+          const segmentRaw = values.segment?.[0]?.trim()
+          const bboxRaw = values.bbox?.trim()
+          const beforeSha = values["before-sha256"]?.trim()
+          const encRaw = values.encoding?.trim()
+          const payloadB64 = values["payload-b64"]?.trim()
+          const patchAssetId = values["patch-asset"]?.trim()
+          if (
+            !segmentRaw ||
+            !bboxRaw ||
+            !beforeSha ||
+            !encRaw ||
+            (!payloadB64 && !patchAssetId)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flags "--segment", "--bbox", "--before-sha256", "--encoding", and "--payload-b64" (or "--patch-asset"), or "--inverse-of <rev>", are required for "medical draft apply-patch".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const parsedEnc = PatchEncodingSchema.safeParse(encRaw)
+          if (!parsedEnc.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--encoding" must be "rle-xor" or "bitmap-xor".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const bboxParts = bboxRaw.split(",").map((s) => Number(s.trim()))
+          if (
+            bboxParts.length !== 6 ||
+            !bboxParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--bbox" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          result = await projectClient.drafts.applyPatch({
+            draftId,
+            expectedHead,
+            segmentId: segmentRaw,
+            bboxIjk: [
+              bboxParts[0],
+              bboxParts[1],
+              bboxParts[2],
+              bboxParts[3],
+              bboxParts[4],
+              bboxParts[5],
+            ],
+            expectedBeforeDigestSha256: beforeSha,
+            patchEncoding: parsedEnc.data as PatchEncoding,
+            ...(payloadB64 ? { payloadBase64: payloadB64 } : {}),
+            ...(patchAssetId ? { patchAssetId } : {}),
+            ...(roiIjk ? { roiIjk } : {}),
+            ...(partitionPolicy ? { partitionPolicy } : {}),
+            ...(values["expected-frame-id"]?.trim()
+              ? { expectedFrameId: values["expected-frame-id"].trim() }
+              : {}),
+            idempotencyKey,
+          })
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "segmentation.applyPatch",
+                replayed: result.replayed,
+                data: result,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Patch ${result.commandId} draft=${result.draftId} head=${result.head.id}@${result.head.revision} affected=[${result.affectedSegmentIds.join(",")}]${result.inverseOfPatchRevision ? ` inverseOf=@${result.inverseOfPatchRevision}` : ""}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "semantics") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        const segmentRaw = values.segment?.[0]?.trim()
+        if (!draftId || !expectedHeadRaw || !segmentRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft", "--expected-head", and "--segment" are required for "medical draft semantics".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-sem-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const hiddenIds = values["hidden-segments"]
+          ?.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const intensitySourceRef = values["intensity-source"]?.trim()
+          ? parsePinnedArtifactRef(values["intensity-source"].trim())
+          : undefined
+
+        const result = await projectClient.drafts.updateSegmentSemantics({
+          draftId,
+          expectedHead,
+          segmentId: segmentRaw,
+          ...(values.label?.trim() ? { label: values.label.trim() } : {}),
+          ...(values.description !== undefined
+            ? { description: values.description }
+            : {}),
+          ...(values["partition-group"] !== undefined
+            ? { partitionGroup: values["partition-group"].trim() || null }
+            : {}),
+          ...(intensitySourceRef ? { intensitySourceRef } : {}),
+          ...(hiddenIds && hiddenIds.length > 0
+            ? { displayState: { hiddenSegmentIds: hiddenIds } }
+            : {}),
+          idempotencyKey,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "segmentation.updateSegmentSemantics",
+                replayed: result.replayed,
+                data: result,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Semantics ${result.commandId} draft=${result.draftId} seg=${result.segmentId} label="${result.segment.label}" head=${result.head.id}@${result.head.revision} gridPreserved=${result.gridPreserved}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "undo", "redo", or "checkpoint".`,
+        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "undo", "redo", "checkpoint", "contour", "apply-patch", or "semantics".`,
         httpStatus: 400,
         retryable: false,
       })

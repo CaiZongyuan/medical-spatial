@@ -1,6 +1,10 @@
 import {
   type AnnotationPlane,
   ApiErrorResponseSchema,
+  type ApplyContourOutput,
+  ApplyContourOutputSchema,
+  type ApplyPatchOutput,
+  ApplyPatchOutputSchema,
   type ApplyStrokeOutput,
   ApplyStrokeOutputSchema,
   type ArtifactKind,
@@ -16,8 +20,11 @@ import {
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
   type ClientPatchInput,
+  type ContourAction,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
+  type DicomCodedEntry,
+  type DisplayLayerState,
   type DraftCreateOutput,
   DraftCreateOutputSchema,
   type DraftInspectOutput,
@@ -46,6 +53,7 @@ import {
   ImageSliceOutputSchema,
   type JobRecord,
   JobRecordSchema,
+  type LocalBinaryPatchSpec,
   type NiftiImportMaskOutput,
   NiftiImportMaskOutputSchema,
   type NiftiImportSource,
@@ -62,6 +70,8 @@ import {
   OperationDescriptorSchema,
   type OperationReceipt,
   OperationReceiptSchema,
+  type PartitionPolicy,
+  type PatchEncoding,
   type ProjectCreateOutput,
   ProjectCreateOutputSchema,
   type ProjectInspectOutput,
@@ -83,10 +93,24 @@ import {
   type SegmentationSegmentRecord,
   type SegmentationOverlapEntry,
   type SegmentationPatchRecord,
+  type SegmentPatchEntry,
   type SegmentationSourceMetadata,
   type SliceObservation,
   type SliceObservationPlaneMapping,
   type MaskReadEncoding,
+  type MeasurementPayload,
+  type MeshBoundsLPSTuple,
+  type MeshParameters,
+  type MeshPayload,
+  type MeshRole,
+  SURFACE_BINARY_FORMAT_VERSION,
+  type SpatialInspectMeshOutput,
+  SpatialInspectMeshOutputSchema,
+  type SpatialReconstructOutput,
+  SpatialReconstructOutputSchema,
+  type SpatialVolumeOutput,
+  SpatialVolumeOutputSchema,
+  type SpatialVolumeSegmentResult,
   type SseEventEnvelope,
   SseEventEnvelopeSchema,
   type SseResyncSnapshot,
@@ -97,6 +121,8 @@ import {
   StudyImportOutputSchema,
   type SyncOperationResponse,
   SyncOperationResponseSchema,
+  type UpdateSegmentSemanticsOutput,
+  UpdateSegmentSemanticsOutputSchema,
   type UploadFileResponse,
   UploadFileResponseSchema,
   type UploadFileStageData,
@@ -132,6 +158,15 @@ export {
   type HistoryDiffOutput,
   type HistoryRestoreOutput,
   type CheckpointCompactOutput,
+  type MeasurementPayload,
+  type SpatialVolumeOutput,
+  type SpatialVolumeSegmentResult,
+  type MeshBoundsLPSTuple,
+  type MeshParameters,
+  type MeshPayload,
+  type MeshRole,
+  type SpatialInspectMeshOutput,
+  type SpatialReconstructOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -670,6 +705,94 @@ export interface HistoryRestoreResult extends HistoryRestoreOutput {
   readonly replayed: boolean
 }
 
+export interface ApplyContourOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId: string
+  readonly action: ContourAction
+  readonly plane: AnnotationPlane
+  readonly sliceIndex: number
+  readonly polygonLPS: readonly Vec3[]
+  readonly normalLPS: Vec3
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly roiIjk?: [number, number, number, number, number, number]
+  readonly allowedSegmentIds?: readonly string[]
+  readonly partitionPolicy?: PartitionPolicy
+  readonly displayState?: DisplayLayerState
+  readonly preserveVectorAnnotation?: boolean
+  readonly annotationName?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyContourResult extends ApplyContourOutput {
+  readonly segmentPatches: SegmentPatchEntry[]
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ApplyPatchOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId?: string
+  readonly bboxIjk?: [number, number, number, number, number, number]
+  readonly expectedBeforeDigestSha256?: string
+  readonly expectedBeforeBitsBase64?: string
+  readonly patchEncoding?: PatchEncoding
+  readonly payloadBase64?: string
+  readonly xorBitsBase64?: string
+  readonly patchAssetId?: string
+  readonly segmentPatches?: readonly LocalBinaryPatchSpec[]
+  readonly inverseOfPatchRevision?: number
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly roiIjk?: [number, number, number, number, number, number]
+  readonly allowedSegmentIds?: readonly string[]
+  readonly partitionPolicy?: PartitionPolicy
+  readonly displayState?: DisplayLayerState
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyPatchResult extends ApplyPatchOutput {
+  readonly segmentPatches: SegmentPatchEntry[]
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface UpdateSegmentSemanticsOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId: string
+  readonly label?: string
+  readonly description?: string | null
+  readonly codedEntry?: DicomCodedEntry
+  readonly segmentedPropertyCategory?: DicomCodedEntry
+  readonly segmentedPropertyType?: DicomCodedEntry
+  readonly partitionGroup?: string | null
+  readonly selected?: boolean
+  readonly displayState?: DisplayLayerState
+  readonly intensitySourceRef?: ArtifactRef
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly allowedSegmentIds?: readonly string[]
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface UpdateSegmentSemanticsResult
+  extends UpdateSegmentSemanticsOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
 export interface ImageSliceOptions {
   readonly volume: ArtifactRef
   readonly plane?: ObservationPlane
@@ -736,6 +859,242 @@ export interface ViewerSnapshotOptions {
   readonly viewportId?: string
   readonly sessionId?: string
   readonly signal?: AbortSignal
+}
+
+export interface SpatialVolumeOptions {
+  readonly segmentation: ArtifactRef
+  readonly segmentId?: string
+  readonly segmentIds?: readonly string[]
+  readonly name?: string
+  readonly measurementArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialVolumeWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialVolumeResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialVolumeOutput
+  readonly measurement: ArtifactRef
+  readonly measurementAsset: AssetRef
+  readonly sourceSegmentation: ArtifactRef
+  readonly grid: RegularGrid
+  readonly algorithmId: SpatialVolumeOutput["algorithmId"]
+  readonly algorithmVersion: SpatialVolumeOutput["algorithmVersion"]
+  readonly definition: SpatialVolumeOutput["definition"]
+  readonly toleranceMm3: number
+  readonly affineDeterminant: number
+  readonly voxelVolumeMm3: number
+  readonly segments: readonly SpatialVolumeSegmentResult[]
+  readonly totalMeasuredSegments: number
+  readonly computedAt: string
+}
+
+export interface SpatialVolumeJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialVolumeWaitOptions,
+  ) => Promise<SpatialVolumeResult>
+}
+
+export interface SpatialReconstructOptions {
+  readonly segmentation: ArtifactRef
+  readonly segmentId: string
+  readonly meshRole?: MeshRole
+  readonly smoothingIterations?: number
+  readonly smoothingPassBand?: number
+  readonly decimationTargetReduction?: number
+  readonly includeVtp?: boolean
+  readonly includeBrowserBinary?: boolean
+  readonly name?: string
+  readonly meshArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialReconstructWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialReconstructResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialReconstructOutput
+  readonly mesh: ArtifactRef
+  readonly cacheHit: boolean
+  readonly cachedFromMesh: ArtifactRef | null
+  readonly isHistorical: boolean
+  readonly latestSourceRevision: number
+  readonly meshRole: MeshRole
+  readonly sourceSegmentation: ArtifactRef
+  readonly segmentId: string
+  readonly segmentNumber: number
+  readonly label: string
+  readonly boundsLPS: MeshBoundsLPSTuple | null
+  readonly vertexCount: number
+  readonly triangleCount: number
+  readonly degenerateTriangleCount: number
+  readonly surfaceAreaMm2: number
+  readonly meshEnclosedVolumeMm3: number
+  readonly sourceMaskVoxelCount: number
+  readonly sourceMaskVolumeMm3: number
+  readonly sourceMaskVolumeMl: number
+  readonly vtpAssetRef: AssetRef | null
+  readonly binaryGeometryAssetRef: AssetRef | null
+  readonly cacheKeySha256: string
+  readonly surfaceSha256: string
+}
+
+export interface SpatialReconstructJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialReconstructWaitOptions,
+  ) => Promise<SpatialReconstructResult>
+}
+
+export interface DecodedSurfaceBinaryGeometry {
+  readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
+  readonly vertexCount: number
+  readonly triangleCount: number
+  readonly flags: number
+  readonly vertices: Float32Array
+  readonly normals: Float32Array
+  readonly indices: Uint32Array
+}
+
+/**
+ * Decodes an MSBG v1 binary surface geometry asset (`binaryGeometryAssetRef`)
+ * into patient-LPS Float32 vertices/normals and Uint32 triangle indices ready for WebGL2.
+ */
+export function decodeSurfaceBinaryGeometry(
+  bytes: Uint8Array,
+): DecodedSurfaceBinaryGeometry {
+  if (bytes.byteLength < 24) {
+    throw new MedicalSpatialApiError({
+      code: "CORRUPT_ASSET",
+      message: `Surface binary geometry is truncated (${bytes.byteLength} bytes < 24-byte MSBG header).`,
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+  if (
+    bytes[0] !== 0x4d || // 'M'
+    bytes[1] !== 0x53 || // 'S'
+    bytes[2] !== 0x42 || // 'B'
+    bytes[3] !== 0x47 // 'G'
+  ) {
+    throw new MedicalSpatialApiError({
+      code: "CORRUPT_ASSET",
+      message: "Surface binary geometry header magic does not match 'MSBG'.",
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const formatVersion = view.getUint32(4, true)
+  if (formatVersion !== SURFACE_BINARY_FORMAT_VERSION) {
+    throw new MedicalSpatialApiError({
+      code: "UNSUPPORTED_FORMAT",
+      message: `Unsupported MSBG binary geometry version ${formatVersion}; expected ${SURFACE_BINARY_FORMAT_VERSION}.`,
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+  const vertexCount = view.getUint32(8, true)
+  const triangleCount = view.getUint32(12, true)
+  const flags = view.getUint32(16, true)
+
+  const vertsBytes = vertexCount * 3 * 4
+  const normsBytes = vertexCount * 3 * 4
+  const trisBytes = triangleCount * 3 * 4
+  const expectedTotal = 24 + vertsBytes + normsBytes + trisBytes
+  if (bytes.byteLength !== expectedTotal) {
+    throw new MedicalSpatialApiError({
+      code: "CORRUPT_ASSET",
+      message: `Surface binary geometry byteLength ${bytes.byteLength} does not match expected ${expectedTotal}.`,
+      httpStatus: 422,
+      retryable: false,
+    })
+  }
+
+  // Copy into cleanly aligned ArrayBuffers so typed array views work regardless of byteOffset alignment
+  const vertsBuf = bytes.slice(24, 24 + vertsBytes)
+  const normsBuf = bytes.slice(24 + vertsBytes, 24 + vertsBytes + normsBytes)
+  const trisBuf = bytes.slice(24 + vertsBytes + normsBytes, expectedTotal)
+
+  const vertices = new Float32Array(
+    vertsBuf.buffer,
+    vertsBuf.byteOffset,
+    vertexCount * 3,
+  )
+  const normals = new Float32Array(
+    normsBuf.buffer,
+    normsBuf.byteOffset,
+    vertexCount * 3,
+  )
+  const indices = new Uint32Array(
+    trisBuf.buffer,
+    trisBuf.byteOffset,
+    triangleCount * 3,
+  )
+
+  for (let i = 0; i < vertices.length; i += 1) {
+    if (!Number.isFinite(vertices[i]) || !Number.isFinite(normals[i])) {
+      throw new MedicalSpatialApiError({
+        code: "CORRUPT_ASSET",
+        message: "Surface binary geometry contains non-finite vertex or normal values.",
+        httpStatus: 422,
+        retryable: false,
+      })
+    }
+  }
+  for (let i = 0; i < indices.length; i += 1) {
+    if (indices[i] >= vertexCount) {
+      throw new MedicalSpatialApiError({
+        code: "CORRUPT_ASSET",
+        message: `Surface binary geometry triangle index ${indices[i]} exceeds vertexCount ${vertexCount}.`,
+        httpStatus: 422,
+        retryable: false,
+      })
+    }
+  }
+
+  return {
+    formatVersion: SURFACE_BINARY_FORMAT_VERSION,
+    vertexCount,
+    triangleCount,
+    flags,
+    vertices,
+    normals,
+    indices,
+  }
 }
 
 function decodeBase64ToBytes(encoded: string): Uint8Array {
@@ -995,6 +1354,11 @@ export class ProjectClient {
     compactCheckpoint: (
       options: CompactCheckpointOptions,
     ) => Promise<CompactCheckpointResult>
+    applyContour: (options: ApplyContourOptions) => Promise<ApplyContourResult>
+    applyPatch: (options: ApplyPatchOptions) => Promise<ApplyPatchResult>
+    updateSegmentSemantics: (
+      options: UpdateSegmentSemanticsOptions,
+    ) => Promise<UpdateSegmentSemanticsResult>
   }
 
   readonly history: {
@@ -1012,6 +1376,17 @@ export class ProjectClient {
     viewerSnapshot: (
       options?: ViewerSnapshotOptions,
     ) => Promise<ViewerSnapshotOutput>
+  }
+
+  readonly spatial: {
+    volume: (options: SpatialVolumeOptions) => Promise<SpatialVolumeJobHandle>
+    reconstruct: (
+      options: SpatialReconstructOptions,
+    ) => Promise<SpatialReconstructJobHandle>
+    inspectMesh: (
+      mesh: ArtifactRef,
+      options?: { signal?: AbortSignal },
+    ) => Promise<SpatialInspectMeshOutput>
   }
 
   constructor(
@@ -1150,6 +1525,10 @@ export class ProjectClient {
       redo: (options: DraftRedoOptions) => this.redoDraft(options),
       compactCheckpoint: (options: CompactCheckpointOptions) =>
         this.compactDraftCheckpoint(options),
+      applyContour: (options: ApplyContourOptions) => this.applyContour(options),
+      applyPatch: (options: ApplyPatchOptions) => this.applyPatch(options),
+      updateSegmentSemantics: (options: UpdateSegmentSemanticsOptions) =>
+        this.updateSegmentSemantics(options),
     })
 
     this.history = Object.freeze({
@@ -1167,7 +1546,281 @@ export class ProjectClient {
         this.viewerSnapshot(options),
     })
 
+    this.spatial = Object.freeze({
+      volume: (options: SpatialVolumeOptions) =>
+        this.submitSpatialVolume(options),
+      reconstruct: (options: SpatialReconstructOptions) =>
+        this.submitSpatialReconstruct(options),
+      inspectMesh: (mesh: ArtifactRef, options?: { signal?: AbortSignal }) =>
+        this.inspectMesh(mesh, options),
+    })
+
     Object.freeze(this)
+  }
+
+  async submitSpatialVolume(
+    options: SpatialVolumeOptions,
+  ): Promise<SpatialVolumeJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-volume-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      ...(options.segmentId !== undefined
+        ? { segmentId: options.segmentId }
+        : {}),
+      ...(options.segmentIds !== undefined
+        ? { segmentIds: options.segmentIds }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.measurementArtifactId !== undefined
+        ? { measurementArtifactId: options.measurementArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.volume", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from spatial.volume.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.volume",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialVolumeWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 120_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.volume job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.volume",
+          })
+        }
+        const output = SpatialVolumeOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          measurement: output.measurement,
+          measurementAsset: output.measurementAsset,
+          sourceSegmentation: output.sourceSegmentation,
+          grid: output.grid,
+          algorithmId: output.algorithmId,
+          algorithmVersion: output.algorithmVersion,
+          definition: output.definition,
+          toleranceMm3: output.toleranceMm3,
+          affineDeterminant: output.affineDeterminant,
+          voxelVolumeMm3: output.voxelVolumeMm3,
+          segments: output.segments,
+          totalMeasuredSegments: output.totalMeasuredSegments,
+          computedAt: output.computedAt,
+        }
+      },
+    }
+  }
+
+  async computeVolume(
+    options: SpatialVolumeOptions & SpatialVolumeWaitOptions,
+  ): Promise<SpatialVolumeResult> {
+    const handle = await this.submitSpatialVolume(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  async submitSpatialReconstruct(
+    options: SpatialReconstructOptions,
+  ): Promise<SpatialReconstructJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-reconstruct-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      segmentId: options.segmentId,
+      ...(options.meshRole !== undefined ? { meshRole: options.meshRole } : {}),
+      ...(options.smoothingIterations !== undefined
+        ? { smoothingIterations: options.smoothingIterations }
+        : {}),
+      ...(options.smoothingPassBand !== undefined
+        ? { smoothingPassBand: options.smoothingPassBand }
+        : {}),
+      ...(options.decimationTargetReduction !== undefined
+        ? { decimationTargetReduction: options.decimationTargetReduction }
+        : {}),
+      ...(options.includeVtp !== undefined
+        ? { includeVtp: options.includeVtp }
+        : {}),
+      ...(options.includeBrowserBinary !== undefined
+        ? { includeBrowserBinary: options.includeBrowserBinary }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.meshArtifactId !== undefined
+        ? { meshArtifactId: options.meshArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.reconstruct", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from spatial.reconstruct.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.reconstruct",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialReconstructWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.reconstruct job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.reconstruct",
+          })
+        }
+        const output = SpatialReconstructOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          mesh: output.mesh,
+          cacheHit: output.cacheHit,
+          cachedFromMesh: output.cachedFromMesh,
+          isHistorical: output.isHistorical,
+          latestSourceRevision: output.latestSourceRevision,
+          meshRole: output.meshRole,
+          sourceSegmentation: output.sourceSegmentation,
+          segmentId: output.segmentId,
+          segmentNumber: output.segmentNumber,
+          label: output.label,
+          boundsLPS: output.boundsLPS,
+          vertexCount: output.vertexCount,
+          triangleCount: output.triangleCount,
+          degenerateTriangleCount: output.degenerateTriangleCount,
+          surfaceAreaMm2: output.surfaceAreaMm2,
+          meshEnclosedVolumeMm3: output.meshEnclosedVolumeMm3,
+          sourceMaskVoxelCount: output.sourceMaskVoxelCount,
+          sourceMaskVolumeMm3: output.sourceMaskVolumeMm3,
+          sourceMaskVolumeMl: output.sourceMaskVolumeMl,
+          vtpAssetRef: output.vtpAssetRef,
+          binaryGeometryAssetRef: output.binaryGeometryAssetRef,
+          cacheKeySha256: output.cacheKeySha256,
+          surfaceSha256: output.surfaceSha256,
+        }
+      },
+    }
+  }
+
+  async reconstructSurface(
+    options: SpatialReconstructOptions & SpatialReconstructWaitOptions,
+  ): Promise<SpatialReconstructResult> {
+    const handle = await this.submitSpatialReconstruct(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  async inspectMesh(
+    mesh: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<SpatialInspectMeshOutput> {
+    const res = await this.executeOperation<SpatialInspectMeshOutput>(
+      "spatial.inspectMesh",
+      {
+        schemaVersion: 1,
+        mesh,
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "spatial.inspectMesh")
+    return SpatialInspectMeshOutputSchema.parse(syncRes.data)
   }
 
   async createDraft(options: DraftCreateOptions): Promise<DraftCreateResult> {
@@ -1463,6 +2116,224 @@ export class ProjectClient {
         httpStatus: 200,
         retryable: false,
         operationId: "history.restore",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async applyContour(options: ApplyContourOptions): Promise<ApplyContourResult> {
+    const res = await this.executeOperation<ApplyContourOutput>(
+      "annotation.applyContour",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        segmentId: options.segmentId,
+        action: options.action,
+        plane: options.plane,
+        sliceIndex: options.sliceIndex,
+        polygonLPS: [...options.polygonLPS],
+        normalLPS: options.normalLPS,
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.partitionPolicy !== undefined
+          ? { partitionPolicy: options.partitionPolicy }
+          : {}),
+        ...(options.displayState !== undefined
+          ? { displayState: options.displayState }
+          : {}),
+        ...(options.preserveVectorAnnotation !== undefined
+          ? { preserveVectorAnnotation: options.preserveVectorAnnotation }
+          : {}),
+        ...(options.annotationName !== undefined
+          ? { annotationName: options.annotationName }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "annotation.applyContour")
+    const data = ApplyContourOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in annotation.applyContour response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "annotation.applyContour",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async applyPatch(options: ApplyPatchOptions): Promise<ApplyPatchResult> {
+    const res = await this.executeOperation<ApplyPatchOutput>(
+      "segmentation.applyPatch",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        ...(options.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        ...(options.bboxIjk !== undefined ? { bboxIjk: [...options.bboxIjk] } : {}),
+        ...(options.expectedBeforeDigestSha256 !== undefined
+          ? { expectedBeforeDigestSha256: options.expectedBeforeDigestSha256 }
+          : {}),
+        ...(options.expectedBeforeBitsBase64 !== undefined
+          ? { expectedBeforeBitsBase64: options.expectedBeforeBitsBase64 }
+          : {}),
+        ...(options.patchEncoding !== undefined
+          ? { patchEncoding: options.patchEncoding }
+          : {}),
+        ...(options.payloadBase64 !== undefined
+          ? { payloadBase64: options.payloadBase64 }
+          : {}),
+        ...(options.xorBitsBase64 !== undefined
+          ? { xorBitsBase64: options.xorBitsBase64 }
+          : {}),
+        ...(options.patchAssetId !== undefined
+          ? { patchAssetId: options.patchAssetId }
+          : {}),
+        ...(options.segmentPatches !== undefined
+          ? { segmentPatches: [...options.segmentPatches] }
+          : {}),
+        ...(options.inverseOfPatchRevision !== undefined
+          ? { inverseOfPatchRevision: options.inverseOfPatchRevision }
+          : {}),
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.partitionPolicy !== undefined
+          ? { partitionPolicy: options.partitionPolicy }
+          : {}),
+        ...(options.displayState !== undefined
+          ? { displayState: options.displayState }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "segmentation.applyPatch")
+    const data = ApplyPatchOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in segmentation.applyPatch response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "segmentation.applyPatch",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async updateSegmentSemantics(
+    options: UpdateSegmentSemanticsOptions,
+  ): Promise<UpdateSegmentSemanticsResult> {
+    const res = await this.executeOperation<UpdateSegmentSemanticsOutput>(
+      "segmentation.updateSegmentSemantics",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        segmentId: options.segmentId,
+        ...(options.label !== undefined ? { label: options.label } : {}),
+        ...(options.description !== undefined
+          ? { description: options.description }
+          : {}),
+        ...(options.codedEntry !== undefined
+          ? { codedEntry: options.codedEntry }
+          : {}),
+        ...(options.segmentedPropertyCategory !== undefined
+          ? { segmentedPropertyCategory: options.segmentedPropertyCategory }
+          : {}),
+        ...(options.segmentedPropertyType !== undefined
+          ? { segmentedPropertyType: options.segmentedPropertyType }
+          : {}),
+        ...(options.partitionGroup !== undefined
+          ? { partitionGroup: options.partitionGroup }
+          : {}),
+        ...(options.selected !== undefined ? { selected: options.selected } : {}),
+        ...(options.displayState !== undefined
+          ? { displayState: options.displayState }
+          : {}),
+        ...(options.intensitySourceRef !== undefined
+          ? { intensitySourceRef: options.intensitySourceRef }
+          : {}),
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "segmentation.updateSegmentSemantics",
+    )
+    const data = UpdateSegmentSemanticsOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in segmentation.updateSegmentSemantics response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "segmentation.updateSegmentSemantics",
       })
     }
     return {

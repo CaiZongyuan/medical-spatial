@@ -172,7 +172,7 @@ function buildCheckpointIndex(
   if (st.count === 0 || !st.bbox) {
     return {
       schemaVersion: SCHEMA_VERSION,
-      encodingVersion: 1,
+      encodingVersion: 1 as const,
       codec: "zstd" as const,
       compressionLevel: 1,
       chunkDepthZ: 8,
@@ -198,7 +198,7 @@ function buildCheckpointIndex(
   const sha = sha256Hex(payloadBytes)
   return {
     schemaVersion: SCHEMA_VERSION,
-    encodingVersion: 1,
+    encodingVersion: 1 as const,
     codec: "zstd" as const,
     compressionLevel: 1,
     chunkDepthZ: 8,

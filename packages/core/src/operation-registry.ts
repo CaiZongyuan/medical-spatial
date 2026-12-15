@@ -94,6 +94,18 @@ import {
   type SegReadMaskWorkerAdapter,
   registerBuiltinSegmentationOperations,
 } from "./seg-operations.js"
+import {
+  type SegmentOpsWorkerAdapter,
+  registerBuiltinSegmentOpsOperations,
+} from "./segment-ops-operations.js"
+import {
+  type SpatialVolumeWorkerAdapter,
+  registerBuiltinSpatialComputeOperations,
+} from "./spatial-operations.js"
+import {
+  type SpatialReconstructWorkerAdapter,
+  registerBuiltinSurfaceOperations,
+} from "./surface-operations.js"
 import type {
   StagedCasFileInput,
   StagedMultiArtifactEntry,
@@ -312,7 +324,10 @@ export interface CoreOperationsWorkerAdapter
     Partial<NiftiWorkerAdapter>,
     Partial<AnnotationWorkerAdapter>,
     Partial<HistoryWorkerAdapter>,
-    Partial<ObservationWorkerAdapter> {}
+    Partial<SegmentOpsWorkerAdapter>,
+    Partial<ObservationWorkerAdapter>,
+    Partial<SpatialVolumeWorkerAdapter>,
+    Partial<SpatialReconstructWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
@@ -2056,6 +2071,19 @@ export function registerDefaultCoreOperations(
     checkpointPolicy: options?.checkpointPolicy,
     now: options?.now,
   })
+  registerBuiltinSegmentOpsOperations(registry, {
+    segmentOpsWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeAnnotationApplyContour === "function" &&
+      typeof options.workerAdapter.executeSegmentationApplyPatch === "function"
+        ? (options.workerAdapter as SegmentOpsWorkerAdapter)
+        : undefined,
+    segReadMaskWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegReadMask === "function"
+        ? (options.workerAdapter as SegReadMaskWorkerAdapter)
+        : undefined,
+  })
   registerBuiltinObservationOperations(registry, {
     observationWorkerAdapter:
       options?.workerAdapter &&
@@ -2067,6 +2095,22 @@ export function registerDefaultCoreOperations(
         : undefined,
     budgets: options?.observationBudgets,
     hasLiveUiSession: options?.hasLiveUiSession,
+  })
+  registerBuiltinSpatialComputeOperations(registry, {
+    spatialVolumeWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialVolume === "function"
+        ? (options.workerAdapter as SpatialVolumeWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinSurfaceOperations(registry, {
+    spatialReconstructWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialReconstruct === "function"
+        ? (options.workerAdapter as SpatialReconstructWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
   })
   return registry
 }

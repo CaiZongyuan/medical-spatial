@@ -139,6 +139,12 @@ button:disabled {
   color: #ff9ba3;
 }
 
+.ms-quant-warn {
+  background: rgba(232, 168, 48, 0.18);
+  border-color: rgba(245, 188, 66, 0.6);
+  color: #ffd77a;
+}
+
 .ms-card {
   background: #101723;
   border: 1px solid #1f2d42;

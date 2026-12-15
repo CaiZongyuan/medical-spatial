@@ -1,5 +1,11 @@
 import type { ArtifactRef, Vec3 } from "@medical-spatial/contracts"
-import type { MprPlane, ViewerState } from "@medical-spatial/imaging"
+import type {
+  FrameQuality,
+  MprPlane,
+  QuantitativeActionKind,
+  ResourceBudgetLimits,
+  ViewerState,
+} from "@medical-spatial/imaging"
 import "./styles.css"
 import {
   mountCoreHostView,
@@ -115,6 +121,7 @@ let coreHandle: CoreHostViewHandle | null = null
 let mprHandle: MprHostViewHandle | null = null
 let lastReleasedTelemetry: ReturnType<DemoViewportHandle["getTelemetry"]> | null =
   null
+let lastReleasedMprState: ViewerState | null = null
 
 function updateHostMeta(
   m0State?: DemoViewportState,
@@ -179,7 +186,8 @@ function doUnmount(): void {
     const current = mprHandle
     mprHandle = null
     current.unmount()
-    updateHostMeta(undefined, undefined, current.getState())
+    lastReleasedMprState = current.getState()
+    updateHostMeta(undefined, undefined, lastReleasedMprState)
   }
 }
 
@@ -228,6 +236,7 @@ function doMountMpr(
   if (m0Handle || coreHandle) doUnmount()
   if (mprHandle) return
   activeViewKind = "mpr"
+  lastReleasedMprState = null
   const mergedCfg: Partial<MprHostConnectionConfig> = {
     ...initialMprConfig,
     ...cfgOverride,
@@ -370,18 +379,55 @@ reopenBtn?.addEventListener("click", doReopen)
 
 // Expose deterministic M2 3-Plane MPR Native Host handle for Chromium E2E & M2 Ship
 ;(window as unknown as Record<string, unknown>).__MS_HOST_MPR__ = {
-  getState: () => mprHandle?.getState() ?? null,
+  getState: () => mprHandle?.getState() ?? lastReleasedMprState,
   getFirstFrameEvents: () => mprHandle?.getFirstFrameEvents() ?? [],
   getMprReadyEvents: () => mprHandle?.getMprReadyEvents() ?? [],
+  getProgressEvents: () => mprHandle?.getProgressEvents() ?? [],
+  getErrorEvents: () => mprHandle?.getErrorEvents() ?? [],
+  getIsolatedLateEvents: () => mprHandle?.getIsolatedLateEvents() ?? [],
   probePlaneLandmarks: () => mprHandle?.probePlaneLandmarks() ?? null,
   getDataIntegrityDigest: () => mprHandle?.getDataIntegrityDigest() ?? null,
   openCore: (cfg?: Partial<MprHostConnectionConfig>) =>
     mprHandle?.openCore(cfg) ?? null,
+  switchStudyCore: (cfg: Partial<MprHostConnectionConfig>) =>
+    mprHandle?.switchStudyCore(cfg) ?? null,
   openSynthetic: (opts?: {
     sliceDelayMs?: number
+    ignoreAbortOnDelay?: boolean
     hydrateMpr?: boolean
     initialCrosshairVoxel?: [number, number, number]
+    reuseViewer?: boolean
+    volumeRef?: ArtifactRef
+    segmentationRef?: ArtifactRef
+    name?: string
+    projectId?: string
+    permissions?: readonly string[]
+    authSessionId?: string
+    studySessionId?: string
+    tumorHu?: number
+    waitForMpr?: boolean
   }) => mprHandle?.openSynthetic(opts) ?? null,
+  openTwoDOnly: (opts?: { reuseViewer?: boolean }) =>
+    mprHandle?.openTwoDOnly(opts) ?? null,
+  runSlowStudySwitchDemo: (opts?: {
+    studyADelayMs?: number
+    targetCoreConfig?: Partial<MprHostConnectionConfig>
+  }) => mprHandle?.runSlowStudySwitchDemo(opts) ?? null,
+  simulateLowVram: (overrides?: Partial<ResourceBudgetLimits>) =>
+    mprHandle?.simulateLowVram(overrides) ?? null,
+  recoverFromDegradation: () => mprHandle?.recoverFromDegradation() ?? null,
+  setBudgetLimits: (overrides: Partial<ResourceBudgetLimits>) =>
+    mprHandle?.setBudgetLimits(overrides) ?? null,
+  simulateContextLoss: () => mprHandle?.simulateContextLoss(),
+  restoreContext: () => mprHandle?.restoreContext() ?? null,
+  setDocumentHidden: (hidden: boolean) => mprHandle?.setDocumentHidden(hidden),
+  setFrameQuality: (quality: FrameQuality, reason?: string | null) =>
+    mprHandle?.setFrameQuality(quality, reason),
+  invalidateSpatialMapping: (reason?: string) =>
+    mprHandle?.invalidateSpatialMapping(reason),
+  revalidateSpatialMapping: () => mprHandle?.revalidateSpatialMapping(),
+  tryQuantitativeAction: (action: QuantitativeActionKind) =>
+    mprHandle?.tryQuantitativeAction(action) ?? null,
   whenMprReady: () => mprHandle?.whenMprReady() ?? null,
   setCrosshair: (lps: Vec3) => mprHandle?.getViewer()?.setCrosshair(lps),
   setCrosshairVoxel: (xyz: [number, number, number]) =>
