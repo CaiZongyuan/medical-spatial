@@ -52,6 +52,10 @@ import {
   WorkerSegReadMaskResponseSchema,
   WorkerSegmentationApplyPatchRequestSchema,
   WorkerSegmentationApplyPatchResponseSchema,
+  WorkerSegmentationBooleanRequestSchema,
+  WorkerSegmentationBooleanResponseSchema,
+  WorkerSegmentationComponentsRequestSchema,
+  WorkerSegmentationComponentsResponseSchema,
   type WorkerSegmentationOverlayPayload,
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
@@ -107,6 +111,11 @@ import type {
   SegmentOpsApplyPatchWorkerRequest,
   SegmentOpsApplyPatchWorkerResult,
   SegmentOpsWorkerAdapter,
+  SegmentationBooleanWorkerRequest,
+  SegmentationBooleanWorkerResult,
+  SegmentationComponentsWorkerRequest,
+  SegmentationComponentsWorkerResult,
+  SpatialBooleanWorkerAdapter,
   SpatialReconstructWorkerAdapter,
   SpatialReconstructWorkerRequest,
   SpatialReconstructWorkerResult,
@@ -321,6 +330,7 @@ export class WorkerManager
     ObservationWorkerAdapter,
     SpatialVolumeWorkerAdapter,
     SpatialReconstructWorkerAdapter,
+    SpatialBooleanWorkerAdapter,
     SpatialTransformWorkerAdapter
 {
   private readonly persistent: boolean
@@ -1888,6 +1898,60 @@ export class WorkerManager
       pool: "background",
       request,
       responseSchema: WorkerSpatialReconstructResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSegmentationBoolean(
+    payload: SegmentationBooleanWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SegmentationBooleanWorkerResult> {
+    const request = WorkerSegmentationBooleanRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `seg-bool-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.boolean",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.boolean",
+      pool: "background",
+      request,
+      responseSchema: WorkerSegmentationBooleanResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSegmentationComponents(
+    payload: SegmentationComponentsWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SegmentationComponentsWorkerResult> {
+    const request = WorkerSegmentationComponentsRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `seg-cc-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.components",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.components",
+      pool: "background",
+      request,
+      responseSchema: WorkerSegmentationComponentsResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })

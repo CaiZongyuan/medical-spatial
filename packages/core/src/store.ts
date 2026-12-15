@@ -209,13 +209,29 @@ export interface StagedMultiArtifactEntry {
   readonly kind: ArtifactKind
   readonly name: string
   readonly spatial?: SpatialReference
+  readonly parentRevisionOverride?: number | null
   readonly sourceKeys?: readonly string[]
   readonly externalSources?: readonly ArtifactRef[]
   readonly assetKeys: readonly string[]
+  readonly existingAssets?: readonly {
+    readonly role: string
+    readonly asset: AssetRef
+  }[]
   readonly buildPayload: (ctx: {
     readonly refsByKey: Readonly<Record<string, ArtifactRef>>
     readonly assetsByKey: Readonly<Record<string, AssetRef>>
   }) => Record<string, unknown>
+}
+
+export interface StagedDraftAdvanceSpec {
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly artifactKey: string
+}
+
+export interface StagedDraftCreateSpec {
+  readonly artifactKey: string
+  readonly draftId?: string
 }
 
 export interface CompleteJobWithStagedArtifactsInput {
@@ -227,12 +243,15 @@ export interface CompleteJobWithStagedArtifactsInput {
   readonly primaryArtifactKey: string
   readonly expectedLatestRevision?: number
   readonly expectedRevisionArtifactKey?: string
+  readonly draftAdvance?: StagedDraftAdvanceSpec
+  readonly draftCreate?: StagedDraftCreateSpec
   readonly assertPublishAuthorized?: () => void
   readonly faults?: StoreFaultHooks
   readonly buildResult: (published: {
     readonly refsByKey: Readonly<Record<string, ArtifactRef>>
     readonly revisionsByKey: Readonly<Record<string, RevisionRecord>>
     readonly assetsByKey: Readonly<Record<string, AssetRef>>
+    readonly draft: DraftRecord | null
   }) => Record<string, unknown>
 }
 
@@ -5345,6 +5364,68 @@ export class WorkspaceStore {
           jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
         const actorId = jobRow.actor_id || input.actorId
 
+        // If advancing an existing draft, verify ownership, open status, and expectedHead atomically!
+        let validatedDraftAdvanceId: string | null = null
+        if (input.draftAdvance) {
+          const advDraftId = assertSafeSegment(
+            input.draftAdvance.draftId,
+            "draftId",
+          )
+          const advExpected = ArtifactRefSchema.parse(
+            input.draftAdvance.expectedHead,
+          )
+          const draftRow = this.selectDraftRow(advDraftId)
+          if (!draftRow) {
+            throw new CoreStoreError(
+              "RESOURCE_NOT_FOUND",
+              `Draft "${advDraftId}" does not exist.`,
+              { details: { draftId: advDraftId } },
+            )
+          }
+          if (draftRow.project_id !== projectId) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Draft "${advDraftId}" does not belong to project "${projectId}".`,
+              { details: { draftId: advDraftId, projectId } },
+            )
+          }
+          if (draftRow.status !== "open") {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Draft "${advDraftId}" has status "${draftRow.status}" and is no longer open for edits.`,
+              {
+                details: {
+                  reason: "DRAFT_NOT_OPEN",
+                  draftId: advDraftId,
+                  status: draftRow.status,
+                },
+              },
+            )
+          }
+          if (
+            draftRow.artifact_id !== advExpected.id ||
+            draftRow.head_revision !== advExpected.revision
+          ) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Draft "${advDraftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${advExpected.id}@${advExpected.revision}.`,
+              {
+                details: {
+                  reason: "STALE_DRAFT_HEAD",
+                  draftId: advDraftId,
+                  artifactId: draftRow.artifact_id,
+                  expectedRevision: advExpected.revision,
+                  currentHeadRevision: draftRow.head_revision,
+                },
+                suggestions: [
+                  "Inspect the current draft head via draft.inspect and re-submit against the latest revision, or open a new draft.",
+                ],
+              },
+            )
+          }
+          validatedDraftAdvanceId = advDraftId
+        }
+
         // Deduplicate & insert all assets in SQLite
         const assetsByKey: Record<string, AssetRef> = {}
         for (const [key, staged] of stagedFilesByKey.entries()) {
@@ -5463,7 +5544,10 @@ export class WorkspaceStore {
                 `Artifact "${artifactId}" has kind "${existingArtifact.kind}", cannot commit "${kind}".`,
               )
             }
-            parentRevision = existingArtifact.latest_revision
+            parentRevision =
+              entry.parentRevisionOverride !== undefined
+                ? entry.parentRevisionOverride
+                : existingArtifact.latest_revision
             revisionNumber = existingArtifact.latest_revision + 1
             this.db
               .prepare(
@@ -5509,6 +5593,7 @@ export class WorkspaceStore {
 
           const bindings: RevisionAssetBinding[] = []
           const assetRefs: AssetRef[] = []
+          const seenBindingKey = new Set<string>()
           for (const assetKey of entry.assetKeys) {
             const staged = stagedFilesByKey.get(assetKey)
             const assetRef = assetsByKey[assetKey]
@@ -5518,8 +5603,21 @@ export class WorkspaceStore {
                 `Missing staged asset "${assetKey}" for artifact "${entry.key}".`,
               )
             }
-            bindings.push({ role: staged.role, asset: assetRef })
-            assetRefs.push(assetRef)
+            const dedupKey = `${staged.role}\0${assetRef.assetId}`
+            if (!seenBindingKey.has(dedupKey)) {
+              seenBindingKey.add(dedupKey)
+              bindings.push({ role: staged.role, asset: assetRef })
+              assetRefs.push(assetRef)
+            }
+          }
+          for (const existing of entry.existingAssets ?? []) {
+            const existingRef = AssetRefSchema.parse(existing.asset)
+            const dedupKey = `${existing.role}\0${existingRef.assetId}`
+            if (!seenBindingKey.has(dedupKey)) {
+              seenBindingKey.add(dedupKey)
+              bindings.push({ role: existing.role, asset: existingRef })
+              assetRefs.push(existingRef)
+            }
           }
 
           const contentSha256 = sha256CanonicalJson({
@@ -5620,6 +5718,125 @@ export class WorkspaceStore {
           )
         }
 
+        let committedDraft: DraftRecord | null = null
+        if (input.draftAdvance && validatedDraftAdvanceId) {
+          const advancedRef = refsByKey[input.draftAdvance.artifactKey]
+          if (!advancedRef) {
+            throw new CoreStoreError(
+              "INTERNAL_ERROR",
+              `Draft advance artifact key "${input.draftAdvance.artifactKey}" was not committed.`,
+            )
+          }
+          this.db
+            .prepare(
+              "UPDATE drafts SET head_revision = ?, updated_at = ? WHERE draft_id = ?",
+            )
+            .run(advancedRef.revision, committedAt, validatedDraftAdvanceId)
+          const updatedRow = this.selectDraftRow(validatedDraftAdvanceId)
+          if (!updatedRow) {
+            throw new CoreStoreError(
+              "INTERNAL_ERROR",
+              `Draft "${validatedDraftAdvanceId}" vanished during commit.`,
+            )
+          }
+          committedDraft = this.hydrateDraftRow(updatedRow)
+          emittedEvents.push(
+            this.insertEventRowInTx({
+              projectId,
+              eventType: "draft.head.advanced",
+              operationId,
+              artifactRef: advancedRef,
+              actorId,
+              payload: {
+                draftId: committedDraft.draftId,
+                previousHead: input.draftAdvance.expectedHead,
+                head: advancedRef,
+                jobId: input.jobId,
+              },
+              createdAt: committedAt,
+            }),
+          )
+        } else if (input.draftCreate) {
+          const baseRef = refsByKey[input.draftCreate.artifactKey]
+          if (!baseRef) {
+            throw new CoreStoreError(
+              "INTERNAL_ERROR",
+              `Draft create artifact key "${input.draftCreate.artifactKey}" was not committed.`,
+            )
+          }
+          const newDraftId = input.draftCreate.draftId
+            ? assertSafeSegment(input.draftCreate.draftId, "draftId")
+            : `draft-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+          const existingDraft = this.selectDraftRow(newDraftId)
+          if (existingDraft) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Draft "${newDraftId}" already exists.`,
+              { details: { draftId: newDraftId } },
+            )
+          }
+          const approvedRow = this.db
+            .prepare(
+              "SELECT approved_revision FROM approved_heads WHERE artifact_id = ?",
+            )
+            .get(baseRef.id) as { approved_revision: number } | undefined
+          const baseApprovedRev = approvedRow?.approved_revision ?? null
+          this.db
+            .prepare(
+              `INSERT INTO drafts (
+                draft_id, workspace_id, project_id, artifact_id,
+                base_revision, base_approved_revision, head_revision,
+                author_id, status, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+            )
+            .run(
+              newDraftId,
+              this.workspaceId,
+              projectId,
+              baseRef.id,
+              baseRef.revision,
+              baseApprovedRev,
+              baseRef.revision,
+              actorId,
+              committedAt,
+              committedAt,
+            )
+          committedDraft = DraftRecordSchema.parse({
+            schemaVersion: SCHEMA_VERSION,
+            draftId: newDraftId,
+            workspaceId: this.workspaceId,
+            projectId,
+            artifactId: baseRef.id,
+            base: baseRef,
+            baseApproved:
+              baseApprovedRev !== null
+                ? { id: baseRef.id, revision: baseApprovedRev }
+                : null,
+            head: baseRef,
+            authorId: actorId,
+            status: "open",
+            createdAt: committedAt,
+            updatedAt: committedAt,
+          })
+          emittedEvents.push(
+            this.insertEventRowInTx({
+              projectId,
+              eventType: "draft.created",
+              operationId,
+              artifactRef: baseRef,
+              actorId,
+              payload: {
+                draftId: committedDraft.draftId,
+                base: committedDraft.base,
+                baseApproved: committedDraft.baseApproved,
+                head: committedDraft.head,
+                jobId: input.jobId,
+              },
+              createdAt: committedAt,
+            }),
+          )
+        }
+
         const primaryRef = refsByKey[input.primaryArtifactKey]
         if (!primaryRef) {
           throw new CoreStoreError(
@@ -5632,6 +5849,7 @@ export class WorkspaceStore {
           refsByKey,
           revisionsByKey,
           assetsByKey,
+          draft: committedDraft,
         })
 
         this.insertOperationRowInTx({

@@ -16,10 +16,14 @@ import {
   type AssetRef,
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
+  type BooleanOperationKind,
+  type BooleanOutputMode,
   type CheckpointCompactOutput,
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
   type ClientPatchInput,
+  type ConnectedComponentRecord,
+  type ConnectivityRule,
   type ContourAction,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
@@ -82,10 +86,16 @@ import {
   type RegularGrid,
   type RgbColor,
   SERVICE_PROTOCOL_VERSION,
+  type SegmentationBooleanOutput,
+  SegmentationBooleanOutputSchema,
+  type SegmentationComponentsOutput,
+  SegmentationComponentsOutputSchema,
   type SegmentationImportOutput,
   SegmentationImportOutputSchema,
   type SegmentationInspectOutput,
   SegmentationInspectOutputSchema,
+  type SegmentationOperandRef,
+  type SegmentationOperandSummary,
   type SegmentationOverlayOutput,
   SegmentationOverlayOutputSchema,
   type SegmentationReadMaskOutput,
@@ -988,6 +998,133 @@ export interface SpatialReconstructJobHandle {
   ) => Promise<SpatialReconstructResult>
 }
 
+export interface SegmentationBooleanOptions {
+  readonly left: SegmentationOperandRef
+  readonly right: SegmentationOperandRef
+  readonly outputMode?: BooleanOutputMode
+  readonly outputSegmentLabel?: string
+  readonly outputSegmentId?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly displayState?: readonly DisplayLayerState[]
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationBooleanWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationBooleanResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SegmentationBooleanOutput
+  readonly operation: BooleanOperationKind
+  readonly outputMode: BooleanOutputMode
+  readonly segmentation: ArtifactRef
+  readonly approvedHead: ArtifactRef | null
+  readonly draft: DraftRecord | null
+  readonly left: SegmentationOperandSummary
+  readonly right: SegmentationOperandSummary
+  readonly sources: readonly ArtifactRef[]
+  readonly outputSegment: SegmentationSegmentRecord
+  readonly leftVoxelCount: number
+  readonly rightVoxelCount: number
+  readonly resultVoxelCount: number
+  readonly resultVolumeMm3: number
+  readonly resultVolumeMl: number
+  readonly resultLogicalMaskSha256: string
+  readonly isEmpty: boolean
+  readonly grid: RegularGrid
+  readonly computedAt: string
+}
+
+export interface SegmentationBooleanJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SegmentationBooleanWaitOptions,
+  ) => Promise<SegmentationBooleanResult>
+}
+
+export interface SegmentationComponentsOptions {
+  readonly segmentation: ArtifactRef
+  readonly segmentId: string
+  readonly connectivity?: ConnectivityRule
+  readonly minVoxels?: number
+  readonly name?: string
+  readonly measurementArtifactId?: string
+  readonly createDraftFromComponentRank?: number
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly componentArtifactId?: string
+  readonly componentSegmentLabel?: string
+  readonly componentSegmentId?: string
+  readonly displayState?: readonly DisplayLayerState[]
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationComponentsWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationComponentsResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SegmentationComponentsOutput
+  readonly measurement: ArtifactRef
+  readonly measurementAsset: AssetRef
+  readonly sourceSegmentation: ArtifactRef
+  readonly sourceSegmentId: string
+  readonly connectivity: ConnectivityRule
+  readonly connectivityDescription: string
+  readonly minVoxels: number
+  readonly totalSourceVoxels: number
+  readonly totalSourceVolumeMm3: number
+  readonly totalSourceVolumeMl: number
+  readonly totalComponentCount: number
+  readonly filteredComponentCount: number
+  readonly excludedComponentCount: number
+  readonly components: readonly ConnectedComponentRecord[]
+  readonly extractedComponentRank: number | null
+  readonly extractedComponentId: string | null
+  readonly componentSegmentation: ArtifactRef | null
+  readonly draft: DraftRecord | null
+  readonly grid: RegularGrid
+  readonly computedAt: string
+}
+
+export interface SegmentationComponentsJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SegmentationComponentsWaitOptions,
+  ) => Promise<SegmentationComponentsResult>
+}
+
 export interface SpatialCompareGridsOptions {
   readonly source: ArtifactRef
   readonly target: ArtifactRef
@@ -1418,6 +1555,18 @@ export class ProjectClient {
       revision: number,
       options: SegmentationReadMaskOptions,
     ) => Promise<SegmentationReadMaskResult>
+    union: (
+      options: SegmentationBooleanOptions,
+    ) => Promise<SegmentationBooleanJobHandle>
+    intersect: (
+      options: SegmentationBooleanOptions,
+    ) => Promise<SegmentationBooleanJobHandle>
+    subtract: (
+      options: SegmentationBooleanOptions,
+    ) => Promise<SegmentationBooleanJobHandle>
+    components: (
+      options: SegmentationComponentsOptions,
+    ) => Promise<SegmentationComponentsJobHandle>
   }
 
   readonly nifti: {
@@ -1604,6 +1753,14 @@ export class ProjectClient {
           { id: segmentationId, revision },
           options,
         ),
+      union: (options: SegmentationBooleanOptions) =>
+        this.submitSegmentationBoolean("union", options),
+      intersect: (options: SegmentationBooleanOptions) =>
+        this.submitSegmentationBoolean("intersect", options),
+      subtract: (options: SegmentationBooleanOptions) =>
+        this.submitSegmentationBoolean("subtract", options),
+      components: (options: SegmentationComponentsOptions) =>
+        this.submitSegmentationComponents(options),
     })
 
     this.nifti = Object.freeze({
@@ -1770,6 +1927,280 @@ export class ProjectClient {
     options: SpatialVolumeOptions & SpatialVolumeWaitOptions,
   ): Promise<SpatialVolumeResult> {
     const handle = await this.submitSpatialVolume(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  async submitSegmentationBoolean(
+    operation: BooleanOperationKind,
+    options: SegmentationBooleanOptions,
+  ): Promise<SegmentationBooleanJobHandle> {
+    const operationId = `segmentation.${operation}`
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-seg-${operation}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      left: options.left,
+      right: options.right,
+      ...(options.outputMode !== undefined
+        ? { outputMode: options.outputMode }
+        : {}),
+      ...(options.outputSegmentLabel !== undefined
+        ? { outputSegmentLabel: options.outputSegmentLabel }
+        : {}),
+      ...(options.outputSegmentId !== undefined
+        ? { outputSegmentId: options.outputSegmentId }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.segmentationArtifactId !== undefined
+        ? { segmentationArtifactId: options.segmentationArtifactId }
+        : {}),
+      ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      ...(options.expectedHead !== undefined
+        ? { expectedHead: options.expectedHead }
+        : {}),
+      ...(options.displayState !== undefined
+        ? { displayState: options.displayState }
+        : {}),
+    }
+
+    const res = await this.executeOperation(operationId, payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: `Expected asynchronous job response from ${operationId}.`,
+        httpStatus: 200,
+        retryable: false,
+        operationId,
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SegmentationBooleanWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `${operationId} job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId,
+          })
+        }
+        const output = SegmentationBooleanOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          operation: output.operation,
+          outputMode: output.outputMode,
+          segmentation: output.segmentation,
+          approvedHead: output.approvedHead,
+          draft: output.draft,
+          left: output.left,
+          right: output.right,
+          sources: output.sources,
+          outputSegment: output.outputSegment,
+          leftVoxelCount: output.leftVoxelCount,
+          rightVoxelCount: output.rightVoxelCount,
+          resultVoxelCount: output.resultVoxelCount,
+          resultVolumeMm3: output.resultVolumeMm3,
+          resultVolumeMl: output.resultVolumeMl,
+          resultLogicalMaskSha256: output.resultLogicalMaskSha256,
+          isEmpty: output.isEmpty,
+          grid: output.grid,
+          computedAt: output.computedAt,
+        }
+      },
+    }
+  }
+
+  async booleanOp(
+    operation: BooleanOperationKind,
+    options: SegmentationBooleanOptions & SegmentationBooleanWaitOptions,
+  ): Promise<SegmentationBooleanResult> {
+    const handle = await this.submitSegmentationBoolean(operation, options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  async submitSegmentationComponents(
+    options: SegmentationComponentsOptions,
+  ): Promise<SegmentationComponentsJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-seg-components-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      segmentId: options.segmentId,
+      ...(options.connectivity !== undefined
+        ? { connectivity: options.connectivity }
+        : {}),
+      ...(options.minVoxels !== undefined
+        ? { minVoxels: options.minVoxels }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.measurementArtifactId !== undefined
+        ? { measurementArtifactId: options.measurementArtifactId }
+        : {}),
+      ...(options.createDraftFromComponentRank !== undefined
+        ? { createDraftFromComponentRank: options.createDraftFromComponentRank }
+        : {}),
+      ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      ...(options.expectedHead !== undefined
+        ? { expectedHead: options.expectedHead }
+        : {}),
+      ...(options.componentArtifactId !== undefined
+        ? { componentArtifactId: options.componentArtifactId }
+        : {}),
+      ...(options.componentSegmentLabel !== undefined
+        ? { componentSegmentLabel: options.componentSegmentLabel }
+        : {}),
+      ...(options.componentSegmentId !== undefined
+        ? { componentSegmentId: options.componentSegmentId }
+        : {}),
+      ...(options.displayState !== undefined
+        ? { displayState: options.displayState }
+        : {}),
+    }
+
+    const res = await this.executeOperation("segmentation.components", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from segmentation.components.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "segmentation.components",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SegmentationComponentsWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `segmentation.components job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "segmentation.components",
+          })
+        }
+        const output = SegmentationComponentsOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          measurement: output.measurement,
+          measurementAsset: output.measurementAsset,
+          sourceSegmentation: output.sourceSegmentation,
+          sourceSegmentId: output.sourceSegmentId,
+          connectivity: output.connectivity,
+          connectivityDescription: output.connectivityDescription,
+          minVoxels: output.minVoxels,
+          totalSourceVoxels: output.totalSourceVoxels,
+          totalSourceVolumeMm3: output.totalSourceVolumeMm3,
+          totalSourceVolumeMl: output.totalSourceVolumeMl,
+          totalComponentCount: output.totalComponentCount,
+          filteredComponentCount: output.filteredComponentCount,
+          excludedComponentCount: output.excludedComponentCount,
+          components: output.components,
+          extractedComponentRank: output.extractedComponentRank,
+          extractedComponentId: output.extractedComponentId,
+          componentSegmentation: output.componentSegmentation,
+          draft: output.draft,
+          grid: output.grid,
+          computedAt: output.computedAt,
+        }
+      },
+    }
+  }
+
+  async connectedComponents(
+    options: SegmentationComponentsOptions & SegmentationComponentsWaitOptions,
+  ): Promise<SegmentationComponentsResult> {
+    const handle = await this.submitSegmentationComponents(options)
     return handle.waitForResult({
       pollIntervalMs: options.pollIntervalMs,
       timeoutMs: options.timeoutMs,
