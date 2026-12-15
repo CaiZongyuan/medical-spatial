@@ -1,5 +1,8 @@
 import {
+  type AnnotationPlane,
   ApiErrorResponseSchema,
+  type ApplyStrokeOutput,
+  ApplyStrokeOutputSchema,
   type ArtifactKind,
   type ArtifactListData,
   ArtifactListResponseSchema,
@@ -9,8 +12,17 @@ import {
   type AssetRef,
   type AsyncOperationResponse,
   AsyncOperationResponseSchema,
+  type ClientPatchInput,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
+  type DraftCreateOutput,
+  DraftCreateOutputSchema,
+  type DraftInspectOutput,
+  DraftInspectOutputSchema,
+  type DraftListOutput,
+  DraftListOutputSchema,
+  type DraftRecord,
+  type DraftStatus,
   type ErrorCode,
   ErrorCodeSchema,
   type HealthResponse,
@@ -59,6 +71,7 @@ import {
   SegmentationReadMaskOutputSchema,
   type SegmentationSegmentRecord,
   type SegmentationOverlapEntry,
+  type SegmentationPatchRecord,
   type SegmentationSourceMetadata,
   type SliceObservation,
   type SliceObservationPlaneMapping,
@@ -71,6 +84,8 @@ import {
   SseEventEnvelopeSchema,
   type SseResyncSnapshot,
   SseResyncSnapshotSchema,
+  type StrokeObservationMapping,
+  type StrokeOperation,
   type StudyImportOutput,
   StudyImportOutputSchema,
   type SyncOperationResponse,
@@ -80,6 +95,7 @@ import {
   type UploadFileStageData,
   type UploadSession,
   UploadSessionResponseSchema,
+  type Vec2,
   type Vec3,
   type ViewerSnapshotOutput,
   ViewerSnapshotOutputSchema,
@@ -531,6 +547,54 @@ export interface SegmentationReadMaskResult extends SegmentationReadMaskOutput {
   readonly unpackSlice: (localZ?: number) => Uint8Array
 }
 
+export interface DraftCreateOptions {
+  readonly base: ArtifactRef
+  readonly draftId?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftCreateResult extends DraftCreateOutput {
+  readonly draft: DraftRecord
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface DraftListOptions {
+  readonly artifactId?: string
+  readonly status?: DraftStatus
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyStrokeOptions {
+  readonly commandId?: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly segmentId: string
+  readonly operation: StrokeOperation
+  readonly plane: AnnotationPlane
+  readonly sliceIndex: number
+  readonly pointsLPS?: readonly Vec3[]
+  readonly pointsPixel?: readonly Vec2[]
+  readonly observation?: StrokeObservationMapping
+  readonly radiusMm: number
+  readonly unit?: "mm"
+  readonly expectedGrid?: RegularGrid
+  readonly expectedFrameId?: string
+  readonly expectedGridDigestSha256?: string
+  readonly roiIjk?: [number, number, number, number, number, number]
+  readonly allowedSegmentIds?: readonly string[]
+  readonly clientPatch?: ClientPatchInput
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ApplyStrokeResult extends ApplyStrokeOutput {
+  readonly patch: SegmentationPatchRecord
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
 export interface ImageSliceOptions {
   readonly volume: ArtifactRef
   readonly plane?: ObservationPlane
@@ -894,6 +958,16 @@ export class ProjectClient {
     ) => Promise<NiftiImportMaskResult>
   }
 
+  readonly drafts: {
+    create: (options: DraftCreateOptions) => Promise<DraftCreateResult>
+    inspect: (
+      draftId: string,
+      options?: { signal?: AbortSignal },
+    ) => Promise<DraftInspectOutput>
+    list: (options?: DraftListOptions) => Promise<DraftListOutput>
+    applyStroke: (options: ApplyStrokeOptions) => Promise<ApplyStrokeResult>
+  }
+
   readonly observations: {
     slice: (options: ImageSliceOptions) => Promise<ImageSliceOutput>
     crop: (options: ImageCropOptions) => Promise<ImageCropOutput>
@@ -1036,6 +1110,14 @@ export class ProjectClient {
         this.importNiftiMask(options),
     })
 
+    this.drafts = Object.freeze({
+      create: (options: DraftCreateOptions) => this.createDraft(options),
+      inspect: (draftId: string, options?: { signal?: AbortSignal }) =>
+        this.inspectDraft(draftId, options),
+      list: (options?: DraftListOptions) => this.listDrafts(options),
+      applyStroke: (options: ApplyStrokeOptions) => this.applyStroke(options),
+    })
+
     this.observations = Object.freeze({
       slice: (options: ImageSliceOptions) => this.imageSlice(options),
       crop: (options: ImageCropOptions) => this.imageCrop(options),
@@ -1166,6 +1248,128 @@ export class ProjectClient {
       onProgress: options.onProgress,
       signal: options.signal,
     })
+  }
+
+  async createDraft(options: DraftCreateOptions): Promise<DraftCreateResult> {
+    const res = await this.executeOperation<DraftCreateOutput>(
+      "draft.create",
+      {
+        base: options.base,
+        ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.create")
+    const data = DraftCreateOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in draft.create response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "draft.create",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectDraft(
+    draftId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DraftInspectOutput> {
+    const res = await this.executeOperation<DraftInspectOutput>(
+      "draft.inspect",
+      { draftId },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.inspect")
+    return DraftInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async listDrafts(options?: DraftListOptions): Promise<DraftListOutput> {
+    const res = await this.executeOperation<DraftListOutput>(
+      "draft.list",
+      {
+        ...(options?.artifactId !== undefined
+          ? { artifactId: options.artifactId }
+          : {}),
+        ...(options?.status !== undefined ? { status: options.status } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.list")
+    return DraftListOutputSchema.parse(syncRes.data)
+  }
+
+  async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
+    const res = await this.executeOperation<ApplyStrokeOutput>(
+      "annotation.applyStroke",
+      {
+        ...(options.commandId !== undefined
+          ? { commandId: options.commandId }
+          : {}),
+        draftId: options.draftId,
+        expectedHead: options.expectedHead,
+        segmentId: options.segmentId,
+        operation: options.operation,
+        plane: options.plane,
+        sliceIndex: options.sliceIndex,
+        ...(options.pointsLPS !== undefined
+          ? { pointsLPS: [...options.pointsLPS] }
+          : {}),
+        ...(options.pointsPixel !== undefined
+          ? { pointsPixel: [...options.pointsPixel] }
+          : {}),
+        ...(options.observation !== undefined
+          ? { observation: options.observation }
+          : {}),
+        radiusMm: options.radiusMm,
+        ...(options.unit !== undefined ? { unit: options.unit } : {}),
+        ...(options.expectedGrid !== undefined
+          ? { expectedGrid: options.expectedGrid }
+          : {}),
+        ...(options.expectedFrameId !== undefined
+          ? { expectedFrameId: options.expectedFrameId }
+          : {}),
+        ...(options.expectedGridDigestSha256 !== undefined
+          ? { expectedGridDigestSha256: options.expectedGridDigestSha256 }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+        ...(options.allowedSegmentIds !== undefined
+          ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.clientPatch !== undefined
+          ? { clientPatch: options.clientPatch }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "annotation.applyStroke")
+    const data = ApplyStrokeOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in annotation.applyStroke response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "annotation.applyStroke",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
   }
 
   async inspectNiftiHeader(

@@ -915,4 +915,135 @@ describe("MS-27 spatial.volume E2E (Client Disconnect, Cross-Entrypoint, Restart
       "utf8",
     )
   }, 120_000)
+
+  it("rejects cross-project segmentation and measurementArtifactId with HTTP 403 PERMISSION_DENIED before idempotency lookup (0 jobs enqueued)", async () => {
+    const wsDir = makeTempDir("ms27-xproj-ws-")
+    const fixtureDir = makeTempDir("ms27-xproj-fix-")
+    const { volumePath, maskDir } = generateT2NiftiPhantomFixture(fixtureDir)
+    const workspaceId = "ws-ms27-xproj"
+
+    const { svc, writerToken } = await startService({
+      wsDir,
+      workspaceId,
+      allowedImportRoots: [fixtureDir],
+    })
+
+    const writer = createClient({
+      baseUrl: svc.baseUrl,
+      token: writerToken,
+      workspaceId,
+    })
+    await writer.projects.create({
+      projectId: "proj-a",
+      name: "Project A",
+      idempotencyKey: "xproj-create-a",
+    })
+    await writer.projects.create({
+      projectId: "proj-b",
+      name: "Project B",
+      idempotencyKey: "xproj-create-b",
+    })
+
+    const projA = writer.projects.open("proj-a")
+    const projB = writer.projects.open("proj-b")
+
+    const volA = await projA.nifti.importVolume({
+      source: { kind: "path", path: volumePath },
+      idempotencyKey: "xproj-vol-a",
+    })
+    const segA = (
+      await projA.nifti.importMask({
+        referenceVolume: volA.volume,
+        source: { kind: "path", path: maskDir },
+        idempotencyKey: "xproj-mask-a",
+        segments: [
+          {
+            segmentId: "seg-1-a",
+            segmentNumber: 1,
+            label: "Block A",
+            fileName: "t2_block.nii.gz",
+          },
+        ],
+      })
+    ).segmentation
+
+    const volB = await projB.nifti.importVolume({
+      source: { kind: "path", path: volumePath },
+      idempotencyKey: "xproj-vol-b",
+    })
+    const segB = (
+      await projB.nifti.importMask({
+        referenceVolume: volB.volume,
+        source: { kind: "path", path: maskDir },
+        idempotencyKey: "xproj-mask-b",
+        segments: [
+          {
+            segmentId: "seg-1-b",
+            segmentNumber: 1,
+            label: "Block B",
+            fileName: "t2_block.nii.gz",
+          },
+        ],
+      })
+    ).segmentation
+
+    const baseKeyA = "xproj-base-key-a"
+    await projA.computeVolume({
+      segmentation: segA,
+      measurementArtifactId: "meas-owned-a",
+      idempotencyKey: baseKeyA,
+    })
+    await projB.computeVolume({
+      segmentation: segB,
+      measurementArtifactId: "meas-owned-b",
+      idempotencyKey: "xproj-base-key-b",
+    })
+
+    const store = svc.workspaceRegistry.getMountedWorkspace(workspaceId).store
+    const jobsBefore = store.listJobs({ limit: 100 }).length
+
+    // 1. Reusing existing idempotencyKey in proj-a with segmentation owned by proj-b -> HTTP 403 PERMISSION_DENIED (NOT 409)
+    await expect(
+      projA.spatial.volume({
+        segmentation: segB,
+        idempotencyKey: baseKeyA,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof MedicalSpatialApiError &&
+        err.httpStatus === 403 &&
+        err.code === "PERMISSION_DENIED",
+    )
+
+    // 2. Cross-project measurementArtifactId with fresh key -> HTTP 403 PERMISSION_DENIED
+    await expect(
+      projA.spatial.volume({
+        segmentation: segA,
+        measurementArtifactId: "meas-owned-b",
+        idempotencyKey: "xproj-fresh-cross-meas",
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof MedicalSpatialApiError &&
+        err.httpStatus === 403 &&
+        err.code === "PERMISSION_DENIED",
+    )
+
+    // 3. Cross-project measurementArtifactId with reused key -> HTTP 403 PERMISSION_DENIED (NOT 409)
+    await expect(
+      projA.spatial.volume({
+        segmentation: segA,
+        measurementArtifactId: "meas-owned-b",
+        idempotencyKey: baseKeyA,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof MedicalSpatialApiError &&
+        err.httpStatus === 403 &&
+        err.code === "PERMISSION_DENIED",
+    )
+
+    // Strictly 0 new jobs enqueued by rejected cross-project requests
+    expect(store.listJobs({ limit: 100 }).length).toBe(jobsBefore)
+  }, 60_000)
 })

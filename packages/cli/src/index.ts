@@ -6,7 +6,11 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import {
+  type AnnotationPlane,
+  AnnotationPlaneSchema,
   ArtifactKindSchema,
+  type DraftStatus,
+  DraftStatusSchema,
   type ErrorCode,
   type JobRecord,
   type NiftiImportSource,
@@ -15,6 +19,8 @@ import {
   type ObservationRotateDeg,
   type OperationDescriptor,
   SCHEMA_VERSION,
+  type StrokeOperation,
+  StrokeOperationSchema,
   type Vec3,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -44,6 +50,10 @@ Commands:
   segmentation import                   Import a multi-frame DICOM BINARY SEG bound to a pinned CT volume
   segmentation inspect                  Inspect a pinned segmentation revision (segments, overlaps, approvedHead)
   segmentation read-mask                Read a local bitmap slice or ROI from a segment's D05 checkpoint
+  draft create                          Open an independent draft from a pinned segmentation revision
+  draft inspect                         Inspect a draft's base, head, approvedHead, edits, added/removed voxels & receipts
+  draft list                            List drafts in a project (optionally filtered by artifact or status)
+  draft stroke                          Apply a physical-mm paint/erase stroke inside an open draft
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
   spatial volume                        Compute physical volume(s) (mm^3, mL) for a pinned segmentation in background
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
@@ -95,7 +105,19 @@ Project & Query Options:
   --z <index>                           Zero-based global axial slice index (for 'segmentation read-mask')
   --z-range <z0,z1>                     Half-open global Z range (for 'segmentation read-mask')
   --bbox2d <x0,x1,y0,y1>                Optional half-open 2D ROI (for 'segmentation read-mask')
-  --roi <x0,x1,y0,y1,z0,z1>             Half-open 3D ROI (for 'segmentation read-mask')
+  --roi <x0,x1,y0,y1,z0,z1>             Half-open 3D ROI (for 'segmentation read-mask' or 'draft stroke')
+  --from <segId>@<rev>                  Pinned base segmentation reference (for 'draft create')
+  --draft <draftId>                     Draft identifier (for 'draft inspect', 'draft stroke')
+  --draft-id <draftId>                  Optional explicit draft identifier (for 'draft create')
+  --artifact <segId>                    Optional artifactId filter (for 'draft list')
+  --status <open|submitted|closed>      Optional status filter (for 'draft list')
+  --expected-head <segId>@<rev>         Expected current draft head (for 'draft stroke')
+  --op <paint|erase>                    Stroke operation (for 'draft stroke')
+  --plane <axial|coronal|sagittal>      Orthogonal slice plane (for 'draft stroke')
+  --slice <index>                       Zero-based slice index (for 'draft stroke')
+  --points <x,y,z;...>                  Semicolon-separated patient LPS mm vertices (for 'draft stroke')
+  --radius-mm <mm>                      Physical brush/erase radius in mm (for 'draft stroke')
+  --expected-frame-id <frameId>         Optional expected spatial frameId (for 'draft stroke')
   --encoding <packed-lsb|u8-base64>     Mask bitmap encoding (default: packed-lsb)
   --intensity-unit <unit>               Optional explicit intensity unit for 'nifti import-volume'
   --index <z>                           Zero-based slice index along the plane normal axis
@@ -734,6 +756,7 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--v1",
   "--center-lps",
   "--point-lps",
+  "--points",
   "--voxel",
   "--scale",
 ])
@@ -746,7 +769,7 @@ function normalizeNegativeOptionValues(argv: readonly string[]): string[] {
     if (
       NEGATIVE_NUMERIC_VALUE_FLAGS.has(arg) &&
       next !== undefined &&
-      /^-\d/.test(next)
+      /^-[\d.]/.test(next)
     ) {
       out.push(`${arg}=${next}`)
       i += 1
@@ -838,6 +861,17 @@ export async function runMedicalCli(
         "last-event-id": { type: "string" },
         "max-events": { type: "string" },
         "no-follow": { type: "boolean" },
+        from: { type: "string" },
+        draft: { type: "string" },
+        "draft-id": { type: "string" },
+        artifact: { type: "string" },
+        status: { type: "string" },
+        "expected-head": { type: "string" },
+        op: { type: "string" },
+        slice: { type: "string" },
+        points: { type: "string" },
+        "radius-mm": { type: "string" },
+        "expected-frame-id": { type: "string" },
       },
     })
 
@@ -2649,6 +2683,318 @@ export async function runMedicalCli(
         )
       }
       return 0
+    }
+
+    if (cmd === "draft") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      if (sub === "create") {
+        const fromRaw = values.from?.trim()
+        if (!fromRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--from <segId>@<rev>" is required for "medical draft create".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const base = parsePinnedArtifactRef(fromRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-create-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const created = await projectClient.drafts.create({
+          base,
+          draftId: values["draft-id"]?.trim() || undefined,
+          idempotencyKey,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "draft.create",
+                replayed: created.replayed,
+                data: {
+                  schemaVersion: created.schemaVersion,
+                  workspaceId: created.workspaceId,
+                  projectId: created.projectId,
+                  draft: created.draft,
+                  base: created.base,
+                  baseApproved: created.baseApproved,
+                  head: created.head,
+                  authorId: created.authorId,
+                },
+                receipt: created.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Draft: ${created.draft.draftId} base=${created.base.id}@${created.base.revision} head=${created.head.id}@${created.head.revision} approved=${created.baseApproved ? `${created.baseApproved.id}@${created.baseApproved.revision}` : "null"} author=${created.authorId}${created.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const draftId = values.draft?.trim() || positionals[2]?.trim()
+        if (!draftId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--draft <draftId>" is required for "medical draft inspect".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const inspected = await projectClient.drafts.inspect(draftId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "draft.inspect", data: inspected },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Draft: ${inspected.draft.draftId} status=${inspected.draft.status} author=${inspected.draft.authorId}\n` +
+              `Base: ${inspected.draft.base.id}@${inspected.draft.base.revision} | Head: ${inspected.draft.head.id}@${inspected.draft.head.revision} | ApprovedHead: ${inspected.approvedHead ? `${inspected.approvedHead.id}@${inspected.approvedHead.revision}` : "null"}\n` +
+              `Edits: ${inspected.totals.editCount} (+${inspected.totals.addedVoxels} / -${inspected.totals.removedVoxels}, net ${inspected.totals.netDeltaVoxels}) | Receipts: ${inspected.receipts.length}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "list") {
+        let status: DraftStatus | undefined
+        if (values.status !== undefined) {
+          const parsedStatus = DraftStatusSchema.safeParse(values.status.trim())
+          if (!parsedStatus.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--status" must be "open", "submitted", or "closed".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          status = parsedStatus.data
+        }
+        const listed = await projectClient.drafts.list({
+          artifactId: values.artifact?.trim() || undefined,
+          status,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "draft.list", data: listed },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (listed.items.length === 0) {
+          io.stdout(`No drafts found in project ${listed.projectId}.\n`)
+        } else {
+          for (const d of listed.items) {
+            io.stdout(
+              `${d.draftId}\t${d.status}\tbase=${d.base.id}@${d.base.revision}\thead=${d.head.id}@${d.head.revision}\tauthor=${d.authorId}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "stroke") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        const segmentRaw = values.segment?.[0]?.trim()
+        const opRaw = values.op?.trim()
+        const planeRaw = values.plane?.trim()
+        const sliceRaw = values.slice?.trim()
+        const pointsRaw = values.points?.trim()
+        const radiusRaw = values["radius-mm"]?.trim()
+
+        if (
+          !draftId ||
+          !expectedHeadRaw ||
+          !segmentRaw ||
+          !opRaw ||
+          !planeRaw ||
+          sliceRaw === undefined ||
+          !pointsRaw ||
+          !radiusRaw
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft", "--expected-head", "--segment", "--op", "--plane", "--slice", "--points", and "--radius-mm" are required for "medical draft stroke".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const parsedOp = StrokeOperationSchema.safeParse(opRaw)
+        if (!parsedOp.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--op" must be "paint" or "erase".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const parsedPlane = AnnotationPlaneSchema.safeParse(planeRaw)
+        if (!parsedPlane.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--plane" must be "axial", "coronal", or "sagittal".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sliceIndex = parseIntArg(sliceRaw, "slice")
+        const radiusMm = Number(radiusRaw)
+        if (!Number.isFinite(radiusMm) || radiusMm <= 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--radius-mm" must be a positive finite number in millimeters.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const pointsLPS: Vec3[] = pointsRaw
+          .split(";")
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .map((triple) => {
+            const parts = triple.split(",").map((s) => Number(s.trim()))
+            if (parts.length !== 3 || !parts.every((n) => Number.isFinite(n))) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--points" must be semicolon-separated "x,y,z" LPS mm coordinates.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            return [parts[0], parts[1], parts[2]] as Vec3
+          })
+        if (pointsLPS.length === 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--points" must include at least one "x,y,z" coordinate.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        let roiIjk: [number, number, number, number, number, number] | undefined
+        if (values.roi?.trim()) {
+          const roiParts = values.roi
+            .trim()
+            .split(",")
+            .map((s) => Number(s.trim()))
+          if (
+            roiParts.length !== 6 ||
+            !roiParts.every((n) => Number.isInteger(n) && n >= 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--roi" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          roiIjk = [
+            roiParts[0],
+            roiParts[1],
+            roiParts[2],
+            roiParts[3],
+            roiParts[4],
+            roiParts[5],
+          ]
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-stroke-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        const result = await projectClient.drafts.applyStroke({
+          draftId,
+          expectedHead,
+          segmentId: segmentRaw,
+          operation: parsedOp.data as StrokeOperation,
+          plane: parsedPlane.data as AnnotationPlane,
+          sliceIndex,
+          pointsLPS,
+          radiusMm,
+          ...(roiIjk ? { roiIjk } : {}),
+          ...(values["expected-frame-id"]?.trim()
+            ? { expectedFrameId: values["expected-frame-id"].trim() }
+            : {}),
+          idempotencyKey,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "annotation.applyStroke",
+                replayed: result.replayed,
+                data: {
+                  schemaVersion: result.schemaVersion,
+                  workspaceId: result.workspaceId,
+                  projectId: result.projectId,
+                  draftId: result.draftId,
+                  commandId: result.commandId,
+                  authorId: result.authorId,
+                  changed: result.changed,
+                  noChange: result.noChange,
+                  previousHead: result.previousHead,
+                  head: result.head,
+                  approvedHead: result.approvedHead,
+                  segmentId: result.segmentId,
+                  addedVoxels: result.addedVoxels,
+                  removedVoxels: result.removedVoxels,
+                  netDeltaVoxels: result.netDeltaVoxels,
+                  voxelCountBefore: result.voxelCountBefore,
+                  voxelCountAfter: result.voxelCountAfter,
+                  patch: result.patch,
+                  contentDigestSha256: result.contentDigestSha256,
+                  segmentationLogicalDigestSha256:
+                    result.segmentationLogicalDigestSha256,
+                  sources: result.sources,
+                  recomputedSlices: result.recomputedSlices,
+                },
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Stroke ${result.commandId} draft=${result.draftId} seg=${result.segmentId} head=${result.head.id}@${result.head.revision} changed=${result.changed} (+${result.addedVoxels}/-${result.removedVoxels}) encoding=${result.patch.encoding}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", or "stroke".`,
+        httpStatus: 400,
+        retryable: false,
+      })
     }
 
     throw new MedicalSpatialApiError({

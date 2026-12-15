@@ -26,6 +26,7 @@ import {
 import type { StoreFaultHooks, WorkspaceStore } from "./store.js"
 
 const AFFINE_SINGULARITY_EPSILON = 1e-12
+const AFFINE_BOTTOM_ROW_EPSILON = 1e-12
 
 export interface SpatialVolumeWorkerRequest {
   readonly sourceSegmentation: ArtifactRef
@@ -225,7 +226,26 @@ function inspectRawSegmentationPayloadGuards(
       },
     )
   }
-  const det = det3x3(rawAffine as number[])
+  const affine = rawAffine as number[]
+  if (
+    Math.abs(affine[12]) > AFFINE_BOTTOM_ROW_EPSILON ||
+    Math.abs(affine[13]) > AFFINE_BOTTOM_ROW_EPSILON ||
+    Math.abs(affine[14]) > AFFINE_BOTTOM_ROW_EPSILON ||
+    Math.abs(affine[15] - 1) > AFFINE_BOTTOM_ROW_EPSILON
+  ) {
+    throw new CoreStoreError(
+      "SPATIAL_MISMATCH",
+      `Segmentation ${segRef.id}@${segRef.revision} has a non-affine voxelToWorld bottom row (expected [0, 0, 0, 1]).`,
+      {
+        details: {
+          reason: "NON_AFFINE_GRID",
+          artifactId: segRef.id,
+          revision: segRef.revision,
+        },
+      },
+    )
+  }
+  const det = det3x3(affine)
   if (!Number.isFinite(det) || Math.abs(det) <= AFFINE_SINGULARITY_EPSILON) {
     throw new CoreStoreError(
       "SPATIAL_MISMATCH",
@@ -310,6 +330,77 @@ export function registerBuiltinSpatialComputeOperations(
     idempotencyRequired: true,
     projectScoped: true,
     resolveTargetArtifactId: (input) => input.measurementArtifactId,
+    assertAuthorized: ({ workspaceId, projectId, rawInput, resolveStore }) => {
+      // D03 Step 1: enforce cross-project artifact ownership BEFORE idempotency replay or conflict!
+      if (!projectId || rawInput === null || typeof rawInput !== "object") {
+        return
+      }
+      const store = resolveStore(workspaceId)
+      const body = rawInput as {
+        segmentation?: unknown
+        measurementArtifactId?: unknown
+      }
+
+      if (body.segmentation !== null && typeof body.segmentation === "object") {
+        const segObj = body.segmentation as { id?: unknown; revision?: unknown }
+        if (typeof segObj.id === "string" && segObj.id.trim().length > 0) {
+          const segId = segObj.id.trim()
+          if (
+            typeof segObj.revision === "number" &&
+            Number.isInteger(segObj.revision) &&
+            segObj.revision >= 1
+          ) {
+            const rev = store.getRevision({ id: segId, revision: segObj.revision })
+            if (rev && rev.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Segmentation ${segId}@${segObj.revision} does not belong to project "${projectId}".`,
+                {
+                  details: {
+                    projectId,
+                    artifactId: segId,
+                    revision: segObj.revision,
+                  },
+                },
+              )
+            }
+          }
+          const segArtifact = store.getArtifact(segId)
+          if (segArtifact && segArtifact.projectId !== projectId) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Segmentation "${segId}" does not belong to project "${projectId}".`,
+              {
+                details: {
+                  projectId,
+                  artifactId: segId,
+                },
+              },
+            )
+          }
+        }
+      }
+
+      if (
+        typeof body.measurementArtifactId === "string" &&
+        body.measurementArtifactId.trim().length > 0
+      ) {
+        const measId = body.measurementArtifactId.trim()
+        const measArtifact = store.getArtifact(measId)
+        if (measArtifact && measArtifact.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Measurement artifact "${measId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                projectId,
+                artifactId: measId,
+              },
+            },
+          )
+        }
+      }
+    },
     validateBeforeEnqueue: (input, ctx) => {
       inspectRawSegmentationPayloadGuards(
         ctx.store,

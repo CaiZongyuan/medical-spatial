@@ -91,15 +91,17 @@ function seedSegmentationRevision(
   store: WorkspaceStore,
   options: {
     artifactId: string
+    projectId?: string
     payloadOverrides?: Record<string, unknown>
     includeEmptySegment?: boolean
   },
 ) {
+  const projectId = options.projectId ?? "proj-vol"
   const grid = makeRegularGrid()
   // Seed a minimal volume revision first so source edges are valid
   const volBytes = new Uint8Array(10 * 8 * 6)
   const volRes = store.putVolume({
-    projectId: "proj-vol",
+    projectId,
     artifactId: `vol-for-${options.artifactId}`,
     name: "Reference Volume",
     actorId: "researcher-ms27",
@@ -111,7 +113,7 @@ function seedSegmentationRevision(
   // Stage fake checkpoint bytes and raw SEG bytes via CAS (putVolume/raw binary)
   const ckptBytes = Buffer.from("synthetic-d05-checkpoint-payload-ms27")
   const ckptAsset = store.putVolume({
-    projectId: "proj-vol",
+    projectId,
     artifactId: `aux-ckpt-${options.artifactId}`,
     name: "Aux Checkpoint Holder",
     actorId: "researcher-ms27",
@@ -266,7 +268,7 @@ function seedSegmentationRevision(
       .run(
         options.artifactId,
         store.workspaceId,
-        "proj-vol",
+        projectId,
         `Seeded Seg (${options.artifactId})`,
         now,
         now,
@@ -282,7 +284,7 @@ function seedSegmentationRevision(
       .run(
         options.artifactId,
         store.workspaceId,
-        "proj-vol",
+        projectId,
         `Seeded Seg (${options.artifactId})`,
         JSON.stringify(grid.spatial),
         JSON.stringify(payload),
@@ -640,6 +642,35 @@ describe("MS-27 spatial.volume Core Store, Permissions, Source Edges & Startup R
           err instanceof CoreStoreError && err.code === "SPATIAL_MISMATCH",
       )
 
+      const nonAffineSeg = seedSegmentationRevision(store, {
+        artifactId: "seg-non-affine",
+        payloadOverrides: {
+          regularGrid: makeRegularGrid({
+            voxelToWorld: [
+              1, 0, 0, 0,
+              0, 1, 0, 0,
+              0, 0, 1, 0,
+              0, 0, 1, 1,
+            ],
+          }),
+        },
+      })
+      await expect(
+        registry.execute({
+          operationId: "spatial.volume",
+          principal: WRITER_PRINCIPAL,
+          workspaceId: "ws-ms27-store",
+          projectId: "proj-vol",
+          idempotencyKey: "guard-non-affine",
+          input: { segmentation: nonAffineSeg },
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof CoreStoreError &&
+          err.code === "SPATIAL_MISMATCH" &&
+          err.details?.reason === "NON_AFFINE_GRID",
+      )
+
       await expect(
         registry.execute({
           operationId: "spatial.volume",
@@ -731,6 +762,17 @@ describe("MS-27 spatial.volume Core Store, Permissions, Source Edges & Startup R
       expect(recoveredJob!.error?.details?.reason).toBe("SERVICE_INTERRUPTED")
       expect(recoveredJob!.receipt).toBeNull()
 
+      // Calling failJob() again on an already-failed terminal job is an idempotent no-op
+      const seqBeforeDoubleFail = store.getLatestEventSequence()
+      const doubleFailed = store.failJob(
+        interruptedJobId,
+        { code: "INTERNAL_ERROR", message: "should not overwrite", retryable: false },
+        WRITER_PRINCIPAL.actorId,
+      )
+      expect(doubleFailed.error?.code).toBe("WORKER_FAILED")
+      expect(doubleFailed.error?.details?.reason).toBe("SERVICE_INTERRUPTED")
+      expect(store.getLatestEventSequence()).toBe(seqBeforeDoubleFail)
+
       // Zero partial measurement artifacts; input segmentation still 100% readable
       expect(
         store.listArtifactsPage({ projectId: "proj-vol", kind: "measurement" })
@@ -784,6 +826,122 @@ describe("MS-27 spatial.volume Core Store, Permissions, Source Edges & Startup R
       await registry.close()
     } finally {
       store?.close()
+    }
+  })
+
+  it("enforces D03 Step 1 cross-project ownership BEFORE idempotency replay/conflict on segmentation and measurementArtifactId", async () => {
+    const wsDir = makeTempDir("ms27-store-d03-xproj-")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms27-store",
+    })
+    try {
+      store.createProject({ projectId: "proj-a", name: "Project A" })
+      store.createProject({ projectId: "proj-b", name: "Project B" })
+      const segA = seedSegmentationRevision(store, {
+        artifactId: "seg-in-a",
+        projectId: "proj-a",
+      })
+      const segB = seedSegmentationRevision(store, {
+        artifactId: "seg-in-b",
+        projectId: "proj-b",
+      })
+
+      const multiProjWriter: AuthPrincipal = {
+        ...WRITER_PRINCIPAL,
+        allowedProjects: ["proj-a", "proj-b"],
+      }
+
+      const { adapter } = makeFakeVolumeWorkerAdapter()
+      const registry = new OperationRegistry({
+        resolveStore: () => store,
+        listWorkspaceIds: () => ["ws-ms27-store"],
+      })
+      registerDefaultCoreOperations(registry, {
+        workerAdapter: {
+          executeProbeCompute: async () => ({
+            ok: false,
+            error: { code: "UNSUPPORTED_OPERATION", message: "unused", retryable: false },
+          }),
+          executeSpatialVolume: adapter.executeSpatialVolume,
+        },
+      })
+
+      // 1. Commit a legitimate measurement in proj-a and another in proj-b
+      const execA = await registry.execute({
+        operationId: "spatial.volume",
+        principal: multiProjWriter,
+        workspaceId: "ws-ms27-store",
+        projectId: "proj-a",
+        idempotencyKey: "k-proj-a-1",
+        input: { segmentation: segA, measurementArtifactId: "meas-in-a" },
+      })
+      expect(execA.kind).toBe("job")
+      const execB = await registry.execute({
+        operationId: "spatial.volume",
+        principal: multiProjWriter,
+        workspaceId: "ws-ms27-store",
+        projectId: "proj-b",
+        idempotencyKey: "k-proj-b-1",
+        input: { segmentation: segB, measurementArtifactId: "meas-in-b" },
+      })
+      expect(execB.kind).toBe("job")
+      await registry.waitForAllJobs()
+
+      const jobsBeforeAttacks = store.listJobs({ limit: 50 }).length
+
+      // 2. Reuse existing idempotencyKey in proj-a with segmentation owned by proj-b ->
+      //    MUST fail with PERMISSION_DENIED (NEVER IDEMPOTENCY_CONFLICT or replay)!
+      await expect(
+        registry.execute({
+          operationId: "spatial.volume",
+          principal: multiProjWriter,
+          workspaceId: "ws-ms27-store",
+          projectId: "proj-a",
+          idempotencyKey: "k-proj-a-1",
+          input: { segmentation: segB },
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof CoreStoreError && err.code === "PERMISSION_DENIED",
+      )
+
+      // 3. Cross-project measurementArtifactId (fresh key) -> PERMISSION_DENIED synchronously, 0 jobs enqueued
+      await expect(
+        registry.execute({
+          operationId: "spatial.volume",
+          principal: multiProjWriter,
+          workspaceId: "ws-ms27-store",
+          projectId: "proj-a",
+          idempotencyKey: "k-proj-a-fresh-xmeas",
+          input: { segmentation: segA, measurementArtifactId: "meas-in-b" },
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof CoreStoreError && err.code === "PERMISSION_DENIED",
+      )
+
+      // 4. Cross-project measurementArtifactId (reused key) -> PERMISSION_DENIED (NEVER IDEMPOTENCY_CONFLICT)
+      await expect(
+        registry.execute({
+          operationId: "spatial.volume",
+          principal: multiProjWriter,
+          workspaceId: "ws-ms27-store",
+          projectId: "proj-a",
+          idempotencyKey: "k-proj-a-1",
+          input: { segmentation: segA, measurementArtifactId: "meas-in-b" },
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof CoreStoreError && err.code === "PERMISSION_DENIED",
+      )
+
+      // Zero jobs were enqueued by any of the rejected cross-project requests
+      expect(store.listJobs({ limit: 50 }).length).toBe(jobsBeforeAttacks)
+
+      await registry.close()
+    } finally {
+      store.close()
     }
   })
 })

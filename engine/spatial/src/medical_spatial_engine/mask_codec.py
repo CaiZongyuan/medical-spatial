@@ -164,6 +164,7 @@ def encode_mask_checkpoint(
     codec: str = DEFAULT_MASK_CODEC,
     compression_level: int = DEFAULT_MASK_COMPRESSION_LEVEL,
     chunk_depth_z: int = DEFAULT_MASK_CHUNK_DEPTH_Z,
+    precomputed_logical_mask_sha256: str | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Encode a 3D [z, y, x] binary ({0, 1}) mask into a D05 checkpoint manifest + payload."""
     nx, ny, nz = _validate_grid_for_codec(reference_grid)
@@ -305,7 +306,11 @@ def encode_mask_checkpoint(
 
     payload_bytes = b"".join(payload_parts)
     index_bytes = json.dumps(chunks, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    logical_sha = compute_canonical_logical_mask_sha256(mask_u8)
+    logical_sha = (
+        precomputed_logical_mask_sha256
+        if precomputed_logical_mask_sha256 is not None
+        else compute_canonical_logical_mask_sha256(mask_u8)
+    )
 
     manifest = {
         "schemaVersion": MASK_CHECKPOINT_SCHEMA_VERSION,

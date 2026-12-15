@@ -774,6 +774,53 @@ def handle_message(
                 False,
             )
 
+        if operation == "annotation.applyStroke":
+            from .annotation import (
+                AnnotationError,
+                run_annotation_apply_stroke_operation,
+            )
+
+            try:
+                result = run_annotation_apply_stroke_operation(
+                    payload.get("payload"),
+                    emit_stderr=emit_stderr,
+                )
+            except AnnotationError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing annotation.applyStroke.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "annotation.applyStroke",
+                    "result": result,
+                },
+                False,
+            )
+
         if operation in ("image.slice", "image.crop", "image.sample", "segmentation.overlay"):
             from .observation import (
                 ObservationError,

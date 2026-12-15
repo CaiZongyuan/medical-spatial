@@ -126,6 +126,7 @@ function httpStatusForCoreError(
     case "RESOURCE_NOT_FOUND":
       return 404
     case "REVISION_CONFLICT":
+    case "STALE_OBSERVATION":
     case "IDEMPOTENCY_CONFLICT":
     case "SERVICE_LOCK_CONFLICT":
     case "SERVICE_PROTOCOL_INCOMPATIBLE":

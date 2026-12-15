@@ -328,10 +328,15 @@ export function loadPinnedSegmentationForProject(
     return {
       revision: rev,
       segPayload: {
-        sourceFormat: "dicom-seg",
+        sourceFormat:
+          parsedSeg.data.sourceFormat ??
+          (parsedSeg.data.sourceSeg !== null ? "dicom-seg" : "nifti"),
         targetVolume: parsedSeg.data.targetVolume,
         regularGrid: parsedSeg.data.regularGrid,
         sourceSeg: parsedSeg.data.sourceSeg,
+        ...(parsedSeg.data.sourceNifti
+          ? { sourceNifti: parsedSeg.data.sourceNifti }
+          : {}),
         segmentCount: parsedSeg.data.segmentCount,
         segments: parsedSeg.data.segments,
         overlapSummary: parsedSeg.data.overlapSummary,
