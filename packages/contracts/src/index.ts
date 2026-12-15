@@ -152,6 +152,25 @@ import {
 } from "./io-nifti.js"
 
 import {
+  ApplyStrokeOutputSchema,
+  ClientPatchInputSchema,
+  DraftCreateInputSchema,
+  DraftCreateOutputSchema,
+  DraftInspectInputSchema,
+  DraftInspectOutputSchema,
+  DraftListInputSchema,
+  DraftListOutputSchema,
+  DraftRecordSchema,
+  EditStrokeInputSchema,
+  SegmentationPatchRecordSchema,
+  StrokeObservationMappingSchema,
+  WorkerAnnotationApplyStrokeDataSchema,
+  WorkerAnnotationApplyStrokePayloadSchema,
+  WorkerAnnotationApplyStrokeRequestSchema,
+  WorkerAnnotationApplyStrokeResponseSchema,
+} from "./annotation.js"
+
+import {
   ImageCropInputSchema,
   ImageCropOutputSchema,
   ImageSampleInputSchema,
@@ -173,6 +192,7 @@ import {
   WorkerSegmentationOverlayResponseSchema,
 } from "./obs.js"
 
+export * from "./annotation.js"
 export * from "./dicom-decode.js"
 export * from "./io-ct.js"
 export * from "./io-nifti.js"
@@ -469,6 +489,22 @@ export interface ContractJsonSchemas {
     WorkerNiftiDecodeMaskSetData: Record<string, unknown>
     WorkerNiftiDecodeMaskSetRequest: Record<string, unknown>
     WorkerNiftiDecodeMaskSetResponse: Record<string, unknown>
+    DraftRecord: Record<string, unknown>
+    StrokeObservationMapping: Record<string, unknown>
+    ClientPatchInput: Record<string, unknown>
+    SegmentationPatchRecord: Record<string, unknown>
+    DraftCreateInput: Record<string, unknown>
+    DraftCreateOutput: Record<string, unknown>
+    DraftInspectInput: Record<string, unknown>
+    DraftInspectOutput: Record<string, unknown>
+    DraftListInput: Record<string, unknown>
+    DraftListOutput: Record<string, unknown>
+    EditStrokeInput: Record<string, unknown>
+    ApplyStrokeOutput: Record<string, unknown>
+    WorkerAnnotationApplyStrokePayload: Record<string, unknown>
+    WorkerAnnotationApplyStrokeData: Record<string, unknown>
+    WorkerAnnotationApplyStrokeRequest: Record<string, unknown>
+    WorkerAnnotationApplyStrokeResponse: Record<string, unknown>
     SliceObservation: Record<string, unknown>
     ImageSliceInput: Record<string, unknown>
     ImageSliceOutput: Record<string, unknown>
@@ -907,6 +943,61 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerNiftiDecodeMaskSetResponse: z.toJSONSchema(
         WorkerNiftiDecodeMaskSetResponseSchema,
+      ) as Record<string, unknown>,
+      DraftRecord: z.toJSONSchema(DraftRecordSchema) as Record<string, unknown>,
+      StrokeObservationMapping: z.toJSONSchema(
+        StrokeObservationMappingSchema,
+      ) as Record<string, unknown>,
+      ClientPatchInput: z.toJSONSchema(ClientPatchInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationPatchRecord: z.toJSONSchema(
+        SegmentationPatchRecordSchema,
+      ) as Record<string, unknown>,
+      DraftCreateInput: z.toJSONSchema(DraftCreateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftCreateOutput: z.toJSONSchema(DraftCreateOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftInspectInput: z.toJSONSchema(DraftInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftInspectOutput: z.toJSONSchema(DraftInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftListInput: z.toJSONSchema(DraftListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      DraftListOutput: z.toJSONSchema(DraftListOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      EditStrokeInput: z.toJSONSchema(EditStrokeInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ApplyStrokeOutput: z.toJSONSchema(ApplyStrokeOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerAnnotationApplyStrokePayload: z.toJSONSchema(
+        WorkerAnnotationApplyStrokePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyStrokeData: z.toJSONSchema(
+        WorkerAnnotationApplyStrokeDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyStrokeRequest: z.toJSONSchema(
+        WorkerAnnotationApplyStrokeRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAnnotationApplyStrokeResponse: z.toJSONSchema(
+        WorkerAnnotationApplyStrokeResponseSchema,
       ) as Record<string, unknown>,
       SliceObservation: z.toJSONSchema(SliceObservationSchema) as Record<
         string,

@@ -114,16 +114,28 @@ export type SegmentationOverlapEntry = z.infer<
 
 // --- Segmentation Artifact Payload ---
 
+export const SegmentationSourceNiftiSummarySchema = z.looseObject({
+  referenceVolume: ArtifactRefSchema,
+  segmentCount: z.number().int().min(1),
+  sourceFiles: z.array(SafeUploadFileNameSchema).min(1),
+})
+
+export type SegmentationSourceNiftiSummary = z.infer<
+  typeof SegmentationSourceNiftiSummarySchema
+>
+
 export const SegmentationPayloadSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   kind: z.literal("segmentation"),
+  sourceFormat: z.enum(["dicom-seg", "nifti"]).optional(),
   targetVolume: ArtifactRefSchema,
   grid: RegularGridSchema,
   regularGrid: RegularGridSchema,
   overlapPolicy: z.literal("allow-overlap"),
   approvedHead: ArtifactRefSchema.nullable(),
   referenceStatus: z.enum(["unapproved-reference", "approved"]),
-  sourceSeg: SegmentationSourceMetadataSchema,
+  sourceSeg: SegmentationSourceMetadataSchema.nullable(),
+  sourceNifti: SegmentationSourceNiftiSummarySchema.optional(),
   segmentCount: z.number().int().min(1),
   segments: z.array(SegmentationSegmentRecordSchema).min(1),
   overlapSummary: z.array(SegmentationOverlapEntrySchema),
@@ -256,16 +268,6 @@ export const SegmentationInspectInputSchema = z.looseObject({
 
 export type SegmentationInspectInput = z.infer<
   typeof SegmentationInspectInputSchema
->
-
-export const SegmentationSourceNiftiSummarySchema = z.looseObject({
-  referenceVolume: ArtifactRefSchema,
-  segmentCount: z.number().int().min(1),
-  sourceFiles: z.array(SafeUploadFileNameSchema).min(1),
-})
-
-export type SegmentationSourceNiftiSummary = z.infer<
-  typeof SegmentationSourceNiftiSummarySchema
 >
 
 export const SegmentationInspectOutputSchema = z.looseObject({

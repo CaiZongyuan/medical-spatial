@@ -67,6 +67,10 @@ import {
   resolveAuthorizedProjectIds,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
+import {
+  type AnnotationWorkerAdapter,
+  registerBuiltinAnnotationOperations,
+} from "./annotation-operations.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -300,6 +304,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SegImportWorkerAdapter>,
     Partial<SegReadMaskWorkerAdapter>,
     Partial<NiftiWorkerAdapter>,
+    Partial<AnnotationWorkerAdapter>,
     Partial<ObservationWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
@@ -2011,6 +2016,13 @@ export function registerDefaultCoreOperations(
     allowedImportRoots: options?.allowedImportRoots,
     nowMs: options?.nowMs,
     getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinAnnotationOperations(registry, {
+    annotationWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeAnnotationApplyStroke === "function"
+        ? (options.workerAdapter as AnnotationWorkerAdapter)
+        : undefined,
   })
   registerBuiltinObservationOperations(registry, {
     observationWorkerAdapter:

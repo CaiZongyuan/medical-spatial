@@ -9,6 +9,8 @@ import {
   type GeometryProbeRuntimeResult,
   SCHEMA_VERSION,
   WORKER_PROTOCOL_VERSION,
+  WorkerAnnotationApplyStrokeRequestSchema,
+  WorkerAnnotationApplyStrokeResponseSchema,
   WorkerDicomDecodeCtRequestSchema,
   WorkerDicomDecodeCtResponseSchema,
   WorkerErrorResponseSchema,
@@ -47,6 +49,9 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import type {
+  AnnotationApplyStrokeWorkerRequest,
+  AnnotationApplyStrokeWorkerResult,
+  AnnotationWorkerAdapter,
   DicomCtDecodeWorkerAdapter,
   DicomCtDecodeWorkerRequest,
   DicomCtDecodeWorkerResult,
@@ -253,6 +258,7 @@ export class WorkerManager
     SegImportWorkerAdapter,
     SegReadMaskWorkerAdapter,
     NiftiWorkerAdapter,
+    AnnotationWorkerAdapter,
     ObservationWorkerAdapter
 {
   private readonly persistent: boolean
@@ -1185,6 +1191,29 @@ export class WorkerManager
       request,
       responseSchema: WorkerNiftiDecodeMaskSetResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
+  }
+
+  async executeAnnotationApplyStroke(
+    payload: AnnotationApplyStrokeWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<AnnotationApplyStrokeWorkerResult> {
+    const request = WorkerAnnotationApplyStrokeRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `ann-stroke-${++this.sequence}`,
+      type: "operation",
+      operation: "annotation.applyStroke",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "annotation.applyStroke",
+      request,
+      responseSchema: WorkerAnnotationApplyStrokeResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
       options,
     })
   }

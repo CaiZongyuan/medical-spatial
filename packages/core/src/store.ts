@@ -30,6 +30,10 @@ import {
   ArtifactRevisionDetailDataSchema,
   type AssetRef,
   AssetRefSchema,
+  type DraftRecord,
+  DraftRecordSchema,
+  type DraftStatus,
+  DraftStatusSchema,
   type JobProgress,
   JobProgressSchema,
   type JobRecord,
@@ -379,6 +383,100 @@ export interface CreateProjectIdempotentResult {
   project: ProjectRecord
   receipt: OperationReceipt
   replayed: boolean
+}
+
+export interface CreateDraftInput {
+  readonly projectId: string
+  readonly base: ArtifactRef
+  readonly draftId?: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+}
+
+export interface CreateDraftResult {
+  readonly draft: DraftRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommitDraftRevisionInput {
+  readonly projectId: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly actorId: string
+  readonly operationName: string
+  readonly operationVersion: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly stagingOpId: string
+  readonly stagedFiles: readonly StagedCasFileInput[]
+  readonly inheritedAssetBindings: readonly {
+    readonly role: string
+    readonly assetId: string
+    readonly mediaType: string
+  }[]
+  readonly sources: readonly {
+    readonly ref: ArtifactRef
+    readonly relation: string
+  }[]
+  readonly spatial?: SpatialReference
+  readonly artifactName: string
+  readonly buildRevisionPayloadAndOutput: (ctx: {
+    readonly resultingRevision: ArtifactRef
+    readonly assetsByKey: Readonly<Record<string, AssetRef>>
+    readonly committedAt: string
+  }) => {
+    readonly payload: Record<string, unknown>
+    readonly output: Record<string, unknown>
+    readonly eventPayload: Record<string, unknown>
+  }
+}
+
+export interface CommitDraftRevisionResult {
+  readonly draft: DraftRecord
+  readonly revision: RevisionRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface RecordDraftNoOpReceiptInput {
+  readonly projectId: string
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly actorId: string
+  readonly operationName: string
+  readonly operationVersion: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly buildOutput: (committedAt: string) => {
+    readonly output: Record<string, unknown>
+    readonly eventPayload: Record<string, unknown>
+  }
+}
+
+export interface RecordDraftNoOpReceiptResult {
+  readonly draft: DraftRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+interface RawDraftRow {
+  draft_id: string
+  workspace_id: string
+  project_id: string
+  artifact_id: string
+  base_revision: number
+  base_approved_revision: number | null
+  head_revision: number
+  author_id: string
+  status: string
+  created_at: string
+  updated_at: string
 }
 
 function encodeKeysetCursor(createdAt: string, id: string): string {
@@ -6248,5 +6346,1077 @@ export class WorkspaceStore {
       verifiedAt: report.checkedAt,
       issues,
     })
+  }
+
+  // --- Drafts & Atomic Draft Revision Commits (MS-20 / Plan §5.5 & §7.2) ---
+
+  private hydrateDraftRow(row: RawDraftRow): DraftRecord {
+    return DraftRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      draftId: row.draft_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      artifactId: row.artifact_id,
+      base: { id: row.artifact_id, revision: row.base_revision },
+      baseApproved:
+        row.base_approved_revision !== null
+          ? { id: row.artifact_id, revision: row.base_approved_revision }
+          : null,
+      head: { id: row.artifact_id, revision: row.head_revision },
+      authorId: row.author_id,
+      status: DraftStatusSchema.parse(row.status),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })
+  }
+
+  private selectDraftRow(draftId: string): RawDraftRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT draft_id, workspace_id, project_id, artifact_id,
+                base_revision, base_approved_revision, head_revision,
+                author_id, status, created_at, updated_at
+         FROM drafts
+         WHERE draft_id = ? AND workspace_id = ?`,
+      )
+      .get(draftId, this.workspaceId) as RawDraftRow | undefined
+  }
+
+  getDraft(draftId: string): DraftRecord | null {
+    this.assertOpen()
+    const safeId = assertSafeSegment(draftId, "draftId")
+    const row = this.selectDraftRow(safeId)
+    return row ? this.hydrateDraftRow(row) : null
+  }
+
+  listDrafts(filter?: {
+    projectId?: string
+    artifactId?: string
+    status?: DraftStatus
+  }): DraftRecord[] {
+    this.assertOpen()
+    const clauses: string[] = ["workspace_id = ?"]
+    const params: string[] = [this.workspaceId]
+    if (filter?.projectId) {
+      clauses.push("project_id = ?")
+      params.push(assertSafeSegment(filter.projectId, "projectId"))
+    }
+    if (filter?.artifactId) {
+      clauses.push("artifact_id = ?")
+      params.push(assertSafeSegment(filter.artifactId, "artifactId"))
+    }
+    if (filter?.status) {
+      clauses.push("status = ?")
+      params.push(DraftStatusSchema.parse(filter.status))
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT draft_id, workspace_id, project_id, artifact_id,
+                base_revision, base_approved_revision, head_revision,
+                author_id, status, created_at, updated_at
+         FROM drafts
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at ASC, draft_id ASC`,
+      )
+      .all(...params) as unknown as RawDraftRow[]
+    return rows.map((row) => this.hydrateDraftRow(row))
+  }
+
+  listDraftReceipts(projectId: string, draftId: string): OperationReceipt[] {
+    this.assertOpen()
+    const safeProject = assertSafeSegment(projectId, "projectId")
+    const safeDraft = assertSafeSegment(draftId, "draftId")
+    const rows = this.db
+      .prepare(
+        `SELECT operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+                idempotency_key, input_hash, status, artifact_id, artifact_revision,
+                result_json, error_json, created_at, completed_at
+         FROM operations
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND operation_name IN ('draft.create', 'annotation.applyStroke')
+         ORDER BY created_at ASC, operation_id ASC`,
+      )
+      .all(this.workspaceId, safeProject) as unknown as RawOperationRow[]
+
+    const matched: OperationReceipt[] = []
+    for (const row of rows) {
+      const receipt = this.rowToOperationReceipt(row, false)
+      const res = receipt.result as
+        | { draftId?: unknown; draft?: { draftId?: unknown } }
+        | null
+      if (
+        res &&
+        (res.draftId === safeDraft || res.draft?.draftId === safeDraft)
+      ) {
+        matched.push(receipt)
+      }
+    }
+    return matched
+  }
+
+  createDraft(input: CreateDraftInput): CreateDraftResult {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const base = ArtifactRefSchema.parse(input.base)
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const requestedDraftId = input.draftId
+      ? assertSafeSegment(input.draftId, "draftId")
+      : `draft-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "draft.create",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "draft.create" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "draft.create",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const storedDraftId =
+          typeof (storedOutput.draft as { draftId?: unknown } | undefined)
+            ?.draftId === "string"
+            ? (storedOutput.draft as { draftId: string }).draftId
+            : requestedDraftId
+        const draftRow = this.selectDraftRow(storedDraftId)
+        if (!draftRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Draft "${storedDraftId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        return {
+          draft: this.hydrateDraftRow(draftRow),
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const baseRevRow = this.db
+        .prepare(
+          `SELECT artifact_id, revision, project_id, kind
+           FROM revisions
+           WHERE artifact_id = ? AND revision = ? AND workspace_id = ?`,
+        )
+        .get(base.id, base.revision, this.workspaceId) as
+        | {
+            artifact_id: string
+            revision: number
+            project_id: string
+            kind: string
+          }
+        | undefined
+
+      if (!baseRevRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Base segmentation revision ${base.id}@${base.revision} does not exist.`,
+          { details: { artifactId: base.id, revision: base.revision } },
+        )
+      }
+      if (baseRevRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Base segmentation ${base.id}@${base.revision} does not belong to project "${projectId}".`,
+          {
+            details: {
+              projectId,
+              artifactId: base.id,
+              revision: base.revision,
+            },
+          },
+        )
+      }
+      if (baseRevRow.kind !== "segmentation") {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `Draft base ${base.id}@${base.revision} has kind "${baseRevRow.kind}", expected "segmentation".`,
+          {
+            details: {
+              artifactId: base.id,
+              revision: base.revision,
+              actualKind: baseRevRow.kind,
+            },
+          },
+        )
+      }
+
+      const existingDraft = this.selectDraftRow(requestedDraftId)
+      if (existingDraft) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${requestedDraftId}" already exists.`,
+          { details: { draftId: requestedDraftId } },
+        )
+      }
+
+      const approvedRow = this.db
+        .prepare(
+          "SELECT approved_revision FROM approved_heads WHERE artifact_id = ?",
+        )
+        .get(base.id) as { approved_revision: number } | undefined
+      const baseApprovedRevision = approvedRow?.approved_revision ?? null
+
+      this.db
+        .prepare(
+          `INSERT INTO drafts (
+            draft_id, workspace_id, project_id, artifact_id,
+            base_revision, base_approved_revision, head_revision,
+            author_id, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+        )
+        .run(
+          requestedDraftId,
+          this.workspaceId,
+          projectId,
+          base.id,
+          base.revision,
+          baseApprovedRevision,
+          base.revision,
+          actorId,
+          now,
+          now,
+        )
+
+      const draft = DraftRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        draftId: requestedDraftId,
+        workspaceId: this.workspaceId,
+        projectId,
+        artifactId: base.id,
+        base,
+        baseApproved:
+          baseApprovedRevision !== null
+            ? { id: base.id, revision: baseApprovedRevision }
+            : null,
+        head: base,
+        authorId: actorId,
+        status: "open",
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const output: Record<string, unknown> = {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: this.workspaceId,
+        projectId,
+        draft,
+        base: draft.base,
+        baseApproved: draft.baseApproved,
+        head: draft.head,
+        authorId: actorId,
+      }
+
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "draft.create",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: base.id,
+        artifactRevision: base.revision,
+        resultJson: JSON.stringify(output),
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventPayload = {
+        draftId: draft.draftId,
+        base: draft.base,
+        baseApproved: draft.baseApproved,
+        head: draft.head,
+      }
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "draft.created",
+          operationId,
+          base.id,
+          base.revision,
+          actorId,
+          JSON.stringify(eventPayload),
+          now,
+        )
+
+      this.db.exec("COMMIT;")
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "draft.created",
+        operationId,
+        artifactRef: base,
+        actorId,
+        payload: eventPayload,
+        createdAt: now,
+      })
+
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: "draft.create",
+        operationVersion,
+        workspaceId: this.workspaceId,
+        projectId,
+        actorId,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: base,
+        result: output,
+        error: null,
+        replayed: false,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      if (emittedEvent) {
+        this.emitEventToListeners(emittedEvent)
+      }
+      return { draft, output, receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to create draft in SQLite transaction.",
+        { cause: err },
+      )
+    }
+  }
+
+  commitDraftRevision(
+    input: CommitDraftRevisionInput,
+  ): CommitDraftRevisionResult {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const draftId = assertSafeSegment(input.draftId, "draftId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const expectedHead = ArtifactRefSchema.parse(input.expectedHead)
+    const idempotencyKey = input.idempotencyKey.trim()
+    const stageDir = stagingDirPath(this.paths.rootDir, input.stagingOpId)
+
+    const createdPhysicalFiles: Array<{ sha256: string; path: string }> = []
+    const cleanupUnreferencedCreatedFiles = (): void => {
+      for (const created of createdPhysicalFiles) {
+        if (!existsSync(created.path)) continue
+        try {
+          const refRow = this.db
+            .prepare("SELECT asset_id FROM assets WHERE sha256 = ?")
+            .get(created.sha256)
+          if (!refRow) {
+            unlinkSync(created.path)
+            pruneEmptyParentShardDirs(this.paths.assetsRootDir, created.path)
+          }
+        } catch {
+          // best-effort cleanup
+        }
+      }
+    }
+
+    const stagedByKey = new Map<
+      string,
+      {
+        key: string
+        asset: AssetRef
+        role: string
+      }
+    >()
+
+    try {
+      const seenSha = new Set<string>()
+      for (let i = 0; i < input.stagedFiles.length; i += 1) {
+        const fileSpec = input.stagedFiles[i]
+        const expectedSha256 = normalizeSha256(
+          fileSpec.expectedSha256,
+          "expectedSha256",
+        )
+        const mediaType = validateMediaType(fileSpec.mediaType)
+        const role = assertSafeSegment(fileSpec.role, "assetRole")
+
+        if (!existsSync(fileSpec.sourcePath)) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged draft asset "${fileSpec.key}" is missing.`,
+            { details: { draftId, fileKey: fileSpec.key } },
+          )
+        }
+
+        const verified = hashFileStreamingSync(fileSpec.sourcePath)
+        if (
+          verified.byteLength !== fileSpec.expectedByteLength ||
+          verified.sha256 !== expectedSha256
+        ) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged draft asset "${fileSpec.key}" failed byte-length or SHA-256 verification.`,
+            {
+              details: {
+                draftId,
+                fileKey: fileSpec.key,
+                expectedSha256,
+                actualSha256: verified.sha256,
+                expectedByteLength: fileSpec.expectedByteLength,
+                actualByteLength: verified.byteLength,
+              },
+            },
+          )
+        }
+
+        const targetAssetPath = assetDiskPath(this.paths.rootDir, verified.sha256)
+        const targetParentDir = resolveContainedPath(
+          this.paths.rootDir,
+          "assets",
+          "sha256",
+          verified.sha256.slice(0, 2),
+          verified.sha256.slice(2, 4),
+        )
+        mkdirSync(targetParentDir, { recursive: true })
+
+        if (existsSync(targetAssetPath)) {
+          if (!seenSha.has(verified.sha256)) {
+            const existing = hashFileStreamingSync(targetAssetPath)
+            if (
+              existing.byteLength !== verified.byteLength ||
+              existing.sha256 !== verified.sha256
+            ) {
+              throw new CoreStoreError(
+                "CORRUPT_ASSET",
+                "Existing content-addressed asset on disk failed integrity verification.",
+                {
+                  details: {
+                    expectedSha256: verified.sha256,
+                    actualSha256: existing.sha256,
+                  },
+                },
+              )
+            }
+          }
+          if (fileSpec.moveSource && existsSync(fileSpec.sourcePath)) {
+            unlinkSync(fileSpec.sourcePath)
+          }
+        } else {
+          if (fileSpec.moveSource) {
+            renameSync(fileSpec.sourcePath, targetAssetPath)
+          } else {
+            streamCopyAndHashSync(fileSpec.sourcePath, targetAssetPath)
+          }
+          createdPhysicalFiles.push({
+            sha256: verified.sha256,
+            path: targetAssetPath,
+          })
+        }
+
+        seenSha.add(verified.sha256)
+        stagedByKey.set(fileSpec.key, {
+          key: fileSpec.key,
+          role,
+          asset: AssetRefSchema.parse({
+            assetId: assetIdFromSha256(verified.sha256),
+            sha256: verified.sha256,
+            mediaType,
+            byteLength: verified.byteLength,
+          }),
+        })
+      }
+    } catch (err) {
+      tryRemoveDir(stageDir)
+      cleanupUnreferencedCreatedFiles()
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to stage draft stroke assets into immutable storage.",
+        { cause: err },
+      )
+    }
+
+    const committedAt = this.nowFn()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: input.operationName,
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        tryRemoveDir(stageDir)
+        cleanupUnreferencedCreatedFiles()
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "${input.operationName}" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: input.operationName,
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const draftRow = this.selectDraftRow(draftId)
+        const rev = receipt.artifactRef
+          ? this.getRevision(receipt.artifactRef)
+          : null
+        if (!draftRow || !rev) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            "Draft or revision referenced by stored stroke receipt could not be found.",
+          )
+        }
+        return {
+          draft: this.hydrateDraftRow(draftRow),
+          revision: rev,
+          output: (receipt.result ?? {}) as Record<string, unknown>,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const draftRow = this.selectDraftRow(draftId)
+      if (!draftRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Draft "${draftId}" does not exist.`,
+          { details: { draftId } },
+        )
+      }
+      if (draftRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Draft "${draftId}" does not belong to project "${projectId}".`,
+          { details: { draftId, projectId } },
+        )
+      }
+      if (draftRow.status !== "open") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" is "${draftRow.status}" and cannot accept edits.`,
+          {
+            details: {
+              reason: "DRAFT_NOT_OPEN",
+              draftId,
+              status: draftRow.status,
+            },
+          },
+        )
+      }
+      if (
+        draftRow.artifact_id !== expectedHead.id ||
+        draftRow.head_revision !== expectedHead.revision
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedHead.id}@${expectedHead.revision}.`,
+          {
+            details: {
+              reason: "STALE_DRAFT_HEAD",
+              draftId,
+              artifactId: draftRow.artifact_id,
+              expectedRevision: expectedHead.revision,
+              currentHeadRevision: draftRow.head_revision,
+            },
+            suggestions: [
+              "Inspect the current draft head via draft.inspect and re-submit against the latest revision, or open a new independent draft.",
+            ],
+          },
+        )
+      }
+
+      const artifactRow = this.db
+        .prepare(
+          "SELECT latest_revision FROM artifacts WHERE artifact_id = ? AND workspace_id = ?",
+        )
+        .get(draftRow.artifact_id, this.workspaceId) as
+        | { latest_revision: number }
+        | undefined
+      if (!artifactRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Target segmentation artifact "${draftRow.artifact_id}" does not exist.`,
+        )
+      }
+
+      const nextRevision = artifactRow.latest_revision + 1
+      const resultingRevision: ArtifactRef = {
+        id: draftRow.artifact_id,
+        revision: nextRevision,
+      }
+
+      // Upsert newly staged assets into assets table
+      const assetsByKey: Record<string, AssetRef> = {}
+      const upsertAssetStmt = this.db.prepare(
+        `INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(sha256) DO NOTHING`,
+      )
+      const selectAssetBySha = this.db.prepare(
+        "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE sha256 = ?",
+      )
+
+      for (const staged of stagedByKey.values()) {
+        upsertAssetStmt.run(
+          staged.asset.assetId,
+          staged.asset.sha256,
+          staged.asset.mediaType,
+          staged.asset.byteLength,
+          committedAt,
+        )
+        const existingAsset = selectAssetBySha.get(staged.asset.sha256) as {
+          asset_id: string
+          sha256: string
+          media_type: string
+          byte_length: number
+        }
+        assetsByKey[staged.key] = AssetRefSchema.parse({
+          assetId: existingAsset.asset_id,
+          sha256: existingAsset.sha256,
+          mediaType: existingAsset.media_type,
+          byteLength: existingAsset.byte_length,
+        })
+      }
+
+      const built = input.buildRevisionPayloadAndOutput({
+        resultingRevision,
+        assetsByKey,
+        committedAt,
+      })
+
+      const provenance = ProvenanceSchema.parse({
+        operationId,
+        operationVersion: input.operationVersion,
+        engineVersion: CORE_ENGINE_VERSION,
+        parametersHash: input.inputHash,
+        actorId,
+        createdAt: committedAt,
+      })
+
+      const contentSha256 = sha256CanonicalJson({
+        artifactId: draftRow.artifact_id,
+        revision: nextRevision,
+        parentRevision: expectedHead.revision,
+        payload: built.payload,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO revisions (
+            artifact_id, revision, workspace_id, project_id, kind, name,
+            parent_revision, spatial_json, payload_json, provenance_json,
+            content_sha256, created_at
+          ) VALUES (?, ?, ?, ?, 'segmentation', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          draftRow.artifact_id,
+          nextRevision,
+          this.workspaceId,
+          projectId,
+          input.artifactName,
+          expectedHead.revision,
+          input.spatial ? JSON.stringify(input.spatial) : null,
+          JSON.stringify(built.payload),
+          JSON.stringify(provenance),
+          contentSha256,
+          committedAt,
+        )
+
+      this.db
+        .prepare(
+          "UPDATE artifacts SET latest_revision = ?, updated_at = ? WHERE artifact_id = ?",
+        )
+        .run(nextRevision, committedAt, draftRow.artifact_id)
+
+      const insertRevAsset = this.db.prepare(
+        `INSERT OR IGNORE INTO revision_assets (artifact_id, revision, role, asset_id, media_type)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      for (const inherited of input.inheritedAssetBindings) {
+        insertRevAsset.run(
+          draftRow.artifact_id,
+          nextRevision,
+          inherited.role,
+          inherited.assetId,
+          inherited.mediaType,
+        )
+      }
+      for (const staged of stagedByKey.values()) {
+        const canonical = assetsByKey[staged.key]
+        insertRevAsset.run(
+          draftRow.artifact_id,
+          nextRevision,
+          staged.role,
+          canonical.assetId,
+          canonical.mediaType,
+        )
+      }
+
+      const insertSourceEdge = this.db.prepare(
+        `INSERT OR IGNORE INTO source_edges (
+          artifact_id, revision, source_artifact_id, source_revision, relation
+        ) VALUES (?, ?, ?, ?, ?)`,
+      )
+      for (const src of input.sources) {
+        insertSourceEdge.run(
+          draftRow.artifact_id,
+          nextRevision,
+          src.ref.id,
+          src.ref.revision,
+          src.relation,
+        )
+      }
+
+      this.db
+        .prepare(
+          "UPDATE drafts SET head_revision = ?, updated_at = ? WHERE draft_id = ?",
+        )
+        .run(nextRevision, committedAt, draftId)
+
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: draftRow.artifact_id,
+        artifactRevision: nextRevision,
+        resultJson: JSON.stringify(built.output),
+        createdAt: committedAt,
+        completedAt: committedAt,
+      })
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "draft.stroke.applied",
+          operationId,
+          draftRow.artifact_id,
+          nextRevision,
+          actorId,
+          JSON.stringify(built.eventPayload),
+          committedAt,
+        )
+
+      this.db.exec("COMMIT;")
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "draft.stroke.applied",
+        operationId,
+        artifactRef: resultingRevision,
+        actorId,
+        payload: built.eventPayload,
+        createdAt: committedAt,
+      })
+
+      const updatedDraft = this.hydrateDraftRow({
+        ...draftRow,
+        head_revision: nextRevision,
+        updated_at: committedAt,
+      })
+      const revision = this.getRevision(resultingRevision)!
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        workspaceId: this.workspaceId,
+        projectId,
+        actorId,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: resultingRevision,
+        result: built.output,
+        error: null,
+        replayed: false,
+        createdAt: committedAt,
+        completedAt: committedAt,
+      })
+
+      tryRemoveDir(stageDir)
+      if (emittedEvent) {
+        this.emitEventToListeners(emittedEvent)
+      }
+      return {
+        draft: updatedDraft,
+        revision,
+        output: built.output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      tryRemoveDir(stageDir)
+      cleanupUnreferencedCreatedFiles()
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to commit draft revision in SQLite transaction.",
+        { cause: err },
+      )
+    }
+  }
+
+  recordDraftNoOpReceipt(
+    input: RecordDraftNoOpReceiptInput,
+  ): RecordDraftNoOpReceiptResult {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const draftId = assertSafeSegment(input.draftId, "draftId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const expectedHead = ArtifactRefSchema.parse(input.expectedHead)
+    const idempotencyKey = input.idempotencyKey.trim()
+    const committedAt = this.nowFn()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: input.operationName,
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "${input.operationName}" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: input.operationName,
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const draftRow = this.selectDraftRow(draftId)
+        if (!draftRow) {
+          throw new CoreStoreError("RESOURCE_NOT_FOUND", `Draft "${draftId}" does not exist.`)
+        }
+        return {
+          draft: this.hydrateDraftRow(draftRow),
+          output: (receipt.result ?? {}) as Record<string, unknown>,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const draftRow = this.selectDraftRow(draftId)
+      if (!draftRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Draft "${draftId}" does not exist.`,
+          { details: { draftId } },
+        )
+      }
+      if (draftRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Draft "${draftId}" does not belong to project "${projectId}".`,
+          { details: { draftId, projectId } },
+        )
+      }
+      if (draftRow.status !== "open") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" is "${draftRow.status}" and cannot accept edits.`,
+          { details: { reason: "DRAFT_NOT_OPEN", draftId, status: draftRow.status } },
+        )
+      }
+      if (
+        draftRow.artifact_id !== expectedHead.id ||
+        draftRow.head_revision !== expectedHead.revision
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedHead.id}@${expectedHead.revision}.`,
+          {
+            details: {
+              reason: "STALE_DRAFT_HEAD",
+              draftId,
+              artifactId: draftRow.artifact_id,
+              expectedRevision: expectedHead.revision,
+              currentHeadRevision: draftRow.head_revision,
+            },
+          },
+        )
+      }
+
+      const built = input.buildOutput(committedAt)
+
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: expectedHead.id,
+        artifactRevision: expectedHead.revision,
+        resultJson: JSON.stringify(built.output),
+        createdAt: committedAt,
+        completedAt: committedAt,
+      })
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "draft.stroke.noop",
+          operationId,
+          expectedHead.id,
+          expectedHead.revision,
+          actorId,
+          JSON.stringify(built.eventPayload),
+          committedAt,
+        )
+
+      this.db.exec("COMMIT;")
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "draft.stroke.noop",
+        operationId,
+        artifactRef: expectedHead,
+        actorId,
+        payload: built.eventPayload,
+        createdAt: committedAt,
+      })
+
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        workspaceId: this.workspaceId,
+        projectId,
+        actorId,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: expectedHead,
+        result: built.output,
+        error: null,
+        replayed: false,
+        createdAt: committedAt,
+        completedAt: committedAt,
+      })
+
+      if (emittedEvent) {
+        this.emitEventToListeners(emittedEvent)
+      }
+      return {
+        draft: this.hydrateDraftRow(draftRow),
+        output: built.output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to record no-op draft stroke receipt.",
+        { cause: err },
+      )
+    }
   }
 }
