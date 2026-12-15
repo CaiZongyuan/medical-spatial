@@ -1,7 +1,4 @@
-# Local tooling and reference checkouts
-/.agents/
-/.claude/
-/skills-lock.json
+# Reference checkouts
 /references/
 
 # Superseded standalone feedback sketch
