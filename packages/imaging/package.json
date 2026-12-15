@@ -11,6 +11,16 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./embed-loader": {
+      "types": "./dist/embed-loader.d.ts",
+      "import": "./dist/embed-loader.js",
+      "default": "./dist/embed-loader.js"
+    },
+    "./embed-editor": {
+      "types": "./dist/embed-editor.d.ts",
+      "import": "./dist/embed-editor.js",
+      "default": "./dist/embed-editor.js"
     }
   },
   "files": [

@@ -6,12 +6,21 @@ import type {
   ResourceBudgetLimits,
   ViewerState,
 } from "@medical-spatial/imaging"
+import type {
+  EmbedStrokeTool,
+  FlushActionKind,
+} from "@medical-spatial/imaging/embed-editor"
 import "./styles.css"
 import {
   mountCoreHostView,
   type CoreHostViewHandle,
 } from "./core-view.js"
 import type { CoreHostConnectionConfig, CoreHostState } from "./core-client.js"
+import type {
+  EmbedHostConnectionConfig,
+  EmbedHostSummaryState,
+  EmbedHostViewHandle,
+} from "./embed-host-view.js"
 import {
   mountMprHostView,
   type MprHostConnectionConfig,
@@ -25,6 +34,9 @@ import {
 } from "./viewport.js"
 
 const mountTarget = document.getElementById("viewport-mount-target")
+const modeEmbedBtn = document.getElementById(
+  "host-mode-embed-btn",
+) as HTMLButtonElement | null
 const modeMprBtn = document.getElementById(
   "host-mode-mpr-btn",
 ) as HTMLButtonElement | null
@@ -69,10 +81,25 @@ function parseLandmarkParam(
 
 const params = new URLSearchParams(window.location.search)
 const rawMode = params.get("mode")
+const isEmbedModeInitial = rawMode === "embed"
 const isCoreModeInitial = rawMode === "core"
 const isMprModeInitial = rawMode === "mpr"
 const mprSourceParam = params.get("source") === "synthetic" ? "synthetic" : "core"
 const mprHydrateParam = params.get("hydrateMpr") !== "false"
+const embedLazyParam = params.get("lazy") === "true"
+const embedAutoOpenParam =
+  params.get("autoOpen") === "true" ||
+  (!embedLazyParam &&
+    Boolean(
+      params.get("workspaceId") &&
+        params.get("projectId") &&
+        (params.get("sessionToken") || params.get("token")),
+    ))
+const embedCommitDelayParam = Number(params.get("commitDelayMs") ?? 0)
+const embedReadOnlyParam = params.get("readOnly") === "true"
+const embedSliceParam = params.get("sliceIndex")
+  ? Number(params.get("sliceIndex"))
+  : undefined
 
 const serverUrl =
   params.get("baseUrl") ??
@@ -101,6 +128,21 @@ const initialMprConfig: Partial<MprHostConnectionConfig> = {
   hydrateMpr: mprHydrateParam,
 }
 
+const initialEmbedConfig: Partial<EmbedHostConnectionConfig> = {
+  ...initialCoreConfig,
+  draftId: params.get("draftId") ?? undefined,
+  segmentId: params.get("segmentId") ?? undefined,
+  sliceIndex:
+    embedSliceParam !== undefined && Number.isInteger(embedSliceParam)
+      ? embedSliceParam
+      : undefined,
+  commitDelayMs:
+    Number.isFinite(embedCommitDelayParam) && embedCommitDelayParam >= 0
+      ? embedCommitDelayParam
+      : 0,
+  readOnly: embedReadOnlyParam,
+}
+
 // Scrub sensitive credential query parameters from browser history/URL bar after reading on boot
 if (params.has("sessionToken") || params.has("token")) {
   const cleanParams = new URLSearchParams(params)
@@ -111,31 +153,54 @@ if (params.has("sessionToken") || params.has("token")) {
   window.history.replaceState(null, "", cleanUrl)
 }
 
-let activeViewKind: "mpr" | "core" | "m0" = isMprModeInitial
-  ? "mpr"
-  : isCoreModeInitial
-    ? "core"
-    : "m0"
+let activeViewKind: "embed" | "mpr" | "core" | "m0" = isEmbedModeInitial
+  ? "embed"
+  : isMprModeInitial
+    ? "mpr"
+    : isCoreModeInitial
+      ? "core"
+      : "m0"
 let m0Handle: DemoViewportHandle | null = null
 let coreHandle: CoreHostViewHandle | null = null
 let mprHandle: MprHostViewHandle | null = null
+let embedHandle: EmbedHostViewHandle | null = null
+let embedMountPromise: Promise<EmbedHostViewHandle | null> | null = null
 let lastReleasedTelemetry: ReturnType<DemoViewportHandle["getTelemetry"]> | null =
   null
 let lastReleasedMprState: ViewerState | null = null
+let lastReleasedEmbedState: EmbedHostSummaryState | null = null
 
 function updateHostMeta(
   m0State?: DemoViewportState,
   coreState?: CoreHostState,
   mprState?: ViewerState | null,
+  embedState?: EmbedHostSummaryState | null,
 ): void {
   if (!mountTarget || !stateLabel || !childCountEl) return
   childCountEl.textContent = String(mountTarget.children.length)
 
+  if (modeEmbedBtn) {
+    modeEmbedBtn.disabled = activeViewKind === "embed" && Boolean(embedHandle)
+  }
   if (modeMprBtn) modeMprBtn.disabled = activeViewKind === "mpr" && Boolean(mprHandle)
   if (modeCoreBtn) modeCoreBtn.disabled = activeViewKind === "core" && Boolean(coreHandle)
   if (modeM0Btn) modeM0Btn.disabled = activeViewKind === "m0" && Boolean(m0Handle)
 
-  if (activeViewKind === "mpr") {
+  if (activeViewKind === "embed") {
+    const st =
+      embedState !== undefined ? embedState : (embedHandle?.getState() ?? null)
+    if (!embedHandle || st?.disposed) {
+      stateLabel.textContent = "unmounted (embed released)"
+    } else if (st?.editor) {
+      stateLabel.textContent = `embed-editor (loaded=${st.toolsLoaded}, status=${st.editor.status}, draft=${st.editor.draftId ?? "-"}, rev=${st.editor.draftHead?.revision ?? "-"})`
+    } else if (st) {
+      stateLabel.textContent = `embed-editor (loaded=${st.toolsLoaded}, idle)`
+    } else {
+      stateLabel.textContent = "embed-editor (loading host)"
+    }
+    if (mountBtn) mountBtn.disabled = Boolean(embedHandle)
+    if (unmountBtn) unmountBtn.disabled = !embedHandle
+  } else if (activeViewKind === "mpr") {
     const st = mprState !== undefined ? mprState : (mprHandle?.getState() ?? null)
     if (!mprHandle || st?.disposed) {
       stateLabel.textContent = "unmounted (mpr released)"
@@ -189,11 +254,18 @@ function doUnmount(): void {
     lastReleasedMprState = current.getState()
     updateHostMeta(undefined, undefined, lastReleasedMprState)
   }
+  if (embedHandle) {
+    const current = embedHandle
+    embedHandle = null
+    current.unmount()
+    lastReleasedEmbedState = current.getState()
+    updateHostMeta(undefined, undefined, undefined, lastReleasedEmbedState)
+  }
 }
 
 function doMountM0(mode: HostDataMode = initialM0Mode): void {
   if (!mountTarget) return
-  if (coreHandle || mprHandle) doUnmount()
+  if (coreHandle || mprHandle || embedHandle) doUnmount()
   if (m0Handle) return
   activeViewKind = "m0"
   lastReleasedTelemetry = null
@@ -210,7 +282,7 @@ function doMountCore(
   autoConnect = true,
 ): void {
   if (!mountTarget) return
-  if (m0Handle || mprHandle) doUnmount()
+  if (m0Handle || mprHandle || embedHandle) doUnmount()
   if (coreHandle) return
   activeViewKind = "core"
   const mergedCfg: Partial<CoreHostConnectionConfig> = {
@@ -233,7 +305,7 @@ function doMountMpr(
   autoOpen = true,
 ): void {
   if (!mountTarget) return
-  if (m0Handle || coreHandle) doUnmount()
+  if (m0Handle || coreHandle || embedHandle) doUnmount()
   if (mprHandle) return
   activeViewKind = "mpr"
   lastReleasedMprState = null
@@ -250,7 +322,50 @@ function doMountMpr(
   updateHostMeta(undefined, undefined, mprHandle.getState())
 }
 
+async function doMountEmbed(
+  cfgOverride?: Partial<EmbedHostConnectionConfig>,
+  opts?: {
+    readonly autoLoad?: boolean
+    readonly autoOpen?: boolean
+    readonly sourceMode?: "core" | "synthetic"
+  },
+): Promise<EmbedHostViewHandle | null> {
+  if (!mountTarget) return null
+  if (m0Handle || coreHandle || mprHandle) doUnmount()
+  if (embedHandle) return embedHandle
+  activeViewKind = "embed"
+  lastReleasedEmbedState = null
+  const mergedCfg: Partial<EmbedHostConnectionConfig> = {
+    ...initialEmbedConfig,
+    ...cfgOverride,
+  }
+  const p = import("./embed-host-view.js").then((mod) => {
+    if (activeViewKind !== "embed") return null
+    embedHandle = mod.mountEmbedHostView(mountTarget, {
+      initialConfig: mergedCfg,
+      autoLoad: opts?.autoLoad ?? false,
+      autoOpen: opts?.autoOpen ?? embedAutoOpenParam,
+      sourceMode: opts?.sourceMode ?? mprSourceParam,
+      onStateChange: (next) =>
+        updateHostMeta(undefined, undefined, undefined, next),
+    })
+    updateHostMeta(undefined, undefined, undefined, embedHandle.getState())
+    return embedHandle
+  })
+  embedMountPromise = p
+  return p
+}
+
 function doReopen(): void {
+  if (activeViewKind === "embed") {
+    doUnmount()
+    void doMountEmbed(initialEmbedConfig, {
+      autoLoad: false,
+      autoOpen: embedAutoOpenParam,
+      sourceMode: mprSourceParam,
+    })
+    return
+  }
   if (activeViewKind === "mpr") {
     doUnmount()
     doMountMpr(initialMprConfig, mprSourceParam, true)
@@ -278,15 +393,24 @@ function doReopen(): void {
   doMountM0(initialM0Mode)
 }
 
+modeEmbedBtn?.addEventListener("click", () => {
+  void doMountEmbed(undefined, { autoLoad: false, autoOpen: false })
+})
 modeMprBtn?.addEventListener("click", () =>
   doMountMpr(undefined, "synthetic", true),
 )
 modeCoreBtn?.addEventListener("click", () => doMountCore(undefined, false))
 modeM0Btn?.addEventListener("click", () => doMountM0(initialM0Mode))
 mountBtn?.addEventListener("click", () => {
-  if (activeViewKind === "mpr") doMountMpr(undefined, mprSourceParam, true)
-  else if (activeViewKind === "core") doMountCore()
-  else doMountM0(initialM0Mode)
+  if (activeViewKind === "embed") {
+    void doMountEmbed(undefined, { autoLoad: false, autoOpen: false })
+  } else if (activeViewKind === "mpr") {
+    doMountMpr(undefined, mprSourceParam, true)
+  } else if (activeViewKind === "core") {
+    doMountCore()
+  } else {
+    doMountM0(initialM0Mode)
+  }
 })
 unmountBtn?.addEventListener("click", doUnmount)
 reopenBtn?.addEventListener("click", doReopen)
@@ -462,7 +586,78 @@ reopenBtn?.addEventListener("click", doReopen)
   unmount: () => doUnmount(),
 }
 
-if (isMprModeInitial) {
+// Expose deterministic M2 On-Demand Embeddable Annotation Editor handle for Chromium E2E & M2 Ship
+;(window as unknown as Record<string, unknown>).__MS_HOST_EMBED__ = {
+  whenReady: () => embedMountPromise ?? Promise.resolve(embedHandle),
+  getState: () => embedHandle?.getState() ?? lastReleasedEmbedState,
+  getEventLog: () => embedHandle?.getEventLog() ?? [],
+  getDraftRecord: (draftId: string) =>
+    embedHandle?.getDraftRecord(draftId) ?? null,
+  getAppliedCommitRequests: () =>
+    embedHandle?.getAppliedCommitRequests() ?? [],
+  loadToolsOnDemand: () => embedHandle?.loadToolsOnDemand() ?? null,
+  openCore: (cfg?: Partial<EmbedHostConnectionConfig>) =>
+    embedHandle?.openCore(cfg) ?? null,
+  switchStudyCore: (cfg: Partial<EmbedHostConnectionConfig>) =>
+    embedHandle?.switchStudyCore(cfg) ?? null,
+  openSynthetic: (opts?: Parameters<EmbedHostViewHandle["openSynthetic"]>[0]) =>
+    embedHandle?.openSynthetic(opts) ?? null,
+  setCommitDelayMs: (ms: number) => embedHandle?.setCommitDelayMs(ms),
+  setDisconnectMode: (disconnected: boolean) =>
+    embedHandle?.setDisconnectMode(disconnected),
+  setTool: (tool: EmbedStrokeTool) => embedHandle?.setTool(tool),
+  setRadiusMm: (radiusMm: number) => embedHandle?.setRadiusMm(radiusMm),
+  setSelectedSegment: (segId: string) => embedHandle?.setSelectedSegment(segId),
+  setSlice: (sliceIndex: number) => embedHandle?.setSlice(sliceIndex) ?? null,
+  beginStroke: (
+    px: [number, number],
+    opts?: { payloadBytesOverride?: number },
+  ) => embedHandle?.beginStroke(px, opts) ?? false,
+  moveStroke: (px: [number, number]) => embedHandle?.moveStroke(px) ?? false,
+  endStroke: (opts?: {
+    payloadBytesOverride?: number
+    commandId?: string
+    idempotencyKey?: string
+  }) => embedHandle?.endStroke(opts) ?? null,
+  performStroke: (
+    pts: Array<[number, number]>,
+    opts?: {
+      tool?: EmbedStrokeTool
+      radiusMm?: number
+      payloadBytesOverride?: number
+      commandId?: string
+      idempotencyKey?: string
+    },
+  ) => embedHandle?.performStroke(pts, opts) ?? null,
+  retryPending: () => embedHandle?.retryPending() ?? false,
+  rebaseAndRetryPending: (serverHead?: ArtifactRef) =>
+    embedHandle?.rebaseAndRetryPending(serverHead) ?? false,
+  discardPending: () => embedHandle?.discardPending() ?? 0,
+  flushBeforeAction: (action: FlushActionKind) =>
+    embedHandle?.flushBeforeAction(action) ?? null,
+  waitForPendingCommits: (draftId?: string) =>
+    embedHandle?.waitForPendingCommits(draftId) ?? null,
+  undo: () => embedHandle?.undo() ?? null,
+  redo: () => embedHandle?.redo() ?? null,
+  abortHostSignal: () => embedHandle?.abortHostSignal(),
+  mountEmbed: (
+    cfg?: Partial<EmbedHostConnectionConfig>,
+    opts?: {
+      autoLoad?: boolean
+      autoOpen?: boolean
+      sourceMode?: "core" | "synthetic"
+    },
+  ) => doMountEmbed(cfg, opts),
+  unmount: () => doUnmount(),
+}
+
+if (isEmbedModeInitial) {
+  void doMountEmbed(initialEmbedConfig, {
+    autoLoad: false,
+    autoOpen: embedAutoOpenParam,
+    sourceMode: mprSourceParam,
+  })
+} else if (isMprModeInitial) {
   doMountMpr(initialMprConfig, mprSourceParam, true)
 } else if (isCoreModeInitial) {
   doMountCore(initialCoreConfig, true)
