@@ -1160,6 +1160,115 @@ def handle_message(
                 False,
             )
 
+        if operation == "spatial.transformPoint":
+            from .spatial_transform import (
+                SpatialTransformError,
+                run_spatial_transform_point_operation,
+            )
+
+            try:
+                result = run_spatial_transform_point_operation(
+                    payload.get("payload"),
+                    emit_stderr=emit_stderr,
+                )
+            except SpatialTransformError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.transformPoint.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.transformPoint",
+                    "result": result,
+                },
+                False,
+            )
+
+        if operation == "spatial.resample":
+            from .spatial_transform import (
+                SpatialTransformError,
+                run_spatial_resample_operation,
+            )
+
+            def _emit_resample_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_spatial_resample_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_resample_progress,
+                    emit_stderr=emit_stderr,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
+                )
+            except SpatialTransformError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.resample.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.resample",
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

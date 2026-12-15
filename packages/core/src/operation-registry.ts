@@ -100,6 +100,10 @@ import {
   type SpatialReconstructWorkerAdapter,
   registerBuiltinSurfaceOperations,
 } from "./surface-operations.js"
+import {
+  type SpatialTransformWorkerAdapter,
+  registerBuiltinTransformOperations,
+} from "./transform-operations.js"
 import type {
   StagedCasFileInput,
   StagedMultiArtifactEntry,
@@ -320,7 +324,8 @@ export interface CoreOperationsWorkerAdapter
     Partial<SegmentOpsWorkerAdapter>,
     Partial<ObservationWorkerAdapter>,
     Partial<SpatialVolumeWorkerAdapter>,
-    Partial<SpatialReconstructWorkerAdapter> {}
+    Partial<SpatialReconstructWorkerAdapter>,
+    Partial<SpatialTransformWorkerAdapter> {}
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
 export const DEFAULT_RESERVED_INTERACTIVE_BYTES = 512 * 1024 * 1024
@@ -2288,6 +2293,16 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeSpatialReconstruct === "function"
         ? (options.workerAdapter as SpatialReconstructWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinTransformOperations(registry, {
+    spatialTransformWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialTransformPoint === "function" &&
+      typeof options.workerAdapter.executeSpatialResample === "function"
+        ? (options.workerAdapter as SpatialTransformWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,

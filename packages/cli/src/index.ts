@@ -66,6 +66,9 @@ Commands:
   spatial volume                        Compute physical volume(s) (mm^3, mL) for a pinned segmentation in background
   spatial reconstruct                   Reconstruct a patient-LPS VTK Flying Edges 3D surface for a pinned segment
   spatial inspect-mesh                  Inspect a pinned mesh@rev artifact and its live historical status
+  spatial compare-grids                 Compare two pinned resources' spatial frames and regular grids with explainable diffs
+  spatial transform-point               Explicitly transform 3D LPS mm points with declared direction, order, and inverse check
+  spatial resample                      Resample a pinned volume or binary segmentation onto a target grid as a new revision
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -771,6 +774,8 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--normal",
   "--voxel",
   "--scale",
+  "--outside-value",
+  "--matrix",
 ])
 
 function normalizeNegativeOptionValues(argv: readonly string[]): string[] {
@@ -905,6 +910,19 @@ export async function runMedicalCli(
         decimate: { type: "string" },
         "no-vtp": { type: "boolean" },
         "no-binary": { type: "boolean" },
+        source: { type: "string" },
+        target: { type: "string" },
+        "source-frame": { type: "string" },
+        "target-frame": { type: "string" },
+        direction: { type: "string" },
+        matrix: { type: "string", multiple: true },
+        "no-verify-inverse": { type: "boolean" },
+        "target-grid": { type: "string" },
+        "target-grid-json": { type: "string" },
+        interpolation: { type: "string" },
+        "outside-value": { type: "string" },
+        "tolerance-mm": { type: "string" },
+        "output-dtype": { type: "string" },
       },
     })
 
@@ -2676,9 +2694,347 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "compare-grids") {
+        const sourceArg = values.source?.trim()
+        const targetArg = values.target?.trim()
+        if (!sourceArg || !targetArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Both "--source <id>@<rev>" and "--target <id>@<rev>" are required for "medical spatial compare-grids".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sourceRef = parsePinnedArtifactRef(sourceArg)
+        const targetRef = parsePinnedArtifactRef(targetArg)
+        const toleranceMm =
+          values["tolerance-mm"] !== undefined
+            ? parseFiniteNumArg(values["tolerance-mm"], "tolerance-mm")
+            : undefined
+
+        const compared = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .spatial.compareGrids({
+            source: sourceRef,
+            target: targetRef,
+            ...(toleranceMm !== undefined ? { toleranceMm } : {}),
+          })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "spatial.compareGrids", data: compared },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Grid Comparison: ${compared.source.id}@${compared.source.revision} (${compared.sourceKind}) vs ${compared.target.id}@${compared.target.revision} (${compared.targetKind})\n` +
+              `Relation: ${compared.relation} | requiresResample=${compared.requiresResample} | requiresExplicitFrameTransform=${compared.requiresExplicitFrameTransform}\n` +
+              `Deltas: origin=${compared.originDeltaMm.toFixed(6)} mm | maxCorner=${compared.maxCornerDeltaMm.toFixed(6)} mm | orientation=${compared.orientationDeltaDeg.toFixed(4)} deg\n` +
+              `Explanation: ${compared.explanation}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "transform-point") {
+        const rawPointsStr = values.points?.trim()
+        if (!rawPointsStr) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--points <x,y,z;x2,y2,z2>" is required for "medical spatial transform-point".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const pointsList: [number, number, number][] = rawPointsStr
+          .split(";")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((entry) => {
+            const coords = parseFloatTupleArg(entry, 3, "points")
+            return [coords[0], coords[1], coords[2]]
+          })
+        if (pointsList.length === 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--points" must specify at least one x,y,z point.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const sourceFrameId = values["source-frame"]?.trim() || undefined
+        const targetFrameId = values["target-frame"]?.trim() || undefined
+        const sourceArtifact = values.source?.trim()
+          ? parsePinnedArtifactRef(values.source.trim())
+          : undefined
+        const targetArtifact = values.target?.trim()
+          ? parsePinnedArtifactRef(values.target.trim())
+          : undefined
+
+        const rawDirection = values.direction?.trim()
+        if (
+          rawDirection !== undefined &&
+          rawDirection !== "source-to-target" &&
+          rawDirection !== "target-to-source"
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--direction" must be "source-to-target" or "target-to-source".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const transforms = (values.matrix ?? []).map((rawMat, idx) => ({
+          kind: "affine4x4" as const,
+          matrix: parseFloatTupleArg(rawMat, 16, "matrix"),
+          orderIndex: idx,
+        }))
+
+        const result = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .spatial.transformPoint({
+            points: pointsList,
+            ...(sourceFrameId !== undefined ? { sourceFrameId } : {}),
+            ...(targetFrameId !== undefined ? { targetFrameId } : {}),
+            ...(sourceArtifact !== undefined ? { sourceArtifact } : {}),
+            ...(targetArtifact !== undefined ? { targetArtifact } : {}),
+            ...(rawDirection !== undefined ? { direction: rawDirection } : {}),
+            transforms,
+            verifyInverse: !values["no-verify-inverse"],
+          })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "spatial.transformPoint", data: result },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Transform Point (${result.direction}): ${result.inputFrameId} -> ${result.outputFrameId} [${result.coordinateSystem} ${result.unit}] transforms=${result.transformCount} maxInvErr=${result.maxInverseErrorMm.toExponential(3)} mm\n`,
+          )
+          for (const pt of result.points) {
+            io.stdout(
+              `  [${pt.index}] (${pt.inputPointLPS.join(", ")}) -> (${pt.transformedPointLPS.join(", ")})\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "resample") {
+        const sourceArg = values.source?.trim() || positionals[2]?.trim()
+        if (!sourceArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--source <artifactId>@<revision>" is required for "medical spatial resample".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sourceRef = parsePinnedArtifactRef(sourceArg)
+
+        const targetGridArg = values["target-grid"]?.trim()
+        const targetGridJsonArg = values["target-grid-json"]?.trim()
+        if (Boolean(targetGridArg) === Boolean(targetGridJsonArg)) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Specify exactly one of "--target-grid <id>@<rev>" or "--target-grid-json <json>" for "medical spatial resample".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const targetGridArtifact = targetGridArg
+          ? parsePinnedArtifactRef(targetGridArg)
+          : undefined
+        let targetGridObj: unknown
+        if (targetGridJsonArg) {
+          try {
+            targetGridObj = JSON.parse(targetGridJsonArg) as unknown
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--target-grid-json" must be valid JSON.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        }
+
+        const rawInterp = values.interpolation?.trim()
+        if (
+          rawInterp !== undefined &&
+          rawInterp !== "nearest" &&
+          rawInterp !== "linear" &&
+          rawInterp !== "bspline"
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--interpolation" must be "nearest", "linear", or "bspline".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const outsideValue =
+          values["outside-value"] !== undefined
+            ? parseFiniteNumArg(values["outside-value"], "outside-value")
+            : undefined
+        const toleranceMm =
+          values["tolerance-mm"] !== undefined
+            ? parseFiniteNumArg(values["tolerance-mm"], "tolerance-mm")
+            : undefined
+        const outputDtype = values["output-dtype"]?.trim() || undefined
+
+        const rawDirection = values.direction?.trim()
+        if (
+          rawDirection !== undefined &&
+          rawDirection !== "source-to-target" &&
+          rawDirection !== "target-to-source"
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--direction" must be "source-to-target" or "target-to-source".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const matrixFlags = values.matrix ?? []
+        const transformSpec =
+          matrixFlags.length > 0 || rawDirection !== undefined
+            ? {
+                direction: rawDirection ?? "source-to-target",
+                transforms: matrixFlags.map((rawMat, idx) => ({
+                  kind: "affine4x4" as const,
+                  matrix: parseFloatTupleArg(rawMat, 16, "matrix"),
+                  orderIndex: idx,
+                })),
+              }
+            : undefined
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-resample-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+        const name = values.name?.trim() || undefined
+        const outputArtifactId = values["artifact-id"]?.trim() || undefined
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          source: sourceRef,
+          ...(targetGridArtifact ? { targetGridArtifact } : {}),
+          ...(targetGridObj !== undefined ? { targetGrid: targetGridObj } : {}),
+          ...(transformSpec ? { transform: transformSpec } : {}),
+          ...(rawInterp !== undefined ? { interpolation: rawInterp } : {}),
+          ...(outsideValue !== undefined ? { outsideValue } : {}),
+          ...(toleranceMm !== undefined ? { toleranceMm } : {}),
+          ...(outputDtype !== undefined ? { outputDtype } : {}),
+          ...(name ? { name } : {}),
+          ...(outputArtifactId ? { outputArtifactId } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "spatial.resample",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+            expectedLatestRevision,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.resample job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  output?: { id: string; revision: number }
+                  outputKind?: string
+                  interpolation?: string
+                  outsideValue?: number
+                }
+              | null
+            if (resObj?.output) {
+              io.stdout(
+                `Resampled ${resObj.outputKind ?? "artifact"}: ${resObj.output.id}@${resObj.output.revision} (interp=${resObj.interpolation}, outside=${resObj.outsideValue})\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.resample job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.resample\n`)
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", or "inspect-mesh".`,
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", or "resample".`,
         httpStatus: 400,
         retryable: false,
       })

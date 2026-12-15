@@ -245,6 +245,26 @@ import {
   WorkerSchedulerTelemetrySchema,
   WorkerThreadBudgetSchema,
 } from "./scheduler.js"
+import {
+  ResampleInterpolationSchema,
+  SpatialAffineTransformStepSchema,
+  SpatialCompareGridsInputSchema,
+  SpatialCompareGridsOutputSchema,
+  SpatialExplicitTransformSpecSchema,
+  SpatialResampleInputSchema,
+  SpatialResampleOutputSchema,
+  SpatialTransformPointInputSchema,
+  SpatialTransformPointOutputSchema,
+  TransformDirectionSchema,
+  WorkerSpatialResampleDataSchema,
+  WorkerSpatialResamplePayloadSchema,
+  WorkerSpatialResampleRequestSchema,
+  WorkerSpatialResampleResponseSchema,
+  WorkerSpatialTransformPointDataSchema,
+  WorkerSpatialTransformPointPayloadSchema,
+  WorkerSpatialTransformPointRequestSchema,
+  WorkerSpatialTransformPointResponseSchema,
+} from "./spatial-transform.js"
 
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
@@ -260,6 +280,7 @@ export * from "./scheduler.js"
 export * from "./segment-ops.js"
 export * from "./service.js"
 export * from "./spatial-compute.js"
+export * from "./spatial-transform.js"
 export * from "./spatial.js"
 export * from "./store.js"
 export * from "./surface.js"
@@ -634,6 +655,24 @@ export interface ContractJsonSchemas {
     WorkerResourceLimits: Record<string, unknown>
     SchedulerResourceBudget: Record<string, unknown>
     WorkerSchedulerTelemetry: Record<string, unknown>
+    TransformDirection: Record<string, unknown>
+    ResampleInterpolation: Record<string, unknown>
+    SpatialAffineTransformStep: Record<string, unknown>
+    SpatialExplicitTransformSpec: Record<string, unknown>
+    SpatialCompareGridsInput: Record<string, unknown>
+    SpatialCompareGridsOutput: Record<string, unknown>
+    SpatialTransformPointInput: Record<string, unknown>
+    SpatialTransformPointOutput: Record<string, unknown>
+    SpatialResampleInput: Record<string, unknown>
+    SpatialResampleOutput: Record<string, unknown>
+    WorkerSpatialTransformPointPayload: Record<string, unknown>
+    WorkerSpatialTransformPointData: Record<string, unknown>
+    WorkerSpatialTransformPointRequest: Record<string, unknown>
+    WorkerSpatialTransformPointResponse: Record<string, unknown>
+    WorkerSpatialResamplePayload: Record<string, unknown>
+    WorkerSpatialResampleData: Record<string, unknown>
+    WorkerSpatialResampleRequest: Record<string, unknown>
+    WorkerSpatialResampleResponse: Record<string, unknown>
   }
 }
 
@@ -1321,6 +1360,62 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSchedulerTelemetry: z.toJSONSchema(
         WorkerSchedulerTelemetrySchema,
+      ) as Record<string, unknown>,
+      TransformDirection: z.toJSONSchema(TransformDirectionSchema) as Record<
+        string,
+        unknown
+      >,
+      ResampleInterpolation: z.toJSONSchema(
+        ResampleInterpolationSchema,
+      ) as Record<string, unknown>,
+      SpatialAffineTransformStep: z.toJSONSchema(
+        SpatialAffineTransformStepSchema,
+      ) as Record<string, unknown>,
+      SpatialExplicitTransformSpec: z.toJSONSchema(
+        SpatialExplicitTransformSpecSchema,
+      ) as Record<string, unknown>,
+      SpatialCompareGridsInput: z.toJSONSchema(
+        SpatialCompareGridsInputSchema,
+      ) as Record<string, unknown>,
+      SpatialCompareGridsOutput: z.toJSONSchema(
+        SpatialCompareGridsOutputSchema,
+      ) as Record<string, unknown>,
+      SpatialTransformPointInput: z.toJSONSchema(
+        SpatialTransformPointInputSchema,
+      ) as Record<string, unknown>,
+      SpatialTransformPointOutput: z.toJSONSchema(
+        SpatialTransformPointOutputSchema,
+      ) as Record<string, unknown>,
+      SpatialResampleInput: z.toJSONSchema(SpatialResampleInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialResampleOutput: z.toJSONSchema(
+        SpatialResampleOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialTransformPointPayload: z.toJSONSchema(
+        WorkerSpatialTransformPointPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialTransformPointData: z.toJSONSchema(
+        WorkerSpatialTransformPointDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialTransformPointRequest: z.toJSONSchema(
+        WorkerSpatialTransformPointRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialTransformPointResponse: z.toJSONSchema(
+        WorkerSpatialTransformPointResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialResamplePayload: z.toJSONSchema(
+        WorkerSpatialResamplePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialResampleData: z.toJSONSchema(
+        WorkerSpatialResampleDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialResampleRequest: z.toJSONSchema(
+        WorkerSpatialResampleRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialResampleResponse: z.toJSONSchema(
+        WorkerSpatialResampleResponseSchema,
       ) as Record<string, unknown>,
     },
   }
