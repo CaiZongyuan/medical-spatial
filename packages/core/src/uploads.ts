@@ -182,6 +182,37 @@ export function resolveAuthorizedImportDirectory(
   }
 }
 
+export function resolveAuthorizedImportPath(
+  rawPath: string,
+  allowedImportRoots: readonly string[],
+): { canonicalPath: string; matchedRoot: string; isDirectory: boolean } {
+  const { canonicalCandidate, matchedRoot } =
+    assertDirectoryPathWithinAllowedRoots(rawPath, allowedImportRoots)
+
+  if (!existsSync(canonicalCandidate)) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      "Authorized import path does not exist.",
+      { details: { reason: "IMPORT_PATH_NOT_FOUND" } },
+    )
+  }
+
+  const stat = statSync(canonicalCandidate)
+  if (!stat.isDirectory() && !stat.isFile()) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Authorized import path must be a regular file or directory.",
+      { details: { reason: "IMPORT_PATH_INVALID_TYPE" } },
+    )
+  }
+
+  return {
+    canonicalPath: realpathSync(canonicalCandidate),
+    matchedRoot,
+    isDirectory: stat.isDirectory(),
+  }
+}
+
 export function hashFileStreamingSync(filePath: string): {
   sha256: string
   byteLength: number
@@ -795,6 +826,7 @@ export function validateUploadSessionForImport(
     actorId: string
     nowMs?: () => number
     verifyFileDigests?: boolean
+    minFiles?: number
   },
 ): { session: UploadSession; filesDir: string } {
   const safeId = assertSafeSegment(input.uploadSessionId, "uploadSessionId")
@@ -835,18 +867,20 @@ export function validateUploadSessionForImport(
     )
   }
 
-  if (session.files.length < 2) {
+  const minFiles = input.minFiles ?? 2
+  if (session.files.length < minFiles) {
     throw new CoreStoreError(
       "INVALID_ARGUMENT",
-      `Upload session "${safeId}" contains fewer than 2 staged DICOM files (${session.files.length} staged).`,
+      `Upload session "${safeId}" contains fewer than ${minFiles} staged file(s) (${session.files.length} staged).`,
       {
         details: {
           reason: "INCOMPLETE_UPLOAD",
           uploadSessionId: safeId,
           fileCount: session.files.length,
+          minFiles,
         },
         suggestions: [
-          "Upload all single-frame CT DICOM slices before triggering study.import.",
+          `Upload at least ${minFiles} file(s) before triggering import.`,
         ],
       },
     )

@@ -69,6 +69,10 @@ import {
 } from "@medical-spatial/contracts"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
+import {
+  type NiftiWorkerAdapter,
+  registerBuiltinNiftiImportOperations,
+} from "./nifti-operations.js"
 import { stagingDirPath } from "./paths.js"
 import type {
   StagedCasFileInput,
@@ -282,7 +286,8 @@ export interface DicomCtDecodeWorkerAdapter {
 
 export interface CoreOperationsWorkerAdapter
   extends ProbeComputeWorkerAdapter,
-    Partial<DicomCtDecodeWorkerAdapter> {}
+    Partial<DicomCtDecodeWorkerAdapter>,
+    Partial<NiftiWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
@@ -1955,6 +1960,18 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeDicomDecodeCt === "function"
         ? (options.workerAdapter as DicomCtDecodeWorkerAdapter)
+        : undefined,
+    allowedImportRoots: options?.allowedImportRoots,
+    nowMs: options?.nowMs,
+    getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinNiftiImportOperations(registry, {
+    niftiWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeNiftiDecodeVolume === "function" &&
+      typeof options.workerAdapter.executeNiftiDecodeMaskSet === "function" &&
+      typeof options.workerAdapter.executeNiftiInspectHeader === "function"
+        ? (options.workerAdapter as NiftiWorkerAdapter)
         : undefined,
     allowedImportRoots: options?.allowedImportRoots,
     nowMs: options?.nowMs,
