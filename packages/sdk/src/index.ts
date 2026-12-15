@@ -63,6 +63,10 @@ import {
   type SliceObservation,
   type SliceObservationPlaneMapping,
   type MaskReadEncoding,
+  type MeasurementPayload,
+  type SpatialVolumeOutput,
+  SpatialVolumeOutputSchema,
+  type SpatialVolumeSegmentResult,
   type SseEventEnvelope,
   SseEventEnvelopeSchema,
   type SseResyncSnapshot,
@@ -100,6 +104,9 @@ export {
   type ImageSampleOutput,
   type SegmentationOverlayOutput,
   type ViewerSnapshotOutput,
+  type MeasurementPayload,
+  type SpatialVolumeOutput,
+  type SpatialVolumeSegmentResult,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -592,6 +599,57 @@ export interface ViewerSnapshotOptions {
   readonly signal?: AbortSignal
 }
 
+export interface SpatialVolumeOptions {
+  readonly segmentation: ArtifactRef
+  readonly segmentId?: string
+  readonly segmentIds?: readonly string[]
+  readonly name?: string
+  readonly measurementArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialVolumeWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialVolumeResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialVolumeOutput
+  readonly measurement: ArtifactRef
+  readonly measurementAsset: AssetRef
+  readonly sourceSegmentation: ArtifactRef
+  readonly grid: RegularGrid
+  readonly algorithmId: SpatialVolumeOutput["algorithmId"]
+  readonly algorithmVersion: SpatialVolumeOutput["algorithmVersion"]
+  readonly definition: SpatialVolumeOutput["definition"]
+  readonly toleranceMm3: number
+  readonly affineDeterminant: number
+  readonly voxelVolumeMm3: number
+  readonly segments: readonly SpatialVolumeSegmentResult[]
+  readonly totalMeasuredSegments: number
+  readonly computedAt: string
+}
+
+export interface SpatialVolumeJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialVolumeWaitOptions,
+  ) => Promise<SpatialVolumeResult>
+}
+
 function decodeBase64ToBytes(encoded: string): Uint8Array {
   const binary = globalThis.atob(encoded)
   const out = new Uint8Array(binary.length)
@@ -848,6 +906,10 @@ export class ProjectClient {
     ) => Promise<ViewerSnapshotOutput>
   }
 
+  readonly spatial: {
+    volume: (options: SpatialVolumeOptions) => Promise<SpatialVolumeJobHandle>
+  }
+
   constructor(
     client: MedicalSpatialClient,
     workspaceId: string,
@@ -984,7 +1046,126 @@ export class ProjectClient {
         this.viewerSnapshot(options),
     })
 
+    this.spatial = Object.freeze({
+      volume: (options: SpatialVolumeOptions) =>
+        this.submitSpatialVolume(options),
+    })
+
     Object.freeze(this)
+  }
+
+  async submitSpatialVolume(
+    options: SpatialVolumeOptions,
+  ): Promise<SpatialVolumeJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-volume-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      ...(options.segmentId !== undefined
+        ? { segmentId: options.segmentId }
+        : {}),
+      ...(options.segmentIds !== undefined
+        ? { segmentIds: options.segmentIds }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.measurementArtifactId !== undefined
+        ? { measurementArtifactId: options.measurementArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.volume", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from spatial.volume.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.volume",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialVolumeWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 120_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.volume job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.volume",
+          })
+        }
+        const output = SpatialVolumeOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          measurement: output.measurement,
+          measurementAsset: output.measurementAsset,
+          sourceSegmentation: output.sourceSegmentation,
+          grid: output.grid,
+          algorithmId: output.algorithmId,
+          algorithmVersion: output.algorithmVersion,
+          definition: output.definition,
+          toleranceMm3: output.toleranceMm3,
+          affineDeterminant: output.affineDeterminant,
+          voxelVolumeMm3: output.voxelVolumeMm3,
+          segments: output.segments,
+          totalMeasuredSegments: output.totalMeasuredSegments,
+          computedAt: output.computedAt,
+        }
+      },
+    }
+  }
+
+  async computeVolume(
+    options: SpatialVolumeOptions & SpatialVolumeWaitOptions,
+  ): Promise<SpatialVolumeResult> {
+    const handle = await this.submitSpatialVolume(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
   }
 
   async inspectNiftiHeader(

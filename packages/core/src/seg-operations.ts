@@ -262,7 +262,7 @@ function loadPinnedCtVolumeForProject(
   return { revision: rev, ctPayload: parsedCt.data }
 }
 
-interface NormalizedSegmentationPayload {
+export interface NormalizedSegmentationPayload {
   readonly sourceFormat: "dicom-seg" | "nifti"
   readonly targetVolume: { readonly id: string; readonly revision: number }
   readonly regularGrid: ReturnType<typeof SegmentationPayloadSchema.parse>["regularGrid"]
@@ -275,7 +275,7 @@ interface NormalizedSegmentationPayload {
   readonly segmentationLogicalDigestSha256: string
 }
 
-function loadPinnedSegmentationForProject(
+export function loadPinnedSegmentationForProject(
   store: WorkspaceStore,
   projectId: string,
   segRef: { id: string; revision: number },
