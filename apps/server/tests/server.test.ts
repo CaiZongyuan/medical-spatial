@@ -253,10 +253,21 @@ describe("@medical-spatial/server public HTTP & worker lifecycle", () => {
     const cliBody = HealthResponseSchema.parse(cliEnvelope.data.body)
     expect(containsLocalFilesystemPath(stdout)).toBe(false)
 
-    // Compare everything except ephemeral checkedAt timestamp
+    // Compare everything except ephemeral checkedAt timestamp and process-local worker PID
     const normalize = (r: typeof httpBody) => ({
       ...r,
-      data: { ...r.data, checkedAt: "<normalized>" },
+      data: {
+        ...r.data,
+        checkedAt: "<normalized>",
+        ...(r.data.scheduler
+          ? {
+              scheduler: {
+                ...r.data.scheduler,
+                interactiveWorkerPid: null,
+              },
+            }
+          : {}),
+      },
     })
     expect(normalize(cliBody)).toEqual(normalize(httpBody))
   }, 30_000)

@@ -67,6 +67,67 @@ STAGED_RESULT_FILENAME = "spatial-volume-result.json"
 SUPPORTED_MASK_REPRESENTATIONS = frozenset({"d05-binary-checkpoint"})
 GRID_ALIGNMENT_EPSILON = 1e-6
 MAX_TEST_STEP_DELAY_MS = 2000
+DEFAULT_WORKER_MAX_MEMORY_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+DEFAULT_RESERVED_INTERACTIVE_BYTES = 512 * 1024 * 1024  # 512 MiB
+
+
+def resolve_worker_memory_budget(
+    raw_limits: Any,
+) -> tuple[int, int, int, int]:
+    """Return (budget_bytes, reserved_interactive_bytes, available_heavy_bytes, requested_batch_size)."""
+    budget = DEFAULT_WORKER_MAX_MEMORY_BYTES
+    reserved = DEFAULT_RESERVED_INTERACTIVE_BYTES
+    requested_batch = 1
+
+    env_max = os.environ.get("MS_WORKER_MAX_MEMORY_BYTES", "").strip()
+    if env_max:
+        try:
+            parsed = int(env_max)
+            if parsed > 0:
+                budget = parsed
+        except ValueError:
+            pass
+
+    env_res = os.environ.get("MS_WORKER_RESERVED_INTERACTIVE_BYTES", "").strip()
+    if env_res:
+        try:
+            parsed = int(env_res)
+            if parsed >= 0:
+                reserved = parsed
+        except ValueError:
+            pass
+
+    if isinstance(raw_limits, dict):
+        raw_max = raw_limits.get("maxMemoryBytes")
+        if _is_strict_int(raw_max) and raw_max > 0:
+            budget = int(raw_max)
+        raw_res = raw_limits.get("reservedInteractiveBytes")
+        if _is_strict_int(raw_res) and raw_res >= 0:
+            reserved = int(raw_res)
+        raw_batch = raw_limits.get("chunkBatchSize")
+        if _is_strict_int(raw_batch) and 1 <= raw_batch <= 256:
+            requested_batch = int(raw_batch)
+
+    available_heavy = max(0, budget - reserved)
+    return budget, reserved, available_heavy, requested_batch
+
+
+def cleanup_staging_temp_files(output_dir: pathlib.Path | None) -> int:
+    """Remove any leftover .tmp staging files in output_dir on cancellation or abort."""
+    if output_dir is None or not output_dir.exists():
+        return 0
+    removed = 0
+    try:
+        for entry in output_dir.iterdir():
+            if entry.is_file() and (entry.name.endswith(".tmp") or entry.name == ".ms-cancel"):
+                try:
+                    entry.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
 
 # 256-entry lookup table mapping each byte value 0..255 to its set-bit count.
 _POPCOUNT_LUT = np.unpackbits(
@@ -480,8 +541,21 @@ def _count_segment_voxels_readonly_mmap(
     nx: int,
     ny: int,
     nz: int,
+    is_cancelled: Callable[[], bool] | None = None,
+    available_heavy_bytes: int | None = None,
+    budget_bytes: int | None = None,
+    reserved_interactive_bytes: int | None = None,
+    requested_batch_size: int = 1,
+    emit_stderr: Callable[[str], None] | None = None,
 ) -> tuple[int, list[int] | None, bool]:
     """Count set bits directly on verified D05 Zstd chunks via read-only mmap."""
+    if is_cancelled is not None and is_cancelled():
+        raise SpatialComputeError(
+            "CANCELLED",
+            f"spatial.volume was cancelled before processing segment '{segment_id}'.",
+            details={"reason": "CANCELLED_AT_SEGMENT_BOUNDARY", "segmentId": segment_id},
+            retryable=False,
+        )
     if manifest.get("empty") is True:
         try:
             validate_mask_checkpoint_manifest(manifest, 0)
@@ -557,10 +631,59 @@ def _count_segment_voxels_readonly_mmap(
         else np.uint8(0)
     )
 
+    # Pre-allocation resource budget check (shrink chunk batch size first; fail BEFORE allocating if still over budget)
+    if available_heavy_bytes is not None and chunks:
+        max_chunk_uncomp = max(int(c["uncompressedByteLength"]) for c in chunks)
+        max_chunk_comp = max(int(c["compressedByteLength"]) for c in chunks)
+        per_chunk_working_bytes = max_chunk_comp + max_chunk_uncomp * 2
+        effective_batch = max(1, requested_batch_size)
+        if per_chunk_working_bytes * effective_batch > available_heavy_bytes:
+            shrunk = max(1, available_heavy_bytes // max(1, per_chunk_working_bytes))
+            if shrunk < effective_batch and emit_stderr is not None:
+                emit_stderr(
+                    f"[spatial-worker] spatial.volume shrinking chunk batch from {effective_batch} to {shrunk} "
+                    f"for segment={segment_id} to stay within heavy budget {available_heavy_bytes}B"
+                )
+            effective_batch = shrunk
+        estimated_bytes = per_chunk_working_bytes * effective_batch
+        if estimated_bytes > available_heavy_bytes:
+            raise SpatialComputeError(
+                "LIMIT_EXCEEDED",
+                (
+                    f"Pre-allocation budget exceeded for segment '{segment_id}': "
+                    f"estimated {estimated_bytes} bytes exceeds available heavy budget {available_heavy_bytes} bytes."
+                ),
+                details={
+                    "reason": "RESOURCE_BUDGET_EXCEEDED",
+                    "segmentId": segment_id,
+                    "estimatedBytes": estimated_bytes,
+                    "budgetBytes": budget_bytes,
+                    "reservedInteractiveBytes": reserved_interactive_bytes,
+                    "availableHeavyBytes": available_heavy_bytes,
+                    "effectiveBatchSize": effective_batch,
+                },
+                retryable=False,
+                suggestions=[
+                    "Narrow segmentIds to a smaller subset of segments.",
+                    "Increase worker memory budget (maxMemoryBytes) or reduce reservedInteractiveBytes.",
+                ],
+            )
+
     voxel_count = 0
     with open(checkpoint_path, "rb") as handle:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             for chunk_entry in chunks:
+                if is_cancelled is not None and is_cancelled():
+                    raise SpatialComputeError(
+                        "CANCELLED",
+                        f"spatial.volume was cancelled at chunk {chunk_entry['chunkIndex']} of segment '{segment_id}'.",
+                        details={
+                            "reason": "CANCELLED_AT_CHUNK_BOUNDARY",
+                            "segmentId": segment_id,
+                            "chunkIndex": chunk_entry["chunkIndex"],
+                        },
+                        retryable=False,
+                    )
                 offset = int(chunk_entry["byteOffset"])
                 comp_len = int(chunk_entry["compressedByteLength"])
                 comp_bytes = mm[offset : offset + comp_len]
@@ -611,6 +734,7 @@ def run_spatial_volume_operation(
     *,
     emit_progress: Callable[[int, str, str], None] | None = None,
     emit_stderr: Callable[[str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute spatial.volume over pinned read-only D05 mask checkpoints."""
 
@@ -732,6 +856,9 @@ def run_spatial_volume_operation(
 
     total_segments = len(segments_in)
     step_delay_ms = _resolve_test_step_delay_ms()
+    budget_bytes, reserved_interactive_bytes, available_heavy_bytes, requested_batch_size = (
+        resolve_worker_memory_budget(raw_payload.get("limits"))
+    )
     _log(
         f"[spatial-worker] spatial.volume start seg={source_seg_ref['id']}@{source_seg_ref['revision']} "
         f"segments={total_segments} det={det:.12g} voxelVolumeMm3={voxel_volume_mm3:.12g}"
@@ -851,17 +978,45 @@ def run_spatial_volume_operation(
                 details={"segmentId": segment_id, "field": "checkpointAssetId"},
             )
 
+        if is_cancelled is not None and is_cancelled():
+            cleanup_staging_temp_files(output_dir)
+            raise SpatialComputeError(
+                "CANCELLED",
+                "spatial.volume was cancelled before measuring next segment.",
+                details={"reason": "CANCELLED_AT_SEGMENT_BOUNDARY", "segmentId": segment_id},
+                retryable=False,
+            )
+
         if step_delay_ms > 0:
             time.sleep(step_delay_ms / 1000.0)
+            if is_cancelled is not None and is_cancelled():
+                cleanup_staging_temp_files(output_dir)
+                raise SpatialComputeError(
+                    "CANCELLED",
+                    "spatial.volume was cancelled before decoding segment checkpoint.",
+                    details={"reason": "CANCELLED_AT_SEGMENT_BOUNDARY", "segmentId": segment_id},
+                    retryable=False,
+                )
 
-        voxel_count, bbox_ijk, is_empty = _count_segment_voxels_readonly_mmap(
-            manifest=manifest,
-            checkpoint_path=ckpt_path,
-            segment_id=segment_id,
-            nx=nx,
-            ny=ny,
-            nz=nz,
-        )
+        try:
+            voxel_count, bbox_ijk, is_empty = _count_segment_voxels_readonly_mmap(
+                manifest=manifest,
+                checkpoint_path=ckpt_path,
+                segment_id=segment_id,
+                nx=nx,
+                ny=ny,
+                nz=nz,
+                is_cancelled=is_cancelled,
+                available_heavy_bytes=available_heavy_bytes,
+                budget_bytes=budget_bytes,
+                reserved_interactive_bytes=reserved_interactive_bytes,
+                requested_batch_size=requested_batch_size,
+                emit_stderr=emit_stderr,
+            )
+        except SpatialComputeError as exc:
+            if exc.code == "CANCELLED":
+                cleanup_staging_temp_files(output_dir)
+            raise
 
         volume_mm3 = _norm_zero(float(voxel_count) * voxel_volume_mm3)
         volume_ml = _norm_zero(volume_mm3 / 1000.0)
@@ -916,6 +1071,15 @@ def run_spatial_volume_operation(
         "totalMeasuredSegments": len(segment_results),
         "computedAt": computed_at,
     }
+
+    if is_cancelled is not None and is_cancelled():
+        cleanup_staging_temp_files(output_dir)
+        raise SpatialComputeError(
+            "CANCELLED",
+            "spatial.volume was cancelled before staging output.",
+            details={"reason": "CANCELLED_BEFORE_STAGE"},
+            retryable=False,
+        )
 
     _progress(95, "staging", "Staging verified spatial.volume result JSON.")
     output_dir.mkdir(parents=True, exist_ok=True)

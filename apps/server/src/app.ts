@@ -28,6 +28,7 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
+  type CoreResourceBudget,
   CoreStoreError,
   OperationRegistry,
   type StoreFaultHooks,
@@ -62,12 +63,15 @@ import {
 } from "./m0-probe-routes.js"
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
+import { WorkerScheduler } from "./worker-scheduler.js"
 import { WorkspaceRegistry } from "./workspace-registry.js"
 
 export interface ServerAppOptions {
   persistentWorker?: boolean
   sqlitePath?: string
   workerOptions?: WorkerManagerOptions
+  workerScheduler?: WorkerScheduler
+  resourceBudget?: Partial<CoreResourceBudget>
   m0ProbeOptions?: M0ProbeRouteOptions
   serviceId?: string
   serviceMode?: ServiceMode
@@ -87,6 +91,7 @@ export interface ServerAppOptions {
 export interface ServerRuntime {
   app: Hono
   workerManager: WorkerManager
+  workerScheduler: WorkerScheduler
   authManager: AuthManager
   workspaceRegistry: WorkspaceRegistry
   operationRegistry: OperationRegistry
@@ -447,8 +452,14 @@ function respondAuthorizedAsset(params: {
 
 export function createServerRuntime(options: ServerAppOptions = {}): ServerRuntime {
   const sqlitePath = options.sqlitePath ?? process.env.MS_SQLITE_PATH ?? ":memory:"
+  const workerScheduler =
+    options.workerScheduler ??
+    new WorkerScheduler({
+      resourceBudget: options.resourceBudget,
+    })
   const workerManager = new WorkerManager({
     persistent: options.persistentWorker ?? false,
+    scheduler: workerScheduler,
     ...options.workerOptions,
   })
   const authManager = options.authManager ?? new AuthManager()
@@ -470,6 +481,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         listWorkspaceIds: () => workspaceRegistry.listWorkspaceIds(),
         onInFlightJobsChange: (count) =>
           workspaceRegistry.setInFlightJobCount(count),
+        jobScheduler: workerScheduler,
         protocolVersion,
       }),
       {
@@ -477,6 +489,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         allowedImportRoots: options.allowedImportRoots,
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
+        resourceBudget: workerScheduler.resourceBudget,
       },
     )
 
@@ -604,6 +617,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     const payload = buildHealthResponse({
       sqlite,
       worker,
+      scheduler: workerScheduler.getTelemetry(),
       protocolVersion,
       ...(exposeServiceIdentity
         ? {
@@ -622,6 +636,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     const payload = buildHealthResponse({
       sqlite,
       worker,
+      scheduler: workerScheduler.getTelemetry(),
       protocolVersion,
       ...(exposeServiceIdentity
         ? {
@@ -839,7 +854,18 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
   app.get("/v1/events", (c) => {
     try {
-      const principal = authenticate(c, authManager)
+      const requestAuthHeaders = {
+        host: c.req.header("host"),
+        origin: c.req.header("origin"),
+        authorization: c.req.header("authorization"),
+        sessionToken: c.req.header("x-ms-session"),
+        cookie: c.req.header("cookie"),
+      }
+      const requestUrl = c.req.url
+      let livePrincipal = authManager.authenticateRequest(
+        requestAuthHeaders,
+        requestUrl,
+      )
       const workspaceId = c.req.query("workspaceId")?.trim()
       if (!workspaceId) {
         throw new CoreStoreError(
@@ -850,17 +876,17 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       }
 
       assertWorkspacePermission(
-        principal,
+        livePrincipal,
         workspaceId,
         SERVICE_PERMISSIONS.EVENTS_READ,
       )
 
       const projectId = c.req.query("projectId")?.trim() || undefined
-      if (projectId && !isProjectAllowed(principal, workspaceId, projectId)) {
+      if (projectId && !isProjectAllowed(livePrincipal, workspaceId, projectId)) {
         throw new AuthError(
           403,
           "PERMISSION_DENIED",
-          `Principal "${principal.actorId}" is not authorized to stream events for project "${projectId}".`,
+          `Principal "${livePrincipal.actorId}" is not authorized to stream events for project "${projectId}".`,
           { details: { workspaceId, projectId } },
         )
       }
@@ -898,15 +924,56 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
       const follow = c.req.query("follow") !== "0"
       const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
-      const isAdmin = hasPermission(
-        principal,
-        SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
-      )
 
-      const isEventAuthorized = (evt: WorkspaceEvent): boolean => {
+      const revalidateLiveAuth = ():
+        | { ok: true; principal: AuthPrincipal }
+        | { ok: false; code: "UNAUTHORIZED" | "PERMISSION_DENIED"; message: string } => {
+        try {
+          const fresh = authManager.authenticateRequest(
+            requestAuthHeaders,
+            requestUrl,
+          )
+          assertWorkspacePermission(
+            fresh,
+            workspaceId,
+            SERVICE_PERMISSIONS.EVENTS_READ,
+          )
+          if (projectId && !isProjectAllowed(fresh, workspaceId, projectId)) {
+            return {
+              ok: false,
+              code: "PERMISSION_DENIED",
+              message: `Principal "${fresh.actorId}" is no longer authorized for project "${projectId}".`,
+            }
+          }
+          livePrincipal = fresh
+          return { ok: true, principal: fresh }
+        } catch (authErr) {
+          if (authErr instanceof AuthError) {
+            return {
+              ok: false,
+              code: authErr.code,
+              message: authErr.message,
+            }
+          }
+          return {
+            ok: false,
+            code: "UNAUTHORIZED",
+            message: "Event stream authorization is no longer valid.",
+          }
+        }
+      }
+
+      const isEventAuthorized = (
+        evt: WorkspaceEvent,
+        activePrincipal: AuthPrincipal,
+      ): boolean => {
         if (projectId && evt.projectId !== projectId) return false
+        const isAdmin = hasPermission(
+          activePrincipal,
+          SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+        )
         if (evt.projectId === null) return isAdmin
-        return isProjectAllowed(principal, workspaceId, evt.projectId)
+        return isProjectAllowed(activePrincipal, workspaceId, evt.projectId)
       }
 
       const toSseEnvelope = (evt: WorkspaceEvent) =>
@@ -933,6 +1000,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           let emittedCount = 0
           let lastSentSeq = 0
           let unsubscribe: (() => void) | null = null
+          let unsubscribeAuth: (() => void) | null = null
           let keepaliveTimer: ReturnType<typeof setInterval> | null = null
 
           const closeStream = () => {
@@ -941,6 +1009,10 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
             if (unsubscribe) {
               unsubscribe()
               unsubscribe = null
+            }
+            if (unsubscribeAuth) {
+              unsubscribeAuth()
+              unsubscribeAuth = null
             }
             if (keepaliveTimer) {
               clearInterval(keepaliveTimer)
@@ -971,13 +1043,54 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
             }
           }
 
+          const closeOnAuthRevoked = (
+            code: "UNAUTHORIZED" | "PERMISSION_DENIED",
+            message: string,
+          ) => {
+            if (closed) return
+            try {
+              const payload = {
+                schemaVersion: SCHEMA_VERSION,
+                code,
+                message: sanitizePublicMessage(
+                  message,
+                  "SSE stream closed due to authorization change.",
+                ),
+              }
+              controller.enqueue(
+                encoder.encode(
+                  `event: error\ndata: ${JSON.stringify(payload)}\n\n`,
+                ),
+              )
+            } catch {
+              // ignore enqueue error on closing stream
+            }
+            closeStream()
+          }
+
+          // Live auth-change enforcement: immediately close stream if token revoked or scope removed!
+          if (follow) {
+            unsubscribeAuth = authManager.subscribeAuthChanges(() => {
+              if (closed) return
+              const checked = revalidateLiveAuth()
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+              }
+            })
+          }
+
           // Subscribe before reading snapshot so live events emitted during catch-up are buffered
           const bufferedLive: WorkspaceEvent[] = []
           let catchingUp = true
           if (follow) {
             unsubscribe = mounted.store.subscribeEvents((evt) => {
               if (closed) return
-              if (!isEventAuthorized(evt)) return
+              const checked = revalidateLiveAuth()
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+                return
+              }
+              if (!isEventAuthorized(evt, checked.principal)) return
               if (catchingUp) {
                 bufferedLive.push(evt)
                 return
@@ -999,6 +1112,10 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
             requestedAfterSeq > windowInfo.latestSeq
 
           if (hasSequenceGap || isSequenceAhead) {
+            const isAdmin = hasPermission(
+              livePrincipal,
+              SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+            )
             const allowedProjectIds =
               projectId !== undefined
                 ? [projectId]
@@ -1008,7 +1125,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
                       .listProjects()
                       .map((p) => p.projectId)
                       .filter((pid) =>
-                        isProjectAllowed(principal, workspaceId, pid),
+                        isProjectAllowed(livePrincipal, workspaceId, pid),
                       )
             const authorizedJobs = mounted.store.listJobs({
               ...(projectId
@@ -1049,10 +1166,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
                 ...(projectId ? { projectId } : {}),
                 afterSequence: startAfter,
               })
-              .filter(isEventAuthorized)
+              .filter((evt) => isEventAuthorized(evt, livePrincipal))
 
             for (const evt of replayEvents) {
               if (closed) break
+              if (evt.sequence <= lastSentSeq) continue
               lastSentSeq = evt.sequence
               pushFrame("workspace.event", evt.sequence, toSseEnvelope(evt))
             }
@@ -1061,6 +1179,12 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           catchingUp = false
           for (const evt of bufferedLive) {
             if (closed) break
+            const checked = revalidateLiveAuth()
+            if (!checked.ok) {
+              closeOnAuthRevoked(checked.code, checked.message)
+              break
+            }
+            if (!isEventAuthorized(evt, checked.principal)) continue
             if (evt.sequence <= lastSentSeq) continue
             lastSentSeq = evt.sequence
             pushFrame("workspace.event", evt.sequence, toSseEnvelope(evt))
@@ -1074,6 +1198,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           if (!closed) {
             keepaliveTimer = setInterval(() => {
               if (closed) return
+              const checked = revalidateLiveAuth()
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+                return
+              }
               try {
                 controller.enqueue(encoder.encode(": keepalive\n\n"))
               } catch {
@@ -2109,6 +2238,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   return {
     app,
     workerManager,
+    workerScheduler,
     authManager,
     workspaceRegistry,
     operationRegistry,

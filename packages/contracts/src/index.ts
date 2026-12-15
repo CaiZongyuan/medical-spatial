@@ -238,6 +238,14 @@ import {
   WorkerSpatialVolumeSegmentInputSchema,
 } from "./spatial-compute.js"
 
+import {
+  SchedulerResourceBudgetSchema,
+  WorkerPoolNameSchema,
+  WorkerResourceLimitsSchema,
+  WorkerSchedulerTelemetrySchema,
+  WorkerThreadBudgetSchema,
+} from "./scheduler.js"
+
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
 export * from "./io-ct.js"
@@ -248,6 +256,7 @@ export * from "./obs.js"
 export * from "./operations.js"
 export * from "./paths.js"
 export * from "./projects.js"
+export * from "./scheduler.js"
 export * from "./segment-ops.js"
 export * from "./service.js"
 export * from "./spatial-compute.js"
@@ -342,6 +351,9 @@ export const WorkerProbeResponseSchema = z.object({
   engineVersion: z.string().min(1),
   pythonVersion: z.string().min(1),
   libraries: z.record(z.string(), z.string()),
+  loadedHeavyModules: z.array(z.string().min(1)).optional(),
+  threadBudget: WorkerThreadBudgetSchema.optional(),
+  workerPool: WorkerPoolNameSchema.optional(),
 })
 
 export type WorkerProbeResponse = z.infer<typeof WorkerProbeResponseSchema>
@@ -385,6 +397,9 @@ export const WorkerHealthSchema = z.object({
   engineVersion: z.string().min(1).optional(),
   pythonVersion: z.string().min(1).optional(),
   libraries: z.record(z.string(), z.string()).optional(),
+  loadedHeavyModules: z.array(z.string().min(1)).optional(),
+  threadBudget: WorkerThreadBudgetSchema.optional(),
+  workerPool: WorkerPoolNameSchema.optional(),
   degradedReason: DegradedReasonSchema.optional(),
 })
 
@@ -394,6 +409,7 @@ export const HealthDataSchema = z.object({
   service: ServiceHealthSchema,
   sqlite: SqliteHealthSchema,
   worker: WorkerHealthSchema,
+  scheduler: WorkerSchedulerTelemetrySchema.optional(),
   checkedAt: z.iso.datetime(),
 })
 
@@ -613,6 +629,11 @@ export interface ContractJsonSchemas {
     WorkerSpatialReconstructData: Record<string, unknown>
     WorkerSpatialReconstructRequest: Record<string, unknown>
     WorkerSpatialReconstructResponse: Record<string, unknown>
+    WorkerPoolName: Record<string, unknown>
+    WorkerThreadBudget: Record<string, unknown>
+    WorkerResourceLimits: Record<string, unknown>
+    SchedulerResourceBudget: Record<string, unknown>
+    WorkerSchedulerTelemetry: Record<string, unknown>
   }
 }
 
@@ -1283,6 +1304,23 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSpatialReconstructResponse: z.toJSONSchema(
         WorkerSpatialReconstructResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerPoolName: z.toJSONSchema(WorkerPoolNameSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerThreadBudget: z.toJSONSchema(WorkerThreadBudgetSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerResourceLimits: z.toJSONSchema(
+        WorkerResourceLimitsSchema,
+      ) as Record<string, unknown>,
+      SchedulerResourceBudget: z.toJSONSchema(
+        SchedulerResourceBudgetSchema,
+      ) as Record<string, unknown>,
+      WorkerSchedulerTelemetry: z.toJSONSchema(
+        WorkerSchedulerTelemetrySchema,
       ) as Record<string, unknown>,
     },
   }

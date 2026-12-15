@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 from typing import TextIO
 
-from .protocol import handle_message
+from .protocol import (
+    ensure_default_thread_limits,
+    handle_message,
+)
 
 
 def run_stdio_loop(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
     """Serve line-delimited JSON requests until EOF or explicit shutdown."""
+    ensure_default_thread_limits()
     for raw_line in stdin:
         line = raw_line.lstrip("\ufeff").strip()
         if not line:
