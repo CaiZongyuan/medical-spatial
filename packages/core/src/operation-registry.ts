@@ -92,6 +92,10 @@ import {
   type SpatialVolumeWorkerAdapter,
   registerBuiltinSpatialComputeOperations,
 } from "./spatial-operations.js"
+import {
+  type SpatialReconstructWorkerAdapter,
+  registerBuiltinSurfaceOperations,
+} from "./surface-operations.js"
 import type {
   StagedCasFileInput,
   StagedMultiArtifactEntry,
@@ -310,7 +314,8 @@ export interface CoreOperationsWorkerAdapter
     Partial<NiftiWorkerAdapter>,
     Partial<AnnotationWorkerAdapter>,
     Partial<ObservationWorkerAdapter>,
-    Partial<SpatialVolumeWorkerAdapter> {}
+    Partial<SpatialVolumeWorkerAdapter>,
+    Partial<SpatialReconstructWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
@@ -2046,6 +2051,14 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeSpatialVolume === "function"
         ? (options.workerAdapter as SpatialVolumeWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinSurfaceOperations(registry, {
+    spatialReconstructWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialReconstruct === "function"
+        ? (options.workerAdapter as SpatialReconstructWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
   })
