@@ -412,10 +412,22 @@ def validate_mask_checkpoint_manifest(
         )
 
     if empty:
-        if manifest.get("bboxXYZ") is not None or chunks or declared_payload_len != 0:
+        empty_local_dims = manifest.get("localDimsXYZ")
+        empty_row_stride = manifest.get("rowStrideBytes")
+        empty_voxel_count = manifest.get("voxelCount")
+        if (
+            manifest.get("bboxXYZ") is not None
+            or chunks
+            or declared_payload_len != 0
+            or empty_local_dims != [0, 0, 0]
+            or not _is_strict_int(empty_row_stride)
+            or empty_row_stride != 0
+            or not _is_strict_int(empty_voxel_count)
+            or empty_voxel_count != 0
+        ):
             raise MaskCodecError(
                 "CORRUPT_ASSET",
-                "Empty mask checkpoint manifest has inconsistent bbox, chunks, or payloadByteLength.",
+                "Empty mask checkpoint manifest has inconsistent bbox, dimensions, voxelCount, chunks, or payloadByteLength.",
                 details={"reason": "INCONSISTENT_EMPTY_MANIFEST"},
             )
         return {
@@ -479,6 +491,13 @@ def validate_mask_checkpoint_manifest(
             raise MaskCodecError(
                 "CORRUPT_ASSET",
                 f"Chunk entry {idx} is not a JSON object.",
+                details={"reason": "MALFORMED_CHUNK_ENTRY", "chunkIndex": idx},
+            )
+        chunk_index = entry.get("chunkIndex")
+        if not _is_strict_int(chunk_index) or chunk_index != idx:
+            raise MaskCodecError(
+                "CORRUPT_ASSET",
+                f"Chunk entry {idx} has missing or non-sequential chunkIndex.",
                 details={"reason": "MALFORMED_CHUNK_ENTRY", "chunkIndex": idx},
             )
         lz_s = entry.get("localZStart")
@@ -627,7 +646,20 @@ class MaskCheckpointReader:
                     max_output_size=expected_uncomp_len,
                 )
             else:
-                raw_bytes = zlib.decompress(comp_view)
+                decomp = zlib.decompressobj()
+                raw_bytes = decomp.decompress(comp_view, expected_uncomp_len + 1)
+                if decomp.unconsumed_tail or not decomp.eof or len(raw_bytes) > expected_uncomp_len:
+                    raise MaskCodecError(
+                        "CORRUPT_ASSET",
+                        f"Chunk {entry['chunkIndex']} zlib stream exceeded expected uncompressed length {expected_uncomp_len} or was incomplete.",
+                        details={
+                            "reason": "UNCOMPRESSED_LENGTH_MISMATCH",
+                            "chunkIndex": entry["chunkIndex"],
+                            "expectedByteLength": expected_uncomp_len,
+                        },
+                    )
+        except MaskCodecError:
+            raise
         except Exception as exc:
             raise MaskCodecError(
                 "CORRUPT_ASSET",

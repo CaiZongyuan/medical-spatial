@@ -6,11 +6,13 @@ Zero TCIA / network dependency so CI passes cleanly and fast on Linux & Windows.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import zlib
 from typing import Any
 
 import numpy as np
@@ -300,6 +302,82 @@ def test_corruption_truncation_missing_chunk_and_unsupported_versions_fail_expli
     with pytest.raises(MaskCodecError) as exc_info:
         encode_mask_checkpoint(non_binary, reference_grid=grid)
     assert exc_info.value.code == "INVALID_ARGUMENT"
+
+
+def test_chunk_index_empty_invariants_and_zlib_decompression_cap_regressions() -> None:
+    nx, ny, nz = 25, 19, 17
+    grid = _make_grid(nx, ny, nz)
+    mask = np.zeros((nz, ny, nx), dtype=np.uint8)
+    mask[3:14, 2:15, 5:18] = 1
+
+    manifest, payload = encode_mask_checkpoint(
+        mask,
+        reference_grid=grid,
+        segment_number=1,
+        segment_label="ChunkIndexTarget",
+        codec="zstd",
+        compression_level=1,
+        chunk_depth_z=8,
+    )
+
+    # 1. Missing chunkIndex raises MaskCodecError("CORRUPT_ASSET"), never KeyError
+    missing_chunk_idx = copy.deepcopy(manifest)
+    del missing_chunk_idx["chunks"][0]["chunkIndex"]
+    with pytest.raises(MaskCodecError) as exc_info:
+        decode_full_mask(missing_chunk_idx, payload)
+    assert exc_info.value.code == "CORRUPT_ASSET"
+    assert exc_info.value.details == {"reason": "MALFORMED_CHUNK_ENTRY", "chunkIndex": 0}
+
+    # 2. Non-sequential chunkIndex raises MaskCodecError("CORRUPT_ASSET")
+    non_seq_chunk_idx = copy.deepcopy(manifest)
+    non_seq_chunk_idx["chunks"][1]["chunkIndex"] = 5
+    with pytest.raises(MaskCodecError) as exc_info:
+        decode_full_mask(non_seq_chunk_idx, payload)
+    assert exc_info.value.code == "CORRUPT_ASSET"
+    assert exc_info.value.details == {"reason": "MALFORMED_CHUNK_ENTRY", "chunkIndex": 1}
+
+    # 3. Empty manifest with inconsistent localDimsXYZ / rowStrideBytes / voxelCount -> CORRUPT_ASSET
+    empty_mask = np.zeros((nz, ny, nx), dtype=np.uint8)
+    empty_manifest, empty_payload = encode_mask_checkpoint(
+        empty_mask,
+        reference_grid=grid,
+        segment_number=2,
+        segment_label="EmptyTarget",
+    )
+    for field, bad_val in (
+        ("localDimsXYZ", [1, 0, 0]),
+        ("rowStrideBytes", 1),
+        ("voxelCount", 5),
+    ):
+        bad_empty = copy.deepcopy(empty_manifest)
+        bad_empty[field] = bad_val
+        with pytest.raises(MaskCodecError) as exc_info:
+            decode_full_mask(bad_empty, empty_payload)
+        assert exc_info.value.code == "CORRUPT_ASSET"
+        assert exc_info.value.details == {"reason": "INCONSISTENT_EMPTY_MANIFEST"}
+
+    # 4. Zlib oversized decompressed payload (zip-bomb cap) -> CORRUPT_ASSET
+    zlib_manifest, _zlib_payload = encode_mask_checkpoint(
+        mask,
+        reference_grid=grid,
+        segment_number=1,
+        segment_label="ZlibCapTarget",
+        codec="zlib",
+        compression_level=1,
+        chunk_depth_z=0,
+    )
+    expected_uncomp = zlib_manifest["chunks"][0]["uncompressedByteLength"]
+    bomb_raw = b"\x00" * (expected_uncomp * 8)
+    bomb_comp = zlib.compress(bomb_raw, 1)
+    tampered_zlib_manifest = copy.deepcopy(zlib_manifest)
+    tampered_zlib_manifest["payloadByteLength"] = len(bomb_comp)
+    tampered_zlib_manifest["chunks"][0]["compressedByteLength"] = len(bomb_comp)
+    tampered_zlib_manifest["chunks"][0]["compressedSha256"] = hashlib.sha256(bomb_comp).hexdigest()
+    with pytest.raises(MaskCodecError) as exc_info:
+        decode_full_mask(tampered_zlib_manifest, bomb_comp)
+    assert exc_info.value.code == "CORRUPT_ASSET"
+    assert exc_info.value.details is not None
+    assert exc_info.value.details["reason"] == "UNCOMPRESSED_LENGTH_MISMATCH"
 
 
 def test_storage_benchmark_cli_offline_synthetic_and_sandbox(
