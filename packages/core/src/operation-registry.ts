@@ -74,6 +74,12 @@ import {
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
+  type CheckpointPolicyOptions,
+  DraftCheckpointCoordinator,
+  type HistoryWorkerAdapter,
+  registerBuiltinHistoryOperations,
+} from "./history-operations.js"
+import {
   type NiftiWorkerAdapter,
   registerBuiltinNiftiImportOperations,
 } from "./nifti-operations.js"
@@ -317,6 +323,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SegReadMaskWorkerAdapter>,
     Partial<NiftiWorkerAdapter>,
     Partial<AnnotationWorkerAdapter>,
+    Partial<HistoryWorkerAdapter>,
     Partial<SegmentOpsWorkerAdapter>,
     Partial<ObservationWorkerAdapter>,
     Partial<SpatialVolumeWorkerAdapter>,
@@ -2193,6 +2200,7 @@ export function registerDefaultCoreOperations(
     now?: () => string
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
+    checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
     hasLiveUiSession?: (ctx: {
@@ -2242,12 +2250,36 @@ export function registerDefaultCoreOperations(
     nowMs: options?.nowMs,
     getFaultHooks: options?.getFaultHooks,
   })
+  const historyWorkerAdapter =
+    options?.workerAdapter &&
+    typeof options.workerAdapter.executeHistoryApplyPatch === "function" &&
+    typeof options.workerAdapter.executeHistoryDiff === "function" &&
+    typeof options.workerAdapter.executeHistoryCompactCheckpoint === "function"
+      ? (options.workerAdapter as HistoryWorkerAdapter)
+      : undefined
+
+  const checkpointCoordinator = new DraftCheckpointCoordinator({
+    historyWorkerAdapter,
+    checkpointPolicy: options?.checkpointPolicy,
+    now: options?.now,
+  })
+
   registerBuiltinAnnotationOperations(registry, {
     annotationWorkerAdapter:
       options?.workerAdapter &&
       typeof options.workerAdapter.executeAnnotationApplyStroke === "function"
         ? (options.workerAdapter as AnnotationWorkerAdapter)
         : undefined,
+    onDraftRevisionCommitted: async (event) => {
+      await checkpointCoordinator.onDraftRevisionCommitted(registry, event)
+    },
+    inspectDraftHistoryState: (store, projectId, draft) =>
+      checkpointCoordinator.inspectHistoryStateSummary(store, projectId, draft),
+  })
+  registerBuiltinHistoryOperations(registry, checkpointCoordinator, {
+    historyWorkerAdapter,
+    checkpointPolicy: options?.checkpointPolicy,
+    now: options?.now,
   })
   registerBuiltinSegmentOpsOperations(registry, {
     segmentOpsWorkerAdapter:

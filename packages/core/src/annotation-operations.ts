@@ -83,8 +83,22 @@ export interface AnnotationWorkerAdapter {
   ): Promise<AnnotationApplyStrokeWorkerResult>
 }
 
+import type {
+  DraftHistoryStateSummary,
+  DraftRecord,
+} from "@medical-spatial/contracts"
+import type { DraftRevisionCommittedHookEvent } from "./history-operations.js"
+
 export interface AnnotationOperationsOptions {
   readonly annotationWorkerAdapter?: AnnotationWorkerAdapter
+  readonly onDraftRevisionCommitted?: (
+    event: DraftRevisionCommittedHookEvent,
+  ) => Promise<void>
+  readonly inspectDraftHistoryState?: (
+    store: WorkspaceStore,
+    projectId: string,
+    draft: DraftRecord,
+  ) => DraftHistoryStateSummary
 }
 
 function planeToAxis(plane: AnnotationPlane): 0 | 1 | 2 {
@@ -700,6 +714,12 @@ export function registerBuiltinAnnotationOperations(
         removedVoxels += edit.removedVoxels
       }
 
+      const historyState = options?.inspectDraftHistoryState?.(
+        ctx.store,
+        ctx.projectId,
+        draft,
+      )
+
       return DraftInspectOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
         workspaceId: ctx.workspaceId,
@@ -727,6 +747,7 @@ export function registerBuiltinAnnotationOperations(
           removedVoxels,
           netDeltaVoxels: addedVoxels - removedVoxels,
         },
+        ...(historyState !== undefined ? { historyState } : {}),
       })
     },
   })
@@ -1347,6 +1368,7 @@ export function registerBuiltinAnnotationOperations(
         { ref: input.expectedHead, relation: "edited-from" },
       ]
 
+      let committedPatchRecord: SegmentationPatchRecord | null = null
       const committed = ctx.store.commitDraftRevision({
         projectId,
         draftId: draft.draftId,
@@ -1409,6 +1431,7 @@ export function registerBuiltinAnnotationOperations(
             actorId,
             createdAt: committedAt,
           })
+          committedPatchRecord = patchRecord
 
           const updatedSegments: SegmentationSegmentRecord[] =
             segPayload.segments.map((seg) => {
@@ -1497,6 +1520,18 @@ export function registerBuiltinAnnotationOperations(
           }
         },
       })
+
+      if (!committed.replayed && options?.onDraftRevisionCommitted) {
+        await options.onDraftRevisionCommitted({
+          store: ctx.store,
+          principal: ctx.principal,
+          workspaceId: ctx.workspaceId,
+          projectId,
+          draftId: draft.draftId,
+          resultingRevision: committed.draft.head,
+          patches: committedPatchRecord ? [committedPatchRecord] : [],
+        })
+      }
 
       return {
         kind: "sync-with-receipt",

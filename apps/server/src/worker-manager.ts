@@ -17,6 +17,12 @@ import {
   WorkerDicomDecodeCtResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
+  WorkerHistoryApplyPatchRequestSchema,
+  WorkerHistoryApplyPatchResponseSchema,
+  WorkerHistoryCompactRequestSchema,
+  WorkerHistoryCompactResponseSchema,
+  WorkerHistoryDiffRequestSchema,
+  WorkerHistoryDiffResponseSchema,
   type WorkerImageCropPayload,
   WorkerImageCropRequestSchema,
   WorkerImageCropResponseSchema,
@@ -63,6 +69,13 @@ import type {
   DicomCtDecodeWorkerAdapter,
   DicomCtDecodeWorkerRequest,
   DicomCtDecodeWorkerResult,
+  HistoryApplyPatchWorkerRequest,
+  HistoryApplyPatchWorkerResult,
+  HistoryCompactCheckpointWorkerRequest,
+  HistoryCompactCheckpointWorkerResult,
+  HistoryDiffWorkerRequest,
+  HistoryDiffWorkerResult,
+  HistoryWorkerAdapter,
   NiftiDecodeMaskSetWorkerRequest,
   NiftiDecodeMaskSetWorkerResult,
   NiftiDecodeVolumeWorkerRequest,
@@ -294,6 +307,7 @@ export class WorkerManager
     SegReadMaskWorkerAdapter,
     NiftiWorkerAdapter,
     AnnotationWorkerAdapter,
+    HistoryWorkerAdapter,
     SegmentOpsWorkerAdapter,
     ObservationWorkerAdapter,
     SpatialVolumeWorkerAdapter,
@@ -1597,6 +1611,81 @@ export class WorkerManager
     })
   }
 
+  async executeHistoryApplyPatch(
+    payload: HistoryApplyPatchWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<HistoryApplyPatchWorkerResult> {
+    const request = WorkerHistoryApplyPatchRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `hist-patch-${++this.sequence}`,
+      type: "operation",
+      operation: "history.applyPatch",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "history.applyPatch",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerHistoryApplyPatchResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeHistoryDiff(
+    payload: HistoryDiffWorkerRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<HistoryDiffWorkerResult> {
+    const request = WorkerHistoryDiffRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `hist-diff-${++this.sequence}`,
+      type: "operation",
+      operation: "history.diff",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "history.diff",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerHistoryDiffResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeHistoryCompactCheckpoint(
+    payload: HistoryCompactCheckpointWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<HistoryCompactCheckpointWorkerResult> {
+    const request = WorkerHistoryCompactRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `hist-compact-${++this.sequence}`,
+      type: "operation",
+      operation: "history.compactCheckpoint",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "history.compactCheckpoint",
+      pool: "background",
+      request,
+      responseSchema: WorkerHistoryCompactResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
+  }
+
   async executeAnnotationApplyContour(
     payload: SegmentOpsApplyContourWorkerRequest,
     options?: { signal?: AbortSignal },
@@ -1644,7 +1733,6 @@ export class WorkerManager
       options,
     })
   }
-
   async executeImageSlice(
     payload: WorkerImageSlicePayload,
     options?: { signal?: AbortSignal },

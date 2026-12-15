@@ -59,9 +59,14 @@ Commands:
   draft inspect                         Inspect a draft's base, head, approvedHead, edits, added/removed voxels & receipts
   draft list                            List drafts in a project (optionally filtered by artifact or status)
   draft stroke                          Apply a physical-mm paint/erase stroke inside an open draft
+  draft undo                            Auditably undo the top edit step in an open draft into a new child revision
+  draft redo                            Branch-safe redo of the last undone step in an open draft
+  draft checkpoint                      Compact a draft's XOR patch chain into a verified D05 checkpoint
   draft contour                         Apply a closed vector contour (fill/erase/scissors) with overlap or mutex policy
   draft apply-patch                     Apply a local binary XOR patch (or invert a prior patch revision) with pre-value check
   draft semantics                       Update segment label, description, partitionGroup, or display metadata preserving grid
+  history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
+  history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
   spatial volume                        Compute physical volume(s) (mm^3, mL) for a pinned segmentation in background
   spatial reconstruct                   Reconstruct a patient-LPS VTK Flying Edges 3D surface for a pinned segment
@@ -874,6 +879,8 @@ export async function runMedicalCli(
         "max-events": { type: "string" },
         "no-follow": { type: "boolean" },
         from: { type: "string" },
+        to: { type: "string" },
+        target: { type: "string" },
         draft: { type: "string" },
         "draft-id": { type: "string" },
         artifact: { type: "string" },
@@ -3242,6 +3249,158 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "undo") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        if (!draftId || !expectedHeadRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft <draftId>" and "--expected-head <segId>@<rev>" are required for "medical draft undo".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-undo-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.drafts.undo({
+          draftId,
+          expectedHead,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "draft.undo",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Undo ${data.commandId} draft=${data.draftId} head=${data.head.id}@${data.head.revision} changed=${data.changed} reason=${data.reason}${data.revertedRevision ? ` reverted=${data.revertedRevision.id}@${data.revertedRevision.revision}` : ""}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "redo") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        if (!draftId || !expectedHeadRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft <draftId>" and "--expected-head <segId>@<rev>" are required for "medical draft redo".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-redo-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.drafts.redo({
+          draftId,
+          expectedHead,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "draft.redo",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Redo ${data.commandId} draft=${data.draftId} head=${data.head.id}@${data.head.revision} reapplied=${data.reappliedRevision.id}@${data.reappliedRevision.revision}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "checkpoint") {
+        const draftId = values.draft?.trim() || positionals[2]?.trim()
+        if (!draftId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--draft <draftId>" is required for "medical draft checkpoint".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const targetRevision = values.target?.trim()
+          ? parsePinnedArtifactRef(values.target.trim())
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-draft-ckpt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        if (values["no-wait"]) {
+          const submitted = await projectClient.executeOperation(
+            "checkpoint.compact",
+            {
+              draftId,
+              ...(targetRevision ? { targetRevision } : {}),
+            },
+            { idempotencyKey },
+          )
+          if (jsonMode) {
+            io.stdout(`${JSON.stringify(submitted, null, 2)}\n`)
+          } else if (isAsyncOperationResponse(submitted)) {
+            io.stdout(
+              `Accepted checkpoint.compact job ${submitted.jobId} status=${submitted.status}${submitted.replayed ? " [replayed]" : ""}\n`,
+            )
+          }
+          return 0
+        }
+
+        const compacted = await projectClient.drafts.compactCheckpoint({
+          draftId,
+          ...(targetRevision ? { targetRevision } : {}),
+          idempotencyKey,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "checkpoint.compact",
+                jobId: compacted.jobId,
+                replayed: compacted.replayed,
+                data: compacted.output,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Compacted draft=${compacted.output.draftId} anchor=${compacted.output.anchorRevision.id}@${compacted.output.anchorRevision.revision} -> compacted=${compacted.output.compactedRevision.id}@${compacted.output.compactedRevision.revision} patches=${compacted.output.totalPatchesReplayed} replayMs=${compacted.output.replayDurationMs} bytes=${compacted.output.newCheckpointBytes}\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "contour") {
         const draftId = values.draft?.trim()
         const expectedHeadRaw = values["expected-head"]?.trim()
@@ -3653,7 +3812,142 @@ export async function runMedicalCli(
 
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "contour", "apply-patch", or "semantics".`,
+        message: `Unknown draft subcommand "${sub ?? ""}". Expected "create", "inspect", "list", "stroke", "undo", "redo", "checkpoint", "contour", "apply-patch", or "semantics".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "history") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      const parseRevOrPinned = (
+        raw: string,
+        fallbackArtifactId: string | undefined,
+        flagName: string,
+      ): { id: string; revision: number } => {
+        if (raw.includes("@")) {
+          return parsePinnedArtifactRef(raw)
+        }
+        if (!fallbackArtifactId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Flag "--${flagName}" requires "--artifact <segId>" when given a bare revision number.`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const rev = Number(raw)
+        if (!Number.isInteger(rev) || rev < 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Flag "--${flagName}" must be a positive integer revision or "<artifactId>@<revision>".`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        return { id: fallbackArtifactId, revision: rev }
+      }
+
+      if (sub === "diff") {
+        const artifactId = values.artifact?.trim() || undefined
+        const fromRaw = values.from?.trim()
+        const toRaw = values.to?.trim()
+        if (!fromRaw || !toRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--from <revA>" and "--to <revB>" (with "--artifact <segId>") are required for "medical history diff".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const fromRef = parseRevOrPinned(fromRaw, artifactId, "from")
+        const toRef = parseRevOrPinned(toRaw, artifactId ?? fromRef.id, "to")
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const diff = await projectClient.history.diff({
+          from: fromRef,
+          to: toRef,
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "history.diff",
+                data: diff,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Diff ${diff.from.id}@${diff.from.revision} -> ${diff.to.id}@${diff.to.revision} unchanged=${diff.unchanged} (+${diff.totals.addedVoxels}/-${diff.totals.removedVoxels}, net ${diff.totals.netDeltaVoxels} voxels, ${diff.totals.volumeDeltaMl} mL)\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "restore") {
+        const draftId = values.draft?.trim()
+        const expectedHeadRaw = values["expected-head"]?.trim()
+        const fromRaw = values.from?.trim()
+        if (!draftId || !expectedHeadRaw || !fromRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--draft <draftId>", "--expected-head <segId>@<rev>", and "--from <revTarget>" are required for "medical history restore".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedHead = parsePinnedArtifactRef(expectedHeadRaw)
+        const restoreFrom = parseRevOrPinned(fromRaw, expectedHead.id, "from")
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-history-restore-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.history.restore({
+          draftId,
+          expectedHead,
+          restoreFrom,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "history.restore",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Restore ${data.commandId} draft=${data.draftId} from=${data.restoredFrom.id}@${data.restoredFrom.revision} head=${data.head.id}@${data.head.revision} changed=${data.changed} reason=${data.reason}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown history subcommand "${sub ?? ""}". Expected "diff" or "restore".`,
         httpStatus: 400,
         retryable: false,
       })
