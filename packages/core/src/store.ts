@@ -17,6 +17,7 @@ import {
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import {
+  type ApiError,
   type AppliedMigration,
   type ArtifactKind,
   ArtifactKindSchema,
@@ -26,6 +27,10 @@ import {
   ArtifactRefSchema,
   type AssetRef,
   AssetRefSchema,
+  type JobProgress,
+  JobProgressSchema,
+  type JobRecord,
+  JobRecordSchema,
   type JobStatus,
   JobStatusSchema,
   type OperationReceipt,
@@ -184,6 +189,70 @@ export interface PinBackupAssetInput {
   expiresAt?: string | null
 }
 
+export interface EnqueueOperationJobInput {
+  jobId?: string
+  projectId: string
+  actorId: string
+  operationId: string
+  operationVersion: string
+  idempotencyKey?: string | null
+  inputHash?: string | null
+  stagingOpId?: string | null
+  pinnedAssetIds?: string[]
+  input?: Record<string, unknown> | null
+  expectedLatestRevision?: number
+  targetArtifactId?: string
+}
+
+export interface CompleteJobWithStagedArtifactInput {
+  jobId: string
+  actorId: string
+  stagingOpId: string
+  stagedFileName: string
+  expectedSha256: string
+  expectedByteLength: number
+  artifactId?: string
+  kind: ArtifactKind
+  name: string
+  mediaType: string
+  assetRole?: string
+  payload: Record<string, unknown>
+  buildResult: (published: {
+    artifactRef: ArtifactRef
+    asset: AssetRef
+    revision: RevisionRecord
+  }) => Record<string, unknown>
+}
+
+export interface CompleteJobResultInput {
+  jobId: string
+  actorId: string
+  result: Record<string, unknown>
+}
+
+interface RawJobRow {
+  job_id: string
+  workspace_id: string
+  project_id: string
+  operation_name: string
+  status: string
+  staging_op_id: string | null
+  pinned_assets_json: string
+  input_json: string | null
+  result_json: string | null
+  error_json: string | null
+  created_at: string
+  updated_at: string
+  actor_id?: string | null
+  operation_version?: string | null
+  idempotency_key?: string | null
+  input_hash?: string | null
+  progress_json?: string | null
+  operation_id?: string | null
+  receipt_json?: string | null
+  completed_at?: string | null
+}
+
 interface RawOperationRow {
   operation_id: string
   workspace_id: string
@@ -297,6 +366,7 @@ export class WorkspaceStore {
   private readonly db: DatabaseSync
   private readonly nowFn: () => string
   private readonly schemaUserVersion: number
+  private readonly eventListeners = new Set<(event: WorkspaceEvent) => void>()
   private closed = false
 
   private constructor(params: {
@@ -1350,7 +1420,7 @@ export class WorkspaceStore {
           committedAt,
         )
 
-      this.db
+      const insertEventResult = this.db
         .prepare(
           `INSERT INTO events (
             workspace_id, project_id, event_type, operation_id,
@@ -1377,6 +1447,28 @@ export class WorkspaceStore {
         )
 
       this.db.exec("COMMIT;")
+
+      this.emitEventToListeners(
+        WorkspaceEventSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          sequence: Number(insertEventResult.lastInsertRowid),
+          workspaceId: this.workspaceId,
+          projectId,
+          eventType: "artifact.revision.committed",
+          operationId,
+          artifactRef,
+          actorId,
+          payload: {
+            kind,
+            parentRevision,
+            restoredFrom,
+            assetId: canonicalAssetId,
+            assetSha256: verifiedSha256,
+            contentSha256,
+          },
+          createdAt: committedAt,
+        }),
+      )
 
       committedReceipt = OperationReceiptSchema.parse({
         schemaVersion: SCHEMA_VERSION,
@@ -2001,6 +2093,1556 @@ export class WorkspaceStore {
         createdAt: row.created_at,
       }),
     )
+  }
+
+  subscribeEvents(listener: (event: WorkspaceEvent) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
+  private emitEventToListeners(event: WorkspaceEvent): void {
+    for (const listener of [...this.eventListeners]) {
+      try {
+        listener(event)
+      } catch {
+        // isolate subscriber callback failures from store commits
+      }
+    }
+  }
+
+  private insertEventRowInTx(input: {
+    projectId?: string | null
+    eventType: string
+    operationId?: string | null
+    artifactRef?: ArtifactRef | null
+    actorId: string
+    payload: Record<string, unknown>
+    createdAt: string
+  }): WorkspaceEvent {
+    const res = this.db
+      .prepare(
+        `INSERT INTO events (
+          workspace_id, project_id, event_type, operation_id,
+          artifact_id, artifact_revision, actor_id, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        this.workspaceId,
+        input.projectId ?? null,
+        input.eventType,
+        input.operationId ?? null,
+        input.artifactRef?.id ?? null,
+        input.artifactRef?.revision ?? null,
+        input.actorId,
+        JSON.stringify(input.payload),
+        input.createdAt,
+      )
+
+    return WorkspaceEventSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      sequence: Number(res.lastInsertRowid),
+      workspaceId: this.workspaceId,
+      projectId: input.projectId ?? null,
+      eventType: input.eventType,
+      operationId: input.operationId ?? null,
+      artifactRef: input.artifactRef ?? null,
+      actorId: input.actorId,
+      payload: input.payload,
+      createdAt: input.createdAt,
+    })
+  }
+
+  appendEvent(input: {
+    projectId?: string | null
+    eventType: string
+    operationId?: string | null
+    artifactRef?: ArtifactRef | null
+    actorId: string
+    payload: Record<string, unknown>
+  }): WorkspaceEvent {
+    this.assertOpen()
+    const createdAt = this.nowFn()
+    let evt!: WorkspaceEvent
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      evt = this.insertEventRowInTx({
+        ...input,
+        createdAt,
+      })
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+    this.emitEventToListeners(evt)
+    return evt
+  }
+
+  getLatestEventSequence(): number {
+    this.assertOpen()
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM events WHERE workspace_id = ?",
+      )
+      .get(this.workspaceId) as { max_seq?: number } | undefined
+    return row?.max_seq ?? 0
+  }
+
+  getEventSequenceWindow(retentionLimit?: number): {
+    earliestRetainedSeq: number
+    latestSeq: number
+    totalCount: number
+  } {
+    this.assertOpen()
+    const stats = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt, COALESCE(MIN(sequence), 0) AS min_seq, COALESCE(MAX(sequence), 0) AS max_seq FROM events WHERE workspace_id = ?",
+      )
+      .get(this.workspaceId) as
+      | { cnt?: number; min_seq?: number; max_seq?: number }
+      | undefined
+    const totalCount = stats?.cnt ?? 0
+    const latestSeq = stats?.max_seq ?? 0
+    if (totalCount === 0) {
+      return { earliestRetainedSeq: 0, latestSeq: 0, totalCount: 0 }
+    }
+    if (
+      retentionLimit !== undefined &&
+      Number.isInteger(retentionLimit) &&
+      retentionLimit > 0 &&
+      totalCount > retentionLimit
+    ) {
+      const offset = totalCount - retentionLimit
+      const row = this.db
+        .prepare(
+          "SELECT sequence FROM events WHERE workspace_id = ? ORDER BY sequence ASC LIMIT 1 OFFSET ?",
+        )
+        .get(this.workspaceId, offset) as { sequence?: number } | undefined
+      return {
+        earliestRetainedSeq: row?.sequence ?? stats?.min_seq ?? 1,
+        latestSeq,
+        totalCount,
+      }
+    }
+    return {
+      earliestRetainedSeq: stats?.min_seq ?? 1,
+      latestSeq,
+      totalCount,
+    }
+  }
+
+  getArtifactLatestRevision(artifactId: string): number {
+    this.assertOpen()
+    const row = this.db
+      .prepare(
+        "SELECT latest_revision FROM artifacts WHERE artifact_id = ? AND workspace_id = ?",
+      )
+      .get(artifactId, this.workspaceId) as { latest_revision?: number } | undefined
+    return row?.latest_revision ?? 0
+  }
+
+  findOperationReceipt(key: {
+    projectId: string
+    actorId: string
+    operationName: string
+    idempotencyKey: string
+  }): OperationReceipt | null {
+    this.assertOpen()
+    const row = this.findOperationReceiptRow(key)
+    if (!row) return null
+    return this.rowToOperationReceipt(row, false)
+  }
+
+  recordSyncOperationReceipt(input: {
+    projectId: string
+    actorId: string
+    operationName: string
+    operationVersion: string
+    idempotencyKey: string
+    inputHash: string
+    result: Record<string, unknown>
+  }): { receipt: OperationReceipt; replayed: boolean } {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const now = this.nowFn()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.findOperationReceiptRow({
+        projectId,
+        actorId,
+        operationName: input.operationName,
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existing) {
+        this.db.exec("ROLLBACK;")
+        if (existing.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" was already used with different canonical input parameters.`,
+            {
+              retryable: false,
+              details: {
+                operationName: input.operationName,
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existing.operation_id,
+              },
+              suggestions: [
+                "Use a new idempotencyKey for modified inputs, or retry with the exact original input payload.",
+              ],
+            },
+          )
+        }
+        return {
+          receipt: this.rowToOperationReceipt(existing, true),
+          replayed: true,
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO operations (
+            operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+            idempotency_key, input_hash, status, artifact_id, artifact_revision,
+            result_json, error_json, created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
+        )
+        .run(
+          operationId,
+          this.workspaceId,
+          projectId,
+          actorId,
+          input.operationName,
+          input.operationVersion,
+          input.idempotencyKey,
+          input.inputHash,
+          JSON.stringify(input.result),
+          now,
+          now,
+        )
+
+      this.db.exec("COMMIT;")
+
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        workspaceId: this.workspaceId,
+        projectId,
+        actorId,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: null,
+        result: input.result,
+        error: null,
+        replayed: false,
+        createdAt: now,
+        completedAt: now,
+      })
+      return { receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to record synchronous operation receipt.",
+        { cause: err },
+      )
+    }
+  }
+
+  private getJobSelectColumns(): string {
+    return this.schemaUserVersion >= 3
+      ? `job_id, workspace_id, project_id, operation_name, status, staging_op_id,
+         pinned_assets_json, input_json, result_json, error_json, created_at, updated_at,
+         actor_id, operation_version, idempotency_key, input_hash, progress_json,
+         operation_id, receipt_json, completed_at`
+      : `job_id, workspace_id, project_id, operation_name, status, staging_op_id,
+         pinned_assets_json, input_json, result_json, error_json, created_at, updated_at`
+  }
+
+  private hydrateJobRow(row: RawJobRow): JobRecord {
+    const progress = row.progress_json
+      ? JobProgressSchema.parse(JSON.parse(row.progress_json))
+      : null
+    const receipt = row.receipt_json
+      ? OperationReceiptSchema.parse(JSON.parse(row.receipt_json))
+      : null
+    const result = row.result_json
+      ? (JSON.parse(row.result_json) as Record<string, unknown>)
+      : null
+    const error = row.error_json
+      ? (JSON.parse(row.error_json) as Record<string, unknown>)
+      : null
+
+    return JobRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      jobId: row.job_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      actorId: row.actor_id || "system",
+      operationId: row.operation_name,
+      operationName: row.operation_name,
+      operationVersion: row.operation_version || "1.0.0",
+      idempotencyKey: row.idempotency_key ?? null,
+      inputHash: row.input_hash ?? null,
+      status: JobStatusSchema.parse(row.status),
+      progress,
+      result,
+      receipt,
+      error,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at ?? null,
+    })
+  }
+
+  private selectJobRow(jobId: string): RawJobRow | undefined {
+    return this.db
+      .prepare(`SELECT ${this.getJobSelectColumns()} FROM jobs WHERE job_id = ?`)
+      .get(jobId) as RawJobRow | undefined
+  }
+
+  getJob(jobId: string): JobRecord | null {
+    this.assertOpen()
+    const row = this.selectJobRow(jobId)
+    return row ? this.hydrateJobRow(row) : null
+  }
+
+  listJobs(options?: {
+    projectId?: string
+    statuses?: JobStatus[]
+    limit?: number
+  }): JobRecord[] {
+    this.assertOpen()
+    const clauses: string[] = ["workspace_id = ?"]
+    const params: Array<string | number> = [this.workspaceId]
+    if (options?.projectId) {
+      clauses.push("project_id = ?")
+      params.push(options.projectId)
+    }
+    if (options?.statuses && options.statuses.length > 0) {
+      const ph = options.statuses.map(() => "?").join(", ")
+      clauses.push(`status IN (${ph})`)
+      params.push(...options.statuses)
+    }
+    const limitSql =
+      options?.limit !== undefined
+        ? `LIMIT ${Math.max(1, Math.trunc(options.limit))}`
+        : ""
+    const rows = this.db
+      .prepare(
+        `SELECT ${this.getJobSelectColumns()}
+         FROM jobs
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY updated_at DESC, job_id DESC
+         ${limitSql}`,
+      )
+      .all(...params) as unknown as RawJobRow[]
+    return rows.map((r) => this.hydrateJobRow(r))
+  }
+
+  enqueueOperationJob(
+    input: EnqueueOperationJobInput,
+  ): { job: JobRecord; replayed: boolean; stagingOpId: string } {
+    this.assertOpen()
+    if (this.schemaUserVersion < 3) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        "Operation job lifecycle requires workspace schema version >= 3.",
+      )
+    }
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const jobId = input.jobId
+      ? assertSafeSegment(input.jobId, "jobId")
+      : `job-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const stagingOpId = input.stagingOpId
+      ? assertSafeSegment(input.stagingOpId, "stagingOpId")
+      : `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const pinnedAssetIds = [...new Set(input.pinnedAssetIds ?? [])]
+    const now = this.nowFn()
+    const initialProgress: JobProgress = JobProgressSchema.parse({
+      percent: 0,
+      phase: "queued",
+      message: "Job accepted and queued for execution.",
+      updatedAt: now,
+    })
+
+    let emittedEvent: WorkspaceEvent | null = null
+    let resultJob!: JobRecord
+    let replayed = false
+    let effectiveStagingOpId = stagingOpId
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      // D03 step 2: check existing idempotent job BEFORE checking expectedLatestRevision!
+      if (input.idempotencyKey) {
+        const existingJobRow = this.db
+          .prepare(
+            `SELECT ${this.getJobSelectColumns()}
+             FROM jobs
+             WHERE workspace_id = ?
+               AND project_id = ?
+               AND actor_id = ?
+               AND operation_name = ?
+               AND idempotency_key = ?`,
+          )
+          .get(
+            this.workspaceId,
+            projectId,
+            actorId,
+            input.operationId,
+            input.idempotencyKey,
+          ) as RawJobRow | undefined
+
+        if (existingJobRow) {
+          this.db.exec("ROLLBACK;")
+          if (
+            input.inputHash &&
+            existingJobRow.input_hash &&
+            existingJobRow.input_hash !== input.inputHash
+          ) {
+            throw new CoreStoreError(
+              "IDEMPOTENCY_CONFLICT",
+              `Idempotency key "${input.idempotencyKey}" for operation "${input.operationId}" was already used with different input parameters.`,
+              {
+                retryable: false,
+                details: {
+                  operationId: input.operationId,
+                  idempotencyKey: input.idempotencyKey,
+                  existingJobId: existingJobRow.job_id,
+                },
+                suggestions: [
+                  "Use a new idempotencyKey for modified inputs, or retry with the exact original input.",
+                ],
+              },
+            )
+          }
+          return {
+            job: this.hydrateJobRow(existingJobRow),
+            replayed: true,
+            stagingOpId: existingJobRow.staging_op_id ?? stagingOpId,
+          }
+        }
+      }
+
+      const projectRow = this.db
+        .prepare("SELECT project_id FROM projects WHERE project_id = ?")
+        .get(projectId) as { project_id: string } | undefined
+      if (!projectRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+          {
+            details: { workspaceId: this.workspaceId, projectId },
+            suggestions: ["Create the project before submitting jobs into it."],
+          },
+        )
+      }
+
+      // D03 step 3: validate new-request revision preconditions ONLY for genuinely new submissions
+      if (
+        input.expectedLatestRevision !== undefined &&
+        input.targetArtifactId
+      ) {
+        const artifactRow = this.db
+          .prepare(
+            "SELECT latest_revision FROM artifacts WHERE artifact_id = ? AND workspace_id = ?",
+          )
+          .get(input.targetArtifactId, this.workspaceId) as
+          | { latest_revision: number }
+          | undefined
+        const actualLatest = artifactRow?.latest_revision ?? 0
+        if (actualLatest !== input.expectedLatestRevision) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Artifact "${input.targetArtifactId}" is at revision ${actualLatest}, expected ${input.expectedLatestRevision}.`,
+            {
+              retryable: false,
+              details: {
+                artifactId: input.targetArtifactId,
+                expectedLatestRevision: input.expectedLatestRevision,
+                actualLatestRevision: actualLatest,
+              },
+              suggestions: [
+                "Inspect the latest artifact revision and resubmit with an updated expectedLatestRevision.",
+              ],
+            },
+          )
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO jobs (
+            job_id, workspace_id, project_id, operation_name, status,
+            staging_op_id, pinned_assets_json, input_json, created_at, updated_at,
+            actor_id, operation_version, idempotency_key, input_hash, progress_json,
+            operation_id, receipt_json, completed_at
+          ) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          jobId,
+          this.workspaceId,
+          projectId,
+          input.operationId,
+          stagingOpId,
+          JSON.stringify(pinnedAssetIds),
+          input.input ? JSON.stringify(input.input) : null,
+          now,
+          now,
+          actorId,
+          input.operationVersion,
+          input.idempotencyKey ?? null,
+          input.inputHash ?? null,
+          JSON.stringify(initialProgress),
+          stagingOpId,
+        )
+
+      const pinStmt = this.db.prepare(
+        "INSERT OR IGNORE INTO job_asset_pins (job_id, asset_id) VALUES (?, ?)",
+      )
+      for (const assetId of pinnedAssetIds) {
+        pinStmt.run(jobId, assetId)
+      }
+
+      emittedEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: "job.queued",
+        operationId: input.operationId,
+        actorId,
+        payload: {
+          jobId,
+          operationId: input.operationId,
+          operationVersion: input.operationVersion,
+          status: "queued",
+          progress: initialProgress,
+        },
+        createdAt: now,
+      })
+
+      const inserted = this.selectJobRow(jobId)!
+      resultJob = this.hydrateJobRow(inserted)
+      effectiveStagingOpId = stagingOpId
+      replayed = false
+
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist queued operation job.",
+        { cause: err },
+      )
+    }
+
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+
+    return { job: resultJob, replayed, stagingOpId: effectiveStagingOpId }
+  }
+
+  transitionJobState(
+    jobId: string,
+    expectedFrom: readonly JobStatus[],
+    nextStatus: JobStatus,
+    options?: {
+      progress?: JobProgress
+      eventType?: string
+      actorId?: string
+      eventPayload?: Record<string, unknown>
+    },
+  ): { transitioned: boolean; job: JobRecord } {
+    this.assertOpen()
+    const validNext = JobStatusSchema.parse(nextStatus)
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+    let transitioned = false
+    let job!: JobRecord
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.selectJobRow(jobId)
+      if (!existing) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${jobId}" does not exist.`,
+          { details: { jobId } },
+        )
+      }
+      const currentStatus = JobStatusSchema.parse(existing.status)
+      if (expectedFrom.includes(currentStatus)) {
+        const progressJson = options?.progress
+          ? JSON.stringify(JobProgressSchema.parse(options.progress))
+          : existing.progress_json ?? null
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = ?, progress_json = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(validNext, progressJson, now, jobId)
+        transitioned = true
+        if (options?.eventType) {
+          emittedEvent = this.insertEventRowInTx({
+            projectId: existing.project_id,
+            eventType: options.eventType,
+            operationId: existing.operation_name,
+            actorId: options.actorId ?? existing.actor_id ?? "system",
+            payload: {
+              jobId,
+              operationId: existing.operation_name,
+              status: validNext,
+              ...(options.progress ? { progress: options.progress } : {}),
+              ...(options.eventPayload ?? {}),
+            },
+            createdAt: now,
+          })
+        }
+      }
+      job = this.hydrateJobRow(this.selectJobRow(jobId)!)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+
+    return { transitioned, job }
+  }
+
+  updateJobProgress(
+    jobId: string,
+    progressInput: Omit<JobProgress, "updatedAt"> & { updatedAt?: string },
+    actorId?: string,
+  ): JobRecord | null {
+    this.assertOpen()
+    const now = progressInput.updatedAt ?? this.nowFn()
+    const progress = JobProgressSchema.parse({
+      ...progressInput,
+      updatedAt: now,
+    })
+    let emittedEvent: WorkspaceEvent | null = null
+    let updatedJob: JobRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.selectJobRow(jobId)
+      if (!existing) {
+        this.db.exec("ROLLBACK;")
+        return null
+      }
+      const status = JobStatusSchema.parse(existing.status)
+      if (
+        status === "queued" ||
+        status === "running" ||
+        status === "validating"
+      ) {
+        this.db
+          .prepare(
+            "UPDATE jobs SET progress_json = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(progress), now, jobId)
+        emittedEvent = this.insertEventRowInTx({
+          projectId: existing.project_id,
+          eventType: "job.progress",
+          operationId: existing.operation_name,
+          actorId: actorId ?? existing.actor_id ?? "system",
+          payload: {
+            jobId,
+            operationId: existing.operation_name,
+            status,
+            progress,
+          },
+          createdAt: now,
+        })
+      }
+      updatedJob = this.hydrateJobRow(this.selectJobRow(jobId)!)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return updatedJob
+  }
+
+  requestJobCancellation(
+    jobId: string,
+    actorId: string,
+  ): { job: JobRecord; previousStatus: JobStatus } {
+    this.assertOpen()
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+    let previousStatus!: JobStatus
+    let resultJob!: JobRecord
+    let stagingToClean: string | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.selectJobRow(jobId)
+      if (!existing) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${jobId}" does not exist.`,
+          { details: { jobId } },
+        )
+      }
+      previousStatus = JobStatusSchema.parse(existing.status)
+
+      // Cancellation-vs-commit rule: if already succeeded, return committed receipt untouched!
+      if (
+        previousStatus === "succeeded" ||
+        previousStatus === "failed" ||
+        previousStatus === "cancelled" ||
+        previousStatus === "cancelling"
+      ) {
+        resultJob = this.hydrateJobRow(existing)
+        this.db.exec("COMMIT;")
+        return { job: resultJob, previousStatus }
+      }
+
+      if (previousStatus === "queued") {
+        const cancelError: ApiError = {
+          code: "CANCELLED",
+          message: "Job was cancelled before execution started.",
+          details: { jobId },
+          retryable: false,
+        }
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(cancelError), now, now, jobId)
+        emittedEvent = this.insertEventRowInTx({
+          projectId: existing.project_id,
+          eventType: "job.cancelled",
+          operationId: existing.operation_name,
+          actorId,
+          payload: { jobId, operationId: existing.operation_name, status: "cancelled" },
+          createdAt: now,
+        })
+        stagingToClean = existing.staging_op_id
+      } else {
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelling', updated_at = ? WHERE job_id = ?",
+          )
+          .run(now, jobId)
+        emittedEvent = this.insertEventRowInTx({
+          projectId: existing.project_id,
+          eventType: "job.cancelling",
+          operationId: existing.operation_name,
+          actorId,
+          payload: { jobId, operationId: existing.operation_name, status: "cancelling" },
+          createdAt: now,
+        })
+      }
+
+      resultJob = this.hydrateJobRow(this.selectJobRow(jobId)!)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    if (stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingToClean))
+    }
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+
+    return { job: resultJob, previousStatus }
+  }
+
+  finalizeJobCancelled(jobId: string, actorId: string): JobRecord {
+    this.assertOpen()
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+    let resultJob!: JobRecord
+    let stagingToClean: string | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.selectJobRow(jobId)
+      if (!existing) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${jobId}" does not exist.`,
+          { details: { jobId } },
+        )
+      }
+      const status = JobStatusSchema.parse(existing.status)
+      if (status === "succeeded" || status === "failed" || status === "cancelled") {
+        resultJob = this.hydrateJobRow(existing)
+        this.db.exec("COMMIT;")
+        return resultJob
+      }
+
+      const cancelError: ApiError = {
+        code: "CANCELLED",
+        message: "Job was cancelled before commit; no artifacts were published.",
+        details: { jobId },
+        retryable: false,
+      }
+      this.db
+        .prepare(
+          "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+        )
+        .run(JSON.stringify(cancelError), now, now, jobId)
+      emittedEvent = this.insertEventRowInTx({
+        projectId: existing.project_id,
+        eventType: "job.cancelled",
+        operationId: existing.operation_name,
+        actorId,
+        payload: { jobId, operationId: existing.operation_name, status: "cancelled" },
+        createdAt: now,
+      })
+      stagingToClean = existing.staging_op_id
+      resultJob = this.hydrateJobRow(this.selectJobRow(jobId)!)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    if (stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingToClean))
+    }
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return resultJob
+  }
+
+  failJob(jobId: string, error: ApiError, actorId: string): JobRecord {
+    this.assertOpen()
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+    let resultJob!: JobRecord
+    let stagingToClean: string | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.selectJobRow(jobId)
+      if (!existing) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${jobId}" does not exist.`,
+          { details: { jobId } },
+        )
+      }
+      const status = JobStatusSchema.parse(existing.status)
+      if (status === "succeeded" || status === "cancelled") {
+        resultJob = this.hydrateJobRow(existing)
+        this.db.exec("COMMIT;")
+        return resultJob
+      }
+      if (status === "cancelling") {
+        this.db.exec("ROLLBACK;")
+        return this.finalizeJobCancelled(jobId, actorId)
+      }
+
+      this.db
+        .prepare(
+          "UPDATE jobs SET status = 'failed', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+        )
+        .run(JSON.stringify(error), now, now, jobId)
+      emittedEvent = this.insertEventRowInTx({
+        projectId: existing.project_id,
+        eventType: "job.failed",
+        operationId: existing.operation_name,
+        actorId,
+        payload: {
+          jobId,
+          operationId: existing.operation_name,
+          status: "failed",
+          error,
+        },
+        createdAt: now,
+      })
+      stagingToClean = existing.staging_op_id
+      resultJob = this.hydrateJobRow(this.selectJobRow(jobId)!)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    if (stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingToClean))
+    }
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return resultJob
+  }
+
+  completeJobWithStagedArtifact(
+    input: CompleteJobWithStagedArtifactInput,
+  ): { committed: boolean; job: JobRecord; revision?: RevisionRecord } {
+    this.assertOpen()
+    const stagingOpId = assertSafeSegment(input.stagingOpId, "stagingOpId")
+    const stagedFileName = assertSafeSegment(input.stagedFileName, "stagedFileName")
+    const expectedSha256 = normalizeSha256(input.expectedSha256, "expectedSha256")
+    const mediaType = validateMediaType(input.mediaType)
+    const assetRole = assertSafeSegment(input.assetRole ?? "primary", "assetRole")
+    const kind = ArtifactKindSchema.parse(input.kind)
+
+    const stageDir = stagingDirPath(this.paths.rootDir, stagingOpId)
+    const stagedPath = resolveContainedPath(
+      this.paths.rootDir,
+      "staging",
+      stagingOpId,
+      stagedFileName,
+    )
+
+    // Pre-check cancellation before touching immutable asset directory
+    const preJob = this.selectJobRow(input.jobId)
+    if (!preJob) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Job "${input.jobId}" does not exist.`,
+        { details: { jobId: input.jobId } },
+      )
+    }
+    if (preJob.status === "cancelling" || preJob.status === "cancelled") {
+      tryRemoveDir(stageDir)
+      return {
+        committed: false,
+        job: this.finalizeJobCancelled(input.jobId, input.actorId),
+      }
+    }
+
+    if (!existsSync(stagedPath)) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Worker did not produce the declared staged output artifact.",
+        { details: { jobId: input.jobId, stagedFileName } },
+      )
+    }
+
+    const stagedStat = statSync(stagedPath)
+    const stagedBytes = readFileSync(stagedPath)
+    const actualSha256 = sha256Bytes(stagedBytes)
+    if (
+      stagedStat.size !== input.expectedByteLength ||
+      stagedBytes.byteLength !== input.expectedByteLength ||
+      actualSha256 !== expectedSha256
+    ) {
+      tryRemoveDir(stageDir)
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        "Staged worker output failed independent byte-length or SHA-256 verification.",
+        {
+          details: {
+            jobId: input.jobId,
+            expectedSha256,
+            actualSha256,
+            expectedByteLength: input.expectedByteLength,
+            actualByteLength: stagedBytes.byteLength,
+          },
+        },
+      )
+    }
+
+    // Move or deduplicate staged file into immutable assets/sha256/<ab>/<cd>/<sha256>
+    const targetAssetPath = assetDiskPath(this.paths.rootDir, actualSha256)
+    const targetParentDir = resolveContainedPath(
+      this.paths.rootDir,
+      "assets",
+      "sha256",
+      actualSha256.slice(0, 2),
+      actualSha256.slice(2, 4),
+    )
+    mkdirSync(targetParentDir, { recursive: true })
+    let createdNewPhysicalFile = false
+    if (existsSync(targetAssetPath)) {
+      const existingBytes = readFileSync(targetAssetPath)
+      if (
+        existingBytes.byteLength !== stagedBytes.byteLength ||
+        sha256Bytes(existingBytes) !== actualSha256
+      ) {
+        tryRemoveDir(stageDir)
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Existing content-addressed asset failed checksum during job publish.",
+        )
+      }
+      unlinkSync(stagedPath)
+    } else {
+      renameSync(stagedPath, targetAssetPath)
+      createdNewPhysicalFile = true
+    }
+
+    const committedAt = this.nowFn()
+    const emittedEvents: WorkspaceEvent[] = []
+    let committedJob!: JobRecord
+    let committedRevision: RevisionRecord | undefined
+    let committed = false
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const jobRow = this.selectJobRow(input.jobId)
+      if (!jobRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${input.jobId}" does not exist.`,
+          { details: { jobId: input.jobId } },
+        )
+      }
+
+      // Atomic cancellation-vs-commit check inside commit transaction!
+      if (jobRow.status === "cancelling" || jobRow.status === "cancelled") {
+        const cancelError: ApiError = {
+          code: "CANCELLED",
+          message: "Job cancellation raced with commit; publication aborted cleanly.",
+          details: { jobId: input.jobId },
+          retryable: false,
+        }
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        emittedEvents.push(
+          this.insertEventRowInTx({
+            projectId: jobRow.project_id,
+            eventType: "job.cancelled",
+            operationId: jobRow.operation_name,
+            actorId: input.actorId,
+            payload: {
+              jobId: input.jobId,
+              operationId: jobRow.operation_name,
+              status: "cancelled",
+            },
+            createdAt: committedAt,
+          }),
+        )
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = false
+      } else {
+        const projectId = jobRow.project_id
+        const operationId =
+          jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+        const operationName = jobRow.operation_name
+        const operationVersion = jobRow.operation_version || "1.0.0"
+        const idempotencyKey = jobRow.idempotency_key || input.jobId
+        const inputHash =
+          jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
+        const actorId = jobRow.actor_id || input.actorId
+
+        const assetId = assetIdFromSha256(actualSha256)
+        const existingAsset = this.db
+          .prepare("SELECT asset_id FROM assets WHERE sha256 = ?")
+          .get(actualSha256) as { asset_id: string } | undefined
+        const canonicalAssetId = existingAsset?.asset_id ?? assetId
+        if (!existingAsset) {
+          this.db
+            .prepare(
+              "INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at, verified_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+              canonicalAssetId,
+              actualSha256,
+              mediaType,
+              stagedBytes.byteLength,
+              committedAt,
+              committedAt,
+            )
+        }
+
+        const artifactId = input.artifactId
+          ? assertSafeSegment(input.artifactId, "artifactId")
+          : `art-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+        const existingArtifact = this.db
+          .prepare(
+            "SELECT artifact_id, project_id, latest_revision FROM artifacts WHERE artifact_id = ?",
+          )
+          .get(artifactId) as
+          | { artifact_id: string; project_id: string; latest_revision: number }
+          | undefined
+
+        let revisionNumber = 1
+        let parentRevision: number | null = null
+        if (existingArtifact) {
+          if (existingArtifact.project_id !== projectId) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Artifact "${artifactId}" belongs to a different project.`,
+            )
+          }
+          parentRevision = existingArtifact.latest_revision
+          revisionNumber = existingArtifact.latest_revision + 1
+          this.db
+            .prepare(
+              "UPDATE artifacts SET latest_revision = ?, name = ?, updated_at = ? WHERE artifact_id = ?",
+            )
+            .run(revisionNumber, input.name, committedAt, artifactId)
+        } else {
+          this.db
+            .prepare(
+              "INSERT INTO artifacts (artifact_id, workspace_id, project_id, kind, name, latest_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+              artifactId,
+              this.workspaceId,
+              projectId,
+              kind,
+              input.name,
+              revisionNumber,
+              committedAt,
+              committedAt,
+            )
+        }
+
+        const provenance = ProvenanceSchema.parse({
+          operationId,
+          operationVersion,
+          engineVersion: CORE_ENGINE_VERSION,
+          parametersHash: inputHash,
+          actorId,
+          createdAt: committedAt,
+        })
+        const assetRef = AssetRefSchema.parse({
+          assetId: canonicalAssetId,
+          sha256: actualSha256,
+          mediaType,
+          byteLength: stagedBytes.byteLength,
+        })
+        const contentSha256 = sha256CanonicalJson({
+          kind,
+          payload: input.payload,
+          assets: [
+            {
+              role: assetRole,
+              sha256: actualSha256,
+              byteLength: stagedBytes.byteLength,
+              mediaType,
+            },
+          ],
+        })
+
+        this.db
+          .prepare(
+            `INSERT INTO revisions (
+              artifact_id, revision, workspace_id, project_id, kind, name,
+              parent_revision, restored_from_artifact_id, restored_from_revision,
+              spatial_json, payload_json, provenance_json, content_sha256, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
+          )
+          .run(
+            artifactId,
+            revisionNumber,
+            this.workspaceId,
+            projectId,
+            kind,
+            input.name,
+            parentRevision,
+            JSON.stringify(input.payload),
+            JSON.stringify(provenance),
+            contentSha256,
+            committedAt,
+          )
+
+        this.db
+          .prepare(
+            "INSERT INTO revision_assets (artifact_id, revision, role, asset_id, media_type) VALUES (?, ?, ?, ?, ?)",
+          )
+          .run(artifactId, revisionNumber, assetRole, canonicalAssetId, mediaType)
+
+        const artifactRef: ArtifactRef = { id: artifactId, revision: revisionNumber }
+        const revision = RevisionRecordSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: this.workspaceId,
+          projectId,
+          id: artifactId,
+          revision: revisionNumber,
+          kind,
+          name: input.name,
+          parentRevision,
+          restoredFrom: null,
+          sources: [],
+          assets: [assetRef],
+          assetBindings: [{ role: assetRole, asset: assetRef }],
+          provenance,
+          payload: input.payload,
+          contentSha256,
+        })
+
+        const finalResult = input.buildResult({
+          artifactRef,
+          asset: assetRef,
+          revision,
+        })
+
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO operations (
+              operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+              idempotency_key, input_hash, status, artifact_id, artifact_revision,
+              result_json, error_json, created_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, NULL, ?, ?)`,
+          )
+          .run(
+            operationId,
+            this.workspaceId,
+            projectId,
+            actorId,
+            operationName,
+            operationVersion,
+            idempotencyKey,
+            inputHash,
+            artifactId,
+            revisionNumber,
+            JSON.stringify(finalResult),
+            jobRow.created_at,
+            committedAt,
+          )
+
+        const receipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          operationName,
+          operationVersion,
+          workspaceId: this.workspaceId,
+          projectId,
+          actorId,
+          idempotencyKey,
+          inputHash,
+          status: "succeeded",
+          artifactRef,
+          result: finalResult,
+          error: null,
+          replayed: false,
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+        })
+
+        const doneProgress = JobProgressSchema.parse({
+          percent: 100,
+          phase: "succeeded",
+          message: "Verified output committed.",
+          updatedAt: committedAt,
+        })
+
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'succeeded',
+                 progress_json = ?,
+                 result_json = ?,
+                 receipt_json = ?,
+                 error_json = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE job_id = ?`,
+          )
+          .run(
+            JSON.stringify(doneProgress),
+            JSON.stringify(finalResult),
+            JSON.stringify(receipt),
+            committedAt,
+            committedAt,
+            input.jobId,
+          )
+
+        emittedEvents.push(
+          this.insertEventRowInTx({
+            projectId,
+            eventType: "artifact.revision.committed",
+            operationId,
+            artifactRef,
+            actorId,
+            payload: {
+              kind,
+              jobId: input.jobId,
+              assetId: canonicalAssetId,
+              assetSha256: actualSha256,
+              contentSha256,
+            },
+            createdAt: committedAt,
+          }),
+        )
+        emittedEvents.push(
+          this.insertEventRowInTx({
+            projectId,
+            eventType: "job.succeeded",
+            operationId: operationName,
+            artifactRef,
+            actorId,
+            payload: {
+              jobId: input.jobId,
+              operationId: operationName,
+              status: "succeeded",
+              artifactRef,
+              progress: doneProgress,
+            },
+            createdAt: committedAt,
+          }),
+        )
+
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        committedRevision = revision
+        committed = true
+        this.db.exec("COMMIT;")
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      tryRemoveDir(stageDir)
+      if (createdNewPhysicalFile && existsSync(targetAssetPath)) {
+        const refRow = this.db
+          .prepare("SELECT asset_id FROM assets WHERE sha256 = ?")
+          .get(actualSha256)
+        if (!refRow) {
+          try {
+            unlinkSync(targetAssetPath)
+            pruneEmptyParentShardDirs(this.paths.assetsRootDir, targetAssetPath)
+          } catch {
+            // best effort
+          }
+        }
+      }
+      throw err
+    }
+
+    tryRemoveDir(stageDir)
+    if (!committed && createdNewPhysicalFile && existsSync(targetAssetPath)) {
+      const refRow = this.db
+        .prepare("SELECT asset_id FROM assets WHERE sha256 = ?")
+        .get(actualSha256)
+      if (!refRow) {
+        try {
+          unlinkSync(targetAssetPath)
+          pruneEmptyParentShardDirs(this.paths.assetsRootDir, targetAssetPath)
+        } catch {
+          // best effort
+        }
+      }
+    }
+
+    for (const evt of emittedEvents) {
+      this.emitEventToListeners(evt)
+    }
+
+    return { committed, job: committedJob, revision: committedRevision }
+  }
+
+  completeJobResult(
+    input: CompleteJobResultInput,
+  ): { committed: boolean; job: JobRecord } {
+    this.assertOpen()
+    const committedAt = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+    let committedJob!: JobRecord
+    let committed = false
+    let stagingToClean: string | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const jobRow = this.selectJobRow(input.jobId)
+      if (!jobRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${input.jobId}" does not exist.`,
+          { details: { jobId: input.jobId } },
+        )
+      }
+      stagingToClean = jobRow.staging_op_id
+
+      if (jobRow.status === "cancelling" || jobRow.status === "cancelled") {
+        const cancelError: ApiError = {
+          code: "CANCELLED",
+          message: "Job cancellation raced with commit; publication aborted cleanly.",
+          details: { jobId: input.jobId },
+          retryable: false,
+        }
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        emittedEvent = this.insertEventRowInTx({
+          projectId: jobRow.project_id,
+          eventType: "job.cancelled",
+          operationId: jobRow.operation_name,
+          actorId: input.actorId,
+          payload: {
+            jobId: input.jobId,
+            operationId: jobRow.operation_name,
+            status: "cancelled",
+          },
+          createdAt: committedAt,
+        })
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = false
+      } else {
+        const operationId =
+          jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+        const operationName = jobRow.operation_name
+        const operationVersion = jobRow.operation_version || "1.0.0"
+        const idempotencyKey = jobRow.idempotency_key || input.jobId
+        const inputHash =
+          jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
+        const actorId = jobRow.actor_id || input.actorId
+
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO operations (
+              operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+              idempotency_key, input_hash, status, artifact_id, artifact_revision,
+              result_json, error_json, created_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
+          )
+          .run(
+            operationId,
+            this.workspaceId,
+            jobRow.project_id,
+            actorId,
+            operationName,
+            operationVersion,
+            idempotencyKey,
+            inputHash,
+            JSON.stringify(input.result),
+            jobRow.created_at,
+            committedAt,
+          )
+
+        const receipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          operationName,
+          operationVersion,
+          workspaceId: this.workspaceId,
+          projectId: jobRow.project_id,
+          actorId,
+          idempotencyKey,
+          inputHash,
+          status: "succeeded",
+          artifactRef: null,
+          result: input.result,
+          error: null,
+          replayed: false,
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+        })
+        const doneProgress = JobProgressSchema.parse({
+          percent: 100,
+          phase: "succeeded",
+          message: "Operation completed.",
+          updatedAt: committedAt,
+        })
+
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'succeeded',
+                 progress_json = ?,
+                 result_json = ?,
+                 receipt_json = ?,
+                 error_json = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE job_id = ?`,
+          )
+          .run(
+            JSON.stringify(doneProgress),
+            JSON.stringify(input.result),
+            JSON.stringify(receipt),
+            committedAt,
+            committedAt,
+            input.jobId,
+          )
+
+        emittedEvent = this.insertEventRowInTx({
+          projectId: jobRow.project_id,
+          eventType: "job.succeeded",
+          operationId: operationName,
+          actorId,
+          payload: {
+            jobId: input.jobId,
+            operationId: operationName,
+            status: "succeeded",
+            progress: doneProgress,
+          },
+          createdAt: committedAt,
+        })
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = true
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+
+    if (stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingToClean))
+    }
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return { committed, job: committedJob }
   }
 
   registerJob(input: RegisterJobInput): {

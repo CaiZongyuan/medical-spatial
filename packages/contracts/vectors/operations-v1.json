@@ -1,0 +1,229 @@
+{
+  "schemaVersion": 1,
+  "description": "Reusable MS-10 operation, job, SSE, idempotency, and error-code contract vectors shared across HTTP, TypeScript SDK, Medical CLI, and Python spatial worker.",
+  "probeSyncRead": {
+    "operationId": "probe.syncRead",
+    "operationVersion": "1.0.0",
+    "mode": "sync",
+    "effect": "read",
+    "permissions": ["workspace.read"],
+    "idempotencyRequired": false,
+    "expectedHttpStatus": 200,
+    "request": {
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "input": {
+        "echo": "hello-medical-spatial",
+        "includeProjects": true
+      }
+    },
+    "expectedResponseShape": {
+      "ok": true,
+      "operationId": "probe.syncRead",
+      "operationVersion": "1.0.0",
+      "data": {
+        "schemaVersion": 1,
+        "workspaceId": "ws-vector-01",
+        "projectId": "proj-vector-01",
+        "actorId": "researcher-1",
+        "echo": "hello-medical-spatial",
+        "projectCount": 1,
+        "projects": ["proj-vector-01"],
+        "latestEventSequence": 0,
+        "serverTime": "2026-12-15T16:00:00.000Z"
+      }
+    }
+  },
+  "probeAsyncCompute": {
+    "operationId": "probe.asyncCompute",
+    "operationVersion": "1.0.0",
+    "mode": "job",
+    "effect": "derive",
+    "permissions": ["workspace.write"],
+    "idempotencyRequired": true,
+    "expectedSubmitHttpStatus": 202,
+    "request": {
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "idempotencyKey": "vec-async-01",
+      "expectedLatestRevision": 0,
+      "input": {
+        "seed": "ms10-vector-seed-01",
+        "byteCount": 256,
+        "delayMs": 0,
+        "simulateFailure": false,
+        "artifactId": "probe-artifact-01"
+      }
+    },
+    "expectedWorkerOutput": {
+      "stagedFileName": "probe-ee3ee0499112.bin",
+      "byteLength": 256,
+      "sha256": "ee3ee04991128cfd50bfff8d1cb1be64968bb7b144df91ca1847591bda9950ac",
+      "checksumHex": "06cf8110",
+      "stepsCompleted": 3
+    },
+    "expectedProgressSequence": [0, 50, 100],
+    "simulateFailureRequest": {
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "idempotencyKey": "vec-async-fail-01",
+      "input": {
+        "seed": "ms10-vector-seed-01",
+        "byteCount": 256,
+        "delayMs": 0,
+        "simulateFailure": true,
+        "artifactId": "probe-artifact-fail"
+      }
+    }
+  },
+  "idempotencyVectors": {
+    "replaySameKeySameInput": {
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "idempotencyKey": "vec-async-01",
+      "expectedLatestRevision": 0,
+      "input": {
+        "seed": "ms10-vector-seed-01",
+        "byteCount": 256,
+        "delayMs": 0,
+        "simulateFailure": false,
+        "artifactId": "probe-artifact-01"
+      },
+      "expectedReplayed": true,
+      "notes": "Must replay the original job/receipt even after latest revision has advanced past expectedLatestRevision."
+    },
+    "conflictSameKeyDifferentInput": {
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "idempotencyKey": "vec-async-01",
+      "input": {
+        "seed": "ms10-vector-seed-MUTATED",
+        "byteCount": 256,
+        "delayMs": 0,
+        "simulateFailure": false,
+        "artifactId": "probe-artifact-01"
+      },
+      "expectedHttpStatus": 409,
+      "expectedErrorCode": "IDEMPOTENCY_CONFLICT",
+      "expectedCliExitCode": 5
+    },
+    "staleRevisionNewKey": {
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "idempotencyKey": "vec-async-02-stale",
+      "expectedLatestRevision": 0,
+      "input": {
+        "seed": "ms10-vector-seed-01",
+        "byteCount": 256,
+        "delayMs": 0,
+        "simulateFailure": false,
+        "artifactId": "probe-artifact-01"
+      },
+      "expectedHttpStatus": 409,
+      "expectedErrorCode": "REVISION_CONFLICT",
+      "expectedCliExitCode": 5
+    }
+  },
+  "sseVectors": {
+    "eventEnvelope": {
+      "schemaVersion": 1,
+      "sequence": 1,
+      "eventType": "job.queued",
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "jobId": "job-vector00000001",
+      "operationId": "probe.asyncCompute",
+      "actorId": "researcher-1",
+      "createdAt": "2026-12-15T16:00:01.000Z",
+      "payload": {
+        "status": "queued"
+      }
+    },
+    "resyncSnapshot": {
+      "schemaVersion": 1,
+      "reason": "sequence_gap",
+      "requestedAfterSeq": 1,
+      "earliestRetainedSeq": 6,
+      "latestSeq": 10,
+      "workspaceId": "ws-vector-01",
+      "projectId": "proj-vector-01",
+      "activeJobs": [],
+      "recentJobs": [],
+      "generatedAt": "2026-12-15T16:00:05.000Z"
+    }
+  },
+  "errorCodeVectors": [
+    {
+      "code": "INVALID_ARGUMENT",
+      "httpStatus": 400,
+      "cliExitCode": 2,
+      "retryable": false
+    },
+    {
+      "code": "UNAUTHORIZED",
+      "httpStatus": 401,
+      "cliExitCode": 3,
+      "retryable": false
+    },
+    {
+      "code": "PERMISSION_DENIED",
+      "httpStatus": 403,
+      "cliExitCode": 3,
+      "retryable": false
+    },
+    {
+      "code": "RESOURCE_NOT_FOUND",
+      "httpStatus": 404,
+      "cliExitCode": 4,
+      "retryable": false
+    },
+    {
+      "code": "CORRUPT_ASSET",
+      "httpStatus": 422,
+      "cliExitCode": 4,
+      "retryable": false
+    },
+    {
+      "code": "IDEMPOTENCY_CONFLICT",
+      "httpStatus": 409,
+      "cliExitCode": 5,
+      "retryable": false
+    },
+    {
+      "code": "REVISION_CONFLICT",
+      "httpStatus": 409,
+      "cliExitCode": 5,
+      "retryable": false
+    },
+    {
+      "code": "UNSUPPORTED_SCHEMA_VERSION",
+      "httpStatus": 422,
+      "cliExitCode": 6,
+      "retryable": false
+    },
+    {
+      "code": "UNSUPPORTED_FORMAT",
+      "httpStatus": 422,
+      "cliExitCode": 6,
+      "retryable": false
+    },
+    {
+      "code": "LIMIT_EXCEEDED",
+      "httpStatus": 422,
+      "cliExitCode": 7,
+      "retryable": true
+    },
+    {
+      "code": "WORKER_FAILED",
+      "httpStatus": 502,
+      "cliExitCode": 7,
+      "retryable": false
+    },
+    {
+      "code": "CANCELLED",
+      "httpStatus": 409,
+      "cliExitCode": 7,
+      "retryable": false
+    }
+  ]
+}

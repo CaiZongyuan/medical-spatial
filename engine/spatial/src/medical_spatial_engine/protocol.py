@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.metadata
 import os
+import pathlib
 import platform
+import time
+import zlib
+from collections.abc import Callable
 from typing import Any
 
 from .geometry import GeometryValidationError, SCHEMA_VERSION, run_geometry_probe
@@ -51,7 +56,296 @@ def collect_library_versions(*, verify_imports: bool = False) -> dict[str, str]:
     return versions
 
 
-def handle_message(payload: Any) -> tuple[dict[str, Any], bool]:
+def _resolve_probe_output_dir(
+    raw_output_dir: Any,
+    raw_allowed_root: Any,
+) -> pathlib.Path:
+    """Resolve probe.compute outputDir while strictly enforcing MS_WORKER_ALLOWED_ROOT and allowedRoot."""
+    if not isinstance(raw_output_dir, str) or not raw_output_dir.strip():
+        raise ValueError("outputDir must be a non-empty string.")
+    if raw_allowed_root is not None and (
+        not isinstance(raw_allowed_root, str) or not raw_allowed_root.strip()
+    ):
+        raise ValueError("allowedRoot must be a non-empty string when provided.")
+
+    try:
+        resolved = pathlib.Path(raw_output_dir).resolve()
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve outputDir ({type(exc).__name__}).") from exc
+
+    boundary_roots: list[tuple[str, str]] = []
+    env_root = os.environ.get("MS_WORKER_ALLOWED_ROOT")
+    if env_root and env_root.strip():
+        boundary_roots.append(("MS_WORKER_ALLOWED_ROOT", env_root.strip()))
+    if isinstance(raw_allowed_root, str) and raw_allowed_root.strip():
+        boundary_roots.append(("allowedRoot", raw_allowed_root.strip()))
+
+    for root_label, raw_root in boundary_roots:
+        try:
+            resolved_root = pathlib.Path(raw_root).resolve()
+        except OSError as exc:
+            raise ValueError(
+                f"Unable to resolve {root_label} directory ({type(exc).__name__})."
+            ) from exc
+        if not resolved.is_relative_to(resolved_root):
+            raise PermissionError(
+                f"outputDir falls outside the authorized {root_label} boundary."
+            )
+
+    return resolved
+
+
+def _synthesize_probe_bytes(seed: str, byte_count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = byte_count
+    block_index = 0
+    while remaining > 0:
+        digest = hashlib.sha256(f"{seed}:{block_index}".encode("utf-8")).digest()
+        take = min(len(digest), remaining)
+        chunks.append(digest[:take])
+        remaining -= take
+        block_index += 1
+    return b"".join(chunks)
+
+
+def _run_probe_compute(
+    msg_id: Any,
+    raw_payload: Any,
+    *,
+    emit_progress: Callable[[dict[str, Any]], None] | None,
+    emit_stderr: Callable[[str], None] | None,
+) -> dict[str, Any]:
+    if not isinstance(raw_payload, dict):
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGUMENT",
+                "message": "probe.compute payload must be a JSON object.",
+                "retryable": False,
+            },
+        }
+
+    if "schemaVersion" in raw_payload:
+        ver = raw_payload["schemaVersion"]
+        if isinstance(ver, bool) or not isinstance(ver, int):
+            return {
+                "schemaVersion": SCHEMA_VERSION,
+                "id": msg_id,
+                "ok": False,
+                "error": {
+                    "code": "INVALID_ARGUMENT",
+                    "message": "probe.compute schemaVersion must be an integer.",
+                    "retryable": False,
+                },
+            }
+        if ver != SCHEMA_VERSION:
+            return {
+                "schemaVersion": SCHEMA_VERSION,
+                "id": msg_id,
+                "ok": False,
+                "error": {
+                    "code": "UNSUPPORTED_SCHEMA_VERSION",
+                    "message": f"Unsupported schemaVersion {ver}; worker supports schemaVersion {SCHEMA_VERSION}.",
+                    "details": {
+                        "receivedSchemaVersion": ver,
+                        "supportedSchemaVersion": SCHEMA_VERSION,
+                    },
+                    "retryable": False,
+                },
+            }
+
+    seed = raw_payload.get("seed")
+    if not isinstance(seed, str) or not seed.strip() or len(seed) > 128:
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGUMENT",
+                "message": "seed must be a non-empty string up to 128 characters.",
+                "retryable": False,
+            },
+        }
+
+    byte_count = raw_payload.get("byteCount", 1024)
+    if isinstance(byte_count, bool) or not isinstance(byte_count, int) or byte_count < 16 or byte_count > 65536:
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGUMENT",
+                "message": "byteCount must be an integer between 16 and 65536.",
+                "retryable": False,
+            },
+        }
+
+    delay_ms = raw_payload.get("delayMs", 0)
+    if isinstance(delay_ms, bool) or not isinstance(delay_ms, int) or delay_ms < 0 or delay_ms > 2000:
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGUMENT",
+                "message": "delayMs must be an integer between 0 and 2000.",
+                "retryable": False,
+            },
+        }
+
+    simulate_failure = raw_payload.get("simulateFailure", False)
+    if not isinstance(simulate_failure, bool):
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGUMENT",
+                "message": "simulateFailure must be a boolean.",
+                "retryable": False,
+            },
+        }
+
+    try:
+        output_dir = _resolve_probe_output_dir(
+            raw_payload.get("outputDir"),
+            raw_payload.get("allowedRoot"),
+        )
+    except PermissionError as exc:
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "PERMISSION_DENIED",
+                "message": str(exc),
+                "details": {"field": "outputDir"},
+                "retryable": False,
+                "suggestions": [
+                    "Provide an outputDir strictly inside the Core-configured allowed root."
+                ],
+            },
+        }
+    except ValueError as exc:
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGUMENT",
+                "message": str(exc),
+                "details": {"field": "outputDir"},
+                "retryable": False,
+            },
+        }
+
+    def _log(line: str) -> None:
+        if emit_stderr is not None:
+            emit_stderr(line)
+
+    def _progress(pct: int, phase: str, message: str) -> None:
+        if emit_progress is not None:
+            emit_progress(
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "type": "progress",
+                    "progress": pct,
+                    "phase": phase,
+                    "message": message,
+                }
+            )
+
+    _log(f"[spatial-worker] probe.compute start id={msg_id} byteCount={byte_count} delayMs={delay_ms}")
+    _progress(0, "initializing", "Preparing deterministic compute probe.")
+
+    if delay_ms > 0:
+        time.sleep((delay_ms / 2.0) / 1000.0)
+
+    _log(f"[spatial-worker] probe.compute step=50 id={msg_id}")
+    _progress(50, "computing", "Synthesizing deterministic binary payload.")
+
+    if simulate_failure:
+        _log(f"[spatial-worker] probe.compute simulated failure id={msg_id}")
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "WORKER_FAILED",
+                "message": "Simulated worker failure in probe.compute; no staged output written.",
+                "details": {
+                    "operation": "probe.compute",
+                    "simulated": True,
+                },
+                "retryable": False,
+                "suggestions": [
+                    "Retry with simulateFailure=false to complete the probe compute job."
+                ],
+            },
+        }
+
+    payload_bytes = _synthesize_probe_bytes(seed, byte_count)
+    sha256_hex = hashlib.sha256(payload_bytes).hexdigest()
+    checksum_hex = f"{zlib.crc32(payload_bytes) & 0xFFFFFFFF:08x}"
+    staged_file_name = f"probe-{sha256_hex[:12]}.bin"
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target_path = output_dir / staged_file_name
+    tmp_path = output_dir / f".{staged_file_name}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(payload_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        _log(f"[spatial-worker] probe.compute staging write failed id={msg_id}")
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "id": msg_id,
+            "ok": False,
+            "error": {
+                "code": "WORKER_FAILED",
+                "message": "Failed to write staged probe binary payload.",
+                "retryable": True,
+            },
+        }
+
+    if delay_ms > 0:
+        time.sleep((delay_ms / 2.0) / 1000.0)
+
+    _progress(100, "staged", "Deterministic binary payload staged.")
+    _log(f"[spatial-worker] probe.compute completed id={msg_id} sha256={sha256_hex[:12]}")
+
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "id": msg_id,
+        "ok": True,
+        "operation": "probe.compute",
+        "data": {
+            "stagedFileName": staged_file_name,
+            "byteLength": len(payload_bytes),
+            "sha256": sha256_hex,
+            "checksumHex": checksum_hex,
+            "stepsCompleted": 3,
+        },
+    }
+
+
+def handle_message(
+    payload: Any,
+    *,
+    emit_progress: Callable[[dict[str, Any]], None] | None = None,
+    emit_stderr: Callable[[str], None] | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Process one decoded JSONL message and return (response, should_exit)."""
     if not isinstance(payload, dict):
         return (
@@ -111,6 +405,17 @@ def handle_message(payload: Any) -> tuple[dict[str, Any], bool]:
 
     if msg_type == "operation":
         operation = payload.get("operation")
+        if operation == "probe.compute":
+            return (
+                _run_probe_compute(
+                    msg_id,
+                    payload.get("payload"),
+                    emit_progress=emit_progress,
+                    emit_stderr=emit_stderr,
+                ),
+                False,
+            )
+
         if operation == "geometry.probe":
             try:
                 result = run_geometry_probe(payload.get("payload"))

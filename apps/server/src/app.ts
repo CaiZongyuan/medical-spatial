@@ -8,15 +8,23 @@ import {
   GeometryProbeResponseSchema,
   HostConnectRequestSchema,
   HostDisconnectRequestSchema,
+  OperationExecuteRequestSchema,
   PutVolumeRequestSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SERVICE_PROTOCOL_VERSION,
   type ServiceMode,
+  SseEventEnvelopeSchema,
+  SseResyncSnapshotSchema,
+  type WorkspaceEvent,
   exportContractJsonSchemas,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
-import { CoreStoreError } from "@medical-spatial/core"
+import {
+  CoreStoreError,
+  OperationRegistry,
+  registerBuiltinProbeOperations,
+} from "@medical-spatial/core"
 import {
   SpatialValidationError,
   computeCrossRuntimeParity,
@@ -54,6 +62,9 @@ export interface ServerAppOptions {
   protocolVersion?: number
   authManager?: AuthManager
   workspaceRegistry?: WorkspaceRegistry
+  operationRegistry?: OperationRegistry
+  eventRetentionLimit?: number
+  sseKeepaliveMs?: number
   onShutdownRequested?: () => void
 }
 
@@ -62,6 +73,7 @@ export interface ServerRuntime {
   workerManager: WorkerManager
   authManager: AuthManager
   workspaceRegistry: WorkspaceRegistry
+  operationRegistry: OperationRegistry
   close(): Promise<void>
 }
 
@@ -89,7 +101,7 @@ function httpStatusForSpatialError(code: ErrorCode): 400 | 422 | 502 | 503 {
 
 function httpStatusForCoreError(
   code: ErrorCode,
-): 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503 {
+): 400 | 401 | 403 | 404 | 409 | 422 | 500 | 502 | 503 {
   switch (code) {
     case "UNAUTHORIZED":
       return 401
@@ -101,6 +113,7 @@ function httpStatusForCoreError(
     case "IDEMPOTENCY_CONFLICT":
     case "SERVICE_LOCK_CONFLICT":
     case "SERVICE_PROTOCOL_INCOMPATIBLE":
+    case "CANCELLED":
       return 409
     case "CORRUPT_ASSET":
     case "SPATIAL_MISMATCH":
@@ -108,6 +121,8 @@ function httpStatusForCoreError(
     case "UNSUPPORTED_FORMAT":
     case "UNSUPPORTED_SCHEMA_VERSION":
       return 422
+    case "WORKER_FAILED":
+      return 502
     case "SERVICE_UNREACHABLE":
     case "WORKER_UNAVAILABLE":
       return 503
@@ -236,6 +251,23 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       protocolVersion,
     })
 
+  const operationRegistry =
+    options.operationRegistry ??
+    registerBuiltinProbeOperations(
+      new OperationRegistry({
+        resolveStore: (workspaceId) =>
+          workspaceRegistry.getMountedWorkspace(workspaceId).store,
+        listWorkspaceIds: () => workspaceRegistry.listWorkspaceIds(),
+        onInFlightJobsChange: (count) =>
+          workspaceRegistry.setInFlightJobCount(count),
+      }),
+      { workerAdapter: workerManager },
+    )
+
+  const eventRetentionLimit = options.eventRetentionLimit ?? 10_000
+  const sseKeepaliveMs = options.sseKeepaliveMs ?? 15_000
+  const activeSseCleanups = new Set<() => void>()
+
   const exposeServiceIdentity =
     Boolean(options.serviceId) || Boolean(options.workspaceRegistry)
 
@@ -271,6 +303,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "Authorization",
         "X-MS-Session",
         "Idempotency-Key",
+        "Last-Event-ID",
       ],
       exposeHeaders: ["X-MS-Cache", "X-MS-Asset-Sha256"],
     }),
@@ -324,6 +357,395 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       },
       200,
     )
+  })
+
+  // --- Operation Discovery, Execution, Job Lifecycle & SSE Endpoints (MS-10) ---
+
+  app.get("/v1/operations", (c) => {
+    try {
+      authenticate(c, authManager)
+      return c.json(
+        {
+          ok: true,
+          operationId: "operations.list",
+          data: {
+            schemaVersion: SCHEMA_VERSION,
+            operations: operationRegistry.listDescriptors(),
+          },
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "operations.list")
+    }
+  })
+
+  app.get("/v1/operations/:id", (c) => {
+    const opId = c.req.param("id")
+    try {
+      authenticate(c, authManager)
+      const descriptor = operationRegistry.getDescriptor(opId)
+      if (!descriptor) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Operation "${opId}" is not registered.`,
+          {
+            details: { operationId: opId },
+            suggestions: ["Query GET /v1/operations to discover available operations."],
+          },
+        )
+      }
+      return c.json(
+        {
+          ok: true,
+          operationId: "operations.describe",
+          data: descriptor,
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, opId)
+    }
+  })
+
+  app.post("/v1/operations/:id", async (c) => {
+    const opId = c.req.param("id")
+    try {
+      const principal = authenticate(c, authManager)
+      const parsed = await parseJsonBody(c, OperationExecuteRequestSchema, opId)
+      if (!parsed.ok) return parsed.response
+
+      const headerIdempotencyKey = c.req.header("idempotency-key")?.trim()
+      const execution = await operationRegistry.execute({
+        operationId: opId,
+        principal,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        idempotencyKey: parsed.data.idempotencyKey ?? headerIdempotencyKey,
+        expectedLatestRevision: parsed.data.expectedLatestRevision,
+        input: parsed.data.input,
+      })
+
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, opId)
+    }
+  })
+
+  app.get("/v1/jobs/:jobId", (c) => {
+    const jobId = c.req.param("jobId")
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim() || undefined
+      const job = operationRegistry.getJob({
+        principal,
+        jobId,
+        workspaceId,
+      })
+      return c.json(
+        {
+          ok: true,
+          operationId: "jobs.get",
+          data: job,
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "jobs.get")
+    }
+  })
+
+  app.post("/v1/jobs/:jobId/cancel", async (c) => {
+    const jobId = c.req.param("jobId")
+    try {
+      const principal = authenticate(c, authManager)
+      let workspaceId = c.req.query("workspaceId")?.trim() || undefined
+      if (!workspaceId) {
+        const contentType = c.req.header("content-type") ?? ""
+        if (contentType.includes("application/json")) {
+          try {
+            const body = (await c.req.json()) as { workspaceId?: unknown }
+            if (typeof body?.workspaceId === "string" && body.workspaceId.trim()) {
+              workspaceId = body.workspaceId.trim()
+            }
+          } catch {
+            // optional body
+          }
+        }
+      }
+      const job = operationRegistry.cancelJob({
+        principal,
+        jobId,
+        workspaceId,
+      })
+      return c.json(
+        {
+          ok: true,
+          operationId: "jobs.cancel",
+          data: job,
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "jobs.cancel")
+    }
+  })
+
+  app.get("/v1/events", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/events.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.EVENTS_READ,
+      )
+
+      const projectId = c.req.query("projectId")?.trim() || undefined
+      if (projectId && !isProjectAllowed(principal, workspaceId, projectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized to stream events for project "${projectId}".`,
+          { details: { workspaceId, projectId } },
+        )
+      }
+
+      const rawCursor =
+        c.req.header("last-event-id")?.trim() ||
+        c.req.query("afterSeq")?.trim() ||
+        c.req.query("afterSequence")?.trim()
+      let requestedAfterSeq: number | undefined
+      if (rawCursor !== undefined && rawCursor !== "") {
+        const parsedSeq = Number(rawCursor)
+        if (!Number.isInteger(parsedSeq) || parsedSeq < 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Event sequence cursor (Last-Event-ID / afterSeq) must be a non-negative integer.",
+            { details: { field: "afterSeq" } },
+          )
+        }
+        requestedAfterSeq = parsedSeq
+      }
+
+      const maxEventsRaw = c.req.query("maxEvents")?.trim()
+      let maxEvents: number | undefined
+      if (maxEventsRaw !== undefined && maxEventsRaw !== "") {
+        const parsedMax = Number(maxEventsRaw)
+        if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 10_000) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "maxEvents must be an integer between 1 and 10000.",
+            { details: { field: "maxEvents" } },
+          )
+        }
+        maxEvents = parsedMax
+      }
+
+      const follow = c.req.query("follow") !== "0"
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const isAdmin = hasPermission(
+        principal,
+        SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+      )
+
+      const isEventAuthorized = (evt: WorkspaceEvent): boolean => {
+        if (projectId && evt.projectId !== projectId) return false
+        if (evt.projectId === null) return isAdmin
+        return isProjectAllowed(principal, workspaceId, evt.projectId)
+      }
+
+      const toSseEnvelope = (evt: WorkspaceEvent) =>
+        SseEventEnvelopeSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          sequence: evt.sequence,
+          eventType: evt.eventType,
+          workspaceId: evt.workspaceId,
+          projectId: evt.projectId,
+          jobId:
+            typeof evt.payload.jobId === "string" ? evt.payload.jobId : null,
+          operationId: evt.operationId,
+          actorId: evt.actorId,
+          createdAt: evt.createdAt,
+          payload: evt.payload,
+        })
+
+      const encoder = new TextEncoder()
+      let cleanupFn: (() => void) | null = null
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let closed = false
+          let emittedCount = 0
+          let lastSentSeq = 0
+          let unsubscribe: (() => void) | null = null
+          let keepaliveTimer: ReturnType<typeof setInterval> | null = null
+
+          const closeStream = () => {
+            if (closed) return
+            closed = true
+            if (unsubscribe) {
+              unsubscribe()
+              unsubscribe = null
+            }
+            if (keepaliveTimer) {
+              clearInterval(keepaliveTimer)
+              keepaliveTimer = null
+            }
+            if (cleanupFn) {
+              activeSseCleanups.delete(cleanupFn)
+              cleanupFn = null
+            }
+            try {
+              controller.close()
+            } catch {
+              // stream already closed
+            }
+          }
+
+          cleanupFn = closeStream
+          activeSseCleanups.add(closeStream)
+          c.req.raw.signal.addEventListener("abort", closeStream, { once: true })
+
+          const pushFrame = (eventName: string, id: number, data: unknown) => {
+            if (closed) return
+            const frame = `id: ${id}\nevent: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`
+            controller.enqueue(encoder.encode(frame))
+            emittedCount += 1
+            if (maxEvents !== undefined && emittedCount >= maxEvents) {
+              closeStream()
+            }
+          }
+
+          // Subscribe before reading snapshot so live events emitted during catch-up are buffered
+          const bufferedLive: WorkspaceEvent[] = []
+          let catchingUp = true
+          if (follow) {
+            unsubscribe = mounted.store.subscribeEvents((evt) => {
+              if (closed) return
+              if (!isEventAuthorized(evt)) return
+              if (catchingUp) {
+                bufferedLive.push(evt)
+                return
+              }
+              if (evt.sequence <= lastSentSeq) return
+              lastSentSeq = evt.sequence
+              pushFrame("workspace.event", evt.sequence, toSseEnvelope(evt))
+            })
+          }
+
+          const windowInfo =
+            mounted.store.getEventSequenceWindow(eventRetentionLimit)
+          const hasSequenceGap =
+            requestedAfterSeq !== undefined &&
+            windowInfo.latestSeq > 0 &&
+            requestedAfterSeq < windowInfo.earliestRetainedSeq - 1
+          const isSequenceAhead =
+            requestedAfterSeq !== undefined &&
+            requestedAfterSeq > windowInfo.latestSeq
+
+          if (hasSequenceGap || isSequenceAhead) {
+            const authorizedJobs = mounted.store
+              .listJobs({
+                ...(projectId ? { projectId } : {}),
+                limit: 50,
+              })
+              .filter(
+                (j) =>
+                  j.projectId === null
+                    ? isAdmin
+                    : isProjectAllowed(principal, workspaceId, j.projectId),
+              )
+            const activeJobs = authorizedJobs.filter(
+              (j) =>
+                j.status === "queued" ||
+                j.status === "running" ||
+                j.status === "validating" ||
+                j.status === "cancelling",
+            )
+            const snapshot = SseResyncSnapshotSchema.parse({
+              schemaVersion: SCHEMA_VERSION,
+              reason: hasSequenceGap ? "sequence_gap" : "sequence_ahead",
+              requestedAfterSeq: requestedAfterSeq ?? 0,
+              earliestRetainedSeq: windowInfo.earliestRetainedSeq,
+              latestSeq: windowInfo.latestSeq,
+              workspaceId,
+              projectId: projectId ?? null,
+              activeJobs,
+              recentJobs: authorizedJobs,
+              generatedAt: new Date().toISOString(),
+            })
+            lastSentSeq = windowInfo.latestSeq
+            pushFrame("resync", windowInfo.latestSeq, snapshot)
+          } else {
+            const startAfter =
+              requestedAfterSeq !== undefined
+                ? requestedAfterSeq
+                : Math.max(0, windowInfo.earliestRetainedSeq - 1)
+            const replayEvents = mounted.store
+              .listEvents({
+                ...(projectId ? { projectId } : {}),
+                afterSequence: startAfter,
+              })
+              .filter(isEventAuthorized)
+
+            for (const evt of replayEvents) {
+              if (closed) break
+              lastSentSeq = evt.sequence
+              pushFrame("workspace.event", evt.sequence, toSseEnvelope(evt))
+            }
+          }
+
+          catchingUp = false
+          for (const evt of bufferedLive) {
+            if (closed) break
+            if (evt.sequence <= lastSentSeq) continue
+            lastSentSeq = evt.sequence
+            pushFrame("workspace.event", evt.sequence, toSseEnvelope(evt))
+          }
+
+          if (!follow) {
+            closeStream()
+            return
+          }
+
+          if (!closed) {
+            keepaliveTimer = setInterval(() => {
+              if (closed) return
+              try {
+                controller.enqueue(encoder.encode(": keepalive\n\n"))
+              } catch {
+                closeStream()
+              }
+            }, sseKeepaliveMs)
+            keepaliveTimer.unref?.()
+          }
+        },
+        cancel() {
+          cleanupFn?.()
+        },
+      })
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      })
+    } catch (err) {
+      return respondError(c, err, "events.stream")
+    }
   })
 
   // --- Authenticated Host Lifecycle & Admin Endpoints (MS-09) ---
@@ -860,7 +1282,13 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     workerManager,
     authManager,
     workspaceRegistry,
+    operationRegistry,
     async close() {
+      for (const cleanup of [...activeSseCleanups]) {
+        cleanup()
+      }
+      activeSseCleanups.clear()
+      await operationRegistry.close()
       workspaceRegistry.close()
       await workerManager.close()
     },

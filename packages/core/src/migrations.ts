@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 2 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 3 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -222,6 +222,23 @@ CREATE INDEX IF NOT EXISTS idx_events_project_seq ON events(project_id, sequence
 CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, artifact_id, revision);
 `
 
+const V3_JOBS_OPERATION_LIFECYCLE_SQL = `
+ALTER TABLE jobs ADD COLUMN actor_id TEXT NOT NULL DEFAULT 'system';
+ALTER TABLE jobs ADD COLUMN operation_version TEXT NOT NULL DEFAULT '1.0.0';
+ALTER TABLE jobs ADD COLUMN idempotency_key TEXT;
+ALTER TABLE jobs ADD COLUMN input_hash TEXT;
+ALTER TABLE jobs ADD COLUMN progress_json TEXT;
+ALTER TABLE jobs ADD COLUMN operation_id TEXT;
+ALTER TABLE jobs ADD COLUMN receipt_json TEXT;
+ALTER TABLE jobs ADD COLUMN completed_at TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency
+  ON jobs(workspace_id, project_id, actor_id, operation_name, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_workspace_updated
+  ON jobs(workspace_id, updated_at DESC);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -232,6 +249,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 2,
     name: "v2_backup_pins_and_restore_lineage",
     sql: V2_BACKUP_PINS_AND_RESTORE_LINEAGE_SQL,
+  },
+  {
+    version: 3,
+    name: "v3_jobs_operation_lifecycle",
+    sql: V3_JOBS_OPERATION_LIFECYCLE_SQL,
   },
 ]
 

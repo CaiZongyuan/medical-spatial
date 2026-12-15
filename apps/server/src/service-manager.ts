@@ -40,6 +40,7 @@ export interface EnsureWorkspaceServiceOptions {
   autoShutdownWhenIdle?: boolean
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
+  eventRetentionLimit?: number
   onShutdown?: () => void
 }
 
@@ -89,6 +90,7 @@ export interface StartMultiWorkspaceServiceOptions {
   autoShutdownWhenIdle?: boolean
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
+  eventRetentionLimit?: number
   onShutdown?: () => void
 }
 
@@ -242,6 +244,7 @@ export async function ensureWorkspaceService(
   const runtime = createServerRuntime({
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
+    eventRetentionLimit: options.eventRetentionLimit,
     serviceId,
     serviceMode: mode,
     protocolVersion,
@@ -359,6 +362,7 @@ export async function startMultiWorkspaceService(
   const runtime = createServerRuntime({
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
+    eventRetentionLimit: options.eventRetentionLimit,
     serviceId,
     serviceMode: mode,
     protocolVersion,

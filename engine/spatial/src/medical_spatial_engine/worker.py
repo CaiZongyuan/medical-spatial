@@ -34,7 +34,19 @@ def run_stdio_loop(stdin: TextIO, stdout: TextIO, stderr: TextIO) -> int:
             stdout.flush()
             continue
 
-        response, should_exit = handle_message(payload)
+        def _emit_progress(msg: dict[str, object]) -> None:
+            stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
+            stdout.flush()
+
+        def _emit_stderr(diag_line: str) -> None:
+            stderr.write(diag_line.rstrip("\n") + "\n")
+            stderr.flush()
+
+        response, should_exit = handle_message(
+            payload,
+            emit_progress=_emit_progress,
+            emit_stderr=_emit_stderr,
+        )
         stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
         stdout.flush()
 

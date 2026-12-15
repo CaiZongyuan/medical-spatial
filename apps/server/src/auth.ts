@@ -185,6 +185,17 @@ export class AuthManager {
     return true
   }
 
+  updatePrincipal(
+    token: string,
+    updater: (principal: AuthPrincipal) => AuthPrincipal,
+  ): AuthPrincipal | null {
+    const entry = this.credentialsByHash.get(hashToken(token))
+    if (!entry) return null
+    const updated = AuthPrincipalSchema.parse(updater(entry.principal))
+    entry.principal = updated
+    return updated
+  }
+
   revokeActor(actorId: string): number {
     let count = 0
     for (const entry of this.credentialsByHash.values()) {

@@ -12,11 +12,21 @@ import {
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
   WorkerOperationRequestSchema,
+  type WorkerProbeComputeData,
+  WorkerProbeComputeRequestSchema,
+  WorkerProbeComputeResponseSchema,
   WorkerProbeRequestSchema,
   WorkerProbeResponseSchema,
+  type WorkerProgressMessage,
+  WorkerProgressMessageSchema,
   type HealthData,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
+import type {
+  ProbeComputeWorkerAdapter,
+  ProbeComputeWorkerRequest,
+  ProbeComputeWorkerResult,
+} from "@medical-spatial/core"
 
 export type WorkerHealth = HealthData["worker"]
 
@@ -43,13 +53,18 @@ interface PendingRequest {
   resolve: (line: string) => void
   reject: (err: Error) => void
   timer: ReturnType<typeof setTimeout>
+  onProgress?: (msg: WorkerProgressMessage) => void
 }
 
 interface WorkerProcessHandle {
   readonly child: ChildProcessWithoutNullStreams
   readonly pid: number
   readonly exited: Promise<void>
-  sendRequest(payload: Record<string, unknown>, timeoutMs: number): Promise<string>
+  sendRequest(
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    options?: { onProgress?: (msg: WorkerProgressMessage) => void },
+  ): Promise<string>
   terminate(): Promise<void>
 }
 
@@ -187,7 +202,7 @@ function parseWorkerProbeLine(rawLine: string): WorkerHealth {
   )
 }
 
-export class WorkerManager {
+export class WorkerManager implements ProbeComputeWorkerAdapter {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
   private readonly envOverrides: Record<string, string | undefined>
@@ -270,16 +285,28 @@ export class WorkerManager {
         const trimmed = line.trim()
         if (!trimmed) return
         let id: string | null = null
+        let parsedObj: { id?: unknown; type?: unknown } | null = null
         try {
-          const parsed = JSON.parse(trimmed) as { id?: unknown }
-          if (typeof parsed.id === "string") {
-            id = parsed.id
+          parsedObj = JSON.parse(trimmed) as { id?: unknown; type?: unknown }
+          if (typeof parsedObj.id === "string") {
+            id = parsedObj.id
           }
         } catch {
           // handled by caller
         }
         if (id && pending.has(id)) {
           const req = pending.get(id)!
+          if (parsedObj?.type === "progress") {
+            const progressParsed = WorkerProgressMessageSchema.safeParse(parsedObj)
+            if (progressParsed.success) {
+              try {
+                req.onProgress?.(progressParsed.data)
+              } catch {
+                // isolate progress callback errors
+              }
+            }
+            return
+          }
           pending.delete(id)
           clearTimeout(req.timer)
           req.resolve(trimmed)
@@ -312,7 +339,7 @@ export class WorkerManager {
           child,
           pid,
           exited,
-          sendRequest: (payload, timeoutMs) => {
+          sendRequest: (payload, timeoutMs, sendOptions) => {
             const id = String(payload.id)
             return new Promise((resolveReq, rejectReq) => {
               const timer = setTimeout(() => {
@@ -324,6 +351,7 @@ export class WorkerManager {
                 resolve: resolveReq,
                 reject: rejectReq,
                 timer,
+                onProgress: sendOptions?.onProgress,
               })
 
               try {
@@ -668,6 +696,178 @@ export class WorkerManager {
     }
 
     return this.runGeometryProbeOnProcess(proc, payload)
+  }
+
+  private parseProbeComputeLine(rawLine: string): ProbeComputeWorkerResult {
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(rawLine)
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_FAILED",
+          message: "Spatial worker returned malformed JSON for probe.compute.",
+          retryable: true,
+        },
+      }
+    }
+
+    const parsedOk = WorkerProbeComputeResponseSchema.safeParse(decoded)
+    if (parsedOk.success) {
+      return { ok: true, data: parsedOk.data.data as WorkerProbeComputeData }
+    }
+
+    const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+    if (parsedErr.success) {
+      return {
+        ok: false,
+        error: {
+          ...parsedErr.data.error,
+          message: sanitizePublicMessage(
+            parsedErr.data.error.message,
+            "Spatial worker rejected probe.compute request.",
+          ),
+        },
+      }
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "WORKER_FAILED",
+        message: "Spatial worker returned an invalid probe.compute response schema.",
+        retryable: true,
+      },
+    }
+  }
+
+  private async runProbeComputeOnProcess(
+    proc: WorkerProcessHandle,
+    payload: ProbeComputeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ProbeComputeWorkerResult> {
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "CANCELLED",
+          message: "probe.compute was cancelled before worker dispatch.",
+          retryable: false,
+        },
+      }
+    }
+
+    const requestId = `probe-compute-${++this.sequence}`
+    const request = WorkerProbeComputeRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: requestId,
+      type: "operation",
+      operation: "probe.compute",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+
+    const timeoutMs = Math.max(this.probeTimeoutMs, 15_000)
+    try {
+      const rawLine = await proc.sendRequest(request, timeoutMs, {
+        onProgress: options?.onProgress,
+      })
+      return this.parseProbeComputeLine(rawLine)
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
+      return {
+        ok: false,
+        error: {
+          code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+          message: isTimeout
+            ? "Spatial worker timed out while executing probe.compute."
+            : "Spatial worker exited unexpectedly during probe.compute.",
+          retryable: true,
+        },
+      }
+    }
+  }
+
+  async executeProbeCompute(
+    payload: ProbeComputeWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ProbeComputeWorkerResult> {
+    if (!this.persistent) {
+      let proc: WorkerProcessHandle
+      try {
+        proc = await this.spawnWorkerProcess()
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: "WORKER_UNAVAILABLE",
+            message:
+              "Spatial worker process could not be started for probe.compute.",
+            retryable: true,
+          },
+        }
+      }
+
+      this.ephemeralProcesses.add(proc)
+      try {
+        if (this.closed) {
+          return {
+            ok: false,
+            error: {
+              code: "WORKER_UNAVAILABLE",
+              message: "Spatial worker manager is shutting down.",
+              retryable: true,
+            },
+          }
+        }
+        return await this.runProbeComputeOnProcess(proc, payload, options)
+      } finally {
+        try {
+          await proc.terminate()
+        } finally {
+          this.ephemeralProcesses.delete(proc)
+        }
+      }
+    }
+
+    if (this.unexpectedExit && !this.activeProcess && !this.spawnPromise) {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_UNAVAILABLE",
+          message:
+            "Spatial worker exited unexpectedly. Recover the worker before running probe.compute.",
+          retryable: true,
+          suggestions: ["Call POST /v1/worker/recover to restart the worker."],
+        },
+      }
+    }
+
+    let proc: WorkerProcessHandle
+    try {
+      proc = await this.ensurePersistentProcess()
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_UNAVAILABLE",
+          message:
+            "Spatial worker process could not be started for probe.compute.",
+          retryable: true,
+        },
+      }
+    }
+
+    return this.runProbeComputeOnProcess(proc, payload, options)
   }
 
   async recover(): Promise<WorkerHealth> {

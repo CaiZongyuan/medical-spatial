@@ -33,6 +33,22 @@ test("passes on the real Medical Spatial workspace", () => {
     [],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/sdk"].workspaceDependencies,
+    ["@medical-spatial/contracts"],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/sdk"].externalDependencies,
+    [],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/cli"].workspaceDependencies,
+    ["@medical-spatial/contracts", "@medical-spatial/sdk"],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/cli"].externalDependencies,
+    [],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/host-example"].workspaceDependencies,
     [
       "@medical-spatial/contracts",
@@ -156,6 +172,41 @@ test("catches dependency direction and boundary escape violations", () => {
       'import React from "react"\nimport { createServerRuntime } from "../../../apps/server/src/app.js"\nexport const badCore = [React, createServerRuntime]\n',
     )
 
+    // 8. sdk importing core, hono, node:sqlite, react
+    write(
+      "packages/sdk/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/sdk",
+        dependencies: {
+          "@medical-spatial/contracts": "workspace:*",
+          "@medical-spatial/core": "workspace:*",
+          hono: "5.0.3",
+        },
+      }),
+    )
+    write(
+      "packages/sdk/src/index.ts",
+      'import { DatabaseSync } from "node:sqlite"\nimport React from "react"\nexport const badSdk = [DatabaseSync, React]\n',
+    )
+
+    // 9. cli importing core, hono, node:sqlite, react
+    write(
+      "packages/cli/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/cli",
+        dependencies: {
+          "@medical-spatial/contracts": "workspace:*",
+          "@medical-spatial/sdk": "workspace:*",
+          "@medical-spatial/core": "workspace:*",
+          hono: "5.0.3",
+        },
+      }),
+    )
+    write(
+      "packages/cli/src/index.ts",
+      'import { DatabaseSync } from "node:sqlite"\nimport React from "react"\nexport const badCli = [DatabaseSync, React]\n',
+    )
+
     const result = checkWorkspaceDependencies(fixtureRoot)
     assert.equal(result.ok, false)
 
@@ -184,6 +235,14 @@ test("catches dependency direction and boundary escape violations", () => {
         "@medical-spatial/core:../../../apps/server/src/app.js",
       ),
     )
+    assert.ok(reasons.includes("@medical-spatial/sdk:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/sdk:hono"))
+    assert.ok(reasons.includes("@medical-spatial/sdk:node:sqlite"))
+    assert.ok(reasons.includes("@medical-spatial/sdk:react"))
+    assert.ok(reasons.includes("@medical-spatial/cli:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/cli:hono"))
+    assert.ok(reasons.includes("@medical-spatial/cli:node:sqlite"))
+    assert.ok(reasons.includes("@medical-spatial/cli:react"))
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }
