@@ -89,6 +89,10 @@ import {
   registerBuiltinSegmentationOperations,
 } from "./seg-operations.js"
 import {
+  type SegmentOpsWorkerAdapter,
+  registerBuiltinSegmentOpsOperations,
+} from "./segment-ops-operations.js"
+import {
   type SpatialVolumeWorkerAdapter,
   registerBuiltinSpatialComputeOperations,
 } from "./spatial-operations.js"
@@ -313,6 +317,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SegReadMaskWorkerAdapter>,
     Partial<NiftiWorkerAdapter>,
     Partial<AnnotationWorkerAdapter>,
+    Partial<SegmentOpsWorkerAdapter>,
     Partial<ObservationWorkerAdapter>,
     Partial<SpatialVolumeWorkerAdapter>,
     Partial<SpatialReconstructWorkerAdapter> {}
@@ -2032,6 +2037,19 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeAnnotationApplyStroke === "function"
         ? (options.workerAdapter as AnnotationWorkerAdapter)
+        : undefined,
+  })
+  registerBuiltinSegmentOpsOperations(registry, {
+    segmentOpsWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeAnnotationApplyContour === "function" &&
+      typeof options.workerAdapter.executeSegmentationApplyPatch === "function"
+        ? (options.workerAdapter as SegmentOpsWorkerAdapter)
+        : undefined,
+    segReadMaskWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegReadMask === "function"
+        ? (options.workerAdapter as SegReadMaskWorkerAdapter)
         : undefined,
   })
   registerBuiltinObservationOperations(registry, {
