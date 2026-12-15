@@ -213,7 +213,7 @@ describe("MS-14 End-to-End NIfTI Volume & Reference Mask Import (HTTP / SDK / CL
       workspaceDir: wsDir,
       workspaceId: "ws-ms14-e2e",
       hostName: "ms14-test",
-      port: 44601,
+      port: 0,
       persistentWorker: true,
       allowedImportRoots: [fixturesRoot],
       initialCredentials: [
@@ -538,7 +538,7 @@ describe("MS-14 End-to-End NIfTI Volume & Reference Mask Import (HTTP / SDK / CL
       workspaceDir: wsDir,
       workspaceId: "ws-ms14-e2e",
       hostName: "ms14-test-restart",
-      port: 44602,
+      port: 0,
       persistentWorker: false,
       allowedImportRoots: [fixturesRoot],
       initialCredentials: [

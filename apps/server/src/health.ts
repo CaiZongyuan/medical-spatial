@@ -12,6 +12,7 @@ export const SERVER_VERSION = "0.1.0"
 export function buildHealthResponse(params: {
   sqlite: HealthData["sqlite"]
   worker: HealthData["worker"]
+  scheduler?: HealthData["scheduler"]
   serviceVersion?: string
   protocolVersion?: number
   serviceId?: string
@@ -42,6 +43,7 @@ export function buildHealthResponse(params: {
       },
       sqlite: params.sqlite,
       worker: params.worker,
+      ...(params.scheduler ? { scheduler: params.scheduler } : {}),
       checkedAt: params.checkedAt ?? new Date().toISOString(),
     },
   })

@@ -60,6 +60,8 @@ from .spatial_compute import (
     _decompress_and_verify_chunk,
     _validate_binary_mask_representation,
     _validate_standardized_regular_grid,
+    cleanup_staging_temp_files,
+    resolve_worker_memory_budget,
 )
 from .surface import (
     VOLUME_MEASUREMENT_NOTE,
@@ -141,6 +143,70 @@ def pack_surface_binary_geometry(
     return header + verts.tobytes() + norms.tobytes() + tris.tobytes()
 
 
+def estimate_reconstruct_memory_bytes(
+    manifest: dict[str, Any],
+    *,
+    mesh_role: str = "formal",
+    decimation_target_reduction: float = 0.0,
+) -> tuple[int, list[int]]:
+    """Estimate peak working-set bytes required for cropped mask + padded volume + VTK mesh BEFORE allocation."""
+    if manifest.get("empty") is True:
+        return 65536, [0, 0, 0]
+    bbox = manifest.get("bboxXYZ") or manifest.get("bboxIjk")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 6:
+        try:
+            lx = max(0, int(bbox[1]) - int(bbox[0]))
+            ly = max(0, int(bbox[3]) - int(bbox[2]))
+            lz = max(0, int(bbox[5]) - int(bbox[4]))
+        except (TypeError, ValueError):
+            lx = ly = lz = 0
+    else:
+        local_dims = manifest.get("localDimsXYZ")
+        if isinstance(local_dims, (list, tuple)) and len(local_dims) == 3:
+            try:
+                lx, ly, lz = int(local_dims[0]), int(local_dims[1]), int(local_dims[2])
+            except (TypeError, ValueError):
+                lx = ly = lz = 0
+        else:
+            lx = ly = lz = 0
+    if lx <= 0 or ly <= 0 or lz <= 0:
+        return 65536, [0, 0, 0]
+    padded_voxels = (lx + 2) * (ly + 2) * (lz + 2)
+    # Working buffers: cropped uint8 (1B) + padded uint8 (1B) + VTK image scalars (1B)
+    # + FlyingEdges/triangle/normal buffers (~5B for formal, ~3B for preview/decimated).
+    multiplier = 6 if mesh_role == "preview" or decimation_target_reduction >= 0.3 else 8
+    chunks = manifest.get("chunks")
+    max_chunk_bytes = 0
+    if isinstance(chunks, list) and chunks:
+        for ch in chunks:
+            if isinstance(ch, dict):
+                u = ch.get("uncompressedByteLength")
+                if isinstance(u, int) and u > max_chunk_bytes:
+                    max_chunk_bytes = u
+    estimated = padded_voxels * multiplier + max_chunk_bytes * 2
+    return max(65536, int(estimated)), [lx, ly, lz]
+
+
+def _apply_vtk_thread_limit(vtk_mod: Any) -> int | None:
+    """Apply VTK_SMP_MAX_THREADS to vtkSMPTools when configured."""
+    raw = os.environ.get("VTK_SMP_MAX_THREADS") or os.environ.get("OMP_NUM_THREADS")
+    if not raw or not raw.strip():
+        return None
+    try:
+        limit = int(raw.strip())
+    except ValueError:
+        return None
+    if limit < 1:
+        return None
+    smp = getattr(vtk_mod, "vtkSMPTools", None)
+    if smp is not None and hasattr(smp, "SetMaxNumberOfThreads"):
+        try:
+            smp.SetMaxNumberOfThreads(limit)
+        except Exception:
+            pass
+    return limit
+
+
 def _decode_cropped_mask_readonly_mmap(
     *,
     manifest: dict[str, Any],
@@ -149,8 +215,16 @@ def _decode_cropped_mask_readonly_mmap(
     nx: int,
     ny: int,
     nz: int,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> tuple[np.ndarray | None, tuple[int, int, int, int, int, int] | None, int]:
     """Decode tight cropped uint8 binary mask from a verified D05 checkpoint via read-only mmap."""
+    if is_cancelled is not None and is_cancelled():
+        raise SurfaceReconstructionError(
+            "CANCELLED",
+            f"spatial.reconstruct was cancelled before decoding segment '{segment_id}'.",
+            details={"reason": "CANCELLED_BEFORE_DECODE", "segmentId": segment_id},
+            retryable=False,
+        )
     if manifest.get("empty") is True:
         try:
             validate_mask_checkpoint_manifest(manifest, 0)
@@ -227,6 +301,17 @@ def _decode_cropped_mask_readonly_mmap(
     with open(checkpoint_path, "rb") as handle:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             for chunk_entry in chunks:
+                if is_cancelled is not None and is_cancelled():
+                    raise SurfaceReconstructionError(
+                        "CANCELLED",
+                        f"spatial.reconstruct was cancelled at chunk {chunk_entry['chunkIndex']} of segment '{segment_id}'.",
+                        details={
+                            "reason": "CANCELLED_AT_CHUNK_BOUNDARY",
+                            "segmentId": segment_id,
+                            "chunkIndex": chunk_entry["chunkIndex"],
+                        },
+                        retryable=False,
+                    )
                 offset = int(chunk_entry["byteOffset"])
                 comp_len = int(chunk_entry["compressedByteLength"])
                 comp_bytes = mm[offset : offset + comp_len]
@@ -407,10 +492,9 @@ def run_spatial_reconstruct_operation(
     *,
     emit_progress: Callable[[int, str, str], None] | None = None,
     emit_stderr: Callable[[str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute worker operation `spatial.reconstruct` over a pinned read-only D05 mask checkpoint."""
-    import vtk
-    from vtkmodules.util import numpy_support
 
     def _log(line: str) -> None:
         if emit_stderr is not None:
@@ -651,8 +735,54 @@ def run_spatial_reconstruct_operation(
                 suggestions=exc.suggestions,
             ) from exc
 
+    # 3b. Pre-allocation resource budget check BEFORE allocating arrays or importing VTK!
+    budget_bytes, reserved_interactive_bytes, available_heavy_bytes, _ = (
+        resolve_worker_memory_budget(raw_payload.get("limits"))
+    )
+    estimated_bytes, bbox_dims = estimate_reconstruct_memory_bytes(
+        manifest,
+        mesh_role=mesh_role,
+        decimation_target_reduction=decimation_f,
+    )
+    if estimated_bytes > available_heavy_bytes:
+        raise SurfaceReconstructionError(
+            "LIMIT_EXCEEDED",
+            (
+                f"Pre-allocation memory estimate ({estimated_bytes} bytes) for segment '{segment_id}' "
+                f"exceeds available heavy worker budget ({available_heavy_bytes} bytes; "
+                f"total={budget_bytes}, reservedInteractive={reserved_interactive_bytes})."
+            ),
+            details={
+                "reason": "RESOURCE_BUDGET_EXCEEDED",
+                "segmentId": segment_id,
+                "meshRole": mesh_role,
+                "estimatedBytes": estimated_bytes,
+                "budgetBytes": budget_bytes,
+                "reservedInteractiveBytes": reserved_interactive_bytes,
+                "availableHeavyBytes": available_heavy_bytes,
+                "boundingBoxDimensionsXYZ": bbox_dims,
+            },
+            retryable=False,
+            suggestions=[
+                'Use meshRole="preview" or increase decimationTargetReduction (e.g. 0.5) to reduce surface memory footprint.',
+                "Restrict reconstruction to a smaller segment or ROI.",
+                "Increase worker memory budget (maxMemoryBytes) if workstation RAM permits.",
+            ],
+        )
+
+    def _check_cancelled(phase: str) -> None:
+        if is_cancelled is not None and is_cancelled():
+            cleanup_staging_temp_files(output_dir)
+            raise SurfaceReconstructionError(
+                "CANCELLED",
+                f"spatial.reconstruct was cancelled during phase '{phase}'.",
+                details={"reason": "CANCELLED_IN_WORKER", "phase": phase, "segmentId": segment_id},
+                retryable=False,
+            )
+
+    _check_cancelled("initializing")
+
     step_delay_ms = _resolve_test_step_delay_ms()
-    vtk_version = str(vtk.vtkVersion.GetVTKVersion())
     parameters_obj = {
         "smoothingIterations": int(smoothing_iterations),
         "smoothingPassBand": _norm_zero(round(smoothing_pass_band_f, 8)),
@@ -661,7 +791,8 @@ def run_spatial_reconstruct_operation(
 
     _log(
         f"[spatial-worker] spatial.reconstruct start seg={source_seg_ref['id']}@{source_seg_ref['revision']} "
-        f"segment={segment_id} role={mesh_role} smooth={smoothing_iterations} decimate={decimation_f:.4g}"
+        f"segment={segment_id} role={mesh_role} smooth={smoothing_iterations} decimate={decimation_f:.4g} "
+        f"estBytes={estimated_bytes} availBytes={available_heavy_bytes}"
     )
     _progress(
         0,
@@ -671,16 +802,33 @@ def run_spatial_reconstruct_operation(
 
     if step_delay_ms > 0:
         time.sleep(step_delay_ms / 1000.0)
+        _check_cancelled("initializing")
 
     # 4. Decode tight cropped binary mask from read-only mmap D05 checkpoint
-    cropped, tight_bbox, mask_voxel_count = _decode_cropped_mask_readonly_mmap(
-        manifest=manifest,
-        checkpoint_path=checkpoint_path,
-        segment_id=segment_id,
-        nx=nx,
-        ny=ny,
-        nz=nz,
-    )
+    try:
+        cropped, tight_bbox, mask_voxel_count = _decode_cropped_mask_readonly_mmap(
+            manifest=manifest,
+            checkpoint_path=checkpoint_path,
+            segment_id=segment_id,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            is_cancelled=is_cancelled,
+        )
+    except SurfaceReconstructionError as exc:
+        if exc.code == "CANCELLED":
+            cleanup_staging_temp_files(output_dir)
+        raise
+
+    _check_cancelled("decoded")
+
+    # Lazy-import VTK only after validation, budget check, and cancellation check pass!
+    import vtk
+    from vtkmodules.util import numpy_support
+
+    _apply_vtk_thread_limit(vtk)
+    vtk_version = str(vtk.vtkVersion.GetVTKVersion())
+
     source_mask_volume_mm3 = _norm_zero(round(mask_voxel_count * voxel_volume_mm3, 6))
     source_mask_volume_ml = _norm_zero(round((mask_voxel_count * voxel_volume_mm3) / 1000.0, 6))
 
@@ -789,6 +937,7 @@ def run_spatial_reconstruct_operation(
         _progress(55, "filtering", "Cleaning topology and applying requested surface filters.")
         if step_delay_ms > 0:
             time.sleep(step_delay_ms / 1000.0)
+        _check_cancelled("filtering")
 
         cleaner = vtk.vtkCleanPolyData()
         cleaner.SetInputData(world_poly)
@@ -898,6 +1047,8 @@ def run_spatial_reconstruct_operation(
     vertices_f32 = np.ascontiguousarray(final_pts_f64, dtype="<f4")
     indices_u32 = np.ascontiguousarray(final_tris_u32, dtype="<u4")
     surface_sha256 = _compute_surface_sha256(vertices_f32.tobytes(), indices_u32.tobytes())
+
+    _check_cancelled("staging")
 
     # 7. Atomically stage validated VTP + MSBG binary + manifest into outputDir
     output_dir.mkdir(parents=True, exist_ok=True)

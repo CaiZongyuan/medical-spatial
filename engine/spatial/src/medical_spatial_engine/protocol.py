@@ -8,6 +8,7 @@ import importlib.metadata
 import os
 import pathlib
 import platform
+import sys
 import time
 import zlib
 from collections.abc import Callable
@@ -17,6 +18,16 @@ from .geometry import GeometryValidationError, SCHEMA_VERSION, run_geometry_prob
 
 PROTOCOL_VERSION = 1
 ENGINE_VERSION = "0.1.0"
+RESERVED_INTERACTIVE_CORES = 2
+
+THREAD_LIMIT_ENV_VARS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",
+    "VTK_SMP_MAX_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
 
 NATIVE_LIBRARIES: tuple[tuple[str, str], ...] = (
     ("numpy", "numpy"),
@@ -25,6 +36,92 @@ NATIVE_LIBRARIES: tuple[tuple[str, str], ...] = (
     ("pydicom", "pydicom"),
     ("zstandard", "zstandard"),
 )
+
+
+def compute_default_max_native_threads() -> int:
+    """Reserve at least 2 logical cores for interactive foreground work."""
+    total_cores = os.cpu_count() or 1
+    return max(1, int(total_cores) - RESERVED_INTERACTIVE_CORES)
+
+
+def ensure_default_thread_limits() -> int:
+    """Ensure native library thread-pool env vars are bounded to preserve interactive headroom."""
+    default_threads = compute_default_max_native_threads()
+    for var_name in THREAD_LIMIT_ENV_VARS:
+        current = os.environ.get(var_name)
+        if current is None or not current.strip():
+            os.environ[var_name] = str(default_threads)
+    return default_threads
+
+
+def get_thread_budget() -> dict[str, Any]:
+    """Return active native thread-pool environment caps without leaking host paths."""
+    env_snapshot: dict[str, str] = {}
+    parsed_values: list[int] = []
+    for var_name in THREAD_LIMIT_ENV_VARS:
+        raw = os.environ.get(var_name)
+        if raw is not None and raw.strip():
+            val = raw.strip()
+            env_snapshot[var_name] = val
+            try:
+                n = int(val)
+                if n >= 1:
+                    parsed_values.append(n)
+            except ValueError:
+                pass
+    max_threads = min(parsed_values) if parsed_values else None
+    return {
+        "maxNativeThreads": max_threads,
+        "env": env_snapshot,
+    }
+
+
+def get_loaded_heavy_modules() -> list[str]:
+    """Inspect sys.modules to report which heavy native modules are loaded (without importing them)."""
+    loaded: list[str] = []
+    if "vtk" in sys.modules or "vtkmodules" in sys.modules:
+        loaded.append("vtk")
+    if "SimpleITK" in sys.modules:
+        loaded.append("SimpleITK")
+    return loaded
+
+
+def resolve_worker_pool() -> str:
+    raw = os.environ.get("MS_WORKER_POOL", "").strip().lower()
+    if raw in ("interactive", "background", "default"):
+        return raw
+    return "default"
+
+
+def _make_cancel_checker(raw_payload: Any) -> Callable[[], bool]:
+    """Build a lightweight chunk-boundary cancellation checker using an optional sentinel file."""
+    sentinel_paths: list[pathlib.Path] = []
+    env_cancel = os.environ.get("MS_WORKER_CANCEL_FILE", "").strip()
+    if env_cancel:
+        sentinel_paths.append(pathlib.Path(env_cancel))
+    if isinstance(raw_payload, dict):
+        limits = raw_payload.get("limits")
+        if isinstance(limits, dict):
+            raw_sig = limits.get("cancelSignalPath")
+            if isinstance(raw_sig, str) and raw_sig.strip():
+                sentinel_paths.append(pathlib.Path(raw_sig.strip()))
+        raw_out = raw_payload.get("outputDir")
+        if isinstance(raw_out, str) and raw_out.strip():
+            sentinel_paths.append(pathlib.Path(raw_out.strip()) / ".ms-cancel")
+
+    if not sentinel_paths:
+        return lambda: False
+
+    def _is_cancelled() -> bool:
+        for path in sentinel_paths:
+            try:
+                if path.exists():
+                    return True
+            except OSError:
+                continue
+        return False
+
+    return _is_cancelled
 
 
 def resolve_protocol_version() -> int:
@@ -965,6 +1062,7 @@ def handle_message(
                     payload.get("payload"),
                     emit_progress=_emit_volume_progress,
                     emit_stderr=emit_stderr,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
                 )
             except SpatialComputeError as exc:
                 return (
@@ -1024,6 +1122,7 @@ def handle_message(
                     payload.get("payload"),
                     emit_progress=_emit_reconstruct_progress,
                     emit_stderr=emit_stderr,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
                 )
             except SurfaceReconstructionError as exc:
                 return (
@@ -1118,6 +1217,9 @@ def handle_message(
                 "engineVersion": ENGINE_VERSION,
                 "pythonVersion": platform.python_version(),
                 "libraries": libraries,
+                "loadedHeavyModules": get_loaded_heavy_modules(),
+                "threadBudget": get_thread_budget(),
+                "workerPool": resolve_worker_pool(),
             },
             False,
         )
