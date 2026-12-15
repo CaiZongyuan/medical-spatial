@@ -329,10 +329,158 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialVolumeWorkerAdapter>,
     Partial<SpatialReconstructWorkerAdapter> {}
 
+export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
+export const DEFAULT_RESERVED_INTERACTIVE_BYTES = 512 * 1024 * 1024
+
+export interface CoreResourceBudget {
+  readonly maxWorkerBytes: number
+  readonly reservedInteractiveBytes: number
+}
+
+export interface ResolvedCoreResourceBudget extends CoreResourceBudget {
+  readonly availableHeavyBytes: number
+}
+
+export function resolveCoreResourceBudget(
+  override?: Partial<CoreResourceBudget>,
+): ResolvedCoreResourceBudget {
+  let maxWorkerBytes = DEFAULT_MAX_WORKER_MEMORY_BYTES
+  let reservedInteractiveBytes = DEFAULT_RESERVED_INTERACTIVE_BYTES
+
+  const envMax = process.env.MS_WORKER_MAX_MEMORY_BYTES?.trim()
+  if (envMax) {
+    const parsed = Number(envMax)
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      maxWorkerBytes = parsed
+    }
+  }
+  const envReserved = process.env.MS_WORKER_RESERVED_INTERACTIVE_BYTES?.trim()
+  if (envReserved) {
+    const parsed = Number(envReserved)
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      reservedInteractiveBytes = parsed
+    }
+  }
+
+  if (
+    override?.maxWorkerBytes !== undefined &&
+    Number.isSafeInteger(override.maxWorkerBytes) &&
+    override.maxWorkerBytes > 0
+  ) {
+    maxWorkerBytes = override.maxWorkerBytes
+  }
+  if (
+    override?.reservedInteractiveBytes !== undefined &&
+    Number.isSafeInteger(override.reservedInteractiveBytes) &&
+    override.reservedInteractiveBytes >= 0
+  ) {
+    reservedInteractiveBytes = override.reservedInteractiveBytes
+  }
+
+  return {
+    maxWorkerBytes,
+    reservedInteractiveBytes,
+    availableHeavyBytes: Math.max(0, maxWorkerBytes - reservedInteractiveBytes),
+  }
+}
+
+export interface EvaluatedResourceBudgetPlan {
+  readonly estimatedBytes: number
+  readonly budgetBytes: number
+  readonly reservedInteractiveBytes: number
+  readonly availableHeavyBytes: number
+  readonly effectiveBatchSize: number
+  readonly batchShrunk: boolean
+}
+
+export function evaluateHeavyMemoryBudget(params: {
+  readonly estimatedBytes: number
+  readonly budget: ResolvedCoreResourceBudget
+  readonly requestedBatchSize?: number
+  readonly perItemBytes?: number
+  readonly contextLabel: string
+  readonly suggestions: readonly string[]
+  readonly details?: Record<string, unknown>
+}): EvaluatedResourceBudgetPlan {
+  const { budget } = params
+  const requestedBatch = Math.max(1, Math.trunc(params.requestedBatchSize ?? 1))
+  let effectiveBatchSize = requestedBatch
+  let batchShrunk = false
+  let effectiveEstimatedBytes = Math.max(0, Math.ceil(params.estimatedBytes))
+
+  if (
+    requestedBatch > 1 &&
+    params.perItemBytes !== undefined &&
+    params.perItemBytes > 0 &&
+    effectiveEstimatedBytes > budget.availableHeavyBytes
+  ) {
+    const maxFitting = Math.floor(
+      budget.availableHeavyBytes / Math.max(1, params.perItemBytes),
+    )
+    if (maxFitting >= 1 && maxFitting < requestedBatch) {
+      effectiveBatchSize = maxFitting
+      batchShrunk = true
+      effectiveEstimatedBytes = Math.ceil(params.perItemBytes * effectiveBatchSize)
+    }
+  }
+
+  if (effectiveEstimatedBytes > budget.availableHeavyBytes) {
+    throw new CoreStoreError(
+      "LIMIT_EXCEEDED",
+      `${params.contextLabel} estimated ${effectiveEstimatedBytes} bytes exceeds available heavy worker budget of ${budget.availableHeavyBytes} bytes (total=${budget.maxWorkerBytes}, reservedInteractive=${budget.reservedInteractiveBytes}).`,
+      {
+        retryable: false,
+        details: {
+          reason: "RESOURCE_BUDGET_EXCEEDED",
+          estimatedBytes: effectiveEstimatedBytes,
+          budgetBytes: budget.maxWorkerBytes,
+          reservedInteractiveBytes: budget.reservedInteractiveBytes,
+          availableHeavyBytes: budget.availableHeavyBytes,
+          requestedBatchSize: requestedBatch,
+          effectiveBatchSize,
+          ...(params.details ?? {}),
+        },
+        suggestions: [...params.suggestions],
+      },
+    )
+  }
+
+  return {
+    estimatedBytes: effectiveEstimatedBytes,
+    budgetBytes: budget.maxWorkerBytes,
+    reservedInteractiveBytes: budget.reservedInteractiveBytes,
+    availableHeavyBytes: budget.availableHeavyBytes,
+    effectiveBatchSize,
+    batchShrunk,
+  }
+}
+
+export type JobSchedulingPriority = "normal" | "low"
+
+export interface ScheduledJobDescriptor {
+  readonly jobId: string
+  readonly workspaceId: string
+  readonly projectId: string
+  readonly operationId: string
+  readonly priority: JobSchedulingPriority
+  readonly coalesceKey?: string
+  readonly run: () => Promise<void>
+  readonly onSuperseded: (supersededByJobId: string) => void
+  readonly onDequeuedCancel: () => void
+}
+
+export interface JobScheduler {
+  enqueue(task: ScheduledJobDescriptor): Promise<void>
+  cancelJob(jobId: string): boolean
+  waitForAll(): Promise<void>
+  close(): Promise<void>
+}
+
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
   readonly listWorkspaceIds?: () => string[]
   readonly onInFlightJobsChange?: (count: number) => void
+  readonly jobScheduler?: JobScheduler
   readonly protocolVersion?: number
   readonly now?: () => string
 }
@@ -416,6 +564,7 @@ export class OperationRegistry {
   private readonly resolveStore: (workspaceId: string) => WorkspaceStore
   private readonly listWorkspaceIds?: () => string[]
   private readonly onInFlightJobsChange?: (count: number) => void
+  private readonly jobScheduler?: JobScheduler
   private readonly protocolVersion: number
   private readonly nowFn: () => string
 
@@ -428,6 +577,7 @@ export class OperationRegistry {
     this.resolveStore = options.resolveStore
     this.listWorkspaceIds = options.listWorkspaceIds
     this.onInFlightJobsChange = options.onInFlightJobsChange
+    this.jobScheduler = options.jobScheduler
     this.protocolVersion = options.protocolVersion ?? SERVICE_PROTOCOL_VERSION
     this.nowFn = options.now ?? (() => new Date().toISOString())
   }
@@ -944,8 +1094,12 @@ export class OperationRegistry {
     const controller = new AbortController()
     this.activeJobControllers.set(job.jobId, controller)
 
-    const runPromise = (async () => {
+    const executeBody = async () => {
       try {
+        if (controller.signal.aborted) {
+          store.finalizeJobCancelled(job.jobId, principal.actorId)
+          return
+        }
         const started = store.transitionJobState(
           job.jobId,
           ["queued"],
@@ -1107,12 +1261,60 @@ export class OperationRegistry {
         } catch {
           // ignore if store closed during shutdown
         }
-      } finally {
-        this.activeJobControllers.delete(job.jobId)
-        this.activeJobPromises.delete(job.jobId)
-        this.onInFlightJobsChange?.(this.activeJobPromises.size)
       }
-    })()
+    }
+
+    const isPreviewReconstruct =
+      definition.id === "spatial.reconstruct" &&
+      validatedInput !== null &&
+      typeof validatedInput === "object" &&
+      (validatedInput as { meshRole?: unknown }).meshRole === "preview"
+
+    const previewSegmentId =
+      isPreviewReconstruct &&
+      typeof (validatedInput as { segmentId?: unknown }).segmentId === "string"
+        ? (validatedInput as { segmentId: string }).segmentId
+        : undefined
+
+    const runPromise = (
+      this.jobScheduler
+        ? this.jobScheduler.enqueue({
+            jobId: job.jobId,
+            workspaceId: job.workspaceId,
+            projectId: job.projectId ?? WORKSPACE_SCOPE_SENTINEL,
+            operationId: definition.id,
+            priority: isPreviewReconstruct ? "low" : "normal",
+            ...(isPreviewReconstruct && previewSegmentId
+              ? {
+                  coalesceKey: `${job.workspaceId}:${job.projectId ?? WORKSPACE_SCOPE_SENTINEL}:preview:${previewSegmentId}`,
+                }
+              : {}),
+            run: executeBody,
+            onSuperseded: (supersededByJobId: string) => {
+              try {
+                store.requestJobCancellation(job.jobId, principal.actorId, {
+                  reason: "SUPERSEDED_PREVIEW",
+                  message: `Queued preview reconstruction superseded by newer preview job ${supersededByJobId}.`,
+                  details: { supersededByJobId },
+                })
+              } catch {
+                // ignore if store closed
+              }
+            },
+            onDequeuedCancel: () => {
+              try {
+                store.finalizeJobCancelled(job.jobId, principal.actorId)
+              } catch {
+                // ignore if store closed
+              }
+            },
+          })
+        : executeBody()
+    ).finally(() => {
+      this.activeJobControllers.delete(job.jobId)
+      this.activeJobPromises.delete(job.jobId)
+      this.onInFlightJobsChange?.(this.activeJobPromises.size)
+    })
 
     this.activeJobPromises.set(job.jobId, runPromise)
     this.onInFlightJobsChange?.(this.activeJobPromises.size)
@@ -1234,14 +1436,20 @@ export class OperationRegistry {
       job.jobId,
       params.principal.actorId,
     )
-    if (cancelled.job.status === "cancelling") {
+    if (
+      cancelled.job.status === "cancelling" ||
+      (cancelled.previousStatus === "queued" &&
+        cancelled.job.status === "cancelled")
+    ) {
       this.activeJobControllers.get(job.jobId)?.abort()
+      this.jobScheduler?.cancelJob(job.jobId)
     }
     return cancelled.job
   }
 
   async waitForAllJobs(): Promise<void> {
     await Promise.allSettled([...this.activeJobPromises.values()])
+    await this.jobScheduler?.waitForAll()
   }
 
   async close(): Promise<void> {
@@ -1249,6 +1457,7 @@ export class OperationRegistry {
     for (const controller of this.activeJobControllers.values()) {
       controller.abort()
     }
+    await this.jobScheduler?.close()
     await this.waitForAllJobs()
   }
 }
@@ -1992,6 +2201,7 @@ export function registerDefaultCoreOperations(
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
     checkpointPolicy?: CheckpointPolicyOptions
+    resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
     hasLiveUiSession?: (ctx: {
       readonly workspaceId: string
@@ -2103,6 +2313,7 @@ export function registerDefaultCoreOperations(
         ? (options.workerAdapter as SpatialVolumeWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
   })
   registerBuiltinSurfaceOperations(registry, {
     spatialReconstructWorkerAdapter:
@@ -2111,6 +2322,7 @@ export function registerDefaultCoreOperations(
         ? (options.workerAdapter as SpatialReconstructWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
   })
   return registry
 }

@@ -13,11 +13,17 @@ import {
   type SpatialVolumeOutput,
   SpatialVolumeOutputSchema,
   type WorkerProgressMessage,
+  type WorkerResourceLimits,
   type WorkerSpatialVolumeData,
   type WorkerSpatialVolumeSegmentInput,
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
-import type { OperationRegistry } from "./operation-registry.js"
+import {
+  type CoreResourceBudget,
+  type OperationRegistry,
+  evaluateHeavyMemoryBudget,
+  resolveCoreResourceBudget,
+} from "./operation-registry.js"
 import { assetDiskPath } from "./paths.js"
 import {
   type NormalizedSegmentationPayload,
@@ -37,6 +43,7 @@ export interface SpatialVolumeWorkerRequest {
   readonly allowedRoot?: string
   readonly allowedInputRoot?: string
   readonly allowedOutputRoot?: string
+  readonly limits?: WorkerResourceLimits
 }
 
 export type SpatialVolumeWorkerResult =
@@ -56,6 +63,35 @@ export interface SpatialVolumeWorkerAdapter {
 export interface SpatialComputeOperationsOptions {
   readonly spatialVolumeWorkerAdapter?: SpatialVolumeWorkerAdapter
   readonly getFaultHooks?: () => StoreFaultHooks | undefined
+  readonly resourceBudget?: Partial<CoreResourceBudget>
+}
+
+export function estimateSpatialVolumeBytes(
+  segments: readonly SegmentationSegmentRecord[],
+): {
+  readonly estimatedTotalBytes: number
+  readonly maxPerSegmentBytes: number
+} {
+  let maxPerSegmentBytes = 0
+  let totalBytes = 0
+  for (const seg of segments) {
+    let segMaxChunk = 0
+    for (const ch of seg.checkpointIndex.chunks) {
+      const working = ch.compressedByteLength + ch.uncompressedByteLength * 2
+      if (working > segMaxChunk) {
+        segMaxChunk = working
+      }
+    }
+    const perSeg = Math.max(4096, segMaxChunk)
+    if (perSeg > maxPerSegmentBytes) {
+      maxPerSegmentBytes = perSeg
+    }
+    totalBytes += perSeg
+  }
+  return {
+    estimatedTotalBytes: Math.max(4096, totalBytes),
+    maxPerSegmentBytes: Math.max(4096, maxPerSegmentBytes),
+  }
 }
 
 function det3x3(m: readonly number[]): number {
@@ -444,6 +480,26 @@ export function registerBuiltinSpatialComputeOperations(
         )
 
       const selectedSegments = selectSegmentsForVolume(segPayload, input)
+
+      // Pre-allocation resource budget guard (shrink batch size if needed, or fail BEFORE allocating!)
+      const resolvedBudget = resolveCoreResourceBudget(options?.resourceBudget)
+      const volumeEst = estimateSpatialVolumeBytes(selectedSegments)
+      const budgetPlan = evaluateHeavyMemoryBudget({
+        estimatedBytes: volumeEst.estimatedTotalBytes,
+        budget: resolvedBudget,
+        requestedBatchSize: selectedSegments.length,
+        perItemBytes: volumeEst.maxPerSegmentBytes,
+        contextLabel: `spatial.volume (${selectedSegments.length} segment(s))`,
+        details: {
+          segmentCount: selectedSegments.length,
+        },
+        suggestions: [
+          "Narrow segmentIds to a smaller subset of segments.",
+          "Increase worker memory budget (maxWorkerBytes) or reduce reservedInteractiveBytes.",
+        ],
+      })
+
+      const pinnedAssetIds: string[] = []
       const workerSegments: WorkerSpatialVolumeSegmentInput[] =
         selectedSegments.map((seg) => {
           let checkpointPayloadPath: string | null = null
@@ -485,6 +541,7 @@ export function registerBuiltinSpatialComputeOperations(
               )
             }
             checkpointPayloadPath = diskPath
+            pinnedAssetIds.push(ckptAsset.assetId)
           }
 
           return {
@@ -500,6 +557,10 @@ export function registerBuiltinSpatialComputeOperations(
           }
         })
 
+      if (ctx.jobId && pinnedAssetIds.length > 0) {
+        ctx.store.pinJobAssets(ctx.jobId, pinnedAssetIds)
+      }
+
       const workerResult =
         await options.spatialVolumeWorkerAdapter.executeSpatialVolume(
           {
@@ -510,6 +571,11 @@ export function registerBuiltinSpatialComputeOperations(
             outputDir: ctx.stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: ctx.stagingDir,
+            limits: {
+              maxMemoryBytes: resolvedBudget.maxWorkerBytes,
+              reservedInteractiveBytes: resolvedBudget.reservedInteractiveBytes,
+              chunkBatchSize: budgetPlan.effectiveBatchSize,
+            },
           },
           {
             signal: ctx.signal,

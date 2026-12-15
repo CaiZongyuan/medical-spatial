@@ -12,6 +12,7 @@ import {
 } from "@medical-spatial/contracts"
 import {
   type CheckpointPolicyOptions,
+  type CoreResourceBudget,
   CoreStoreError,
   type StoreFaultHooks,
   type UploadQuotaConfig,
@@ -43,12 +44,14 @@ export interface EnsureWorkspaceServiceOptions {
   autoShutdownWhenIdle?: boolean
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
+  resourceBudget?: Partial<CoreResourceBudget>
   allowedImportRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
+  sseKeepaliveMs?: number
   onShutdown?: () => void
 }
 
@@ -98,12 +101,14 @@ export interface StartMultiWorkspaceServiceOptions {
   autoShutdownWhenIdle?: boolean
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
+  resourceBudget?: Partial<CoreResourceBudget>
   allowedImportRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
+  sseKeepaliveMs?: number
   onShutdown?: () => void
 }
 
@@ -284,12 +289,14 @@ export async function ensureWorkspaceService(
   const runtime = createServerRuntime({
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
+    resourceBudget: options.resourceBudget,
     allowedImportRoots: options.allowedImportRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
+    sseKeepaliveMs: options.sseKeepaliveMs,
     serviceId,
     serviceMode: mode,
     protocolVersion,
@@ -407,12 +414,14 @@ export async function startMultiWorkspaceService(
   const runtime = createServerRuntime({
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
+    resourceBudget: options.resourceBudget,
     allowedImportRoots: options.allowedImportRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
+    sseKeepaliveMs: options.sseKeepaliveMs,
     serviceId,
     serviceMode: mode,
     protocolVersion,

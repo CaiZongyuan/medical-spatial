@@ -26,11 +26,17 @@ import {
   type SpatialReconstructOutput,
   SpatialReconstructOutputSchema,
   type WorkerProgressMessage,
+  type WorkerResourceLimits,
   type WorkerSpatialReconstructData,
 } from "@medical-spatial/contracts"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
-import type { OperationRegistry } from "./operation-registry.js"
+import {
+  type CoreResourceBudget,
+  type OperationRegistry,
+  evaluateHeavyMemoryBudget,
+  resolveCoreResourceBudget,
+} from "./operation-registry.js"
 import { assetDiskPath } from "./paths.js"
 import {
   type NormalizedSegmentationPayload,
@@ -65,6 +71,7 @@ export interface SpatialReconstructWorkerRequest {
   readonly allowedRoot?: string
   readonly allowedInputRoot?: string
   readonly allowedOutputRoot?: string
+  readonly limits?: WorkerResourceLimits
 }
 
 export type SpatialReconstructWorkerResult =
@@ -84,6 +91,37 @@ export interface SpatialReconstructWorkerAdapter {
 export interface SurfaceOperationsOptions {
   readonly spatialReconstructWorkerAdapter?: SpatialReconstructWorkerAdapter
   readonly getFaultHooks?: () => StoreFaultHooks | undefined
+  readonly resourceBudget?: Partial<CoreResourceBudget>
+}
+
+export function estimateSurfaceReconstructBytes(
+  manifest: MaskCheckpointManifest,
+  meshRole: MeshRole,
+  decimationTargetReduction: number,
+): { readonly estimatedBytes: number; readonly boundingBoxDimensionsXYZ: [number, number, number] } {
+  if (manifest.empty || !manifest.bboxXYZ) {
+    return { estimatedBytes: 65_536, boundingBoxDimensionsXYZ: [0, 0, 0] }
+  }
+  const [x0, x1, y0, y1, z0, z1] = manifest.bboxXYZ
+  const lx = Math.max(0, x1 - x0)
+  const ly = Math.max(0, y1 - y0)
+  const lz = Math.max(0, z1 - z0)
+  if (lx <= 0 || ly <= 0 || lz <= 0) {
+    return { estimatedBytes: 65_536, boundingBoxDimensionsXYZ: [0, 0, 0] }
+  }
+  const paddedVoxels = (lx + 2) * (ly + 2) * (lz + 2)
+  const multiplier =
+    meshRole === "preview" || decimationTargetReduction >= 0.3 ? 6 : 8
+  let maxChunkBytes = 0
+  for (const ch of manifest.chunks) {
+    if (ch.uncompressedByteLength > maxChunkBytes) {
+      maxChunkBytes = ch.uncompressedByteLength
+    }
+  }
+  return {
+    estimatedBytes: Math.max(65_536, paddedVoxels * multiplier + maxChunkBytes * 2),
+    boundingBoxDimensionsXYZ: [lx, ly, lz],
+  }
 }
 
 export function computeMeshCacheKeySha256(params: {
@@ -526,7 +564,30 @@ export function registerBuiltinSurfaceOperations(
         })
       }
 
-      // 2. Cache miss -> invoke Python VTK Flying Edges 3D worker over pinned read-only checkpoint
+      // 2. Cache miss -> verify pre-allocation resource budget BEFORE dispatching background worker!
+      const resolvedBudget = resolveCoreResourceBudget(options?.resourceBudget)
+      const { estimatedBytes, boundingBoxDimensionsXYZ } =
+        estimateSurfaceReconstructBytes(
+          segment.checkpointIndex,
+          input.meshRole,
+          input.decimationTargetReduction,
+        )
+      evaluateHeavyMemoryBudget({
+        estimatedBytes,
+        budget: resolvedBudget,
+        contextLabel: `spatial.reconstruct (${segment.segmentId})`,
+        details: {
+          segmentId: segment.segmentId,
+          meshRole: input.meshRole,
+          boundingBoxDimensionsXYZ,
+        },
+        suggestions: [
+          'Use meshRole="preview" or increase decimationTargetReduction (e.g. 0.5) to reduce surface memory footprint.',
+          "Restrict reconstruction to a smaller segment or ROI.",
+          "Increase worker memory budget (maxWorkerBytes) if workstation RAM permits.",
+        ],
+      })
+
       if (!options?.spatialReconstructWorkerAdapter) {
         throw new CoreStoreError(
           "WORKER_UNAVAILABLE",
@@ -571,6 +632,7 @@ export function registerBuiltinSurfaceOperations(
           )
         }
         checkpointPayloadPath = diskPath
+        ctx.store.pinJobAssets(jobId, [ckptAsset.assetId])
       }
 
       const workerResult =
@@ -596,6 +658,10 @@ export function registerBuiltinSurfaceOperations(
             outputDir: ctx.stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: ctx.stagingDir,
+            limits: {
+              maxMemoryBytes: resolvedBudget.maxWorkerBytes,
+              reservedInteractiveBytes: resolvedBudget.reservedInteractiveBytes,
+            },
           },
           {
             signal: ctx.signal,

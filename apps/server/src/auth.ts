@@ -144,10 +144,28 @@ export interface RequestAuthHeaders {
 
 export class AuthManager {
   private readonly credentialsByHash = new Map<string, StoredCredential>()
+  private readonly changeListeners = new Set<() => void>()
   private readonly nowMsFn: () => number
 
   constructor(options?: { nowMs?: () => number }) {
     this.nowMsFn = options?.nowMs ?? (() => Date.now())
+  }
+
+  subscribeAuthChanges(listener: () => void): () => void {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  private notifyAuthChanges(): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener()
+      } catch {
+        // isolate subscriber errors
+      }
+    }
   }
 
   issueCredential(input: IssueCredentialInput): IssuedCredential {
@@ -185,6 +203,7 @@ export class AuthManager {
     const entry = this.credentialsByHash.get(hashToken(token))
     if (!entry) return false
     entry.revoked = true
+    this.notifyAuthChanges()
     return true
   }
 
@@ -196,6 +215,7 @@ export class AuthManager {
     if (!entry) return null
     const updated = AuthPrincipalSchema.parse(updater(entry.principal))
     entry.principal = updated
+    this.notifyAuthChanges()
     return updated
   }
 
@@ -206,6 +226,9 @@ export class AuthManager {
         entry.revoked = true
         count += 1
       }
+    }
+    if (count > 0) {
+      this.notifyAuthChanges()
     }
     return count
   }

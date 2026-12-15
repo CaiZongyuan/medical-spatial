@@ -119,6 +119,7 @@ export interface StoreFaultHooks {
   failAfterRename?: boolean
   failAfterCommit?: boolean
   simulateEnospc?: boolean
+  onBeforeCommitTransaction?: () => void
 }
 
 export interface OpenWorkspaceStoreOptions {
@@ -282,6 +283,7 @@ export interface CompleteJobWithStagedArtifactInput {
   expectedByteLength: number
   expectedLatestRevision?: number
   assertPublishAuthorized?: () => void
+  faults?: StoreFaultHooks
   artifactId?: string
   kind: ArtifactKind
   name: string
@@ -4179,9 +4181,69 @@ export class WorkspaceStore {
     return updatedJob
   }
 
+  pinJobAssets(jobId: string, assetIds: readonly string[]): void {
+    this.assertOpen()
+    const uniqueIds = [...new Set(assetIds.filter((id) => id.trim().length > 0))]
+    if (uniqueIds.length === 0) return
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existing = this.selectJobRow(jobId)
+      if (!existing) {
+        this.db.exec("ROLLBACK;")
+        return
+      }
+      if (
+        existing.status === "succeeded" ||
+        existing.status === "failed" ||
+        existing.status === "cancelled"
+      ) {
+        this.db.exec("ROLLBACK;")
+        return
+      }
+      const insertPin = this.db.prepare(
+        "INSERT OR IGNORE INTO job_asset_pins (job_id, asset_id) VALUES (?, ?)",
+      )
+      for (const assetId of uniqueIds) {
+        insertPin.run(jobId, assetId)
+      }
+      const existingPinned = this.getJobPinnedAssetIdsInTx(jobId)
+      this.db
+        .prepare("UPDATE jobs SET pinned_assets_json = ? WHERE job_id = ?")
+        .run(JSON.stringify(existingPinned), jobId)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+  }
+
+  private getJobPinnedAssetIdsInTx(jobId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT asset_id FROM job_asset_pins WHERE job_id = ? ORDER BY asset_id ASC",
+      )
+      .all(jobId) as Array<{ asset_id: string }>
+    return rows.map((r) => r.asset_id)
+  }
+
+  getJobPinnedAssetIds(jobId: string): string[] {
+    this.assertOpen()
+    return this.getJobPinnedAssetIdsInTx(jobId)
+  }
+
   requestJobCancellation(
     jobId: string,
     actorId: string,
+    options?: {
+      reason?: string
+      message?: string
+      details?: Record<string, unknown>
+    },
   ): { job: JobRecord; previousStatus: JobStatus } {
     this.assertOpen()
     const now = this.nowFn()
@@ -4217,8 +4279,13 @@ export class WorkspaceStore {
       if (previousStatus === "queued") {
         const cancelError: ApiError = {
           code: "CANCELLED",
-          message: "Job was cancelled before execution started.",
-          details: { jobId },
+          message:
+            options?.message ?? "Job was cancelled before execution started.",
+          details: {
+            jobId,
+            ...(options?.reason ? { reason: options.reason } : {}),
+            ...(options?.details ?? {}),
+          },
           retryable: false,
         }
         this.db
@@ -4226,12 +4293,21 @@ export class WorkspaceStore {
             "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
           )
           .run(JSON.stringify(cancelError), now, now, jobId)
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(jobId)
         emittedEvent = this.insertEventRowInTx({
           projectId: existing.project_id,
           eventType: "job.cancelled",
           operationId: existing.operation_name,
           actorId,
-          payload: { jobId, operationId: existing.operation_name, status: "cancelled" },
+          payload: {
+            jobId,
+            operationId: existing.operation_name,
+            status: "cancelled",
+            ...(options?.reason ? { reason: options.reason } : {}),
+            ...(options?.details ?? {}),
+          },
           createdAt: now,
         })
         stagingToClean = existing.staging_op_id
@@ -4246,7 +4322,12 @@ export class WorkspaceStore {
           eventType: "job.cancelling",
           operationId: existing.operation_name,
           actorId,
-          payload: { jobId, operationId: existing.operation_name, status: "cancelling" },
+          payload: {
+            jobId,
+            operationId: existing.operation_name,
+            status: "cancelling",
+            ...(options?.reason ? { reason: options.reason } : {}),
+          },
           createdAt: now,
         })
       }
@@ -4272,7 +4353,15 @@ export class WorkspaceStore {
     return { job: resultJob, previousStatus }
   }
 
-  finalizeJobCancelled(jobId: string, actorId: string): JobRecord {
+  finalizeJobCancelled(
+    jobId: string,
+    actorId: string,
+    options?: {
+      reason?: string
+      message?: string
+      details?: Record<string, unknown>
+    },
+  ): JobRecord {
     this.assertOpen()
     const now = this.nowFn()
     let emittedEvent: WorkspaceEvent | null = null
@@ -4298,8 +4387,14 @@ export class WorkspaceStore {
 
       const cancelError: ApiError = {
         code: "CANCELLED",
-        message: "Job was cancelled before commit; no artifacts were published.",
-        details: { jobId },
+        message:
+          options?.message ??
+          "Job was cancelled before commit; no artifacts were published.",
+        details: {
+          jobId,
+          ...(options?.reason ? { reason: options.reason } : {}),
+          ...(options?.details ?? {}),
+        },
         retryable: false,
       }
       this.db
@@ -4315,7 +4410,13 @@ export class WorkspaceStore {
         eventType: "job.cancelled",
         operationId: existing.operation_name,
         actorId,
-        payload: { jobId, operationId: existing.operation_name, status: "cancelled" },
+        payload: {
+          jobId,
+          operationId: existing.operation_name,
+          status: "cancelled",
+          ...(options?.reason ? { reason: options.reason } : {}),
+          ...(options?.details ?? {}),
+        },
         createdAt: now,
       })
       stagingToClean = existing.staging_op_id
@@ -4522,6 +4623,8 @@ export class WorkspaceStore {
     let committedRevision: RevisionRecord | undefined
     let committed = false
 
+    input.faults?.onBeforeCommitTransaction?.()
+
     this.db.exec("BEGIN IMMEDIATE;")
     try {
       const jobRow = this.selectJobRow(input.jobId)
@@ -4546,6 +4649,9 @@ export class WorkspaceStore {
             "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
           )
           .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
         emittedEvents.push(
           this.insertEventRowInTx({
             projectId: jobRow.project_id,
@@ -4807,6 +4913,9 @@ export class WorkspaceStore {
             committedAt,
             input.jobId,
           )
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
 
         emittedEvents.push(
           this.insertEventRowInTx({
@@ -4913,6 +5022,24 @@ export class WorkspaceStore {
     this.assertOpen()
     const stageDir = stagingDirPath(this.paths.rootDir, input.stagingOpId)
     const createdPhysicalFiles: Array<{ sha256: string; path: string }> = []
+
+    // Pre-check cancellation BEFORE touching immutable asset storage
+    const preJob = this.selectJobRow(input.jobId)
+    if (!preJob) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Job "${input.jobId}" does not exist.`,
+        { details: { jobId: input.jobId } },
+      )
+    }
+    if (preJob.status === "cancelling" || preJob.status === "cancelled") {
+      tryRemoveDir(stageDir)
+      return {
+        committed: false,
+        job: this.finalizeJobCancelled(input.jobId, input.actorId),
+        revisionsByKey: {},
+      }
+    }
 
     const cleanupUnreferencedCreatedFiles = (): void => {
       for (const created of createdPhysicalFiles) {
@@ -5157,6 +5284,8 @@ export class WorkspaceStore {
     const revisionsByKey: Record<string, RevisionRecord> = {}
     let committed = false
 
+    input.faults?.onBeforeCommitTransaction?.()
+
     this.db.exec("BEGIN IMMEDIATE;")
     try {
       const jobRow = this.selectJobRow(input.jobId)
@@ -5181,6 +5310,9 @@ export class WorkspaceStore {
             "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
           )
           .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
         emittedEvents.push(
           this.insertEventRowInTx({
             projectId: jobRow.project_id,
@@ -5565,6 +5697,9 @@ export class WorkspaceStore {
             committedAt,
             input.jobId,
           )
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
 
         emittedEvents.push(
           this.insertEventRowInTx({
@@ -5645,6 +5780,9 @@ export class WorkspaceStore {
             "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
           )
           .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
         emittedEvent = this.insertEventRowInTx({
           projectId: jobRow.project_id,
           eventType: "job.cancelled",
@@ -5735,6 +5873,9 @@ export class WorkspaceStore {
             committedAt,
             input.jobId,
           )
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
 
         emittedEvent = this.insertEventRowInTx({
           projectId: jobRow.project_id,

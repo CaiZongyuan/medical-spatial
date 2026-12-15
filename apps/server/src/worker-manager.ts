@@ -108,6 +108,14 @@ import type {
   SpatialVolumeWorkerRequest,
   SpatialVolumeWorkerResult,
 } from "@medical-spatial/core"
+import {
+  type WorkerPoolTelemetrySnapshot,
+  type WorkerScheduler,
+  buildThreadLimitEnv,
+  computeNativeThreadBudget,
+} from "./worker-scheduler.js"
+
+export type WorkerPoolKind = "interactive" | "background"
 
 export type WorkerHealth = HealthData["worker"]
 
@@ -127,7 +135,9 @@ export interface WorkerManagerOptions {
   envOverrides?: Record<string, string | undefined>
   probeTimeoutMs?: number
   logger?: (line: string) => void
-  onWorkerSpawn?: (pid: number) => void
+  onWorkerSpawn?: (pid: number, pool?: WorkerPoolKind) => void
+  scheduler?: WorkerScheduler
+  maxNativeThreads?: number
 }
 
 interface PendingRequest {
@@ -140,13 +150,14 @@ interface PendingRequest {
 interface WorkerProcessHandle {
   readonly child: ChildProcessWithoutNullStreams
   readonly pid: number
+  readonly pool: WorkerPoolKind
   readonly exited: Promise<void>
   sendRequest(
     payload: Record<string, unknown>,
     timeoutMs: number,
     options?: { onProgress?: (msg: WorkerProgressMessage) => void },
   ): Promise<string>
-  terminate(): Promise<void>
+  terminate(options?: { force?: boolean }): Promise<void>
 }
 
 function findRepoRoot(): string {
@@ -263,6 +274,11 @@ function parseWorkerProbeLine(rawLine: string): WorkerHealth {
       engineVersion: data.engineVersion,
       pythonVersion: data.pythonVersion,
       libraries: data.libraries,
+      ...(data.loadedHeavyModules
+        ? { loadedHeavyModules: data.loadedHeavyModules }
+        : {}),
+      ...(data.threadBudget ? { threadBudget: data.threadBudget } : {}),
+      ...(data.workerPool ? { workerPool: data.workerPool } : {}),
     }
   }
 
@@ -302,16 +318,25 @@ export class WorkerManager
   private readonly envOverrides: Record<string, string | undefined>
   private readonly probeTimeoutMs: number
   private readonly logger: (line: string) => void
-  private readonly onWorkerSpawn?: (pid: number) => void
+  private readonly onWorkerSpawn?: (pid: number, pool?: WorkerPoolKind) => void
+  private readonly scheduler?: WorkerScheduler
+  private readonly maxNativeThreads: number
 
-  private activeProcess: WorkerProcessHandle | null = null
-  private spawnPromise: Promise<WorkerProcessHandle> | null = null
+  private interactiveProcess: WorkerProcessHandle | null = null
+  private interactiveSpawnPromise: Promise<WorkerProcessHandle> | null = null
+  private interactiveUnexpectedExit = false
+  private interactiveLoadedHeavyModules: string[] = []
+
+  private backgroundProcess: WorkerProcessHandle | null = null
+  private backgroundSpawnPromise: Promise<WorkerProcessHandle> | null = null
+  private backgroundUnexpectedExit = false
+  private activeBackgroundHandle: WorkerProcessHandle | null = null
+
   private recoverPromise: Promise<WorkerHealth> | null = null
   private closePromise: Promise<void> | null = null
   private ephemeralProcesses = new Set<WorkerProcessHandle>()
 
   private sequence = 0
-  private unexpectedExit = false
   private closed = false
 
   constructor(options: WorkerManagerOptions = {}) {
@@ -322,18 +347,56 @@ export class WorkerManager
     this.logger =
       options.logger ?? ((line: string) => process.stderr.write(`${line}\n`))
     this.onWorkerSpawn = options.onWorkerSpawn
+    this.scheduler = options.scheduler
+    this.maxNativeThreads =
+      options.maxNativeThreads ??
+      options.scheduler?.threadBudget.maxNativeThreads ??
+      computeNativeThreadBudget().maxNativeThreads
+
+    this.scheduler?.bindWorkerManager({
+      onCancelActiveBackgroundJob: () => {
+        void this.forceStopActiveBackgroundWorker()
+      },
+      getWorkerPoolSnapshot: () => this.getPoolSnapshot(),
+    })
+  }
+
+  getInteractiveWorkerPid(): number | null {
+    return this.interactiveProcess?.pid ?? null
+  }
+
+  getBackgroundWorkerPid(): number | null {
+    return (
+      this.activeBackgroundHandle?.pid ?? this.backgroundProcess?.pid ?? null
+    )
   }
 
   getWorkerPid(): number | null {
-    return this.activeProcess?.pid ?? null
+    return this.getBackgroundWorkerPid() ?? this.getInteractiveWorkerPid()
+  }
+
+  getMaxNativeThreads(): number {
+    return this.maxNativeThreads
+  }
+
+  getPoolSnapshot(): WorkerPoolTelemetrySnapshot {
+    return {
+      interactiveWorkerPid: this.getInteractiveWorkerPid(),
+      backgroundWorkerPid: this.getBackgroundWorkerPid(),
+      interactivePoolLazyModulesLoaded: [...this.interactiveLoadedHeavyModules],
+    }
   }
 
   private getEffectiveCommand(): WorkerCommandSpec {
     return this.commandSpec ?? resolveDefaultWorkerCommand()
   }
 
-  private buildEnv(): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env }
+  private buildEnv(pool: WorkerPoolKind): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...buildThreadLimitEnv(this.maxNativeThreads),
+      MS_WORKER_POOL: pool,
+    }
     for (const [key, value] of Object.entries(this.envOverrides)) {
       if (value === undefined) {
         delete env[key]
@@ -345,7 +408,12 @@ export class WorkerManager
   }
 
   private spawnWorkerProcess(
-    onUnexpectedExit?: (handle: WorkerProcessHandle, code: number | null, signal: NodeJS.Signals | null) => void,
+    pool: WorkerPoolKind,
+    onUnexpectedExit?: (
+      handle: WorkerProcessHandle,
+      code: number | null,
+      signal: NodeJS.Signals | null,
+    ) => void,
   ): Promise<WorkerProcessHandle> {
     const spec = this.getEffectiveCommand()
 
@@ -364,7 +432,7 @@ export class WorkerManager
 
       const child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
-        env: this.buildEnv(),
+        env: this.buildEnv(pool),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       })
@@ -410,7 +478,7 @@ export class WorkerManager
       child.stderr.on("data", (chunk: Buffer) => {
         const text = chunk.toString("utf8").trim()
         if (text) {
-          this.logger(`[spatial-worker:stderr] ${text}`)
+          this.logger(`[spatial-worker:${pool}:stderr] ${text}`)
         }
       })
 
@@ -429,9 +497,38 @@ export class WorkerManager
 
       child.once("spawn", () => {
         const pid = child.pid!
+        const forceKillTree = () => {
+          if (
+            process.platform === "win32" &&
+            child.exitCode === null &&
+            child.signalCode === null
+          ) {
+            try {
+              const killer = spawn(
+                "taskkill",
+                ["/F", "/T", "/PID", String(pid)],
+                {
+                  stdio: "ignore",
+                  windowsHide: true,
+                },
+              )
+              killer.unref()
+              return
+            } catch {
+              // fallback to child.kill below
+            }
+          }
+          try {
+            child.kill("SIGKILL")
+          } catch {
+            // ignore
+          }
+        }
+
         handle = {
           child,
           pid,
+          pool,
           exited,
           sendRequest: (payload, timeoutMs, sendOptions) => {
             const id = String(payload.id)
@@ -457,21 +554,31 @@ export class WorkerManager
               }
             })
           },
-          terminate: () => {
+          terminate: (termOpts?: { force?: boolean }) => {
+            if (termOpts?.force) {
+              intentionalClose = true
+              rejectAll("Worker forcefully terminated")
+              forceKillTree()
+            }
             if (terminatePromise) return terminatePromise
             intentionalClose = true
-            rejectAll("Worker shutting down")
+            rejectAll(
+              termOpts?.force
+                ? "Worker forcefully terminated"
+                : "Worker shutting down",
+            )
             terminatePromise = (async () => {
               if (child.exitCode !== null || child.signalCode !== null) {
                 await exited
                 return
               }
+              if (termOpts?.force) {
+                forceKillTree()
+                await exited
+                return
+              }
               const killTimer = setTimeout(() => {
-                try {
-                  child.kill("SIGKILL")
-                } catch {
-                  // ignore
-                }
+                forceKillTree()
               }, 1500)
               try {
                 const shutdownId = `shutdown-${++this.sequence}`
@@ -495,8 +602,8 @@ export class WorkerManager
 
         if (!settled) {
           settled = true
-          this.onWorkerSpawn?.(pid)
-          this.logger(`[core-server] spatial worker started (pid=${pid})`)
+          this.onWorkerSpawn?.(pid, pool)
+          this.logger(`[core-server] spatial ${pool} worker started (pid=${pid})`)
           resolveSpawn(handle)
         }
       })
@@ -512,42 +619,104 @@ export class WorkerManager
     })
   }
 
-  private async ensurePersistentProcess(): Promise<WorkerProcessHandle> {
-    if (this.activeProcess) {
-      return this.activeProcess
+  private async ensureInteractiveProcess(): Promise<WorkerProcessHandle> {
+    if (this.interactiveProcess) {
+      return this.interactiveProcess
     }
-    if (this.spawnPromise) {
-      return this.spawnPromise
+    if (this.interactiveSpawnPromise) {
+      return this.interactiveSpawnPromise
     }
 
-    const pendingSpawn = this.spawnWorkerProcess((handle, code, signal) => {
-      if (this.activeProcess === handle) {
-        this.activeProcess = null
-        if (!this.closed) {
-          this.unexpectedExit = true
-          this.logger(
-            `[core-server] spatial worker exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
-          )
+    const pendingSpawn = this.spawnWorkerProcess(
+      "interactive",
+      (handle, code, signal) => {
+        if (this.interactiveProcess === handle) {
+          this.interactiveProcess = null
+          this.interactiveLoadedHeavyModules = []
+          if (!this.closed) {
+            this.interactiveUnexpectedExit = true
+            this.logger(
+              `[core-server] spatial interactive worker exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+            )
+          }
         }
-      }
-    })
+      },
+    )
       .then(async (handle) => {
         if (this.closed) {
           await handle.terminate()
-          throw new Error("WorkerManager closed during spawn")
+          throw new Error("WorkerManager closed during interactive spawn")
         }
-        this.activeProcess = handle
-        this.unexpectedExit = false
+        this.interactiveProcess = handle
+        this.interactiveUnexpectedExit = false
+        this.interactiveLoadedHeavyModules = []
         return handle
       })
       .finally(() => {
-        if (this.spawnPromise === pendingSpawn) {
-          this.spawnPromise = null
+        if (this.interactiveSpawnPromise === pendingSpawn) {
+          this.interactiveSpawnPromise = null
         }
       })
 
-    this.spawnPromise = pendingSpawn
+    this.interactiveSpawnPromise = pendingSpawn
     return pendingSpawn
+  }
+
+  private async ensureBackgroundProcess(): Promise<WorkerProcessHandle> {
+    if (this.backgroundProcess) {
+      return this.backgroundProcess
+    }
+    if (this.backgroundSpawnPromise) {
+      return this.backgroundSpawnPromise
+    }
+
+    const pendingSpawn = this.spawnWorkerProcess(
+      "background",
+      (handle, code, signal) => {
+        if (this.backgroundProcess === handle) {
+          this.backgroundProcess = null
+        }
+        if (this.activeBackgroundHandle === handle) {
+          this.activeBackgroundHandle = null
+        }
+        if (!this.closed) {
+          this.backgroundUnexpectedExit = true
+          this.logger(
+            `[core-server] spatial background worker exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+          )
+        }
+      },
+    )
+      .then(async (handle) => {
+        if (this.closed) {
+          await handle.terminate()
+          throw new Error("WorkerManager closed during background spawn")
+        }
+        this.backgroundProcess = handle
+        this.backgroundUnexpectedExit = false
+        return handle
+      })
+      .finally(() => {
+        if (this.backgroundSpawnPromise === pendingSpawn) {
+          this.backgroundSpawnPromise = null
+        }
+      })
+
+    this.backgroundSpawnPromise = pendingSpawn
+    return pendingSpawn
+  }
+
+  async forceStopActiveBackgroundWorker(): Promise<void> {
+    const target = this.activeBackgroundHandle ?? this.backgroundProcess
+    if (!target) return
+    if (this.backgroundProcess === target) {
+      this.backgroundProcess = null
+    }
+    if (this.activeBackgroundHandle === target) {
+      this.activeBackgroundHandle = null
+    }
+    this.backgroundUnexpectedExit = false
+    await target.terminate({ force: true })
   }
 
   private async probeProcess(
@@ -583,7 +752,9 @@ export class WorkerManager
   private async probeOneShot(verifyImports: boolean): Promise<WorkerHealth> {
     let proc: WorkerProcessHandle
     try {
-      proc = await this.spawnWorkerProcess()
+      proc = await this.spawnWorkerProcess(
+        verifyImports ? "background" : "interactive",
+      )
     } catch {
       return degradedWorker(
         "WORKER_UNAVAILABLE",
@@ -610,16 +781,29 @@ export class WorkerManager
   }
 
   private async probePersistent(verifyImports: boolean): Promise<WorkerHealth> {
-    if (this.unexpectedExit && !this.activeProcess && !this.spawnPromise) {
+    if (
+      (this.interactiveUnexpectedExit &&
+        !this.interactiveProcess &&
+        !this.interactiveSpawnPromise) ||
+      (this.backgroundUnexpectedExit &&
+        !this.backgroundProcess &&
+        !this.backgroundSpawnPromise)
+    ) {
       return degradedWorker(
         "WORKER_CRASHED",
         "Spatial worker exited unexpectedly. Recover the worker to restore availability.",
       )
     }
 
+    // Keep verifyImports=true isolated in an ephemeral process so the persistent interactive
+    // worker NEVER eagerly imports VTK or SimpleITK!
+    if (verifyImports) {
+      return this.probeOneShot(true)
+    }
+
     let proc: WorkerProcessHandle
     try {
-      proc = await this.ensurePersistentProcess()
+      proc = await this.ensureInteractiveProcess()
     } catch {
       return degradedWorker(
         "WORKER_UNAVAILABLE",
@@ -627,7 +811,11 @@ export class WorkerManager
       )
     }
 
-    return this.probeProcess(proc, verifyImports)
+    const health = await this.probeProcess(proc, false)
+    if (health.status === "ok" && health.loadedHeavyModules) {
+      this.interactiveLoadedHeavyModules = [...health.loadedHeavyModules]
+    }
+    return health
   }
 
   async probe(options?: { verifyImports?: boolean }): Promise<WorkerHealth> {
@@ -720,80 +908,195 @@ export class WorkerManager
     }
   }
 
-  private async withWorkerProcess<T extends { ok: true } | { ok: false; error: ApiError }>(
+  private async withWorkerProcess<
+    T extends { ok: true } | { ok: false; error: ApiError },
+  >(
     operationLabel: string,
+    pool: WorkerPoolKind,
     fn: (proc: WorkerProcessHandle) => Promise<T>,
+    options?: { signal?: AbortSignal },
   ): Promise<T> {
-    if (!this.persistent) {
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: {
+          code: "CANCELLED",
+          message: `${operationLabel} was cancelled before worker dispatch.`,
+          retryable: false,
+        },
+      } as T
+    }
+
+    const executeOnPool = async (): Promise<T> => {
+      if (!this.persistent) {
+        let proc: WorkerProcessHandle
+        try {
+          proc = await this.spawnWorkerProcess(pool)
+        } catch {
+          return {
+            ok: false,
+            error: {
+              code: "WORKER_UNAVAILABLE",
+              message: `Spatial worker process could not be started for ${operationLabel}.`,
+              retryable: true,
+            },
+          } as T
+        }
+
+        this.ephemeralProcesses.add(proc)
+        if (pool === "background") {
+          this.activeBackgroundHandle = proc
+        }
+        let cancelTerminatePromise: Promise<void> | null = null
+        const onAbort = () => {
+          if (pool === "background") {
+            cancelTerminatePromise = proc.terminate({ force: true })
+          }
+        }
+        options?.signal?.addEventListener("abort", onAbort, { once: true })
+        try {
+          if (this.closed) {
+            return {
+              ok: false,
+              error: {
+                code: "WORKER_UNAVAILABLE",
+                message: "Spatial worker manager is shutting down.",
+                retryable: true,
+              },
+            } as T
+          }
+          if (options?.signal?.aborted) {
+            onAbort()
+            return {
+              ok: false,
+              error: {
+                code: "CANCELLED",
+                message: `${operationLabel} was cancelled before worker execution.`,
+                retryable: false,
+              },
+            } as T
+          }
+          return await fn(proc)
+        } finally {
+          options?.signal?.removeEventListener("abort", onAbort)
+          try {
+            if (cancelTerminatePromise) {
+              await cancelTerminatePromise
+            } else {
+              await proc.terminate()
+            }
+          } finally {
+            if (this.activeBackgroundHandle === proc) {
+              this.activeBackgroundHandle = null
+            }
+            this.ephemeralProcesses.delete(proc)
+          }
+        }
+      }
+
+      if (
+        pool === "interactive" &&
+        this.interactiveUnexpectedExit &&
+        !this.interactiveProcess &&
+        !this.interactiveSpawnPromise
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "WORKER_UNAVAILABLE",
+            message: `Spatial interactive worker exited unexpectedly. Recover the worker before running ${operationLabel}.`,
+            retryable: true,
+            suggestions: ["Call POST /v1/worker/recover to restart the worker."],
+          },
+        } as T
+      }
+
+      if (
+        pool === "background" &&
+        this.backgroundUnexpectedExit &&
+        !this.backgroundProcess &&
+        !this.backgroundSpawnPromise
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "WORKER_UNAVAILABLE",
+            message: `Spatial background worker exited unexpectedly. Recover the worker before running ${operationLabel}.`,
+            retryable: true,
+            suggestions: ["Call POST /v1/worker/recover to restart the worker."],
+          },
+        } as T
+      }
+
       let proc: WorkerProcessHandle
       try {
-        proc = await this.spawnWorkerProcess()
+        proc =
+          pool === "interactive"
+            ? await this.ensureInteractiveProcess()
+            : await this.ensureBackgroundProcess()
       } catch {
         return {
           ok: false,
           error: {
             code: "WORKER_UNAVAILABLE",
-            message: `Spatial worker process could not be started for ${operationLabel}.`,
+            message: `Spatial ${pool} worker process could not be started for ${operationLabel}.`,
             retryable: true,
           },
         } as T
       }
 
-      this.ephemeralProcesses.add(proc)
+      if (pool === "background") {
+        this.activeBackgroundHandle = proc
+      }
+      let cancelTerminatePromise: Promise<void> | null = null
+      const onAbort = () => {
+        if (pool === "background") {
+          if (this.backgroundProcess === proc) {
+            this.backgroundProcess = null
+          }
+          if (this.activeBackgroundHandle === proc) {
+            this.activeBackgroundHandle = null
+          }
+          this.backgroundUnexpectedExit = false
+          cancelTerminatePromise = proc.terminate({ force: true })
+        }
+      }
+      options?.signal?.addEventListener("abort", onAbort, { once: true })
+
       try {
-        if (this.closed) {
+        if (options?.signal?.aborted) {
+          onAbort()
           return {
             ok: false,
             error: {
-              code: "WORKER_UNAVAILABLE",
-              message: "Spatial worker manager is shutting down.",
-              retryable: true,
+              code: "CANCELLED",
+              message: `${operationLabel} was cancelled; background worker terminated cleanly.`,
+              retryable: false,
             },
           } as T
         }
         return await fn(proc)
       } finally {
-        try {
-          await proc.terminate()
-        } finally {
-          this.ephemeralProcesses.delete(proc)
+        options?.signal?.removeEventListener("abort", onAbort)
+        if (cancelTerminatePromise) {
+          await cancelTerminatePromise
+        }
+        if (this.activeBackgroundHandle === proc) {
+          this.activeBackgroundHandle = null
         }
       }
     }
 
-    if (this.unexpectedExit && !this.activeProcess && !this.spawnPromise) {
-      return {
-        ok: false,
-        error: {
-          code: "WORKER_UNAVAILABLE",
-          message: `Spatial worker exited unexpectedly. Recover the worker before running ${operationLabel}.`,
-          retryable: true,
-          suggestions: ["Call POST /v1/worker/recover to restart the worker."],
-        },
-      } as T
+    if (pool === "interactive" && this.scheduler) {
+      return this.scheduler.trackInteractive(executeOnPool)
     }
-
-    let proc: WorkerProcessHandle
-    try {
-      proc = await this.ensurePersistentProcess()
-    } catch {
-      return {
-        ok: false,
-        error: {
-          code: "WORKER_UNAVAILABLE",
-          message: `Spatial worker process could not be started for ${operationLabel}.`,
-          retryable: true,
-        },
-      } as T
-    }
-
-    return fn(proc)
+    return executeOnPool()
   }
 
   async executeGeometryProbe(
     payload: GeometryProbeRequest,
   ): Promise<WorkerGeometryProbeCallResult> {
-    return this.withWorkerProcess("geometry.probe", (proc) =>
+    return this.withWorkerProcess("geometry.probe", "background", (proc) =>
       this.runGeometryProbeOnProcess(proc, payload),
     )
   }
@@ -880,6 +1183,16 @@ export class WorkerManager
       })
       return this.parseProbeComputeLine(rawLine)
     } catch (err) {
+      if (options?.signal?.aborted) {
+        return {
+          ok: false,
+          error: {
+            code: "CANCELLED",
+            message: "probe.compute was cancelled; background worker stopped.",
+            retryable: false,
+          },
+        }
+      }
       const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
       return {
         ok: false,
@@ -901,8 +1214,11 @@ export class WorkerManager
       signal?: AbortSignal
     },
   ): Promise<ProbeComputeWorkerResult> {
-    return this.withWorkerProcess("probe.compute", (proc) =>
-      this.runProbeComputeOnProcess(proc, payload, options),
+    return this.withWorkerProcess(
+      "probe.compute",
+      "background",
+      (proc) => this.runProbeComputeOnProcess(proc, payload, options),
+      { signal: options?.signal },
     )
   }
 
@@ -990,6 +1306,17 @@ export class WorkerManager
       })
       return this.parseDicomDecodeCtLine(rawLine)
     } catch (err) {
+      if (options?.signal?.aborted) {
+        return {
+          ok: false,
+          error: {
+            code: "CANCELLED",
+            message:
+              "dicom.decodeCtSeries was cancelled; background worker stopped.",
+            retryable: false,
+          },
+        }
+      }
       const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
       return {
         ok: false,
@@ -1011,55 +1338,17 @@ export class WorkerManager
       signal?: AbortSignal
     },
   ): Promise<DicomCtDecodeWorkerResult> {
-    return this.withWorkerProcess("dicom.decodeCtSeries", (proc) =>
-      this.runDicomDecodeCtOnProcess(proc, payload, options),
+    return this.withWorkerProcess(
+      "dicom.decodeCtSeries",
+      "background",
+      (proc) => this.runDicomDecodeCtOnProcess(proc, payload, options),
+      { signal: options?.signal },
     )
-  }
-
-  private async withBackgroundWorkerProcess<
-    T extends { ok: true } | { ok: false; error: ApiError },
-  >(
-    operationLabel: string,
-    fn: (proc: WorkerProcessHandle) => Promise<T>,
-  ): Promise<T> {
-    let proc: WorkerProcessHandle
-    try {
-      proc = await this.spawnWorkerProcess()
-    } catch {
-      return {
-        ok: false,
-        error: {
-          code: "WORKER_UNAVAILABLE",
-          message: `Background spatial worker process could not be started for ${operationLabel}.`,
-          retryable: true,
-        },
-      } as T
-    }
-
-    this.ephemeralProcesses.add(proc)
-    try {
-      if (this.closed) {
-        return {
-          ok: false,
-          error: {
-            code: "WORKER_UNAVAILABLE",
-            message: "Spatial worker manager is shutting down.",
-            retryable: true,
-          },
-        } as T
-      }
-      return await fn(proc)
-    } finally {
-      try {
-        await proc.terminate()
-      } finally {
-        this.ephemeralProcesses.delete(proc)
-      }
-    }
   }
 
   private async runStructuredWorkerOperation<TResult>(params: {
     operation: string
+    pool: WorkerPoolKind
     request: Record<string, unknown>
     responseSchema: {
       safeParse(data: unknown):
@@ -1067,7 +1356,6 @@ export class WorkerManager
         | { success: false }
     }
     timeoutMs: number
-    useBackgroundWorker?: boolean
     options?: {
       onProgress?: (progress: WorkerProgressMessage) => void
       signal?: AbortSignal
@@ -1086,69 +1374,86 @@ export class WorkerManager
       }
     }
 
-    const runner = params.useBackgroundWorker
-      ? this.withBackgroundWorkerProcess.bind(this)
-      : this.withWorkerProcess.bind(this)
-    return runner(params.operation, async (proc) => {
-      try {
-        const rawLine = await proc.sendRequest(params.request, params.timeoutMs, {
-          onProgress: params.options?.onProgress,
-        })
-        let decoded: unknown
+    return this.withWorkerProcess(
+      params.operation,
+      params.pool,
+      async (proc) => {
         try {
-          decoded = JSON.parse(rawLine)
-        } catch {
+          const rawLine = await proc.sendRequest(
+            params.request,
+            params.timeoutMs,
+            {
+              onProgress: params.options?.onProgress,
+            },
+          )
+          let decoded: unknown
+          try {
+            decoded = JSON.parse(rawLine)
+          } catch {
+            return {
+              ok: false,
+              error: {
+                code: "WORKER_FAILED",
+                message: `Spatial worker returned malformed JSON for ${params.operation}.`,
+                retryable: true,
+              },
+            }
+          }
+
+          const parsedOk = params.responseSchema.safeParse(decoded)
+          if (parsedOk.success) {
+            return { ok: true, result: parsedOk.data.result }
+          }
+
+          const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+          if (parsedErr.success) {
+            return {
+              ok: false,
+              error: {
+                ...parsedErr.data.error,
+                message: sanitizePublicMessage(
+                  parsedErr.data.error.message,
+                  `Spatial worker rejected ${params.operation} request.`,
+                ),
+              },
+            }
+          }
+
           return {
             ok: false,
             error: {
               code: "WORKER_FAILED",
-              message: `Spatial worker returned malformed JSON for ${params.operation}.`,
+              message: `Spatial worker returned an invalid ${params.operation} response schema.`,
+              retryable: true,
+            },
+          }
+        } catch (err) {
+          if (params.options?.signal?.aborted) {
+            return {
+              ok: false,
+              error: {
+                code: "CANCELLED",
+                message: `${params.operation} was cancelled; background worker terminated cleanly.`,
+                retryable: false,
+              },
+            }
+          }
+          const isTimeout =
+            err instanceof Error && err.message === "WORKER_TIMEOUT"
+          return {
+            ok: false,
+            error: {
+              code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+              message: isTimeout
+                ? `Spatial worker timed out while executing ${params.operation}.`
+                : `Spatial worker exited unexpectedly during ${params.operation}.`,
               retryable: true,
             },
           }
         }
-
-        const parsedOk = params.responseSchema.safeParse(decoded)
-        if (parsedOk.success) {
-          return { ok: true, result: parsedOk.data.result }
-        }
-
-        const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
-        if (parsedErr.success) {
-          return {
-            ok: false,
-            error: {
-              ...parsedErr.data.error,
-              message: sanitizePublicMessage(
-                parsedErr.data.error.message,
-                `Spatial worker rejected ${params.operation} request.`,
-              ),
-            },
-          }
-        }
-
-        return {
-          ok: false,
-          error: {
-            code: "WORKER_FAILED",
-            message: `Spatial worker returned an invalid ${params.operation} response schema.`,
-            retryable: true,
-          },
-        }
-      } catch (err) {
-        const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
-        return {
-          ok: false,
-          error: {
-            code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
-            message: isTimeout
-              ? `Spatial worker timed out while executing ${params.operation}.`
-              : `Spatial worker exited unexpectedly during ${params.operation}.`,
-            retryable: true,
-          },
-        }
-      }
-    })
+      },
+      { signal: params.options?.signal },
+    )
   }
 
   async executeSegImport(
@@ -1170,6 +1475,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "segmentation.import",
+      pool: "background",
       request,
       responseSchema: WorkerSegImportResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
@@ -1195,6 +1501,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "segmentation.readMask",
+      pool: "interactive",
       request,
       responseSchema: WorkerSegReadMaskResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1218,6 +1525,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "nifti.inspectHeader",
+      pool: "interactive",
       request,
       responseSchema: WorkerNiftiInspectHeaderResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1244,6 +1552,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "nifti.decodeVolume",
+      pool: "background",
       request,
       responseSchema: WorkerNiftiDecodeVolumeResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
@@ -1270,6 +1579,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "nifti.decodeMaskSet",
+      pool: "background",
       request,
       responseSchema: WorkerNiftiDecodeMaskSetResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
@@ -1293,6 +1603,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "annotation.applyStroke",
+      pool: "interactive",
       request,
       responseSchema: WorkerAnnotationApplyStrokeResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1316,6 +1627,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "history.applyPatch",
+      pool: "interactive",
       request,
       responseSchema: WorkerHistoryApplyPatchResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1339,6 +1651,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "history.diff",
+      pool: "interactive",
       request,
       responseSchema: WorkerHistoryDiffResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1365,10 +1678,10 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "history.compactCheckpoint",
+      pool: "background",
       request,
       responseSchema: WorkerHistoryCompactResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
-      useBackgroundWorker: true,
       options,
     })
   }
@@ -1389,6 +1702,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "annotation.applyContour",
+      pool: "interactive",
       request,
       responseSchema: WorkerAnnotationApplyContourResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1412,6 +1726,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "segmentation.applyPatch",
+      pool: "interactive",
       request,
       responseSchema: WorkerSegmentationApplyPatchResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1434,6 +1749,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "image.slice",
+      pool: "interactive",
       request,
       responseSchema: WorkerImageSliceResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1457,6 +1773,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "image.crop",
+      pool: "interactive",
       request,
       responseSchema: WorkerImageCropResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1480,6 +1797,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "image.sample",
+      pool: "interactive",
       request,
       responseSchema: WorkerImageSampleResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1503,6 +1821,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "segmentation.overlay",
+      pool: "interactive",
       request,
       responseSchema: WorkerSegmentationOverlayResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
@@ -1529,6 +1848,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "spatial.volume",
+      pool: "background",
       request,
       responseSchema: WorkerSpatialVolumeResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
@@ -1555,6 +1875,7 @@ export class WorkerManager
     })
     return this.runStructuredWorkerOperation({
       operation: "spatial.reconstruct",
+      pool: "background",
       request,
       responseSchema: WorkerSpatialReconstructResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
@@ -1571,22 +1892,37 @@ export class WorkerManager
     }
 
     const pendingRecover = (async () => {
-      if (this.spawnPromise) {
+      if (this.interactiveSpawnPromise) {
         try {
-          await this.spawnPromise
+          await this.interactiveSpawnPromise
+        } catch {
+          // ignore failed spawn before clean recovery
+        }
+      }
+      if (this.backgroundSpawnPromise) {
+        try {
+          await this.backgroundSpawnPromise
         } catch {
           // ignore failed spawn before clean recovery
         }
       }
 
-      const existing = this.activeProcess
-      this.activeProcess = null
-      if (existing) {
-        await existing.terminate()
+      const targets: WorkerProcessHandle[] = []
+      if (this.interactiveProcess) {
+        targets.push(this.interactiveProcess)
+        this.interactiveProcess = null
       }
+      if (this.backgroundProcess) {
+        targets.push(this.backgroundProcess)
+        this.backgroundProcess = null
+      }
+      this.activeBackgroundHandle = null
+      await Promise.all(targets.map((proc) => proc.terminate()))
 
       this.closed = false
-      this.unexpectedExit = false
+      this.interactiveUnexpectedExit = false
+      this.backgroundUnexpectedExit = false
+      this.interactiveLoadedHeavyModules = []
       return this.probePersistent(false)
     })().finally(() => {
       if (this.recoverPromise === pendingRecover) {
@@ -1612,19 +1948,31 @@ export class WorkerManager
           // ignore
         }
       }
-      if (this.spawnPromise) {
+      if (this.interactiveSpawnPromise) {
         try {
-          await this.spawnPromise
+          await this.interactiveSpawnPromise
+        } catch {
+          // ignore
+        }
+      }
+      if (this.backgroundSpawnPromise) {
+        try {
+          await this.backgroundSpawnPromise
         } catch {
           // ignore
         }
       }
 
       const targets: WorkerProcessHandle[] = []
-      if (this.activeProcess) {
-        targets.push(this.activeProcess)
-        this.activeProcess = null
+      if (this.interactiveProcess) {
+        targets.push(this.interactiveProcess)
+        this.interactiveProcess = null
       }
+      if (this.backgroundProcess) {
+        targets.push(this.backgroundProcess)
+        this.backgroundProcess = null
+      }
+      this.activeBackgroundHandle = null
       for (const proc of this.ephemeralProcesses) {
         targets.push(proc)
       }
