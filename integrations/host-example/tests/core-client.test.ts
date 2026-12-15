@@ -859,13 +859,89 @@ describe("@medical-spatial/host-example M1 Public Core Client view", () => {
     expect(probe.artifactCountAfter).toBe(2)
     expect(probe.revisionsUnchanged).toBe(true)
 
-    // Now revoke token -> next reopen enters auth-error state without altering prior manifest
+    // Now revoke token -> EVERY subsequent navigation/reopen MUST enter auth-error
+    // while keeping ALL prior inspection state & DOM labels 100% unchanged!
     controls.revokedTokens.add("ms_browser_readonly_valid_token")
+
+    const sliceLabelBefore = container.querySelector(
+      '[data-testid="core-slice-label"]',
+    )?.textContent
+    const pinnedPairBefore = container.querySelector(
+      '[data-testid="core-pinned-pair"]',
+    )?.textContent
+    const huBefore = container.querySelector(
+      '[data-testid="core-landmark-hu"]',
+    )?.textContent
+    expect(sliceLabelBefore).toBe("Z: 2/4")
+    expect(pinnedPairBefore).toBe("vol=vol-ct@1 | seg=seg-dicom@1")
+
+    // 1. Revoked setLandmarkVoxel (different Z slice)
+    const afterRevokedLandmark = await handle.setLandmarkVoxel([1, 1, 4])
+    expect(afterRevokedLandmark.status).toBe("auth-error")
+    expect(afterRevokedLandmark.lastError?.code).toBe("UNAUTHORIZED")
+    expect(afterRevokedLandmark.lastError?.httpStatus).toBe(401)
+    expect(afterRevokedLandmark.landmarkVoxel).toEqual([3, 3, 2])
+    expect(afterRevokedLandmark.slice?.sliceIndex).toBe(2)
+    expect(afterRevokedLandmark.landmarkReadout?.hu).toBe(46)
+    expect(
+      container.querySelector('[data-testid="core-slice-label"]')?.textContent,
+    ).toBe(sliceLabelBefore)
+    expect(
+      container.querySelector('[data-testid="core-landmark-hu"]')?.textContent,
+    ).toBe(huBefore)
+
+    // 2. Revoked selectArtifacts
+    const afterRevokedSelect = await handle.selectArtifacts(
+      { id: "vol-other", revision: 1 },
+      null,
+    )
+    expect(afterRevokedSelect.status).toBe("auth-error")
+    expect(afterRevokedSelect.lastError?.code).toBe("UNAUTHORIZED")
+    expect(afterRevokedSelect.selectedVolumeRef).toEqual({
+      id: "vol-ct",
+      revision: 1,
+    })
+    expect(afterRevokedSelect.selectedSegmentationRef).toEqual({
+      id: "seg-dicom",
+      revision: 1,
+    })
+    expect(
+      container.querySelector('[data-testid="core-pinned-pair"]')?.textContent,
+    ).toBe(pinnedPairBefore)
+
+    // 3. Revoked connectAndLoad with different workspace/project/window/landmark
+    const afterRevokedConnect = await handle.connect({
+      baseUrl: "http://127.0.0.1:44799",
+      workspaceId: "ws-other",
+      projectId: "proj-other",
+      landmarkVoxel: [0, 0, 0],
+      windowWidth: 1500,
+      windowLevel: -600,
+    })
+    expect(afterRevokedConnect.status).toBe("auth-error")
+    expect(afterRevokedConnect.lastError?.code).toBe("UNAUTHORIZED")
+    expect(afterRevokedConnect.lastError?.httpStatus).toBe(401)
+    expect(afterRevokedConnect.baseUrl).toBe("http://127.0.0.1:44701")
+    expect(afterRevokedConnect.workspaceId).toBe("ws-demo")
+    expect(afterRevokedConnect.projectId).toBe("proj-demo")
+    expect(afterRevokedConnect.windowWidth).toBe(400)
+    expect(afterRevokedConnect.windowLevel).toBe(40)
+    expect(afterRevokedConnect.landmarkVoxel).toEqual([3, 3, 2])
+    expect(afterRevokedConnect.manifest).toHaveLength(2)
+    expect(
+      container.querySelector('[data-testid="core-slice-label"]')?.textContent,
+    ).toBe(sliceLabelBefore)
+    expect(
+      container.querySelector('[data-testid="core-pinned-pair"]')?.textContent,
+    ).toBe(pinnedPairBefore)
+
+    // 4. Revoked reopenFromPinnedRefs
     const afterRevoke = await handle.reopenFromPinnedRefs()
     expect(afterRevoke.status).toBe("auth-error")
     expect(afterRevoke.lastError?.code).toBe("UNAUTHORIZED")
     expect(afterRevoke.lastError?.httpStatus).toBe(401)
     expect(afterRevoke.manifest).toHaveLength(2)
+    expect(afterRevoke.landmarkVoxel).toEqual([3, 3, 2])
 
     handle.unmount()
     container.remove()

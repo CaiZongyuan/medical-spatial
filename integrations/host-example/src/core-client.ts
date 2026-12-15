@@ -547,19 +547,11 @@ export class CoreHostController {
 
   async connectAndLoad(cfg: CoreHostConnectionConfig): Promise<CoreHostState> {
     if (this.state.disposed) return this.state
-    this.config = { ...cfg }
     const { client, project } = this.createSdkClient(cfg)
-    this.project = project
 
     const { generation, signal } = this.nextGeneration()
     this.setState({
       status: "loading",
-      baseUrl: cfg.baseUrl,
-      workspaceId: cfg.workspaceId,
-      projectId: cfg.projectId,
-      windowWidth: cfg.windowWidth ?? this.state.windowWidth,
-      windowLevel: cfg.windowLevel ?? this.state.windowLevel,
-      landmarkVoxel: cfg.landmarkVoxel ?? this.state.landmarkVoxel,
       lastError: null,
     })
 
@@ -637,7 +629,12 @@ export class CoreHostController {
         }
       }
 
-      this.setState({
+      const connectionCommitPatch: Partial<CoreHostState> = {
+        baseUrl: cfg.baseUrl,
+        workspaceId: cfg.workspaceId,
+        projectId: cfg.projectId,
+        windowWidth: cfg.windowWidth ?? this.state.windowWidth,
+        windowLevel: cfg.windowLevel ?? this.state.windowLevel,
         coreVersion: health.data.service.version,
         protocolVersion:
           health.data.service.protocolVersion ?? wsInfo.protocolVersion,
@@ -657,16 +654,20 @@ export class CoreHostController {
           entrySceneRef: projInfo.entrySceneRef,
         },
         manifest,
-        selectedVolumeRef: chosenVolume,
-        selectedSegmentationRef: chosenSeg,
-      })
+      }
 
       await this.loadSliceAndMasksForGeneration({
         generation,
         signal,
+        project,
         volumeRef: chosenVolume,
         segmentationRef: chosenSeg,
         requestedLandmark: cfg.landmarkVoxel ?? this.state.landmarkVoxel,
+        commitPatch: connectionCommitPatch,
+        onBeforeCommit: () => {
+          this.config = { ...cfg }
+          this.project = project
+        },
       })
 
       return this.state
@@ -705,8 +706,6 @@ export class CoreHostController {
     const { generation, signal } = this.nextGeneration()
     this.setState({
       status: "loading",
-      selectedVolumeRef: volumeRef,
-      selectedSegmentationRef: resolvedSeg ?? null,
       lastError: null,
     })
 
@@ -714,6 +713,7 @@ export class CoreHostController {
       await this.loadSliceAndMasksForGeneration({
         generation,
         signal,
+        project: this.project,
         volumeRef,
         segmentationRef: resolvedSeg ?? null,
         requestedLandmark: this.state.landmarkVoxel,
@@ -755,7 +755,6 @@ export class CoreHostController {
     const { generation, signal } = this.nextGeneration()
     this.setState({
       status: "loading",
-      landmarkVoxel: nextLandmark,
       lastError: null,
     })
 
@@ -763,6 +762,7 @@ export class CoreHostController {
       await this.loadSliceAndMasksForGeneration({
         generation,
         signal,
+        project: this.project,
         volumeRef: this.state.selectedVolumeRef,
         segmentationRef: this.state.selectedSegmentationRef,
         requestedLandmark: nextLandmark,
@@ -916,32 +916,49 @@ export class CoreHostController {
   private async loadSliceAndMasksForGeneration(params: {
     readonly generation: number
     readonly signal: AbortSignal
+    readonly project: ProjectClient
     readonly volumeRef: ArtifactRef | null
     readonly segmentationRef: ArtifactRef | null
     readonly requestedLandmark: readonly [number, number, number]
+    readonly commitPatch?: Partial<CoreHostState>
+    readonly onBeforeCommit?: () => void
   }): Promise<void> {
-    const { generation, signal, volumeRef, segmentationRef, requestedLandmark } =
-      params
-    if (!this.project) return
+    const {
+      generation,
+      signal,
+      project,
+      volumeRef,
+      segmentationRef,
+      requestedLandmark,
+      commitPatch,
+      onBeforeCommit,
+    } = params
 
     if (!volumeRef) {
+      if (this.isStale(generation)) return
+      onBeforeCommit?.()
       this.currentSliceResult = null
       this.setState({
+        ...commitPatch,
         status: "ready",
+        selectedVolumeRef: null,
+        selectedSegmentationRef: segmentationRef,
         volumeGrid: null,
         volumeSpacingMm: null,
         volumeOriginLPS: null,
         volumeFrameLabel: null,
+        landmarkVoxel: requestedLandmark,
         slice: null,
         segmentation: null,
         activeMasks: [],
         landmarkReadout: null,
+        lastError: null,
       })
       return
     }
 
     // Fetch volume revision metadata first so landmark Z is safely clamped to grid depth
-    const volDetail = await this.project.artifacts.getRevision(
+    const volDetail = await project.artifacts.getRevision(
       volumeRef.id,
       volumeRef.revision,
       { signal },
@@ -980,7 +997,7 @@ export class CoreHostController {
     const landmark = clampLandmark(requestedLandmark, grid.dimensionsXYZ)
     const sliceZ = landmark[2]
 
-    const sliceRes = await this.project.volumes.readAxialSlice(
+    const sliceRes = await project.volumes.readAxialSlice(
       volumeRef.id,
       volumeRef.revision,
       sliceZ,
@@ -995,7 +1012,7 @@ export class CoreHostController {
     const masks: CoreSegmentSliceMask[] = []
 
     if (segmentationRef) {
-      segInspect = await this.project.segmentations.inspect(
+      segInspect = await project.segmentations.inspect(
         segmentationRef.id,
         segmentationRef.revision,
         { signal },
@@ -1004,7 +1021,7 @@ export class CoreHostController {
 
       const maskReads = await Promise.all(
         segInspect.segments.map((seg) =>
-          this.project!.segmentations.readMask(
+          project.segmentations.readMask(
             segmentationRef.id,
             segmentationRef.revision,
             {
@@ -1048,6 +1065,7 @@ export class CoreHostController {
 
     if (this.isStale(generation)) return
 
+    onBeforeCommit?.()
     this.currentSliceResult = sliceRes
     const { spacingMm, originLPS } = computeGridSpacingAndOrigin(grid)
     const sample = sliceRes.samplePoint(landmark[0], landmark[1])
@@ -1073,7 +1091,10 @@ export class CoreHostController {
     }
 
     this.setState({
+      ...commitPatch,
       status: "ready",
+      selectedVolumeRef: volumeRef,
+      selectedSegmentationRef: segmentationRef,
       volumeGrid: grid,
       volumeSpacingMm: spacingMm,
       volumeOriginLPS: originLPS,

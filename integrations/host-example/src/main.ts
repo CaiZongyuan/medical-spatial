@@ -71,11 +71,21 @@ const initialCoreConfig: Partial<CoreHostConnectionConfig> = {
   baseUrl: serverUrl || "http://127.0.0.1:44701",
   workspaceId: params.get("workspaceId") ?? "",
   projectId: params.get("projectId") ?? "",
-  sessionToken:
-    params.get("sessionToken") ?? params.get("token") ?? undefined,
+  sessionToken: params.get("sessionToken") ?? undefined,
+  token: params.get("token") ?? undefined,
   volumeRef: parseRefParam(params.get("volumeRef")),
   segmentationRef: parseRefParam(params.get("segRef")),
   landmarkVoxel: parseLandmarkParam(params.get("landmark")) ?? [124, 167, 87],
+}
+
+// Scrub sensitive credential query parameters from browser history/URL bar after reading on boot
+if (params.has("sessionToken") || params.has("token")) {
+  const cleanParams = new URLSearchParams(params)
+  cleanParams.delete("sessionToken")
+  cleanParams.delete("token")
+  const nextSearch = cleanParams.toString()
+  const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`
+  window.history.replaceState(null, "", cleanUrl)
 }
 
 let activeViewKind: "core" | "m0" = isCoreModeInitial ? "core" : "m0"

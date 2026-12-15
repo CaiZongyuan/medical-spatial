@@ -389,6 +389,25 @@ def test_seg_import_shuffled_sparse_overlap_empty_tail_and_local_decode(tmp_path
     assert roi_miss["nonEmptyVoxelCount"] == 0
     assert roi_miss["sliceDigestsSha256"][0]["fullSliceCanonicalDigestSha256"] == seg2["sliceDigestsSha256"][0]
 
+    # Regression (MS-15 Blocker 1): Non-intersecting XY sub-ROI on a non-empty Z slice with
+    # expected_full_slice_digests=None (the NIfTI segmentation.readMask path) MUST decode the
+    # intersecting Z chunk to return the true fullSliceCanonicalDigestSha256 (NOT empty-slice digest)
+    # while keeping ROI pixels all zero.
+    roi_non_intersect_xy = read_mask_checkpoint_roi(
+        checkpoint_manifest=seg1["checkpointIndex"],
+        checkpoint_payload_path=ckpt1_path,
+        roi_ijk=[0, 3, 0, 1, 9, 10],  # seg1 bbox is [3, 16, 1, 12, 0, 11] -> disjoint in XY, intersects in Z
+        encoding="u8-base64",
+        allowed_input_root=out_shuf,
+        expected_full_slice_digests=None,
+    )
+    assert roi_non_intersect_xy["decodedChunkIndices"] == [1]
+    assert roi_non_intersect_xy["nonEmptyVoxelCount"] == 0
+    assert (
+        roi_non_intersect_xy["sliceDigestsSha256"][0]["fullSliceCanonicalDigestSha256"]
+        == seg1["sliceDigestsSha256"][9]
+    )
+
     # Empty object read -> ZERO chunks decoded, all zeros, exact empty slice digest
     roi_empty = read_mask_checkpoint_roi(
         checkpoint_manifest=seg3["checkpointIndex"],

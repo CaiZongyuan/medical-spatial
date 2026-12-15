@@ -811,6 +811,28 @@ describe("MS-15 dual-client offline E2E, cache-wipe restart recovery & failure i
       expect(client2Before.niftiSliceDigests.Tumor_1).toBe(
         cliNiftiTumorSliceDigest,
       )
+
+      // Regression (MS-15 Blocker 1): Non-intersecting bbox2d on a non-empty Z slice MUST return
+      // identical fullSliceCanonicalDigestSha256 across NIfTI mask, DICOM SEG, and full-slice read!
+      // (Tumor_1 occupies x=[7,13), y=[5,10), z=[4,7), so bbox2d=[0,2,0,2] at z=5 is disjoint in XY.)
+      const dicomSubRoi = await client2Before.project.segmentations.readMask(
+        dicomSegRef.id,
+        dicomSegRef.revision,
+        { segmentNumber: 5, zSlice: lz, bbox2d: [0, 2, 0, 2] },
+      )
+      const niftiSubRoi = await client2Before.project.segmentations.readMask(
+        niftiSegRef.id,
+        niftiSegRef.revision,
+        { segmentId: "seg-5-tumor_1", zSlice: lz, bbox2d: [0, 2, 0, 2] },
+      )
+      expect(dicomSubRoi.nonEmptyVoxelCount).toBe(0)
+      expect(niftiSubRoi.nonEmptyVoxelCount).toBe(0)
+      expect(
+        niftiSubRoi.sliceDigestsSha256[0].fullSliceCanonicalDigestSha256,
+      ).toBe(dicomSubRoi.sliceDigestsSha256[0].fullSliceCanonicalDigestSha256)
+      expect(
+        niftiSubRoi.sliceDigestsSha256[0].fullSliceCanonicalDigestSha256,
+      ).toBe(cliDicomTumorSliceDigest)
       expect(client2Before.dicomSegInspect.approvedHead).toBeNull()
       expect(client2Before.niftiSegInspect.approvedHead).toBeNull()
       expect(client2Before.dicomSegInspect.segmentationLogicalDigestSha256).toBe(
