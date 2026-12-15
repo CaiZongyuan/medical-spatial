@@ -613,7 +613,20 @@ def import_binary_seg_for_ct(
             details={"numberOfFrames": declared_frames, "perFrameCount": frame_count},
         )
 
-    # Pre-allocation cap check for independent per-segment uint8 masks
+    # Pre-allocation cap checks for decoded SEG frames and independent per-segment uint8 masks
+    decoded_frames_bytes = frame_count * ny * nx
+    if decoded_frames_bytes > max_allocation_bytes:
+        raise DicomDecodeError(
+            "LIMIT_EXCEEDED",
+            f"Decoded SEG frames require {decoded_frames_bytes} bytes, exceeding cap of {max_allocation_bytes} bytes.",
+            details={
+                "reason": "SEG_FRAME_ALLOCATION_LIMIT_EXCEEDED",
+                "frameCount": frame_count,
+                "requiredBytes": decoded_frames_bytes,
+                "maxAllocationBytes": max_allocation_bytes,
+            },
+        )
+
     total_mask_bytes = nz * ny * nx * len(seg_meta_by_num)
     if total_mask_bytes > max_allocation_bytes:
         raise DicomDecodeError(

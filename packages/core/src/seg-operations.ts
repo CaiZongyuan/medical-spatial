@@ -353,14 +353,17 @@ export function registerBuiltinSegmentationOperations(
       const kind = (source as { kind?: unknown }).kind
 
       if (kind === "directory") {
-        const rawPath =
+        const trimmedPath =
           typeof (source as { path?: unknown }).path === "string"
-            ? (source as { path: string }).path
-            : typeof (source as { directoryPath?: unknown }).directoryPath ===
-                "string"
-              ? (source as { directoryPath: string }).directoryPath
-              : ""
-        if (rawPath.trim().length > 0) {
+            ? (source as { path: string }).path.trim()
+            : ""
+        const trimmedDirPath =
+          typeof (source as { directoryPath?: unknown }).directoryPath ===
+          "string"
+            ? (source as { directoryPath: string }).directoryPath.trim()
+            : ""
+        const rawPath = trimmedPath || trimmedDirPath
+        if (rawPath.length > 0) {
           assertDirectoryPathWithinAllowedRoots(rawPath, allowedImportRoots)
         }
       } else if (kind === "upload" || kind === "uploadSession") {

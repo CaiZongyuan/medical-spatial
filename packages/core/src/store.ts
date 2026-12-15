@@ -3575,6 +3575,9 @@ export class WorkspaceStore {
             now,
             activeJobId,
           )
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(activeJobId)
       } else {
         this.db
           .prepare(

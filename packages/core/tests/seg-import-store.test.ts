@@ -7,7 +7,8 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import {
   type AuthPrincipal,
   CtVolumePayloadSchema,
@@ -23,6 +24,8 @@ import {
   OperationRegistry,
   type StoreFaultHooks,
   WorkspaceStore,
+  assetDiskPath,
+  assetIdFromSha256,
   registerDefaultCoreOperations,
   resolveAuthorizedImportFilePath,
 } from "../src/index.js"
@@ -594,6 +597,35 @@ describe("MS-13 Core store: atomic SEG publish, approvedHead=null, source_edges,
       }),
     ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" })
 
+    // 4b. D03 Step 1 regression: whitespace-only source.path + unauthorized source.directoryPath
+    //     against an EXISTING idempotencyKey MUST fail immediately with PERMISSION_DENIED
+    //     (never bypassing assertAuthorized into IDEMPOTENCY_CONFLICT!) and zero path leaks.
+    try {
+      await registry.execute({
+        operationId: "segmentation.import",
+        principal,
+        workspaceId: "ws-ms13-core",
+        projectId: "proj-a",
+        idempotencyKey: "seg-retry-key-01",
+        input: {
+          volume: volumeRef,
+          source: {
+            kind: "directory",
+            path: "   ",
+            directoryPath: outsideFile,
+          },
+          name: "Bypass Attempt",
+        },
+      })
+      expect.unreachable("Should have rejected unauthorized directoryPath with PERMISSION_DENIED")
+    } catch (err) {
+      expect(err).toBeInstanceOf(CoreStoreError)
+      const coreErr = err as CoreStoreError
+      expect(coreErr.code).toBe("PERMISSION_DENIED")
+      expect(coreErr.details?.reason).toBe("IMPORT_PATH_NOT_AUTHORIZED")
+      expect(containsLocalFilesystemPath(coreErr.message)).toBe(false)
+    }
+
     // 5. Inspect before cache clear, wipe cache/derived, close & reopen store, re-inspect & readMask
     const inspectBefore = await registry.execute({
       operationId: "segmentation.inspect",
@@ -653,6 +685,89 @@ describe("MS-13 Core store: atomic SEG publish, approvedHead=null, source_edges,
     store = null
     } finally {
       store?.close()
+    }
+  })
+
+  it("clears stale job_asset_pins on in-place retry of an interrupted job so GC can reclaim unreferenced assets", () => {
+    const wsDir = makeTempDir("ms13-pin-retry-")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms13-pins",
+    })
+    try {
+      store.createProject({ projectId: "proj-pins", name: "Pin Retry Test" })
+
+      // Seed an unreferenced CAS asset A (no revision_assets binding)
+      const orphanBytes = Buffer.from("transient-pinned-asset-a")
+      const orphanSha = sha256Buf(orphanBytes)
+      const assetA = assetIdFromSha256(orphanSha)
+      const orphanDiskPath = assetDiskPath(store.paths.rootDir, orphanSha)
+      mkdirSync(dirname(orphanDiskPath), { recursive: true })
+      writeFileSync(orphanDiskPath, orphanBytes)
+
+      const rawDb = new DatabaseSync(store.paths.dbPath)
+      try {
+        rawDb
+          .prepare(
+            "INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at, verified_at) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            assetA,
+            orphanSha,
+            "application/octet-stream",
+            orphanBytes.byteLength,
+            "2026-12-15T12:00:00.000Z",
+            "2026-12-15T12:00:00.000Z",
+          )
+      } finally {
+        rawDb.close()
+      }
+
+      const inputHash = sha256Buf(Buffer.from("pin-retry-input"))
+
+      // 1. Enqueue job pinning assetA -> GC MUST protect assetA while job is active
+      const first = store.enqueueOperationJob({
+        projectId: "proj-pins",
+        actorId: "actor-ms13",
+        operationId: "segmentation.import",
+        operationVersion: "1.0.0",
+        idempotencyKey: "k-pin-retry-01",
+        inputHash,
+        pinnedAssetIds: [assetA],
+      })
+      expect(first.replayed).toBe(false)
+      const gcWhilePinned = store.gc()
+      expect(gcWhilePinned.protectedByActiveJobsCount).toBeGreaterThanOrEqual(1)
+      expect(gcWhilePinned.removedAssetSha256s).not.toContain(orphanSha)
+
+      // 2. Interrupt job with a retryable failure
+      store.failJob(
+        first.job.jobId,
+        { code: "LIMIT_EXCEEDED", message: "ENOSPC", retryable: true },
+        "actor-ms13",
+      )
+
+      // 3. Retry in-place with SAME idempotencyKey & inputHash, but pinnedAssetIds: []
+      const retried = store.enqueueOperationJob({
+        projectId: "proj-pins",
+        actorId: "actor-ms13",
+        operationId: "segmentation.import",
+        operationVersion: "1.0.0",
+        idempotencyKey: "k-pin-retry-01",
+        inputHash,
+        pinnedAssetIds: [],
+      })
+      expect(retried.replayed).toBe(false)
+      expect(retried.job.jobId).toBe(first.job.jobId)
+
+      // 4. Stale job_asset_pins row for assetA MUST be deleted, allowing GC to reclaim assetA!
+      const gcAfterRetry = store.gc()
+      expect(gcAfterRetry.protectedByActiveJobsCount).toBe(0)
+      expect(gcAfterRetry.orphanAssetsRemovedCount).toBe(1)
+      expect(gcAfterRetry.removedAssetSha256s).toEqual([orphanSha])
+      expect(store.verifyWorkspace().ok).toBe(true)
+    } finally {
+      store.close()
     }
   })
 })

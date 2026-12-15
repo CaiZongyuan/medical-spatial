@@ -532,6 +532,27 @@ def test_seg_import_negative_rejection_matrix(tmp_path: pathlib.Path) -> None:
         # Ensure zero checkpoint artifacts were staged on failure
         assert not out_dir.exists() or list(out_dir.iterdir()) == []
 
+    # Pre-allocation frame cap check before seg_ds.pixel_array decoding
+    valid_seg_path = _write_synthetic_seg(
+        tmp_path / "neg" / "frame_cap_valid.dcm",
+        target_ct=target_ct,
+        segments=segs,
+        frames=[good_frame],
+    )
+    cap_out_dir = tmp_path / "neg_out" / "frame_cap"
+    with pytest.raises(DicomDecodeError) as exc_cap:
+        import_binary_seg_for_ct(
+            valid_seg_path,
+            cap_out_dir,
+            target_ct=target_ct,
+            allowed_root=tmp_path,
+            max_allocation_bytes=100,  # smaller than 1 * 12 * 16 = 192 bytes
+        )
+    assert exc_cap.value.code == "LIMIT_EXCEEDED"
+    assert exc_cap.value.details is not None
+    assert exc_cap.value.details.get("reason") == "SEG_FRAME_ALLOCATION_LIMIT_EXCEEDED"
+    assert not cap_out_dir.exists() or list(cap_out_dir.iterdir()) == []
+
 
 def test_worker_protocol_seg_import_and_read_mask(tmp_path: pathlib.Path) -> None:
     """Verify stdio JSONL protocol wiring, progress events, stderr isolation, and path boundary."""
