@@ -1,0 +1,591 @@
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { createInterface } from "node:readline"
+import { fileURLToPath } from "node:url"
+import {
+  SCHEMA_VERSION,
+  WORKER_PROTOCOL_VERSION,
+  WorkerErrorResponseSchema,
+  WorkerProbeRequestSchema,
+  WorkerProbeResponseSchema,
+  type HealthData,
+  sanitizePublicMessage,
+} from "@medical-spatial/contracts"
+
+export type WorkerHealth = HealthData["worker"]
+
+export interface WorkerCommandSpec {
+  command: string
+  args: string[]
+  cwd?: string
+}
+
+export interface WorkerManagerOptions {
+  persistent?: boolean
+  commandSpec?: WorkerCommandSpec
+  envOverrides?: Record<string, string | undefined>
+  probeTimeoutMs?: number
+  logger?: (line: string) => void
+  onWorkerSpawn?: (pid: number) => void
+}
+
+interface PendingRequest {
+  resolve: (line: string) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+interface WorkerProcessHandle {
+  readonly child: ChildProcessWithoutNullStreams
+  readonly pid: number
+  readonly exited: Promise<void>
+  sendRequest(payload: Record<string, unknown>, timeoutMs: number): Promise<string>
+  terminate(): Promise<void>
+}
+
+function findRepoRoot(): string {
+  let current = dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (existsSync(resolve(current, "pnpm-workspace.yaml"))) {
+      return current
+    }
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return process.cwd()
+}
+
+export function resolveDefaultWorkerCommand(): WorkerCommandSpec {
+  const custom = process.env.MS_WORKER_COMMAND?.trim()
+  if (custom) {
+    if (custom.startsWith("[")) {
+      const parsed = JSON.parse(custom) as unknown
+      if (
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every((part) => typeof part === "string")
+      ) {
+        return { command: parsed[0], args: parsed.slice(1) }
+      }
+    }
+    const parts = custom.split(/\s+/).filter(Boolean)
+    return { command: parts[0], args: parts.slice(1) }
+  }
+
+  const repoRoot = findRepoRoot()
+  const engineDir = resolve(repoRoot, "engine", "spatial")
+  const winPython = resolve(engineDir, ".venv", "Scripts", "python.exe")
+  const posixPython = resolve(engineDir, ".venv", "bin", "python")
+
+  if (existsSync(winPython)) {
+    return {
+      command: winPython,
+      args: ["-m", "medical_spatial_engine.worker"],
+      cwd: engineDir,
+    }
+  }
+  if (existsSync(posixPython)) {
+    return {
+      command: posixPython,
+      args: ["-m", "medical_spatial_engine.worker"],
+      cwd: engineDir,
+    }
+  }
+
+  return {
+    command: "uv",
+    args: [
+      "run",
+      "--directory",
+      engineDir,
+      "--locked",
+      "--no-sync",
+      "python",
+      "-m",
+      "medical_spatial_engine.worker",
+    ],
+    cwd: repoRoot,
+  }
+}
+
+function degradedWorker(
+  code: NonNullable<WorkerHealth["degradedReason"]>["code"],
+  message: string,
+  protocolVersion: number | null = null,
+): WorkerHealth {
+  return {
+    status: "degraded",
+    protocolVersion,
+    expectedProtocolVersion: WORKER_PROTOCOL_VERSION,
+    degradedReason: {
+      code,
+      message: sanitizePublicMessage(
+        message,
+        "Spatial worker is degraded; check server logs for diagnostics.",
+      ),
+    },
+  }
+}
+
+function parseWorkerProbeLine(rawLine: string): WorkerHealth {
+  let decoded: unknown
+  try {
+    decoded = JSON.parse(rawLine)
+  } catch {
+    return degradedWorker(
+      "WORKER_INVALID_RESPONSE",
+      "Spatial worker returned malformed JSON.",
+    )
+  }
+
+  const parsedOk = WorkerProbeResponseSchema.safeParse(decoded)
+  if (parsedOk.success) {
+    const data = parsedOk.data
+    if (data.protocolVersion !== WORKER_PROTOCOL_VERSION) {
+      return degradedWorker(
+        "WORKER_PROTOCOL_MISMATCH",
+        `Spatial worker protocol version ${data.protocolVersion} is incompatible with Core protocol version ${WORKER_PROTOCOL_VERSION}.`,
+        data.protocolVersion,
+      )
+    }
+
+    return {
+      status: "ok",
+      protocolVersion: data.protocolVersion,
+      expectedProtocolVersion: WORKER_PROTOCOL_VERSION,
+      engineVersion: data.engineVersion,
+      pythonVersion: data.pythonVersion,
+      libraries: data.libraries,
+    }
+  }
+
+  const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+  if (parsedErr.success) {
+    return degradedWorker(
+      "WORKER_UNAVAILABLE",
+      sanitizePublicMessage(
+        parsedErr.data.error.message,
+        "Spatial worker reported an internal probe error.",
+      ),
+    )
+  }
+
+  return degradedWorker(
+    "WORKER_INVALID_RESPONSE",
+    "Spatial worker probe payload did not match expected schema.",
+  )
+}
+
+export class WorkerManager {
+  private readonly persistent: boolean
+  private readonly commandSpec?: WorkerCommandSpec
+  private readonly envOverrides: Record<string, string | undefined>
+  private readonly probeTimeoutMs: number
+  private readonly logger: (line: string) => void
+  private readonly onWorkerSpawn?: (pid: number) => void
+
+  private activeProcess: WorkerProcessHandle | null = null
+  private spawnPromise: Promise<WorkerProcessHandle> | null = null
+  private recoverPromise: Promise<WorkerHealth> | null = null
+  private closePromise: Promise<void> | null = null
+  private ephemeralProcesses = new Set<WorkerProcessHandle>()
+
+  private sequence = 0
+  private unexpectedExit = false
+  private closed = false
+
+  constructor(options: WorkerManagerOptions = {}) {
+    this.persistent = options.persistent ?? true
+    this.commandSpec = options.commandSpec
+    this.envOverrides = options.envOverrides ?? {}
+    this.probeTimeoutMs = options.probeTimeoutMs ?? 5000
+    this.logger =
+      options.logger ?? ((line: string) => process.stderr.write(`${line}\n`))
+    this.onWorkerSpawn = options.onWorkerSpawn
+  }
+
+  getWorkerPid(): number | null {
+    return this.activeProcess?.pid ?? null
+  }
+
+  private getEffectiveCommand(): WorkerCommandSpec {
+    return this.commandSpec ?? resolveDefaultWorkerCommand()
+  }
+
+  private buildEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    for (const [key, value] of Object.entries(this.envOverrides)) {
+      if (value === undefined) {
+        delete env[key]
+      } else {
+        env[key] = value
+      }
+    }
+    return env
+  }
+
+  private spawnWorkerProcess(
+    onUnexpectedExit?: (handle: WorkerProcessHandle, code: number | null, signal: NodeJS.Signals | null) => void,
+  ): Promise<WorkerProcessHandle> {
+    const spec = this.getEffectiveCommand()
+
+    return new Promise((resolveSpawn, rejectSpawn) => {
+      let settled = false
+      let intentionalClose = false
+      const pending = new Map<string, PendingRequest>()
+
+      const rejectAll = (reason: string) => {
+        for (const [id, entry] of pending.entries()) {
+          clearTimeout(entry.timer)
+          entry.reject(new Error(reason))
+          pending.delete(id)
+        }
+      }
+
+      const child = spawn(spec.command, spec.args, {
+        cwd: spec.cwd,
+        env: this.buildEnv(),
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      })
+
+      let resolveExited!: () => void
+      const exited = new Promise<void>((res) => {
+        resolveExited = res
+      })
+
+      const rl = createInterface({ input: child.stdout })
+      rl.on("line", (line) => {
+        const trimmed = line.trim()
+        if (!trimmed) return
+        let id: string | null = null
+        try {
+          const parsed = JSON.parse(trimmed) as { id?: unknown }
+          if (typeof parsed.id === "string") {
+            id = parsed.id
+          }
+        } catch {
+          // handled by caller
+        }
+        if (id && pending.has(id)) {
+          const req = pending.get(id)!
+          pending.delete(id)
+          clearTimeout(req.timer)
+          req.resolve(trimmed)
+        }
+      })
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8").trim()
+        if (text) {
+          this.logger(`[spatial-worker:stderr] ${text}`)
+        }
+      })
+
+      let terminatePromise: Promise<void> | null = null
+      let handle!: WorkerProcessHandle
+
+      child.once("error", (err) => {
+        rl.close()
+        rejectAll("Worker process error")
+        resolveExited()
+        if (!settled) {
+          settled = true
+          rejectSpawn(err)
+        }
+      })
+
+      child.once("spawn", () => {
+        const pid = child.pid!
+        handle = {
+          child,
+          pid,
+          exited,
+          sendRequest: (payload, timeoutMs) => {
+            const id = String(payload.id)
+            return new Promise((resolveReq, rejectReq) => {
+              const timer = setTimeout(() => {
+                pending.delete(id)
+                rejectReq(new Error("WORKER_TIMEOUT"))
+              }, timeoutMs)
+
+              pending.set(id, {
+                resolve: resolveReq,
+                reject: rejectReq,
+                timer,
+              })
+
+              try {
+                child.stdin.write(`${JSON.stringify(payload)}\n`)
+              } catch (err) {
+                clearTimeout(timer)
+                pending.delete(id)
+                rejectReq(err instanceof Error ? err : new Error("Write failed"))
+              }
+            })
+          },
+          terminate: () => {
+            if (terminatePromise) return terminatePromise
+            intentionalClose = true
+            rejectAll("Worker shutting down")
+            terminatePromise = (async () => {
+              if (child.exitCode !== null || child.signalCode !== null) {
+                await exited
+                return
+              }
+              const killTimer = setTimeout(() => {
+                try {
+                  child.kill("SIGKILL")
+                } catch {
+                  // ignore
+                }
+              }, 1500)
+              try {
+                const shutdownId = `shutdown-${++this.sequence}`
+                child.stdin.write(
+                  `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, id: shutdownId, type: "shutdown" })}\n`,
+                )
+                child.stdin.end()
+              } catch {
+                try {
+                  child.kill("SIGTERM")
+                } catch {
+                  // ignore
+                }
+              }
+              await exited
+              clearTimeout(killTimer)
+            })()
+            return terminatePromise
+          },
+        }
+
+        if (!settled) {
+          settled = true
+          this.onWorkerSpawn?.(pid)
+          this.logger(`[core-server] spatial worker started (pid=${pid})`)
+          resolveSpawn(handle)
+        }
+      })
+
+      child.once("exit", (code, signal) => {
+        rl.close()
+        rejectAll("Worker exited before responding")
+        if (!intentionalClose && handle) {
+          onUnexpectedExit?.(handle, code, signal)
+        }
+        resolveExited()
+      })
+    })
+  }
+
+  private async ensurePersistentProcess(): Promise<WorkerProcessHandle> {
+    if (this.activeProcess) {
+      return this.activeProcess
+    }
+    if (this.spawnPromise) {
+      return this.spawnPromise
+    }
+
+    const pendingSpawn = this.spawnWorkerProcess((handle, code, signal) => {
+      if (this.activeProcess === handle) {
+        this.activeProcess = null
+        if (!this.closed) {
+          this.unexpectedExit = true
+          this.logger(
+            `[core-server] spatial worker exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+          )
+        }
+      }
+    })
+      .then(async (handle) => {
+        if (this.closed) {
+          await handle.terminate()
+          throw new Error("WorkerManager closed during spawn")
+        }
+        this.activeProcess = handle
+        this.unexpectedExit = false
+        return handle
+      })
+      .finally(() => {
+        if (this.spawnPromise === pendingSpawn) {
+          this.spawnPromise = null
+        }
+      })
+
+    this.spawnPromise = pendingSpawn
+    return pendingSpawn
+  }
+
+  private async probeProcess(
+    proc: WorkerProcessHandle,
+    verifyImports: boolean,
+  ): Promise<WorkerHealth> {
+    const requestId = `probe-${++this.sequence}`
+    const request = WorkerProbeRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: requestId,
+      type: "probe",
+      verifyImports,
+    })
+
+    try {
+      const rawLine = await proc.sendRequest(request, this.probeTimeoutMs)
+      return parseWorkerProbeLine(rawLine)
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
+      if (isTimeout) {
+        return degradedWorker(
+          "WORKER_TIMEOUT",
+          "Spatial worker probe timed out before responding.",
+        )
+      }
+      return degradedWorker(
+        "WORKER_CRASHED",
+        "Spatial worker exited unexpectedly during health probe.",
+      )
+    }
+  }
+
+  private async probeOneShot(verifyImports: boolean): Promise<WorkerHealth> {
+    let proc: WorkerProcessHandle
+    try {
+      proc = await this.spawnWorkerProcess()
+    } catch {
+      return degradedWorker(
+        "WORKER_UNAVAILABLE",
+        "Spatial worker process could not be started. Verify the Python environment is synced.",
+      )
+    }
+
+    this.ephemeralProcesses.add(proc)
+    try {
+      if (this.closed) {
+        return degradedWorker(
+          "WORKER_UNAVAILABLE",
+          "Spatial worker manager is shutting down.",
+        )
+      }
+      return await this.probeProcess(proc, verifyImports)
+    } finally {
+      try {
+        await proc.terminate()
+      } finally {
+        this.ephemeralProcesses.delete(proc)
+      }
+    }
+  }
+
+  private async probePersistent(verifyImports: boolean): Promise<WorkerHealth> {
+    if (this.unexpectedExit && !this.activeProcess && !this.spawnPromise) {
+      return degradedWorker(
+        "WORKER_CRASHED",
+        "Spatial worker exited unexpectedly. Recover the worker to restore availability.",
+      )
+    }
+
+    let proc: WorkerProcessHandle
+    try {
+      proc = await this.ensurePersistentProcess()
+    } catch {
+      return degradedWorker(
+        "WORKER_UNAVAILABLE",
+        "Spatial worker process could not be started. Verify the Python environment is synced.",
+      )
+    }
+
+    return this.probeProcess(proc, verifyImports)
+  }
+
+  async probe(options?: { verifyImports?: boolean }): Promise<WorkerHealth> {
+    const verifyImports = options?.verifyImports ?? false
+    if (!this.persistent) {
+      return this.probeOneShot(verifyImports)
+    }
+    if (this.recoverPromise) {
+      return this.recoverPromise
+    }
+    return this.probePersistent(verifyImports)
+  }
+
+  async recover(): Promise<WorkerHealth> {
+    if (!this.persistent) {
+      return this.probeOneShot(false)
+    }
+    if (this.recoverPromise) {
+      return this.recoverPromise
+    }
+
+    const pendingRecover = (async () => {
+      if (this.spawnPromise) {
+        try {
+          await this.spawnPromise
+        } catch {
+          // ignore failed spawn before clean recovery
+        }
+      }
+
+      const existing = this.activeProcess
+      this.activeProcess = null
+      if (existing) {
+        await existing.terminate()
+      }
+
+      this.closed = false
+      this.unexpectedExit = false
+      return this.probePersistent(false)
+    })().finally(() => {
+      if (this.recoverPromise === pendingRecover) {
+        this.recoverPromise = null
+      }
+    })
+
+    this.recoverPromise = pendingRecover
+    return pendingRecover
+  }
+
+  async close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise
+    }
+
+    this.closed = true
+    const pendingClose = (async () => {
+      if (this.recoverPromise) {
+        try {
+          await this.recoverPromise
+        } catch {
+          // ignore
+        }
+      }
+      if (this.spawnPromise) {
+        try {
+          await this.spawnPromise
+        } catch {
+          // ignore
+        }
+      }
+
+      const targets: WorkerProcessHandle[] = []
+      if (this.activeProcess) {
+        targets.push(this.activeProcess)
+        this.activeProcess = null
+      }
+      for (const proc of this.ephemeralProcesses) {
+        targets.push(proc)
+      }
+      this.ephemeralProcesses.clear()
+
+      await Promise.all(targets.map((proc) => proc.terminate()))
+    })().finally(() => {
+      if (this.closePromise === pendingClose) {
+        this.closePromise = null
+      }
+    })
+
+    this.closePromise = pendingClose
+    return pendingClose
+  }
+}

@@ -9,11 +9,16 @@
 .env
 .env.*
 !.env.example
+.worktrees/
+.scratch/
 node_modules/
 dist/
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.tsbuildinfo
+coverage/
 .DS_Store
 Thumbs.db
 

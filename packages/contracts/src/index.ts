@@ -1,0 +1,201 @@
+import { z } from "zod"
+
+export const SCHEMA_VERSION = 1 as const
+export const WORKER_PROTOCOL_VERSION = 1 as const
+
+const WINDOWS_PATH_PATTERN = /(?:^|[\s"'`(])([A-Za-z]:\\[^\s"'`)]+)/
+const UNC_PATH_PATTERN = /\\\\[A-Za-z0-9._-]+\\[^\s"'`)]+/
+const POSIX_USER_PATH_PATTERN = /\/(?:Users|home|root|var|tmp|opt|etc|usr)\/[^\s"'`)]+/
+
+export function containsLocalFilesystemPath(text: string): boolean {
+  return (
+    WINDOWS_PATH_PATTERN.test(text) ||
+    UNC_PATH_PATTERN.test(text) ||
+    POSIX_USER_PATH_PATTERN.test(text)
+  )
+}
+
+export function sanitizePublicMessage(text: string, fallback: string): string {
+  const trimmed = text.trim()
+  if (!trimmed || containsLocalFilesystemPath(trimmed)) {
+    return fallback
+  }
+  return trimmed
+}
+
+export const ErrorCodeSchema = z.enum([
+  "INVALID_ARGUMENT",
+  "SPATIAL_MISMATCH",
+  "UNSUPPORTED_FORMAT",
+  "UNSUPPORTED_OPERATION",
+  "RESOURCE_NOT_FOUND",
+  "REVISION_CONFLICT",
+  "STALE_OBSERVATION",
+  "PERMISSION_DENIED",
+  "LIMIT_EXCEEDED",
+  "IDEMPOTENCY_CONFLICT",
+  "WORKER_FAILED",
+  "WORKER_UNAVAILABLE",
+  "WORKER_PROTOCOL_MISMATCH",
+  "CANCELLED",
+  "INTERNAL_ERROR",
+])
+
+export type ErrorCode = z.infer<typeof ErrorCodeSchema>
+
+export const ApiErrorSchema = z.object({
+  code: ErrorCodeSchema,
+  message: z.string().min(1),
+  details: z.record(z.string(), z.unknown()).optional(),
+  retryable: z.boolean(),
+  suggestions: z.array(z.string().min(1)).optional(),
+})
+
+export type ApiError = z.infer<typeof ApiErrorSchema>
+
+export const ApiErrorResponseSchema = z.object({
+  ok: z.literal(false),
+  error: ApiErrorSchema,
+  operationId: z.string().min(1).optional(),
+})
+
+export type ApiErrorResponse = z.infer<typeof ApiErrorResponseSchema>
+
+export const DegradedReasonCodeSchema = z.enum([
+  "WORKER_UNAVAILABLE",
+  "WORKER_CRASHED",
+  "WORKER_PROTOCOL_MISMATCH",
+  "WORKER_TIMEOUT",
+  "WORKER_INVALID_RESPONSE",
+  "SQLITE_UNAVAILABLE",
+])
+
+export type DegradedReasonCode = z.infer<typeof DegradedReasonCodeSchema>
+
+export const DegradedReasonSchema = z.object({
+  code: DegradedReasonCodeSchema,
+  message: z
+    .string()
+    .min(1)
+    .refine((value) => !containsLocalFilesystemPath(value), {
+      message: "Degraded reason message must not leak local filesystem paths.",
+    }),
+})
+
+export type DegradedReason = z.infer<typeof DegradedReasonSchema>
+
+export const WorkerProbeRequestSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  type: z.literal("probe"),
+  verifyImports: z.boolean().optional(),
+})
+
+export type WorkerProbeRequest = z.infer<typeof WorkerProbeRequestSchema>
+
+export const WorkerProbeResponseSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  ok: z.literal(true),
+  protocolVersion: z.number().int(),
+  engineVersion: z.string().min(1),
+  pythonVersion: z.string().min(1),
+  libraries: z.record(z.string(), z.string()),
+})
+
+export type WorkerProbeResponse = z.infer<typeof WorkerProbeResponseSchema>
+
+export const WorkerErrorResponseSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().nullable(),
+  ok: z.literal(false),
+  error: ApiErrorSchema,
+})
+
+export type WorkerErrorResponse = z.infer<typeof WorkerErrorResponseSchema>
+
+export const HealthStatusSchema = z.enum(["ok", "degraded"])
+export type HealthStatus = z.infer<typeof HealthStatusSchema>
+
+export const ServiceHealthSchema = z.object({
+  name: z.literal("medical-spatial-core"),
+  version: z.string().min(1),
+  runtime: z.literal("node"),
+  nodeVersion: z.string().min(1),
+})
+
+export const SqliteHealthSchema = z.object({
+  driver: z.literal("node:sqlite"),
+  status: HealthStatusSchema,
+  sqliteVersion: z.string().min(1).optional(),
+  journalMode: z.string().min(1).optional(),
+  foreignKeysEnabled: z.boolean().optional(),
+  degradedReason: DegradedReasonSchema.optional(),
+})
+
+export const WorkerHealthSchema = z.object({
+  status: HealthStatusSchema,
+  protocolVersion: z.number().int().nullable(),
+  expectedProtocolVersion: z.number().int(),
+  engineVersion: z.string().min(1).optional(),
+  pythonVersion: z.string().min(1).optional(),
+  libraries: z.record(z.string(), z.string()).optional(),
+  degradedReason: DegradedReasonSchema.optional(),
+})
+
+export const HealthDataSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  status: HealthStatusSchema,
+  service: ServiceHealthSchema,
+  sqlite: SqliteHealthSchema,
+  worker: WorkerHealthSchema,
+  checkedAt: z.iso.datetime(),
+})
+
+export type HealthData = z.infer<typeof HealthDataSchema>
+
+export const HealthResponseSchema = z.object({
+  ok: z.literal(true),
+  data: HealthDataSchema,
+  operationId: z.literal("system.health"),
+})
+
+export type HealthResponse = z.infer<typeof HealthResponseSchema>
+
+export interface ContractJsonSchemas {
+  schemaVersion: typeof SCHEMA_VERSION
+  schemas: {
+    HealthResponse: Record<string, unknown>
+    HealthData: Record<string, unknown>
+    WorkerProbeRequest: Record<string, unknown>
+    WorkerProbeResponse: Record<string, unknown>
+    ApiError: Record<string, unknown>
+    ApiErrorResponse: Record<string, unknown>
+  }
+}
+
+export function exportContractJsonSchemas(): ContractJsonSchemas {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    schemas: {
+      HealthResponse: z.toJSONSchema(HealthResponseSchema) as Record<
+        string,
+        unknown
+      >,
+      HealthData: z.toJSONSchema(HealthDataSchema) as Record<string, unknown>,
+      WorkerProbeRequest: z.toJSONSchema(WorkerProbeRequestSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerProbeResponse: z.toJSONSchema(WorkerProbeResponseSchema) as Record<
+        string,
+        unknown
+      >,
+      ApiError: z.toJSONSchema(ApiErrorSchema) as Record<string, unknown>,
+      ApiErrorResponse: z.toJSONSchema(ApiErrorResponseSchema) as Record<
+        string,
+        unknown
+      >,
+    },
+  }
+}
