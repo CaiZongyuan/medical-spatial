@@ -7,6 +7,7 @@ import json
 import math
 import pathlib
 import struct
+import warnings
 
 import numpy as np
 import pytest
@@ -483,6 +484,164 @@ def test_worker_protocol_nifti_operations(tmp_path: pathlib.Path) -> None:
     assert resp_dec["ok"] is True
     assert len(progress_events) >= 3
     assert resp_dec["result"]["regularGrid"]["dimensionsXYZ"] == [8, 6, 4]
+
+
+@pytest.mark.parametrize("bad_offset", [0.0, -16.0, 344.0, 352.5, float("nan")])
+def test_nifti1_invalid_vox_offset_rejected(
+    tmp_path: pathlib.Path,
+    bad_offset: float,
+) -> None:
+    arr = np.zeros((2, 4, 4), dtype=np.int16)
+    affine_ras = _make_oblique_ras_affine()
+    p = tmp_path / "bad_offset.nii"
+    write_nifti_file(p, arr, affine_ras, compress=False)
+    raw = bytearray(p.read_bytes())
+    struct.pack_into("<f", raw, 108, bad_offset)
+    p.write_bytes(bytes(raw))
+
+    with pytest.raises(NiftiIoError) as exc_info:
+        decode_nifti_volume(p, tmp_path / "out", allowed_input_root=tmp_path, allowed_output_root=tmp_path)
+    assert exc_info.value.code == "CORRUPT_ASSET"
+    assert exc_info.value.details["reason"] == "INVALID_VOX_OFFSET"
+
+
+def test_single_slice_3d_nifti_qform_sform_conflict_detected(tmp_path: pathlib.Path) -> None:
+    arr = np.zeros((1, 6, 8), dtype=np.int16)  # nz == 1 single-slice 3D volume
+    qform_ras = np.diag([1.0, 1.0, 2.0, 1.0])
+    sform_conflict = np.diag([1.0, 1.0, -50.0, 1.0])  # opposite sign & mismatched Z spacing
+
+    p_conflict = tmp_path / "single_slice_conflict.nii.gz"
+    write_nifti_file(
+        p_conflict,
+        arr,
+        qform_ras,
+        qform_code=1,
+        sform_code=1,
+        qform_ras=qform_ras,
+        sform_ras=sform_conflict,
+    )
+    with pytest.raises(NiftiIoError) as exc_info:
+        decode_nifti_volume(
+            p_conflict,
+            tmp_path / "out_conflict",
+            allowed_input_root=tmp_path,
+            allowed_output_root=tmp_path,
+        )
+    assert exc_info.value.code == "SPATIAL_MISMATCH"
+    assert exc_info.value.details["reason"] == "QFORM_SFORM_CONFLICT"
+    assert exc_info.value.details["maxCornerDeltaMm"] >= 52.0 - 1e-3
+
+    # Matching single-slice qform & sform still succeeds cleanly
+    p_ok = tmp_path / "single_slice_ok.nii.gz"
+    write_nifti_file(p_ok, arr, qform_ras, qform_code=1, sform_code=1)
+    res_ok = decode_nifti_volume(
+        p_ok,
+        tmp_path / "out_ok",
+        allowed_input_root=tmp_path,
+        allowed_output_root=tmp_path,
+    )
+    assert res_ok["regularGrid"]["dimensionsXYZ"] == [8, 6, 1]
+
+
+def test_infinite_scl_slope_and_scaling_overflow_rejected(tmp_path: pathlib.Path) -> None:
+    arr = np.ones((2, 4, 4), dtype=np.int16)
+    affine_ras = _make_oblique_ras_affine()
+
+    # +inf and -inf scl_slope must be rejected with INVALID_ARGUMENT (NON_FINITE_SCL_SLOPE)
+    for idx, inf_slope in enumerate([float("inf"), float("-inf")]):
+        p_inf = tmp_path / f"inf_slope_{idx}.nii"
+        write_nifti_file(p_inf, arr, affine_ras, scl_slope=inf_slope, scl_inter=0.0, compress=False)
+        with pytest.raises(NiftiIoError) as exc_inf:
+            decode_nifti_volume(
+                p_inf,
+                tmp_path / f"out_inf_{idx}",
+                allowed_input_root=tmp_path,
+                allowed_output_root=tmp_path,
+            )
+        assert exc_inf.value.code == "INVALID_ARGUMENT"
+        assert exc_inf.value.details["reason"] == "NON_FINITE_SCL_SLOPE"
+
+    # NaN scl_slope disables scaling per NIfTI spec (slope=1, inter=0)
+    p_nan_slope = tmp_path / "nan_slope.nii"
+    write_nifti_file(p_nan_slope, arr, affine_ras, scl_slope=float("nan"), scl_inter=123.0, compress=False)
+    res_nan = decode_nifti_volume(
+        p_nan_slope,
+        tmp_path / "out_nan_slope",
+        allowed_input_root=tmp_path,
+        allowed_output_root=tmp_path,
+    )
+    assert res_nan["calibration"]["scalingApplied"] is False
+    assert res_nan["calibration"]["sclSlope"] == 1.0
+    assert res_nan["calibration"]["sclIntercept"] == 0.0
+
+    # Volume intensity scaling overflow (NIfTI-2 float64 slope=1e308 * raw=10.0 -> inf)
+    vol_big = np.full((2, 4, 4), 10.0, dtype=np.float32)
+    p_vol_ovf = tmp_path / "vol_ovf.nii"
+    write_nifti_file(
+        p_vol_ovf,
+        vol_big,
+        affine_ras,
+        nifti_version=2,
+        scl_slope=1e308,
+        scl_inter=0.0,
+        compress=False,
+    )
+    with pytest.raises(NiftiIoError) as exc_vovf:
+        decode_nifti_volume(
+            p_vol_ovf,
+            tmp_path / "out_vovf",
+            allowed_input_root=tmp_path,
+            allowed_output_root=tmp_path,
+        )
+    assert exc_vovf.value.code == "INVALID_ARGUMENT"
+    assert exc_vovf.value.details["reason"] == "INTENSITY_SCALING_OVERFLOW"
+
+    # Reference grid for mask overflow tests
+    p_ref = tmp_path / "ref.nii.gz"
+    write_nifti_file(p_ref, arr, affine_ras)
+    ref_dec = decode_nifti_volume(p_ref, tmp_path / "out_ref", allowed_input_root=tmp_path, allowed_output_root=tmp_path)
+
+    # Mask scaling overflow (1e308 * 2 -> inf) with zero RuntimeWarnings
+    p_mask_ovf = tmp_path / "mask_ovf.nii"
+    mask_two = np.full((2, 4, 4), 2, dtype=np.int16)
+    write_nifti_file(
+        p_mask_ovf,
+        mask_two,
+        affine_ras,
+        nifti_version=2,
+        scl_slope=1e308,
+        scl_inter=0.0,
+        compress=False,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(NiftiIoError) as exc_movf:
+            decode_nifti_mask_set(
+                reference_grid=ref_dec["regularGrid"],
+                segments=[{"segmentId": "ovf", "label": "Overflow", "filePath": str(p_mask_ovf)}],
+                output_dir=tmp_path / "out_movf",
+                allowed_input_root=tmp_path,
+                allowed_output_root=tmp_path,
+            )
+    assert exc_movf.value.code == "INVALID_ARGUMENT"
+    assert exc_movf.value.details["reason"] == "MASK_SCALING_OVERFLOW"
+
+    # Mask float64 out-of-int64-range (1e30) rejected cleanly with zero RuntimeWarnings
+    p_mask_huge = tmp_path / "mask_huge.nii"
+    mask_huge = np.full((2, 4, 4), 1e30, dtype=np.float64)
+    write_nifti_file(p_mask_huge, mask_huge, affine_ras, nifti_version=2, compress=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(NiftiIoError) as exc_huge:
+            decode_nifti_mask_set(
+                reference_grid=ref_dec["regularGrid"],
+                segments=[{"segmentId": "huge", "label": "Huge", "filePath": str(p_mask_huge)}],
+                output_dir=tmp_path / "out_huge",
+                allowed_input_root=tmp_path,
+                allowed_output_root=tmp_path,
+            )
+    assert exc_huge.value.code == "INVALID_ARGUMENT"
+    assert exc_huge.value.details["reason"] == "MASK_VALUE_OUT_OF_INT64_RANGE"
 
 
 def test_real_crlm_ct_1005_traceable_nifti_roundtrip_and_variants(

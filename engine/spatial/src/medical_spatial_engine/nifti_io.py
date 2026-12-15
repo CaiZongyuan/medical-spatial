@@ -262,6 +262,45 @@ def _read_nifti_file_bytes(
         )
 
     try:
+        file_size = file_path.stat().st_size
+    except OSError as exc:
+        raise NiftiIoError(
+            "CORRUPT_ASSET",
+            f"Unable to stat NIfTI file ({type(exc).__name__}).",
+            details={"fileName": _safe_file_name(file_path)},
+        ) from exc
+
+    if file_size == 0:
+        raise NiftiIoError(
+            "CORRUPT_ASSET",
+            "NIfTI file is empty (0 bytes).",
+            details={"fileName": _safe_file_name(file_path), "reason": "EMPTY_FILE"},
+        )
+
+    try:
+        with file_path.open("rb") as fh:
+            magic2 = fh.read(2)
+    except OSError as exc:
+        raise NiftiIoError(
+            "CORRUPT_ASSET",
+            f"Unable to read NIfTI file ({type(exc).__name__}).",
+            details={"fileName": _safe_file_name(file_path)},
+        ) from exc
+
+    is_gzip = len(magic2) == 2 and magic2[0] == 0x1F and magic2[1] == 0x8B
+    if not is_gzip and file_size > max_decompressed_bytes:
+        raise NiftiIoError(
+            "LIMIT_EXCEEDED",
+            f"NIfTI file ({file_size} bytes) exceeds safety limit ({max_decompressed_bytes} bytes).",
+            details={
+                "fileName": _safe_file_name(file_path),
+                "byteLength": file_size,
+                "maxDecompressedBytes": max_decompressed_bytes,
+                "reason": "FILE_LIMIT_EXCEEDED",
+            },
+        )
+
+    try:
         raw_file_bytes = file_path.read_bytes()
     except OSError as exc:
         raise NiftiIoError(
@@ -442,10 +481,15 @@ def _max_corner_delta_mm(
     dims_xyz: tuple[int, int, int],
 ) -> tuple[float, float]:
     nx, ny, nz = dims_xyz
+    # Use max(1, n - 1) so single-slice axes (dim == 1) still probe a 1-voxel basis step
+    # and cannot mask opposite-sign or mismatched-spacing columns at index 0.
+    max_cx = max(1, nx - 1)
+    max_cy = max(1, ny - 1)
+    max_cz = max(1, nz - 1)
     max_corner = 0.0
-    for cx in (0, nx - 1):
-        for cy in (0, ny - 1):
-            for cz in (0, nz - 1):
+    for cx in (0, max_cx):
+        for cy in (0, max_cy):
+            for cz in (0, max_cz):
                 pa = apply_affine_4x4(mat_a, [float(cx), float(cy), float(cz)])
                 pb = apply_affine_4x4(mat_b, [float(cx), float(cy), float(cz)])
                 max_corner = max(max_corner, euclidean_distance_3d(pa, pb))
@@ -554,10 +598,22 @@ def _parse_raw_nifti_header(
         srow_x = struct.unpack_from(f"{endian}4f", decompressed, 280)
         srow_y = struct.unpack_from(f"{endian}4f", decompressed, 296)
         srow_z = struct.unpack_from(f"{endian}4f", decompressed, 312)
-        if not math.isfinite(vox_offset_f) or vox_offset_f < 348 or int(vox_offset_f) != vox_offset_f:
-            vox_offset = max(348, int(vox_offset_f)) if math.isfinite(vox_offset_f) else -1
-        else:
-            vox_offset = int(vox_offset_f)
+        if (
+            not math.isfinite(vox_offset_f)
+            or vox_offset_f < 348.0
+            or int(vox_offset_f) != vox_offset_f
+        ):
+            raise NiftiIoError(
+                "CORRUPT_ASSET",
+                f"Invalid NIfTI-1 vox_offset ({vox_offset_f}); must be a finite integer >= 348.",
+                details={
+                    "fileName": source_file_name,
+                    "voxOffset": vox_offset_f if math.isfinite(vox_offset_f) else None,
+                    "minVoxOffset": 348,
+                    "reason": "INVALID_VOX_OFFSET",
+                },
+            )
+        vox_offset = int(vox_offset_f)
         min_vox_offset = 348
     else:
         if len(decompressed) < 540:
@@ -766,10 +822,17 @@ def parse_and_validate_nifti_header(
             },
         )
 
-    # Intensity scaling (NIfTI spec: scl_slope == 0 or NaN disables scaling -> slope=1, inter=0)
+    # Intensity scaling (NIfTI spec: scl_slope == 0 or NaN disables scaling -> slope=1, inter=0;
+    # ±Inf is always invalid and rejected explicitly).
     raw_slope = raw_hdr["headerSclSlope"]
     raw_inter = raw_hdr["headerSclIntercept"]
-    if not math.isfinite(raw_slope) or raw_slope == 0.0:
+    if math.isinf(raw_slope):
+        raise NiftiIoError(
+            "INVALID_ARGUMENT",
+            "NIfTI header has infinite scl_slope.",
+            details={"fileName": source_file_name, "reason": "NON_FINITE_SCL_SLOPE"},
+        )
+    if math.isnan(raw_slope) or raw_slope == 0.0:
         eff_slope = 1.0
         eff_inter = 0.0
         scaling_applied = False
@@ -872,13 +935,17 @@ def parse_and_validate_nifti_header(
             qform_lps, sform_lps, dims_xyz
         )
         transform_max_delta_mm = _norm_zero(max_corner_delta_mm)
-        if max_corner_delta_mm > QFORM_SFORM_CORNER_TOLERANCE_MM:
+        if (
+            max_corner_delta_mm > QFORM_SFORM_CORNER_TOLERANCE_MM
+            or max_entry_delta > GRID_MATRIX_ENTRY_TOLERANCE
+        ):
             raise NiftiIoError(
                 "SPATIAL_MISMATCH",
                 (
                     f"Conflicting NIfTI qform (code={qform_code}) and sform (code={sform_code}) transforms: "
-                    f"max volume corner discrepancy is {max_corner_delta_mm:.6f} mm "
-                    f"(tolerance {QFORM_SFORM_CORNER_TOLERANCE_MM} mm). "
+                    f"max corner/basis discrepancy is {max_corner_delta_mm:.6f} mm, "
+                    f"max matrix entry delta is {max_entry_delta:.6f} "
+                    f"(tolerances {QFORM_SFORM_CORNER_TOLERANCE_MM} mm / {GRID_MATRIX_ENTRY_TOLERANCE}). "
                     "Medical Spatial refuses to silently overwrite conflicting spatial headers."
                 ),
                 details={
@@ -888,6 +955,7 @@ def parse_and_validate_nifti_header(
                     "maxCornerDeltaMm": _round_val(max_corner_delta_mm, 6),
                     "maxMatrixEntryDelta": _round_val(max_entry_delta, 6),
                     "toleranceMm": QFORM_SFORM_CORNER_TOLERANCE_MM,
+                    "toleranceMatrixEntry": GRID_MATRIX_ENTRY_TOLERANCE,
                     "qformLps": _mat_to_list(qform_lps),
                     "sformLps": _mat_to_list(sform_lps),
                     "reason": "QFORM_SFORM_CONFLICT",
@@ -1145,8 +1213,20 @@ def _extract_binary_mask_zyx(
     slope = float(calibration["sclSlope"])
     inter = float(calibration["sclIntercept"])
 
+    int64_cast_limit = 9_000_000_000_000_000_000.0  # strictly within int64 [-9.22e18, 9.22e18]
+
     if scaling_applied:
-        scaled = arr_zyx.astype(np.float64) * slope + inter
+        with np.errstate(over="ignore", invalid="ignore"):
+            scaled = arr_zyx.astype(np.float64) * slope + inter
+        if not bool(np.all(np.isfinite(scaled))):
+            raise NiftiIoError(
+                "INVALID_ARGUMENT",
+                f"Applying NIfTI intensity scaling to mask '{source_file_name}' overflowed finite floating-point range.",
+                details={
+                    "fileName": source_file_name,
+                    "reason": "MASK_SCALING_OVERFLOW",
+                },
+            )
         rounded = np.rint(scaled)
         if float(np.max(np.abs(scaled - rounded))) > 1e-5:
             raise NiftiIoError(
@@ -1155,6 +1235,15 @@ def _extract_binary_mask_zyx(
                 details={
                     "fileName": source_file_name,
                     "reason": "NON_INTEGER_MASK_VALUES",
+                },
+            )
+        if float(rounded.min()) < -int64_cast_limit or float(rounded.max()) > int64_cast_limit:
+            raise NiftiIoError(
+                "INVALID_ARGUMENT",
+                f"NIfTI mask '{source_file_name}' scaled values exceed valid integer label range.",
+                details={
+                    "fileName": source_file_name,
+                    "reason": "MASK_VALUE_OUT_OF_INT64_RANGE",
                 },
             )
         int_arr = rounded.astype(np.int64)
@@ -1167,6 +1256,15 @@ def _extract_binary_mask_zyx(
                 details={
                     "fileName": source_file_name,
                     "reason": "NON_INTEGER_MASK_VALUES",
+                },
+            )
+        if float(rounded.min()) < -int64_cast_limit or float(rounded.max()) > int64_cast_limit:
+            raise NiftiIoError(
+                "INVALID_ARGUMENT",
+                f"NIfTI mask '{source_file_name}' float values exceed valid integer label range.",
+                details={
+                    "fileName": source_file_name,
+                    "reason": "MASK_VALUE_OUT_OF_INT64_RANGE",
                 },
             )
         int_arr = rounded.astype(np.int64)
@@ -1404,6 +1502,17 @@ def decode_nifti_volume(
     eff_inter = float(calibration["sclIntercept"])
     v0 = raw_min * eff_slope + eff_inter
     v1 = raw_max * eff_slope + eff_inter
+    if not (math.isfinite(v0) and math.isfinite(v1)):
+        raise NiftiIoError(
+            "INVALID_ARGUMENT",
+            "Applying NIfTI scl_slope/scl_inter intensity scaling overflowed finite floating-point range.",
+            details={
+                "fileName": source_file_name,
+                "sclSlope": eff_slope,
+                "sclIntercept": eff_inter,
+                "reason": "INTENSITY_SCALING_OVERFLOW",
+            },
+        )
     scaled_min = _norm_zero(min(v0, v1))
     scaled_max = _norm_zero(max(v0, v1))
 

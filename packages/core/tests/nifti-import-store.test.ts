@@ -525,6 +525,23 @@ describe("MS-14 Core NIfTI path containment, upload single-file staging, and ato
     expect(segArt.approvedRevision).toBeNull()
 
     expect(store.verifyWorkspace().ok).toBe(true)
+
+    // Directory auto-discovery ignores subdirectories named "*.nii" and picks the real NIfTI file
+    const autoDir = join(importDir, "auto-subdir-test")
+    mkdirSync(join(autoDir, "decoy.nii"), { recursive: true })
+    writeFileSync(join(autoDir, "vol.nii.gz"), rawVolBytes)
+    const inspAuto = await registry.execute({
+      operationId: "nifti.inspectHeader",
+      principal: TEST_PRINCIPAL,
+      workspaceId: "ws-nifti-core",
+      projectId: "proj-main",
+      input: { source: { kind: "directory", path: autoDir } },
+    })
+    expect(inspAuto.kind).toBe("sync")
+    if (inspAuto.kind === "sync") {
+      expect((inspAuto.response.data as { valid: boolean }).valid).toBe(true)
+    }
+
     store.close()
   })
 })

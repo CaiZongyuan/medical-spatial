@@ -249,9 +249,14 @@ function resolveSingleNiftiFileFromSource(params: {
     return { niftiPath: canonicalFile, allowedInputRoot: resolved.matchedRoot }
   }
 
-  const entries = readdirSync(resolved.canonicalPath).filter((name) =>
-    isNiftiFileName(name),
-  )
+  const entries = readdirSync(resolved.canonicalPath).filter((name) => {
+    if (!isNiftiFileName(name)) return false
+    try {
+      return statSync(resolve(resolved.canonicalPath, name)).isFile()
+    } catch {
+      return false
+    }
+  })
   if (entries.length === 0) {
     throw new CoreStoreError(
       "RESOURCE_NOT_FOUND",
@@ -346,7 +351,7 @@ function resolveMaskSegmentFiles(params: {
 }): {
   allowedInputRoot: string
   workerSegments: WorkerNiftiMaskSegmentSpec[]
-  rawFilePathByName: Map<string, string>
+  rawFilePathBySegmentId: Map<string, string>
 } {
   const {
     source,
@@ -421,7 +426,7 @@ function resolveMaskSegmentFiles(params: {
   }
 
   const workerSegments: WorkerNiftiMaskSegmentSpec[] = []
-  const rawFilePathByName = new Map<string, string>()
+  const rawFilePathBySegmentId = new Map<string, string>()
 
   for (let idx = 0; idx < segments.length; idx += 1) {
     const seg = segments[idx]
@@ -467,8 +472,7 @@ function resolveMaskSegmentFiles(params: {
       )
     }
 
-    const baseFileName = resolvedFile.split(/[\\/]/).pop() ?? "mask.nii.gz"
-    rawFilePathByName.set(baseFileName, resolvedFile)
+    rawFilePathBySegmentId.set(seg.segmentId, resolvedFile)
 
     workerSegments.push({
       segmentId: seg.segmentId,
@@ -485,7 +489,7 @@ function resolveMaskSegmentFiles(params: {
     })
   }
 
-  return { allowedInputRoot, workerSegments, rawFilePathByName }
+  return { allowedInputRoot, workerSegments, rawFilePathBySegmentId }
 }
 
 export function registerBuiltinNiftiImportOperations(
@@ -869,7 +873,7 @@ export function registerBuiltinNiftiImportOperations(
         if (!rawKey) {
           rawKey = `raw-nifti-mask-${seg.segmentNumber}`
           rawKeyBySha.set(seg.rawFileSha256, rawKey)
-          const rawPath = resolvedMasks.rawFilePathByName.get(seg.sourceFileName)
+          const rawPath = resolvedMasks.rawFilePathBySegmentId.get(seg.segmentId)
           if (!rawPath) {
             throw new CoreStoreError(
               "INTERNAL_ERROR",
