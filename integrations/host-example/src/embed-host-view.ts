@@ -778,7 +778,6 @@ export function mountEmbedHostView(
       disconnectMode: disconnected,
       readOnly,
       permissions: cfg.permissions,
-      ignoreAbortOnDelay: true,
     })
 
     const ed = await ensureEditorMounted(adapterCtrl, {

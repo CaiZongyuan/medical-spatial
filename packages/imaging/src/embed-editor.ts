@@ -1705,13 +1705,15 @@ export class EmbedAnnotationEditor {
 
     if (ev.type === "commitSucceeded" && ev.receipt) {
       const receipt = ev.receipt
-      const list = this.unconfirmedPreviewsByDraft.get(ev.draftId)
-      if (list && ev.commandId) {
-        const nextList = list.filter((p) => p.commandId !== ev.commandId)
+      const removePreviewForCommand = (draftId: string, cmdId?: string) => {
+        if (!cmdId) return
+        const list = this.unconfirmedPreviewsByDraft.get(draftId)
+        if (!list) return
+        const nextList = list.filter((p) => p.commandId !== cmdId)
         if (nextList.length === 0) {
-          this.unconfirmedPreviewsByDraft.delete(ev.draftId)
+          this.unconfirmedPreviewsByDraft.delete(draftId)
         } else {
-          this.unconfirmedPreviewsByDraft.set(ev.draftId, nextList)
+          this.unconfirmedPreviewsByDraft.set(draftId, nextList)
         }
       }
 
@@ -1729,6 +1731,7 @@ export class EmbedAnnotationEditor {
         (ev.studySessionId === null || ev.studySessionId === this.studySessionId)
 
       if (!isActiveDraft) {
+        removePreviewForCommand(ev.draftId, ev.commandId)
         // Strict study-switch isolation: late receipt updates ONLY the original draft record!
         if (rec) {
           rec.isolatedUpdatesCount += 1
@@ -1763,7 +1766,8 @@ export class EmbedAnnotationEditor {
         return
       }
 
-      // Active draft: update head, segment voxel count, and reconcile mask with authoritative Core slice!
+      // Active draft: update head, segment voxel count, and keep preview painted until
+      // authoritative Core mask slice finishes loading (zero 1-frame flicker).
       this.activeDraftHead = { ...receipt.head }
       this.segmentationRef = { ...receipt.head }
       const seg = this.segments.find((s) => s.segmentId === receipt.segmentId)
@@ -1790,6 +1794,7 @@ export class EmbedAnnotationEditor {
       const reconcileGen = this.studyGeneration
       const reconcileDraftId = ev.draftId
       const reconcileSlice = this.sliceIndex
+      const reconcileCmdId = ev.commandId
       const laneAdapter =
         this.draftAdaptersById.get(reconcileDraftId) ?? this.adapter
       void laneAdapter
@@ -1800,6 +1805,7 @@ export class EmbedAnnotationEditor {
           { signal: this.activeReadAbort?.signal ?? this.lifecycleAbort.signal },
         )
         .then((officialSlice) => {
+          removePreviewForCommand(reconcileDraftId, reconcileCmdId)
           if (
             this.disposed ||
             reconcileGen !== this.studyGeneration ||
@@ -1825,6 +1831,7 @@ export class EmbedAnnotationEditor {
           this.emitState()
         })
         .catch(() => {
+          removePreviewForCommand(reconcileDraftId, reconcileCmdId)
           if (
             !this.disposed &&
             reconcileGen === this.studyGeneration &&
@@ -1834,7 +1841,6 @@ export class EmbedAnnotationEditor {
             this.emitState()
           }
         })
-      this.renderOverlayOnly()
       this.emitState()
       return
     }

@@ -1108,4 +1108,155 @@ describe("MS-23 EmbedAnnotationEditor & StrokeCommitQueue", () => {
     expect(container.children.length).toBe(0)
     container.remove()
   })
+
+  it("preserves strictly-1-in-flight serial invariant when discardPending() is called mid-in-flight and followed synchronously by a new stroke (Blocker 1 regression)", async () => {
+    const container = document.createElement("div")
+    const backend = createMockBackend()
+    let activeCount = 0
+    let maxConcurrent = 0
+    const dispatchedIds: string[] = []
+    const gates = new Map<
+      string,
+      {
+        readonly deferred: Deferred<EmbedApplyStrokeReceipt>
+        readonly run: () => EmbedApplyStrokeReceipt
+      }
+    >()
+
+    backend.setApplyHandler(async (req, signal, defaultApply) => {
+      activeCount += 1
+      maxConcurrent = Math.max(maxConcurrent, activeCount)
+      dispatchedIds.push(req.commandId)
+
+      const deferred = createDeferred<EmbedApplyStrokeReceipt>()
+      gates.set(req.commandId, { deferred, run: defaultApply })
+      signal?.addEventListener(
+        "abort",
+        () => {
+          const err = new Error("Aborted on discard")
+          err.name = "AbortError"
+          deferred.reject(err)
+        },
+        { once: true },
+      )
+
+      try {
+        return await deferred.promise
+      } finally {
+        activeCount -= 1
+      }
+    })
+
+    const editor = mountEmbedAnnotationEditor({
+      container,
+      adapter: backend.adapter,
+      initialRadiusMm: 1.5,
+    })
+    await editor.openStudy({
+      volume: backend.volumeRef,
+      segmentation: backend.baseSegRef,
+      autoCreateDraft: true,
+      sliceIndex: 3,
+    })
+
+    // Start cmd-first and let it enter in-flight state
+    editor.performStroke([[10, 10]], { commandId: "cmd-first" })
+    await flushMicrotasks()
+    expect(dispatchedIds).toEqual(["cmd-first"])
+
+    // Synchronously discardPending() mid-in-flight and immediately enqueue cmd-second + cmd-third!
+    expect(editor.discardPending()).toBe(1)
+    const second = editor.performStroke([[14, 14]], { commandId: "cmd-second" })
+    const third = editor.performStroke([[18, 18]], { commandId: "cmd-third" })
+    expect(second?.accepted).toBe(true)
+    expect(third?.accepted).toBe(true)
+
+    await flushMicrotasks()
+
+    // cmd-second MUST have been dispatched strictly ONCE and never concurrently with cmd-third
+    expect(dispatchedIds.filter((id) => id === "cmd-second").length).toBe(1)
+    expect(dispatchedIds.filter((id) => id === "cmd-third").length).toBe(0)
+    expect(maxConcurrent).toBe(1)
+
+    // Complete cmd-second -> cmd-third chains cleanly with expectedHead @2
+    const gate2 = gates.get("cmd-second")!
+    gate2.deferred.resolve(gate2.run())
+    await flushMicrotasks()
+
+    expect(dispatchedIds.filter((id) => id === "cmd-third").length).toBe(1)
+    expect(maxConcurrent).toBe(1)
+    const req3 = backend.applyCalls.find((c) => c.commandId === "cmd-third")!
+    expect(req3.expectedHead.revision).toBe(2)
+
+    const gate3 = gates.get("cmd-third")!
+    gate3.deferred.resolve(gate3.run())
+    await editor.waitForPendingCommits()
+    await flushMicrotasks()
+
+    expect(editor.getEditorState().draftHead?.revision).toBe(3)
+    expect(editor.getEditorState().status).toBe("saved")
+    editor.dispose()
+  })
+
+  it("enforces commitTimeoutMs even when adapter completely ignores AbortSignal, with 0 unhandled rejections and successful same-key retry (Blocker 2 regression)", async () => {
+    const container = document.createElement("div")
+    const backend = createMockBackend()
+    const orphanedDeferred = createDeferred<EmbedApplyStrokeReceipt>()
+    let firstAttempt = true
+
+    backend.setApplyHandler(async (_req, _ignoredSignal, defaultApply) => {
+      if (firstAttempt) {
+        firstAttempt = false
+        // Deliberately ignore AbortSignal completely!
+        return orphanedDeferred.promise
+      }
+      return defaultApply()
+    })
+
+    const editor = mountEmbedAnnotationEditor({
+      container,
+      adapter: backend.adapter,
+      commitTimeoutMs: 30,
+      initialRadiusMm: 2,
+    })
+    await editor.openStudy({
+      volume: backend.volumeRef,
+      segmentation: backend.baseSegRef,
+      autoCreateDraft: true,
+      sliceIndex: 3,
+    })
+
+    const enq = editor.performStroke([[16, 16]], {
+      commandId: "cmd-ignore-abort",
+    })
+    expect(enq?.accepted).toBe(true)
+
+    // Wait beyond 30ms timeout: MUST transition to COMMIT_TIMEOUT / offline-paused even though signal was ignored!
+    await new Promise((r) => setTimeout(r, 80))
+
+    const timedOutState = editor.getEditorState()
+    expect(timedOutState.status).toBe("error")
+    expect(timedOutState.detailedStatus).toBe("offline-paused")
+    expect(timedOutState.lastError?.code).toBe("COMMIT_TIMEOUT")
+    expect(timedOutState.lastError?.kind).toBe("timeout")
+    expect(timedOutState.previewPixelCount).toBeGreaterThan(0)
+
+    // Even if the orphaned promise rejects late, zero unhandled rejections occur and state stays intact
+    orphanedDeferred.reject(new Error("late orphaned failure"))
+    await flushMicrotasks()
+    expect(editor.getEditorState().detailedStatus).toBe("offline-paused")
+
+    // Exact same-key retry succeeds cleanly
+    expect(editor.retryPending()).toBe(true)
+    await editor.waitForPendingCommits()
+    await flushMicrotasks()
+
+    expect(backend.applyCalls.length).toBe(2)
+    expect(backend.applyCalls[1].idempotencyKey).toBe(
+      backend.applyCalls[0].idempotencyKey,
+    )
+    expect(editor.getEditorState().status).toBe("saved")
+    expect(editor.getEditorState().draftHead?.revision).toBe(2)
+    editor.dispose()
+  })
 })

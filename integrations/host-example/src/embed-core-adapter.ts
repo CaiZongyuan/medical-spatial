@@ -393,7 +393,7 @@ export function createSyntheticEmbedEditorAdapter(
     async applyStroke(input, opts): Promise<EmbedApplyStrokeReceipt> {
       appliedRequests.push(input)
       if (commitDelayMs > 0) {
-        await sleepWithAbort(commitDelayMs, opts?.signal, true)
+        await sleepWithAbort(commitDelayMs, opts?.signal, false)
       }
       if (disconnected) {
         throw new TypeError("Failed to fetch: simulated offline disconnect.")

@@ -276,6 +276,7 @@ interface DraftLane {
   readonly entries: InternalQueueEntry[]
   inFlightAbort: AbortController | null
   running: boolean
+  pumpGeneration: number
   lastReceipt: EmbedApplyStrokeReceipt | null
   receiptsCount: number
   lastError: CommitErrorInfo | null
@@ -569,7 +570,11 @@ export class StrokeCommitQueue {
   registerDraft(draftId: string, initialHead: ArtifactRef): DraftQueueSnapshot {
     const existing = this.lanes.get(draftId)
     if (existing) {
-      if (existing.entries.length === 0) {
+      if (
+        existing.entries.length === 0 &&
+        (existing.confirmedHead.id !== initialHead.id ||
+          initialHead.revision >= existing.confirmedHead.revision)
+      ) {
         existing.confirmedHead = { ...initialHead }
       }
       return this.snapshotLane(existing)
@@ -581,6 +586,7 @@ export class StrokeCommitQueue {
       entries: [],
       inFlightAbort: null,
       running: false,
+      pumpGeneration: 0,
       lastReceipt: null,
       receiptsCount: 0,
       lastError: null,
@@ -853,6 +859,7 @@ export class StrokeCommitQueue {
   discardPending(draftId: string): number {
     const lane = this.lanes.get(draftId)
     if (!lane) return 0
+    lane.pumpGeneration += 1
     if (lane.inFlightAbort) {
       lane.inFlightAbort.abort()
       lane.inFlightAbort = null
@@ -957,6 +964,7 @@ export class StrokeCommitQueue {
     this.disposed = true
     this.lifecycleAbort.abort()
     for (const lane of this.lanes.values()) {
+      lane.pumpGeneration += 1
       if (lane.inFlightAbort) {
         lane.inFlightAbort.abort()
         lane.inFlightAbort = null
@@ -976,11 +984,16 @@ export class StrokeCommitQueue {
   private async pumpLane(lane: DraftLane): Promise<void> {
     if (lane.running || this.disposed) return
     lane.running = true
+    const myGen = lane.pumpGeneration
 
     try {
-      while (!this.disposed && lane.entries.length > 0) {
+      while (
+        !this.disposed &&
+        myGen === lane.pumpGeneration &&
+        lane.entries.length > 0
+      ) {
         const entry = lane.entries[0]
-        if (entry.status === "failed") {
+        if (entry.status !== "queued") {
           break
         }
 
@@ -1005,12 +1018,6 @@ export class StrokeCommitQueue {
 
         let timedOut = false
         let timeoutHandle: ReturnType<typeof setTimeout> | null = null
-        if (this.commitTimeoutMs > 0) {
-          timeoutHandle = setTimeout(() => {
-            timedOut = true
-            attemptAbort.abort()
-          }, this.commitTimeoutMs)
-        }
 
         const startSnap = this.notifyLaneChange(lane)
         this.emitEvent({
@@ -1055,9 +1062,31 @@ export class StrokeCommitQueue {
         }
 
         try {
-          const receipt = await this.commitStroke(req, {
-            signal: attemptAbort.signal,
-          })
+          const commitPromise = Promise.resolve().then(() =>
+            this.commitStroke(req, {
+              signal: attemptAbort.signal,
+            }),
+          )
+          // Suppress unhandled rejection if timeout/discard wins before commitPromise settles
+          commitPromise.catch(() => {})
+
+          let receipt: EmbedApplyStrokeReceipt
+          if (this.commitTimeoutMs > 0) {
+            const timeoutPromise = new Promise<never>((_resolve, reject) => {
+              timeoutHandle = setTimeout(() => {
+                timedOut = true
+                attemptAbort.abort()
+                const err = new Error(
+                  "Commit request timed out before receiving an official Core receipt.",
+                )
+                err.name = "TimeoutError"
+                reject(err)
+              }, this.commitTimeoutMs)
+            })
+            receipt = await Promise.race([commitPromise, timeoutPromise])
+          } else {
+            receipt = await commitPromise
+          }
 
           if (timeoutHandle !== null) clearTimeout(timeoutHandle)
           this.lifecycleAbort.signal.removeEventListener(
@@ -1068,8 +1097,7 @@ export class StrokeCommitQueue {
             lane.inFlightAbort = null
           }
 
-          if (this.disposed) return
-          // Entry may have been discarded while in-flight
+          if (this.disposed || myGen !== lane.pumpGeneration || timedOut) return
           if (lane.entries[0] !== entry) {
             continue
           }
@@ -1109,7 +1137,7 @@ export class StrokeCommitQueue {
             lane.inFlightAbort = null
           }
 
-          if (this.disposed) return
+          if (this.disposed || myGen !== lane.pumpGeneration) return
           if (lane.entries[0] !== entry) {
             continue
           }
@@ -1130,7 +1158,11 @@ export class StrokeCommitQueue {
               const inspected = await this.inspectDraft(lane.draftId, {
                 signal: this.lifecycleAbort.signal,
               })
-              if (!this.disposed && lane.entries[0] === entry) {
+              if (
+                !this.disposed &&
+                myGen === lane.pumpGeneration &&
+                lane.entries[0] === entry
+              ) {
                 errorInfo = {
                   ...errorInfo,
                   latestServerHead: { ...inspected.draft.head },
@@ -1141,7 +1173,13 @@ export class StrokeCommitQueue {
             }
           }
 
-          if (this.disposed || lane.entries[0] !== entry) return
+          if (
+            this.disposed ||
+            myGen !== lane.pumpGeneration ||
+            lane.entries[0] !== entry
+          ) {
+            return
+          }
 
           entry.status = "failed"
           entry.lastError = errorInfo
@@ -1166,7 +1204,9 @@ export class StrokeCommitQueue {
         }
       }
     } finally {
-      lane.running = false
+      if (myGen === lane.pumpGeneration) {
+        lane.running = false
+      }
     }
   }
 
