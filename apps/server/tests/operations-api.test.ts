@@ -230,6 +230,9 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     expect(httpOps).toEqual(sdkOps)
     expect(cliOps).toEqual(sdkOps)
     expect(sdkOps.map((o) => o.id)).toEqual([
+      "image.crop",
+      "image.sample",
+      "image.slice",
       "nifti.importMask",
       "nifti.importVolume",
       "nifti.inspectHeader",
@@ -240,8 +243,10 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
       "project.list",
       "segmentation.import",
       "segmentation.inspect",
+      "segmentation.overlay",
       "segmentation.readMask",
       "study.import",
+      "viewer.snapshot",
       "workspace.inspect",
     ])
     expect(hasLeakedPathInJson(cliListBody)).toBe(false)

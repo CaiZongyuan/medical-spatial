@@ -15,6 +15,12 @@ import {
   ErrorCodeSchema,
   type HealthResponse,
   HealthResponseSchema,
+  type ImageCropOutput,
+  ImageCropOutputSchema,
+  type ImageSampleOutput,
+  ImageSampleOutputSchema,
+  type ImageSliceOutput,
+  ImageSliceOutputSchema,
   type JobRecord,
   JobRecordSchema,
   type NiftiImportMaskOutput,
@@ -26,6 +32,9 @@ import {
   NiftiInspectHeaderOutputSchema,
   type NiftiMaskSegmentInput,
   NiftiVolumePayloadSchema,
+  type ObservationCrop2D,
+  type ObservationPlane,
+  type ObservationRotateDeg,
   type OperationDescriptor,
   OperationDescriptorSchema,
   type OperationReceipt,
@@ -38,16 +47,21 @@ import {
   ProjectListOutputSchema,
   type ProjectRecord,
   type RegularGrid,
+  type RgbColor,
   SERVICE_PROTOCOL_VERSION,
   type SegmentationImportOutput,
   SegmentationImportOutputSchema,
   type SegmentationInspectOutput,
   SegmentationInspectOutputSchema,
+  type SegmentationOverlayOutput,
+  SegmentationOverlayOutputSchema,
   type SegmentationReadMaskOutput,
   SegmentationReadMaskOutputSchema,
   type SegmentationSegmentRecord,
   type SegmentationOverlapEntry,
   type SegmentationSourceMetadata,
+  type SliceObservation,
+  type SliceObservationPlaneMapping,
   type MaskReadEncoding,
   type SseEventEnvelope,
   SseEventEnvelopeSchema,
@@ -63,12 +77,30 @@ import {
   type UploadSession,
   UploadSessionResponseSchema,
   type Vec3,
+  type ViewerSnapshotOutput,
+  ViewerSnapshotOutputSchema,
   type VolumeArrayDescriptor,
   VolumePayloadSchema,
   type VoxelDtype,
+  type WorldToPixelProjection,
   type WorkspaceInspectOutput,
   WorkspaceInspectOutputSchema,
+  pixelToWorldLPS,
+  worldLPSToPixel,
 } from "@medical-spatial/contracts"
+
+export {
+  pixelToWorldLPS,
+  worldLPSToPixel,
+  type SliceObservation,
+  type SliceObservationPlaneMapping,
+  type WorldToPixelProjection,
+  type ImageSliceOutput,
+  type ImageCropOutput,
+  type ImageSampleOutput,
+  type SegmentationOverlayOutput,
+  type ViewerSnapshotOutput,
+}
 
 export class MedicalSpatialApiError extends Error {
   readonly code: ErrorCode
@@ -492,6 +524,74 @@ export interface SegmentationReadMaskResult extends SegmentationReadMaskOutput {
   readonly unpackSlice: (localZ?: number) => Uint8Array
 }
 
+export interface ImageSliceOptions {
+  readonly volume: ArtifactRef
+  readonly plane?: ObservationPlane
+  readonly sliceIndex: number
+  readonly windowWidth?: number
+  readonly windowLevel?: number
+  readonly rotateDeg?: ObservationRotateDeg
+  readonly flipHorizontal?: boolean
+  readonly flipVertical?: boolean
+  readonly scaleFactor?: number
+  readonly allowMissingFrame?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface ImageCropOptions {
+  readonly volume: ArtifactRef
+  readonly plane?: ObservationPlane
+  readonly sliceIndex?: number
+  readonly crop?: ObservationCrop2D
+  readonly centerLPS?: Vec3
+  readonly sizePx?: [number, number]
+  readonly extentMm?: [number, number]
+  readonly windowWidth?: number
+  readonly windowLevel?: number
+  readonly rotateDeg?: ObservationRotateDeg
+  readonly flipHorizontal?: boolean
+  readonly flipVertical?: boolean
+  readonly scaleFactor?: number
+  readonly allowMissingFrame?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface ImageSampleOptions {
+  readonly volume: ArtifactRef
+  readonly pointsLPS?: readonly Vec3[]
+  readonly voxelsIjk?: ReadonlyArray<readonly [number, number, number]>
+  readonly roiIjk?: readonly [number, number, number, number, number, number]
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationOverlayOptions {
+  readonly volume: ArtifactRef
+  readonly segmentation: ArtifactRef
+  readonly plane?: ObservationPlane
+  readonly sliceIndex?: number
+  readonly crop?: ObservationCrop2D
+  readonly centerLPS?: Vec3
+  readonly sizePx?: [number, number]
+  readonly extentMm?: [number, number]
+  readonly segmentIds?: readonly string[]
+  readonly segmentColors?: Readonly<Record<string, RgbColor>>
+  readonly opacity?: number
+  readonly windowWidth?: number
+  readonly windowLevel?: number
+  readonly rotateDeg?: ObservationRotateDeg
+  readonly flipHorizontal?: boolean
+  readonly flipVertical?: boolean
+  readonly scaleFactor?: number
+  readonly allowMissingFrame?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface ViewerSnapshotOptions {
+  readonly viewportId?: string
+  readonly sessionId?: string
+  readonly signal?: AbortSignal
+}
+
 function decodeBase64ToBytes(encoded: string): Uint8Array {
   const binary = globalThis.atob(encoded)
   const out = new Uint8Array(binary.length)
@@ -736,6 +836,18 @@ export class ProjectClient {
     ) => Promise<NiftiImportMaskResult>
   }
 
+  readonly observations: {
+    slice: (options: ImageSliceOptions) => Promise<ImageSliceOutput>
+    crop: (options: ImageCropOptions) => Promise<ImageCropOutput>
+    sample: (options: ImageSampleOptions) => Promise<ImageSampleOutput>
+    overlay: (
+      options: SegmentationOverlayOptions,
+    ) => Promise<SegmentationOverlayOutput>
+    viewerSnapshot: (
+      options?: ViewerSnapshotOptions,
+    ) => Promise<ViewerSnapshotOutput>
+  }
+
   constructor(
     client: MedicalSpatialClient,
     workspaceId: string,
@@ -860,6 +972,16 @@ export class ProjectClient {
         this.importNiftiVolume(options),
       importMask: (options: NiftiImportMaskOptions) =>
         this.importNiftiMask(options),
+    })
+
+    this.observations = Object.freeze({
+      slice: (options: ImageSliceOptions) => this.imageSlice(options),
+      crop: (options: ImageCropOptions) => this.imageCrop(options),
+      sample: (options: ImageSampleOptions) => this.imageSample(options),
+      overlay: (options: SegmentationOverlayOptions) =>
+        this.segmentationOverlay(options),
+      viewerSnapshot: (options?: ViewerSnapshotOptions) =>
+        this.viewerSnapshot(options),
     })
 
     Object.freeze(this)
@@ -1484,6 +1606,179 @@ export class ProjectClient {
       unpackSlice: (localZ = 0) =>
         unpackMaskSliceFromOutput(output, rawBytes, localZ),
     }
+  }
+
+  async imageSlice(options: ImageSliceOptions): Promise<ImageSliceOutput> {
+    const res = await this.executeOperation<ImageSliceOutput>(
+      "image.slice",
+      {
+        volume: options.volume,
+        plane: options.plane ?? "axial",
+        sliceIndex: options.sliceIndex,
+        ...(options.windowWidth !== undefined
+          ? { windowWidth: options.windowWidth }
+          : {}),
+        ...(options.windowLevel !== undefined
+          ? { windowLevel: options.windowLevel }
+          : {}),
+        ...(options.rotateDeg !== undefined
+          ? { rotateDeg: options.rotateDeg }
+          : {}),
+        ...(options.flipHorizontal !== undefined
+          ? { flipHorizontal: options.flipHorizontal }
+          : {}),
+        ...(options.flipVertical !== undefined
+          ? { flipVertical: options.flipVertical }
+          : {}),
+        ...(options.scaleFactor !== undefined
+          ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.allowMissingFrame !== undefined
+          ? { allowMissingFrame: options.allowMissingFrame }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "image.slice")
+    return ImageSliceOutputSchema.parse(syncRes.data)
+  }
+
+  async imageCrop(options: ImageCropOptions): Promise<ImageCropOutput> {
+    const res = await this.executeOperation<ImageCropOutput>(
+      "image.crop",
+      {
+        volume: options.volume,
+        plane: options.plane ?? "axial",
+        ...(options.sliceIndex !== undefined
+          ? { sliceIndex: options.sliceIndex }
+          : {}),
+        ...(options.crop !== undefined ? { crop: options.crop } : {}),
+        ...(options.centerLPS !== undefined
+          ? { centerLPS: options.centerLPS }
+          : {}),
+        ...(options.sizePx !== undefined ? { sizePx: options.sizePx } : {}),
+        ...(options.extentMm !== undefined
+          ? { extentMm: options.extentMm }
+          : {}),
+        ...(options.windowWidth !== undefined
+          ? { windowWidth: options.windowWidth }
+          : {}),
+        ...(options.windowLevel !== undefined
+          ? { windowLevel: options.windowLevel }
+          : {}),
+        ...(options.rotateDeg !== undefined
+          ? { rotateDeg: options.rotateDeg }
+          : {}),
+        ...(options.flipHorizontal !== undefined
+          ? { flipHorizontal: options.flipHorizontal }
+          : {}),
+        ...(options.flipVertical !== undefined
+          ? { flipVertical: options.flipVertical }
+          : {}),
+        ...(options.scaleFactor !== undefined
+          ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.allowMissingFrame !== undefined
+          ? { allowMissingFrame: options.allowMissingFrame }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "image.crop")
+    return ImageCropOutputSchema.parse(syncRes.data)
+  }
+
+  async imageSample(options: ImageSampleOptions): Promise<ImageSampleOutput> {
+    const res = await this.executeOperation<ImageSampleOutput>(
+      "image.sample",
+      {
+        volume: options.volume,
+        ...(options.pointsLPS !== undefined
+          ? { pointsLPS: [...options.pointsLPS] }
+          : {}),
+        ...(options.voxelsIjk !== undefined
+          ? { voxelsIjk: options.voxelsIjk.map((v) => [...v]) }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "image.sample")
+    return ImageSampleOutputSchema.parse(syncRes.data)
+  }
+
+  async segmentationOverlay(
+    options: SegmentationOverlayOptions,
+  ): Promise<SegmentationOverlayOutput> {
+    const res = await this.executeOperation<SegmentationOverlayOutput>(
+      "segmentation.overlay",
+      {
+        volume: options.volume,
+        segmentation: options.segmentation,
+        plane: options.plane ?? "axial",
+        ...(options.sliceIndex !== undefined
+          ? { sliceIndex: options.sliceIndex }
+          : {}),
+        ...(options.crop !== undefined ? { crop: options.crop } : {}),
+        ...(options.centerLPS !== undefined
+          ? { centerLPS: options.centerLPS }
+          : {}),
+        ...(options.sizePx !== undefined ? { sizePx: options.sizePx } : {}),
+        ...(options.extentMm !== undefined
+          ? { extentMm: options.extentMm }
+          : {}),
+        ...(options.segmentIds !== undefined
+          ? { segmentIds: [...options.segmentIds] }
+          : {}),
+        ...(options.segmentColors !== undefined
+          ? { segmentColors: { ...options.segmentColors } }
+          : {}),
+        ...(options.opacity !== undefined ? { opacity: options.opacity } : {}),
+        ...(options.windowWidth !== undefined
+          ? { windowWidth: options.windowWidth }
+          : {}),
+        ...(options.windowLevel !== undefined
+          ? { windowLevel: options.windowLevel }
+          : {}),
+        ...(options.rotateDeg !== undefined
+          ? { rotateDeg: options.rotateDeg }
+          : {}),
+        ...(options.flipHorizontal !== undefined
+          ? { flipHorizontal: options.flipHorizontal }
+          : {}),
+        ...(options.flipVertical !== undefined
+          ? { flipVertical: options.flipVertical }
+          : {}),
+        ...(options.scaleFactor !== undefined
+          ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.allowMissingFrame !== undefined
+          ? { allowMissingFrame: options.allowMissingFrame }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "segmentation.overlay")
+    return SegmentationOverlayOutputSchema.parse(syncRes.data)
+  }
+
+  async viewerSnapshot(
+    options?: ViewerSnapshotOptions,
+  ): Promise<ViewerSnapshotOutput> {
+    const res = await this.executeOperation<ViewerSnapshotOutput>(
+      "viewer.snapshot",
+      {
+        ...(options?.viewportId !== undefined
+          ? { viewportId: options.viewportId }
+          : {}),
+        ...(options?.sessionId !== undefined
+          ? { sessionId: options.sessionId }
+          : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "viewer.snapshot")
+    return ViewerSnapshotOutputSchema.parse(syncRes.data)
   }
 
   async inspect(

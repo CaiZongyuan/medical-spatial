@@ -73,6 +73,11 @@ import {
   type NiftiWorkerAdapter,
   registerBuiltinNiftiImportOperations,
 } from "./nifti-operations.js"
+import {
+  type ObservationBudgetConfig,
+  type ObservationWorkerAdapter,
+  registerBuiltinObservationOperations,
+} from "./obs-operations.js"
 import { stagingDirPath } from "./paths.js"
 import {
   type SegImportWorkerAdapter,
@@ -294,7 +299,8 @@ export interface CoreOperationsWorkerAdapter
     Partial<DicomCtDecodeWorkerAdapter>,
     Partial<SegImportWorkerAdapter>,
     Partial<SegReadMaskWorkerAdapter>,
-    Partial<NiftiWorkerAdapter> {}
+    Partial<NiftiWorkerAdapter>,
+    Partial<ObservationWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
   readonly resolveStore: (workspaceId: string) => WorkspaceStore
@@ -1958,6 +1964,13 @@ export function registerDefaultCoreOperations(
     now?: () => string
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
+    observationBudgets?: ObservationBudgetConfig
+    hasLiveUiSession?: (ctx: {
+      readonly workspaceId: string
+      readonly projectId: string
+      readonly viewportId?: string
+      readonly sessionId?: string
+    }) => boolean
   },
 ): OperationRegistry {
   registerBuiltinProbeOperations(registry, options)
@@ -1998,6 +2011,18 @@ export function registerDefaultCoreOperations(
     allowedImportRoots: options?.allowedImportRoots,
     nowMs: options?.nowMs,
     getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinObservationOperations(registry, {
+    observationWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeImageSlice === "function" &&
+      typeof options.workerAdapter.executeImageCrop === "function" &&
+      typeof options.workerAdapter.executeImageSample === "function" &&
+      typeof options.workerAdapter.executeSegmentationOverlay === "function"
+        ? (options.workerAdapter as ObservationWorkerAdapter)
+        : undefined,
+    budgets: options?.observationBudgets,
+    hasLiveUiSession: options?.hasLiveUiSession,
   })
   return registry
 }
