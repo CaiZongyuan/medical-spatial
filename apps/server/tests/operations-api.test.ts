@@ -798,4 +798,199 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     expect(liveSchemasBody.data.schemas.JobRecord).toBeDefined()
     expect(liveSchemasBody.data.schemas.SseResyncSnapshot).toBeDefined()
   }, 30_000)
+
+  it("enforces publish-time expectedLatestRevision & mid-flight auth revocation over HTTP, redacts cross-project job 403s, scopes SSE resync jobs before limit, and returns 404 on missing project", async () => {
+    const { baseUrl, writerToken, svc, store } = await startTestService({
+      eventRetentionLimit: 3,
+    })
+
+    // Create proj-a and proj-b with isolated principals
+    store.createProject({ projectId: "proj-a", name: "Project A" })
+    store.createProject({ projectId: "proj-b", name: "Project B" })
+
+    const credA = svc.authManager.issueCredential({
+      principal: {
+        actorId: "principal-a",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-ms10-test"],
+        allowedProjects: ["proj-a", "proj-ghost"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.EVENTS_READ,
+        ],
+      },
+    })
+    const credB = svc.authManager.issueCredential({
+      principal: {
+        actorId: "principal-b",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-ms10-test"],
+        allowedProjects: ["proj-b"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.EVENTS_READ,
+        ],
+      },
+    })
+    const credRevoke = svc.authManager.issueCredential({
+      principal: {
+        actorId: "principal-midflight",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-ms10-test"],
+        allowedProjects: ["proj-a"],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.EVENTS_READ,
+        ],
+      },
+    })
+
+    const sdkA = createClient({
+      baseUrl,
+      token: credA.token,
+      workspaceId: "ws-ms10-test",
+      projectId: "proj-a",
+    })
+
+    // --- 1. Blocker #1a: 2 concurrent different-key HTTP jobs with expectedLatestRevision: 0 -> strictly ONE commits @1, other fails REVISION_CONFLICT ---
+    const [raceA, raceB] = await Promise.all([
+      sdkA.executeOperation(
+        "probe.asyncCompute",
+        {
+          seed: "http-race-1",
+          byteCount: 64,
+          delayMs: 120,
+          artifactId: "art-http-rev-race",
+        },
+        { idempotencyKey: "k-http-race-1", expectedLatestRevision: 0 },
+      ),
+      sdkA.executeOperation(
+        "probe.asyncCompute",
+        {
+          seed: "http-race-2",
+          byteCount: 64,
+          delayMs: 120,
+          artifactId: "art-http-rev-race",
+        },
+        { idempotencyKey: "k-http-race-2", expectedLatestRevision: 0 },
+      ),
+    ])
+    expect(isAsyncOperationResponse(raceA)).toBe(true)
+    expect(isAsyncOperationResponse(raceB)).toBe(true)
+    const raceIdA = isAsyncOperationResponse(raceA) ? raceA.jobId : ""
+    const raceIdB = isAsyncOperationResponse(raceB) ? raceB.jobId : ""
+
+    const [doneRaceA, doneRaceB] = await Promise.all([
+      sdkA.waitForJob(raceIdA, { pollIntervalMs: 20 }),
+      sdkA.waitForJob(raceIdB, { pollIntervalMs: 20 }),
+    ])
+    expect([doneRaceA.status, doneRaceB.status].sort()).toEqual([
+      "failed",
+      "succeeded",
+    ])
+    const conflictRaceJob =
+      doneRaceA.status === "failed" ? doneRaceA : doneRaceB
+    expect(conflictRaceJob.error?.code).toBe("REVISION_CONFLICT")
+    expect(store.getArtifactLatestRevision("art-http-rev-race")).toBe(1)
+    expect(store.verifyWorkspace().ok).toBe(true)
+
+    // --- 2. Blocker #1b: Mid-flight token revocation prevents async job commit ---
+    const sdkRevoke = createClient({
+      baseUrl,
+      token: credRevoke.token,
+      workspaceId: "ws-ms10-test",
+      projectId: "proj-a",
+    })
+    const midSub = await sdkRevoke.executeOperation(
+      "probe.asyncCompute",
+      {
+        seed: "midflight-revoke",
+        byteCount: 64,
+        delayMs: 500,
+        artifactId: "art-midflight-revoked",
+      },
+      { idempotencyKey: "k-midflight-revoke" },
+    )
+    const midJobId = isAsyncOperationResponse(midSub) ? midSub.jobId : ""
+    // Revoke token while Python worker is executing
+    await new Promise((r) => setTimeout(r, 80))
+    svc.authManager.revokeToken(credRevoke.token)
+
+    // Inspect job via still-valid Principal A (same project) until terminal
+    const afterMidRevoke = await sdkA.waitForJob(midJobId, { pollIntervalMs: 25 })
+    expect(afterMidRevoke.status).toBe("failed")
+    expect(afterMidRevoke.error?.code).toBe("UNAUTHORIZED")
+    expect(store.getArtifactLatestRevision("art-midflight-revoked")).toBe(0)
+    expect(store.verifyWorkspace().ok).toBe(true)
+
+    // --- 3. Blocker #2: Cross-project 403 on GET /v1/jobs/:id and POST /v1/jobs/:id/cancel must NOT leak "proj-a" ---
+    const getForbidden = await fetch(
+      `${baseUrl}/v1/jobs/${raceIdA}?workspaceId=ws-ms10-test`,
+      { headers: { Authorization: `Bearer ${credB.token}` } },
+    )
+    expect(getForbidden.status).toBe(403)
+    const getForbiddenText = await getForbidden.text()
+    expect(ApiErrorResponseSchema.parse(JSON.parse(getForbiddenText)).error.code).toBe(
+      "PERMISSION_DENIED",
+    )
+    expect(getForbiddenText).not.toContain("proj-a")
+
+    const cancelForbidden = await fetch(
+      `${baseUrl}/v1/jobs/${raceIdA}/cancel?workspaceId=ws-ms10-test`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${credB.token}` },
+      },
+    )
+    expect(cancelForbidden.status).toBe(403)
+    const cancelForbiddenText = await cancelForbidden.text()
+    expect(
+      ApiErrorResponseSchema.parse(JSON.parse(cancelForbiddenText)).error.code,
+    ).toBe("PERMISSION_DENIED")
+    expect(cancelForbiddenText).not.toContain("proj-a")
+
+    // --- 4. Polish #4: SSE resync filters by authorized projects BEFORE applying LIMIT 50 ---
+    for (let i = 0; i < 55; i += 1) {
+      store.registerJob({
+        projectId: "proj-b",
+        operationName: "probe.asyncCompute",
+        status: "succeeded",
+      })
+    }
+    const sdkAWorkspaceWide = createClient({
+      baseUrl,
+      token: credA.token,
+      workspaceId: "ws-ms10-test",
+    })
+    const resyncSnap = await sdkAWorkspaceWide.readEventsSnapshot({
+      lastEventId: 1,
+    })
+    expect(resyncSnap.resyncs).toHaveLength(1)
+    const snap = resyncSnap.resyncs[0]
+    expect(snap.recentJobs.some((j) => j.jobId === raceIdA)).toBe(true)
+    expect(snap.recentJobs.every((j) => j.projectId === "proj-a")).toBe(true)
+
+    // --- 5. Polish #5: Missing project on probe.syncRead returns 404 RESOURCE_NOT_FOUND ---
+    const ghostSyncRes = await fetch(`${baseUrl}/v1/operations/probe.syncRead`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${credA.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        workspaceId: "ws-ms10-test",
+        projectId: "proj-ghost",
+        idempotencyKey: "k-ghost-proj",
+        input: { echo: "ghost-check" },
+      }),
+    })
+    expect(ghostSyncRes.status).toBe(404)
+    expect(
+      ApiErrorResponseSchema.parse(await ghostSyncRes.json()).error.code,
+    ).toBe("RESOURCE_NOT_FOUND")
+    void writerToken
+  }, 45_000)
 })

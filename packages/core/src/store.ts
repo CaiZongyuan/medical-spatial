@@ -211,6 +211,8 @@ export interface CompleteJobWithStagedArtifactInput {
   stagedFileName: string
   expectedSha256: string
   expectedByteLength: number
+  expectedLatestRevision?: number
+  assertPublishAuthorized?: () => void
   artifactId?: string
   kind: ArtifactKind
   name: string
@@ -228,6 +230,7 @@ export interface CompleteJobResultInput {
   jobId: string
   actorId: string
   result: Record<string, unknown>
+  assertPublishAuthorized?: () => void
 }
 
 interface RawJobRow {
@@ -2307,6 +2310,20 @@ export class WorkspaceStore {
         }
       }
 
+      const projectRow = this.db
+        .prepare("SELECT project_id FROM projects WHERE project_id = ?")
+        .get(projectId) as { project_id: string } | undefined
+      if (!projectRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+          {
+            details: { workspaceId: this.workspaceId, projectId },
+            suggestions: ["Create the project before recording operation receipts into it."],
+          },
+        )
+      }
+
       this.db
         .prepare(
           `INSERT INTO operations (
@@ -2427,15 +2444,23 @@ export class WorkspaceStore {
 
   listJobs(options?: {
     projectId?: string
+    projectIds?: readonly string[]
     statuses?: JobStatus[]
     limit?: number
   }): JobRecord[] {
     this.assertOpen()
+    if (options?.projectIds !== undefined && options.projectIds.length === 0) {
+      return []
+    }
     const clauses: string[] = ["workspace_id = ?"]
     const params: Array<string | number> = [this.workspaceId]
     if (options?.projectId) {
       clauses.push("project_id = ?")
       params.push(options.projectId)
+    } else if (options?.projectIds && options.projectIds.length > 0) {
+      const ph = options.projectIds.map(() => "?").join(", ")
+      clauses.push(`project_id IN (${ph})`)
+      params.push(...options.projectIds)
     }
     if (options?.statuses && options.statuses.length > 0) {
       const ph = options.statuses.map(() => "?").join(", ")
@@ -3064,6 +3089,16 @@ export class WorkspaceStore {
       }
     }
 
+    // Re-verify live authorization BEFORE moving staged bytes into immutable storage
+    if (input.assertPublishAuthorized) {
+      try {
+        input.assertPublishAuthorized()
+      } catch (err) {
+        tryRemoveDir(stageDir)
+        throw err
+      }
+    }
+
     if (!existsSync(stagedPath)) {
       throw new CoreStoreError(
         "CORRUPT_ASSET",
@@ -3173,6 +3208,9 @@ export class WorkspaceStore {
         this.db.exec("COMMIT;")
         committed = false
       } else {
+        // Re-verify live authorization inside the atomic commit transaction
+        input.assertPublishAuthorized?.()
+
         const projectId = jobRow.project_id
         const operationId =
           jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
@@ -3182,6 +3220,40 @@ export class WorkspaceStore {
         const inputHash =
           jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
         const actorId = jobRow.actor_id || input.actorId
+
+        const artifactId = input.artifactId
+          ? assertSafeSegment(input.artifactId, "artifactId")
+          : `art-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+        const existingArtifact = this.db
+          .prepare(
+            "SELECT artifact_id, project_id, latest_revision FROM artifacts WHERE artifact_id = ?",
+          )
+          .get(artifactId) as
+          | { artifact_id: string; project_id: string; latest_revision: number }
+          | undefined
+
+        // Atomic publish-time expectedLatestRevision check (D03) inside BEGIN IMMEDIATE!
+        const actualLatest = existingArtifact?.latest_revision ?? 0
+        if (
+          input.expectedLatestRevision !== undefined &&
+          actualLatest !== input.expectedLatestRevision
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Artifact "${artifactId}" is at revision ${actualLatest}, expected ${input.expectedLatestRevision}.`,
+            {
+              retryable: false,
+              details: {
+                artifactId,
+                expectedLatestRevision: input.expectedLatestRevision,
+                actualLatestRevision: actualLatest,
+              },
+              suggestions: [
+                "Inspect the latest artifact revision and resubmit with an updated expectedLatestRevision.",
+              ],
+            },
+          )
+        }
 
         const assetId = assetIdFromSha256(actualSha256)
         const existingAsset = this.db
@@ -3202,17 +3274,6 @@ export class WorkspaceStore {
               committedAt,
             )
         }
-
-        const artifactId = input.artifactId
-          ? assertSafeSegment(input.artifactId, "artifactId")
-          : `art-${randomUUID().replaceAll("-", "").slice(0, 12)}`
-        const existingArtifact = this.db
-          .prepare(
-            "SELECT artifact_id, project_id, latest_revision FROM artifacts WHERE artifact_id = ?",
-          )
-          .get(artifactId) as
-          | { artifact_id: string; project_id: string; latest_revision: number }
-          | undefined
 
         let revisionNumber = 1
         let parentRevision: number | null = null
@@ -3533,6 +3594,9 @@ export class WorkspaceStore {
         this.db.exec("COMMIT;")
         committed = false
       } else {
+        // Re-verify live authorization inside the atomic commit transaction
+        input.assertPublishAuthorized?.()
+
         const operationId =
           jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
         const operationName = jobRow.operation_name

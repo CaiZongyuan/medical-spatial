@@ -411,7 +411,18 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/operations/:id", async (c) => {
     const opId = c.req.param("id")
     try {
-      const principal = authenticate(c, authManager)
+      const requestAuthHeaders = {
+        host: c.req.header("host"),
+        origin: c.req.header("origin"),
+        authorization: c.req.header("authorization"),
+        sessionToken: c.req.header("x-ms-session"),
+        cookie: c.req.header("cookie"),
+      }
+      const requestUrl = c.req.url
+      const principal = authManager.authenticateRequest(
+        requestAuthHeaders,
+        requestUrl,
+      )
       const parsed = await parseJsonBody(c, OperationExecuteRequestSchema, opId)
       if (!parsed.ok) return parsed.response
 
@@ -424,6 +435,54 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         idempotencyKey: parsed.data.idempotencyKey ?? headerIdempotencyKey,
         expectedLatestRevision: parsed.data.expectedLatestRevision,
         input: parsed.data.input,
+        assertPublishAuthorized: () => {
+          let livePrincipal: AuthPrincipal
+          try {
+            livePrincipal = authManager.authenticateRequest(
+              requestAuthHeaders,
+              requestUrl,
+            )
+            const descriptor = operationRegistry.getDescriptor(opId)
+            if (descriptor) {
+              for (const perm of descriptor.permissions) {
+                assertWorkspacePermission(
+                  livePrincipal,
+                  parsed.data.workspaceId,
+                  perm,
+                )
+              }
+            }
+            if (
+              parsed.data.projectId &&
+              !isProjectAllowed(
+                livePrincipal,
+                parsed.data.workspaceId,
+                parsed.data.projectId,
+              )
+            ) {
+              throw new AuthError(
+                403,
+                "PERMISSION_DENIED",
+                `Principal "${livePrincipal.actorId}" is not authorized for project "${parsed.data.projectId}" in workspace "${parsed.data.workspaceId}".`,
+                {
+                  details: {
+                    workspaceId: parsed.data.workspaceId,
+                    projectId: parsed.data.projectId,
+                  },
+                },
+              )
+            }
+          } catch (authErr) {
+            if (authErr instanceof AuthError) {
+              throw new CoreStoreError(authErr.code, authErr.message, {
+                retryable: false,
+                details: authErr.details,
+                suggestions: authErr.suggestions,
+              })
+            }
+            throw authErr
+          }
+        },
       })
 
       return c.json(execution.response, execution.httpStatus)
@@ -653,17 +712,25 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
             requestedAfterSeq > windowInfo.latestSeq
 
           if (hasSequenceGap || isSequenceAhead) {
-            const authorizedJobs = mounted.store
-              .listJobs({
-                ...(projectId ? { projectId } : {}),
-                limit: 50,
-              })
-              .filter(
-                (j) =>
-                  j.projectId === null
-                    ? isAdmin
-                    : isProjectAllowed(principal, workspaceId, j.projectId),
-              )
+            const allowedProjectIds =
+              projectId !== undefined
+                ? [projectId]
+                : isAdmin
+                  ? undefined
+                  : mounted.store
+                      .listProjects()
+                      .map((p) => p.projectId)
+                      .filter((pid) =>
+                        isProjectAllowed(principal, workspaceId, pid),
+                      )
+            const authorizedJobs = mounted.store.listJobs({
+              ...(projectId
+                ? { projectId }
+                : allowedProjectIds !== undefined
+                  ? { projectIds: allowedProjectIds }
+                  : {}),
+              limit: 50,
+            })
             const activeJobs = authorizedJobs.filter(
               (j) =>
                 j.status === "queued" ||

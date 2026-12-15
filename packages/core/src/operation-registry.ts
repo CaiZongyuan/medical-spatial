@@ -123,6 +123,7 @@ export interface ExecuteOperationInput {
   readonly idempotencyKey?: string
   readonly expectedLatestRevision?: number
   readonly input: unknown
+  readonly assertPublishAuthorized?: () => void
 }
 
 export type ExecuteOperationResult =
@@ -622,20 +623,22 @@ export class OperationRegistry {
       return runBody()
     }
 
-    // Serialize concurrent first submissions with identical idempotency key
-    const inFlight = this.syncInFlightByKey.get(dedupKey)
-    if (inFlight) {
-      await inFlight.catch(() => {})
-      return runBody()
-    }
+    // Serialize concurrent first submissions with identical idempotency key (loop so retries after an initial failure also serialize)
+    while (true) {
+      const inFlight = this.syncInFlightByKey.get(dedupKey)
+      if (inFlight) {
+        await inFlight.catch(() => {})
+        continue
+      }
 
-    const executionPromise = runBody()
-    this.syncInFlightByKey.set(dedupKey, executionPromise)
-    try {
-      return await executionPromise
-    } finally {
-      if (this.syncInFlightByKey.get(dedupKey) === executionPromise) {
-        this.syncInFlightByKey.delete(dedupKey)
+      const executionPromise = runBody()
+      this.syncInFlightByKey.set(dedupKey, executionPromise)
+      try {
+        return await executionPromise
+      } finally {
+        if (this.syncInFlightByKey.get(dedupKey) === executionPromise) {
+          this.syncInFlightByKey.delete(dedupKey)
+        }
       }
     }
   }
@@ -686,6 +689,8 @@ export class OperationRegistry {
         stagingOpId: enqueued.stagingOpId,
         principal: req.principal,
         validatedInput,
+        expectedLatestRevision: req.expectedLatestRevision,
+        assertPublishAuthorized: req.assertPublishAuthorized,
       })
     }
 
@@ -713,9 +718,19 @@ export class OperationRegistry {
     stagingOpId: string
     principal: AuthPrincipal
     validatedInput: unknown
+    expectedLatestRevision?: number
+    assertPublishAuthorized?: () => void
   }): void {
-    const { definition, store, job, stagingOpId, principal, validatedInput } =
-      params
+    const {
+      definition,
+      store,
+      job,
+      stagingOpId,
+      principal,
+      validatedInput,
+      expectedLatestRevision,
+      assertPublishAuthorized,
+    } = params
     const controller = new AbortController()
     this.activeJobControllers.set(job.jobId, controller)
 
@@ -804,6 +819,8 @@ export class OperationRegistry {
             stagedFileName: outcome.stagedFileName,
             expectedSha256: outcome.expectedSha256,
             expectedByteLength: outcome.expectedByteLength,
+            expectedLatestRevision,
+            assertPublishAuthorized,
             artifactId: outcome.artifactId,
             kind: outcome.artifactKind,
             name: outcome.artifactName,
@@ -827,6 +844,7 @@ export class OperationRegistry {
             jobId: job.jobId,
             actorId: principal.actorId,
             result: validated,
+            assertPublishAuthorized,
           })
         }
       } catch (err) {
@@ -943,8 +961,8 @@ export class OperationRegistry {
     ) {
       throw new CoreStoreError(
         "PERMISSION_DENIED",
-        `Principal "${params.principal.actorId}" is not authorized for project "${job.projectId}".`,
-        { details: { workspaceId: job.workspaceId, projectId: job.projectId, jobId: job.jobId } },
+        `Principal "${params.principal.actorId}" is not authorized for job "${job.jobId}".`,
+        { details: { jobId: job.jobId } },
       )
     }
     return job
@@ -972,8 +990,8 @@ export class OperationRegistry {
     ) {
       throw new CoreStoreError(
         "PERMISSION_DENIED",
-        `Principal "${params.principal.actorId}" is not authorized for project "${job.projectId}".`,
-        { details: { workspaceId: job.workspaceId, projectId: job.projectId, jobId: job.jobId } },
+        `Principal "${params.principal.actorId}" is not authorized for job "${job.jobId}".`,
+        { details: { jobId: job.jobId } },
       )
     }
 
@@ -1022,6 +1040,19 @@ export function registerBuiltinProbeOperations(
     idempotencyRequired: false,
     projectScoped: false,
     async execute(input, ctx) {
+      if (ctx.projectId && !ctx.store.getProject(ctx.projectId)) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${ctx.projectId}" does not exist in workspace "${ctx.workspaceId}".`,
+          {
+            details: {
+              workspaceId: ctx.workspaceId,
+              projectId: ctx.projectId,
+            },
+          },
+        )
+      }
+
       const authorizedProjects = input.includeProjects
         ? ctx.store
             .listProjects()
