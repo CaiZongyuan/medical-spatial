@@ -151,11 +151,34 @@ import {
   WorkerNiftiInspectHeaderResponseSchema,
 } from "./io-nifti.js"
 
+import {
+  ImageCropInputSchema,
+  ImageCropOutputSchema,
+  ImageSampleInputSchema,
+  ImageSampleOutputSchema,
+  ImageSliceInputSchema,
+  ImageSliceOutputSchema,
+  SegmentationOverlayInputSchema,
+  SegmentationOverlayOutputSchema,
+  SliceObservationSchema,
+  ViewerSnapshotInputSchema,
+  ViewerSnapshotOutputSchema,
+  WorkerImageCropRequestSchema,
+  WorkerImageCropResponseSchema,
+  WorkerImageSampleRequestSchema,
+  WorkerImageSampleResponseSchema,
+  WorkerImageSliceRequestSchema,
+  WorkerImageSliceResponseSchema,
+  WorkerSegmentationOverlayRequestSchema,
+  WorkerSegmentationOverlayResponseSchema,
+} from "./obs.js"
+
 export * from "./dicom-decode.js"
 export * from "./io-ct.js"
 export * from "./io-nifti.js"
 export * from "./io-seg.js"
 export * from "./mask-checkpoint.js"
+export * from "./obs.js"
 export * from "./operations.js"
 export * from "./paths.js"
 export * from "./projects.js"
@@ -186,6 +209,7 @@ export const ErrorCodeSchema = z.enum([
   "WORKER_FAILED",
   "WORKER_UNAVAILABLE",
   "WORKER_PROTOCOL_MISMATCH",
+  "UI_SESSION_UNAVAILABLE",
   "CANCELLED",
   "INTERNAL_ERROR",
 ])
@@ -445,6 +469,25 @@ export interface ContractJsonSchemas {
     WorkerNiftiDecodeMaskSetData: Record<string, unknown>
     WorkerNiftiDecodeMaskSetRequest: Record<string, unknown>
     WorkerNiftiDecodeMaskSetResponse: Record<string, unknown>
+    SliceObservation: Record<string, unknown>
+    ImageSliceInput: Record<string, unknown>
+    ImageSliceOutput: Record<string, unknown>
+    ImageCropInput: Record<string, unknown>
+    ImageCropOutput: Record<string, unknown>
+    ImageSampleInput: Record<string, unknown>
+    ImageSampleOutput: Record<string, unknown>
+    SegmentationOverlayInput: Record<string, unknown>
+    SegmentationOverlayOutput: Record<string, unknown>
+    ViewerSnapshotInput: Record<string, unknown>
+    ViewerSnapshotOutput: Record<string, unknown>
+    WorkerImageSliceRequest: Record<string, unknown>
+    WorkerImageSliceResponse: Record<string, unknown>
+    WorkerImageCropRequest: Record<string, unknown>
+    WorkerImageCropResponse: Record<string, unknown>
+    WorkerImageSampleRequest: Record<string, unknown>
+    WorkerImageSampleResponse: Record<string, unknown>
+    WorkerSegmentationOverlayRequest: Record<string, unknown>
+    WorkerSegmentationOverlayResponse: Record<string, unknown>
   }
 }
 
@@ -864,6 +907,71 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerNiftiDecodeMaskSetResponse: z.toJSONSchema(
         WorkerNiftiDecodeMaskSetResponseSchema,
+      ) as Record<string, unknown>,
+      SliceObservation: z.toJSONSchema(SliceObservationSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageSliceInput: z.toJSONSchema(ImageSliceInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageSliceOutput: z.toJSONSchema(ImageSliceOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageCropInput: z.toJSONSchema(ImageCropInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageCropOutput: z.toJSONSchema(ImageCropOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageSampleInput: z.toJSONSchema(ImageSampleInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageSampleOutput: z.toJSONSchema(ImageSampleOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationOverlayInput: z.toJSONSchema(
+        SegmentationOverlayInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationOverlayOutput: z.toJSONSchema(
+        SegmentationOverlayOutputSchema,
+      ) as Record<string, unknown>,
+      ViewerSnapshotInput: z.toJSONSchema(ViewerSnapshotInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ViewerSnapshotOutput: z.toJSONSchema(
+        ViewerSnapshotOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerImageSliceRequest: z.toJSONSchema(
+        WorkerImageSliceRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageSliceResponse: z.toJSONSchema(
+        WorkerImageSliceResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerImageCropRequest: z.toJSONSchema(
+        WorkerImageCropRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageCropResponse: z.toJSONSchema(
+        WorkerImageCropResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerImageSampleRequest: z.toJSONSchema(
+        WorkerImageSampleRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageSampleResponse: z.toJSONSchema(
+        WorkerImageSampleResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationOverlayRequest: z.toJSONSchema(
+        WorkerSegmentationOverlayRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSegmentationOverlayResponse: z.toJSONSchema(
+        WorkerSegmentationOverlayResponseSchema,
       ) as Record<string, unknown>,
     },
   }

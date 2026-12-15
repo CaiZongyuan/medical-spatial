@@ -141,6 +141,7 @@ function httpStatusForCoreError(
       return 502
     case "SERVICE_UNREACHABLE":
     case "WORKER_UNAVAILABLE":
+    case "UI_SESSION_UNAVAILABLE":
       return 503
     case "INVALID_ARGUMENT":
     case "UNSUPPORTED_OPERATION":

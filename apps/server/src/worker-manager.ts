@@ -13,6 +13,15 @@ import {
   WorkerDicomDecodeCtResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
+  type WorkerImageCropPayload,
+  WorkerImageCropRequestSchema,
+  WorkerImageCropResponseSchema,
+  type WorkerImageSamplePayload,
+  WorkerImageSampleRequestSchema,
+  WorkerImageSampleResponseSchema,
+  type WorkerImageSlicePayload,
+  WorkerImageSliceRequestSchema,
+  WorkerImageSliceResponseSchema,
   WorkerNiftiDecodeMaskSetRequestSchema,
   WorkerNiftiDecodeMaskSetResponseSchema,
   WorkerNiftiDecodeVolumeRequestSchema,
@@ -31,6 +40,9 @@ import {
   WorkerSegImportResponseSchema,
   WorkerSegReadMaskRequestSchema,
   WorkerSegReadMaskResponseSchema,
+  type WorkerSegmentationOverlayPayload,
+  WorkerSegmentationOverlayRequestSchema,
+  WorkerSegmentationOverlayResponseSchema,
   type HealthData,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -45,6 +57,10 @@ import type {
   NiftiInspectHeaderWorkerRequest,
   NiftiInspectHeaderWorkerResult,
   NiftiWorkerAdapter,
+  ObservationOverlayWorkerResult,
+  ObservationRenderWorkerResult,
+  ObservationSampleWorkerResult,
+  ObservationWorkerAdapter,
   ProbeComputeWorkerAdapter,
   ProbeComputeWorkerRequest,
   ProbeComputeWorkerResult,
@@ -236,7 +252,8 @@ export class WorkerManager
     DicomCtDecodeWorkerAdapter,
     SegImportWorkerAdapter,
     SegReadMaskWorkerAdapter,
-    NiftiWorkerAdapter
+    NiftiWorkerAdapter,
+    ObservationWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -1168,6 +1185,98 @@ export class WorkerManager
       request,
       responseSchema: WorkerNiftiDecodeMaskSetResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
+  }
+
+  async executeImageSlice(
+    payload: WorkerImageSlicePayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<ObservationRenderWorkerResult> {
+    const request = WorkerImageSliceRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `obs-slice-${++this.sequence}`,
+      type: "operation",
+      operation: "image.slice",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "image.slice",
+      request,
+      responseSchema: WorkerImageSliceResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeImageCrop(
+    payload: WorkerImageCropPayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<ObservationRenderWorkerResult> {
+    const request = WorkerImageCropRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `obs-crop-${++this.sequence}`,
+      type: "operation",
+      operation: "image.crop",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "image.crop",
+      request,
+      responseSchema: WorkerImageCropResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeImageSample(
+    payload: WorkerImageSamplePayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<ObservationSampleWorkerResult> {
+    const request = WorkerImageSampleRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `obs-sample-${++this.sequence}`,
+      type: "operation",
+      operation: "image.sample",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "image.sample",
+      request,
+      responseSchema: WorkerImageSampleResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeSegmentationOverlay(
+    payload: WorkerSegmentationOverlayPayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<ObservationOverlayWorkerResult> {
+    const request = WorkerSegmentationOverlayRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `obs-overlay-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.overlay",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.overlay",
+      request,
+      responseSchema: WorkerSegmentationOverlayResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
       options,
     })
   }
