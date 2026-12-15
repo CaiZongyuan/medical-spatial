@@ -8,6 +8,8 @@ import os
 import platform
 from typing import Any
 
+from .geometry import GeometryValidationError, SCHEMA_VERSION, run_geometry_probe
+
 PROTOCOL_VERSION = 1
 ENGINE_VERSION = "0.1.0"
 
@@ -68,6 +70,99 @@ def handle_message(payload: Any) -> tuple[dict[str, Any], bool]:
 
     msg_id = payload.get("id")
     msg_type = payload.get("type")
+
+    if "schemaVersion" in payload:
+        version = payload["schemaVersion"]
+        if isinstance(version, bool) or not isinstance(version, int):
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": False,
+                    "error": {
+                        "code": "INVALID_ARGUMENT",
+                        "message": "Worker message schemaVersion must be an integer.",
+                        "retryable": False,
+                    },
+                },
+                False,
+            )
+        if version != SCHEMA_VERSION:
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": False,
+                    "error": {
+                        "code": "UNSUPPORTED_SCHEMA_VERSION",
+                        "message": f"Unsupported schemaVersion {version}; worker supports schemaVersion {SCHEMA_VERSION}.",
+                        "details": {
+                            "receivedSchemaVersion": version,
+                            "supportedSchemaVersion": SCHEMA_VERSION,
+                        },
+                        "retryable": False,
+                        "suggestions": [
+                            f"Migrate the request to schemaVersion {SCHEMA_VERSION} or upgrade the spatial worker."
+                        ],
+                    },
+                },
+                False,
+            )
+
+    if msg_type == "operation":
+        operation = payload.get("operation")
+        if operation == "geometry.probe":
+            try:
+                result = run_geometry_probe(payload.get("payload"))
+            except GeometryValidationError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing geometry.probe.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "geometry.probe",
+                    "result": result,
+                },
+                False,
+            )
+
+        return (
+            {
+                "schemaVersion": SCHEMA_VERSION,
+                "id": msg_id,
+                "ok": False,
+                "error": {
+                    "code": "UNSUPPORTED_OPERATION",
+                    "message": f"Unsupported worker operation: {operation!r}",
+                    "retryable": False,
+                },
+            },
+            False,
+        )
 
     if msg_type == "probe":
         verify_imports = bool(payload.get("verifyImports", False))

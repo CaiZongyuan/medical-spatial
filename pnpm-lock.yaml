@@ -29,6 +29,9 @@ importers:
       '@medical-spatial/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@medical-spatial/spatial':
+        specifier: workspace:*
+        version: link:../../packages/spatial
       hono:
         specifier: 5.0.3
         version: 5.0.3
@@ -146,6 +149,12 @@ importers:
       zod:
         specifier: 4.6.7
         version: 4.6.7
+
+  packages/spatial:
+    dependencies:
+      '@medical-spatial/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
 packages:
 

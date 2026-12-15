@@ -6,5 +6,5 @@
     "lib": ["ES2023"],
     "types": []
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests", "vectors"]
 }

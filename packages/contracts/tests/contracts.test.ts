@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest"
+import geometryVectors from "../vectors/geometry-v1.json"
 import {
   ApiErrorResponseSchema,
+  ArtifactRefSchema,
+  AssetRefSchema,
   HealthResponseSchema,
+  PatientSpatialReferenceSchema,
+  RegularGridSchema,
   SCHEMA_VERSION,
+  SpatialReferenceSchema,
+  VolumeArrayDescriptorSchema,
   WORKER_PROTOCOL_VERSION,
   WorkerProbeRequestSchema,
   WorkerProbeResponseSchema,
+  checkSchemaVersion,
   containsLocalFilesystemPath,
   exportContractJsonSchemas,
   sanitizePublicMessage,
@@ -148,5 +156,84 @@ describe("@medical-spatial/contracts", () => {
     expect(exported.schemas.ApiError).toMatchObject({
       type: "object",
     })
+    expect(exported.schemas.RegularGrid).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.VolumeArrayDescriptor).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.SpatialReference).toBeTruthy()
+    expect(exported.schemas.GeometryProbeRequest).toMatchObject({
+      type: "object",
+    })
+    expect(exported.schemas.GeometryProbeResponse).toMatchObject({
+      type: "object",
+    })
+  })
+
+  it("validates shared geometry-v1.json spatial vectors, non-patient spaces, and version compatibility", () => {
+    const artifactRef = ArtifactRefSchema.parse(geometryVectors.artifactRefSample)
+    expect(artifactRef).toEqual({ id: "vol-phantom-001", revision: 1 })
+
+    const assetRef = AssetRefSchema.parse(geometryVectors.assetRefSample)
+    expect(assetRef.byteLength).toBe(3978)
+
+    // Reject path-leaking assetId
+    expect(
+      AssetRefSchema.safeParse({
+        ...geometryVectors.assetRefSample,
+        assetId: "C:\\Users\\alice\\secret.dcm",
+      }).success,
+    ).toBe(false)
+
+    // Discriminated union allows patient LPS and non-patient slide/image-pixel spaces
+    const refs = geometryVectors.spatialReferences.map((ref) =>
+      SpatialReferenceSchema.parse(ref),
+    )
+    expect(refs.map((r) => r.kind)).toEqual(["patient", "slide", "image-pixel"])
+    expect(refs[1]).toMatchObject({
+      kind: "slide",
+      coordinateSystem: "level0-pixel",
+      unit: "pixel",
+    })
+    // PatientSpatialReferenceSchema strictly rejects slide/non-LPS
+    expect(PatientSpatialReferenceSchema.safeParse(refs[1]).success).toBe(false)
+
+    // Physical RegularGrid vs VolumeArrayDescriptor remain distinct schemas
+    const grid = RegularGridSchema.parse(
+      geometryVectors.anisotropicPhantomCase.grid,
+    )
+    const arrDesc = VolumeArrayDescriptorSchema.parse(
+      geometryVectors.anisotropicPhantomCase.expectedArrayDescriptor,
+    )
+    expect(grid.dimensionsXYZ).toEqual([17, 13, 9])
+    expect(arrDesc.shapeZYX).toEqual([9, 13, 17])
+    expect(arrDesc.memoryOrder).toBe("zyx")
+    expect(grid.storageOrder).toBe("x-fastest")
+
+    // Forward-compatible additive field on schemaVersion: 1 is preserved
+    const v1Check = checkSchemaVersion(
+      geometryVectors.versionCompatibilityCases.forwardCompatibleAdditiveV1,
+    )
+    expect(v1Check.ok).toBe(true)
+    const parsedAdditive = RegularGridSchema.parse(
+      geometryVectors.versionCompatibilityCases.forwardCompatibleAdditiveV1,
+    ) as Record<string, unknown>
+    expect(parsedAdditive.futureAdditiveField).toBe("v1.1-extra-metadata")
+
+    // Breaking schemaVersion: 2 fails explicitly with UNSUPPORTED_SCHEMA_VERSION + migration guidance
+    const v2Check = checkSchemaVersion(
+      geometryVectors.versionCompatibilityCases.unsupportedSchemaVersionV2,
+    )
+    expect(v2Check.ok).toBe(false)
+    if (!v2Check.ok) {
+      expect(v2Check.code).toBe("UNSUPPORTED_SCHEMA_VERSION")
+      expect(v2Check.suggestions[0]).toContain("schemaVersion 1")
+    }
+    expect(
+      RegularGridSchema.safeParse(
+        geometryVectors.versionCompatibilityCases.unsupportedSchemaVersionV2,
+      ).success,
+    ).toBe(false)
   })
 })

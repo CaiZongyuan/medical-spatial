@@ -10,8 +10,9 @@ Enforced automatically by `pnpm check:deps` (`scripts/check-deps.mjs`):
 
 | Directory | Package | Responsibility | Must NOT Depend On |
 | --- | --- | --- | --- |
-| `packages/contracts/` | `@medical-spatial/contracts` | Single-source Zod v4 (Standard Schema v1) runtime schemas, JSON Schema exports, TS types, path-redaction helpers | Workspace packages, Hono, React, Cornerstone, UI SDK, Pi, `node:*` |
-| `apps/server/` | `@medical-spatial/server` | Hono 5 HTTP adapter, SQLite probe/store (`node:sqlite`), managed Python Worker lifecycle | React, Cornerstone, UI SDK, Pi, Studio |
+| `packages/contracts/` | `@medical-spatial/contracts` | Single-source Zod v4 (Standard Schema v1) runtime schemas, JSON Schema exports, TS types, path-redaction helpers, shared `vectors/` | Workspace packages, Hono, React, Cornerstone, UI SDK, Pi, `node:*` |
+| `packages/spatial/` | `@medical-spatial/spatial` | Pure Node/browser-safe spatial geometry engine (RegularGrid validation, voxel<->LPS affine/inverse, RAS->LPS transform chains, subgrid, grid comparison, deterministic phantom) | All workspace packages except `@medical-spatial/contracts`; Hono, React, Cornerstone, UI SDK, Pi, `node:*` |
+| `apps/server/` | `@medical-spatial/server` | Hono 5 HTTP adapter, SQLite probe/store (`node:sqlite`), managed Python Worker lifecycle, public geometry probe | React, Cornerstone, UI SDK, Pi, Studio |
 | `engine/spatial/` | `medical-spatial-engine` (Python, `uv`) | Managed Python spatial worker over stdio JSONL (`numpy`, `SimpleITK`, `vtk`, `pydicom`, `zstandard`) | External auth, direct authoritative SQLite writes |
 | `integrations/host-example/` | `@medical-spatial/host-example` | Minimal pure vanilla TypeScript/Vite native DOM embeddable viewport host | React, UI SDK, Studio, Server internals, Hono |
 | `apps/studio/` | `@medical-spatial/studio` | First-party React 19 + Vite + Tailwind + shadcn (`--base ui-sdk`) workbench | Server internals, Hono, `node:sqlite`, direct DB access |

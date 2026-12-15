@@ -17,6 +17,10 @@ test("passes on the real Medical Spatial workspace", () => {
     [],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/spatial"].workspaceDependencies,
+    ["@medical-spatial/contracts"],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/host-example"].workspaceDependencies,
     ["@medical-spatial/contracts"],
   )
@@ -80,6 +84,23 @@ test("catches dependency direction and boundary escape violations", () => {
     )
     write("apps/server/src/index.ts", "export const ok = true\n")
 
+    // 5. spatial importing hono, server, and node:fs
+    write(
+      "packages/spatial/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/spatial",
+        dependencies: {
+          "@medical-spatial/contracts": "workspace:*",
+          "@medical-spatial/server": "workspace:*",
+          hono: "5.0.3",
+        },
+      }),
+    )
+    write(
+      "packages/spatial/src/index.ts",
+      'import { readFileSync } from "node:fs"\nexport const bad = readFileSync\n',
+    )
+
     const result = checkWorkspaceDependencies(fixtureRoot)
     assert.equal(result.ok, false)
 
@@ -90,6 +111,9 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/host-example:react"))
     assert.ok(reasons.includes("@medical-spatial/studio:../../server/src/app.js"))
     assert.ok(reasons.includes("@medical-spatial/server:@cornerstonejs/core"))
+    assert.ok(reasons.includes("@medical-spatial/spatial:@medical-spatial/server"))
+    assert.ok(reasons.includes("@medical-spatial/spatial:hono"))
+    assert.ok(reasons.includes("@medical-spatial/spatial:node:fs"))
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }

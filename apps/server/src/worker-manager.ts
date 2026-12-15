@@ -4,9 +4,14 @@ import { dirname, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 import {
+  type ApiError,
+  type GeometryProbeRequest,
+  type GeometryProbeRuntimeResult,
   SCHEMA_VERSION,
   WORKER_PROTOCOL_VERSION,
   WorkerErrorResponseSchema,
+  WorkerGeometryProbeResponseSchema,
+  WorkerOperationRequestSchema,
   WorkerProbeRequestSchema,
   WorkerProbeResponseSchema,
   type HealthData,
@@ -14,6 +19,10 @@ import {
 } from "@medical-spatial/contracts"
 
 export type WorkerHealth = HealthData["worker"]
+
+export type WorkerGeometryProbeCallResult =
+  | { ok: true; result: GeometryProbeRuntimeResult }
+  | { ok: false; error: ApiError }
 
 export interface WorkerCommandSpec {
   command: string
@@ -508,6 +517,157 @@ export class WorkerManager {
       return this.recoverPromise
     }
     return this.probePersistent(verifyImports)
+  }
+
+  private parseGeometryProbeLine(
+    rawLine: string,
+  ): WorkerGeometryProbeCallResult {
+    let decoded: unknown
+    try {
+      decoded = JSON.parse(rawLine)
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_FAILED",
+          message: "Spatial worker returned malformed JSON for geometry.probe.",
+          retryable: true,
+        },
+      }
+    }
+
+    const parsedOk = WorkerGeometryProbeResponseSchema.safeParse(decoded)
+    if (parsedOk.success) {
+      return { ok: true, result: parsedOk.data.result }
+    }
+
+    const parsedErr = WorkerErrorResponseSchema.safeParse(decoded)
+    if (parsedErr.success) {
+      return {
+        ok: false,
+        error: {
+          ...parsedErr.data.error,
+          message: sanitizePublicMessage(
+            parsedErr.data.error.message,
+            "Spatial worker rejected geometry.probe request.",
+          ),
+        },
+      }
+    }
+
+    return {
+      ok: false,
+      error: {
+        code: "WORKER_FAILED",
+        message:
+          "Spatial worker returned an invalid geometry.probe response schema.",
+        retryable: true,
+      },
+    }
+  }
+
+  private async runGeometryProbeOnProcess(
+    proc: WorkerProcessHandle,
+    payload: GeometryProbeRequest,
+  ): Promise<WorkerGeometryProbeCallResult> {
+    const requestId = `geo-${++this.sequence}`
+    const request = WorkerOperationRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: requestId,
+      type: "operation",
+      operation: "geometry.probe",
+      payload,
+    })
+
+    const timeoutMs = Math.max(this.probeTimeoutMs, 15_000)
+    try {
+      const rawLine = await proc.sendRequest(request, timeoutMs)
+      return this.parseGeometryProbeLine(rawLine)
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.message === "WORKER_TIMEOUT"
+      return {
+        ok: false,
+        error: {
+          code: isTimeout ? "WORKER_FAILED" : "WORKER_UNAVAILABLE",
+          message: isTimeout
+            ? "Spatial worker timed out while executing geometry.probe."
+            : "Spatial worker exited unexpectedly during geometry.probe.",
+          retryable: true,
+        },
+      }
+    }
+  }
+
+  async executeGeometryProbe(
+    payload: GeometryProbeRequest,
+  ): Promise<WorkerGeometryProbeCallResult> {
+    if (!this.persistent) {
+      let proc: WorkerProcessHandle
+      try {
+        proc = await this.spawnWorkerProcess()
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: "WORKER_UNAVAILABLE",
+            message:
+              "Spatial worker process could not be started for geometry.probe.",
+            retryable: true,
+          },
+        }
+      }
+
+      this.ephemeralProcesses.add(proc)
+      try {
+        if (this.closed) {
+          return {
+            ok: false,
+            error: {
+              code: "WORKER_UNAVAILABLE",
+              message: "Spatial worker manager is shutting down.",
+              retryable: true,
+            },
+          }
+        }
+        return await this.runGeometryProbeOnProcess(proc, payload)
+      } finally {
+        try {
+          await proc.terminate()
+        } finally {
+          this.ephemeralProcesses.delete(proc)
+        }
+      }
+    }
+
+    if (this.unexpectedExit && !this.activeProcess && !this.spawnPromise) {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_UNAVAILABLE",
+          message:
+            "Spatial worker exited unexpectedly. Recover the worker before probing.",
+          retryable: true,
+          suggestions: ["Call POST /v1/worker/recover to restart the worker."],
+        },
+      }
+    }
+
+    let proc: WorkerProcessHandle
+    try {
+      proc = await this.ensurePersistentProcess()
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "WORKER_UNAVAILABLE",
+          message:
+            "Spatial worker process could not be started for geometry.probe.",
+          retryable: true,
+        },
+      }
+    }
+
+    return this.runGeometryProbeOnProcess(proc, payload)
   }
 
   async recover(): Promise<WorkerHealth> {
