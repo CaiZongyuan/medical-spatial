@@ -27,6 +27,10 @@ import {
   WorkerProbeResponseSchema,
   type WorkerProgressMessage,
   WorkerProgressMessageSchema,
+  WorkerSegImportRequestSchema,
+  WorkerSegImportResponseSchema,
+  WorkerSegReadMaskRequestSchema,
+  WorkerSegReadMaskResponseSchema,
   type HealthData,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -44,6 +48,12 @@ import type {
   ProbeComputeWorkerAdapter,
   ProbeComputeWorkerRequest,
   ProbeComputeWorkerResult,
+  SegImportWorkerAdapter,
+  SegImportWorkerRequest,
+  SegImportWorkerResult,
+  SegReadMaskWorkerAdapter,
+  SegReadMaskWorkerRequest,
+  SegReadMaskWorkerResult,
 } from "@medical-spatial/core"
 
 export type WorkerHealth = HealthData["worker"]
@@ -224,6 +234,8 @@ export class WorkerManager
   implements
     ProbeComputeWorkerAdapter,
     DicomCtDecodeWorkerAdapter,
+    SegImportWorkerAdapter,
+    SegReadMaskWorkerAdapter,
     NiftiWorkerAdapter
 {
   private readonly persistent: boolean
@@ -1031,6 +1043,57 @@ export class WorkerManager
           },
         }
       }
+    })
+  }
+
+  async executeSegImport(
+    payload: SegImportWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SegImportWorkerResult> {
+    const request = WorkerSegImportRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `seg-import-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.import",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.import",
+      request,
+      responseSchema: WorkerSegImportResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 120_000),
+      options,
+    })
+  }
+
+  async executeSegReadMask(
+    payload: SegReadMaskWorkerRequest,
+    options?: {
+      signal?: AbortSignal
+    },
+  ): Promise<SegReadMaskWorkerResult> {
+    const request = WorkerSegReadMaskRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `seg-read-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.readMask",
+      payload: {
+        schemaVersion: SCHEMA_VERSION,
+        ...payload,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.readMask",
+      request,
+      responseSchema: WorkerSegReadMaskResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
     })
   }
 

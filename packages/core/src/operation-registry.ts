@@ -74,6 +74,11 @@ import {
   registerBuiltinNiftiImportOperations,
 } from "./nifti-operations.js"
 import { stagingDirPath } from "./paths.js"
+import {
+  type SegImportWorkerAdapter,
+  type SegReadMaskWorkerAdapter,
+  registerBuiltinSegmentationOperations,
+} from "./seg-operations.js"
 import type {
   StagedCasFileInput,
   StagedMultiArtifactEntry,
@@ -287,6 +292,8 @@ export interface DicomCtDecodeWorkerAdapter {
 export interface CoreOperationsWorkerAdapter
   extends ProbeComputeWorkerAdapter,
     Partial<DicomCtDecodeWorkerAdapter>,
+    Partial<SegImportWorkerAdapter>,
+    Partial<SegReadMaskWorkerAdapter>,
     Partial<NiftiWorkerAdapter> {}
 
 export interface OperationRegistryOptions {
@@ -1960,6 +1967,21 @@ export function registerDefaultCoreOperations(
       options?.workerAdapter &&
       typeof options.workerAdapter.executeDicomDecodeCt === "function"
         ? (options.workerAdapter as DicomCtDecodeWorkerAdapter)
+        : undefined,
+    allowedImportRoots: options?.allowedImportRoots,
+    nowMs: options?.nowMs,
+    getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinSegmentationOperations(registry, {
+    segImportWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegImport === "function"
+        ? (options.workerAdapter as SegImportWorkerAdapter)
+        : undefined,
+    segReadMaskWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegReadMask === "function"
+        ? (options.workerAdapter as SegReadMaskWorkerAdapter)
         : undefined,
     allowedImportRoots: options?.allowedImportRoots,
     nowMs: options?.nowMs,

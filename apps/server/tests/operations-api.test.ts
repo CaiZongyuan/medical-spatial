@@ -229,22 +229,21 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
 
     expect(httpOps).toEqual(sdkOps)
     expect(cliOps).toEqual(sdkOps)
-    const opIds = sdkOps.map((o) => o.id)
-    expect(opIds).toEqual([...opIds].sort((a, b) => a.localeCompare(b)))
-    expect(opIds).toEqual(
-      expect.arrayContaining([
-        "nifti.importMask",
-        "nifti.importVolume",
-        "nifti.inspectHeader",
-        "probe.asyncCompute",
-        "probe.syncRead",
-        "project.create",
-        "project.inspect",
-        "project.list",
-        "study.import",
-        "workspace.inspect",
-      ]),
-    )
+    expect(sdkOps.map((o) => o.id)).toEqual([
+      "nifti.importMask",
+      "nifti.importVolume",
+      "nifti.inspectHeader",
+      "probe.asyncCompute",
+      "probe.syncRead",
+      "project.create",
+      "project.inspect",
+      "project.list",
+      "segmentation.import",
+      "segmentation.inspect",
+      "segmentation.readMask",
+      "study.import",
+      "workspace.inspect",
+    ])
     expect(hasLeakedPathInJson(cliListBody)).toBe(false)
 
     // CLI describe human-readable help derived from runtime JSON Schema
@@ -798,7 +797,7 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     const cliSchemas = await execFileAsync(
       process.execPath,
       [honoCliJs, "request", "/v1/schemas", "src/app.ts"],
-      { cwd: serverDir, timeout: 20_000 },
+      { cwd: serverDir, timeout: 20_000, maxBuffer: 10 * 1024 * 1024 },
     )
     const cliSchemasEnvelope = JSON.parse(cliSchemas.stdout.trim()) as {
       ok: boolean

@@ -38,6 +38,9 @@ Commands:
   project use <projectId>               Select active project in caller-local CLI context file
   project inspect                       Inspect project metadata, entry scene, artifact catalog, and available operations
   study import                          Import a single-frame CT DICOM directory via study.import
+  segmentation import                   Import a multi-frame DICOM BINARY SEG bound to a pinned CT volume
+  segmentation inspect                  Inspect a pinned segmentation revision (segments, overlaps, approvedHead)
+  segmentation read-mask                Read a local bitmap slice or ROI from a segment's D05 checkpoint
   nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
   nifti import-volume                   Import a NIfTI (.nii/.nii.gz) volume via nifti.importVolume
   nifti import-mask                     Import NIfTI reference label mask(s) bound to a pinned reference volume
@@ -71,13 +74,21 @@ Project & Query Options:
   --cursor <cursor>                     Opaque pagination cursor
   --range <start-end>                   Byte range for 'assets read' (e.g. 0-63 or bytes=0-63)
   --out <file>                          Write raw bytes to file (for 'assets read' or 'volume slice')
-  --path <dir-or-file>                  Authorized local DICOM directory or NIfTI file/directory path
-  --upload <id>                         Active uploadSessionId staged via POST /v1/uploads (for 'nifti ...')
+  --path <dir-or-file>                  Authorized local DICOM directory, SEG file, or NIfTI file/directory path
+  --upload <uploadSessionId>            Active uploadSessionId staged via POST /v1/uploads
+  --file-name <name>                    Optional staged filename within an upload session (for 'segmentation import')
   --file <name>                         Optional filename inside directory or upload session (for 'nifti ...')
+  --volume <id>@<rev>                   Pinned volume artifact reference (for 'volume slice', 'segmentation import')
   --reference-volume <id>@<rev>         Pinned reference volume artifact (for 'nifti import-mask' / 'nifti inspect')
-  --segment <id=label[:file[:val]]>     Repeatable segment descriptor for 'nifti import-mask'
+  --segmentation <id>@<rev>             Pinned segmentation artifact reference (for 'segmentation inspect/read-mask')
+  --segment <val>                       Segment ID (for 'segmentation read-mask') or repeatable id=label[:file[:val]] (for 'nifti import-mask')
+  --segment-number <n>                  Positive DICOM SegmentNumber (for 'segmentation read-mask')
+  --z <index>                           Zero-based global axial slice index (for 'segmentation read-mask')
+  --z-range <z0,z1>                     Half-open global Z range (for 'segmentation read-mask')
+  --bbox2d <x0,x1,y0,y1>                Optional half-open 2D ROI (for 'segmentation read-mask')
+  --roi <x0,x1,y0,y1,z0,z1>             Half-open 3D ROI (for 'segmentation read-mask')
+  --encoding <packed-lsb|u8-base64>     Mask bitmap encoding (default: packed-lsb)
   --intensity-unit <unit>               Optional explicit intensity unit for 'nifti import-volume'
-  --volume <id>@<rev>                   Pinned volume artifact reference (for 'volume slice')
   --index <z>                           Zero-based axial slice index (for 'volume slice')
   --sample-xy <x,y>                     Optional zero-based in-slice coordinate to evaluate world LPS & HU
 
@@ -540,11 +551,19 @@ export async function runMedicalCli(
         out: { type: "string" },
         path: { type: "string" },
         upload: { type: "string" },
+        "file-name": { type: "string" },
         file: { type: "string" },
         "reference-volume": { type: "string" },
-        segment: { type: "string", multiple: true },
         "intensity-unit": { type: "string" },
         volume: { type: "string" },
+        segmentation: { type: "string" },
+        segment: { type: "string", multiple: true },
+        "segment-number": { type: "string" },
+        z: { type: "string" },
+        "z-range": { type: "string" },
+        bbox2d: { type: "string" },
+        roi: { type: "string" },
+        encoding: { type: "string" },
         index: { type: "string" },
         "sample-xy": { type: "string" },
         input: { type: "string" },
@@ -913,6 +932,304 @@ export async function runMedicalCli(
         io.stdout(`Completed study.import\n`)
       }
       return 0
+    }
+
+    if (cmd === "segmentation") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+
+      if (sub === "import") {
+        const volumeArg = values.volume?.trim()
+        if (!volumeArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--volume <artifactId>@<revision>" is required for "medical segmentation import".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const volumeRef = parsePinnedArtifactRef(volumeArg)
+        const rawPath = values.path?.trim()
+        const rawUpload = values.upload?.trim()
+        if ((rawPath ? 1 : 0) + (rawUpload ? 1 : 0) !== 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Specify exactly one of "--path <seg>" or "--upload <uploadSessionId>" for "medical segmentation import".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const source = rawPath
+          ? { kind: "directory" as const, path: resolve(rawPath) }
+          : {
+              kind: "uploadSession" as const,
+              uploadSessionId: rawUpload!,
+              ...(values["file-name"]?.trim()
+                ? { fileName: values["file-name"].trim() }
+                : {}),
+            }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-seg-import-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const name = values.name?.trim() || undefined
+
+        const submitRes = await client.executeOperation(
+          "segmentation.import",
+          {
+            volume: volumeRef,
+            source,
+            ...(name ? { name } : {}),
+          },
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+          },
+        )
+
+        if (isAsyncOperationResponse(submitRes) && values.wait) {
+          io.stderr(
+            `[medical] waiting for segmentation.import job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 120_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted segmentation.import job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed segmentation.import\n`)
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical segmentation inspect".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const inspected = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .segmentations.inspect(segRef.id, segRef.revision)
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "segmentation.inspect", data: inspected },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Segmentation: ${inspected.segmentation.id}@${inspected.segmentation.revision} "${inspected.name}"\n` +
+              `Target CT: ${inspected.targetVolume.id}@${inspected.targetVolume.revision} | Approved head: ${inspected.approvedHead ? `${inspected.approvedHead.id}@${inspected.approvedHead.revision}` : "null (reference)"}\n` +
+              `Segments (${inspected.segmentCount}):\n`,
+          )
+          for (const seg of inspected.segments) {
+            io.stdout(
+              `  - #${seg.segmentNumber} ${seg.segmentId} "${seg.label}": ${seg.voxelCount} voxels (${seg.volumeMl} mL) chunks=${seg.checkpointIndex.chunks.length}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "read-mask") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical segmentation read-mask".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const rawSegmentFlags = values.segment ?? []
+        if (rawSegmentFlags.length > 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segment" may only be specified once for "medical segmentation read-mask".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segmentId = rawSegmentFlags[0]?.trim() || undefined
+        const segmentNumber =
+          values["segment-number"] !== undefined
+            ? parseIntArg(values["segment-number"], "segment-number")
+            : undefined
+        if (!segmentId && segmentNumber === undefined) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Specify "--segment <segmentId>" or "--segment-number <n>" for "medical segmentation read-mask".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const parseTuple = (
+          raw: string,
+          expectedLen: number,
+          flagName: string,
+        ): number[] => {
+          const parts = raw.split(",").map((p) => Number(p.trim()))
+          if (
+            parts.length !== expectedLen ||
+            parts.some((n) => !Number.isInteger(n) || n < 0)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--${flagName}" must contain ${expectedLen} comma-separated non-negative integers.`,
+              httpStatus: 400,
+              retryable: false,
+              details: { flag: flagName },
+            })
+          }
+          return parts
+        }
+
+        const zSlice =
+          values.z !== undefined ? parseIntArg(values.z, "z") : undefined
+        const zRange = values["z-range"]?.trim()
+          ? (parseTuple(values["z-range"].trim(), 2, "z-range") as [
+              number,
+              number,
+            ])
+          : undefined
+        const bbox2d = values.bbox2d?.trim()
+          ? (parseTuple(values.bbox2d.trim(), 4, "bbox2d") as [
+              number,
+              number,
+              number,
+              number,
+            ])
+          : undefined
+        const roiIjk = values.roi?.trim()
+          ? (parseTuple(values.roi.trim(), 6, "roi") as [
+              number,
+              number,
+              number,
+              number,
+              number,
+              number,
+            ])
+          : undefined
+        const encodingRaw = values.encoding?.trim()
+        if (
+          encodingRaw &&
+          encodingRaw !== "packed-lsb" &&
+          encodingRaw !== "u8-base64"
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--encoding" must be "packed-lsb" or "u8-base64".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const maskRes = await client.projects
+          .open(projId, { workspaceId: wsId })
+          .segmentations.readMask(segRef.id, segRef.revision, {
+            segmentId,
+            segmentNumber,
+            zSlice,
+            zRange,
+            bbox2d,
+            roiIjk,
+            encoding:
+              (encodingRaw as "packed-lsb" | "u8-base64" | undefined) ??
+              "packed-lsb",
+          })
+
+        const { rawBytes: _rawBytes, unpackSlice: _unpack, ...serializable } =
+          maskRes
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "segmentation.readMask",
+                data: serializable,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Mask: ${maskRes.segmentation.id}@${maskRes.segmentation.revision} ${maskRes.segmentId} (#${maskRes.segmentNumber} "${maskRes.segmentLabel}")\n` +
+              `ROI: [${maskRes.roiIjk.join(", ")}] dims=[${maskRes.dimensionsXYZ.join("x")}] nonEmpty=${maskRes.nonEmptyVoxelCount} chunksDecoded=[${maskRes.decodedChunkIndices.join(",")}]\n` +
+              `Bytes: ${maskRes.dataByteLength}B (${maskRes.encoding}, sha256=${maskRes.dataSha256.slice(0, 12)}...)\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", or "read-mask".`,
+        httpStatus: 400,
+        retryable: false,
+      })
     }
 
     if (cmd === "nifti") {

@@ -108,6 +108,29 @@ import {
 } from "./io-ct.js"
 
 import {
+  DicomCodedEntrySchema,
+  SegmentationImportInputSchema,
+  SegmentationImportOutputSchema,
+  SegmentationImportSourceSchema,
+  SegmentationInspectInputSchema,
+  SegmentationInspectOutputSchema,
+  SegmentationOverlapEntrySchema,
+  SegmentationPayloadSchema,
+  SegmentationReadMaskInputSchema,
+  SegmentationReadMaskOutputSchema,
+  SegmentationSegmentRecordSchema,
+  SegmentationSourceMetadataSchema,
+  WorkerSegImportDataSchema,
+  WorkerSegImportPayloadSchema,
+  WorkerSegImportRequestSchema,
+  WorkerSegImportResponseSchema,
+  WorkerSegReadMaskDataSchema,
+  WorkerSegReadMaskPayloadSchema,
+  WorkerSegReadMaskRequestSchema,
+  WorkerSegReadMaskResponseSchema,
+} from "./io-seg.js"
+
+import {
   NiftiHeaderCalibrationSchema,
   NiftiImportMaskInputSchema,
   NiftiImportMaskOutputSchema,
@@ -131,6 +154,7 @@ import {
 export * from "./dicom-decode.js"
 export * from "./io-ct.js"
 export * from "./io-nifti.js"
+export * from "./io-seg.js"
 export * from "./mask-checkpoint.js"
 export * from "./operations.js"
 export * from "./paths.js"
@@ -383,6 +407,26 @@ export interface ContractJsonSchemas {
     WorkerDicomDecodeCtData: Record<string, unknown>
     WorkerDicomDecodeCtRequest: Record<string, unknown>
     WorkerDicomDecodeCtResponse: Record<string, unknown>
+    DicomCodedEntry: Record<string, unknown>
+    SegmentationSourceMetadata: Record<string, unknown>
+    SegmentationSegmentRecord: Record<string, unknown>
+    SegmentationOverlapEntry: Record<string, unknown>
+    SegmentationPayload: Record<string, unknown>
+    SegmentationImportSource: Record<string, unknown>
+    SegmentationImportInput: Record<string, unknown>
+    SegmentationImportOutput: Record<string, unknown>
+    SegmentationInspectInput: Record<string, unknown>
+    SegmentationInspectOutput: Record<string, unknown>
+    SegmentationReadMaskInput: Record<string, unknown>
+    SegmentationReadMaskOutput: Record<string, unknown>
+    WorkerSegImportPayload: Record<string, unknown>
+    WorkerSegImportData: Record<string, unknown>
+    WorkerSegImportRequest: Record<string, unknown>
+    WorkerSegImportResponse: Record<string, unknown>
+    WorkerSegReadMaskPayload: Record<string, unknown>
+    WorkerSegReadMaskData: Record<string, unknown>
+    WorkerSegReadMaskRequest: Record<string, unknown>
+    WorkerSegReadMaskResponse: Record<string, unknown>
     NiftiImportSource: Record<string, unknown>
     NiftiHeaderCalibration: Record<string, unknown>
     NiftiInspectHeaderInput: Record<string, unknown>
@@ -700,6 +744,69 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerDicomDecodeCtResponse: z.toJSONSchema(
         WorkerDicomDecodeCtResponseSchema,
+      ) as Record<string, unknown>,
+      DicomCodedEntry: z.toJSONSchema(DicomCodedEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationSourceMetadata: z.toJSONSchema(
+        SegmentationSourceMetadataSchema,
+      ) as Record<string, unknown>,
+      SegmentationSegmentRecord: z.toJSONSchema(
+        SegmentationSegmentRecordSchema,
+      ) as Record<string, unknown>,
+      SegmentationOverlapEntry: z.toJSONSchema(
+        SegmentationOverlapEntrySchema,
+      ) as Record<string, unknown>,
+      SegmentationPayload: z.toJSONSchema(SegmentationPayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationImportSource: z.toJSONSchema(
+        SegmentationImportSourceSchema,
+      ) as Record<string, unknown>,
+      SegmentationImportInput: z.toJSONSchema(
+        SegmentationImportInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationImportOutput: z.toJSONSchema(
+        SegmentationImportOutputSchema,
+      ) as Record<string, unknown>,
+      SegmentationInspectInput: z.toJSONSchema(
+        SegmentationInspectInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationInspectOutput: z.toJSONSchema(
+        SegmentationInspectOutputSchema,
+      ) as Record<string, unknown>,
+      SegmentationReadMaskInput: z.toJSONSchema(
+        SegmentationReadMaskInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationReadMaskOutput: z.toJSONSchema(
+        SegmentationReadMaskOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSegImportPayload: z.toJSONSchema(
+        WorkerSegImportPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSegImportData: z.toJSONSchema(WorkerSegImportDataSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerSegImportRequest: z.toJSONSchema(
+        WorkerSegImportRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSegImportResponse: z.toJSONSchema(
+        WorkerSegImportResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerSegReadMaskPayload: z.toJSONSchema(
+        WorkerSegReadMaskPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSegReadMaskData: z.toJSONSchema(
+        WorkerSegReadMaskDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSegReadMaskRequest: z.toJSONSchema(
+        WorkerSegReadMaskRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSegReadMaskResponse: z.toJSONSchema(
+        WorkerSegReadMaskResponseSchema,
       ) as Record<string, unknown>,
       NiftiImportSource: z.toJSONSchema(NiftiImportSourceSchema) as Record<
         string,

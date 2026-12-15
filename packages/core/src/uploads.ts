@@ -16,7 +16,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs"
-import { dirname, isAbsolute, relative, resolve } from "node:path"
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path"
 import {
   SCHEMA_VERSION,
   SafeUploadFileNameSchema,
@@ -182,6 +182,100 @@ export function resolveAuthorizedImportDirectory(
   }
 }
 
+export function resolveAuthorizedImportFilePath(
+  rawPath: string,
+  allowedImportRoots: readonly string[],
+): { canonicalFilePath: string; matchedRoot: string; fileName: string } {
+  const { canonicalCandidate, matchedRoot } =
+    assertDirectoryPathWithinAllowedRoots(rawPath, allowedImportRoots)
+
+  if (!existsSync(canonicalCandidate)) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Authorized import SEG path does not exist.",
+      { details: { reason: "IMPORT_PATH_NOT_FOUND" } },
+    )
+  }
+
+  const realTarget = realpathSync(canonicalCandidate)
+  if (!isPathContainedInCanonicalRoot(matchedRoot, realTarget)) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      "Import SEG path escapes configured authorized import roots.",
+      { details: { reason: "IMPORT_PATH_NOT_AUTHORIZED" } },
+    )
+  }
+
+  const stat = statSync(realTarget)
+  if (stat.isFile()) {
+    return {
+      canonicalFilePath: realTarget,
+      matchedRoot,
+      fileName: basename(realTarget),
+    }
+  }
+
+  if (stat.isDirectory()) {
+    const entries = readdirSync(realTarget)
+      .filter((name) => !name.startsWith("."))
+      .map((name) => resolve(realTarget, name))
+      .filter((full) => {
+        try {
+          return statSync(full).isFile()
+        } catch {
+          return false
+        }
+      })
+
+    const dcmEntries = entries.filter((p) => p.toLowerCase().endsWith(".dcm"))
+    const selected =
+      entries.length === 1
+        ? entries[0]
+        : dcmEntries.length === 1
+          ? dcmEntries[0]
+          : null
+
+    if (!selected) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        entries.length === 0
+          ? "Authorized SEG import directory contains no files."
+          : `Authorized SEG import directory contains ${entries.length} files; specify the exact SEG .dcm file path.`,
+        {
+          details: {
+            reason:
+              entries.length === 0
+                ? "SEG_FILE_NOT_FOUND"
+                : "SEG_FILE_AMBIGUOUS",
+            fileCount: entries.length,
+          },
+        },
+      )
+    }
+
+    const realSelected = realpathSync(selected)
+    if (!isPathContainedInCanonicalRoot(matchedRoot, realSelected)) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        "SEG file inside authorized directory escapes configured import roots.",
+        { details: { reason: "IMPORT_PATH_NOT_AUTHORIZED" } },
+      )
+    }
+
+    return {
+      canonicalFilePath: realSelected,
+      matchedRoot,
+      fileName: basename(realSelected),
+    }
+  }
+
+  throw new CoreStoreError(
+    "INVALID_ARGUMENT",
+    "Authorized import SEG path must be a regular file or directory.",
+    { details: { reason: "INVALID_IMPORT_TARGET" } },
+  )
+}
+
 export function resolveAuthorizedImportPath(
   rawPath: string,
   allowedImportRoots: readonly string[],
@@ -206,8 +300,17 @@ export function resolveAuthorizedImportPath(
     )
   }
 
+  const realTarget = realpathSync(canonicalCandidate)
+  if (!isPathContainedInCanonicalRoot(matchedRoot, realTarget)) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      "Import path escapes configured authorized import roots.",
+      { details: { reason: "IMPORT_PATH_NOT_AUTHORIZED" } },
+    )
+  }
+
   return {
-    canonicalPath: realpathSync(canonicalCandidate),
+    canonicalPath: realTarget,
     matchedRoot,
     isDirectory: stat.isDirectory(),
   }
