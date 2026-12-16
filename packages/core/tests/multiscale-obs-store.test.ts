@@ -1252,4 +1252,123 @@ describe("MS-40 Core Multi-Scale Observation, Safety Guards, Budgets & Security"
       details: { reason: "UNGROUNDED_3D_SCREENSHOT" },
     })
   })
+
+  it("isolates derived observation assetIds across segment/grant scopes on identical PNG bytes and handles zoom > 1 consistently in checkObservationWriteEligibility", () => {
+    const { store } = setupHarness()
+    const tmpDir = mkdtempSync(join(tmpdir(), "ms40-scope-iso-"))
+    const pngPath = join(tmpDir, "same.png")
+    const identicalPng = makeFakePngBytes("same-bytes-diff-scope", 64)
+    writeFileSync(pngPath, identicalPng)
+    const expectedSha256 = sha256Hex(identicalPng)
+    const expectedByteLength = identicalPng.byteLength
+
+    try {
+      const aAll = store.putDerivedObservationAsset({
+        projectId: "proj-a",
+        sourcePath: pngPath,
+        expectedSha256,
+        expectedByteLength,
+        mediaType: "image/png",
+        segmentIds: ["seg-liver", "seg-tumor"],
+      })
+      const aLiver = store.putDerivedObservationAsset({
+        projectId: "proj-a",
+        sourcePath: pngPath,
+        expectedSha256,
+        expectedByteLength,
+        mediaType: "image/png",
+        segmentIds: ["seg-liver"],
+      })
+      const aGrant1 = store.putDerivedObservationAsset({
+        projectId: "proj-a",
+        sourcePath: pngPath,
+        expectedSha256,
+        expectedByteLength,
+        mediaType: "image/png",
+        segmentIds: ["seg-liver"],
+        commentGrantId: "cgr-1",
+      })
+      const aGrant2 = store.putDerivedObservationAsset({
+        projectId: "proj-a",
+        sourcePath: pngPath,
+        expectedSha256,
+        expectedByteLength,
+        mediaType: "image/png",
+        segmentIds: ["seg-liver"],
+        commentGrantId: "cgr-2",
+      })
+
+      // Identical bytes across distinct scopes must never collide on assetId
+      expect(new Set([aAll.assetId, aLiver.assetId, aGrant1.assetId, aGrant2.assetId]).size).toBe(4)
+      expect(store.getDerivedObservationAssetScope(aAll.assetId)).toMatchObject({
+        projectId: "proj-a",
+        segmentIds: ["seg-liver", "seg-tumor"],
+        commentGrantId: null,
+        runId: null,
+      })
+      expect(store.getDerivedObservationAssetScope(aLiver.assetId)).toMatchObject({
+        projectId: "proj-a",
+        segmentIds: ["seg-liver"],
+        commentGrantId: null,
+        runId: null,
+      })
+      expect(store.getDerivedObservationAssetScope(aGrant1.assetId)).toMatchObject({
+        projectId: "proj-a",
+        segmentIds: ["seg-liver"],
+        commentGrantId: "cgr-1",
+      })
+      expect(store.getDerivedObservationAssetScope(aGrant2.assetId)).toMatchObject({
+        projectId: "proj-a",
+        segmentIds: ["seg-liver"],
+        commentGrantId: "cgr-2",
+      })
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+
+    const baseTf = {
+      rotateDeg: 0 as const,
+      flipHorizontal: false,
+      flipVertical: false,
+    }
+
+    // zoom > 1 lossless upsampled crop (scaleFactor=2, downsampleFactor=1, providerDownsampleScale=1, suitableForPreciseWrite=true) is eligible
+    expect(
+      checkObservationWriteEligibility({
+        isNativeResolution: false,
+        suitableForPreciseWrite: true,
+        downsampleFactor: 1,
+        providerDownsampleScale: 1,
+        transformsApplied: { ...baseTf, scaleFactor: 2 },
+      }),
+    ).toEqual({ ok: true })
+
+    // Any downsampling or non-native without suitableForPreciseWrite=true remains rejected
+    expect(
+      checkObservationWriteEligibility({
+        isNativeResolution: false,
+        suitableForPreciseWrite: false,
+        downsampleFactor: 1,
+        providerDownsampleScale: 1,
+        transformsApplied: { ...baseTf, scaleFactor: 2 },
+      }).ok,
+    ).toBe(false)
+    expect(
+      checkObservationWriteEligibility({
+        isNativeResolution: false,
+        downsampleFactor: 1,
+        providerDownsampleScale: 1,
+        transformsApplied: { ...baseTf, scaleFactor: 1 },
+      }).ok,
+    ).toBe(false)
+    expect(
+      checkObservationWriteEligibility({
+        isNativeResolution: false,
+        suitableForPreciseWrite: true,
+        downsampleFactor: 2,
+        providerDownsampleScale: 1,
+        transformsApplied: { ...baseTf, scaleFactor: 2 },
+      }).ok,
+    ).toBe(false)
+  })
 })

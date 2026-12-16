@@ -3096,6 +3096,9 @@ export class WorkspaceStore {
     asset: AssetRef
     projectId: string
     diskPath: string
+    segmentIds: string[]
+    commentGrantId: string | null
+    runId: string | null
   } | null {
     const match = DERIVED_OBS_ASSET_ID_RE.exec(assetId)
     if (!match) return null
@@ -3116,7 +3119,7 @@ export class WorkspaceStore {
       if (this.schemaUserVersion >= 8) {
         const pinnedRow = this.db
           .prepare(
-            `SELECT rp.project_id, a.sha256, a.media_type, a.byte_length
+            `SELECT rp.project_id, rp.run_id, a.sha256, a.media_type, a.byte_length
              FROM asset_retention_pins rp
              JOIN assets a ON a.asset_id = rp.asset_id
              WHERE rp.source_asset_id = ? AND rp.workspace_id = ?
@@ -3126,6 +3129,7 @@ export class WorkspaceStore {
           .get(assetId, this.workspaceId) as
           | {
               project_id: string
+              run_id: string | null
               sha256: string
               media_type: string
               byte_length: number
@@ -3139,7 +3143,14 @@ export class WorkspaceStore {
             mediaType: pinnedRow.media_type,
             byteLength: pinnedRow.byte_length,
           })
-          return { asset, projectId: pinnedRow.project_id, diskPath: casPath }
+          return {
+            asset,
+            projectId: pinnedRow.project_id,
+            diskPath: casPath,
+            segmentIds: [],
+            commentGrantId: null,
+            runId: pinnedRow.run_id ?? null,
+          }
         }
       }
       return null
@@ -3162,6 +3173,17 @@ export class WorkspaceStore {
     ) {
       return null
     }
+    const segmentIds = Array.isArray(rec.segmentIds)
+      ? rec.segmentIds.filter((s): s is string => typeof s === "string" && s.length > 0)
+      : []
+    const commentGrantId =
+      typeof rec.commentGrantId === "string" && rec.commentGrantId.trim().length > 0
+        ? rec.commentGrantId.trim()
+        : null
+    const runId =
+      typeof rec.runId === "string" && rec.runId.trim().length > 0
+        ? rec.runId.trim()
+        : null
     const diskPath = resolveContainedPath(
       this.paths.rootDir,
       "cache",
@@ -3177,7 +3199,31 @@ export class WorkspaceStore {
       mediaType: rec.mediaType,
       byteLength: rec.byteLength,
     })
-    return { asset, projectId: rec.projectId, diskPath }
+    return {
+      asset,
+      projectId: rec.projectId,
+      diskPath,
+      segmentIds,
+      commentGrantId,
+      runId,
+    }
+  }
+
+  getDerivedObservationAssetScope(assetId: string): {
+    readonly projectId: string
+    readonly segmentIds: readonly string[]
+    readonly commentGrantId: string | null
+    readonly runId: string | null
+  } | null {
+    this.assertOpen()
+    const derived = this.resolveDerivedObservationAsset(assetId)
+    if (!derived) return null
+    return {
+      projectId: derived.projectId,
+      segmentIds: derived.segmentIds,
+      commentGrantId: derived.commentGrantId,
+      runId: derived.runId,
+    }
   }
 
   putDerivedObservationAsset(input: {
@@ -3186,6 +3232,9 @@ export class WorkspaceStore {
     expectedSha256: string
     expectedByteLength: number
     mediaType: string
+    segmentIds?: readonly string[]
+    commentGrantId?: string | null
+    runId?: string | null
   }): AssetRef {
     this.assertOpen()
     const projectId = assertSafeSegment(input.projectId, "projectId")
@@ -3205,11 +3254,37 @@ export class WorkspaceStore {
       )
     }
 
-    const projectHash12 = createHash("sha256")
-      .update(projectId, "utf8")
+    const normalizedSegmentIds = input.segmentIds
+      ? [...new Set(input.segmentIds.map((s) => assertSafeSegment(s, "segmentId")))].sort()
+      : []
+    const normalizedGrantId =
+      typeof input.commentGrantId === "string" && input.commentGrantId.trim().length > 0
+        ? assertSafeSegment(input.commentGrantId.trim(), "commentGrantId")
+        : null
+    const normalizedRunId =
+      typeof input.runId === "string" && input.runId.trim().length > 0
+        ? assertSafeSegment(input.runId.trim(), "runId")
+        : null
+
+    const hasScopeIsolation =
+      normalizedSegmentIds.length > 0 ||
+      normalizedGrantId !== null ||
+      normalizedRunId !== null
+    const scopeHash12 = createHash("sha256")
+      .update(
+        hasScopeIsolation
+          ? JSON.stringify({
+              projectId,
+              segmentIds: normalizedSegmentIds,
+              commentGrantId: normalizedGrantId,
+              runId: normalizedRunId,
+            })
+          : projectId,
+        "utf8",
+      )
       .digest("hex")
       .slice(0, 12)
-    const assetId = `obs-${projectHash12}-${sha256}`
+    const assetId = `obs-${scopeHash12}-${sha256}`
     const shard1 = sha256.slice(0, 2)
     const shard2 = sha256.slice(2, 4)
     const shardDir = resolveContainedPath(
@@ -3291,6 +3366,9 @@ export class WorkspaceStore {
         mediaType,
         byteLength: bytes.byteLength,
         projectId,
+        segmentIds: normalizedSegmentIds,
+        commentGrantId: normalizedGrantId,
+        runId: normalizedRunId,
         createdAt: this.nowFn(),
       })
       const tmpMeta = resolveContainedPath(
@@ -18049,9 +18127,15 @@ export class WorkspaceStore {
         try {
           const parsed = JSON.parse(row.observation_ref_json) as {
             imageAssetId?: unknown
+            companionImageAssetIds?: unknown
             segmentIds?: unknown
           }
-          if (parsed.imageAssetId === assetId) {
+          const companionIds = Array.isArray(parsed.companionImageAssetIds)
+            ? parsed.companionImageAssetIds.filter(
+                (s): s is string => typeof s === "string" && s.length > 0,
+              )
+            : []
+          if (parsed.imageAssetId === assetId || companionIds.includes(assetId)) {
             const segIds = Array.isArray(parsed.segmentIds)
               ? parsed.segmentIds.filter(
                   (s): s is string => typeof s === "string" && s.length > 0,
@@ -18534,6 +18618,29 @@ export class WorkspaceStore {
           pinnedAsset = prior.pinnedAsset
         }
 
+        // Also promote & pin any companion orthogonal observation PNGs (e.g. image.crop includeOrthogonalPlanes)
+        for (const companionAssetId of obsRef.companionImageAssetIds ?? []) {
+          const companionRead = this.getAssetDiskPath(companionAssetId)
+          if (companionRead && existsSync(companionRead.diskPath)) {
+            const companionBytes = readFileSync(companionRead.diskPath)
+            const promotedCompanion = this.promoteBytesToImmutableCas(
+              companionBytes,
+              companionRead.asset.mediaType,
+            )
+            const companionSourceId =
+              companionAssetId !== promotedCompanion.assetId
+                ? companionAssetId
+                : null
+            if (!promotedAssets.has(promotedCompanion.assetId)) {
+              promotedAssets.set(promotedCompanion.assetId, {
+                asset: promotedCompanion,
+                role: "observation-evidence",
+                sourceAssetId: companionSourceId,
+              })
+            }
+          }
+        }
+
         const explicitRecipe =
           override?.reconstructionRecipe ??
           obsRef.reconstructionRecipe ??
@@ -18652,11 +18759,19 @@ export class WorkspaceStore {
         const exportScope = obsRef.imageAssetId
           ? this.getExportAssetScope(obsRef.imageAssetId)
           : null
+        const obsAssetScope = obsRef.imageAssetId
+          ? this.getDerivedObservationAssetScope(obsRef.imageAssetId)
+          : null
+        const companionSegIds = (obsRef.companionImageAssetIds ?? []).flatMap(
+          (cid) => this.getDerivedObservationAssetScope(cid)?.segmentIds ?? [],
+        )
         const segmentIds = [
           ...new Set([
             ...(override?.segmentIds ?? []),
             ...(obsRef.segmentIds ?? []),
             ...(exportScope?.segmentIds ?? []),
+            ...(obsAssetScope?.segmentIds ?? []),
+            ...companionSegIds,
             ...(prior?.segmentIds ?? []),
           ]),
         ].sort()

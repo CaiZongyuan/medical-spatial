@@ -750,4 +750,348 @@ describe("MS-40 (OBS-02.a) End-to-End Multi-Scale Observation, Independent View 
       details: { reason: "UNGROUNDED_3D_SCREENSHOT" },
     })
   }, 60_000)
+
+  it("enforces GET /v1/assets/:assetId segment & commentGrant authorization on standalone multi-scale PNGs (B1) and run-bound companion orthogonal crop PNGs (B2)", async () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), "ms40-b1b2-fix-"))
+    cleanups.push(() => {
+      rmSync(fixtureDir, { recursive: true, force: true })
+    })
+
+    // Asymmetric-intensity CT volume so axial, coronal, and sagittal crops produce distinct PNG bytes
+    const nx = 32
+    const ny = 28
+    const nz = 16
+    const ctInt16 = new Int16Array(nx * ny * nz)
+    const segMask = new Uint8Array(nx * ny * nz)
+
+    for (let z = 0; z < nz; z += 1) {
+      for (let y = 0; y < ny; y += 1) {
+        for (let x = 0; x < nx; x += 1) {
+          const idx = x + nx * (y + ny * z)
+          ctInt16[idx] = -250 + x * 7 + y * 11 + z * 19 + ((x * y + z) % 37)
+          if (x >= 4 && x < 16 && y >= 4 && y < 16 && z >= 3 && z < 11) {
+            segMask[idx] = 1
+          } else if (x >= 18 && x < 28 && y >= 14 && y < 24 && z >= 5 && z < 13) {
+            segMask[idx] = 2
+          }
+        }
+      }
+    }
+
+    const ctPath = join(fixtureDir, "asym_ct.nii")
+    const segPath = join(fixtureDir, "asym_seg.nii")
+    const sform = {
+      sformRasRow0: [0.85, 0, 0, -50.0] as [number, number, number, number],
+      sformRasRow1: [0, 0.95, 0, -40.0] as [number, number, number, number],
+      sformRasRow2: [0, 0, 2.0, -20.0] as [number, number, number, number],
+    }
+
+    writeSyntheticNifti1({
+      filePath: ctPath,
+      dimsXYZ: [nx, ny, nz],
+      datatypeCode: 4,
+      sclSlope: 1.0,
+      sclIntercept: 0.0,
+      ...sform,
+      dataBytes: new Uint8Array(ctInt16.buffer, ctInt16.byteOffset, ctInt16.byteLength),
+    })
+    writeSyntheticNifti1({
+      filePath: segPath,
+      dimsXYZ: [nx, ny, nz],
+      datatypeCode: 2,
+      sclSlope: 1.0,
+      sclIntercept: 0.0,
+      ...sform,
+      dataBytes: segMask,
+    })
+
+    const { svc, baseUrl, tokenA, tokenLiverOnly } =
+      await startMultiScaleService([fixtureDir])
+    const clientA = createClient({
+      baseUrl,
+      token: tokenA,
+      workspaceId: "ws-ms40-e2e",
+    })
+    const projA = clientA.projects.open("proj-a", { workspaceId: "ws-ms40-e2e" })
+    const clientLiverOnly = createClient({
+      baseUrl,
+      token: tokenLiverOnly,
+      workspaceId: "ws-ms40-e2e",
+    })
+    const projLiverOnly = clientLiverOnly.projects.open("proj-a", {
+      workspaceId: "ws-ms40-e2e",
+    })
+
+    const volRef = (
+      await projA.nifti.importVolume({
+        source: { kind: "path", path: ctPath },
+        name: "B1/B2 Asymmetric CT",
+        idempotencyKey: "b1b2-vol",
+      })
+    ).volume
+    const segFullRef = (
+      await projA.nifti.importMask({
+        source: { kind: "path", path: segPath },
+        referenceVolume: volRef,
+        name: "B1/B2 Liver + Tumor",
+        segments: [
+          { segmentId: "seg-liver", label: "Liver", labelValue: 1 },
+          { segmentId: "seg-tumor", label: "Tumor", labelValue: 2 },
+        ],
+        idempotencyKey: "b1b2-seg-full",
+      })
+    ).segmentation
+
+    // Fetch volume frameId via standalone overview
+    const standaloneOverview = await projA.observations.overview({
+      volume: volRef,
+      segmentation: segFullRef,
+      plane: "axial",
+      sliceStride: 2,
+      downsampleFactor: 1,
+      windowWidth: 400,
+      windowLevel: 40,
+    })
+    const standaloneMontage = await projA.observations.montage({
+      volume: volRef,
+      segmentation: segFullRef,
+      plane: "axial",
+      sliceIndices: [4, 6, 8, 10],
+      columns: 2,
+      rows: 2,
+      windowWidth: 400,
+      windowLevel: 40,
+    })
+    const standaloneOverlay = await projA.observations.overlay({
+      volume: volRef,
+      segmentation: segFullRef,
+      plane: "axial",
+      sliceIndex: 7,
+      windowWidth: 400,
+      windowLevel: 40,
+    })
+
+    // Issue two distinct active commentGrants in proj-a, both scoped to seg-liver
+    const cmt1 = await projA.comments.create({
+      volume: volRef,
+      target: segFullRef,
+      segmentId: "seg-liver",
+      frameId: standaloneOverview.frameId,
+      anchor: {
+        kind: "point",
+        pointLPS: [
+          standaloneOverview.physicalCoverageMinLPS[0] + 10,
+          standaloneOverview.physicalCoverageMinLPS[1] + 10,
+          standaloneOverview.physicalCoverageMinLPS[2] + 12,
+        ],
+      },
+      message: "Grant 1 liver inspection",
+      idempotencyKey: "b1b2-cmt-1",
+    })
+    const send1 = await projA.comments.send({
+      commentId: cmt1.comment.commentId,
+      intent: "edit",
+      allowedSegments: ["seg-liver"],
+      roi: { roiIjk: [2, 20, 2, 20, 2, 14] },
+      idempotencyKey: "b1b2-send-1",
+    })
+
+    const cmt2 = await projA.comments.create({
+      volume: volRef,
+      target: segFullRef,
+      segmentId: "seg-liver",
+      frameId: standaloneOverview.frameId,
+      anchor: {
+        kind: "point",
+        pointLPS: [
+          standaloneOverview.physicalCoverageMinLPS[0] + 12,
+          standaloneOverview.physicalCoverageMinLPS[1] + 12,
+          standaloneOverview.physicalCoverageMinLPS[2] + 12,
+        ],
+      },
+      message: "Grant 2 liver inspection",
+      idempotencyKey: "b1b2-cmt-2",
+    })
+    const send2 = await projA.comments.send({
+      commentId: cmt2.comment.commentId,
+      intent: "edit",
+      allowedSegments: ["seg-liver"],
+      roi: { roiIjk: [2, 20, 2, 20, 2, 14] },
+      idempotencyKey: "b1b2-send-2",
+    })
+
+    const grantAgentPerms = [
+      SERVICE_PERMISSIONS.WORKSPACE_READ,
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      SERVICE_PERMISSIONS.PROJECT_READ,
+      SERVICE_PERMISSIONS.ARTIFACT_READ,
+      SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      SERVICE_PERMISSIONS.ASSET_READ,
+      SERVICE_PERMISSIONS.COMMENT_READ,
+    ]
+    const grant1Tok = svc.authManager.issueCredential({
+      principal: {
+        actorId: "agent-grant-1",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-ms40-e2e"],
+        allowedProjects: ["proj-a"],
+        commentGrantId: send1.grant.grantId,
+        permissions: grantAgentPerms,
+      },
+    }).token
+    const grant2Tok = svc.authManager.issueCredential({
+      principal: {
+        actorId: "agent-grant-2",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-ms40-e2e"],
+        allowedProjects: ["proj-a"],
+        commentGrantId: send2.grant.grantId,
+        permissions: grantAgentPerms,
+      },
+    }).token
+
+    const fetchAsset = async (assetId: string, token: string) =>
+      fetch(
+        `${baseUrl}/v1/assets/${encodeURIComponent(assetId)}?workspaceId=ws-ms40-e2e&projectId=proj-a`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      )
+
+    // --- B1: Standalone (no runId) overview/montage/overlay PNGs containing seg-tumor MUST return 403 ---
+    for (const assetId of [
+      standaloneOverview.image.assetId,
+      standaloneMontage.image.assetId,
+      standaloneOverlay.image.assetId,
+    ]) {
+      // Full-access clinician-a succeeds (200 OK)
+      const okRes = await fetchAsset(assetId, tokenA)
+      expect(okRes.status).toBe(200)
+      parsePngIhdr(new Uint8Array(await okRes.arrayBuffer()))
+
+      // Segment-restricted principal (only seg-liver) -> 403 PERMISSION_DENIED
+      const deniedPrincipal = await fetchAsset(assetId, tokenLiverOnly)
+      expect(deniedPrincipal.status).toBe(403)
+      const deniedPrincipalBody = (await deniedPrincipal.json()) as {
+        error?: { code?: string; details?: { reason?: string } }
+      }
+      expect(deniedPrincipalBody.error?.code).toBe("PERMISSION_DENIED")
+
+      // Segment-restricted commentGrant caller (only seg-liver) -> 403 PERMISSION_DENIED
+      const deniedGrant = await fetchAsset(assetId, grant1Tok)
+      expect(deniedGrant.status).toBe(403)
+      const deniedGrantBody = (await deniedGrant.json()) as {
+        error?: { code?: string }
+      }
+      expect(deniedGrantBody.error?.code).toBe("PERMISSION_DENIED")
+    }
+
+    // When tokenLiverOnly renders its own standalone overview (auto-filtered to seg-liver), it gets a distinct assetId and can download it
+    const liverOnlyOverview = await projLiverOnly.observations.overview({
+      volume: volRef,
+      segmentation: segFullRef,
+      plane: "axial",
+      sliceStride: 2,
+      downsampleFactor: 1,
+      windowWidth: 400,
+      windowLevel: 40,
+    })
+    expect(liverOnlyOverview.segmentBoundingBoxes.map((s) => s.segmentId)).toEqual(["seg-liver"])
+    expect(liverOnlyOverview.image.assetId).not.toBe(standaloneOverview.image.assetId)
+    const liverOwnOk = await fetchAsset(liverOnlyOverview.image.assetId, tokenLiverOnly)
+    expect(liverOwnOk.status).toBe(200)
+
+    // --- B2: Run-bound image.crop(..., includeOrthogonalPlanes: true, runId) protects BOTH primary & companion orthogonal PNGs ---
+    const grant1Client = createClient({
+      baseUrl,
+      token: grant1Tok,
+      workspaceId: "ws-ms40-e2e",
+    })
+    const grant1Proj = grant1Client.projects.open("proj-a", {
+      workspaceId: "ws-ms40-e2e",
+    })
+
+    const runId = "run-ms40-b2-ortho"
+    await grant1Proj.runs.create({
+      runId,
+      title: "B2 Orthogonal Crop Grant Isolation Run",
+      question: "Inspect liver anchor across all 3 orthogonal planes under grant1.",
+      commentId: cmt1.comment.commentId,
+      deliveryId: send1.delivery.deliveryId,
+      commentGrantId: send1.grant.grantId,
+      inputRevisions: [
+        { role: "volume", artifact: volRef },
+      ],
+      idempotencyKey: "b2-run-create",
+    })
+
+    const anchorLPS: [number, number, number] = [
+      (standaloneOverview.physicalCoverageMinLPS[0] +
+        standaloneOverview.physicalCoverageMaxLPS[0]) /
+        2,
+      (standaloneOverview.physicalCoverageMinLPS[1] +
+        standaloneOverview.physicalCoverageMaxLPS[1]) /
+        2,
+      (standaloneOverview.physicalCoverageMinLPS[2] +
+        standaloneOverview.physicalCoverageMaxLPS[2]) /
+        2,
+    ]
+    const orthoCrop = await grant1Proj.observations.crop({
+      volume: volRef,
+      plane: "axial",
+      anchorLPS,
+      sizePx: [12, 12],
+      includeOrthogonalPlanes: true,
+      windowWidth: 400,
+      windowLevel: 40,
+      runId,
+    })
+
+    expect(orthoCrop.orthogonalViews?.length).toBe(2)
+    const allCropAssetIds = [
+      orthoCrop.image.assetId,
+      ...(orthoCrop.orthogonalViews ?? []).map((v) => v.image.assetId),
+    ]
+    // Asymmetric CT guarantees all 3 PNG assetIds are distinct
+    expect(new Set(allCropAssetIds).size).toBe(3)
+
+    // Grant 1 (owner) downloads primary AND both companion orthogonal PNGs -> 200 OK
+    for (const assetId of allCropAssetIds) {
+      const okRes = await fetchAsset(assetId, grant1Tok)
+      expect(okRes.status).toBe(200)
+      parsePngIhdr(new Uint8Array(await okRes.arrayBuffer()))
+    }
+
+    // Grant 2 (another active grant in the SAME project with SAME seg-liver scope) -> 403 COMMENT_GRANT_MISMATCH on primary AND BOTH companions!
+    for (const assetId of allCropAssetIds) {
+      const deniedRes = await fetchAsset(assetId, grant2Tok)
+      expect(deniedRes.status).toBe(403)
+      const deniedBody = (await deniedRes.json()) as {
+        error?: { code?: string; details?: { reason?: string } }
+      }
+      expect(deniedBody.error?.code).toBe("PERMISSION_DENIED")
+      expect(deniedBody.error?.details?.reason).toBe("COMMENT_GRANT_MISMATCH")
+    }
+
+    // Also verify run.archive succeeds and pins primary + companion orthogonal PNGs, keeping grant2 blocked (403)
+    await grant1Proj.runs.complete({
+      runId,
+      terminalReason: "Orthogonal crop inspection complete",
+      idempotencyKey: "b2-run-complete",
+    })
+    const archived = await grant1Proj.runs.archive({
+      runId,
+      reason: "Verify companion orthogonal PNG retention & grant isolation",
+      idempotencyKey: "b2-run-archive",
+    })
+    expect(archived.pinnedAssetCount).toBeGreaterThanOrEqual(3)
+    expect(archived.retentionPinIds.length).toBeGreaterThanOrEqual(4)
+    for (const assetId of allCropAssetIds) {
+      const deniedAfterArchive = await fetchAsset(assetId, grant2Tok)
+      expect(deniedAfterArchive.status).toBe(403)
+    }
+  }, 60_000)
 })

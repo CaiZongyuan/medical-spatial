@@ -809,11 +809,17 @@ export function checkObservationWriteEligibility(
   const effectiveScale =
     obs.scaleFactor ?? obs.transformsApplied?.scaleFactor ?? 1
 
+  const isNativeUpsampledZoom =
+    effectiveDownsample <= 1 + 1e-9 &&
+    effectiveProviderScale >= 1 - 1e-9 &&
+    effectiveScale > 1 + 1e-9 &&
+    obs.suitableForPreciseWrite === true
+
   if (
     effectiveDownsample > 1 + 1e-9 ||
     effectiveProviderScale < 1 - 1e-9 ||
     effectiveScale < 1 - 1e-9 ||
-    obs.isNativeResolution === false
+    (obs.isNativeResolution === false && !isNativeUpsampledZoom)
   ) {
     return {
       ok: false,

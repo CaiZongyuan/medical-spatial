@@ -462,6 +462,59 @@ export class WorkspaceRegistry {
       )
     }
 
+    // 4b. Enforce standalone derived observation asset scope (segmentIds + commentGrantId + runId)
+    //     strictly BEFORE touching cache or disk bytes!
+    const obsScope = mounted.store.getDerivedObservationAssetScope(assetId)
+    if (obsScope) {
+      if (obsScope.segmentIds.length > 0) {
+        assertSegmentsAllowedForPrincipal(
+          effectivePrincipal,
+          obsScope.segmentIds,
+          "download observation asset",
+        )
+      }
+      if (boundGrant) {
+        if (
+          obsScope.commentGrantId !== null &&
+          obsScope.commentGrantId !== boundGrant.grantId
+        ) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Principal bound to comment grant "${boundGrant.grantId}" is not authorized to download observation asset "${assetId}".`,
+            {
+              details: {
+                workspaceId,
+                assetId,
+                reason: "COMMENT_GRANT_MISMATCH",
+                grantId: boundGrant.grantId,
+                assetCommentGrantId: obsScope.commentGrantId,
+              },
+            },
+          )
+        }
+        if (obsScope.runId !== null) {
+          const run = mounted.store.getResearchRun(obsScope.runId)
+          if (run && run.commentGrantId !== boundGrant.grantId) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Principal bound to comment grant "${boundGrant.grantId}" is not authorized to download observation asset "${assetId}" from run "${obsScope.runId}".`,
+              {
+                details: {
+                  workspaceId,
+                  assetId,
+                  reason: "COMMENT_GRANT_MISMATCH",
+                  grantId: boundGrant.grantId,
+                  runId: obsScope.runId,
+                },
+              },
+            )
+          }
+        }
+      }
+    }
+
     // 5. Enforce fail-closed grant & segment scope on revisions, retention pins, and run observation bindings
     const bindings = mounted.store.getAssetAuthorizationBindings(assetId)
 

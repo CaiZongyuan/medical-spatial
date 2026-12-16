@@ -289,6 +289,7 @@ export type ResearchRunEvidenceAnomaly = z.infer<
 export const ResearchRunObservationRefSchema = z.looseObject({
   observationId: SafeIdSchema,
   imageAssetId: SafeIdSchema.optional(),
+  companionImageAssetIds: z.array(SafeIdSchema).optional(),
   samplingScale: ObservationSamplingScaleSchema.optional(),
   plane: ObservationPlaneSchema.optional(),
   sliceIndex: z.number().int().optional(),

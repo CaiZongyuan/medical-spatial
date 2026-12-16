@@ -688,7 +688,10 @@ function resolveEffectiveObservationPrincipal(params: {
   readonly projectId: string
   readonly runId?: string
   readonly operationId: string
-}): AuthPrincipal {
+}): {
+  readonly effectivePrincipal: AuthPrincipal
+  readonly effectiveGrantId: string | null
+} {
   let grant: CommentGrantRecord | null = null
   if (
     typeof params.principal.commentGrantId === "string" &&
@@ -716,11 +719,14 @@ function resolveEffectiveObservationPrincipal(params: {
       grant = params.store.getCommentGrant(run.commentGrantId)
     }
   }
-  return resolveEffectivePrincipalForGrant({
-    principal: params.principal,
-    grant,
-    actionVerb: `observe via ${params.operationId}`,
-  })
+  return {
+    effectivePrincipal: resolveEffectivePrincipalForGrant({
+      principal: params.principal,
+      grant,
+      actionVerb: `observe via ${params.operationId}`,
+    }),
+    effectiveGrantId: grant?.grantId ?? null,
+  }
 }
 
 function selectAuthorizedSegmentsForObservation(params: {
@@ -1087,6 +1093,8 @@ function commitRenderedSliceObservation(params: {
   render: WorkerObsRenderData
   samplingScale: ObservationSamplingScale
   ownerRunId?: string
+  segmentIds?: readonly string[]
+  commentGrantId?: string | null
   directAnchorUsed?: boolean
   resolvedAnchor?: ObservationResolvedAnchor
   runAccounting?: ObservationRunAccounting
@@ -1099,6 +1107,11 @@ function commitRenderedSliceObservation(params: {
     expectedSha256: r.pngSha256,
     expectedByteLength: r.pngByteLength,
     mediaType: r.mediaType,
+    ...(params.segmentIds && params.segmentIds.length > 0
+      ? { segmentIds: params.segmentIds }
+      : {}),
+    ...(params.commentGrantId ? { commentGrantId: params.commentGrantId } : {}),
+    ...(params.ownerRunId ? { runId: params.ownerRunId } : {}),
   })
   const deliveredW = r.deliveredWidthPx ?? r.widthPx
   const deliveredH = r.deliveredHeightPx ?? r.heightPx
@@ -1258,13 +1271,14 @@ export function registerBuiltinObservationOperations(
       }
 
       const projectId = ctx.projectId
-      const effectivePrincipal = resolveEffectiveObservationPrincipal({
-        principal: ctx.principal,
-        store: ctx.store,
-        projectId,
-        runId: input.runId,
-        operationId: "image.overview",
-      })
+      const { effectivePrincipal, effectiveGrantId } =
+        resolveEffectiveObservationPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          projectId,
+          runId: input.runId,
+          operationId: "image.overview",
+        })
 
       const loadedVol = loadPinnedVolumeForObservation(
         ctx.store,
@@ -1411,6 +1425,9 @@ export function registerBuiltinObservationOperations(
           expectedSha256: r.pngSha256,
           expectedByteLength: r.pngByteLength,
           mediaType: r.mediaType,
+          ...(authorizedSegIds.length > 0 ? { segmentIds: authorizedSegIds } : {}),
+          ...(effectiveGrantId ? { commentGrantId: effectiveGrantId } : {}),
+          ...(input.runId ? { runId: input.runId } : {}),
         })
 
         const observationId = makeObservationId()
@@ -1624,13 +1641,14 @@ export function registerBuiltinObservationOperations(
       const display = resolveDisplayAliases(input)
       assertScaleBudget(display.scaleFactor, maxScaleFactor)
       const projectId = ctx.projectId
-      const effectivePrincipal = resolveEffectiveObservationPrincipal({
-        principal: ctx.principal,
-        store: ctx.store,
-        projectId,
-        runId: input.runId,
-        operationId: "image.montage",
-      })
+      const { effectivePrincipal, effectiveGrantId } =
+        resolveEffectiveObservationPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          projectId,
+          runId: input.runId,
+          operationId: "image.montage",
+        })
 
       const sliceIndices: number[] = input.sliceIndices
         ? [...input.sliceIndices]
@@ -1812,6 +1830,9 @@ export function registerBuiltinObservationOperations(
           expectedSha256: r.pngSha256,
           expectedByteLength: r.pngByteLength,
           mediaType: r.mediaType,
+          ...(authorizedSegIds.length > 0 ? { segmentIds: authorizedSegIds } : {}),
+          ...(effectiveGrantId ? { commentGrantId: effectiveGrantId } : {}),
+          ...(input.runId ? { runId: input.runId } : {}),
         })
 
         const observationId = makeObservationId()
@@ -2023,7 +2044,7 @@ export function registerBuiltinObservationOperations(
       const display = resolveDisplayAliases(input)
       assertScaleBudget(display.scaleFactor, maxScaleFactor)
       const projectId = ctx.projectId
-      resolveEffectiveObservationPrincipal({
+      const { effectiveGrantId } = resolveEffectiveObservationPrincipal({
         principal: ctx.principal,
         store: ctx.store,
         projectId,
@@ -2122,6 +2143,7 @@ export function registerBuiltinObservationOperations(
           render: r,
           samplingScale: "slice",
           ownerRunId: input.runId,
+          commentGrantId: effectiveGrantId,
         })
 
         let runAccounting: ObservationRunAccounting | undefined
@@ -2261,13 +2283,14 @@ export function registerBuiltinObservationOperations(
       const display = resolveDisplayAliases(input)
       assertScaleBudget(display.scaleFactor, maxScaleFactor)
       const projectId = ctx.projectId
-      const effectivePrincipal = resolveEffectiveObservationPrincipal({
-        principal: ctx.principal,
-        store: ctx.store,
-        projectId,
-        runId: input.runId,
-        operationId: "image.crop",
-      })
+      const { effectivePrincipal, effectiveGrantId } =
+        resolveEffectiveObservationPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          projectId,
+          runId: input.runId,
+          operationId: "image.crop",
+        })
 
       const loaded = loadPinnedVolumeForObservation(
         ctx.store,
@@ -2530,6 +2553,7 @@ export function registerBuiltinObservationOperations(
           render: primaryRender,
           samplingScale: "crop",
           ownerRunId: input.runId,
+          commentGrantId: effectiveGrantId,
           directAnchorUsed,
           resolvedAnchor,
         })
@@ -2544,6 +2568,7 @@ export function registerBuiltinObservationOperations(
             render: cr,
             samplingScale: "crop",
             ownerRunId: input.runId,
+            commentGrantId: effectiveGrantId,
             directAnchorUsed,
             resolvedAnchor,
           }),
@@ -2594,6 +2619,13 @@ export function registerBuiltinObservationOperations(
             observationRef: {
               observationId: primaryObs.observationId,
               imageAssetId: primaryObs.image.assetId,
+              ...(orthogonalViews.length > 0
+                ? {
+                    companionImageAssetIds: orthogonalViews.map(
+                      (v) => v.image.assetId,
+                    ),
+                  }
+                : {}),
               samplingScale: "crop",
               plane: primaryObs.plane,
               sliceIndex: primaryObs.sliceIndex,
@@ -2904,13 +2936,14 @@ export function registerBuiltinObservationOperations(
       const display = resolveDisplayAliases(input)
       assertScaleBudget(display.scaleFactor, maxScaleFactor)
       const projectId = ctx.projectId
-      const effectivePrincipal = resolveEffectiveObservationPrincipal({
-        principal: ctx.principal,
-        store: ctx.store,
-        projectId,
-        runId: input.runId,
-        operationId: "segmentation.overlay",
-      })
+      const { effectivePrincipal, effectiveGrantId } =
+        resolveEffectiveObservationPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          projectId,
+          runId: input.runId,
+          operationId: "segmentation.overlay",
+        })
 
       const loadedVol = loadPinnedVolumeForObservation(
         ctx.store,
@@ -3062,6 +3095,8 @@ export function registerBuiltinObservationOperations(
           render: r,
           samplingScale: "overlay",
           ownerRunId: input.runId,
+          segmentIds: selectedSegments.map((s) => s.segmentId),
+          commentGrantId: effectiveGrantId,
         })
 
         let runAccounting: ObservationRunAccounting | undefined
