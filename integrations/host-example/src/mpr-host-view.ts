@@ -1,5 +1,6 @@
 import {
   type ArtifactRef,
+  MeshPayloadSchema,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
@@ -14,6 +15,8 @@ import {
   type QuantitativeActionResult,
   type ResourceBudgetLimits,
   type ResourceBudgetSnapshot,
+  Surface3DViewport,
+  type SurfaceMeshInput,
   type ViewerController,
   type ViewerDataSource,
   type ViewerErrorEvent,
@@ -22,7 +25,7 @@ import {
   type VolumeDataIntegritySummary,
   mountViewer,
 } from "@medical-spatial/imaging"
-import { createClient } from "@medical-spatial/sdk"
+import { createClient, decodeSurfaceBinaryGeometry } from "@medical-spatial/sdk"
 import {
   createCoreViewerDataSource,
   createSyntheticViewerDataSource,
@@ -63,7 +66,28 @@ export interface MountMprHostViewOptions {
   readonly onStateChange?: (state: ViewerState | null) => void
 }
 
+export interface MprSurfaceTelemetry {
+  readonly active: boolean
+  readonly webgl2Active: boolean
+  readonly meshRef: ArtifactRef | null
+  readonly vertexCount: number
+  readonly triangleCount: number
+  readonly gpuBytes: number
+  readonly renderCount: number
+}
+
 export interface MprHostViewHandle {
+  loadSurfaceMeshFromCore(
+    meshRef: ArtifactRef,
+    override?: Partial<MprHostConnectionConfig>,
+  ): Promise<MprSurfaceTelemetry>
+  setSurfaceCameraOrbit(
+    azimuthRad: number,
+    elevationRad: number,
+    zoomFactor?: number,
+  ): void
+  clearSurfaceMesh(): void
+  getSurfaceTelemetry(): MprSurfaceTelemetry
   openCore(
     override?: Partial<MprHostConnectionConfig>,
   ): Promise<ViewerState | null>
@@ -178,6 +202,12 @@ export function mountMprHostView(
 
   let hostAbort: AbortController | null = null
   let viewer: ViewerController | null = null
+  let surfaceViewport: Surface3DViewport | null = null
+  let surfacePaneEl: HTMLDivElement | null = null
+  let surfaceMeshRef: ArtifactRef | null = null
+  let surfaceVertexCount = 0
+  let surfaceTriangleCount = 0
+  let surfaceRenderCount = 0
   let lastState: ViewerState | null = null
   let disposed = false
   const firstFrameEvents: FirstFrameEvent[] = []
@@ -1174,9 +1204,130 @@ export function mountMprHostView(
     }
   }
 
+  const getSurfaceTelemetry = (): MprSurfaceTelemetry => ({
+    active: surfaceViewport !== null && surfaceMeshRef !== null,
+    webgl2Active: surfaceViewport?.isWebGL2Active ?? false,
+    meshRef: surfaceMeshRef ? { ...surfaceMeshRef } : null,
+    vertexCount: surfaceVertexCount,
+    triangleCount: surfaceTriangleCount,
+    gpuBytes: surfaceViewport?.getGpuBytes() ?? 0,
+    renderCount: surfaceRenderCount,
+  })
+
+  const clearSurfaceMesh = (): void => {
+    if (surfaceViewport) {
+      surfaceViewport.dispose()
+      surfaceViewport = null
+    }
+    if (surfacePaneEl) {
+      surfacePaneEl.remove()
+      surfacePaneEl = null
+    }
+    surfaceMeshRef = null
+    surfaceVertexCount = 0
+    surfaceTriangleCount = 0
+    surfaceRenderCount = 0
+  }
+
+  const loadSurfaceMeshFromCore = async (
+    meshRef: ArtifactRef,
+    override?: Partial<MprHostConnectionConfig>,
+  ): Promise<MprSurfaceTelemetry> => {
+    if (disposed) return getSurfaceTelemetry()
+    const baseUrl = override?.baseUrl ?? baseUrlInput.value.trim()
+    const workspaceId = override?.workspaceId ?? workspaceInput.value.trim()
+    const projectId = override?.projectId ?? projectInput.value.trim()
+    const sessionToken =
+      override && "sessionToken" in override
+        ? override.sessionToken
+        : sessionInput.value.trim() || undefined
+    const token =
+      override && "token" in override
+        ? override.token
+        : options.initialConfig?.token
+    const client = createClient({
+      baseUrl,
+      workspaceId,
+      projectId,
+      ...(token ? { token } : {}),
+      ...(sessionToken ? { sessionToken } : {}),
+      ...(override?.origin ? { origin: override.origin } : {}),
+      ...(override?.fetchImpl ? { fetch: override.fetchImpl } : {}),
+    })
+    const project = client.projects.open(projectId, { workspaceId })
+    const rev = await project.artifacts.getRevision(meshRef.id, meshRef.revision)
+    const meshPayload = MeshPayloadSchema.parse(rev.revision.payload)
+    if (!meshPayload.binaryGeometryAssetRef) {
+      throw new Error(
+        `Mesh ${meshRef.id}@${meshRef.revision} has no binaryGeometryAssetRef.`,
+      )
+    }
+    const binRead = await project.assets.read(
+      meshPayload.binaryGeometryAssetRef.assetId,
+    )
+    const decoded = decodeSurfaceBinaryGeometry(binRead.bytes)
+
+    if (!surfacePaneEl) {
+      surfacePaneEl = document.createElement("div")
+      surfacePaneEl.className = "ms-mpr-surface-pane"
+      surfacePaneEl.setAttribute("data-testid", "mpr-surface-3d-container")
+      surfacePaneEl.style.width = "100%"
+      surfacePaneEl.style.height = "320px"
+      surfacePaneEl.style.marginTop = "8px"
+      viewerCard.append(surfacePaneEl)
+    }
+    if (!surfaceViewport) {
+      surfaceViewport = new Surface3DViewport(surfacePaneEl)
+    }
+
+    const input: SurfaceMeshInput = {
+      segmentNumber: meshPayload.segmentNumber,
+      label: meshPayload.label,
+      colorRgb: [54, 199, 134],
+      visible: true,
+      opacity: 0.72,
+      vertices: decoded.vertices,
+      normals: decoded.normals,
+      indices: decoded.indices,
+      surfaceEnclosedVolumeMm3: meshPayload.meshEnclosedVolumeMm3,
+      maskVolumeMm3: meshPayload.sourceMaskVolumeMm3,
+      boundsLPS: meshPayload.boundsLPS
+        ? {
+            minLPS: [
+              meshPayload.boundsLPS[0],
+              meshPayload.boundsLPS[2],
+              meshPayload.boundsLPS[4],
+            ],
+            maxLPS: [
+              meshPayload.boundsLPS[1],
+              meshPayload.boundsLPS[3],
+              meshPayload.boundsLPS[5],
+            ],
+          }
+        : null,
+    }
+    surfaceViewport.setSurfaces([input])
+    surfaceMeshRef = { id: meshRef.id, revision: meshRef.revision }
+    surfaceVertexCount = decoded.vertexCount
+    surfaceTriangleCount = decoded.triangleCount
+    surfaceRenderCount = 1
+    return getSurfaceTelemetry()
+  }
+
+  const setSurfaceCameraOrbit = (
+    azimuthRad: number,
+    elevationRad: number,
+    zoomFactor = 1.0,
+  ): void => {
+    if (disposed || !surfaceViewport) return
+    surfaceViewport.setCameraOrbit(azimuthRad, elevationRad, zoomFactor)
+    surfaceRenderCount += 1
+  }
+
   const switchStudyCore = (
     override: Partial<MprHostConnectionConfig>,
   ): Promise<ViewerState | null> => {
+    clearSurfaceMesh()
     return openCore({ ...override, reuseViewer: true })
   }
 
@@ -1597,6 +1748,7 @@ export function mountMprHostView(
       lastState = viewer.snapshot()
       viewer = null
     }
+    clearSurfaceMesh()
     container.replaceChildren()
   }
 
@@ -1615,6 +1767,10 @@ export function mountMprHostView(
   }
 
   return {
+    loadSurfaceMeshFromCore,
+    setSurfaceCameraOrbit,
+    clearSurfaceMesh,
+    getSurfaceTelemetry,
     openCore,
     switchStudyCore,
     openSynthetic,
