@@ -1,0 +1,4346 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:660602a1-91db-5253-991b-4e31ce81626d",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "bom-ref": "pkg:generic/medical-spatial-core@0.1.0",
+      "type": "application",
+      "name": "medical-spatial-core",
+      "version": "0.1.0",
+      "description": "Standalone Programmable Medical Spatial Core release (Node/TS Core Service, Dual-Language SDKs, CLI, Skill Pack, Embeddable Imaging Engine, and Python Spatial Worker; zero Studio, zero Shared Agent SDK, zero online LLM models).",
+      "purl": "pkg:generic/medical-spatial-core@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "ms:releaseProfile",
+        "value": "standalone-core-v1"
+      },
+      {
+        "name": "ms:serviceProtocolVersion",
+        "value": "1"
+      },
+      {
+        "name": "ms:workerProtocolVersion",
+        "value": "1"
+      },
+      {
+        "name": "ms:contractSchemaVersion",
+        "value": "1"
+      },
+      {
+        "name": "ms:sqliteSchemaVersion",
+        "value": "10"
+      },
+      {
+        "name": "ms:studioExcluded",
+        "value": "true"
+      },
+      {
+        "name": "ms:sharedAgentSdkExcluded",
+        "value": "true"
+      },
+      {
+        "name": "ms:onlineLlmExcluded",
+        "value": "true"
+      },
+      {
+        "name": "ms:lockSha256:pnpm-lock.yaml",
+        "value": "7621ca9e729af1761bc60184618b4a235302a1eabdc7a06849792e886bd5348e"
+      },
+      {
+        "name": "ms:lockSha256:packages/sdk-python/uv.lock",
+        "value": "2c2383f6269838cc52e558417d718c9766becc1dbc22342a4c8ed944d4f90d49"
+      },
+      {
+        "name": "ms:lockSha256:engine/spatial/uv.lock",
+        "value": "63c995ca2617e928d1492d45c0bc88591d3cf61f9f68c1a7fd13a056f8685e02"
+      }
+    ]
+  },
+  "components": [
+    {
+      "bom-ref": "pkg:generic/medical-spatial-skill@0.1.0",
+      "type": "data",
+      "name": "medical-spatial-skill",
+      "version": "0.1.0",
+      "description": "Model-invoked headless agent skill pack (skills/medical-spatial/SKILL.md + command & error-recovery references).",
+      "purl": "pkg:generic/medical-spatial-skill@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-skill-pack"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "skills/medical-spatial"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "type": "library",
+      "name": "@cornerstonejs/calculate-suv",
+      "version": "1.0.3",
+      "purl": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d92c1524acc2d43cf2c5dc49b4286df5d853343d861632f0861903cb20bbbc9ab9b4881b87180f935092c28bced69c66a326c05f38cec676ae6e59712e0a13fb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "type": "library",
+      "name": "@cornerstonejs/core",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "30a4298f9bbf3c67d10e670ae351b716382d8ce2ba25ce65027e91a5a5caac1a776804045c03b852e4d8c973f915d18a029f140704421152657c5fd3c6f255c7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "type": "library",
+      "name": "@cornerstonejs/metadata",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9de4b08db7503a253ee13329065ab72d7f2597bdb69deed8188a5368e9c7d12f978665e8555b3327d729aefa742b555b3e0d68988ab4ab0d86896286ea1686a3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "type": "library",
+      "name": "@cornerstonejs/utils",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fd67c7c158b5a43d362e8da43129941b0c8d90de8209cbdf514dccc5008cd2dc049e37d305b6549a799e0d632498fa322330c6b70fdc6e3b6a6509d1cf473b43"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "type": "library",
+      "name": "@dcmjs-org/core",
+      "version": "1.1.1",
+      "purl": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7ad309155db98403c36ac298b9d1e0d808f9486df02b5f50ad0d7c4a42c089b13f69d85b8b37af55571812f1aefd1e1ddaf56fe004e2b86726b0eaf329619f21"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "type": "library",
+      "name": "@dcmjs-org/legacy",
+      "version": "1.1.1",
+      "purl": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b1a3a9b3f3136aa36508cf2956e58bf60abb4a9e0e082a1fc1a4fabe2164f2145c9054f7231428e2532bd5d73d6e2d0adb6d8df14a8c98de09b9fed13b3bb235"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40hono/node-server@2.1.13",
+      "type": "library",
+      "name": "@hono/node-server",
+      "version": "2.1.13",
+      "purl": "pkg:npm/%40hono/node-server@2.1.13",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fc6ba74828a684928c9afde3444cece6a9350e55b18c44edcb196ab1005212c1bb2d451e5690f6544c2b0ec0aa5388dd79d468767849a4e1d6ffae22ba09d08b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "type": "library",
+      "name": "@kitware/vtk.js",
+      "version": "36.4.1",
+      "purl": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bc78223994c74bbc20130e826eebfabd2fb3953c7c1e07a93eaab450c4d6c7a4fe39c98fdaa242191a472357933ea29c37649a10720aec34ac55ab531d9f4e3f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/cli@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/cli",
+      "version": "0.1.0",
+      "description": "First-party Medical Spatial CLI (`medical`) with structured JSON outputs, offline verifiers, and loopback-only egress guard.",
+      "purl": "pkg:npm/%40medical-spatial/cli@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "89301a07fe42a7734e1cde29e710afbb253eabd3957e1dea54bfb7b1eb534d8b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/cli"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/contracts",
+      "version": "0.1.0",
+      "description": "Shared runtime Zod schemas, spatial primitives, version negotiation, and offline archive verifiers.",
+      "purl": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9524000bc5abe62f03b514717dff286f108032c4c3d3a54161840568364cf37f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/contracts"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/core@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/core",
+      "version": "0.1.0",
+      "description": "Authoritative SQLite v10 + CAS Artifact/Revision Store, Operation Registry, drafts, reviews, comments, research runs, project bundles, and workspace backup/restore.",
+      "purl": "pkg:npm/%40medical-spatial/core@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8d3dd0dda176e00c73aff669be5d379df5aa9e8399ac9d71ae2d35f7f1790799"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/core"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/imaging",
+      "version": "0.1.0",
+      "description": "Embeddable browser 3-plane MPR viewer, on-demand annotation editor, resource budget manager, and WebGL2 3D surface viewport.",
+      "purl": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "70f58703d2b7c76ce6dc7d6f8e690619a13d27de370ec5aa322ce3f04039c26c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/imaging"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/sdk",
+      "version": "0.1.0",
+      "description": "First-party TypeScript client SDK for Medical Spatial Core HTTP/SSE operations.",
+      "purl": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e3a445d58dc29499a7a6c5679c53d193406826df2967ee3fdd83b9154f45622b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/sdk"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/server@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/server",
+      "version": "0.1.0",
+      "description": "Standalone Core HTTP service (Hono 5 + Node 24) with workspace lock discovery, D03 authorization, and dual-pool Python Spatial Worker management.",
+      "purl": "pkg:npm/%40medical-spatial/server@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e39c67bd665b646ffc3acd5c16569f7f6e21be54f140fc01ac98523b974becd3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "apps/server"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/spatial",
+      "version": "0.1.0",
+      "description": "Spatial geometry math, LPS regular-grid validation, and cross-runtime parity helpers.",
+      "purl": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "60eaac341de2ecb8c31b102583d6e95c5db7e7043ff7612867458ae92493e9b3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/spatial"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "type": "library",
+      "name": "@msgpack/msgpack",
+      "version": "2.8.0",
+      "purl": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "87dbb8bbf8e221129bab6e4f33ecf2993c96e9b853cc42ef3a851df80bd8ae258e00aa4b1a721a99a113de99c7628239898a61007048e1acb1d0c7a147e5553d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "type": "library",
+      "name": "@oozcitak/dom",
+      "version": "2.0.2",
+      "purl": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1a3a4a8644980b7323e3e95fc04c88d5daa7b0a4e0c06cb8f32b591219b803fc671fff33f4cdd95572abfd81908b7b822ecd401014bec794f624f8ae7840d6f3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "type": "library",
+      "name": "@oozcitak/infra",
+      "version": "2.0.2",
+      "purl": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "da0f84ee1a04d9d802cff00f3ce10ae6cdeb32126f37148c06b3fe53e8f5396b086ed4a95b1c65523ab5954f1122c149358bfb34c96756c0ae1dc533256fbcbc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/url@3.0.0",
+      "type": "library",
+      "name": "@oozcitak/url",
+      "version": "3.0.0",
+      "purl": "pkg:npm/%40oozcitak/url@3.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "64a7c44fc024d70b0b0222d635f16465cfc1ada0dc72e4c9291eacbd361ceec5636d1f88bb4bed5dd883318e28ea36859794d6d93952ee36cb978568bed00959"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/util@10.0.0",
+      "type": "library",
+      "name": "@oozcitak/util",
+      "version": "10.0.0",
+      "purl": "pkg:npm/%40oozcitak/util@10.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8405f4a53ffbdf5f7434ba813cf592741546b5b63a54e85660adeaa87aad5d0d602bb912db2cf8fa2bec374ee1a49e88dda78cb4a3fa27a9e9b0428e033b932c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40types/webxr@0.5.5",
+      "type": "library",
+      "name": "@types/webxr",
+      "version": "0.5.5",
+      "purl": "pkg:npm/%40types/webxr@0.5.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1d53ac4914d0631df3a559747341419a699c63feb406440bcd59e913d335686e1fd99d1a2a50567e3e17676cebfbe5cd05f910598730846966baee384493c3aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/argparse@2.0.1",
+      "type": "library",
+      "name": "argparse",
+      "version": "2.0.1",
+      "purl": "pkg:npm/argparse@2.0.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "Python-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f3ef56a9e6db173a57f4e47e59ae8edbd6ac22881e44ccdc1ad00835da4c1c7c80835d1fd3969215505b704a867ff3d7c35123019faadbf6c4060dc3beeacadd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/autoprefixer@10.7.1",
+      "type": "library",
+      "name": "autoprefixer",
+      "version": "10.7.1",
+      "purl": "pkg:npm/autoprefixer@10.7.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "df5832b4f103506fdde8131660a3f7d84cb22e60347f1711d6c46e2ec68e5ebc6ae2a35515c44bc7d494b9646aaa8373a729e5c5cc831ef0ae38c8e758d27d99"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/balanced-match@1.0.0",
+      "type": "library",
+      "name": "balanced-match",
+      "version": "1.0.0",
+      "purl": "pkg:npm/balanced-match@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f58d20d10f2b992b7e1f7dc37cabfb14e737bfe89123ea3595bcedf2319c228b185b7ec8216ff65d562ae4d3dd99a0f9350e7d364dba2a5fef65bc16f45afcbe"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "type": "library",
+      "name": "baseline-browser-mapping",
+      "version": "2.11.44",
+      "purl": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3cba49600639d84438339c102ef7f73f8c5437962430a82f4a3e1b971370529847ec0aa01f35d2b1c2e0d711951c9a7443b6d600e36f4d0f0d8d4a3747911123"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/brace-expansion@1.1.22",
+      "type": "library",
+      "name": "brace-expansion",
+      "version": "1.1.22",
+      "purl": "pkg:npm/brace-expansion@1.1.22",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "08a2c34ee4ac374fabd5384cd16933cc123b7673c8eb11067dafc99d56082bd24d040d4dd4dc8fc17547a2bfff34a0ffcb7b03c69efae2c65d2e114aee91fc5d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/browserslist@4.29.6",
+      "type": "library",
+      "name": "browserslist",
+      "version": "4.29.6",
+      "purl": "pkg:npm/browserslist@4.29.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0a6555210dd155ce47c5811cf57f381afc4afc2f02d701fc4e528088eeee4f117c3c3c2deebf2df5093727d36430e5735f93bf1db2efdf2cf1660f473eb9c8f7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/caniuse-lite@1.0.30001833",
+      "type": "library",
+      "name": "caniuse-lite",
+      "version": "1.0.30001833",
+      "purl": "pkg:npm/caniuse-lite@1.0.30001833",
+      "licenses": [
+        {
+          "license": {
+            "id": "CC-BY-4.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5c97279d8155db85e6c2d8f3496b8bd245f1233553ee8ed5dc541ebe817f8df327e0060b86bdc5197033530c92f36997c955ba5fd8bdadbe12801fe350f3d814"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/comlink@4.4.2",
+      "type": "library",
+      "name": "comlink",
+      "version": "4.4.2",
+      "purl": "pkg:npm/comlink@4.4.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3b119dbc1989b8d29208c3b83539752f8ed5469eb19f6c06e05ff6858cc1ead8826fbd3da2d3b1b446024af2bcd0fb633837d75d9bbc76cf8dc399150a3a9dda"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/commander@9.2.0",
+      "type": "library",
+      "name": "commander",
+      "version": "9.2.0",
+      "purl": "pkg:npm/commander@9.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7b68b8c003508925e09eb06521ab721ed3f5a1d7d4a7405b5796399c419bc6d22b4ad9043800330948abbcb04d5c72ebee4c0bbc997a57ee15dd757dc7b59df7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/concat-map@0.0.1",
+      "type": "library",
+      "name": "concat-map",
+      "version": "0.0.1",
+      "purl": "pkg:npm/concat-map@0.0.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fd2aefe1db30c903417e8846a73f68e986f71b3dd2ad40ea047e6b4ee84647b6a1b656d82a7571c366c214c4658da03b1171da5d9f30b07768745bdb9212a6aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-array@3.2.5",
+      "type": "library",
+      "name": "d3-array",
+      "version": "3.2.5",
+      "purl": "pkg:npm/d3-array@3.2.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4e1f2a197a016a5996b2cb6992e86606e4ec050205a98389b63941bcd56f05f27c137b98bac054c1447c1d4db4534a8a2909200af2b24756238a8cd669d93940"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-color@3.1.1",
+      "type": "library",
+      "name": "d3-color",
+      "version": "3.1.1",
+      "purl": "pkg:npm/d3-color@3.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "95f69bf31d018f450eed236c63c75949b34803a8a96e41375f4346f67aa30aee827c21d9b1eb839ce48963b86274aae3a4ffbe8b5336a93f8594074f29846294"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-format@3.1.3",
+      "type": "library",
+      "name": "d3-format",
+      "version": "3.1.3",
+      "purl": "pkg:npm/d3-format@3.1.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f85fbfe3db30aa61ae4099922a754c2031ff424105579962f50463d319bf2a1c80501bf4f7d3b93ebbe9405c41a76e0f629875ecc9efb7d9a32905748a2d2730"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-interpolate@3.0.2",
+      "type": "library",
+      "name": "d3-interpolate",
+      "version": "3.0.2",
+      "purl": "pkg:npm/d3-interpolate@3.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "211cc653ad83b7186fb2749358c408767a19ea003e0425b00689f510923a4a3a0de7de7bf7d6facff4110735df16113c8aea543e9df4e36c81368d124cfaa7cd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-scale@4.0.2",
+      "type": "library",
+      "name": "d3-scale",
+      "version": "4.0.2",
+      "purl": "pkg:npm/d3-scale@4.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1995b8eb8835487eda83763b8578dff11a14b80148aa494e02adcc465e0e69669b4c5258f4f37f1356249615cb87e390ddf33dc92da73a40a84be58b67a92fc5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-time-format@4.1.1",
+      "type": "library",
+      "name": "d3-time-format",
+      "version": "4.1.1",
+      "purl": "pkg:npm/d3-time-format@4.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "db65daaa3c828e9aa075adb47ab86c3a31a60b7bef6304cd62788a01de395b95162c3178de6a1e3ae57da98a51aa86c896c9cad148672998d45099b756039150"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-time@3.1.1",
+      "type": "library",
+      "name": "d3-time",
+      "version": "3.1.1",
+      "purl": "pkg:npm/d3-time@3.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "65eeeb8eb84ccdd7ae961d3f86371f163ed72c01ce7e8c2d10c7eca06e8353ceba1cfca740d5bb59f7a7ea1cd772a293bfc5f3c6f17a1f3af95c3e9b307af6ba"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/electron-to-chromium@1.5.506",
+      "type": "library",
+      "name": "electron-to-chromium",
+      "version": "1.5.506",
+      "purl": "pkg:npm/electron-to-chromium@1.5.506",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "26116c92e781a27a3a13fcce517b516828a0059fe331c1d7939c619b7c88a10c534d28e6b5f7fcf6e8fc25b23bc54c5162e4c9e45840ad495fa85d4c903fb08f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/es-errors@1.3.0",
+      "type": "library",
+      "name": "es-errors",
+      "version": "1.3.0",
+      "purl": "pkg:npm/es-errors@1.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "65fe47d8ac6ddb18d3bdb26f3f66562c4202c40ea3fa1026333225ca9cb8c5c060d6f2959f1f3d5b2d066d2fa47f9730095145cdd0858765d20853542d2e9cb3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/escalade@3.2.0",
+      "type": "library",
+      "name": "escalade",
+      "version": "3.2.0",
+      "purl": "pkg:npm/escalade@3.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5948f6aa5c5a42d3b883a3eae5cdbd193716183c9df22b4bf334e58a98040b3dc97ac02288e2a8b5df0953aa2d0773c00a01bac64254c9585ba0c4be6e37bf8c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fast-deep-equal@3.1.3",
+      "type": "library",
+      "name": "fast-deep-equal",
+      "version": "3.1.3",
+      "purl": "pkg:npm/fast-deep-equal@3.1.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7f7a90f68432f63d808417bf1fd542f75c0b98a042094fe00ce9ca340606e61b303bb04b2a3d3d1dce4760dcfd70623efb19690c22200da8ad56cd3701347ce1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fflate@0.7.3",
+      "type": "library",
+      "name": "fflate",
+      "version": "0.7.3",
+      "purl": "pkg:npm/fflate@0.7.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d19cf58cecc9584461ca1b22992e78553a8eb5e08dc11b48961f22b1d2f40172e8d20ef13537d32fba16ae49829cf8591a870a224587062b2d06bae9a0d1f76b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fraction.js@5.3.4",
+      "type": "library",
+      "name": "fraction.js",
+      "version": "5.3.4",
+      "purl": "pkg:npm/fraction.js@5.3.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d57d4d4ed889a61af29ffb8b433df086d63a8caddf4eaa04de884ab34b53f948ebd56e7da28a719a8121ecbbb9a7abc168f6e0a0cd1bcef7805b8422e51c960d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fs.realpath@1.0.0",
+      "type": "library",
+      "name": "fs.realpath",
+      "version": "1.0.0",
+      "purl": "pkg:npm/fs.realpath@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "38ed291f694ae9ad2166701d6aee48b731cf23aa5496f23b8cc567c54411b70e28c05db093c94e49a6ed1830933f81a0ae0d8c6c69d63bd5fc2b5b78f9f18c0f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/function-bind@1.1.2",
+      "type": "library",
+      "name": "function-bind",
+      "version": "1.1.2",
+      "purl": "pkg:npm/function-bind@1.1.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ed71cdc47eea5fdc46e66230c6486e993a31fcc21135c3a00ebc56b0cb76a40af6dd61e9e8cad194dec50521690a9afea153b417be38894811f369c931f1b648"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/gl-matrix@3.4.3",
+      "type": "library",
+      "name": "gl-matrix",
+      "version": "3.4.3",
+      "purl": "pkg:npm/gl-matrix@3.4.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c1c0a9f2fbbc153db6067bca54f8d76bf20205646aff38c57dda1f672d564a9419a6985b96fd76fdb3902c10b5acc33b4863854bd96d56628e1e2979f8c97b80"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/glob@7.2.0",
+      "type": "library",
+      "name": "glob",
+      "version": "7.2.0",
+      "purl": "pkg:npm/glob@7.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9662dfea0b72acfabcb538d29ab3bde3005e41b151dc76cb1dbbb20faf70bb2424226a76856a8c181e3b397eb914190f7df3bae3520ff6359ad73e22bea1b6e9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/hasown@2.0.4",
+      "type": "library",
+      "name": "hasown",
+      "version": "2.0.4",
+      "purl": "pkg:npm/hasown@2.0.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4f651b7db044177db089ea5722c3254d6f7e743602eb0321fedfef600e2db8e30aa96cff9f7bebd4d152c508b23fece4da65eca0c03f8bfeea57a2cabadd6dd4"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/hono@5.0.3",
+      "type": "library",
+      "name": "hono",
+      "version": "5.0.3",
+      "purl": "pkg:npm/hono@5.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "db1307ea087cf9a5fd7003adc7e21f94d648c041cfe6dbecec43400965b4ee4c80200752a8a9775e47dc4ef64b7c882602e3ef84e4957025bab6830e3291c037"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/inflight@1.0.6",
+      "type": "library",
+      "name": "inflight",
+      "version": "1.0.6",
+      "purl": "pkg:npm/inflight@1.0.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "93dd88fdbd3cab8c2f16c71708bbea7ec1c2ae3ac5ef2897b10b8856f544ecdf365b7f9aaa9cee51d05b7e159ccbf159477ff82207e532028b3acbcf0eb18224"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/inherits@2.0.4",
+      "type": "library",
+      "name": "inherits",
+      "version": "2.0.4",
+      "purl": "pkg:npm/inherits@2.0.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "93fbc6697e3f6256b75b3c8c0af4d039761e207bea38ab67a8176ecd31e9ce9419cc0b2428c859d8af849c189233dcc64a820578ca572b16b8758799210a9ec1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/internmap@2.0.3",
+      "type": "library",
+      "name": "internmap",
+      "version": "2.0.3",
+      "purl": "pkg:npm/internmap@2.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e4787b635c106ef639a281a03db0da2f98982c03f331352b8ccba5b241cb1fac27bff03ed6ae6b8046a2baa12307ea3119721566cd4517e47f28f37765241862"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/interpret@1.4.0",
+      "type": "library",
+      "name": "interpret",
+      "version": "1.4.0",
+      "purl": "pkg:npm/interpret@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6a013841f0762e4a7db880a7ec102aa2c730e1264ff644c4da1c62148de304f99725f76a89a8536d4b8a1ac3283761ada8bf40c61622a00715be0b1bd47bd16c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/is-core-module@2.18.0",
+      "type": "library",
+      "name": "is-core-module",
+      "version": "2.18.0",
+      "purl": "pkg:npm/is-core-module@2.18.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ab26b1f5f81a28e102e2a2bc5999fb43821ca190bd442d4ed5f17145c453abfa0c324593fee5e9aa95dad76933591e34f7302dd5dad837d37d04edba5260429b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/js-yaml@4.3.3",
+      "type": "library",
+      "name": "js-yaml",
+      "version": "4.3.3",
+      "purl": "pkg:npm/js-yaml@4.3.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "05af2a0ac357c6f7e7189c84c5bab0b2d9f9205c2af170b61e4cd69896acb6d0f2d01fb00cf859e827f0712a5251c8230a189cf1504f406d32ba6161a1f4f4ad"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/loglevel@1.9.2",
+      "type": "library",
+      "name": "loglevel",
+      "version": "1.9.2",
+      "purl": "pkg:npm/loglevel@1.9.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1e03260aa2094802aaa3af25d2b4b601a9c459f931699e703621056f98209b4f250ecf579762b10655f73d371a0f672104cd605c061fe3dd7f33646ff09c1aca"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/minimatch@3.1.5",
+      "type": "library",
+      "name": "minimatch",
+      "version": "3.1.5",
+      "purl": "pkg:npm/minimatch@3.1.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5608d652c9e74fa9fe35493a799abbef37857695b62d60f33facc51ab09b1d789836e9790f3aa4d871d0e6e147d83356e576e9f3e8d5cda78db7de2cb04125e3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/nanoid@3.3.20",
+      "type": "library",
+      "name": "nanoid",
+      "version": "3.3.20",
+      "purl": "pkg:npm/nanoid@3.3.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b8a760d86dc63422909fd6f260ea716c6aab4f67c63b9291b7927ff1bde9a24f2b4faab119617a871332262118b407fe155c98b83f6145a0ea5f9b8f15827865"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/node-releases@2.0.69",
+      "type": "library",
+      "name": "node-releases",
+      "version": "2.0.69",
+      "purl": "pkg:npm/node-releases@2.0.69",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "779178da506cda3a1090636b20c5705af33dc1f4aabd4fdadcb83ed4624c6cd85f960384eab8988f08e47c2c8dccda6f6e558f78b2149f967bf11c7a98019706"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/once@1.4.0",
+      "type": "library",
+      "name": "once",
+      "version": "1.4.0",
+      "purl": "pkg:npm/once@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "94d689808fb643951140191c7042874d038f697754c67659125413658d0c15402e684a9ed44f8dcaf81dcff688c8d8ba67d3333b976fd47f27e7cfc610ba77fb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/pako@1.0.5",
+      "type": "library",
+      "name": "pako",
+      "version": "1.0.5",
+      "purl": "pkg:npm/pako@1.0.5",
+      "licenses": [
+        {
+          "expression": "(MIT AND Zlib)"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ba6ba6af14ad17d2381bc399961cc481397092d8e9e1ba1f62aec4d267c7fc833b7dcb49d69ccb06156b84d98ff3a840d5bdd134fe60033c492789a38f4529e9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/pako@2.1.0",
+      "type": "library",
+      "name": "pako",
+      "version": "2.1.0",
+      "purl": "pkg:npm/pako@2.1.0",
+      "licenses": [
+        {
+          "expression": "(MIT AND Zlib)"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c3e7ae7e26755ae25880f5db57f3cedcd08c11cdf1ab2964287ce9f1bc69d6e5b8a9a48d41493098b2c473790ab1fcfc96957517c1eddd4d429bef52ae8836ba"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/path-is-absolute@1.0.1",
+      "type": "library",
+      "name": "path-is-absolute",
+      "version": "1.0.1",
+      "purl": "pkg:npm/path-is-absolute@1.0.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0156f0dd42767bd6eaeb8bd2692f409b47e37b53daf296c6a934ec9977da2223299ebe4394385f24eb8b8fd49ff7964f5430147ab0df124f3c30f98f7bb50242"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/path-parse@1.0.7",
+      "type": "library",
+      "name": "path-parse",
+      "version": "1.0.7",
+      "purl": "pkg:npm/path-parse@1.0.7",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2c32733d510410f47ecb8f33f7703411dd325dbf29001c865a8fe4e5861d620a58dbfd84b0eb24b09aeaee5387c6bcab54e9f57a31baa00a7c6a1bce2100fcb3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/picocolors@1.1.1",
+      "type": "library",
+      "name": "picocolors",
+      "version": "1.1.1",
+      "purl": "pkg:npm/picocolors@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c5c787dac9e1b5be4cf658aa0ec984c39ea57b7efa993664117fe311bfd1c4d1727a036e97b78db250973fd1438ff2dcbb45fc284c8c71e3f69eda5a1eb0c454"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/postcss-value-parser@4.2.0",
+      "type": "library",
+      "name": "postcss-value-parser",
+      "version": "4.2.0",
+      "purl": "pkg:npm/postcss-value-parser@4.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d4d342b3abaeadf9156de5c6e12f09153f6dd7d9b8e480a789ff3358b779a0f499e74427c0c7caf87de3bf8d3c7788f0ffb06db6fe5ac52e48887a0b69534779"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/postcss@8.5.35",
+      "type": "library",
+      "name": "postcss",
+      "version": "8.5.35",
+      "purl": "pkg:npm/postcss@8.5.35",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "05c3b60084eb99c2cc4fd13a78f31e3c5d9bf3320eddb0d0af07288e7099167709d15e5c7484d2d3d4ce493ee68f5c26fe508230f9b0918517de4639cdd2e27c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/rechoir@0.6.2",
+      "type": "library",
+      "name": "rechoir",
+      "version": "0.6.2",
+      "purl": "pkg:npm/rechoir@0.6.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1c533cae467e8b7ceb57ee0b423c10d16f9ecfdf290293063371d4acdd388f70aaccf3b397d9e63f5e58f185cd9bc4071affde69c395123aa1996a64455d0d03"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/resolve@1.22.14",
+      "type": "library",
+      "name": "resolve",
+      "version": "1.22.14",
+      "purl": "pkg:npm/resolve@1.22.14",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d598d8bd1f6c6e48b00b9fbd4077ada96e47980da91d131aa2ea43d35b761e562757fbf2742db33f02e2c61b0c89e496559b74249460e4b5489343b0d43fd3ac"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/seedrandom@3.0.5",
+      "type": "library",
+      "name": "seedrandom",
+      "version": "3.0.5",
+      "purl": "pkg:npm/seedrandom@3.0.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f0ec266e4954373c1ece31889e667ed9c950984c503efa26aa32fb2c5a8e62ab66bb1460418a8e0f7987694f8cbd99f914b51e57155f423c0b656fe7fc916eaa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/shelljs@0.8.5",
+      "type": "library",
+      "name": "shelljs",
+      "version": "0.8.5",
+      "purl": "pkg:npm/shelljs@0.8.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4e2c1c45cae4847bdbad96e745c15830b977d037e8bf71caab3a79b4ee5be29b7a1bf49ecca7188660e0d79cd7541b301e672d48040ace7a8d5b62cee6d4c3a3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/source-map-js@1.3.0",
+      "type": "library",
+      "name": "source-map-js",
+      "version": "1.3.0",
+      "purl": "pkg:npm/source-map-js@1.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a5d5157c859c2b490280af37d626ea9190dc2fb23dce58e33aed134059c0f9f890eb2d4262a601ed19133871cee39146320e4ffccbe4ffee13a10ee001800be5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/spark-md5@3.0.2",
+      "type": "library",
+      "name": "spark-md5",
+      "version": "3.0.2",
+      "purl": "pkg:npm/spark-md5@3.0.2",
+      "licenses": [
+        {
+          "expression": "(WTFPL OR MIT)"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c1c173cfd7037dbbaa7b4159cdf8b6a2bd6c83222bb03c263f07d90b886236274f74f20d8de53035fbf992575cce810072397d6352f748ced4cf63d4110cf143"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "type": "library",
+      "name": "supports-preserve-symlinks-flag",
+      "version": "1.0.0",
+      "purl": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a2dd169d74bd7e076480871e3dee911cd935580f3e9ae3dae9c4a3791dd5f0adbbabd041d6b4c4dd1d69ec7bf4cf567201cf2ce95beff0323259febcd4c02dd3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/update-browserslist-db@1.4.0",
+      "type": "library",
+      "name": "update-browserslist-db",
+      "version": "1.4.0",
+      "purl": "pkg:npm/update-browserslist-db@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "58f26e3a78c8f4558372de1f07e7a3e0ccfca292dac39083719dade38b45674bc8415616cc18564779a48b1b948ff03bfaf63857df80a4e6766182f0760ab8eb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/utif@3.1.0",
+      "type": "library",
+      "name": "utif",
+      "version": "3.1.0",
+      "purl": "pkg:npm/utif@3.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "584a380ffc4ebc55b9dcae5fe504da4db6e2391726dbfa422fd3faaa6267ba9fb5ede61f29a1210de5fd3de424bb212823195b1a4943b8697cc70b9760caeb5d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/webworker-promise@0.5.0",
+      "type": "library",
+      "name": "webworker-promise",
+      "version": "0.5.0",
+      "purl": "pkg:npm/webworker-promise@0.5.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d78891efd8c7015ee8cf0bdb7e27fedf009a0294f723583c2e8d2b259af002eeb0c591b1ff4f18f0a5f3e9ab3a64b354104b9f7a2101058aeac830429573ac13"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/wrappy@1.0.2",
+      "type": "library",
+      "name": "wrappy",
+      "version": "1.0.2",
+      "purl": "pkg:npm/wrappy@1.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9784a9fc346c7a8afdc0be84bd5dbe4ee427eb774c90f8d9feca7d5e48214c46d5f4a94f4b5c54b19deeeff2103b8c31b5c141e1b82940f45c477402bdeccf71"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/wslink@2.5.0",
+      "type": "library",
+      "name": "wslink",
+      "version": "2.5.0",
+      "purl": "pkg:npm/wslink@2.5.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fa6ec6587f46dd8da200df423fc339cff45edaefd0d4a117bd46762121a57bb085e93d3bcf68d2f2c59f829e18f194546d4087a7a2099c42f5c646f378d9f5f1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/xmlbuilder2@4.0.3",
+      "type": "library",
+      "name": "xmlbuilder2",
+      "version": "4.0.3",
+      "purl": "pkg:npm/xmlbuilder2@4.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6f1f10d524dcb6735a683ca65a791f40b2a87ecd2618d37bacb2daa49946b95dd596f7a00fb2ece2080c8c4dda512588b420b35343c4bf8e6523cee24a282208"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-browser-embed-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/zod@4.6.7",
+      "type": "library",
+      "name": "zod",
+      "version": "4.6.7",
+      "purl": "pkg:npm/zod@4.6.7",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "83c5b60f6914e9af2e9ed734e777d7d6e5412b333bcaa0315bfdf3c24f37fba472176f9228eb95f9cd30043854c335753da19aa66647fab99c5333dffb7086c2"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-server-node"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/anyio@4.16.0",
+      "type": "library",
+      "name": "anyio",
+      "version": "4.16.0",
+      "purl": "pkg:pypi/anyio@4.16.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/certifi@2026.11.20",
+      "type": "library",
+      "name": "certifi",
+      "version": "2026.11.20",
+      "purl": "pkg:pypi/certifi@2026.11.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/contourpy@1.4.0",
+      "type": "library",
+      "name": "contourpy",
+      "version": "1.4.0",
+      "purl": "pkg:pypi/contourpy@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "20156f5a1ac4f8ce02656e39a61e82164a3d359796dc8026f75b062783d500e1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/cycler@0.12.1",
+      "type": "library",
+      "name": "cycler",
+      "version": "0.12.1",
+      "purl": "pkg:pypi/cycler@0.12.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "88bb128f02ba341da8ef447245a9e138fae777f6a23943da4540077d3601eb1c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/fonttools@4.69.1",
+      "type": "library",
+      "name": "fonttools",
+      "version": "4.69.1",
+      "purl": "pkg:pypi/fonttools@4.69.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d09a2ea8ed4c71ac52e789ba9313da3e26cee3f812400d7e8a8b3a38d0f98dfe"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/h11@0.16.0",
+      "type": "library",
+      "name": "h11",
+      "version": "0.16.0",
+      "purl": "pkg:pypi/h11@0.16.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/httpcore@1.0.9",
+      "type": "library",
+      "name": "httpcore",
+      "version": "1.0.9",
+      "purl": "pkg:pypi/httpcore@1.0.9",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6e34463af53fd2ab5d807f399a9b45ea31c3dfa2276f15a2c3f00afff6e176e8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/httpx@0.29.0",
+      "type": "library",
+      "name": "httpx",
+      "version": "0.29.0",
+      "purl": "pkg:pypi/httpx@0.29.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/idna@3.22",
+      "type": "library",
+      "name": "idna",
+      "version": "3.22",
+      "purl": "pkg:pypi/idna@3.22",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/kiwisolver@1.5.1",
+      "type": "library",
+      "name": "kiwisolver",
+      "version": "1.5.1",
+      "purl": "pkg:pypi/kiwisolver@1.5.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f1303ef2eec81262a4b708c3e858afe58d7c75ad91c1c05266eda7673369859a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/matplotlib@3.11.2",
+      "type": "library",
+      "name": "matplotlib",
+      "version": "3.11.2",
+      "purl": "pkg:pypi/matplotlib@3.11.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "PSF-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cec596316640f2b394b8f0daa0ea61a8eae82d017b620b9f202befb972a59ea4"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/medical-spatial-engine@0.1.0",
+      "type": "library",
+      "name": "medical-spatial-engine",
+      "version": "0.1.0",
+      "description": "Managed Python spatial computation worker (NumPy, SimpleITK, VTK, pydicom, Zstandard).",
+      "purl": "pkg:pypi/medical-spatial-engine@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "acde02f448673f980e545b1f8b1fe744c0196d8370a976b7d7dc167a3ede2b27"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "engine/spatial"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/medical-spatial@0.1.0",
+      "type": "library",
+      "name": "medical-spatial",
+      "version": "0.1.0",
+      "description": "Lightweight pure-Python client SDK for Medical Spatial Core with optional [numpy] local ROI exchange extra.",
+      "purl": "pkg:pypi/medical-spatial@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fcf7bf38b562b6c39572a2b06a74632a9ed84cac8153960d04a567349fc877f9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/sdk-python"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/numpy@2.5.5",
+      "type": "library",
+      "name": "numpy",
+      "version": "2.5.5",
+      "purl": "pkg:pypi/numpy@2.5.5",
+      "scope": "optional",
+      "licenses": [
+        {
+          "expression": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-numpy,core-python-worker"
+        },
+        {
+          "name": "ms:extra",
+          "value": "numpy"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/packaging@26.4",
+      "type": "library",
+      "name": "packaging",
+      "version": "26.4",
+      "purl": "pkg:pypi/packaging@26.4",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR BSD-2-Clause"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/pillow@13.0.0",
+      "type": "library",
+      "name": "pillow",
+      "version": "13.0.0",
+      "purl": "pkg:pypi/pillow@13.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT-CMU"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/pydicom@3.0.2",
+      "type": "library",
+      "name": "pydicom",
+      "version": "3.0.2",
+      "purl": "pkg:pypi/pydicom@3.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5942bfc2d72c6fa4b3b5b62c527f54b7f2355f21d6f5d296df6bb30188df6a4f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/pyparsing@3.3.3",
+      "type": "library",
+      "name": "pyparsing",
+      "version": "3.3.3",
+      "purl": "pkg:pypi/pyparsing@3.3.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "928ae7e20211f3b6f3915a72f06a0cfd29ab9d24279dd6346b6b1a7146397d36"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/python-dateutil@4.0.0",
+      "type": "library",
+      "name": "python-dateutil",
+      "version": "4.0.0",
+      "purl": "pkg:pypi/python-dateutil@4.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d7295ff14fdc0f92f662100bfb6c551d160ca090f2939f1ec5b9794265c03f06"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/simpleitk@2.5.8",
+      "type": "library",
+      "name": "simpleitk",
+      "version": "2.5.8",
+      "purl": "pkg:pypi/simpleitk@2.5.8",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "73d6dc23a1489d9eba383849dc6dfa7685162ca6f63cb48fb5f76485ddbd8ca1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/typing-extensions@4.16.0",
+      "type": "library",
+      "name": "typing-extensions",
+      "version": "4.16.0",
+      "purl": "pkg:pypi/typing-extensions@4.16.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "PSF-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-sdk-base"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "packages/sdk-python/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/tzdata@2026.6",
+      "type": "library",
+      "name": "tzdata",
+      "version": "2026.6",
+      "purl": "pkg:pypi/tzdata@2026.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/vtk@9.7.2",
+      "type": "library",
+      "name": "vtk",
+      "version": "9.7.2",
+      "purl": "pkg:pypi/vtk@9.7.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d907a521bd611069e5cd205355184fd3e46e9d1c37e4c2d2b62db12e9711d800"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:pypi/zstandard@0.26.0",
+      "type": "library",
+      "name": "zstandard",
+      "version": "0.26.0",
+      "purl": "pkg:pypi/zstandard@0.26.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f8512a3ab00919f3a0352a02478b342bf33f6e71909a07e68a30a87b16c96471"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-python-worker"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "engine/spatial/uv.lock"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:generic/medical-spatial-core@0.1.0",
+      "dependsOn": [
+        "pkg:generic/medical-spatial-skill@0.1.0",
+        "pkg:npm/%40medical-spatial/cli@0.1.0",
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/core@0.1.0",
+        "pkg:npm/%40medical-spatial/imaging@0.1.0",
+        "pkg:npm/%40medical-spatial/sdk@0.1.0",
+        "pkg:npm/%40medical-spatial/server@0.1.0",
+        "pkg:npm/%40medical-spatial/spatial@0.1.0",
+        "pkg:pypi/medical-spatial-engine@0.1.0",
+        "pkg:pypi/medical-spatial@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:generic/medical-spatial-skill@0.1.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "dependsOn": [
+        "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+        "pkg:npm/%40cornerstonejs/utils@5.29.5",
+        "pkg:npm/%40kitware/vtk.js@36.4.1",
+        "pkg:npm/comlink@4.4.2",
+        "pkg:npm/gl-matrix@3.4.3",
+        "pkg:npm/loglevel@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "dependsOn": [
+        "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+        "pkg:npm/%40cornerstonejs/utils@5.29.5",
+        "pkg:npm/%40dcmjs-org/core@1.1.1",
+        "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+        "pkg:npm/gl-matrix@3.4.3",
+        "pkg:npm/loglevel@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "dependsOn": [
+        "pkg:npm/loglevel@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "dependsOn": [
+        "pkg:npm/loglevel@1.9.2",
+        "pkg:npm/pako@2.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "dependsOn": [
+        "pkg:npm/%40dcmjs-org/core@1.1.1",
+        "pkg:npm/pako@2.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40hono/node-server@2.1.13",
+      "dependsOn": [
+        "pkg:npm/hono@5.0.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "dependsOn": [
+        "pkg:npm/%40types/webxr@0.5.5",
+        "pkg:npm/autoprefixer@10.7.1",
+        "pkg:npm/commander@9.2.0",
+        "pkg:npm/d3-scale@4.0.2",
+        "pkg:npm/fast-deep-equal@3.1.3",
+        "pkg:npm/fflate@0.7.3",
+        "pkg:npm/gl-matrix@3.4.3",
+        "pkg:npm/seedrandom@3.0.5",
+        "pkg:npm/shelljs@0.8.5",
+        "pkg:npm/spark-md5@3.0.2",
+        "pkg:npm/utif@3.1.0",
+        "pkg:npm/webworker-promise@0.5.0",
+        "pkg:npm/wslink@2.5.0",
+        "pkg:npm/xmlbuilder2@4.0.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/cli@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/sdk@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "dependsOn": [
+        "pkg:npm/zod@4.6.7"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/core@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/spatial@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40cornerstonejs/core@5.29.5",
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/spatial@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/contracts@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/server@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40hono/node-server@2.1.13",
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/core@0.1.0",
+        "pkg:npm/%40medical-spatial/spatial@0.1.0",
+        "pkg:npm/hono@5.0.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/contracts@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/infra@2.0.2",
+        "pkg:npm/%40oozcitak/url@3.0.0",
+        "pkg:npm/%40oozcitak/util@10.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/util@10.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/url@3.0.0",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/infra@2.0.2",
+        "pkg:npm/%40oozcitak/util@10.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/util@10.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40types/webxr@0.5.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/argparse@2.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/autoprefixer@10.7.1",
+      "dependsOn": [
+        "pkg:npm/browserslist@4.29.6",
+        "pkg:npm/caniuse-lite@1.0.30001833",
+        "pkg:npm/fraction.js@5.3.4",
+        "pkg:npm/picocolors@1.1.1",
+        "pkg:npm/postcss-value-parser@4.2.0",
+        "pkg:npm/postcss@8.5.35"
+      ]
+    },
+    {
+      "ref": "pkg:npm/balanced-match@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/brace-expansion@1.1.22",
+      "dependsOn": [
+        "pkg:npm/balanced-match@1.0.0",
+        "pkg:npm/concat-map@0.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/browserslist@4.29.6",
+      "dependsOn": [
+        "pkg:npm/baseline-browser-mapping@2.11.44",
+        "pkg:npm/caniuse-lite@1.0.30001833",
+        "pkg:npm/electron-to-chromium@1.5.506",
+        "pkg:npm/node-releases@2.0.69",
+        "pkg:npm/update-browserslist-db@1.4.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/caniuse-lite@1.0.30001833",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/comlink@4.4.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/commander@9.2.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/concat-map@0.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/d3-array@3.2.5",
+      "dependsOn": [
+        "pkg:npm/internmap@2.0.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-color@3.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/d3-format@3.1.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/d3-interpolate@3.0.2",
+      "dependsOn": [
+        "pkg:npm/d3-color@3.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-scale@4.0.2",
+      "dependsOn": [
+        "pkg:npm/d3-array@3.2.5",
+        "pkg:npm/d3-format@3.1.3",
+        "pkg:npm/d3-interpolate@3.0.2",
+        "pkg:npm/d3-time-format@4.1.1",
+        "pkg:npm/d3-time@3.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-time-format@4.1.1",
+      "dependsOn": [
+        "pkg:npm/d3-time@3.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-time@3.1.1",
+      "dependsOn": [
+        "pkg:npm/d3-array@3.2.5"
+      ]
+    },
+    {
+      "ref": "pkg:npm/electron-to-chromium@1.5.506",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/es-errors@1.3.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/escalade@3.2.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fast-deep-equal@3.1.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fflate@0.7.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fraction.js@5.3.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fs.realpath@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/function-bind@1.1.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/gl-matrix@3.4.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/glob@7.2.0",
+      "dependsOn": [
+        "pkg:npm/fs.realpath@1.0.0",
+        "pkg:npm/inflight@1.0.6",
+        "pkg:npm/inherits@2.0.4",
+        "pkg:npm/minimatch@3.1.5",
+        "pkg:npm/once@1.4.0",
+        "pkg:npm/path-is-absolute@1.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/hasown@2.0.4",
+      "dependsOn": [
+        "pkg:npm/function-bind@1.1.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/hono@5.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/inflight@1.0.6",
+      "dependsOn": [
+        "pkg:npm/once@1.4.0",
+        "pkg:npm/wrappy@1.0.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/inherits@2.0.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/internmap@2.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/interpret@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/is-core-module@2.18.0",
+      "dependsOn": [
+        "pkg:npm/hasown@2.0.4"
+      ]
+    },
+    {
+      "ref": "pkg:npm/js-yaml@4.3.3",
+      "dependsOn": [
+        "pkg:npm/argparse@2.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/loglevel@1.9.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/minimatch@3.1.5",
+      "dependsOn": [
+        "pkg:npm/brace-expansion@1.1.22"
+      ]
+    },
+    {
+      "ref": "pkg:npm/nanoid@3.3.20",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/node-releases@2.0.69",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/once@1.4.0",
+      "dependsOn": [
+        "pkg:npm/wrappy@1.0.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/pako@1.0.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/pako@2.1.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/path-is-absolute@1.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/path-parse@1.0.7",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/picocolors@1.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/postcss-value-parser@4.2.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/postcss@8.5.35",
+      "dependsOn": [
+        "pkg:npm/nanoid@3.3.20",
+        "pkg:npm/picocolors@1.1.1",
+        "pkg:npm/source-map-js@1.3.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/rechoir@0.6.2",
+      "dependsOn": [
+        "pkg:npm/resolve@1.22.14"
+      ]
+    },
+    {
+      "ref": "pkg:npm/resolve@1.22.14",
+      "dependsOn": [
+        "pkg:npm/es-errors@1.3.0",
+        "pkg:npm/is-core-module@2.18.0",
+        "pkg:npm/path-parse@1.0.7",
+        "pkg:npm/supports-preserve-symlinks-flag@1.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/seedrandom@3.0.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/shelljs@0.8.5",
+      "dependsOn": [
+        "pkg:npm/glob@7.2.0",
+        "pkg:npm/interpret@1.4.0",
+        "pkg:npm/rechoir@0.6.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/source-map-js@1.3.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/spark-md5@3.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/update-browserslist-db@1.4.0",
+      "dependsOn": [
+        "pkg:npm/browserslist@4.29.6",
+        "pkg:npm/escalade@3.2.0",
+        "pkg:npm/picocolors@1.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/utif@3.1.0",
+      "dependsOn": [
+        "pkg:npm/pako@1.0.5"
+      ]
+    },
+    {
+      "ref": "pkg:npm/webworker-promise@0.5.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/wrappy@1.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/wslink@2.5.0",
+      "dependsOn": [
+        "pkg:npm/%40msgpack/msgpack@2.8.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/xmlbuilder2@4.0.3",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/dom@2.0.2",
+        "pkg:npm/%40oozcitak/infra@2.0.2",
+        "pkg:npm/%40oozcitak/util@10.0.0",
+        "pkg:npm/js-yaml@4.3.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/zod@4.6.7",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/anyio@4.16.0",
+      "dependsOn": [
+        "pkg:pypi/idna@3.22",
+        "pkg:pypi/typing-extensions@4.16.0"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/certifi@2026.11.20",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/contourpy@1.4.0",
+      "dependsOn": [
+        "pkg:pypi/numpy@2.5.5"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/cycler@0.12.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/fonttools@4.69.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/h11@0.16.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/httpcore@1.0.9",
+      "dependsOn": [
+        "pkg:pypi/certifi@2026.11.20",
+        "pkg:pypi/h11@0.16.0"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/httpx@0.29.0",
+      "dependsOn": [
+        "pkg:pypi/anyio@4.16.0",
+        "pkg:pypi/certifi@2026.11.20",
+        "pkg:pypi/httpcore@1.0.9",
+        "pkg:pypi/idna@3.22"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/idna@3.22",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/kiwisolver@1.5.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/matplotlib@3.11.2",
+      "dependsOn": [
+        "pkg:pypi/contourpy@1.4.0",
+        "pkg:pypi/cycler@0.12.1",
+        "pkg:pypi/fonttools@4.69.1",
+        "pkg:pypi/kiwisolver@1.5.1",
+        "pkg:pypi/numpy@2.5.5",
+        "pkg:pypi/packaging@26.4",
+        "pkg:pypi/pillow@13.0.0",
+        "pkg:pypi/pyparsing@3.3.3",
+        "pkg:pypi/python-dateutil@4.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/medical-spatial-engine@0.1.0",
+      "dependsOn": [
+        "pkg:pypi/numpy@2.5.5",
+        "pkg:pypi/pydicom@3.0.2",
+        "pkg:pypi/simpleitk@2.5.8",
+        "pkg:pypi/vtk@9.7.2",
+        "pkg:pypi/zstandard@0.26.0"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/medical-spatial@0.1.0",
+      "dependsOn": [
+        "pkg:pypi/httpx@0.29.0",
+        "pkg:pypi/numpy@2.5.5"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/numpy@2.5.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/packaging@26.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/pillow@13.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/pydicom@3.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/pyparsing@3.3.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/python-dateutil@4.0.0",
+      "dependsOn": [
+        "pkg:pypi/tzdata@2026.6"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/simpleitk@2.5.8",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/typing-extensions@4.16.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/tzdata@2026.6",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:pypi/vtk@9.7.2",
+      "dependsOn": [
+        "pkg:pypi/matplotlib@3.11.2"
+      ]
+    },
+    {
+      "ref": "pkg:pypi/zstandard@0.26.0",
+      "dependsOn": []
+    }
+  ]
+}

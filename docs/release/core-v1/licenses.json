@@ -1,0 +1,1005 @@
+{
+  "schemaVersion": 1,
+  "releaseName": "medical-spatial-core",
+  "releaseVersion": "0.1.0",
+  "auditSummary": {
+    "totalComponents": 107,
+    "firstPartyCount": 10,
+    "thirdPartyCount": 97,
+    "unknownLicenseCount": 0,
+    "unknownLicensePackages": [],
+    "strongCopyleftCount": 0,
+    "copyleftPackages": [],
+    "spdxCounts": {
+      "(MIT AND Zlib)": 2,
+      "(WTFPL OR MIT)": 1,
+      "Apache-2.0": 4,
+      "Apache-2.0 OR BSD-2-Clause": 1,
+      "BSD-3-Clause": 13,
+      "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0": 1,
+      "CC-BY-4.0": 1,
+      "ISC": 18,
+      "MIT": 61,
+      "MIT-CMU": 1,
+      "MPL-2.0": 1,
+      "PSF-2.0": 2,
+      "Python-2.0": 1
+    },
+    "studioExcluded": true,
+    "sharedAgentSdkExcluded": true,
+    "onlineLlmExcluded": true
+  },
+  "runtimeBuiltins": [
+    {
+      "name": "node:sqlite (SQLite)",
+      "license": "Public-Domain / MIT (Node.js)",
+      "notes": "Bundled inside Node.js 24 LTS; zero native ABI addon compilation required."
+    }
+  ],
+  "publicCaseDataAttribution": {
+    "caseId": "CRLM-CT-1005",
+    "collection": "Colorectal-Liver-Metastases (TCIA)",
+    "doi": "10.7937/QXK2-QG03",
+    "spdxLicense": "CC-BY-4.0",
+    "noticePath": "fixtures/default-case-crlm-ct-1005/LICENSE-NOTICE.md",
+    "noticeSha256": "418a9686beac2fc492103573dffefa71633dc1fce8a391bac6fe3b329614bbbc",
+    "rawBinariesCommittedToGit": false
+  },
+  "components": [
+    {
+      "name": "medical-spatial-skill",
+      "version": "0.1.0",
+      "purl": "pkg:generic/medical-spatial-skill@0.1.0",
+      "origin": "first-party",
+      "scope": "core-skill-pack",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@cornerstonejs/calculate-suv",
+      "version": "1.0.3",
+      "purl": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@cornerstonejs/core",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@cornerstonejs/metadata",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@cornerstonejs/utils",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@dcmjs-org/core",
+      "version": "1.1.1",
+      "purl": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@dcmjs-org/legacy",
+      "version": "1.1.1",
+      "purl": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@hono/node-server",
+      "version": "2.1.13",
+      "purl": "pkg:npm/%40hono/node-server@2.1.13",
+      "origin": "third-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@kitware/vtk.js",
+      "version": "36.4.1",
+      "purl": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@medical-spatial/cli",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/cli@0.1.0",
+      "origin": "first-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/contracts",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "origin": "first-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/core",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/core@0.1.0",
+      "origin": "first-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/imaging",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "origin": "first-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/sdk",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "origin": "first-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/server",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/server@0.1.0",
+      "origin": "first-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/spatial",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "origin": "first-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@msgpack/msgpack",
+      "version": "2.8.0",
+      "purl": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@oozcitak/dom",
+      "version": "2.0.2",
+      "purl": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@oozcitak/infra",
+      "version": "2.0.2",
+      "purl": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@oozcitak/url",
+      "version": "3.0.0",
+      "purl": "pkg:npm/%40oozcitak/url@3.0.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@oozcitak/util",
+      "version": "10.0.0",
+      "purl": "pkg:npm/%40oozcitak/util@10.0.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@types/webxr",
+      "version": "0.5.5",
+      "purl": "pkg:npm/%40types/webxr@0.5.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "argparse",
+      "version": "2.0.1",
+      "purl": "pkg:npm/argparse@2.0.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "Python-2.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "autoprefixer",
+      "version": "10.7.1",
+      "purl": "pkg:npm/autoprefixer@10.7.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "balanced-match",
+      "version": "1.0.0",
+      "purl": "pkg:npm/balanced-match@1.0.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "baseline-browser-mapping",
+      "version": "2.11.44",
+      "purl": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "Apache-2.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "brace-expansion",
+      "version": "1.1.22",
+      "purl": "pkg:npm/brace-expansion@1.1.22",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "browserslist",
+      "version": "4.29.6",
+      "purl": "pkg:npm/browserslist@4.29.6",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "caniuse-lite",
+      "version": "1.0.30001833",
+      "purl": "pkg:npm/caniuse-lite@1.0.30001833",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "CC-BY-4.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "comlink",
+      "version": "4.4.2",
+      "purl": "pkg:npm/comlink@4.4.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "Apache-2.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "commander",
+      "version": "9.2.0",
+      "purl": "pkg:npm/commander@9.2.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "concat-map",
+      "version": "0.0.1",
+      "purl": "pkg:npm/concat-map@0.0.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-array",
+      "version": "3.2.5",
+      "purl": "pkg:npm/d3-array@3.2.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-color",
+      "version": "3.1.1",
+      "purl": "pkg:npm/d3-color@3.1.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-format",
+      "version": "3.1.3",
+      "purl": "pkg:npm/d3-format@3.1.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-interpolate",
+      "version": "3.0.2",
+      "purl": "pkg:npm/d3-interpolate@3.0.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-scale",
+      "version": "4.0.2",
+      "purl": "pkg:npm/d3-scale@4.0.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-time-format",
+      "version": "4.1.1",
+      "purl": "pkg:npm/d3-time-format@4.1.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-time",
+      "version": "3.1.1",
+      "purl": "pkg:npm/d3-time@3.1.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "electron-to-chromium",
+      "version": "1.5.506",
+      "purl": "pkg:npm/electron-to-chromium@1.5.506",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "es-errors",
+      "version": "1.3.0",
+      "purl": "pkg:npm/es-errors@1.3.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "escalade",
+      "version": "3.2.0",
+      "purl": "pkg:npm/escalade@3.2.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "fast-deep-equal",
+      "version": "3.1.3",
+      "purl": "pkg:npm/fast-deep-equal@3.1.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "fflate",
+      "version": "0.7.3",
+      "purl": "pkg:npm/fflate@0.7.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "fraction.js",
+      "version": "5.3.4",
+      "purl": "pkg:npm/fraction.js@5.3.4",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "fs.realpath",
+      "version": "1.0.0",
+      "purl": "pkg:npm/fs.realpath@1.0.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "function-bind",
+      "version": "1.1.2",
+      "purl": "pkg:npm/function-bind@1.1.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "gl-matrix",
+      "version": "3.4.3",
+      "purl": "pkg:npm/gl-matrix@3.4.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "glob",
+      "version": "7.2.0",
+      "purl": "pkg:npm/glob@7.2.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "hasown",
+      "version": "2.0.4",
+      "purl": "pkg:npm/hasown@2.0.4",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "hono",
+      "version": "5.0.3",
+      "purl": "pkg:npm/hono@5.0.3",
+      "origin": "third-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "inflight",
+      "version": "1.0.6",
+      "purl": "pkg:npm/inflight@1.0.6",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "inherits",
+      "version": "2.0.4",
+      "purl": "pkg:npm/inherits@2.0.4",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "internmap",
+      "version": "2.0.3",
+      "purl": "pkg:npm/internmap@2.0.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "interpret",
+      "version": "1.4.0",
+      "purl": "pkg:npm/interpret@1.4.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "is-core-module",
+      "version": "2.18.0",
+      "purl": "pkg:npm/is-core-module@2.18.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "js-yaml",
+      "version": "4.3.3",
+      "purl": "pkg:npm/js-yaml@4.3.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "loglevel",
+      "version": "1.9.2",
+      "purl": "pkg:npm/loglevel@1.9.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "minimatch",
+      "version": "3.1.5",
+      "purl": "pkg:npm/minimatch@3.1.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "nanoid",
+      "version": "3.3.20",
+      "purl": "pkg:npm/nanoid@3.3.20",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "node-releases",
+      "version": "2.0.69",
+      "purl": "pkg:npm/node-releases@2.0.69",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "once",
+      "version": "1.4.0",
+      "purl": "pkg:npm/once@1.4.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "pako",
+      "version": "1.0.5",
+      "purl": "pkg:npm/pako@1.0.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "(MIT AND Zlib)",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "pako",
+      "version": "2.1.0",
+      "purl": "pkg:npm/pako@2.1.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "(MIT AND Zlib)",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "path-is-absolute",
+      "version": "1.0.1",
+      "purl": "pkg:npm/path-is-absolute@1.0.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "path-parse",
+      "version": "1.0.7",
+      "purl": "pkg:npm/path-parse@1.0.7",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "picocolors",
+      "version": "1.1.1",
+      "purl": "pkg:npm/picocolors@1.1.1",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "postcss-value-parser",
+      "version": "4.2.0",
+      "purl": "pkg:npm/postcss-value-parser@4.2.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "postcss",
+      "version": "8.5.35",
+      "purl": "pkg:npm/postcss@8.5.35",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "rechoir",
+      "version": "0.6.2",
+      "purl": "pkg:npm/rechoir@0.6.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "resolve",
+      "version": "1.22.14",
+      "purl": "pkg:npm/resolve@1.22.14",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "seedrandom",
+      "version": "3.0.5",
+      "purl": "pkg:npm/seedrandom@3.0.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "shelljs",
+      "version": "0.8.5",
+      "purl": "pkg:npm/shelljs@0.8.5",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "source-map-js",
+      "version": "1.3.0",
+      "purl": "pkg:npm/source-map-js@1.3.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "spark-md5",
+      "version": "3.0.2",
+      "purl": "pkg:npm/spark-md5@3.0.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "(WTFPL OR MIT)",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "supports-preserve-symlinks-flag",
+      "version": "1.0.0",
+      "purl": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "update-browserslist-db",
+      "version": "1.4.0",
+      "purl": "pkg:npm/update-browserslist-db@1.4.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "utif",
+      "version": "3.1.0",
+      "purl": "pkg:npm/utif@3.1.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "webworker-promise",
+      "version": "0.5.0",
+      "purl": "pkg:npm/webworker-promise@0.5.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "wrappy",
+      "version": "1.0.2",
+      "purl": "pkg:npm/wrappy@1.0.2",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "wslink",
+      "version": "2.5.0",
+      "purl": "pkg:npm/wslink@2.5.0",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "xmlbuilder2",
+      "version": "4.0.3",
+      "purl": "pkg:npm/xmlbuilder2@4.0.3",
+      "origin": "third-party",
+      "scope": "core-browser-embed-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "zod",
+      "version": "4.6.7",
+      "purl": "pkg:npm/zod@4.6.7",
+      "origin": "third-party",
+      "scope": "core-server-node",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "anyio",
+      "version": "4.16.0",
+      "purl": "pkg:pypi/anyio@4.16.0",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "MIT",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "purl": "pkg:pypi/certifi@2026.11.20",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "MPL-2.0",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "contourpy",
+      "version": "1.4.0",
+      "purl": "pkg:pypi/contourpy@1.4.0",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "cycler",
+      "version": "0.12.1",
+      "purl": "pkg:pypi/cycler@0.12.1",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "fonttools",
+      "version": "4.69.1",
+      "purl": "pkg:pypi/fonttools@4.69.1",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "MIT",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "h11",
+      "version": "0.16.0",
+      "purl": "pkg:pypi/h11@0.16.0",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "MIT",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "httpcore",
+      "version": "1.0.9",
+      "purl": "pkg:pypi/httpcore@1.0.9",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "httpx",
+      "version": "0.29.0",
+      "purl": "pkg:pypi/httpx@0.29.0",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "purl": "pkg:pypi/idna@3.22",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "kiwisolver",
+      "version": "1.5.1",
+      "purl": "pkg:pypi/kiwisolver@1.5.1",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "matplotlib",
+      "version": "3.11.2",
+      "purl": "pkg:pypi/matplotlib@3.11.2",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "PSF-2.0",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "medical-spatial-engine",
+      "version": "0.1.0",
+      "purl": "pkg:pypi/medical-spatial-engine@0.1.0",
+      "origin": "first-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "MIT",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "medical-spatial",
+      "version": "0.1.0",
+      "purl": "pkg:pypi/medical-spatial@0.1.0",
+      "origin": "first-party",
+      "scope": "core-python-sdk",
+      "spdxLicense": "MIT",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.5",
+      "purl": "pkg:pypi/numpy@2.5.5",
+      "origin": "third-party",
+      "scope": "core-python-sdk-numpy,core-python-worker",
+      "spdxLicense": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "purl": "pkg:pypi/packaging@26.4",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "Apache-2.0 OR BSD-2-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0",
+      "purl": "pkg:pypi/pillow@13.0.0",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "MIT-CMU",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "pydicom",
+      "version": "3.0.2",
+      "purl": "pkg:pypi/pydicom@3.0.2",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "MIT",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "pyparsing",
+      "version": "3.3.3",
+      "purl": "pkg:pypi/pyparsing@3.3.3",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "MIT",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "python-dateutil",
+      "version": "4.0.0",
+      "purl": "pkg:pypi/python-dateutil@4.0.0",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "simpleitk",
+      "version": "2.5.8",
+      "purl": "pkg:pypi/simpleitk@2.5.8",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "Apache-2.0",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "typing-extensions",
+      "version": "4.16.0",
+      "purl": "pkg:pypi/typing-extensions@4.16.0",
+      "origin": "third-party",
+      "scope": "core-python-sdk-base",
+      "spdxLicense": "PSF-2.0",
+      "lockfile": "packages/sdk-python/uv.lock"
+    },
+    {
+      "name": "tzdata",
+      "version": "2026.6",
+      "purl": "pkg:pypi/tzdata@2026.6",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "Apache-2.0",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "vtk",
+      "version": "9.7.2",
+      "purl": "pkg:pypi/vtk@9.7.2",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    },
+    {
+      "name": "zstandard",
+      "version": "0.26.0",
+      "purl": "pkg:pypi/zstandard@0.26.0",
+      "origin": "third-party",
+      "scope": "core-python-worker",
+      "spdxLicense": "BSD-3-Clause",
+      "lockfile": "engine/spatial/uv.lock"
+    }
+  ]
+}

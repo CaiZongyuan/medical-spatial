@@ -5,6 +5,46 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./app": {
+      "types": "./dist/app.d.ts",
+      "import": "./dist/app.js",
+      "default": "./dist/app.js"
+    },
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "import": "./dist/auth.js",
+      "default": "./dist/auth.js"
+    },
+    "./health": {
+      "types": "./dist/health.d.ts",
+      "import": "./dist/health.js",
+      "default": "./dist/health.js"
+    },
+    "./service-manager": {
+      "types": "./dist/service-manager.d.ts",
+      "import": "./dist/service-manager.js",
+      "default": "./dist/service-manager.js"
+    },
+    "./worker-manager": {
+      "types": "./dist/worker-manager.d.ts",
+      "import": "./dist/worker-manager.js",
+      "default": "./dist/worker-manager.js"
+    },
+    "./workspace-registry": {
+      "types": "./dist/workspace-registry.d.ts",
+      "import": "./dist/workspace-registry.js",
+      "default": "./dist/workspace-registry.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",

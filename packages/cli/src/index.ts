@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
@@ -10084,7 +10085,23 @@ export async function runMedicalCli(
   }
 }
 
-if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
+function isCliDirectExecution(): boolean {
+  if (!process.argv[1]) return false
+  const normalizePath = (p: string): string => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  }
+  const entry = normalizePath(process.argv[1])
+  const self = normalizePath(fileURLToPath(import.meta.url))
+  return process.platform === "win32"
+    ? entry.toLowerCase() === self.toLowerCase()
+    : entry === self
+}
+
+if (isCliDirectExecution()) {
   runMedicalCli(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code

@@ -1969,7 +1969,9 @@ export function registerBuiltinWorkspaceBackupOperations(
       !Array.isArray(principal.allowedSegments) &&
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN) &&
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) &&
-      resolveAuthorizedProjectIds(principal, workspaceId) === "all",
+      (workspaceId !== undefined
+        ? resolveAuthorizedProjectIds(principal, workspaceId) === "all"
+        : principal.allowedProjects.includes("*")),
     assertAuthorized: ({ principal, workspaceId }) => {
       assertWorkspaceBackupAdminAuthorized({
         principal,
@@ -2034,7 +2036,9 @@ export function registerBuiltinWorkspaceBackupOperations(
       !principal.commentGrantId &&
       !Array.isArray(principal.allowedSegments) &&
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN) &&
-      resolveAuthorizedProjectIds(principal, workspaceId) === "all",
+      (workspaceId !== undefined
+        ? resolveAuthorizedProjectIds(principal, workspaceId) === "all"
+        : principal.allowedProjects.includes("*")),
     assertAuthorized: ({ principal, workspaceId }) => {
       assertWorkspaceBackupAdminAuthorized({
         principal,
@@ -2077,7 +2081,9 @@ export function registerBuiltinWorkspaceBackupOperations(
       !Array.isArray(principal.allowedSegments) &&
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN) &&
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) &&
-      resolveAuthorizedProjectIds(principal, workspaceId) === "all",
+      (workspaceId !== undefined
+        ? resolveAuthorizedProjectIds(principal, workspaceId) === "all"
+        : principal.allowedProjects.includes("*")),
     assertAuthorized: ({ principal, workspaceId, rawInput }) => {
       const rawObj =
         rawInput !== null && typeof rawInput === "object"
