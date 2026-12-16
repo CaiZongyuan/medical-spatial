@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:660602a1-91db-5253-991b-4e31ce81626d",
+  "serialNumber": "urn:uuid:a0fce893-fd8a-55b4-8fa3-c2c3822bdcf6",
   "version": 1,
   "metadata": {
     "component": {
@@ -55,7 +55,7 @@
       },
       {
         "name": "ms:lockSha256:pnpm-lock.yaml",
-        "value": "7621ca9e729af1761bc60184618b4a235302a1eabdc7a06849792e886bd5348e"
+        "value": "68a5b4cd882061d2345750f44f3fb9d7685c1c29681a8dda86db75c98fb52078"
       },
       {
         "name": "ms:lockSha256:packages/sdk-python/uv.lock",
@@ -386,7 +386,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "89301a07fe42a7734e1cde29e710afbb253eabd3957e1dea54bfb7b1eb534d8b"
+          "content": "0af928365f673cc98ddd7ea22795a77516d0404db514b3ed5c55e5a226989d56"
         }
       ],
       "properties": [
@@ -421,7 +421,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "9524000bc5abe62f03b514717dff286f108032c4c3d3a54161840568364cf37f"
+          "content": "3692af633a2e4f58dbf3153a94cd8aeadcff70902e90ab871b41af28869df330"
         }
       ],
       "properties": [
@@ -456,7 +456,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "8d3dd0dda176e00c73aff669be5d379df5aa9e8399ac9d71ae2d35f7f1790799"
+          "content": "6f1a1d61c30e3ab3721676e8bedfd40cedbead4555c59b43f520ae60210fa404"
         }
       ],
       "properties": [
@@ -491,7 +491,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "70f58703d2b7c76ce6dc7d6f8e690619a13d27de370ec5aa322ce3f04039c26c"
+          "content": "96629f83a933579f9f3f9f7a39ac6fe00a1d5a4b5f843acc2e90ca82b46c8649"
         }
       ],
       "properties": [
@@ -526,7 +526,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e3a445d58dc29499a7a6c5679c53d193406826df2967ee3fdd83b9154f45622b"
+          "content": "93d010557a5dc67917397f08d3ec614ef5a2076b16d22c57bd39bc82a933fdad"
         }
       ],
       "properties": [
@@ -561,7 +561,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e39c67bd665b646ffc3acd5c16569f7f6e21be54f140fc01ac98523b974becd3"
+          "content": "88f6f5e480ba08895ea07d4b64eba2ee16c2ec5b0a7ae0fc40c621e20c406042"
         }
       ],
       "properties": [

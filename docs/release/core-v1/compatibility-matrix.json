@@ -170,8 +170,8 @@
       "sha256": "2c2383f6269838cc52e558417d718c9766becc1dbc22342a4c8ed944d4f90d49"
     },
     "pnpm-lock.yaml": {
-      "byteLength": 168457,
-      "sha256": "7621ca9e729af1761bc60184618b4a235302a1eabdc7a06849792e886bd5348e"
+      "byteLength": 168563,
+      "sha256": "68a5b4cd882061d2345750f44f3fb9d7685c1c29681a8dda86db75c98fb52078"
     }
   },
   "releaseArtifacts": [
@@ -204,48 +204,48 @@
       "packageName": "@medical-spatial/cli",
       "relativePath": "npm/medical-spatial-cli-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 95602,
-      "sha256": "89301a07fe42a7734e1cde29e710afbb253eabd3957e1dea54bfb7b1eb534d8b"
+      "byteLength": 95664,
+      "sha256": "0af928365f673cc98ddd7ea22795a77516d0404db514b3ed5c55e5a226989d56"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/contracts",
       "relativePath": "npm/medical-spatial-contracts-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 384207,
-      "sha256": "9524000bc5abe62f03b514717dff286f108032c4c3d3a54161840568364cf37f"
+      "byteLength": 389753,
+      "sha256": "3692af633a2e4f58dbf3153a94cd8aeadcff70902e90ab871b41af28869df330"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/core",
       "relativePath": "npm/medical-spatial-core-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 856544,
-      "sha256": "8d3dd0dda176e00c73aff669be5d379df5aa9e8399ac9d71ae2d35f7f1790799"
+      "byteLength": 871619,
+      "sha256": "6f1a1d61c30e3ab3721676e8bedfd40cedbead4555c59b43f520ae60210fa404"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/imaging",
       "relativePath": "npm/medical-spatial-imaging-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 151207,
-      "sha256": "70f58703d2b7c76ce6dc7d6f8e690619a13d27de370ec5aa322ce3f04039c26c"
+      "byteLength": 169858,
+      "sha256": "96629f83a933579f9f3f9f7a39ac6fe00a1d5a4b5f843acc2e90ca82b46c8649"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/sdk",
       "relativePath": "npm/medical-spatial-sdk-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 72080,
-      "sha256": "e3a445d58dc29499a7a6c5679c53d193406826df2967ee3fdd83b9154f45622b"
+      "byteLength": 74148,
+      "sha256": "93d010557a5dc67917397f08d3ec614ef5a2076b16d22c57bd39bc82a933fdad"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/server",
       "relativePath": "npm/medical-spatial-server-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 93472,
-      "sha256": "e39c67bd665b646ffc3acd5c16569f7f6e21be54f140fc01ac98523b974becd3"
+      "byteLength": 95304,
+      "sha256": "88f6f5e480ba08895ea07d4b64eba2ee16c2ec5b0a7ae0fc40c621e20c406042"
     },
     {
       "kind": "npm-tarball",
