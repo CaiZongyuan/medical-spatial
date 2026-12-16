@@ -218,6 +218,9 @@ export const DraftSubmitReviewInputSchema = z.looseObject({
   note: SafePublicStringSchema.optional().describe(
     "Optional human-readable submission note recorded with the review request.",
   ),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment grant identifier enforcing edit/submit scope.",
+  ),
 })
 
 export type DraftSubmitReviewInput = z.infer<typeof DraftSubmitReviewInputSchema>

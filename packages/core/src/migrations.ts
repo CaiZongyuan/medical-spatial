@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 4 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 5 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -283,6 +283,99 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_workspace_order
   ON artifacts(workspace_id, created_at, artifact_id);
 `
 
+const V5_SPATIAL_COMMENTS_AND_GRANTS_SQL = `
+CREATE TABLE IF NOT EXISTS comments (
+  comment_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  volume_artifact_id TEXT NOT NULL,
+  volume_revision INTEGER NOT NULL,
+  target_artifact_id TEXT,
+  target_revision INTEGER,
+  segment_ids_json TEXT NOT NULL DEFAULT '[]',
+  frame_id TEXT NOT NULL,
+  anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('point', 'sliceROI')),
+  anchor_json TEXT NOT NULL,
+  observation_json TEXT,
+  message TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  intent TEXT NOT NULL DEFAULT 'note' CHECK (intent IN ('note', 'ask', 'edit')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+  resolved_by TEXT,
+  resolved_at TEXT,
+  resolution_note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (volume_artifact_id, volume_revision) REFERENCES revisions(artifact_id, revision),
+  FOREIGN KEY (target_artifact_id, target_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS comment_grants (
+  grant_id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL UNIQUE,
+  comment_id TEXT NOT NULL REFERENCES comments(comment_id),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  intent TEXT NOT NULL CHECK (intent IN ('ask', 'edit')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'completed')),
+  delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending', 'claimed', 'replied', 'cancelled')),
+  target_session_id TEXT,
+  granted_by TEXT NOT NULL,
+  target_artifact_id TEXT,
+  target_revision INTEGER,
+  base_approved_artifact_id TEXT,
+  base_approved_revision INTEGER,
+  allowed_segments_json TEXT NOT NULL DEFAULT '[]',
+  roi_ijk_json TEXT,
+  roi_bounds_lps_json TEXT,
+  roi_polygon_json TEXT,
+  allowed_operations_json TEXT NOT NULL DEFAULT '[]',
+  allow_mask_write INTEGER NOT NULL DEFAULT 0 CHECK (allow_mask_write IN (0, 1)),
+  allow_draft_create INTEGER NOT NULL DEFAULT 0 CHECK (allow_draft_create IN (0, 1)),
+  allow_submit_review INTEGER NOT NULL DEFAULT 0 CHECK (allow_submit_review IN (0, 1)),
+  note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (target_artifact_id, target_revision) REFERENCES revisions(artifact_id, revision),
+  FOREIGN KEY (base_approved_artifact_id, base_approved_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS comment_replies (
+  reply_id TEXT PRIMARY KEY,
+  comment_id TEXT NOT NULL REFERENCES comments(comment_id),
+  grant_id TEXT REFERENCES comment_grants(grant_id),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  author_id TEXT NOT NULL,
+  message TEXT NOT NULL,
+  observation_ids_json TEXT NOT NULL DEFAULT '[]',
+  candidate_artifact_id TEXT,
+  candidate_revision INTEGER,
+  review_id TEXT REFERENCES review_requests(review_id),
+  no_change_needed INTEGER NOT NULL DEFAULT 0 CHECK (no_change_needed IN (0, 1)),
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (candidate_artifact_id, candidate_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+ALTER TABLE drafts ADD COLUMN comment_grant_id TEXT REFERENCES comment_grants(grant_id);
+ALTER TABLE drafts ADD COLUMN comment_id TEXT REFERENCES comments(comment_id);
+
+CREATE INDEX IF NOT EXISTS idx_comments_project_order
+  ON comments(project_id, created_at, comment_id);
+CREATE INDEX IF NOT EXISTS idx_comments_project_target
+  ON comments(project_id, target_artifact_id, target_revision);
+CREATE INDEX IF NOT EXISTS idx_comments_project_volume
+  ON comments(project_id, volume_artifact_id, volume_revision);
+CREATE INDEX IF NOT EXISTS idx_comment_grants_comment
+  ON comment_grants(comment_id, created_at, grant_id);
+CREATE INDEX IF NOT EXISTS idx_comment_grants_project
+  ON comment_grants(project_id, intent, status);
+CREATE INDEX IF NOT EXISTS idx_comment_replies_comment
+  ON comment_replies(comment_id, created_at, reply_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_comment_grant
+  ON drafts(comment_grant_id);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -303,6 +396,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 4,
     name: "v4_workspace_scoped_operations",
     sql: V4_WORKSPACE_SCOPED_OPERATIONS_SQL,
+  },
+  {
+    version: 5,
+    name: "v5_spatial_comments_and_grants",
+    sql: V5_SPATIAL_COMMENTS_AND_GRANTS_SQL,
   },
 ]
 

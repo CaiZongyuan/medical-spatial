@@ -64,6 +64,7 @@ import {
   type WorkerProgressMessage,
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
+import { assertCommentGrantAuthorizedInAuthHook } from "./comment-operations.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
 import { loadPinnedSegmentationForProject } from "./seg-operations.js"
@@ -992,7 +993,21 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown; expectedHead?: unknown }
+      const rawObj = rawInput as {
+        draftId?: unknown
+        expectedHead?: unknown
+        commentGrantId?: unknown
+      }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "draft.undo",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -1521,7 +1536,21 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown; expectedHead?: unknown }
+      const rawObj = rawInput as {
+        draftId?: unknown
+        expectedHead?: unknown
+        commentGrantId?: unknown
+      }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "draft.redo",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -2184,7 +2213,18 @@ export function registerBuiltinHistoryOperations(
         draftId?: unknown
         expectedHead?: unknown
         restoreFrom?: unknown
+        commentGrantId?: unknown
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "history.restore",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,

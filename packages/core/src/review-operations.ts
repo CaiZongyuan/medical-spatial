@@ -58,6 +58,7 @@ import {
 } from "@medical-spatial/contracts"
 import { validateRegularGrid } from "@medical-spatial/spatial"
 import { CoreStoreError } from "./errors.js"
+import { assertCommentGrantAuthorizedInAuthHook } from "./comment-operations.js"
 import type { HistoryWorkerAdapter } from "./history-operations.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { loadPinnedSegmentationForProject } from "./seg-operations.js"
@@ -1082,7 +1083,18 @@ export function registerBuiltinReviewOperations(
         draftId?: unknown
         expectedCandidate?: unknown
         validationId?: unknown
+        commentGrantId?: unknown
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "draft.submitReview",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const store = resolveStore(workspaceId)
 
       assertRevisionOwnedByProject(

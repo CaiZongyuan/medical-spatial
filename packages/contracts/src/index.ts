@@ -369,8 +369,42 @@ import {
   WorkerSpatialDistanceSurfaceRequestSchema,
   WorkerSpatialDistanceSurfaceResponseSchema,
 } from "./spatial-distance.js"
+import {
+  CommentCreateInputSchema,
+  CommentCreateOutputSchema,
+  CommentDeliveryStatusSchema,
+  CommentDispatchIntentSchema,
+  CommentEditRoiInputSchema,
+  CommentGrantRecordSchema,
+  CommentGrantStatusSchema,
+  CommentInspectInputSchema,
+  CommentInspectOutputSchema,
+  CommentIntentSchema,
+  CommentListInputSchema,
+  CommentListItemSchema,
+  CommentListOutputSchema,
+  CommentObservationRefSchema,
+  CommentRelocateInputSchema,
+  CommentRelocateOutputSchema,
+  CommentRelocateViewProjectionSchema,
+  CommentReplyInputSchema,
+  CommentReplyOutputSchema,
+  CommentReplyRecordSchema,
+  CommentResolveInputSchema,
+  CommentResolveOutputSchema,
+  CommentRoiPolygonConstraintSchema,
+  CommentSendInputSchema,
+  CommentSendOutputSchema,
+  CommentSideEffectSummarySchema,
+  CommentStatusSchema,
+  CommentTargetBaselineStatusSchema,
+  SpatialAnchorInputSchema,
+  SpatialAnchorSchema,
+  SpatialCommentRecordSchema,
+} from "./comments.js"
 
 export * from "./annotation.js"
+export * from "./comments.js"
 export * from "./dicom-decode.js"
 export * from "./history.js"
 export * from "./io-ct.js"
@@ -877,6 +911,37 @@ export interface ContractJsonSchemas {
     WorkerSpatialDistanceSurfaceData: Record<string, unknown>
     WorkerSpatialDistanceSurfaceRequest: Record<string, unknown>
     WorkerSpatialDistanceSurfaceResponse: Record<string, unknown>
+    CommentIntent: Record<string, unknown>
+    CommentDispatchIntent: Record<string, unknown>
+    CommentStatus: Record<string, unknown>
+    CommentGrantStatus: Record<string, unknown>
+    CommentDeliveryStatus: Record<string, unknown>
+    CommentObservationRef: Record<string, unknown>
+    SpatialAnchorInput: Record<string, unknown>
+    SpatialAnchor: Record<string, unknown>
+    CommentRoiPolygonConstraint: Record<string, unknown>
+    CommentEditRoiInput: Record<string, unknown>
+    CommentSideEffectSummary: Record<string, unknown>
+    CommentGrantRecord: Record<string, unknown>
+    CommentReplyRecord: Record<string, unknown>
+    SpatialCommentRecord: Record<string, unknown>
+    CommentTargetBaselineStatus: Record<string, unknown>
+    CommentCreateInput: Record<string, unknown>
+    CommentCreateOutput: Record<string, unknown>
+    CommentSendInput: Record<string, unknown>
+    CommentSendOutput: Record<string, unknown>
+    CommentInspectInput: Record<string, unknown>
+    CommentInspectOutput: Record<string, unknown>
+    CommentListInput: Record<string, unknown>
+    CommentListItem: Record<string, unknown>
+    CommentListOutput: Record<string, unknown>
+    CommentRelocateInput: Record<string, unknown>
+    CommentRelocateViewProjection: Record<string, unknown>
+    CommentRelocateOutput: Record<string, unknown>
+    CommentReplyInput: Record<string, unknown>
+    CommentReplyOutput: Record<string, unknown>
+    CommentResolveInput: Record<string, unknown>
+    CommentResolveOutput: Record<string, unknown>
   }
 }
 
@@ -1934,6 +1999,113 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       WorkerSpatialDistanceSurfaceResponse: z.toJSONSchema(
         WorkerSpatialDistanceSurfaceResponseSchema,
       ) as Record<string, unknown>,
+      CommentIntent: z.toJSONSchema(CommentIntentSchema) as Record<string, unknown>,
+      CommentDispatchIntent: z.toJSONSchema(
+        CommentDispatchIntentSchema,
+      ) as Record<string, unknown>,
+      CommentStatus: z.toJSONSchema(CommentStatusSchema) as Record<string, unknown>,
+      CommentGrantStatus: z.toJSONSchema(CommentGrantStatusSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentDeliveryStatus: z.toJSONSchema(
+        CommentDeliveryStatusSchema,
+      ) as Record<string, unknown>,
+      CommentObservationRef: z.toJSONSchema(
+        CommentObservationRefSchema,
+      ) as Record<string, unknown>,
+      SpatialAnchorInput: z.toJSONSchema(SpatialAnchorInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialAnchor: z.toJSONSchema(SpatialAnchorSchema) as Record<string, unknown>,
+      CommentRoiPolygonConstraint: z.toJSONSchema(
+        CommentRoiPolygonConstraintSchema,
+      ) as Record<string, unknown>,
+      CommentEditRoiInput: z.toJSONSchema(CommentEditRoiInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentSideEffectSummary: z.toJSONSchema(
+        CommentSideEffectSummarySchema,
+      ) as Record<string, unknown>,
+      CommentGrantRecord: z.toJSONSchema(CommentGrantRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentReplyRecord: z.toJSONSchema(CommentReplyRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialCommentRecord: z.toJSONSchema(SpatialCommentRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentTargetBaselineStatus: z.toJSONSchema(
+        CommentTargetBaselineStatusSchema,
+      ) as Record<string, unknown>,
+      CommentCreateInput: z.toJSONSchema(CommentCreateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentCreateOutput: z.toJSONSchema(CommentCreateOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentSendInput: z.toJSONSchema(CommentSendInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentSendOutput: z.toJSONSchema(CommentSendOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentInspectInput: z.toJSONSchema(CommentInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentInspectOutput: z.toJSONSchema(CommentInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentListInput: z.toJSONSchema(CommentListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentListItem: z.toJSONSchema(CommentListItemSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentListOutput: z.toJSONSchema(CommentListOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentRelocateInput: z.toJSONSchema(CommentRelocateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentRelocateViewProjection: z.toJSONSchema(
+        CommentRelocateViewProjectionSchema,
+      ) as Record<string, unknown>,
+      CommentRelocateOutput: z.toJSONSchema(
+        CommentRelocateOutputSchema,
+      ) as Record<string, unknown>,
+      CommentReplyInput: z.toJSONSchema(CommentReplyInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentReplyOutput: z.toJSONSchema(CommentReplyOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentResolveInput: z.toJSONSchema(CommentResolveInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentResolveOutput: z.toJSONSchema(CommentResolveOutputSchema) as Record<
+        string,
+        unknown
+      >,
     },
   }
 }

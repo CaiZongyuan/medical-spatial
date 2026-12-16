@@ -19,6 +19,9 @@ export const SERVICE_PERMISSIONS = {
   HOSTS_MANAGE: "hosts.manage",
   REVIEW_APPROVE: "review.approve",
   REVIEW_REJECT: "review.reject",
+  COMMENT_READ: "comment.read",
+  COMMENT_WRITE: "comment.write",
+  COMMENT_DISPATCH: "comment.dispatch",
 } as const
 
 export type StandardServicePermission =
@@ -136,6 +139,8 @@ export const AuthPrincipalSchema = z
     allowedWorkspaces: z.array(SafeIdSchema),
     allowedProjects: z.array(SafeIdSchema),
     permissions: z.array(ServicePermissionSchema),
+    allowedSegments: z.array(SafeIdSchema).optional(),
+    commentGrantId: SafeIdSchema.optional(),
     origin: HttpOriginSchema.optional(),
     expiresAt: z.iso.datetime().optional(),
   })

@@ -25,6 +25,7 @@ import {
   EditStrokeInputSchema,
   MAX_STROKE_RADIUS_MM,
   type RegularGrid,
+  type RoiPolygonConstraint,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
@@ -41,6 +42,10 @@ import {
   type WorkerAnnotationTargetSegmentInput,
 } from "@medical-spatial/contracts"
 import { sha256CanonicalJson } from "./canonical.js"
+import {
+  assertCommentGrantAuthorizedInAuthHook,
+  resolveAndEnforceEditGrantScope,
+} from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
@@ -64,6 +69,7 @@ export interface AnnotationApplyStrokeWorkerRequest {
     readonly pointsLPS: readonly Vec3[]
     readonly radiusMm: number
     readonly roiIjk?: [number, number, number, number, number, number]
+    readonly roiPolygon?: RoiPolygonConstraint
     readonly clientPatchSuperseded: boolean
   }
   readonly outputDir: string
@@ -611,7 +617,17 @@ export function registerBuiltinAnnotationOperations(
         base?: unknown
         adoptedFromReviewId?: unknown
         adoptedSegmentIds?: unknown
+        commentGrantId?: unknown
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "draft.create",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+      })
       const parsedBase = ArtifactRefSchema.safeParse(rawObj.base)
       const store = resolveStore(workspaceId)
       if (parsedBase.success && projectId !== undefined) {
@@ -692,6 +708,17 @@ export function registerBuiltinAnnotationOperations(
         )
       }
 
+      // Enforce active comment edit grant (if any) + live baseline check before creating draft
+      const grantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId: ctx.projectId,
+        operationId: "draft.create",
+        inputCommentGrantId: input.commentGrantId,
+        targetArtifactId: input.base.id,
+        targetBaseRef: input.base,
+      })
+
       // authorId is ALWAYS derived from authenticated principal — never from client input
       const created = ctx.store.createDraft({
         projectId: ctx.projectId,
@@ -700,6 +727,8 @@ export function registerBuiltinAnnotationOperations(
         adoptedFromReviewId: input.adoptedFromReviewId,
         adoptedSegmentIds: input.adoptedSegmentIds,
         adoptionNote: input.adoptionNote,
+        commentGrantId: grantScope?.grant.grantId,
+        commentId: grantScope?.grant.commentId,
         actorId: ctx.principal.actorId,
         idempotencyKey: ctx.idempotencyKey,
         inputHash: ctx.inputHash,
@@ -876,7 +905,23 @@ export function registerBuiltinAnnotationOperations(
         segmentId?: unknown
         allowedSegmentIds?: unknown
         draftId?: unknown
+        commentGrantId?: unknown
       }
+
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "annotation.applyStroke",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+        targetSegmentIds:
+          typeof rawObj.segmentId === "string" && rawObj.segmentId.trim().length > 0
+            ? [rawObj.segmentId.trim()]
+            : undefined,
+      })
 
       if (
         typeof rawObj.segmentId === "string" &&
@@ -1103,6 +1148,22 @@ export function registerBuiltinAnnotationOperations(
         )
       }
 
+      // 5b. Enforce comment edit grant (if scoped by principal, input, or draft) + live baseline check
+      const grantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "annotation.applyStroke",
+        inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: draft.commentGrantId,
+        targetArtifactId: draft.artifactId,
+        inputAllowedSegmentIds: input.allowedSegmentIds,
+        inputRoiIjk: input.roiIjk,
+        targetSegmentIds: [input.segmentId],
+      })
+      const effectiveRoiIjk = grantScope ? grantScope.effectiveRoiIjk : input.roiIjk
+      const effectiveRoiPolygon = grantScope?.effectiveRoiPolygon ?? null
+
       // 6. Validate observation freshness & resolve authoritative LPS stroke points
       const pointsLPS = validateObservationAndResolvePointsLPS({
         input,
@@ -1110,10 +1171,10 @@ export function registerBuiltinAnnotationOperations(
         expectedHead: input.expectedHead,
       })
 
-      // 7. Validate roiIjk against grid bounds before invoking Worker
-      if (input.roiIjk !== undefined) {
+      // 7. Validate effective roiIjk against grid bounds before invoking Worker
+      if (effectiveRoiIjk !== undefined) {
         const [nx, ny, nz] = grid.dimensionsXYZ
-        const [rx0, rx1, ry0, ry1, rz0, rz1] = input.roiIjk
+        const [rx0, rx1, ry0, ry1, rz0, rz1] = effectiveRoiIjk
         if (
           rx0 < 0 ||
           rx1 > nx ||
@@ -1124,11 +1185,11 @@ export function registerBuiltinAnnotationOperations(
         ) {
           throw new CoreStoreError(
             "INVALID_ARGUMENT",
-            `Authorized roiIjk [${input.roiIjk.join(", ")}] exceeds grid bounds [${nx}, ${ny}, ${nz}].`,
+            `Authorized roiIjk [${effectiveRoiIjk.join(", ")}] exceeds grid bounds [${nx}, ${ny}, ${nz}].`,
             {
               details: {
                 reason: "INVALID_ROI_BOUNDS",
-                roiIjk: input.roiIjk,
+                roiIjk: effectiveRoiIjk,
                 dimensionsXYZ: grid.dimensionsXYZ,
               },
             },
@@ -1146,7 +1207,7 @@ export function registerBuiltinAnnotationOperations(
                 reason: "STROKE_OUT_OF_ROI",
                 plane: input.plane,
                 sliceIndex: input.sliceIndex,
-                roiIjk: input.roiIjk,
+                roiIjk: effectiveRoiIjk,
               },
             },
           )
@@ -1233,7 +1294,10 @@ export function registerBuiltinAnnotationOperations(
                 sliceIndex: input.sliceIndex,
                 pointsLPS,
                 radiusMm: input.radiusMm,
-                ...(input.roiIjk ? { roiIjk: input.roiIjk } : {}),
+                ...(effectiveRoiIjk ? { roiIjk: effectiveRoiIjk } : {}),
+                ...(effectiveRoiPolygon
+                  ? { roiPolygon: effectiveRoiPolygon }
+                  : {}),
                 clientPatchSuperseded,
               },
               outputDir: stagingDir,

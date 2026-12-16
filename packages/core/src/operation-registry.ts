@@ -76,6 +76,7 @@ import {
   type SpatialBooleanWorkerAdapter,
   registerBuiltinSpatialBooleanOperations,
 } from "./boolean-operations.js"
+import { registerBuiltinCommentOperations } from "./comment-operations.js"
 import {
   type SpatialDistanceWorkerAdapter,
   registerBuiltinDistanceOperations,
@@ -2309,6 +2310,7 @@ export function registerDefaultCoreOperations(
     historyWorkerAdapter,
     now: options?.now,
   })
+  registerBuiltinCommentOperations(registry)
   registerBuiltinSegmentOpsOperations(registry, {
     segmentOpsWorkerAdapter:
       options?.workerAdapter &&
