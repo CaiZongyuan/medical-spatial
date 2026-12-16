@@ -107,6 +107,7 @@ import {
 } from "./obs-operations.js"
 import { stagingDirPath } from "./paths.js"
 import { registerBuiltinReviewOperations } from "./review-operations.js"
+import { registerBuiltinSceneOperations } from "./scene-operations.js"
 import {
   type SegImportWorkerAdapter,
   type SegReadMaskWorkerAdapter,
@@ -2476,6 +2477,9 @@ export function registerDefaultCoreOperations(
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
     now: options?.now,
+  })
+  registerBuiltinSceneOperations(registry, {
+    getFaultHooks: options?.getFaultHooks,
   })
   return registry
 }

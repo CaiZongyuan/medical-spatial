@@ -2,7 +2,10 @@ import * as React from "react"
 import {
   AlertTriangleIcon,
   ArrowLeftIcon,
+  BookmarkIcon,
+  BoxIcon,
   BrushIcon,
+  CalculatorIcon,
   CheckCircle2Icon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -23,14 +26,21 @@ import {
   Redo2Icon,
   RefreshCwIcon,
   RotateCcwIcon,
+  SaveIcon,
   ScissorsIcon,
   SlidersHorizontalIcon,
   SquareIcon,
   Undo2Icon,
   UploadIcon,
+  XCircleIcon,
   ZoomInIcon,
 } from "lucide-react"
-import type { ArtifactRef, DraftRecord, Vec2 } from "@medical-spatial/contracts"
+import type {
+  ArtifactRef,
+  DraftRecord,
+  SceneCamera3D,
+  Vec2,
+} from "@medical-spatial/contracts"
 import type { MedicalSpatialClient } from "@medical-spatial/sdk"
 import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
 import {
@@ -39,9 +49,11 @@ import {
   type StrokeCommitPayload,
   type ViewportSegmentLayer,
 } from "@/components/MedicalMprViewport"
+import { Surface3DPanel } from "@/components/Surface3DPanel"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
 import {
   formatArtifactRef,
@@ -68,6 +80,11 @@ import {
   planePixelToWorldLPS,
   withSliceIndexForPlane,
 } from "@/lib/studio-mpr-geometry"
+import {
+  StudioSpatialController,
+  type StudioSpatialControllerState,
+  isArtifactRefHistorical,
+} from "@/lib/studio-spatial-controller"
 import type {
   StudioDiagnosticError,
   StudioStudyItem,
@@ -113,6 +130,7 @@ export interface StudyWorkspaceViewProps {
   readonly onOpenImportSeg: (study: StudioStudyItem) => void
   readonly onReturnToProject: () => void
   readonly onRefreshStudy: () => Promise<void>
+  readonly onUnauthorized?: () => void
 }
 
 interface SegmentLayerPref {
@@ -177,6 +195,7 @@ export function StudyWorkspaceView({
   onOpenImportSeg,
   onReturnToProject,
   onRefreshStudy,
+  onUnauthorized,
 }: StudyWorkspaceViewProps) {
   const [nx, ny, nz] = study.dimensionsXYZ
   const initialClampedZ = Math.max(0, Math.min(Math.max(0, nz - 1), Math.trunc(sliceIndex)))
@@ -204,6 +223,15 @@ export function StudyWorkspaceView({
   const [isRefreshing, setIsRefreshing] = React.useState(false)
 
   const activeSeg = study.segmentations[0] ?? null
+  const [show3DPanel, setShow3DPanel] = React.useState<boolean>(() => Boolean(activeSeg))
+  const [camera3D, setCamera3D] = React.useState<SceneCamera3D>({
+    azimuthRad: -0.65,
+    elevationRad: 0.25,
+    zoomFactor: 1.0,
+  })
+  const [smoothingIterations, setSmoothingIterations] = React.useState<number>(0)
+  const [sceneNameInput, setSceneNameInput] = React.useState<string>("")
+  const [pinnedSceneSegRef, setPinnedSceneSegRef] = React.useState<ArtifactRef | null>(null)
   const activeDraft =
     study.drafts.find((d) => d.draftId === activeDraftId) ??
     study.drafts.find((d) => d.status === "open") ??
@@ -407,6 +435,55 @@ export function StudyWorkspaceView({
   const effectiveSegRef: ArtifactRef | null =
     draftState.confirmedHead ?? activeDraft?.head ?? activeSeg?.ref ?? null
 
+  // Display segmentation reference may show a pinned historical scene revision without mutating the active draft!
+  const displayedSegRef: ArtifactRef | null = pinnedSceneSegRef ?? effectiveSegRef
+
+  // MS-31 Spatial Quantitative Volume, Formal 3D Surface & Saved Scenes Controller
+  const spatialController = React.useMemo(
+    () =>
+      new StudioSpatialController({
+        client,
+        workspaceId,
+        projectId: study.projectId,
+        volumeRef: study.volumeRef,
+        grid: study.regularGrid,
+        initialSourceRef: activeDraft?.head ?? activeSeg?.ref ?? null,
+      }),
+    // Recreate ONLY when study / client / workspaceId changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [client, workspaceId, study.projectId, study.volumeRef.id, study.volumeRef.revision],
+  )
+
+  const spatialState: StudioSpatialControllerState = React.useSyncExternalStore(
+    React.useCallback((onChange) => spatialController.subscribe(onChange), [spatialController]),
+    React.useCallback(() => spatialController.getState(), [spatialController]),
+  )
+
+  React.useEffect(() => {
+    void spatialController.hydrateFromCore()
+    return () => {
+      spatialController.dispose()
+    }
+  }, [spatialController])
+
+  React.useEffect(() => {
+    spatialController.setActiveSourceRef(effectiveSegRef)
+  }, [spatialController, effectiveSegRef])
+
+  // Notify host on 401 UNAUTHORIZED from draft controller (MS-25 polish)
+  const lastUnauthorizedRef = React.useRef<number | null>(null)
+  React.useEffect(() => {
+    const err = draftState.lastError
+    if (
+      err &&
+      (err.httpStatus === 401 || err.code === "UNAUTHORIZED") &&
+      lastUnauthorizedRef.current !== err.occurredAtMs
+    ) {
+      lastUnauthorizedRef.current = err.occurredAtMs
+      onUnauthorized?.()
+    }
+  }, [draftState.lastError, onUnauthorized])
+
   const segmentLayers = React.useMemo<ViewportSegmentLayer[]>(() => {
     if (!activeSeg) return []
     return activeSeg.segments.map((seg, idx) => {
@@ -424,13 +501,13 @@ export function StudyWorkspaceView({
 
   // Load 3D masks for visible segments so Coronal & Sagittal viewports display real overlays
   React.useEffect(() => {
-    if (!showOverlay || !effectiveSegRef) return
+    if (!showOverlay || !displayedSegRef) return
     for (const layer of segmentLayers) {
       if (layer.visible) {
-        void volumeStore.ensureFullSegmentMask(effectiveSegRef, layer.segmentId)
+        void volumeStore.ensureFullSegmentMask(displayedSegRef, layer.segmentId)
       }
     }
-  }, [volumeStore, showOverlay, effectiveSegRef, segmentLayers])
+  }, [volumeStore, showOverlay, displayedSegRef, segmentLayers])
 
   const updateCrosshair = React.useCallback(
     (nextVoxelRaw: [number, number, number]) => {
@@ -706,9 +783,244 @@ export function StudyWorkspaceView({
 
   const canEdit = Boolean(activeSeg && selectedSegmentId)
 
+  const selectedSegmentMeta = React.useMemo(
+    () => activeSeg?.segments.find((s) => s.segmentId === selectedSegmentId) ?? null,
+    [activeSeg, selectedSegmentId],
+  )
+
+  const activeMeasurementKey = selectedSegmentId
+    ? spatialState.activeMeasurementKeyBySegment[selectedSegmentId] ?? null
+    : null
+  const displayedMeasurement = React.useMemo(() => {
+    const inspected = spatialState.inspectedMeasurementKey
+      ? spatialState.measurements.find((m) => m.key === spatialState.inspectedMeasurementKey)
+      : undefined
+    if (inspected) return inspected
+    if (activeMeasurementKey) {
+      return spatialState.measurements.find((m) => m.key === activeMeasurementKey) ?? null
+    }
+    return null
+  }, [spatialState.inspectedMeasurementKey, spatialState.measurements, activeMeasurementKey])
+
+  const activeMeshKey = selectedSegmentId
+    ? spatialState.activeMeshKeyBySegment[selectedSegmentId] ?? null
+    : null
+  const displayedMesh = React.useMemo(() => {
+    const inspected = spatialState.inspectedMeshKey
+      ? spatialState.meshes.find((m) => m.key === spatialState.inspectedMeshKey)
+      : undefined
+    if (inspected) return inspected
+    if (activeMeshKey) {
+      return spatialState.meshes.find((m) => m.key === activeMeshKey) ?? null
+    }
+    return spatialState.meshes[0] ?? null
+  }, [spatialState.inspectedMeshKey, spatialState.meshes, activeMeshKey])
+
+  const activeDelta = selectedSegmentId
+    ? spatialState.deltaBySegment[selectedSegmentId] ?? null
+    : null
+
+  const isReconstructingAny = spatialState.activeJobs.some(
+    (j) => j.operationId === "spatial.reconstruct",
+  )
+
+  const handleComputeVolume = React.useCallback(() => {
+    if (!effectiveSegRef || !selectedSegmentId || !selectedSegmentMeta) return
+    void spatialController.computeSegmentVolume({
+      segmentationRef: effectiveSegRef,
+      segmentId: selectedSegmentId,
+      segmentLabel: selectedSegmentMeta.label,
+    })
+  }, [effectiveSegRef, selectedSegmentId, selectedSegmentMeta, spatialController])
+
+  const handleReconstructFormal = React.useCallback(() => {
+    if (!effectiveSegRef || !selectedSegmentId || !selectedSegmentMeta) return
+    setShow3DPanel(true)
+    void spatialController.reconstructFormalSurface({
+      segmentationRef: effectiveSegRef,
+      segmentId: selectedSegmentId,
+      segmentLabel: selectedSegmentMeta.label,
+      smoothingIterations,
+    })
+  }, [
+    effectiveSegRef,
+    selectedSegmentId,
+    selectedSegmentMeta,
+    spatialController,
+    smoothingIterations,
+  ])
+
+  const handleSaveScene = React.useCallback(async () => {
+    const fallbackName = `场景 ${spatialState.scenes.length + 1} · ${viewMode === "mpr" ? "MPR" : "精修"}`
+    const name = sceneNameInput.trim() || fallbackName
+    const meshRefs = displayedMesh ? [displayedMesh.meshRef] : []
+    const measurementRefs = displayedMeasurement
+      ? [displayedMeasurement.measurementRef]
+      : []
+    const saved = await spatialController.saveScene({
+      name,
+      segmentationRef: displayedSegRef,
+      meshRefs,
+      measurementRefs,
+      draftId: draftState.draftId,
+      viewport: {
+        layout: viewMode,
+        show3DPanel,
+        activePlane,
+        crosshairVoxel: [crosshairVoxel[0], crosshairVoxel[1], crosshairVoxel[2]],
+        zoom,
+        pan: [pan[0], pan[1]],
+        windowWidth,
+        windowLevel,
+        showOverlay,
+        selectedSegmentId,
+        camera3D: { ...camera3D },
+        segmentAppearance: segmentLayers.map((l) => ({
+          segmentId: l.segmentId,
+          visible: l.visible,
+          opacity: l.opacity,
+        })),
+      },
+    })
+    if (saved) {
+      setSceneNameInput("")
+      setLiveAnnouncement(`已独立保存场景 ${saved.name}`)
+    }
+  }, [
+    spatialState.scenes.length,
+    viewMode,
+    sceneNameInput,
+    displayedMesh,
+    displayedMeasurement,
+    spatialController,
+    displayedSegRef,
+    draftState.draftId,
+    show3DPanel,
+    activePlane,
+    crosshairVoxel,
+    zoom,
+    pan,
+    windowWidth,
+    windowLevel,
+    showOverlay,
+    selectedSegmentId,
+    camera3D,
+    segmentLayers,
+  ])
+
+  const handleReopenScene = React.useCallback(
+    async (sceneRef: ArtifactRef) => {
+      const inspected = await spatialController.reopenScene(sceneRef)
+      if (!inspected) return
+      const vp = inspected.viewport
+      setViewMode(vp.layout)
+      setShow3DPanel(vp.show3DPanel)
+      setActivePlane(vp.activePlane)
+      updateCrosshair([vp.crosshairVoxel[0], vp.crosshairVoxel[1], vp.crosshairVoxel[2]])
+      setZoom(vp.zoom)
+      setPan([vp.pan[0], vp.pan[1]])
+      setWindowWidth(vp.windowWidth)
+      setWindowLevel(vp.windowLevel)
+      setShowOverlay(vp.showOverlay)
+      if (vp.selectedSegmentId) {
+        setSelectedSegmentPref(vp.selectedSegmentId)
+      }
+      if (vp.camera3D) {
+        setCamera3D({
+          azimuthRad: vp.camera3D.azimuthRad,
+          elevationRad: vp.camera3D.elevationRad,
+          zoomFactor: vp.camera3D.zoomFactor,
+        })
+      }
+      if (vp.segmentAppearance.length > 0) {
+        setLayerPrefs((prev) => {
+          const next = { ...prev }
+          for (const item of vp.segmentAppearance) {
+            next[item.segmentId] = {
+              visible: item.visible,
+              opacity: item.opacity,
+            }
+          }
+          return next
+        })
+      }
+      if (
+        inspected.segmentationRef &&
+        effectiveSegRef &&
+        (inspected.segmentationRef.id !== effectiveSegRef.id ||
+          inspected.segmentationRef.revision !== effectiveSegRef.revision)
+      ) {
+        setPinnedSceneSegRef({ ...inspected.segmentationRef })
+      } else {
+        setPinnedSceneSegRef(null)
+      }
+      setLiveAnnouncement(`已恢复场景 ${inspected.name}`)
+    },
+    [spatialController, updateCrosshair, effectiveSegRef],
+  )
+
   const activePresetId =
     STUDIO_WINDOW_PRESETS.find((p) => p.width === windowWidth && p.level === windowLevel)?.id ??
     "custom"
+
+  const renderMprViewport = (plane: MprPlane, isPrimary = false) => (
+    <MedicalMprViewport
+      store={volumeStore}
+      plane={plane}
+      isPrimary={isPrimary}
+      activeTool={activeTool}
+      crosshairVoxel={crosshairVoxel}
+      zoom={zoom}
+      pan={pan}
+      windowWidth={windowWidth}
+      windowLevel={windowLevel}
+      brushRadiusMm={brushRadiusMm}
+      segmentationRef={displayedSegRef}
+      selectedSegmentId={selectedSegmentId}
+      segmentLayers={segmentLayers}
+      showOverlay={showOverlay}
+      canEdit={canEdit}
+      unconfirmedPreviews={draftState.unconfirmedPreviews}
+      pendingContour={draftState.pendingContour}
+      activeContourPoints={activePlane === plane ? activeContourPoints : []}
+      storeRevision={storeRevision}
+      viewportRevision={viewportRevision}
+      onActivatePlane={setActivePlane}
+      onCrosshairChange={updateCrosshair}
+      onSliceStep={stepPlaneSlice}
+      onZoomChange={setZoom}
+      onPanChange={setPan}
+      onWindowLevelChange={(w, l) => {
+        setWindowWidth(w)
+        setWindowLevel(l)
+      }}
+      onActiveStrokeChange={(active) => draftController.setActiveStrokeLocal(active)}
+      onCommitStroke={handleCommitStroke}
+      onAddContourPoint={(p, pt) => {
+        setActivePlane(p)
+        setActiveContourPoints((prev) => [...prev, pt])
+      }}
+      onCommitContour={handleCommitContour}
+    />
+  )
+
+  const renderSurface3DPanel = () => (
+    <Surface3DPanel
+      activeSourceRef={effectiveSegRef}
+      displayedMesh={displayedMesh}
+      allLoadedMeshes={spatialState.meshes}
+      meshGeometryByKey={spatialState.meshGeometryByKey}
+      segmentLayers={segmentLayers}
+      crosshairWorldLPS={crosshairWorldLPS}
+      cameraOrbit={camera3D}
+      isInspectedHistorical={Boolean(spatialState.inspectedMeshKey)}
+      isReconstructing={isReconstructingAny}
+      canReconstruct={Boolean(effectiveSegRef && selectedSegmentId)}
+      onCameraOrbitChange={setCamera3D}
+      onTriggerReconstruct={handleReconstructFormal}
+      onReturnToCurrentMesh={() => void spatialController.inspectMeshRecord(null)}
+    />
+  )
 
   return (
     <div
@@ -717,13 +1029,19 @@ export function StudyWorkspaceView({
       data-project-id={study.projectId}
       data-volume-id={study.volumeRef.id}
       data-view-mode={viewMode}
+      data-show-3d-panel={show3DPanel ? "true" : "false"}
       data-active-plane={activePlane}
       data-active-tool={activeTool}
       data-active-segment={selectedSegmentId ?? ""}
       data-draft-id={draftState.draftId ?? ""}
       data-confirmed-head={effectiveSegRef ? formatArtifactRef(effectiveSegRef) : ""}
+      data-displayed-seg-ref={displayedSegRef ? formatArtifactRef(displayedSegRef) : ""}
       data-commit-state={draftState.commitLifecycle}
       data-isolated-late-receipts={String(draftState.isolatedLateReceiptCount)}
+      data-guarded-late-completions={String(spatialState.guardedLateCompletionCount)}
+      data-active-scene-ref={
+        spatialState.activeSceneRef ? formatArtifactRef(spatialState.activeSceneRef) : ""
+      }
     >
       {/* Left / Main Neutral Dark Medical Canvas + Unified Toolbar */}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
@@ -852,6 +1170,18 @@ export function StudyWorkspaceView({
             >
               <SquareIcon data-icon="inline-start" aria-hidden="true" />
               单层精修
+            </Button>
+            <Button
+              type="button"
+              variant={show3DPanel ? "secondary" : "ghost"}
+              size="xs"
+              aria-pressed={show3DPanel}
+              onClick={() => setShow3DPanel((v) => !v)}
+              data-testid="toggle-3d-panel-btn"
+              title="切换 3D 正式表面视口"
+            >
+              <BoxIcon data-icon="inline-start" aria-hidden="true" />
+              3D 表面
             </Button>
           </div>
 
@@ -1169,7 +1499,7 @@ export function StudyWorkspaceView({
                   >
                     基于最新修订重试
                   </Button>
-                ) : (
+                ) : draftState.lastError.retryable ? (
                   <Button
                     type="button"
                     size="xs"
@@ -1178,7 +1508,7 @@ export function StudyWorkspaceView({
                   >
                     同键重试
                   </Button>
-                )}
+                ) : null}
                 <Button
                   type="button"
                   variant="outline"
@@ -1191,6 +1521,39 @@ export function StudyWorkspaceView({
               </div>
             </div>
           </Alert>
+        ) : null}
+
+        {/* Reopened Historical Scene Banner (if viewing pinned older revision from Scene without mutating live draft) */}
+        {pinnedSceneSegRef && spatialState.activeSceneRestoredInfo ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-1.5 text-xs"
+            data-testid="pinned-scene-revision-banner"
+          >
+            <div className="flex items-center gap-2">
+              <HistoryIcon className="size-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <span>
+                正在查看已恢复场景「{spatialState.activeSceneRestoredInfo.name}」的固定修订{" "}
+                <strong className="font-mono">{formatArtifactRef(pinnedSceneSegRef)}</strong>
+                （历史版本；当前草稿仍为{" "}
+                <strong className="font-mono">
+                  {effectiveSegRef ? formatArtifactRef(effectiveSegRef) : "—"}
+                </strong>
+                ）
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                setPinnedSceneSegRef(null)
+                void spatialController.inspectMeshRecord(null)
+              }}
+              data-testid="pinned-scene-return-live-btn"
+            >
+              返回当前修订
+            </Button>
+          </div>
         ) : null}
 
         {/* Main Neutral Dark Medical Canvas Container (#0F1115) */}
@@ -1303,167 +1666,45 @@ export function StudyWorkspaceView({
             </div>
           ) : viewMode === "mpr" ? (
             <div
-              className="grid min-h-0 flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-12"
+              className={
+                show3DPanel
+                  ? "grid min-h-0 flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-2 md:grid-rows-2"
+                  : "grid min-h-0 flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-12"
+              }
               data-testid="mpr-3plane-grid"
             >
-              <div className="flex min-h-[300px] md:col-span-7">
-                <MedicalMprViewport
-                  store={volumeStore}
-                  plane="axial"
-                  isPrimary
-                  activeTool={activeTool}
-                  crosshairVoxel={crosshairVoxel}
-                  zoom={zoom}
-                  pan={pan}
-                  windowWidth={windowWidth}
-                  windowLevel={windowLevel}
-                  brushRadiusMm={brushRadiusMm}
-                  segmentationRef={effectiveSegRef}
-                  selectedSegmentId={selectedSegmentId}
-                  segmentLayers={segmentLayers}
-                  showOverlay={showOverlay}
-                  canEdit={canEdit}
-                  unconfirmedPreviews={draftState.unconfirmedPreviews}
-                  pendingContour={draftState.pendingContour}
-                  activeContourPoints={activePlane === "axial" ? activeContourPoints : []}
-                  storeRevision={storeRevision}
-                  viewportRevision={viewportRevision}
-                  onActivatePlane={setActivePlane}
-                  onCrosshairChange={updateCrosshair}
-                  onSliceStep={stepPlaneSlice}
-                  onZoomChange={setZoom}
-                  onPanChange={setPan}
-                  onWindowLevelChange={(w, l) => {
-                    setWindowWidth(w)
-                    setWindowLevel(l)
-                  }}
-                  onActiveStrokeChange={(active) => draftController.setActiveStrokeLocal(active)}
-                  onCommitStroke={handleCommitStroke}
-                  onAddContourPoint={(p, pt) => {
-                    setActivePlane(p)
-                    setActiveContourPoints((prev) => [...prev, pt])
-                  }}
-                  onCommitContour={handleCommitContour}
-                />
+              <div className={show3DPanel ? "flex min-h-[220px]" : "flex min-h-[300px] md:col-span-7"}>
+                {renderMprViewport("axial", true)}
               </div>
 
-              <div className="flex min-h-0 flex-col gap-2 md:col-span-5">
-                <MedicalMprViewport
-                  store={volumeStore}
-                  plane="coronal"
-                  activeTool={activeTool}
-                  crosshairVoxel={crosshairVoxel}
-                  zoom={zoom}
-                  pan={pan}
-                  windowWidth={windowWidth}
-                  windowLevel={windowLevel}
-                  brushRadiusMm={brushRadiusMm}
-                  segmentationRef={effectiveSegRef}
-                  selectedSegmentId={selectedSegmentId}
-                  segmentLayers={segmentLayers}
-                  showOverlay={showOverlay}
-                  canEdit={canEdit}
-                  unconfirmedPreviews={draftState.unconfirmedPreviews}
-                  pendingContour={draftState.pendingContour}
-                  activeContourPoints={activePlane === "coronal" ? activeContourPoints : []}
-                  storeRevision={storeRevision}
-                  viewportRevision={viewportRevision}
-                  onActivatePlane={setActivePlane}
-                  onCrosshairChange={updateCrosshair}
-                  onSliceStep={stepPlaneSlice}
-                  onZoomChange={setZoom}
-                  onPanChange={setPan}
-                  onWindowLevelChange={(w, l) => {
-                    setWindowWidth(w)
-                    setWindowLevel(l)
-                  }}
-                  onActiveStrokeChange={(active) => draftController.setActiveStrokeLocal(active)}
-                  onCommitStroke={handleCommitStroke}
-                  onAddContourPoint={(p, pt) => {
-                    setActivePlane(p)
-                    setActiveContourPoints((prev) => [...prev, pt])
-                  }}
-                  onCommitContour={handleCommitContour}
-                />
-                <MedicalMprViewport
-                  store={volumeStore}
-                  plane="sagittal"
-                  activeTool={activeTool}
-                  crosshairVoxel={crosshairVoxel}
-                  zoom={zoom}
-                  pan={pan}
-                  windowWidth={windowWidth}
-                  windowLevel={windowLevel}
-                  brushRadiusMm={brushRadiusMm}
-                  segmentationRef={effectiveSegRef}
-                  selectedSegmentId={selectedSegmentId}
-                  segmentLayers={segmentLayers}
-                  showOverlay={showOverlay}
-                  canEdit={canEdit}
-                  unconfirmedPreviews={draftState.unconfirmedPreviews}
-                  pendingContour={draftState.pendingContour}
-                  activeContourPoints={activePlane === "sagittal" ? activeContourPoints : []}
-                  storeRevision={storeRevision}
-                  viewportRevision={viewportRevision}
-                  onActivatePlane={setActivePlane}
-                  onCrosshairChange={updateCrosshair}
-                  onSliceStep={stepPlaneSlice}
-                  onZoomChange={setZoom}
-                  onPanChange={setPan}
-                  onWindowLevelChange={(w, l) => {
-                    setWindowWidth(w)
-                    setWindowLevel(l)
-                  }}
-                  onActiveStrokeChange={(active) => draftController.setActiveStrokeLocal(active)}
-                  onCommitStroke={handleCommitStroke}
-                  onAddContourPoint={(p, pt) => {
-                    setActivePlane(p)
-                    setActiveContourPoints((prev) => [...prev, pt])
-                  }}
-                  onCommitContour={handleCommitContour}
-                />
-              </div>
+              {show3DPanel ? (
+                <>
+                  <div className="flex min-h-[220px]">{renderMprViewport("coronal")}</div>
+                  <div className="flex min-h-[220px]">{renderMprViewport("sagittal")}</div>
+                  <div className="flex min-h-[220px]">{renderSurface3DPanel()}</div>
+                </>
+              ) : (
+                <div className="flex min-h-0 flex-col gap-2 md:col-span-5">
+                  {renderMprViewport("coronal")}
+                  {renderMprViewport("sagittal")}
+                </div>
+              )}
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col" data-testid="single-slice-refine-view">
-              <div className="flex min-h-[320px] flex-1 p-2">
-                <MedicalMprViewport
-                  store={volumeStore}
-                  plane={activePlane}
-                  isPrimary
-                  activeTool={activeTool}
-                  crosshairVoxel={crosshairVoxel}
-                  zoom={zoom}
-                  pan={pan}
-                  windowWidth={windowWidth}
-                  windowLevel={windowLevel}
-                  brushRadiusMm={brushRadiusMm}
-                  segmentationRef={effectiveSegRef}
-                  selectedSegmentId={selectedSegmentId}
-                  segmentLayers={segmentLayers}
-                  showOverlay={showOverlay}
-                  canEdit={canEdit}
-                  unconfirmedPreviews={draftState.unconfirmedPreviews}
-                  pendingContour={draftState.pendingContour}
-                  activeContourPoints={activeContourPoints}
-                  storeRevision={storeRevision}
-                  viewportRevision={viewportRevision}
-                  onActivatePlane={setActivePlane}
-                  onCrosshairChange={updateCrosshair}
-                  onSliceStep={stepPlaneSlice}
-                  onZoomChange={setZoom}
-                  onPanChange={setPan}
-                  onWindowLevelChange={(w, l) => {
-                    setWindowWidth(w)
-                    setWindowLevel(l)
-                  }}
-                  onActiveStrokeChange={(active) => draftController.setActiveStrokeLocal(active)}
-                  onCommitStroke={handleCommitStroke}
-                  onAddContourPoint={(_p, pt) => {
-                    setActiveContourPoints((prev) => [...prev, pt])
-                  }}
-                  onCommitContour={handleCommitContour}
-                />
+              <div
+                className={
+                  show3DPanel
+                    ? "grid min-h-[320px] flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-12"
+                    : "flex min-h-[320px] flex-1 p-2"
+                }
+              >
+                <div className={show3DPanel ? "flex min-h-[280px] md:col-span-8" : "flex min-h-[280px] flex-1"}>
+                  {renderMprViewport(activePlane, true)}
+                </div>
+                {show3DPanel ? (
+                  <div className="flex min-h-[220px] md:col-span-4">{renderSurface3DPanel()}</div>
+                ) : null}
               </div>
 
               <ContinuousSliceStrip
@@ -1473,7 +1714,7 @@ export function StudyWorkspaceView({
                 sliceCount={activePlaneDesc.sliceCount}
                 windowWidth={windowWidth}
                 windowLevel={windowLevel}
-                segmentationRef={effectiveSegRef}
+                segmentationRef={displayedSegRef}
                 segmentLayers={segmentLayers}
                 showOverlay={showOverlay}
                 storeRevision={storeRevision}
@@ -1549,7 +1790,7 @@ export function StudyWorkspaceView({
 
       {/* Right Inspector Panel: Target Segment & Layers, Draft & History, Spatial Metadata */}
       <aside
-        className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[320px] lg:overflow-y-auto"
+        className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
         data-testid="study-inspector"
       >
         {/* Segmentation Target & Layer Manager (AC1 & AC3 Hidden Segment Invariance) */}
@@ -1699,6 +1940,553 @@ export function StudyWorkspaceView({
           ) : (
             <p className="text-xs text-muted-foreground">
               当前 CT 尚未关联参考分割，可点击“导入 SEG”流式上传匹配的 DICOM SEG 或 NIfTI 掩膜。
+            </p>
+          )}
+        </section>
+
+        <Separator />
+
+        {/* MS-31 Quantitative Volume, Before/After Delta & Formal 3D Surface Section */}
+        <section
+          className="flex flex-col gap-2"
+          data-testid="spatial-analysis-section"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+              <CalculatorIcon className="size-4 text-warm-clay" aria-hidden="true" />
+              体积定量与正式 3D 表面
+            </h2>
+            {effectiveSegRef ? (
+              <span
+                className="font-mono text-[10px] text-muted-foreground"
+                data-testid="spatial-active-source-ref"
+              >
+                源 {formatArtifactRef(effectiveSegRef)}
+              </span>
+            ) : null}
+          </div>
+
+          {activeSeg && selectedSegmentMeta ? (
+            <div className="flex flex-col gap-2">
+              {/* Actions: Compute Volume & Formal 3D Surface Reconstruct */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={!effectiveSegRef}
+                  onClick={handleComputeVolume}
+                  data-testid="spatial-compute-volume-btn"
+                >
+                  <CalculatorIcon data-icon="inline-start" aria-hidden="true" />
+                  计算体积
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={!effectiveSegRef}
+                  onClick={handleReconstructFormal}
+                  data-testid="spatial-reconstruct-btn"
+                >
+                  <BoxIcon data-icon="inline-start" aria-hidden="true" />
+                  重建正式 3D
+                </Button>
+                <select
+                  aria-label="网格平滑迭代次数"
+                  value={smoothingIterations}
+                  onChange={(e) => setSmoothingIterations(Number(e.target.value))}
+                  data-testid="spatial-smoothing-select"
+                  className="h-6 rounded-md border border-border bg-background px-1.5 text-[11px]"
+                >
+                  <option value={0}>平滑 0次 (原体素)</option>
+                  <option value={10}>平滑 10次 (仅显示)</option>
+                </select>
+              </div>
+
+              {/* Active Background Spatial Jobs with Live Progress & Real Cancel (jobs.cancel) */}
+              {spatialState.activeJobs.length > 0 ? (
+                <div
+                  className="flex flex-col gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 p-2 text-xs"
+                  data-testid="spatial-active-jobs"
+                >
+                  {spatialState.activeJobs.map((job) => (
+                    <div
+                      key={job.jobId}
+                      className="flex flex-col gap-1"
+                      data-testid={`spatial-job-${job.jobId}`}
+                      data-job-op={job.operationId}
+                      data-job-status={job.status}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">
+                          {job.operationId === "spatial.reconstruct"
+                            ? "3D 表面重建"
+                            : "掩膜体积计算"}
+                          {" · "}
+                          {job.segmentLabel} ({formatArtifactRef(job.targetSourceRef)})
+                        </span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={job.cancelRequested}
+                          onClick={() => void spatialController.cancelJob(job.jobId)}
+                          data-testid="spatial-cancel-job-btn"
+                          className="h-5 px-1.5 text-[10px]"
+                        >
+                          <XCircleIcon className="mr-0.5 size-3" aria-hidden="true" />
+                          {job.cancelRequested ? "取消中…" : "取消"}
+                        </Button>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full bg-sky-500 transition-all"
+                          style={{ width: `${Math.max(8, Math.min(100, job.percent ?? 15))}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                        <span className="truncate">
+                          {job.phase} · {job.percent !== null ? `${Math.round(job.percent)}%` : "处理中"}
+                        </span>
+                        <span>{(job.elapsedMs / 1000).toFixed(1)}s</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {/* Spatial Diagnostic Notice (cancel confirmation, stale-completion guard, errors) */}
+              {spatialState.lastNotice ? (
+                <div
+                  className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                    spatialState.lastNotice.kind === "error"
+                      ? "border-destructive/50 bg-destructive/10 text-destructive"
+                      : spatialState.lastNotice.kind === "warning"
+                        ? "border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                        : "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+                  }`}
+                  data-testid="spatial-notice-banner"
+                  data-notice-code={spatialState.lastNotice.code ?? ""}
+                >
+                  {spatialState.lastNotice.message}
+                </div>
+              ) : null}
+
+              {/* Authoritative Mask-Based Volume Measurement Card */}
+              {displayedMeasurement ? (
+                (() => {
+                  const measHistorical = isArtifactRefHistorical(
+                    displayedMeasurement.sourceSegmentation,
+                    effectiveSegRef,
+                  )
+                  return (
+                    <div
+                      className={`flex flex-col gap-1.5 rounded-lg border p-2.5 text-xs ${
+                        measHistorical
+                          ? "border-amber-500/50 bg-amber-500/5"
+                          : "border-border bg-muted/40"
+                      }`}
+                      data-testid="spatial-volume-card"
+                      data-source-ref={formatArtifactRef(displayedMeasurement.sourceSegmentation)}
+                      data-measurement-ref={formatArtifactRef(displayedMeasurement.measurementRef)}
+                      data-historical={measHistorical ? "true" : "false"}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-semibold">
+                          {displayedMeasurement.label}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <Badge
+                            variant="outline"
+                            className="h-4 border-emerald-500/40 bg-emerald-500/10 px-1 text-[10px]"
+                            data-testid="volume-audit-basis"
+                          >
+                            掩膜口径
+                          </Badge>
+                          {measHistorical ? (
+                            <Badge
+                              variant="outline"
+                              className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[10px] text-amber-800 dark:text-amber-300"
+                              data-testid="volume-historical-badge"
+                            >
+                              历史版本
+                            </Badge>
+                          ) : (
+                            <Badge
+                              variant="secondary"
+                              className="h-4 px-1 text-[10px]"
+                              data-testid="volume-current-badge"
+                            >
+                              当前修订
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[11px]">
+                        <div>
+                          <span className="text-muted-foreground">体积 (mL): </span>
+                          <strong data-testid="volume-value-ml">
+                            {displayedMeasurement.volumeMl.toFixed(4)} mL
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">体积 (mm³): </span>
+                          <strong data-testid="volume-value-mm3">
+                            {displayedMeasurement.volumeMm3.toFixed(2)} mm³
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">体素数: </span>
+                          <strong data-testid="volume-voxel-count">
+                            {displayedMeasurement.voxelCount.toLocaleString()}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">单位体素: </span>
+                          <span data-testid="volume-voxel-unit">
+                            {displayedMeasurement.voxelVolumeMm3.toFixed(4)} mm³
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                        <span data-testid="volume-pinned-source">
+                          输入 {formatArtifactRef(displayedMeasurement.sourceSegmentation)} · 成果{" "}
+                          {formatArtifactRef(displayedMeasurement.measurementRef)}
+                        </span>
+                        {spatialState.inspectedMeasurementKey ? (
+                          <button
+                            type="button"
+                            onClick={() => spatialController.inspectMeasurementRecord(null)}
+                            className="underline hover:text-foreground"
+                            data-testid="volume-return-current-btn"
+                          >
+                            回到当前
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  )
+                })()
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  点击“计算体积”由 Core 按掩膜体素计数口径计算当前修订的精确物理体积（mm³ / mL）。
+                </p>
+              )}
+
+              {/* Before / After Volume Delta Comparison Card (Explicit netVoxelDelta * voxelVolumeMm3 Cross-Check!) */}
+              {activeDelta ? (
+                <div
+                  className="flex flex-col gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/5 p-2.5 text-xs"
+                  data-testid="spatial-volume-delta-card"
+                  data-from-ref={formatArtifactRef(activeDelta.fromRef)}
+                  data-to-ref={formatArtifactRef(activeDelta.toRef)}
+                  data-parity-ok={activeDelta.deltaParityOk ? "true" : "false"}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-semibold">前后体积变化对照 (掩膜口径)</span>
+                    <Badge
+                      variant="outline"
+                      className="h-4 border-emerald-500/50 bg-emerald-500/15 px-1 text-[10px] text-emerald-700 dark:text-emerald-300"
+                      data-testid="delta-parity-status"
+                    >
+                      {activeDelta.deltaParityOk ? "ΔN×单位体积 一致 ✓" : "待复核"}
+                    </Badge>
+                  </div>
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    {formatArtifactRef(activeDelta.fromRef)} ({activeDelta.fromVolumeMl.toFixed(4)} mL)
+                    {" → "}
+                    {formatArtifactRef(activeDelta.toRef)} ({activeDelta.toVolumeMl.toFixed(4)} mL)
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+                    <div className="rounded bg-emerald-500/10 px-1.5 py-1 text-emerald-700 dark:text-emerald-300">
+                      新增{" "}
+                      <strong data-testid="delta-added-voxels">
+                        +{activeDelta.addedVoxels}
+                      </strong>
+                    </div>
+                    <div className="rounded bg-amber-500/10 px-1.5 py-1 text-amber-700 dark:text-amber-300">
+                      移除{" "}
+                      <strong data-testid="delta-removed-voxels">
+                        -{activeDelta.removedVoxels}
+                      </strong>
+                    </div>
+                    <div className="rounded bg-muted px-1.5 py-1">
+                      净变{" "}
+                      <strong data-testid="delta-net-voxels">
+                        {activeDelta.netDeltaVoxels >= 0 ? "+" : ""}
+                        {activeDelta.netDeltaVoxels}
+                      </strong>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px]">
+                    <span>
+                      显示体积差:{" "}
+                      <strong data-testid="delta-volume-mm3">
+                        {activeDelta.displayedDeltaMm3 >= 0 ? "+" : ""}
+                        {activeDelta.displayedDeltaMm3.toFixed(3)} mm³
+                      </strong>{" "}
+                      (
+                      <span data-testid="delta-volume-ml">
+                        {activeDelta.displayedDeltaMl >= 0 ? "+" : ""}
+                        {activeDelta.displayedDeltaMl.toFixed(5)} mL
+                      </span>
+                      )
+                    </span>
+                    <span
+                      className="text-[10px] text-muted-foreground"
+                      data-testid="delta-expected-mm3"
+                    >
+                      净变×单位: {activeDelta.expectedDeltaFromNetVoxelsMm3 >= 0 ? "+" : ""}
+                      {activeDelta.expectedDeltaFromNetVoxelsMm3.toFixed(3)} mm³
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Formal 3D Surface Provenance & Historical Inspection List */}
+              {spatialState.meshes.length > 0 ? (
+                <div
+                  className="flex flex-col gap-1"
+                  data-testid="spatial-mesh-history-list"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span>正式 3D 表面记录 ({spatialState.meshes.length})</span>
+                    <span>点击可核查历史表面</span>
+                  </div>
+                  <div className="flex max-h-[130px] flex-col gap-1 overflow-y-auto">
+                    {spatialState.meshes.map((mesh) => {
+                      const hist = isArtifactRefHistorical(
+                        mesh.sourceSegmentation,
+                        effectiveSegRef,
+                      )
+                      const isActiveDisplay = displayedMesh?.key === mesh.key
+                      return (
+                        <button
+                          key={mesh.key}
+                          type="button"
+                          onClick={() => void spatialController.inspectMeshRecord(mesh.key)}
+                          data-testid={`mesh-history-item-${mesh.meshRef.id}-r${mesh.meshRef.revision}`}
+                          data-source-ref={formatArtifactRef(mesh.sourceSegmentation)}
+                          data-historical={hist ? "true" : "false"}
+                          className={`flex flex-col gap-0.5 rounded-md border px-2 py-1 text-left text-[11px] transition-colors ${
+                            isActiveDisplay
+                              ? "border-ring bg-accent/60"
+                              : "border-border/70 bg-background hover:bg-muted"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate font-mono font-medium">
+                              {mesh.label} · {formatArtifactRef(mesh.meshRef)}
+                            </span>
+                            {hist ? (
+                              <Badge
+                                variant="outline"
+                                className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[9px] text-amber-800 dark:text-amber-300"
+                              >
+                                历史版本
+                              </Badge>
+                            ) : (
+                              <Badge variant="secondary" className="h-4 px-1 text-[9px]">
+                                当前
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                            <span>源 {formatArtifactRef(mesh.sourceSegmentation)}</span>
+                            <span>
+                              {mesh.triangleCount.toLocaleString()} tris · 掩膜{" "}
+                              {mesh.sourceMaskVolumeMl.toFixed(3)} mL
+                            </span>
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Historical & Current Measurements List */}
+              {spatialState.measurements.length > 1 ? (
+                <div
+                  className="flex flex-col gap-1"
+                  data-testid="spatial-measurement-history-list"
+                >
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    体积测量历史 ({spatialState.measurements.length})
+                  </div>
+                  <div className="flex max-h-[110px] flex-col gap-1 overflow-y-auto">
+                    {spatialState.measurements.map((meas) => {
+                      const hist = isArtifactRefHistorical(
+                        meas.sourceSegmentation,
+                        effectiveSegRef,
+                      )
+                      const isSelected = displayedMeasurement?.key === meas.key
+                      return (
+                        <button
+                          key={meas.key}
+                          type="button"
+                          onClick={() => spatialController.inspectMeasurementRecord(meas.key)}
+                          data-testid={`meas-history-item-${meas.measurementRef.id}-r${meas.measurementRef.revision}`}
+                          data-source-ref={formatArtifactRef(meas.sourceSegmentation)}
+                          data-historical={hist ? "true" : "false"}
+                          className={`flex items-center justify-between rounded-md border px-2 py-1 font-mono text-[10px] transition-colors ${
+                            isSelected
+                              ? "border-ring bg-accent/60"
+                              : "border-border/70 bg-background hover:bg-muted"
+                          }`}
+                        >
+                          <span className="truncate">
+                            {meas.label} · {formatArtifactRef(meas.sourceSegmentation)} ·{" "}
+                            {meas.volumeMl.toFixed(3)} mL
+                          </span>
+                          <Badge
+                            variant={hist ? "outline" : "secondary"}
+                            className={`h-4 px-1 text-[9px] ${
+                              hist
+                                ? "border-amber-500/60 bg-amber-500/20 text-amber-800 dark:text-amber-300"
+                                : ""
+                            }`}
+                          >
+                            {hist ? "历史版本" : "当前"}
+                          </Badge>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              导入分割并选择目标对象后可计算掩膜体积与正式 3D 表面。
+            </p>
+          )}
+        </section>
+
+        <Separator />
+
+        {/* MS-31 Independent Saved Scenes Section (Stored Separately from Medical Revisions!) */}
+        <section
+          className="flex flex-col gap-2"
+          data-testid="saved-scenes-section"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+              <BookmarkIcon className="size-4 text-warm-clay" aria-hidden="true" />
+              独立保存场景 ({spatialState.scenes.length})
+            </h2>
+            <span className="text-[10px] text-muted-foreground">
+              与医学修订单独保存
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Input
+              value={sceneNameInput}
+              onChange={(e) => setSceneNameInput(e.target.value)}
+              placeholder="输入场景名称（如：场景 1 · 肝脏全景）"
+              aria-label="场景名称"
+              data-testid="scene-name-input"
+              className="h-7 text-xs"
+            />
+            <Button
+              type="button"
+              size="xs"
+              disabled={spatialState.sceneSaving}
+              onClick={() => void handleSaveScene()}
+              data-testid="scene-save-btn"
+              className="shrink-0"
+            >
+              <SaveIcon data-icon="inline-start" aria-hidden="true" />
+              {spatialState.sceneSaving ? "保存中…" : "保存场景"}
+            </Button>
+          </div>
+
+          {spatialState.activeSceneRestoredInfo ? (
+            <div
+              className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-800 dark:text-emerald-300"
+              data-testid="active-restored-scene-banner"
+              data-scene-ref={formatArtifactRef(spatialState.activeSceneRestoredInfo.scene)}
+              data-digest-unchanged={
+                spatialState.activeSceneRestoredInfo.medicalDigestUnchanged ? "true" : "false"
+              }
+            >
+              当前场景: {spatialState.activeSceneRestoredInfo.name} (
+              {formatArtifactRef(spatialState.activeSceneRestoredInfo.scene)}) · 原始影像与掩膜摘要
+              {spatialState.activeSceneRestoredInfo.medicalDigestUnchanged ? "未变更 ✓" : "异常"}
+            </div>
+          ) : null}
+
+          {spatialState.scenes.length > 0 ? (
+            <div
+              className="flex max-h-[160px] flex-col gap-1.5 overflow-y-auto"
+              data-testid="saved-scenes-list"
+            >
+              {spatialState.scenes.map((sceneItem) => {
+                const isActive =
+                  spatialState.activeSceneRef?.id === sceneItem.scene.id &&
+                  spatialState.activeSceneRef?.revision === sceneItem.scene.revision
+                const visibleCount = sceneItem.viewport.segmentAppearance.filter(
+                  (s) => s.visible,
+                ).length
+                return (
+                  <div
+                    key={formatArtifactRef(sceneItem.scene)}
+                    data-testid={`scene-item-${sceneItem.scene.id}`}
+                    data-scene-ref={formatArtifactRef(sceneItem.scene)}
+                    data-scene-layout={sceneItem.viewport.layout}
+                    data-scene-ww={String(sceneItem.viewport.windowWidth)}
+                    data-scene-wl={String(sceneItem.viewport.windowLevel)}
+                    className={`flex flex-col gap-1 rounded-lg border px-2.5 py-1.5 text-xs ${
+                      isActive
+                        ? "border-ring bg-accent/60"
+                        : "border-border bg-background"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate font-medium">{sceneItem.name}</span>
+                      <div className="flex items-center gap-1">
+                        {sceneItem.isHistorical ? (
+                          <Badge
+                            variant="outline"
+                            className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[9px] text-amber-800 dark:text-amber-300"
+                          >
+                            历史
+                          </Badge>
+                        ) : null}
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => void handleReopenScene(sceneItem.scene)}
+                          data-testid={`scene-reopen-${sceneItem.scene.id}`}
+                          className="h-5 px-1.5 text-[10px]"
+                        >
+                          重开
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-muted-foreground">
+                      <span>
+                        {sceneItem.viewport.layout === "mpr" ? "MPR" : "精修"} · W/L{" "}
+                        {Math.round(sceneItem.viewport.windowWidth)}/
+                        {Math.round(sceneItem.viewport.windowLevel)} · 显{visibleCount}
+                      </span>
+                      <span>
+                        {sceneItem.segmentationRef
+                          ? formatArtifactRef(sceneItem.segmentationRef)
+                          : formatArtifactRef(sceneItem.volumeRef)}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">
+              调整布局、窗宽窗位、图层显隐或 3D 视角后点击“保存场景”，可保存多套独立取景并分别重开。
             </p>
           )}
         </section>

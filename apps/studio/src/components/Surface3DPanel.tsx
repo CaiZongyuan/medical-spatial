@@ -1,0 +1,382 @@
+import * as React from "react"
+import {
+  AlertTriangleIcon,
+  BoxIcon,
+  HistoryIcon,
+  RotateCcwIcon,
+} from "lucide-react"
+import type { ArtifactRef, SceneCamera3D, Vec3 } from "@medical-spatial/contracts"
+import {
+  type CameraOrbitState,
+  type ParsedMsbgSurface,
+  Surface3DViewport,
+} from "@medical-spatial/imaging/surface-viewport"
+import type { ViewportSegmentLayer } from "@/components/MedicalMprViewport"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { formatArtifactRef } from "@/lib/studio-core"
+import {
+  type StudioFormalMeshRecord,
+  isArtifactRefHistorical,
+} from "@/lib/studio-spatial-controller"
+
+export interface Surface3DPanelProps {
+  readonly activeSourceRef: ArtifactRef | null
+  readonly displayedMesh: StudioFormalMeshRecord | null
+  readonly allLoadedMeshes: readonly StudioFormalMeshRecord[]
+  readonly meshGeometryByKey: Readonly<Record<string, ParsedMsbgSurface>>
+  readonly segmentLayers: readonly ViewportSegmentLayer[]
+  readonly crosshairWorldLPS: Vec3 | null
+  readonly cameraOrbit: SceneCamera3D
+  readonly isInspectedHistorical: boolean
+  readonly isReconstructing: boolean
+  readonly canReconstruct: boolean
+  readonly onCameraOrbitChange: (orbit: SceneCamera3D) => void
+  readonly onTriggerReconstruct: () => void
+  readonly onReturnToCurrentMesh: () => void
+}
+
+const CAMERA_PRESETS: ReadonlyArray<{
+  readonly id: string
+  readonly label: string
+  readonly azimuthRad: number
+  readonly elevationRad: number
+  readonly zoomFactor: number
+}> = [
+  { id: "anterior", label: "前位", azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1.0 },
+  { id: "posterior", label: "后位", azimuthRad: 2.49, elevationRad: 0.2, zoomFactor: 1.0 },
+  { id: "lateral", label: "侧位", azimuthRad: 1.57, elevationRad: 0.12, zoomFactor: 1.15 },
+  { id: "superior", label: "顶视", azimuthRad: -0.2, elevationRad: 1.15, zoomFactor: 1.05 },
+]
+
+export function Surface3DPanel({
+  activeSourceRef,
+  displayedMesh,
+  allLoadedMeshes,
+  meshGeometryByKey,
+  segmentLayers,
+  crosshairWorldLPS,
+  cameraOrbit,
+  isInspectedHistorical,
+  isReconstructing,
+  canReconstruct,
+  onCameraOrbitChange,
+  onTriggerReconstruct,
+  onReturnToCurrentMesh,
+}: Surface3DPanelProps) {
+  const containerRef = React.useRef<HTMLDivElement | null>(null)
+  const viewportRef = React.useRef<Surface3DViewport | null>(null)
+  const onOrbitChangeRef = React.useRef(onCameraOrbitChange)
+  const [webglActive, setWebglActive] = React.useState(false)
+  const [gpuBytes, setGpuBytes] = React.useState(0)
+
+  React.useEffect(() => {
+    onOrbitChangeRef.current = onCameraOrbitChange
+  }, [onCameraOrbitChange])
+
+  // Mount / unmount WebGL2 Surface3DViewport once per panel lifetime
+  React.useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const vp = new Surface3DViewport(el)
+    viewportRef.current = vp
+    setWebglActive(vp.isWebGL2Active)
+    vp.setOnCameraChange((nextOrbit: CameraOrbitState) => {
+      onOrbitChangeRef.current({
+        azimuthRad: Math.round(nextOrbit.azimuthRad * 1000) / 1000,
+        elevationRad: Math.round(nextOrbit.elevationRad * 1000) / 1000,
+        zoomFactor: Math.round(nextOrbit.zoomFactor * 1000) / 1000,
+      })
+    })
+
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            vp.resize()
+          })
+        : null
+    ro?.observe(el)
+
+    return () => {
+      ro?.disconnect()
+      vp.setOnCameraChange(null)
+      vp.dispose()
+      viewportRef.current = null
+      setWebglActive(false)
+      setGpuBytes(0)
+    }
+  }, [])
+
+  // Build visible surface set: if inspecting a specific historical mesh, show it prominently;
+  // otherwise show all latest loaded meshes matching current segment visibility/opacity!
+  const surfacesToRender = React.useMemo(() => {
+    const layerById = new Map(segmentLayers.map((l) => [l.segmentId, l]))
+    const selectedList: StudioFormalMeshRecord[] = []
+
+    if (displayedMesh && isInspectedHistorical) {
+      selectedList.push(displayedMesh)
+    } else {
+      const bySeg = new Map<string, StudioFormalMeshRecord>()
+      for (const m of allLoadedMeshes) {
+        if (!meshGeometryByKey[m.key]) continue
+        const existing = bySeg.get(m.segmentId)
+        if (
+          !existing ||
+          m.sourceSegmentation.revision > existing.sourceSegmentation.revision
+        ) {
+          bySeg.set(m.segmentId, m)
+        }
+      }
+      if (displayedMesh && meshGeometryByKey[displayedMesh.key]) {
+        bySeg.set(displayedMesh.segmentId, displayedMesh)
+      }
+      selectedList.push(...bySeg.values())
+    }
+
+    return selectedList
+      .map((rec) => {
+        const geom = meshGeometryByKey[rec.key]
+        if (!geom || geom.triangleCount === 0) return null
+        const layer = layerById.get(rec.segmentId)
+        const isPrimary = displayedMesh?.key === rec.key
+        const rgb: [number, number, number] = layer
+          ? [layer.colorRgb[0], layer.colorRgb[1], layer.colorRgb[2]]
+          : [214, 108, 72]
+        return {
+          segmentNumber: rec.segmentNumber,
+          label: `${rec.label} (${rec.meshRef.id}@${rec.meshRef.revision})`,
+          colorRgb: rgb,
+          visible: layer ? layer.visible : true,
+          opacity: isPrimary
+            ? Math.max(0.75, layer?.opacity ?? 0.85)
+            : (layer?.opacity ?? 0.45),
+          vertices: geom.vertices,
+          normals: geom.normals,
+          indices: geom.indices,
+          boundsLPS: rec.boundsLPS
+            ? {
+                minLPS: [...rec.boundsLPS.minLPS] as Vec3,
+                maxLPS: [...rec.boundsLPS.maxLPS] as Vec3,
+              }
+            : null,
+          surfaceEnclosedVolumeMm3: rec.meshEnclosedVolumeMm3,
+          maskVolumeMm3: rec.sourceMaskVolumeMm3,
+        }
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+  }, [displayedMesh, isInspectedHistorical, allLoadedMeshes, meshGeometryByKey, segmentLayers])
+
+  // Upload surfaces to WebGL2 viewport whenever geometry or layer visibility changes
+  React.useEffect(() => {
+    const vp = viewportRef.current
+    if (!vp) return
+    vp.setSurfaces(surfacesToRender)
+    vp.setCameraOrbit(
+      cameraOrbit.azimuthRad,
+      cameraOrbit.elevationRad,
+      cameraOrbit.zoomFactor,
+    )
+    if (crosshairWorldLPS) {
+      vp.setCrosshairLPS(crosshairWorldLPS)
+    }
+    setGpuBytes(vp.getGpuBytes())
+  }, [surfacesToRender, cameraOrbit, crosshairWorldLPS])
+
+  // Keep camera orbit in sync on external restore (e.g. Scene 1 / Scene 2 reopen)
+  React.useEffect(() => {
+    const vp = viewportRef.current
+    if (!vp) return
+    vp.setCameraOrbit(
+      cameraOrbit.azimuthRad,
+      cameraOrbit.elevationRad,
+      cameraOrbit.zoomFactor,
+    )
+  }, [cameraOrbit.azimuthRad, cameraOrbit.elevationRad, cameraOrbit.zoomFactor])
+
+  // Keep 3D LPS crosshair synchronized with MPR crosshair
+  React.useEffect(() => {
+    const vp = viewportRef.current
+    if (!vp) return
+    vp.setCrosshairLPS(crosshairWorldLPS)
+  }, [crosshairWorldLPS])
+
+  const meshIsHistorical = displayedMesh
+    ? isArtifactRefHistorical(displayedMesh.sourceSegmentation, activeSourceRef)
+    : false
+
+  return (
+    <div
+      className="relative flex min-h-[200px] flex-1 flex-col overflow-hidden rounded-lg border border-medical-canvas-border bg-medical-canvas"
+      data-testid="surface-3d-panel"
+      data-webgl2-active={webglActive ? "true" : "false"}
+      data-mesh-ref={displayedMesh ? formatArtifactRef(displayedMesh.meshRef) : ""}
+      data-mesh-source-ref={
+        displayedMesh ? formatArtifactRef(displayedMesh.sourceSegmentation) : ""
+      }
+      data-mesh-historical={meshIsHistorical ? "true" : "false"}
+      data-camera-azimuth={cameraOrbit.azimuthRad.toFixed(3)}
+      data-camera-elevation={cameraOrbit.elevationRad.toFixed(3)}
+      data-camera-zoom={cameraOrbit.zoomFactor.toFixed(3)}
+      data-rendered-surfaces={String(surfacesToRender.length)}
+    >
+      {/* Top Compact 3D Provenance & Camera Bar (outside WebGL canvas -> zero occlusion!) */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-medical-canvas-border bg-medical-canvas-elevated px-2.5 py-1 text-[11px]">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <BoxIcon className="size-3.5 shrink-0 text-warm-clay" aria-hidden="true" />
+          <span className="shrink-0 whitespace-nowrap font-semibold text-medical-canvas-fg">
+            3D 正式表面
+          </span>
+          {displayedMesh ? (
+            <>
+              <span
+                className="truncate font-mono text-[10px] text-medical-canvas-muted"
+                data-testid="surface-3d-mesh-ref"
+              >
+                {formatArtifactRef(displayedMesh.meshRef)} · 源{" "}
+                {formatArtifactRef(displayedMesh.sourceSegmentation)}
+              </span>
+              <Badge
+                variant="outline"
+                className="h-4 border-sky-500/40 bg-sky-500/15 px-1 text-[10px] text-sky-300"
+                data-testid="surface-3d-role-badge"
+              >
+                {displayedMesh.meshRole === "formal" ? "正式表面" : "预览"}
+              </Badge>
+              {meshIsHistorical ? (
+                <Badge
+                  variant="outline"
+                  className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[10px] text-amber-300"
+                  data-testid="surface-3d-historical-badge"
+                >
+                  <HistoryIcon className="mr-0.5 size-2.5" aria-hidden="true" />
+                  历史版本
+                </Badge>
+              ) : (
+                <Badge
+                  variant="outline"
+                  className="h-4 border-emerald-500/40 bg-emerald-500/15 px-1 text-[10px] text-emerald-300"
+                  data-testid="surface-3d-current-badge"
+                >
+                  当前修订
+                </Badge>
+              )}
+            </>
+          ) : (
+            <span className="text-[10px] text-medical-canvas-muted">
+              尚未重建正式 VTK 表面
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          {CAMERA_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              data-testid={`camera3d-preset-${preset.id}`}
+              onClick={() =>
+                onCameraOrbitChange({
+                  azimuthRad: preset.azimuthRad,
+                  elevationRad: preset.elevationRad,
+                  zoomFactor: preset.zoomFactor,
+                })
+              }
+              className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-medical-canvas-muted hover:bg-white/15 hover:text-white"
+            >
+              {preset.label}
+            </button>
+          ))}
+          {isInspectedHistorical ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={onReturnToCurrentMesh}
+              data-testid="surface-3d-return-current-btn"
+              className="h-5 border-amber-500/40 bg-amber-500/15 px-1.5 text-[10px] text-amber-200 hover:bg-amber-500/25"
+            >
+              <RotateCcwIcon className="mr-0.5 size-2.5" aria-hidden="true" />
+              返回当前
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* WebGL2 Canvas Stage */}
+      <div className="relative min-h-[160px] flex-1">
+        <div
+          ref={containerRef}
+          className="h-full w-full"
+          data-testid="surface-3d-viewport-host"
+        />
+
+        {surfacesToRender.length === 0 ? (
+          <div
+            className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-2 bg-medical-canvas/85 p-4 text-center"
+            data-testid="surface-3d-empty-state"
+          >
+            <BoxIcon className="size-7 text-medical-canvas-muted/60" aria-hidden="true" />
+            <p className="max-w-[240px] text-xs text-medical-canvas-muted">
+              {canReconstruct
+                ? "选择对象并点击“重建正式 3D 表面”，由 Core VTK Flying Edges 生成患者 LPS 空间网格。"
+                : "导入参考分割后即可在三维区重建正式 VTK 表面。"}
+            </p>
+            {canReconstruct ? (
+              <Button
+                type="button"
+                size="xs"
+                disabled={isReconstructing}
+                onClick={onTriggerReconstruct}
+                data-testid="surface-3d-quick-reconstruct-btn"
+              >
+                {isReconstructing ? "重建中…" : "重建当前对象正式 3D 表面"}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Bottom Compact Provenance & Orbit Footer */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-medical-canvas-border bg-medical-canvas-elevated px-2.5 py-1 font-mono text-[10px] text-medical-canvas-muted">
+        {displayedMesh ? (
+          <div className="flex flex-wrap items-center gap-2" data-testid="surface-3d-provenance-footer">
+            <span>
+              {displayedMesh.triangleCount.toLocaleString()} tris ·{" "}
+              {displayedMesh.vertexCount.toLocaleString()} verts
+            </span>
+            <span>·</span>
+            <span>
+              smooth={displayedMesh.parameters.smoothingIterations} / dec=
+              {displayedMesh.parameters.decimationTargetReduction}
+            </span>
+            <span>·</span>
+            <span title="正式审核口径始终使用掩膜体积，非平滑网格近似体积">
+              掩膜 {displayedMesh.sourceMaskVolumeMl.toFixed(3)} mL
+            </span>
+            {gpuBytes > 0 ? (
+              <>
+                <span>·</span>
+                <span>GPU {(gpuBytes / 1024).toFixed(1)} KiB</span>
+              </>
+            ) : null}
+          </div>
+        ) : (
+          <span className="flex items-center gap-1">
+            {!webglActive ? (
+              <>
+                <AlertTriangleIcon className="size-3 text-amber-400" />
+                WebGL2 不可用
+              </>
+            ) : (
+              "WebGL2 就绪 · LPS mm"
+            )}
+          </span>
+        )}
+        <span data-testid="surface-3d-orbit-readout">
+          az {cameraOrbit.azimuthRad.toFixed(2)} · el{" "}
+          {cameraOrbit.elevationRad.toFixed(2)} · ×{cameraOrbit.zoomFactor.toFixed(2)}
+        </span>
+      </div>
+    </div>
+  )
+}

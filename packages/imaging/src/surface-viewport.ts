@@ -1,6 +1,93 @@
 import type { Vec3 } from "@medical-spatial/contracts"
 import type { SurfaceMeshInput } from "./types.js"
 
+export interface CameraOrbitState {
+  readonly azimuthRad: number
+  readonly elevationRad: number
+  readonly zoomFactor: number
+}
+
+export interface ParsedMsbgSurface {
+  readonly version: number
+  readonly vertexCount: number
+  readonly triangleCount: number
+  readonly flags: number
+  readonly vertices: Float32Array
+  readonly normals: Float32Array
+  readonly indices: Uint32Array
+}
+
+/**
+ * Parses an MSBG v1 packed WebGL2 binary surface geometry buffer produced by
+ * Core `spatial.reconstruct` (`surface.msbg`) into typed vertex/normal/index arrays in LPS mm.
+ */
+export function parseMsbgBinarySurface(
+  input: ArrayBuffer | Uint8Array,
+): ParsedMsbgSurface {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
+  if (bytes.byteLength < 24) {
+    throw new Error("MSBG binary geometry is truncated (header < 24 bytes).")
+  }
+  if (
+    bytes[0] !== 0x4d || // 'M'
+    bytes[1] !== 0x53 || // 'S'
+    bytes[2] !== 0x42 || // 'B'
+    bytes[3] !== 0x47 // 'G'
+  ) {
+    throw new Error("Invalid MSBG binary geometry magic header.")
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const version = view.getUint32(4, true)
+  if (version !== 1) {
+    throw new Error(`Unsupported MSBG binary geometry version: ${version}.`)
+  }
+  const vertexCount = view.getUint32(8, true)
+  const triangleCount = view.getUint32(12, true)
+  const flags = view.getUint32(16, true)
+
+  const vertsBytes = vertexCount * 3 * 4
+  const normsBytes = vertexCount * 3 * 4
+  const indicesBytes = triangleCount * 3 * 4
+  const expectedTotal = 24 + vertsBytes + normsBytes + indicesBytes
+  if (bytes.byteLength !== expectedTotal) {
+    throw new Error(
+      `MSBG byte length mismatch: expected ${expectedTotal}, got ${bytes.byteLength}.`,
+    )
+  }
+
+  const vertsOffset = 24
+  const normsOffset = vertsOffset + vertsBytes
+  const indicesOffset = normsOffset + normsBytes
+
+  const toAlignedCopy = (offset: number, lengthBytes: number): ArrayBuffer => {
+    const copy = new ArrayBuffer(lengthBytes)
+    new Uint8Array(copy).set(bytes.subarray(offset, offset + lengthBytes))
+    return copy
+  }
+
+  const aligned = bytes.byteOffset % 4 === 0
+  const vertices = aligned
+    ? new Float32Array(bytes.buffer, bytes.byteOffset + vertsOffset, vertexCount * 3)
+    : new Float32Array(toAlignedCopy(vertsOffset, vertsBytes))
+  const normals = aligned
+    ? new Float32Array(bytes.buffer, bytes.byteOffset + normsOffset, vertexCount * 3)
+    : new Float32Array(toAlignedCopy(normsOffset, normsBytes))
+  const indices = aligned
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + indicesOffset, triangleCount * 3)
+    : new Uint32Array(toAlignedCopy(indicesOffset, indicesBytes))
+
+  return {
+    version,
+    vertexCount,
+    triangleCount,
+    flags,
+    vertices,
+    normals,
+    indices,
+  }
+}
+
 interface GpuMeshRecord {
   segmentNumber: number
   label: string
@@ -216,6 +303,7 @@ export class Surface3DViewport {
   private dragging = false
   private lastPointerX = 0
   private lastPointerY = 0
+  private onCameraChange: ((orbit: CameraOrbitState) => void) | null = null
 
   constructor(container: HTMLElement) {
     this.container = container
@@ -398,6 +486,22 @@ export class Surface3DViewport {
     this.render()
   }
 
+  getCameraOrbit(): CameraOrbitState {
+    return {
+      azimuthRad: this.azimuthRad,
+      elevationRad: this.elevationRad,
+      zoomFactor: this.zoomFactor,
+    }
+  }
+
+  setOnCameraChange(cb: ((orbit: CameraOrbitState) => void) | null): void {
+    this.onCameraChange = cb
+  }
+
+  getSurfaceCount(): number {
+    return this.meshes.size
+  }
+
   resize(): void {
     if (this.disposed) return
     const width = Math.max(128, Math.round(this.container.clientWidth || 320))
@@ -554,15 +658,17 @@ export class Surface3DViewport {
 
     if (this.crosshairLPS) {
       ctx.fillStyle = "#59fabc"
-      ctx.fillText(
-        `Landmark LPS: (${this.crosshairLPS[0].toFixed(2)}, ${this.crosshairLPS[1].toFixed(2)}, ${this.crosshairLPS[2].toFixed(2)}) mm`,
-        10,
-        height - 12,
-      )
+      const landmarkText =
+        width >= 380
+          ? `Landmark LPS: (${this.crosshairLPS[0].toFixed(1)}, ${this.crosshairLPS[1].toFixed(1)}, ${this.crosshairLPS[2].toFixed(1)}) mm`
+          : `LPS: (${this.crosshairLPS[0].toFixed(0)}, ${this.crosshairLPS[1].toFixed(0)}, ${this.crosshairLPS[2].toFixed(0)})`
+      ctx.fillText(landmarkText, 10, height - 12)
     }
 
-    ctx.fillStyle = "rgba(180, 198, 218, 0.85)"
-    ctx.fillText("L/P/S · Drag orbit · Wheel zoom", width - 205, height - 12)
+    if (width >= 440) {
+      ctx.fillStyle = "rgba(180, 198, 218, 0.85)"
+      ctx.fillText("L/P/S · Drag orbit · Wheel zoom", width - 205, height - 12)
+    }
   }
 
   private bindInteractions(): void {
@@ -590,6 +696,7 @@ export class Surface3DViewport {
           Math.min(1.45, this.elevationRad + dy * 0.01),
         )
         this.render()
+        this.onCameraChange?.(this.getCameraOrbit())
       },
       opts,
     )
@@ -607,6 +714,7 @@ export class Surface3DViewport {
         const factor = ev.deltaY < 0 ? 1.1 : 0.9
         this.zoomFactor = Math.max(0.25, Math.min(4.0, this.zoomFactor * factor))
         this.render()
+        this.onCameraChange?.(this.getCameraOrbit())
       },
       { ...opts, passive: false },
     )

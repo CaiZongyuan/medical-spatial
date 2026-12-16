@@ -133,6 +133,20 @@ import {
   type ReviewValidateCandidateOutput,
   ReviewValidateCandidateOutputSchema,
   type RgbColor,
+  type SceneCamera3D,
+  type SceneInspectOutput,
+  SceneInspectOutputSchema,
+  type SceneLayoutMode,
+  type SceneListItem,
+  type SceneListOutput,
+  SceneListOutputSchema,
+  type ScenePayload,
+  type ScenePinnedDigests,
+  type ScenePlane,
+  type SceneSaveOutput,
+  SceneSaveOutputSchema,
+  type SceneSegmentAppearance,
+  type SceneViewportState,
   SERVICE_PROTOCOL_VERSION,
   type SegmentationBooleanOutput,
   SegmentationBooleanOutputSchema,
@@ -316,6 +330,17 @@ export {
   type FormalSurfaceExportManifest,
   type ExportMeshOutput,
   type ExportInspectOutput,
+  type SceneLayoutMode,
+  type ScenePlane,
+  type SceneCamera3D,
+  type SceneSegmentAppearance,
+  type SceneViewportState,
+  type ScenePinnedDigests,
+  type ScenePayload,
+  type SceneSaveOutput,
+  type SceneInspectOutput,
+  type SceneListItem,
+  type SceneListOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -1950,6 +1975,31 @@ export interface ExportMeshJobHandle {
   waitForResult: (options?: ExportWaitOptions) => Promise<ExportMeshResult>
 }
 
+export interface SceneSaveOptions {
+  readonly name: string
+  readonly description?: string | null
+  readonly sceneArtifactId?: string
+  readonly volumeRef: ArtifactRef
+  readonly segmentationRef?: ArtifactRef | null
+  readonly meshRefs?: readonly ArtifactRef[]
+  readonly measurementRefs?: readonly ArtifactRef[]
+  readonly draftId?: string | null
+  readonly viewport: SceneViewportState
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface SceneSaveResult extends SceneSaveOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface SceneListOptions {
+  readonly volumeId?: string
+  readonly limit?: number
+  readonly signal?: AbortSignal
+}
+
 export class ProjectClient {
   readonly workspaceId: string
   readonly projectId: string
@@ -2144,6 +2194,15 @@ export class ProjectClient {
       exportId: string,
       options?: { signal?: AbortSignal },
     ) => Promise<ExportInspectOutput>
+  }
+
+  readonly scenes: {
+    save: (options: SceneSaveOptions) => Promise<SceneSaveResult>
+    inspect: (
+      scene: ArtifactRef,
+      options?: { signal?: AbortSignal },
+    ) => Promise<SceneInspectOutput>
+    list: (options?: SceneListOptions) => Promise<SceneListOutput>
   }
 
   constructor(
@@ -2369,7 +2428,122 @@ export class ProjectClient {
         this.inspectExport(exportId, options),
     })
 
+    this.scenes = Object.freeze({
+      save: (options: SceneSaveOptions) => this.saveScene(options),
+      inspect: (scene: ArtifactRef, options?: { signal?: AbortSignal }) =>
+        this.inspectScene(scene, options),
+      list: (options?: SceneListOptions) => this.listScenes(options),
+    })
+
     Object.freeze(this)
+  }
+
+  async saveScene(options: SceneSaveOptions): Promise<SceneSaveResult> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-scene-save-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      name: options.name,
+      ...(options.description !== undefined
+        ? { description: options.description }
+        : {}),
+      ...(options.sceneArtifactId !== undefined
+        ? { sceneArtifactId: options.sceneArtifactId }
+        : {}),
+      volumeRef: options.volumeRef,
+      ...(options.segmentationRef !== undefined
+        ? { segmentationRef: options.segmentationRef }
+        : {}),
+      ...(options.meshRefs !== undefined
+        ? { meshRefs: [...options.meshRefs] }
+        : {}),
+      ...(options.measurementRefs !== undefined
+        ? { measurementRefs: [...options.measurementRefs] }
+        : {}),
+      ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      viewport: options.viewport,
+    }
+    const res = await this.executeOperation<SceneSaveOutput>(
+      "scene.save",
+      payload,
+      {
+        idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    if (isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected synchronous response from scene.save.",
+        httpStatus: 202,
+        retryable: false,
+        operationId: "scene.save",
+      })
+    }
+    const data = SceneSaveOutputSchema.parse(res.data)
+    if (!res.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in scene.save response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "scene.save",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(res.receipt),
+      replayed: Boolean(res.replayed),
+    }
+  }
+
+  async inspectScene(
+    scene: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<SceneInspectOutput> {
+    const res = await this.executeOperation<SceneInspectOutput>(
+      "scene.inspect",
+      {
+        schemaVersion: 1,
+        scene,
+      },
+      { signal: options?.signal },
+    )
+    if (isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected synchronous response from scene.inspect.",
+        httpStatus: 202,
+        retryable: false,
+        operationId: "scene.inspect",
+      })
+    }
+    return SceneInspectOutputSchema.parse(res.data)
+  }
+
+  async listScenes(options?: SceneListOptions): Promise<SceneListOutput> {
+    const res = await this.executeOperation<SceneListOutput>(
+      "scene.list",
+      {
+        schemaVersion: 1,
+        ...(options?.volumeId !== undefined
+          ? { volumeId: options.volumeId }
+          : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      },
+      { signal: options?.signal },
+    )
+    if (isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected synchronous response from scene.list.",
+        httpStatus: 202,
+        retryable: false,
+        operationId: "scene.list",
+      })
+    }
+    return SceneListOutputSchema.parse(res.data)
   }
 
   async submitExportNifti(
