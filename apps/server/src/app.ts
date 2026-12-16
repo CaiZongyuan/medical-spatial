@@ -43,6 +43,7 @@ import {
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  assertProjectImportPrincipalAuthorized,
   assertRevisionSegmentsAuthorizedForPrincipal,
   assertRunAuthorizedForPrincipal,
   assertRunEventAuthorizedForPrincipal,
@@ -3317,7 +3318,12 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         )
       }
 
-      // D03 Step 1: Enforce workspace & project-import permissions BEFORE streaming any bytes to disk!
+      const explicitProjectId =
+        c.req.query("projectId")?.trim() ||
+        c.req.header("x-ms-project-id")?.trim() ||
+        undefined
+
+      // D03 Step 1: Enforce workspace, project-import permissions AND project scope BEFORE reading limits or streaming any bytes to disk!
       assertWorkspacePermission(
         principal,
         workspaceId,
@@ -3333,30 +3339,12 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         workspaceId,
         SERVICE_PERMISSIONS.ARTIFACT_WRITE,
       )
-      if (
-        typeof principal.commentGrantId === "string" &&
-        principal.commentGrantId.trim().length > 0
-      ) {
-        throw new AuthError(
-          403,
-          "PERMISSION_DENIED",
-          `Comment-grant-scoped principal "${principal.actorId}" is not authorized to import projects.`,
-          {
-            details: {
-              reason: "COMMENT_GRANT_PROJECT_IMPORT_FORBIDDEN",
-              grantId: principal.commentGrantId.trim(),
-            },
-          },
-        )
-      }
-      if (Array.isArray(principal.allowedSegments)) {
-        throw new AuthError(
-          403,
-          "PERMISSION_DENIED",
-          `Segment-restricted principal "${principal.actorId}" is not authorized to import full projects.`,
-          { details: { reason: "SEGMENT_RESTRICTED_PRINCIPAL_FORBIDDEN" } },
-        )
-      }
+      assertProjectImportPrincipalAuthorized({
+        principal,
+        workspaceId,
+        rawInput: explicitProjectId ? { projectId: explicitProjectId } : {},
+        allowedImportRoots: options.allowedImportRoots ?? [],
+      })
 
       const idempotencyKey =
         c.req.header("idempotency-key")?.trim() ||
@@ -3369,10 +3357,6 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const projectName =
         c.req.query("projectName")?.trim() ||
         c.req.header("x-ms-project-name")?.trim() ||
-        undefined
-      const explicitProjectId =
-        c.req.query("projectId")?.trim() ||
-        c.req.header("x-ms-project-id")?.trim() ||
         undefined
 
       const maxImportBytesRaw = c.req.query("maxImportBytes")?.trim()

@@ -532,6 +532,16 @@ describe("MS-55 (PROJ-02.b): Two-Empty-Workspace Cross-Host E2E, HTTP/SDK/CLI Pa
               permissions: ALL_HUMAN_PERMS,
             },
           },
+          {
+            principal: {
+              actorId: "cross-project-only-b",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: [wsB],
+              allowedProjects: [`${wsB}:proj-unrelated-only`],
+              permissions: ALL_HUMAN_PERMS,
+            },
+          },
         ],
       })
       if (!startedB.isOwner) throw new Error("Expected owned Service B")
@@ -542,6 +552,7 @@ describe("MS-55 (PROJ-02.b): Two-Empty-Workspace Cross-Host E2E, HTTP/SDK/CLI Pa
       const tokenReadonlyB = startedB.issuedCredentials[2].token
       const tokenGrantScopedB = startedB.issuedCredentials[3].token
       const tokenRevokedB = startedB.issuedCredentials[4].token
+      const tokenCrossProjectOnlyB = startedB.issuedCredentials[5].token
       startedB.authManager.revokeToken(tokenRevokedB)
 
       const storeB = startedB.workspaceRegistry.getMountedWorkspace(wsB).store
@@ -578,6 +589,35 @@ describe("MS-55 (PROJ-02.b): Two-Empty-Workspace Cross-Host E2E, HTTP/SDK/CLI Pa
           expectedStatus,
         )
       }
+
+      // B2 Regression: Cross-project principal posting binary bytes with maxImportBytes=10 MUST get 403 PERMISSION_DENIED BEFORE reading limits or staging!
+      const crossProjectDenied = await fetch(
+        `${startedB.baseUrl}/v1/projects/import?workspaceId=${encodeURIComponent(wsB)}&maxImportBytes=10`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tokenCrossProjectOnlyB}`,
+            "Content-Type": PROJECT_PACKAGE_MEDIA_TYPE,
+            "Idempotency-Key": "b2-cross-project-probe",
+          },
+          body: bundleBytes,
+        },
+      )
+      expect(crossProjectDenied.status).toBe(403)
+      const crossProjectDeniedBody = (await crossProjectDenied.json()) as {
+        ok: boolean
+        error?: { code?: string; details?: { reason?: string } }
+      }
+      expect(crossProjectDeniedBody.ok).toBe(false)
+      expect(crossProjectDeniedBody.error?.code).toBe("PERMISSION_DENIED")
+      expect(crossProjectDeniedBody.error?.details?.reason).toBe(
+        "PROJECT_SCOPE_REQUIRED",
+      )
+      const stagingAfterCrossProj = existsSync(storeB.paths.stagingRootDir)
+        ? readdirSync(storeB.paths.stagingRootDir)
+        : []
+      expect(stagingAfterCrossProj).toHaveLength(0)
+
       expect(storeB.listProjects()).toHaveLength(0)
 
       // --- Fault-Recovery Ship Recipe (1. Corrupt bundle + 2. Mid-import fault -> 0 partial -> Clean Import!) ---
@@ -877,6 +917,40 @@ describe("MS-55 (PROJ-02.b): Two-Empty-Workspace Cross-Host E2E, HTTP/SDK/CLI Pa
           copy2Out.sourceReferenceRevisions[0].localArtifactId,
         ),
       ).toBeNull()
+
+      // B3 Regression: CLI `medical project import <bundle> --project-name "..."` succeeds cleanly and applies the custom name!
+      const cliCopy3 = await runCliSubprocess(
+        [
+          "project",
+          "import",
+          bundlePath,
+          "--project-name",
+          "CLI Custom Named Copy 3",
+          "--duplicate-strategy",
+          "create_new_copy",
+          "--idempotency-key",
+          "e2e-cli-copy-3",
+          "--json",
+        ],
+        {
+          MS_SERVICE_URL: startedB.baseUrl,
+          MS_TOKEN: tokenBobB,
+          MS_WORKSPACE_ID: wsB,
+        },
+      )
+      expect(cliCopy3.exitCode).toBe(0)
+      const cliCopy3Body = JSON.parse(cliCopy3.stdout) as {
+        ok: boolean
+        operationId: string
+        data: unknown
+      }
+      expect(cliCopy3Body.ok).toBe(true)
+      const copy3Out = ProjectImportOutputSchema.parse(cliCopy3Body.data)
+      expect(copy3Out.projectName).toBe("CLI Custom Named Copy 3")
+      expect(copy3Out.nameConflict).toBe(false)
+      expect(copy3Out.projectId).not.toBe(projB1)
+      expect(copy3Out.projectId).not.toBe(copy2Out.projectId)
+
       expect(storeB.verifyWorkspace().ok).toBe(true)
     },
     120_000,

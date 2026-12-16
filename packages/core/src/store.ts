@@ -1019,6 +1019,9 @@ export interface SubmitReviewRequestInput {
   readonly idempotencyKey: string
   readonly inputHash: string
   readonly operationVersion?: string
+  readonly createAsIsDraft?: {
+    readonly base: ArtifactRef
+  }
 }
 
 export interface SubmitReviewRequestResult {
@@ -11349,12 +11352,16 @@ export class WorkspaceStore {
           typeof storedOutput.reviewId === "string"
             ? storedOutput.reviewId
             : requestedReviewId
+        const storedDraftId =
+          typeof storedOutput.draftId === "string"
+            ? storedOutput.draftId
+            : draftId
         const review = this.getReviewRequest(storedReviewId)
-        const draftRow = this.selectDraftRow(draftId)
+        const draftRow = this.selectDraftRow(storedDraftId)
         if (!review || !draftRow) {
           throw new CoreStoreError(
             "CORRUPT_ASSET",
-            `Review request "${storedReviewId}" or draft "${draftId}" referenced by stored receipt does not exist.`,
+            `Review request "${storedReviewId}" or draft "${storedDraftId}" referenced by stored receipt does not exist.`,
           )
         }
         const currentApprovedHead = this.getApprovedHead(review.artifactId)
@@ -11377,60 +11384,121 @@ export class WorkspaceStore {
         }
       }
 
-      const draftRow = this.selectDraftRow(draftId)
-      if (!draftRow) {
-        throw new CoreStoreError(
-          "RESOURCE_NOT_FOUND",
-          `Draft "${draftId}" does not exist.`,
-          { details: { draftId } },
-        )
-      }
-      if (draftRow.project_id !== projectId) {
-        throw new CoreStoreError(
-          "PERMISSION_DENIED",
-          `Draft "${draftId}" does not belong to project "${projectId}".`,
-          { details: { draftId, projectId } },
-        )
-      }
-      if (draftRow.status !== "open") {
-        throw new CoreStoreError(
-          "REVISION_CONFLICT",
-          `Draft "${draftId}" has status "${draftRow.status}" and cannot be submitted for review.`,
-          {
-            details: {
-              reason: "DRAFT_NOT_OPEN",
-              draftId,
-              status: draftRow.status,
+      let draftRow = this.selectDraftRow(draftId)
+      let insertAsIsDraftRow = false
+      if (input.createAsIsDraft) {
+        if (draftRow) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Draft "${draftId}" already exists.`,
+            { details: { reason: "DRAFT_ALREADY_EXISTS", draftId } },
+          )
+        }
+        const liveApprovedHead = this.getApprovedHead(expectedCandidate.id)
+        if (liveApprovedHead !== null) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Segmentation "${expectedCandidate.id}" already has a local approved head (${liveApprovedHead.id}@${liveApprovedHead.revision}) and cannot be submitted as-is.`,
+            {
+              details: {
+                reason: "ALREADY_LOCALLY_APPROVED",
+                candidate: expectedCandidate,
+                currentApprovedHead: liveApprovedHead,
+              },
+              suggestions: [
+                "Open a draft via draft.create and submit via draft.submitReview to propose changes against the current local approved head.",
+              ],
             },
-            suggestions: [
-              "Open a new draft via draft.create to make further edits or start a new review submission.",
-            ],
-          },
-        )
-      }
-      if (
-        draftRow.artifact_id !== expectedCandidate.id ||
-        draftRow.head_revision !== expectedCandidate.revision
-      ) {
-        throw new CoreStoreError(
-          "REVISION_CONFLICT",
-          `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedCandidate.id}@${expectedCandidate.revision}.`,
-          {
-            details: {
-              reason: "STALE_DRAFT_HEAD",
-              draftId,
-              artifactId: draftRow.artifact_id,
-              expectedCandidate,
-              currentHead: {
-                id: draftRow.artifact_id,
-                revision: draftRow.head_revision,
+          )
+        }
+        const asIsBase = ArtifactRefSchema.parse(input.createAsIsDraft.base)
+        if (
+          asIsBase.id !== expectedCandidate.id ||
+          asIsBase.revision !== expectedCandidate.revision
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `As-is submission requires base (${asIsBase.id}@${asIsBase.revision}) to match candidate (${expectedCandidate.id}@${expectedCandidate.revision}).`,
+            {
+              details: {
+                reason: "AS_IS_BASE_MISMATCH",
+                base: asIsBase,
+                expectedCandidate,
               },
             },
-            suggestions: [
-              "Inspect the current draft head via draft.inspect, validate the latest head, and re-submit.",
-            ],
-          },
-        )
+          )
+        }
+        insertAsIsDraftRow = true
+        draftRow = {
+          draft_id: draftId,
+          workspace_id: this.workspaceId,
+          project_id: projectId,
+          artifact_id: asIsBase.id,
+          base_revision: asIsBase.revision,
+          base_approved_revision: null,
+          head_revision: asIsBase.revision,
+          author_id: actorId,
+          status: "open",
+          created_at: now,
+          updated_at: now,
+          comment_grant_id: null,
+          comment_id: null,
+        }
+      } else {
+        if (!draftRow) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Draft "${draftId}" does not exist.`,
+            { details: { draftId } },
+          )
+        }
+        if (draftRow.project_id !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Draft "${draftId}" does not belong to project "${projectId}".`,
+            { details: { draftId, projectId } },
+          )
+        }
+        if (draftRow.status !== "open") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Draft "${draftId}" has status "${draftRow.status}" and cannot be submitted for review.`,
+            {
+              details: {
+                reason: "DRAFT_NOT_OPEN",
+                draftId,
+                status: draftRow.status,
+              },
+              suggestions: [
+                "Open a new draft via draft.create to make further edits or start a new review submission.",
+              ],
+            },
+          )
+        }
+        if (
+          draftRow.artifact_id !== expectedCandidate.id ||
+          draftRow.head_revision !== expectedCandidate.revision
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedCandidate.id}@${expectedCandidate.revision}.`,
+            {
+              details: {
+                reason: "STALE_DRAFT_HEAD",
+                draftId,
+                artifactId: draftRow.artifact_id,
+                expectedCandidate,
+                currentHead: {
+                  id: draftRow.artifact_id,
+                  revision: draftRow.head_revision,
+                },
+              },
+              suggestions: [
+                "Inspect the current draft head via draft.inspect, validate the latest head, and re-submit.",
+              ],
+            },
+          )
+        }
       }
 
       const activeJobIds = this.listActiveJobIdsForDraft(projectId, draftId)
@@ -11557,14 +11625,37 @@ export class WorkspaceStore {
         )
       }
 
-      // Freeze draft status to 'submitted'
-      this.db
-        .prepare(
-          `UPDATE drafts
-           SET status = 'submitted', updated_at = ?
-           WHERE draft_id = ? AND workspace_id = ?`,
-        )
-        .run(now, draftId, this.workspaceId)
+      // Create or freeze draft row to 'submitted' atomically within this transaction
+      if (insertAsIsDraftRow) {
+        this.db
+          .prepare(
+            `INSERT INTO drafts (
+              draft_id, workspace_id, project_id, artifact_id,
+              base_revision, base_approved_revision, head_revision,
+              author_id, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?)`,
+          )
+          .run(
+            draftId,
+            this.workspaceId,
+            projectId,
+            draftRow.artifact_id,
+            draftRow.base_revision,
+            draftRow.base_approved_revision,
+            draftRow.head_revision,
+            actorId,
+            now,
+            now,
+          )
+      } else {
+        this.db
+          .prepare(
+            `UPDATE drafts
+             SET status = 'submitted', updated_at = ?
+             WHERE draft_id = ? AND workspace_id = ?`,
+          )
+          .run(now, draftId, this.workspaceId)
+      }
 
       // Insert immutable review_requests row
       this.db

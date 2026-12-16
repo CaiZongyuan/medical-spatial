@@ -1590,4 +1590,300 @@ describe("MS-55 (PROJ-02.b): Offline Project Bundle Import, Local Identity Remap
     )
     expect(storeB.verifyWorkspace().ok).toBe(true)
   })
+
+  it("B1 regressions: review.submitAsIs rejects locally modified revisions and already-locally-approved segmentations with 409, fails closed without historyWorkerAdapter, and leaves zero orphan open drafts on failure", async () => {
+    const wsDirA = makeTempDir("ms55-b1-a-")
+    const seededA = await seedAndExportWorkspaceA({
+      wsDirA,
+      workspaceIdA: "ws-b1-a",
+      projectIdA: "proj-b1-a",
+      exportId: "exp-b1-a",
+    })
+    const bundleBase64 = Buffer.from(seededA.bundleBytes).toString("base64")
+
+    const wsDirB = makeTempDir("ms55-b1-b-")
+    const storeB = WorkspaceStore.open({
+      workspaceDir: wsDirB,
+      workspaceId: "ws-b1-b",
+    })
+    openStores.push(storeB)
+    // Deliberately NO historyWorkerAdapter configured!
+    const registryB = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => storeB }),
+    )
+
+    const ownerB = makeHumanPrincipal("ws-b1-b", "researcher-b1")
+    const reviewerB = makeHumanPrincipal("ws-b1-b", "reviewer-b1")
+
+    // 1. Import bundle into Workspace B (source approved r3 -> local reference r3, approvedHead = null)
+    const impRes = await registryB.execute({
+      operationId: "project.import",
+      principal: ownerB,
+      workspaceId: "ws-b1-b",
+      idempotencyKey: "b1-imp-1",
+      input: { source: { kind: "bundleBase64", bundleBase64 } },
+    })
+    const impOut = ProjectImportOutputSchema.parse(
+      (impRes as { response: { data: unknown } }).response.data,
+    )
+    const projB = impOut.projectId
+    const srcRef = impOut.sourceReferenceRevisions[0]
+    const localSegRef = { id: srcRef.localArtifactId, revision: srcRef.localRevision }
+    const origRev = storeB.getRevision(localSegRef)!
+    const origPayload = origRev.payload as unknown as SegmentationPayload
+    const origCkptAsset = origRev.assets[0]
+
+    // 2. Create a locally modified revision r4 derived from imported reference r3 via a draft
+    const editDraft = storeB.createDraft({
+      projectId: projB,
+      base: localSegRef,
+      draftId: "draft-edit-check",
+      actorId: ownerB.actorId,
+      idempotencyKey: "b1-create-edit-draft",
+      inputHash: sha256Text("b1-create-edit-draft"),
+    })
+    const editedPayload = buildValidatedSegPayload({
+      grid: origPayload.regularGrid,
+      targetVolume: origPayload.targetVolume,
+      checkpointAsset: origCkptAsset,
+      voxelCount: 7,
+      sliceTag: "local-edit-r4",
+    })
+    const r4Commit = storeB.commitDraftRevision({
+      projectId: projB,
+      draftId: editDraft.draft.draftId,
+      expectedHead: localSegRef,
+      actorId: ownerB.actorId,
+      operationName: "annotation.applyStroke",
+      operationVersion: "1.0.0",
+      idempotencyKey: "b1-edit-r4",
+      inputHash: sha256Text("b1-edit-r4"),
+      stagingOpId: "b1-stage-r4",
+      stagedFiles: [],
+      inheritedAssetBindings: [
+        {
+          role: "mask-checkpoint",
+          assetId: origCkptAsset.assetId,
+          mediaType: origCkptAsset.mediaType,
+        },
+      ],
+      sources: [
+        { ref: origPayload.targetVolume, relation: "targetVolume" },
+        { ref: localSegRef, relation: "parent" },
+      ],
+      spatial: origPayload.regularGrid.spatial,
+      artifactName: "Liver Segmentation",
+      buildRevisionPayloadAndOutput: () => ({
+        payload: editedPayload as unknown as Record<string, unknown>,
+        output: { ok: true },
+        eventPayload: {},
+      }),
+    })
+    const editedRef = {
+      id: r4Commit.revision.id,
+      revision: r4Commit.revision.revision,
+    }
+    expect(editedRef.revision).toBe(localSegRef.revision + 1)
+
+    const draftsBeforeEdited = storeB.listDrafts({ projectId: projB }).length
+
+    // 2a. review.submitAsIs on locally modified r4 MUST fail closed with 409 REVISION_CONFLICT & ZERO new drafts!
+    await expect(
+      registryB.execute({
+        operationId: "review.submitAsIs",
+        principal: ownerB,
+        workspaceId: "ws-b1-b",
+        projectId: projB,
+        idempotencyKey: "b1-asis-edited-r4",
+        input: {
+          candidate: editedRef,
+          draftId: "draft-must-not-exist-r4",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "REVISION_CONFLICT",
+      details: expect.objectContaining({
+        reason: "CANDIDATE_NOT_IMPORTED_REFERENCE",
+        expectedReferenceRevision: localSegRef.revision,
+      }),
+    })
+    expect(storeB.listDrafts({ projectId: projB })).toHaveLength(draftsBeforeEdited)
+    expect(storeB.getDraft("draft-must-not-exist-r4")).toBeNull()
+
+    // 2b. Submitting locally modified r4 via draft.submitReview without historyWorkerAdapter MUST fail closed (WORKER_UNAVAILABLE, never silent isEmptyDiff: true!)
+    const valR4 = await registryB.execute({
+      operationId: "review.validateCandidate",
+      principal: ownerB,
+      workspaceId: "ws-b1-b",
+      projectId: projB,
+      input: { candidate: editedRef },
+    })
+    const valR4Data = (valR4 as { response: { data: { validationId: string } } })
+      .response.data
+    await expect(
+      registryB.execute({
+        operationId: "draft.submitReview",
+        principal: ownerB,
+        workspaceId: "ws-b1-b",
+        projectId: projB,
+        idempotencyKey: "b1-submit-no-worker",
+        input: {
+          draftId: editDraft.draft.draftId,
+          expectedCandidate: editedRef,
+          validationId: valR4Data.validationId,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_UNAVAILABLE",
+    })
+
+    // 3. Submit unmodified imported reference r3 as-is succeeds cleanly, and conflicting reviewId rollback leaves ZERO orphan draft!
+    const validAsIs = await registryB.execute({
+      operationId: "review.submitAsIs",
+      principal: ownerB,
+      workspaceId: "ws-b1-b",
+      projectId: projB,
+      idempotencyKey: "b1-asis-valid-r3",
+      input: {
+        candidate: localSegRef,
+        reviewId: "rev-b1-first",
+        draftId: "draft-b1-first",
+      },
+    })
+    const validAsIsOut = ReviewSubmitAsIsOutputSchema.parse(
+      (validAsIs as { response: { data: unknown } }).response.data,
+    )
+    expect(validAsIsOut.reviewId).toBe("rev-b1-first")
+    expect(validAsIsOut.draft.status).toBe("submitted")
+
+    // Atomic rollback check: duplicate reviewId fails cleanly and MUST NOT leave draft-b1-orphan!
+    await expect(
+      registryB.execute({
+        operationId: "review.submitAsIs",
+        principal: ownerB,
+        workspaceId: "ws-b1-b",
+        projectId: projB,
+        idempotencyKey: "b1-asis-dup-review-id",
+        input: {
+          candidate: localSegRef,
+          reviewId: "rev-b1-first",
+          draftId: "draft-b1-orphan",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "REVISION_CONFLICT",
+    })
+    expect(storeB.getDraft("draft-b1-orphan")).toBeNull()
+
+    // 4. Approve r3 locally -> approvedHead !== null -> review.submitAsIs MUST fail closed with 409 ALREADY_LOCALLY_APPROVED & ZERO new draft!
+    await registryB.execute({
+      operationId: "review.approve",
+      principal: reviewerB,
+      workspaceId: "ws-b1-b",
+      projectId: projB,
+      idempotencyKey: "b1-approve-r3",
+      input: {
+        reviewId: validAsIsOut.reviewId,
+        expectedCandidate: localSegRef,
+        expectedBaseApproved: null,
+        expectedContentHash: validAsIsOut.review.contentHash,
+        validationId: validAsIsOut.validationId,
+        reason: "Local human approval for B1 test",
+      },
+    })
+    expect(storeB.getApprovedHead(localSegRef.id)).toEqual(localSegRef)
+
+    await expect(
+      registryB.execute({
+        operationId: "review.submitAsIs",
+        principal: ownerB,
+        workspaceId: "ws-b1-b",
+        projectId: projB,
+        idempotencyKey: "b1-asis-after-approved",
+        input: {
+          candidate: localSegRef,
+          draftId: "draft-after-approved-must-not-exist",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "REVISION_CONFLICT",
+      details: expect.objectContaining({
+        reason: "ALREADY_LOCALLY_APPROVED",
+      }),
+    })
+    expect(storeB.getDraft("draft-after-approved-must-not-exist")).toBeNull()
+
+    // 5. Native (non-imported) project: locally modified seg@2 (parentRevision: 1) MUST fail closed with CANDIDATE_IS_LOCALLY_MODIFIED!
+    storeB.createProject({ projectId: "proj-native-b1", name: "Native B1" })
+    const nativeGrid = makeSampleGrid("frame-native-b1")
+    const nativeVolBytes = new Uint8Array(4 * 4 * 2 * 2)
+    nativeVolBytes.fill(3)
+    const nativeVol = storeB.putVolume({
+      projectId: "proj-native-b1",
+      artifactId: "vol-native",
+      name: "Native CT",
+      actorId: ownerB.actorId,
+      idempotencyKey: "b1-native-vol-1",
+      grid: nativeGrid,
+      bytes: nativeVolBytes,
+    })
+    const nativeVolRef = { id: nativeVol.revision.id, revision: nativeVol.revision.revision }
+    const nativeSeg1Pre = storeB.putArtifact({
+      projectId: "proj-native-b1",
+      artifactId: "seg-native",
+      kind: "segmentation",
+      name: "Native Seg",
+      actorId: ownerB.actorId,
+      idempotencyKey: "b1-native-seg-1",
+      operationName: "nifti.importMask",
+      bytes: Buffer.from("ZSTD-NATIVE-SEG-1", "utf8"),
+      mediaType: "application/zstd",
+      assetRole: "mask-checkpoint",
+      spatial: nativeGrid.spatial,
+      sources: [nativeVolRef],
+      payload: { placeholder: true },
+    })
+    const nativeSeg2Payload = buildValidatedSegPayload({
+      grid: nativeGrid,
+      targetVolume: nativeVolRef,
+      checkpointAsset: nativeSeg1Pre.revision.assets[0],
+      voxelCount: 5,
+      sliceTag: "native-seg-2",
+    })
+    storeB.putArtifact({
+      projectId: "proj-native-b1",
+      artifactId: "seg-native",
+      kind: "segmentation",
+      name: "Native Seg",
+      actorId: ownerB.actorId,
+      idempotencyKey: "b1-native-seg-2",
+      operationName: "annotation.applyStroke",
+      bytes: Buffer.from("ZSTD-NATIVE-SEG-1", "utf8"),
+      mediaType: "application/zstd",
+      assetRole: "mask-checkpoint",
+      parentRevision: 1,
+      spatial: nativeGrid.spatial,
+      sources: [nativeVolRef],
+      payload: nativeSeg2Payload as unknown as Record<string, unknown>,
+    })
+    await expect(
+      registryB.execute({
+        operationId: "review.submitAsIs",
+        principal: ownerB,
+        workspaceId: "ws-b1-b",
+        projectId: "proj-native-b1",
+        idempotencyKey: "b1-native-edited-r2",
+        input: {
+          candidate: { id: "seg-native", revision: 2 },
+          draftId: "draft-native-must-not-exist",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "REVISION_CONFLICT",
+      details: expect.objectContaining({
+        reason: "CANDIDATE_IS_LOCALLY_MODIFIED",
+      }),
+    })
+    expect(storeB.getDraft("draft-native-must-not-exist")).toBeNull()
+  })
 })

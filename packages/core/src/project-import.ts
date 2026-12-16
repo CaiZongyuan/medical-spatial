@@ -32,6 +32,7 @@ import {
   type ProjectInspectImportProvenanceOutput,
   ProjectInspectImportProvenanceOutputSchema,
   type ProjectPackageManifest,
+  ProjectPackageManifestSchema,
   type ProjectPackageRevisionEntry,
   type ResearchRunInputRevision,
   ResearchRunInputRevisionSchema,
@@ -276,7 +277,7 @@ export async function stageProjectBundleFromStream(
 
 // --- Authorization Helper (D03 Step 1, Strictly Before Step 2 Idempotency!) ---
 
-function assertProjectImportPrincipalAuthorized(params: {
+export function assertProjectImportPrincipalAuthorized(params: {
   readonly principal: AuthPrincipal
   readonly workspaceId: string
   readonly rawInput: unknown
@@ -620,7 +621,7 @@ async function extractAndVerifyBundleInStaging(params: {
       throwForBundleVerificationFailure(report.issues)
     }
 
-    const manifest = rawManifest as ProjectPackageManifest
+    const manifest = ProjectPackageManifestSchema.parse(rawManifest)
     return {
       manifest,
       archiveSha256: scan.archiveSha256,

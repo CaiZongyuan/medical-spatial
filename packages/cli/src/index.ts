@@ -1240,6 +1240,7 @@ export async function runMedicalCli(
         "requested-by": { type: "string" },
         "code-sha256": { type: "string" },
         "lockfile-sha256": { type: "string" },
+        "project-name": { type: "string" },
         "duplicate-strategy": { type: "string" },
         "max-import-bytes": { type: "string" },
         "max-import-entries": { type: "string" },
@@ -1742,13 +1743,15 @@ export async function runMedicalCli(
           values["idempotency-key"]?.trim() ||
           `cli-proj-import-${randomUUID().replaceAll("-", "").slice(0, 16)}`
 
+        const projectNameOverride =
+          values["project-name"]?.trim() || values.name?.trim()
         const imported = await client.importProject({
           workspaceId: wsId,
           bundleBytes,
           ...(values["project-id"]?.trim()
             ? { projectId: values["project-id"].trim() }
             : {}),
-          ...(values.name?.trim() ? { projectName: values.name.trim() } : {}),
+          ...(projectNameOverride ? { projectName: projectNameOverride } : {}),
           ...(duplicateStrategy ? { duplicateStrategy } : {}),
           ...(maxImportBytes !== undefined ? { maxImportBytes } : {}),
           ...(maxImportEntries !== undefined ? { maxImportEntries } : {}),

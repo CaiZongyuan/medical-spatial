@@ -2371,6 +2371,76 @@ export function registerBuiltinReviewOperations(
       }
 
       const projectId = ctx.projectId
+      const loadedCandidate = loadPinnedSegmentationForProject(
+        ctx.store,
+        projectId,
+        input.candidate,
+      )
+
+      // B1 Guard 1: Fail closed BEFORE creating any draft if segmentation is already locally approved
+      const currentApprovedHead = ctx.store.getApprovedHead(input.candidate.id)
+      if (currentApprovedHead !== null) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Segmentation "${input.candidate.id}" already has a local approved head (${currentApprovedHead.id}@${currentApprovedHead.revision}) and cannot be submitted as-is.`,
+          {
+            details: {
+              reason: "ALREADY_LOCALLY_APPROVED",
+              candidate: input.candidate,
+              currentApprovedHead,
+            },
+            suggestions: [
+              "Open a draft via draft.create and submit via draft.submitReview to propose changes against the current local approved head.",
+            ],
+          },
+        )
+      }
+
+      // B1 Guard 2: Fail closed BEFORE creating any draft if candidate is locally modified/derived
+      // rather than an unmodified imported reference (or unmodified root reference revision).
+      const importProv = ctx.store.getProjectImportProvenance(projectId)
+      const sourceRefEntry =
+        importProv?.sourceReferenceRevisions.find(
+          (r) => r.localArtifactId === input.candidate.id,
+        ) ?? null
+      if (sourceRefEntry !== null) {
+        if (sourceRefEntry.localRevision !== input.candidate.revision) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Candidate ${input.candidate.id}@${input.candidate.revision} does not match the unmodified imported reference revision (${sourceRefEntry.localArtifactId}@${sourceRefEntry.localRevision}) and cannot be submitted as-is.`,
+            {
+              details: {
+                reason: "CANDIDATE_NOT_IMPORTED_REFERENCE",
+                candidate: input.candidate,
+                expectedReferenceRevision: sourceRefEntry.localRevision,
+              },
+              suggestions: [
+                "Use draft.submitReview to submit locally edited or non-reference revisions with a full diff against the baseline.",
+              ],
+            },
+          )
+        }
+      } else if (
+        loadedCandidate.revision.parentRevision !== null ||
+        loadedCandidate.revision.restoredFrom !== null
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Candidate ${input.candidate.id}@${input.candidate.revision} is a locally modified or restored revision and cannot be submitted as-is.`,
+          {
+            details: {
+              reason: "CANDIDATE_IS_LOCALLY_MODIFIED",
+              candidate: input.candidate,
+              parentRevision: loadedCandidate.revision.parentRevision,
+              restoredFrom: loadedCandidate.revision.restoredFrom,
+            },
+            suggestions: [
+              "Use draft.submitReview to submit locally edited or restored revisions with a full diff against the baseline.",
+            ],
+          },
+        )
+      }
+
       const { report, segPayload, contentHash, voxelVolumeMm3 } =
         await runAndPersistCandidateValidation({
           store: ctx.store,
@@ -2401,18 +2471,7 @@ export function registerBuiltinReviewOperations(
         )
       }
 
-      const createdDraft = ctx.store.createDraft({
-        projectId,
-        base: input.candidate,
-        draftId: input.draftId,
-        actorId: ctx.principal.actorId,
-        idempotencyKey: `asis-draft-${ctx.idempotencyKey}`,
-        inputHash: ctx.inputHash,
-        operationVersion: "1.0.0",
-      })
-
-      const draft = createdDraft.draft
-      const comparisonBaseline: ArtifactRef = draft.baseApproved ?? draft.base
+      const comparisonBaseline: ArtifactRef = input.candidate
       let perSegmentDiffs: ReviewSegmentDiffEntry[]
       let summary: ReviewDiffSummary
 
@@ -2429,63 +2488,62 @@ export function registerBuiltinReviewOperations(
         perSegmentDiffs = empty.perSegmentDiffs
         summary = empty.summary
       } else {
+        if (!options?.historyWorkerAdapter) {
+          throw new CoreStoreError(
+            "WORKER_UNAVAILABLE",
+            "Spatial worker history adapter is not configured to compute review baseline diff.",
+            { retryable: true },
+          )
+        }
         const baselineLoaded = loadPinnedSegmentationForProject(
           ctx.store,
           projectId,
           comparisonBaseline,
         )
-        if (!options?.historyWorkerAdapter) {
-          const empty = buildEmptySegmentDiffs(
-            segPayload.segments,
-            voxelVolumeMm3 > 0
-              ? voxelVolumeMm3
-              : Math.abs(computeAffineDeterminant(segPayload.regularGrid.voxelToWorld)),
+        const fromWorkerSegs = baselineLoaded.segPayload.segments.map((seg) =>
+          buildReviewWorkerSegmentInput(ctx.store, seg),
+        )
+        const toWorkerSegs = segPayload.segments.map((seg) =>
+          buildReviewWorkerSegmentInput(ctx.store, seg),
+        )
+        const workerRes =
+          await options.historyWorkerAdapter.executeHistoryDiff(
+            {
+              regularGrid: segPayload.regularGrid,
+              fromSegments: fromWorkerSegs,
+              toSegments: toWorkerSegs,
+              emitPatches: false,
+              verifyMasks: false,
+              allowedInputRoot: ctx.store.paths.assetsRootDir,
+            },
+            { signal: ctx.signal },
           )
-          perSegmentDiffs = empty.perSegmentDiffs
-          summary = empty.summary
-        } else {
-          const fromWorkerSegs = baselineLoaded.segPayload.segments.map((seg) =>
-            buildReviewWorkerSegmentInput(ctx.store, seg),
+        if (!workerRes.ok) {
+          throw new CoreStoreError(
+            workerRes.error.code,
+            workerRes.error.message,
+            {
+              retryable: workerRes.error.retryable,
+              details: workerRes.error.details,
+              suggestions: workerRes.error.suggestions,
+            },
           )
-          const toWorkerSegs = segPayload.segments.map((seg) =>
-            buildReviewWorkerSegmentInput(ctx.store, seg),
-          )
-          const workerRes =
-            await options.historyWorkerAdapter.executeHistoryDiff(
-              {
-                regularGrid: segPayload.regularGrid,
-                fromSegments: fromWorkerSegs,
-                toSegments: toWorkerSegs,
-                emitPatches: false,
-                verifyMasks: false,
-                allowedInputRoot: ctx.store.paths.assetsRootDir,
-              },
-              { signal: ctx.signal },
-            )
-          if (!workerRes.ok) {
-            throw new CoreStoreError(
-              workerRes.error.code,
-              workerRes.error.message,
-              {
-                retryable: workerRes.error.retryable,
-                details: workerRes.error.details,
-                suggestions: workerRes.error.suggestions,
-              },
-            )
-          }
-          perSegmentDiffs = workerRes.result.segments.map((entry) =>
-            ReviewSegmentDiffEntrySchema.parse({
-              ...entry,
-              perSliceDiffs: entry.perSliceDiffs ?? [],
-            }),
-          )
-          summary = summarizeSegmentDiffs(perSegmentDiffs)
         }
+        perSegmentDiffs = workerRes.result.segments.map((entry) =>
+          ReviewSegmentDiffEntrySchema.parse({
+            ...entry,
+            perSliceDiffs: entry.perSliceDiffs ?? [],
+          }),
+        )
+        summary = summarizeSegmentDiffs(perSegmentDiffs)
       }
 
+      // Single-transaction atomic draft creation + review submission (zero orphan open drafts on failure!)
+      const draftId =
+        input.draftId ?? `draft-${randomUUID().replaceAll("-", "").slice(0, 14)}`
       const submitted = ctx.store.submitReviewRequest({
         projectId,
-        draftId: draft.draftId,
+        draftId,
         expectedCandidate: input.candidate,
         validationId: report.validationId,
         contentHash,
@@ -2498,6 +2556,7 @@ export function registerBuiltinReviewOperations(
         idempotencyKey: `asis-submit-${ctx.idempotencyKey}`,
         inputHash: ctx.inputHash,
         operationVersion: "1.0.0",
+        createAsIsDraft: { base: input.candidate },
       })
 
       const submitOut = DraftSubmitReviewOutputSchema.parse(submitted.output)
