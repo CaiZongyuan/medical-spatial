@@ -72,6 +72,9 @@ const FORBIDDEN_MINIMAL_HOST_PATTERNS = Object.freeze([
   /^@earendil-works\//,
   /^hono$/,
   /^@hono\//,
+  /^openai$/,
+  /^@anthropic-ai\//,
+  /^@google\/genai$/,
 ])
 
 function cleanEnv(extra = {}) {
@@ -1520,10 +1523,15 @@ async function main() {
   // Auto-detect cached TCIA CRLM-CT-1005 directory if present (or explicit --case-dir)
   let crlmCaseDir = argVal("--case-dir")
   if (!crlmCaseDir) {
-    const candidate = resolve(REPO_ROOT, "..", "..", ".scratch", "data", "tcia-crlm")
-    if (existsSync(join(candidate, "ct")) && existsSync(join(candidate, "seg"))) {
-      crlmCaseDir = candidate
-    }
+    const candidates = [
+      join(REPO_ROOT, ".scratch", "data", "tcia-crlm"),
+      resolve(REPO_ROOT, "..", "..", ".scratch", "data", "tcia-crlm"),
+    ]
+    crlmCaseDir =
+      candidates.find(
+        (candidate) =>
+          existsSync(join(candidate, "ct")) && existsSync(join(candidate, "seg")),
+      ) ?? null
   } else {
     crlmCaseDir = resolve(crlmCaseDir)
   }
@@ -1740,9 +1748,7 @@ async function main() {
 
     // Check if playwright-core is installed in repo devDeps to also open clean-built minimal host in Chromium!
     const pwEntry = join(REPO_ROOT, "node_modules", "playwright-core", "index.mjs")
-    const pwModuleUrl = existsSync(pwEntry)
-      ? new URL(`file:///${pwEntry.replaceAll("\\", "/")}`).href
-      : null
+    const pwModuleUrl = existsSync(pwEntry) ? pathToFileURL(pwEntry).href : null
 
     const cfgPath = join(tmpRoot, "harness-config.json")
     writeFileSync(

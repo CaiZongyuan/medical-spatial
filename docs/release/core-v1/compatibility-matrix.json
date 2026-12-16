@@ -162,16 +162,16 @@
   },
   "lockfiles": {
     "engine/spatial/uv.lock": {
-      "byteLength": 43100,
-      "sha256": "63c995ca2617e928d1492d45c0bc88591d3cf61f9f68c1a7fd13a056f8685e02"
+      "byteLength": 42776,
+      "sha256": "ca5c85a4f60ba31074fdd6171214e3f0074f8172da0f53fae2e5ffde9401b054"
     },
     "packages/sdk-python/uv.lock": {
-      "byteLength": 31174,
-      "sha256": "2c2383f6269838cc52e558417d718c9766becc1dbc22342a4c8ed944d4f90d49"
+      "byteLength": 30932,
+      "sha256": "7594c0b9fc42dd98bc650fda5ccef61e0e1a03c73a366d0d7e99450d28247e28"
     },
     "pnpm-lock.yaml": {
-      "byteLength": 168563,
-      "sha256": "68a5b4cd882061d2345750f44f3fb9d7685c1c29681a8dda86db75c98fb52078"
+      "byteLength": 163566,
+      "sha256": "605397a3740f8dedd8f6c7b5e97f85523c4db23dcc61e9ae6afd681d1254a070"
     }
   },
   "releaseArtifacts": [
@@ -228,8 +228,8 @@
       "packageName": "@medical-spatial/imaging",
       "relativePath": "npm/medical-spatial-imaging-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 169858,
-      "sha256": "96629f83a933579f9f3f9f7a39ac6fe00a1d5a4b5f843acc2e90ca82b46c8649"
+      "byteLength": 169856,
+      "sha256": "b1114d64417d264d7015cca9c0fd2b3b7f0a133b78c090cc356342e3b21bc1e2"
     },
     {
       "kind": "npm-tarball",
@@ -245,7 +245,7 @@
       "relativePath": "npm/medical-spatial-server-0.1.0.tgz",
       "mediaType": "application/gzip",
       "byteLength": 95304,
-      "sha256": "88f6f5e480ba08895ea07d4b64eba2ee16c2ec5b0a7ae0fc40c621e20c406042"
+      "sha256": "9cf67eb3855e5a83f7db2c2ff679542f0032181df0f855cd7cb26e5fd7d78c3d"
     },
     {
       "kind": "npm-tarball",

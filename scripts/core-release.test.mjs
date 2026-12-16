@@ -13,6 +13,7 @@ import {
   buildCompatibilityMatrix,
   buildCoreSbom,
   buildLicenseInventory,
+  digestCanonicalTextFile,
   findLocalPathOrSecretLeaks,
   validateSbomDocument,
 } from "./core-release-lib.mjs"
@@ -156,6 +157,27 @@ test("API and permissions guide covers all standard D03 permissions with zero pa
       true,
       `api-and-permissions.md must document permission "${perm}"`,
     )
+  }
+})
+
+test("canonical text digest normalizes CRLF and LF identically across Windows and POSIX", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ms61-crlf-unit-"))
+  try {
+    const lfPath = join(tmp, "lock-lf.yaml")
+    const crlfPath = join(tmp, "lock-crlf.yaml")
+    const sample = "lockfileVersion: '9.0'\nimporters:\n  packages/contracts:\n    dependencies:\n      zod: 4.6.7\n"
+    writeFileSync(lfPath, sample, "utf8")
+    writeFileSync(crlfPath, sample.replace(/\n/g, "\r\n"), "utf8")
+    const dLf = digestCanonicalTextFile(lfPath)
+    const dCrlf = digestCanonicalTextFile(crlfPath)
+    assert.deepEqual(dCrlf, dLf)
+    assert.equal(dCrlf.byteLength, Buffer.byteLength(sample, "utf8"))
+  } finally {
+    try {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    } catch {
+      // ignore transient Windows cleanup delay
+    }
   }
 })
 

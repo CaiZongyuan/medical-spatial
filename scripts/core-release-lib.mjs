@@ -234,6 +234,20 @@ export function sha256File(filePath) {
   }
 }
 
+/**
+ * Computes canonical LF-normalized UTF-8 byte length and SHA-256 for tracked text files
+ * (such as lockfiles and notices) so digests match identically across Windows CRLF and
+ * POSIX LF Git checkouts. Binary archives (.tgz, .whl, .tar.gz) must use `sha256File`.
+ */
+export function digestCanonicalTextFile(filePath) {
+  const canonicalText = readFileSync(filePath, "utf8").replace(/\r\n/g, "\n")
+  const buf = Buffer.from(canonicalText, "utf8")
+  return {
+    byteLength: buf.byteLength,
+    sha256: sha256Buffer(buf),
+  }
+}
+
 export function deterministicUuidFromString(input) {
   const hex = createHash("sha256").update(input, "utf8").digest("hex").slice(0, 32)
   const chars = hex.split("")
@@ -590,7 +604,7 @@ export function parsePnpmLockCoreProductionDeps(repoRoot) {
   const browserGraph = walkImporters(browserImporters)
 
   return {
-    lockfileDigest: sha256File(lockPath),
+    lockfileDigest: digestCanonicalTextFile(lockPath),
     serverGraph,
     browserGraph,
   }
@@ -662,7 +676,7 @@ export function parseUvLockProductionDeps(repoRoot, relProjectDir, rootPkgName) 
 
     // Parse optional-dependencies (e.g. [package.optional-dependencies]\nnumpy = [...])
     const optionalDeps = {}
-    const optSection = /^\[package\.optional-dependencies\]\s*([\s\S]*?)(?=^\[|\Z)/m.exec(block)
+    const optSection = /^\[package\.optional-dependencies\]\s*([\s\S]*?)(?=^\[|$(?![\r\n]))/m.exec(block)
     if (optSection) {
       const extraRe = /^([A-Za-z0-9_-]+)\s*=\s*\[([\s\S]*?)^\]/gm
       let em
@@ -734,7 +748,7 @@ export function parseUvLockProductionDeps(repoRoot, relProjectDir, rootPkgName) 
   }
 
   return {
-    lockfileDigest: sha256File(lockPath),
+    lockfileDigest: digestCanonicalTextFile(lockPath),
     root,
     basePackages,
     extras,
@@ -1142,7 +1156,9 @@ export function buildLicenseInventory({ sbom, repoRoot }) {
     "default-case-crlm-ct-1005",
     "LICENSE-NOTICE.md",
   )
-  const caseNoticeDigest = existsSync(caseNoticePath) ? sha256File(caseNoticePath) : null
+  const caseNoticeDigest = existsSync(caseNoticePath)
+    ? digestCanonicalTextFile(caseNoticePath)
+    : null
 
   const sortedSummary = Object.fromEntries(
     Object.entries(byLicense).sort((a, b) => a[0].localeCompare(b[0])),
