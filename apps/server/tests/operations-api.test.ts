@@ -330,7 +330,10 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
       "spatial.volume",
       "study.import",
       "viewer.snapshot",
+      "workspace.backup",
       "workspace.inspect",
+      "workspace.inspectBackup",
+      "workspace.restore",
     ])
     expect(hasLeakedPathInJson(cliListBody)).toBe(false)
 

@@ -13,6 +13,7 @@ import {
   type ServiceDiscoveryRecord,
   type ServiceMode,
   type ServiceRecoverySummary,
+  resolveAuthorizedProjectIds,
 } from "@medical-spatial/contracts"
 import {
   CoreStoreError,
@@ -306,6 +307,16 @@ export class WorkspaceRegistry {
     return [...this.workspacesById.keys()].sort()
   }
 
+  listActiveWorkspaceScope(): {
+    readonly workspaceIds: ReadonlySet<string>
+    readonly canonicalDirs: ReadonlySet<string>
+  } {
+    return {
+      workspaceIds: new Set(this.workspacesById.keys()),
+      canonicalDirs: new Set(this.workspaceIdByCanonicalKey.keys()),
+    }
+  }
+
   getMountedWorkspace(workspaceId: string): MountedWorkspace {
     this.assertOpen()
     const mounted = this.workspacesById.get(workspaceId)
@@ -336,6 +347,69 @@ export class WorkspaceRegistry {
 
     const mounted = this.getMountedWorkspace(workspaceId)
     const exportScope = mounted.store.getExportAssetScope(assetId)
+    if (exportScope?.isWorkspaceBackup) {
+      if (
+        typeof principal.commentGrantId === "string" &&
+        principal.commentGrantId.trim().length > 0
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Comment-grant-scoped principal "${principal.actorId}" is not authorized to download workspace backup asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "COMMENT_GRANT_WORKSPACE_BACKUP_FORBIDDEN",
+            },
+          },
+        )
+      }
+      if (Array.isArray(principal.allowedSegments)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Segment-restricted principal "${principal.actorId}" is not authorized to download workspace backup asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "SEGMENT_RESTRICTED_PRINCIPAL_FORBIDDEN",
+            },
+          },
+        )
+      }
+      if (!hasPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" lacks required permission "${SERVICE_PERMISSIONS.WORKSPACE_ADMIN}" to download workspace backup asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              requiredPermission: SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
+            },
+          },
+        )
+      }
+      if (resolveAuthorizedProjectIds(principal, workspaceId) !== "all") {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" requires full-workspace scope to download workspace backup asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "FULL_WORKSPACE_SCOPE_REQUIRED",
+            },
+          },
+        )
+      }
+      return mounted
+    }
+
     if (exportScope && !hasPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_EXPORT)) {
       throw new AuthError(
         403,

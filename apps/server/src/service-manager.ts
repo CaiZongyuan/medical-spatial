@@ -20,6 +20,8 @@ import {
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  type WorkspaceBackupFaultHooks,
+  type WorkspaceRestoreFaultHooks,
   acquireOrDiscoverWorkspaceLock,
   formatLoopbackBaseUrl,
 } from "@medical-spatial/core"
@@ -51,12 +53,15 @@ export interface EnsureWorkspaceServiceOptions {
   resourceBudget?: Partial<CoreResourceBudget>
   researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
+  allowedRestoreRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
+  getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
+  getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -113,12 +118,15 @@ export interface StartMultiWorkspaceServiceOptions {
   resourceBudget?: Partial<CoreResourceBudget>
   researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
+  allowedRestoreRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
+  getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
+  getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -308,12 +316,15 @@ export async function ensureWorkspaceService(
     resourceBudget: options.resourceBudget,
     researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
+    allowedRestoreRoots: options.allowedRestoreRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
+    getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
+    getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
@@ -440,12 +451,15 @@ export async function startMultiWorkspaceService(
     resourceBudget: options.resourceBudget,
     researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
+    allowedRestoreRoots: options.allowedRestoreRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
+    getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
+    getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,

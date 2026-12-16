@@ -52,16 +52,21 @@ import {
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  type WorkspaceBackupFaultHooks,
+  type WorkspaceRestoreFaultHooks,
   assertProjectImportPrincipalAuthorized,
   assertRevisionSegmentsAuthorizedForPrincipal,
   assertRunAuthorizedForPrincipal,
   assertRunEventAuthorizedForPrincipal,
+  assertWorkspaceRestoreAdminAuthorized,
   createUploadSession,
   readUploadSessionRecord,
   registerDefaultCoreOperations,
   resolveEffectivePrincipalForGrant,
+  restoreWorkspaceFromBackup,
   stageProjectBundleFromStream,
   stageUploadFileFromStream,
+  stageWorkspaceBackupFromStream,
 } from "@medical-spatial/core"
 import {
   SpatialValidationError,
@@ -107,12 +112,15 @@ export interface ServerAppOptions {
   operationRegistry?: OperationRegistry
   viewSessionRegistry?: LiveViewSessionRegistry
   allowedImportRoots?: readonly string[]
+  allowedRestoreRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
+  getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
+  getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -169,6 +177,8 @@ function httpStatusForCoreError(
     case "STALE_OBSERVATION":
     case "VERIFICATION_EVIDENCE_STALE":
     case "DUPLICATE_IMPORT_SOURCE":
+    case "TARGET_WORKSPACE_NOT_EMPTY":
+    case "SOURCE_WORKSPACE_NOT_QUIESCED":
     case "IDEMPOTENCY_CONFLICT":
     case "SERVICE_LOCK_CONFLICT":
     case "SERVICE_PROTOCOL_INCOMPATIBLE":
@@ -558,11 +568,16 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       {
         workerAdapter: workerManager,
         allowedImportRoots: options.allowedImportRoots,
+        allowedRestoreRoots: options.allowedRestoreRoots,
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
         getProjectExportFaultHooks: options.getProjectExportFaultHooks,
         getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
         getProjectImportFaultHooks: options.getProjectImportFaultHooks,
+        getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
+        getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
+        getActiveWorkspaceScope: () =>
+          workspaceRegistry.listActiveWorkspaceScope(),
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
@@ -677,6 +692,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "X-MS-Project-Id",
         "X-MS-Project-Name",
         "X-MS-Duplicate-Strategy",
+        "X-MS-Target-Workspace-Dir",
+        "X-MS-Source-Workspace-Dir",
+        "X-MS-Source-Quiesced",
       ],
       exposeHeaders: [
         "X-MS-Cache",
@@ -745,14 +763,46 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
   app.get("/v1/operations", (c) => {
     try {
-      authenticate(c, authManager)
+      const principal = authenticate(c, authManager)
+      const explicitWs = c.req.query("workspaceId")?.trim() || undefined
+      if (
+        explicitWs !== undefined &&
+        !isWorkspaceAllowed(principal, explicitWs)
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for workspace "${explicitWs}".`,
+          {
+            details: {
+              workspaceId: explicitWs,
+              operationId: "operations.list",
+            },
+          },
+        )
+      }
+      const authorizedRaw = c.req.query("authorized")?.trim().toLowerCase()
+      const authorizedOnly = authorizedRaw === "true" || authorizedRaw === "1"
+      let operations = operationRegistry.listDescriptors()
+      if (authorizedOnly) {
+        const inferredWs =
+          explicitWs ??
+          (principal.allowedWorkspaces.length === 1 &&
+          principal.allowedWorkspaces[0] !== "*"
+            ? principal.allowedWorkspaces[0]
+            : undefined)
+        const allowedIds = new Set(
+          operationRegistry.listAuthorizedOperationIds(principal, inferredWs),
+        )
+        operations = operations.filter((op) => allowedIds.has(op.id))
+      }
       return c.json(
         {
           ok: true,
           operationId: "operations.list",
           data: {
             schemaVersion: SCHEMA_VERSION,
-            operations: operationRegistry.listDescriptors(),
+            ...(authorizedOnly ? { authorizedOnly: true } : {}),
+            operations,
           },
         },
         200,
@@ -3189,6 +3239,308 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       )
     } catch (err) {
       return respondError(c, err, "workspace.inspect")
+    }
+  })
+
+  // --- Full Workspace Consistent Backup & Empty-Target Restore Routes (MS-56 / BACKUP-01) ---
+
+  app.post("/v1/workspaces/:workspaceId/backup", async (c) => {
+    const workspaceId = c.req.param("workspaceId")
+    try {
+      const principal = authenticate(c, authManager)
+      let body: Record<string, unknown> = {}
+      try {
+        const rawText = await c.req.text()
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as unknown
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          } else {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "Request body for POST /v1/workspaces/:workspaceId/backup must be a JSON object.",
+            )
+          }
+        }
+      } catch (err) {
+        if (err instanceof CoreStoreError) throw err
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Invalid JSON request body for POST /v1/workspaces/:workspaceId/backup.",
+        )
+      }
+
+      const idempotencyKey =
+        (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) ||
+        c.req.header("idempotency-key")?.trim() ||
+        c.req.query("idempotencyKey")?.trim() ||
+        undefined
+      const nestedInput =
+        body.input && typeof body.input === "object" && !Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>)
+          : body
+      const {
+        workspaceId: _ws,
+        idempotencyKey: _idem,
+        input: _inp,
+        ...backupFields
+      } = nestedInput
+
+      const execution = await operationRegistry.execute({
+        operationId: "workspace.backup",
+        principal,
+        workspaceId,
+        idempotencyKey,
+        input: backupFields,
+      })
+      const statusCode =
+        execution.kind === "sync" && execution.response.replayed ? 200 : 201
+      return c.json(execution.response, statusCode)
+    } catch (err) {
+      return respondError(c, err, "workspace.backup")
+    }
+  })
+
+  app.get("/v1/workspaces/:workspaceId/backups/:backupId", async (c) => {
+    const workspaceId = c.req.param("workspaceId")
+    const backupId = c.req.param("backupId")
+    try {
+      const principal = authenticate(c, authManager)
+      const execution = await operationRegistry.execute({
+        operationId: "workspace.inspectBackup",
+        principal,
+        workspaceId,
+        input: { backupId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "workspace.inspectBackup")
+    }
+  })
+
+  app.post("/v1/workspaces/restore", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const contentType = (c.req.header("content-type") ?? "").toLowerCase()
+
+      if (contentType.includes("application/json")) {
+        let body: Record<string, unknown> = {}
+        try {
+          const parsed = (await c.req.json()) as unknown
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          } else {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "JSON request body for POST /v1/workspaces/restore must be an object.",
+            )
+          }
+        } catch (err) {
+          if (err instanceof CoreStoreError) throw err
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Invalid JSON request body for POST /v1/workspaces/restore.",
+          )
+        }
+
+        const workspaceId =
+          (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+          c.req.header("x-ms-workspace-id")?.trim() ||
+          undefined
+        const targetWorkspaceDir =
+          typeof body.targetWorkspaceDir === "string"
+            ? body.targetWorkspaceDir.trim()
+            : ""
+        const sourceWorkspaceDir =
+          typeof body.sourceWorkspaceDir === "string" &&
+          body.sourceWorkspaceDir.trim()
+            ? body.sourceWorkspaceDir.trim()
+            : undefined
+
+        // D03 Step 1: Enforce admin restore permission, workspace scope, and allowed roots
+        // strictly BEFORE checking target emptiness, reading source locks, or staging!
+        assertWorkspaceRestoreAdminAuthorized({
+          principal,
+          workspaceId,
+          requireWorkspaceScope: true,
+          rawInput: body,
+          allowedImportRoots: options.allowedImportRoots ?? [],
+          allowedRestoreRoots: options.allowedRestoreRoots ?? [],
+          targetWorkspaceDir,
+          sourceWorkspaceDir,
+        })
+
+        const backupPath =
+          typeof body.backupPath === "string"
+            ? body.backupPath.trim()
+            : body.source &&
+                typeof body.source === "object" &&
+                (body.source as { kind?: unknown }).kind === "backupPath" &&
+                typeof (body.source as { backupPath?: unknown }).backupPath ===
+                  "string"
+              ? (body.source as { backupPath: string }).backupPath.trim()
+              : ""
+        if (!backupPath || !targetWorkspaceDir) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Both backupPath and targetWorkspaceDir are required for JSON POST /v1/workspaces/restore.",
+          )
+        }
+
+        const sourceQuiesced =
+          typeof body.sourceQuiesced === "boolean"
+            ? body.sourceQuiesced
+            : undefined
+        const maxRestoreBytes =
+          typeof body.maxRestoreBytes === "number"
+            ? body.maxRestoreBytes
+            : undefined
+        const maxRestoreEntries =
+          typeof body.maxRestoreEntries === "number"
+            ? body.maxRestoreEntries
+            : undefined
+
+        const activeScope = workspaceRegistry.listActiveWorkspaceScope()
+        const restored = await restoreWorkspaceFromBackup({
+          principal,
+          expectedWorkspaceId: workspaceId,
+          requireWorkspaceScope: true,
+          allowedRestoreRoots: options.allowedRestoreRoots ?? [],
+          backupPath,
+          targetWorkspaceDir,
+          sourceWorkspaceDir,
+          sourceQuiesced,
+          activeMountedWorkspaceIds: activeScope.workspaceIds,
+          activeMountedCanonicalDirs: activeScope.canonicalDirs,
+          maxRestoreBytes,
+          maxRestoreEntries,
+          faults: options.getWorkspaceRestoreFaultHooks?.(),
+        })
+        return c.json(
+          {
+            ok: true,
+            operationId: "workspace.restore",
+            operationVersion: "1.0.0",
+            data: restored,
+          },
+          201,
+        )
+      }
+
+      // Raw binary .msbackup.tar streaming upload path
+      const workspaceId =
+        c.req.query("workspaceId")?.trim() ||
+        c.req.header("x-ms-workspace-id")?.trim() ||
+        undefined
+      const targetWorkspaceDir =
+        c.req.query("targetWorkspaceDir")?.trim() ||
+        c.req.header("x-ms-target-workspace-dir")?.trim() ||
+        ""
+      const sourceWorkspaceDir =
+        c.req.query("sourceWorkspaceDir")?.trim() ||
+        c.req.header("x-ms-source-workspace-dir")?.trim() ||
+        undefined
+
+      // D03 Step 1: Enforce admin restore authorization, workspace scope, and allowed restore roots
+      // strictly BEFORE validating limits, reading body bytes, or touching disk!
+      assertWorkspaceRestoreAdminAuthorized({
+        principal,
+        workspaceId,
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: options.allowedRestoreRoots ?? [],
+        targetWorkspaceDir,
+        sourceWorkspaceDir,
+      })
+
+      if (!targetWorkspaceDir) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "targetWorkspaceDir is required in query or X-MS-Target-Workspace-Dir header for POST /v1/workspaces/restore.",
+          { details: { field: "targetWorkspaceDir" } },
+        )
+      }
+      const rawQuiesced =
+        c.req.query("sourceQuiesced")?.trim() ||
+        c.req.header("x-ms-source-quiesced")?.trim() ||
+        undefined
+      let sourceQuiesced: boolean | undefined
+      if (rawQuiesced !== undefined && rawQuiesced !== "") {
+        if (rawQuiesced === "true") sourceQuiesced = true
+        else if (rawQuiesced === "false") sourceQuiesced = false
+        else {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            'sourceQuiesced must be "true" or "false".',
+            { details: { field: "sourceQuiesced" } },
+          )
+        }
+      }
+
+      const maxRestoreBytesRaw = c.req.query("maxRestoreBytes")?.trim()
+      let maxRestoreBytes: number | undefined
+      if (maxRestoreBytesRaw !== undefined && maxRestoreBytesRaw !== "") {
+        const parsed = Number(maxRestoreBytesRaw)
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "maxRestoreBytes must be a positive integer.",
+            { details: { field: "maxRestoreBytes" } },
+          )
+        }
+        maxRestoreBytes = parsed
+      }
+
+      const maxRestoreEntriesRaw = c.req.query("maxRestoreEntries")?.trim()
+      let maxRestoreEntries: number | undefined
+      if (maxRestoreEntriesRaw !== undefined && maxRestoreEntriesRaw !== "") {
+        const parsed = Number(maxRestoreEntriesRaw)
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "maxRestoreEntries must be a positive integer.",
+            { details: { field: "maxRestoreEntries" } },
+          )
+        }
+        maxRestoreEntries = parsed
+      }
+
+      const staged = await stageWorkspaceBackupFromStream({
+        actorId: principal.actorId,
+        stream: c.req.raw.body,
+        maxRestoreBytes,
+      })
+
+      try {
+        const activeScope = workspaceRegistry.listActiveWorkspaceScope()
+        const restored = await restoreWorkspaceFromBackup({
+          principal,
+          expectedWorkspaceId: workspaceId,
+          requireWorkspaceScope: true,
+          allowedRestoreRoots: options.allowedRestoreRoots ?? [],
+          backupPath: staged.backupFilePath,
+          targetWorkspaceDir,
+          sourceWorkspaceDir,
+          sourceQuiesced,
+          activeMountedWorkspaceIds: activeScope.workspaceIds,
+          activeMountedCanonicalDirs: activeScope.canonicalDirs,
+          maxRestoreBytes,
+          maxRestoreEntries,
+          faults: options.getWorkspaceRestoreFaultHooks?.(),
+        })
+        return c.json(
+          {
+            ok: true,
+            operationId: "workspace.restore",
+            operationVersion: "1.0.0",
+            data: restored,
+          },
+          201,
+        )
+      } finally {
+        staged.release()
+      }
+    } catch (err) {
+      return respondError(c, err, "workspace.restore")
     }
   })
 

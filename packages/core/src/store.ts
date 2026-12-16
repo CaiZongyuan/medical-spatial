@@ -220,7 +220,15 @@ import {
   VerificationEvidenceBundleSchema,
   type VolumePayload,
   VolumePayloadSchema,
+  WORKSPACE_BACKUP_FORMAT_ID,
+  WORKSPACE_BACKUP_MIN_COMPATIBLE_SCHEMA_VERSION,
   WORKSPACE_SCOPE_SENTINEL,
+  type WorkspaceBackupExcludedTransientState,
+  type WorkspaceBackupInventorySummary,
+  WorkspaceBackupInventorySummarySchema,
+  type WorkspaceBackupManifest,
+  type WorkspaceBackupRecord,
+  WorkspaceBackupRecordSchema,
   type WorkspaceEvent,
   WorkspaceEventSchema,
   type WorkspaceInfo,
@@ -814,6 +822,73 @@ export interface CompleteJobWithStagedProjectExportInput {
     readonly manifestAsset: AssetRef
     readonly exportedAt: string
   }) => Record<string, unknown>
+}
+
+export interface CapturedWorkspaceBackupAsset {
+  readonly assetId: string
+  readonly sourceAssetIds: readonly string[]
+  readonly sha256: string
+  readonly byteLength: number
+  readonly mediaType: string
+  readonly archivePath: string
+  readonly diskPath: string
+}
+
+export interface CapturedWorkspaceBackupSnapshot {
+  readonly capturedAt: string
+  readonly workspaceId: string
+  readonly backupId: string
+  readonly sqliteSchemaVersion: number
+  readonly minCompatibleSchemaVersion: number
+  readonly stagedSnapshotPath: string
+  readonly sqliteSnapshotSha256: string
+  readonly sqliteSnapshotBytes: number
+  readonly assets: readonly CapturedWorkspaceBackupAsset[]
+  readonly pinnedAssetIds: readonly string[]
+  readonly retentionPinPolicy: string
+  readonly inventorySummary: WorkspaceBackupInventorySummary
+}
+
+export interface CommitStagedWorkspaceBackupInput {
+  readonly actorId: string
+  readonly operationName: string
+  readonly operationVersion: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly stagingOpId: string
+  readonly backupId: string
+  readonly formatVersion: string
+  readonly sqliteSchemaVersion: number
+  readonly minCompatibleSchemaVersion: number
+  readonly nonClinicalNotice: string
+  readonly packageFileName: string
+  readonly packageExpectedSha256: string
+  readonly packageExpectedByteLength: number
+  readonly packageMediaType: string
+  readonly manifestFileName: string
+  readonly manifestExpectedSha256: string
+  readonly manifestExpectedByteLength: number
+  readonly sqliteSnapshotSha256: string
+  readonly sqliteSnapshotBytes: number
+  readonly manifestDigestSha256: string
+  readonly inventorySummary: WorkspaceBackupInventorySummary
+  readonly excludedTransientState: WorkspaceBackupExcludedTransientState
+  readonly manifest: WorkspaceBackupManifest
+  readonly assertPublishAuthorized?: () => void
+  readonly faults?: StoreFaultHooks
+  readonly buildResult: (published: {
+    readonly backupRecord: WorkspaceBackupRecord
+    readonly packageAsset: AssetRef
+    readonly manifestAsset: AssetRef
+    readonly createdAt: string
+  }) => Record<string, unknown>
+}
+
+export interface CommitStagedWorkspaceBackupResult {
+  readonly backupRecord: WorkspaceBackupRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 interface RawJobRow {
@@ -1713,6 +1788,7 @@ export class WorkspaceStore {
     string,
     Set<(event: ResearchRunEventRecord) => void>
   >()
+  private readonly activeInProcessStagingOpIds = new Set<string>()
   private closed = false
 
   private constructor(params: {
@@ -3758,6 +3834,7 @@ export class WorkspaceStore {
     fileName: string
     segmentIds: string[]
     isProjectBundle: boolean
+    isWorkspaceBackup: boolean
     diskPath: string
   } | null {
     const match = EXPORT_ASSET_ID_RE.exec(assetId)
@@ -3818,6 +3895,7 @@ export class WorkspaceStore {
         (v): v is string => typeof v === "string" && v.length > 0,
       ),
       isProjectBundle: rec.isProjectBundle === true,
+      isWorkspaceBackup: rec.isWorkspaceBackup === true,
       diskPath,
     }
   }
@@ -3827,6 +3905,7 @@ export class WorkspaceStore {
     readonly exportId: string
     readonly segmentIds: readonly string[]
     readonly isProjectBundle: boolean
+    readonly isWorkspaceBackup: boolean
   } | null {
     this.assertOpen()
     const exp = this.resolveExportAsset(assetId)
@@ -3836,6 +3915,29 @@ export class WorkspaceStore {
       exportId: exp.exportId,
       segmentIds: exp.segmentIds,
       isProjectBundle: exp.isProjectBundle,
+      isWorkspaceBackup: exp.isWorkspaceBackup,
+    }
+  }
+
+  getWorkspaceBackupRecord(backupId: string): WorkspaceBackupRecord | null {
+    this.assertOpen()
+    const safeBackupId = assertSafeSegment(backupId, "backupId")
+    const recordPath = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      safeBackupId,
+      "workspace-backup-record.json",
+    )
+    if (!existsSync(recordPath)) return null
+    try {
+      const raw = JSON.parse(readFileSync(recordPath, "utf8")) as unknown
+      return WorkspaceBackupRecordSchema.parse(raw)
+    } catch {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        `Workspace backup metadata for "${safeBackupId}" is corrupted.`,
+        { details: { backupId: safeBackupId } },
+      )
     }
   }
 
@@ -3891,7 +3993,7 @@ export class WorkspaceStore {
     }
     const exp = this.resolveExportAsset(assetId)
     if (exp) {
-      return [exp.projectId]
+      return exp.isWorkspaceBackup ? [] : [exp.projectId]
     }
     const rows = this.db
       .prepare(
@@ -8446,6 +8548,1037 @@ export class WorkspaceStore {
     return Number(res.changes ?? 0)
   }
 
+  private collectProtectedAssetsFromDb(
+    db: DatabaseSync,
+    schemaVersion: number,
+    nowIso: string,
+  ): Array<{
+    readonly asset_id: string
+    readonly sha256: string
+    readonly media_type: string
+    readonly byte_length: number
+  }> {
+    const revRows = db
+      .prepare(
+        `SELECT DISTINCT a.asset_id, a.sha256, a.media_type, a.byte_length
+         FROM revision_assets ra
+         JOIN assets a ON a.asset_id = ra.asset_id`,
+      )
+      .all() as Array<{
+      asset_id: string
+      sha256: string
+      media_type: string
+      byte_length: number
+    }>
+
+    const placeholders = ACTIVE_JOB_STATUSES.map(() => "?").join(", ")
+    const jobPinRows = db
+      .prepare(
+        `SELECT DISTINCT a.asset_id, a.sha256, a.media_type, a.byte_length
+         FROM job_asset_pins jp
+         JOIN jobs j ON j.job_id = jp.job_id
+         JOIN assets a ON a.asset_id = jp.asset_id
+         WHERE j.status IN (${placeholders})`,
+      )
+      .all(...ACTIVE_JOB_STATUSES) as Array<{
+      asset_id: string
+      sha256: string
+      media_type: string
+      byte_length: number
+    }>
+
+    const activeJobs = db
+      .prepare(
+        `SELECT pinned_assets_json
+         FROM jobs
+         WHERE status IN (${placeholders})`,
+      )
+      .all(...ACTIVE_JOB_STATUSES) as Array<{ pinned_assets_json: string }>
+
+    const extraJobRows: Array<{
+      asset_id: string
+      sha256: string
+      media_type: string
+      byte_length: number
+    }> = []
+    for (const job of activeJobs) {
+      try {
+        const parsed = JSON.parse(job.pinned_assets_json) as unknown
+        if (!Array.isArray(parsed)) continue
+        for (const item of parsed) {
+          if (typeof item !== "string" || item.length === 0) continue
+          const row = SHA256_RE.test(item)
+            ? (db
+                .prepare(
+                  "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE sha256 = ?",
+                )
+                .get(item) as
+                | {
+                    asset_id: string
+                    sha256: string
+                    media_type: string
+                    byte_length: number
+                  }
+                | undefined)
+            : (db
+                .prepare(
+                  "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE asset_id = ?",
+                )
+                .get(item) as
+                | {
+                    asset_id: string
+                    sha256: string
+                    media_type: string
+                    byte_length: number
+                  }
+                | undefined)
+          if (row) extraJobRows.push(row)
+        }
+      } catch {
+        // ignore malformed pinned_assets_json
+      }
+    }
+
+    const backupRows =
+      schemaVersion >= 2
+        ? (db
+            .prepare(
+              `SELECT DISTINCT a.asset_id, a.sha256, a.media_type, a.byte_length
+               FROM backup_pins bp
+               JOIN assets a ON a.asset_id = bp.asset_id
+               WHERE bp.expires_at IS NULL OR bp.expires_at > ?`,
+            )
+            .all(nowIso) as Array<{
+            asset_id: string
+            sha256: string
+            media_type: string
+            byte_length: number
+          }>)
+        : []
+
+    const retentionRows =
+      schemaVersion >= 8
+        ? (db
+            .prepare(
+              `SELECT DISTINCT a.asset_id, a.sha256, a.media_type, a.byte_length
+               FROM asset_retention_pins rp
+               JOIN assets a ON a.asset_id = rp.asset_id`,
+            )
+            .all() as Array<{
+            asset_id: string
+            sha256: string
+            media_type: string
+            byte_length: number
+          }>)
+        : []
+
+    const byAssetId = new Map<
+      string,
+      {
+        asset_id: string
+        sha256: string
+        media_type: string
+        byte_length: number
+      }
+    >()
+    for (const r of [
+      ...revRows,
+      ...jobPinRows,
+      ...extraJobRows,
+      ...backupRows,
+      ...retentionRows,
+    ]) {
+      byAssetId.set(r.asset_id, r)
+    }
+    return [...byAssetId.values()]
+  }
+
+  private collectInventorySummaryFromDb(
+    db: DatabaseSync,
+    schemaVersion: number,
+    assetCount: number,
+    totalAssetBytes: number,
+  ): WorkspaceBackupInventorySummary {
+    const countQuery = (sql: string, ...args: (string | number)[]): number => {
+      const row = db.prepare(sql).get(...args) as { cnt?: number } | undefined
+      return Number(row?.cnt ?? 0)
+    }
+
+    const activePlaceholders = ACTIVE_JOB_STATUSES.map(() => "?").join(", ")
+    const seqRow = db
+      .prepare(
+        "SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM events WHERE workspace_id = ?",
+      )
+      .get(this.workspaceId) as { max_seq?: number } | undefined
+
+    return WorkspaceBackupInventorySummarySchema.parse({
+      projects: countQuery("SELECT COUNT(*) AS cnt FROM projects"),
+      projectImports:
+        schemaVersion >= 10
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM project_imports WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      artifacts: countQuery(
+        "SELECT COUNT(*) AS cnt FROM artifacts WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      revisions: countQuery(
+        "SELECT COUNT(*) AS cnt FROM revisions WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      assets: assetCount,
+      totalAssetBytes,
+      approvedHeads: countQuery(
+        "SELECT COUNT(*) AS cnt FROM approved_heads WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      scenes: countQuery(
+        "SELECT COUNT(*) AS cnt FROM artifacts WHERE workspace_id = ? AND kind = 'scene'",
+        this.workspaceId,
+      ),
+      drafts: countQuery(
+        "SELECT COUNT(*) AS cnt FROM drafts WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      reviewRequests: countQuery(
+        "SELECT COUNT(*) AS cnt FROM review_requests WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      reviewEvents: countQuery("SELECT COUNT(*) AS cnt FROM review_events"),
+      comments:
+        schemaVersion >= 5
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM comments WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      commentReplies:
+        schemaVersion >= 5
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM comment_replies WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      commentGrants:
+        schemaVersion >= 5
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM comment_grants WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      researchRuns:
+        schemaVersion >= 7
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM research_runs WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      archivedRuns:
+        schemaVersion >= 8
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM research_run_archives WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      execAuthorizations:
+        schemaVersion >= 9
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM research_exec_authorizations WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      execReceipts:
+        schemaVersion >= 9
+          ? countQuery(
+              "SELECT COUNT(*) AS cnt FROM research_exec_receipts WHERE workspace_id = ?",
+              this.workspaceId,
+            )
+          : 0,
+      operations: countQuery(
+        "SELECT COUNT(*) AS cnt FROM operations WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      events: countQuery(
+        "SELECT COUNT(*) AS cnt FROM events WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      totalJobs: countQuery(
+        "SELECT COUNT(*) AS cnt FROM jobs WHERE workspace_id = ?",
+        this.workspaceId,
+      ),
+      activeJobsAtBackupTime: countQuery(
+        `SELECT COUNT(*) AS cnt FROM jobs WHERE workspace_id = ? AND status IN (${activePlaceholders})`,
+        this.workspaceId,
+        ...ACTIVE_JOB_STATUSES,
+      ),
+      latestWorkspaceEventSeq: Number(seqRow?.max_seq ?? 0),
+    })
+  }
+
+  getWorkspaceInventorySummary(): WorkspaceBackupInventorySummary {
+    this.assertOpen()
+    const nowIso = this.nowFn()
+    const protectedRows = this.collectProtectedAssetsFromDb(
+      this.db,
+      this.schemaUserVersion,
+      nowIso,
+    )
+    const uniqueBySha = new Map<string, number>()
+    for (const row of protectedRows) {
+      if (!uniqueBySha.has(row.sha256)) {
+        uniqueBySha.set(row.sha256, row.byte_length)
+      }
+    }
+    let totalBytes = 0
+    for (const b of uniqueBySha.values()) {
+      totalBytes += b
+    }
+    return this.collectInventorySummaryFromDb(
+      this.db,
+      this.schemaUserVersion,
+      uniqueBySha.size,
+      totalBytes,
+    )
+  }
+
+  private pinAssetsForWorkspaceBackupInTx(params: {
+    readonly backupId: string
+    readonly retentionPinPolicy: string
+    readonly assetIds: readonly string[]
+    readonly capturedAt: string
+  }): string[] {
+    const pinned: string[] = []
+    if (params.assetIds.length === 0) return pinned
+
+    const insertBackupPin =
+      this.schemaUserVersion >= 2
+        ? this.db.prepare(
+            `INSERT OR IGNORE INTO backup_pins (pin_id, workspace_id, backup_id, asset_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, NULL)`,
+          )
+        : null
+
+    const findRevOwner = this.db.prepare(
+      `SELECT r.project_id, ra.artifact_id, ra.revision
+       FROM revision_assets ra
+       JOIN revisions r
+         ON r.artifact_id = ra.artifact_id
+        AND r.revision = ra.revision
+       WHERE ra.asset_id = ?
+       LIMIT 1`,
+    )
+    const insertRetentionPin =
+      this.schemaUserVersion >= 8
+        ? this.db.prepare(
+            `INSERT OR IGNORE INTO asset_retention_pins (
+              pin_id, workspace_id, project_id, run_id,
+              manifest_artifact_id, manifest_revision, asset_id, source_asset_id,
+              retention_policy, created_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)`,
+          )
+        : null
+
+    for (const assetId of params.assetIds) {
+      const shortHash = createHash("sha256")
+        .update(`${params.backupId}:${assetId}`, "utf8")
+        .digest("hex")
+        .slice(0, 16)
+
+      if (insertBackupPin) {
+        const bkpPinId = `wsbkp-pin-${shortHash}`
+        insertBackupPin.run(
+          bkpPinId,
+          this.workspaceId,
+          params.backupId,
+          assetId,
+          params.capturedAt,
+        )
+      }
+      if (insertRetentionPin) {
+        const owner = findRevOwner.get(assetId) as
+          | { project_id: string; artifact_id: string; revision: number }
+          | undefined
+        if (owner) {
+          const retPinId = `wsbkp-ret-${shortHash}`
+          insertRetentionPin.run(
+            retPinId,
+            this.workspaceId,
+            owner.project_id,
+            owner.artifact_id,
+            owner.revision,
+            assetId,
+            params.retentionPinPolicy,
+            params.capturedAt,
+          )
+        }
+      }
+      pinned.push(assetId)
+    }
+
+    return pinned
+  }
+
+  /**
+   * Takes an atomic point-in-time SQLite snapshot (`VACUUM INTO`) while pinning all
+   * referenced immutable CAS assets against concurrent `store.gc()`.
+   *
+   * Concurrent writes on other connections after `VACUUM INTO` completes do NOT
+   * leak into the snapshot, and concurrent `store.gc()` cannot delete any asset
+   * referenced by the snapshot until `releaseWorkspaceBackupPins(backupId)` runs.
+   */
+  captureWorkspaceBackupSnapshot(input: {
+    readonly backupId: string
+    readonly stagedSnapshotPath: string
+  }): CapturedWorkspaceBackupSnapshot {
+    this.assertOpen()
+    const safeBackupId = assertSafeSegment(input.backupId, "backupId")
+    const capturedAt = this.nowFn()
+    const retentionPinPolicy = `workspace-backup:${safeBackupId}`
+    const prePinnedAssetIds = new Set<string>()
+
+    try {
+      // 1. Pin all currently referenced CAS assets in the live DB BEFORE VACUUM INTO
+      this.db.exec("BEGIN IMMEDIATE;")
+      try {
+        const preProtected = this.collectProtectedAssetsFromDb(
+          this.db,
+          this.schemaUserVersion,
+          capturedAt,
+        )
+        const preIds = preProtected.map((r) => r.asset_id)
+        this.pinAssetsForWorkspaceBackupInTx({
+          backupId: safeBackupId,
+          retentionPinPolicy,
+          assetIds: preIds,
+          capturedAt,
+        })
+        for (const id of preIds) prePinnedAssetIds.add(id)
+        this.db.exec("COMMIT;")
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK;")
+        } catch {
+          // ignore rollback error
+        }
+        throw err
+      }
+
+      if (existsSync(input.stagedSnapshotPath)) {
+        rmSync(input.stagedSnapshotPath, { force: true })
+      }
+
+      // 2. Take atomic point-in-time online SQLite snapshot via VACUUM INTO
+      this.db.prepare("VACUUM INTO ?").run(input.stagedSnapshotPath)
+
+      // 3. Open the private staged snapshot, strip ONLY our transient pins for this backupId,
+      //    verify SQLite integrity + FKs, and extract the exact point-in-time asset & inventory sets.
+      let snapSchemaVersion = this.schemaUserVersion
+      let snapAssetRows: Array<{
+        readonly asset_id: string
+        readonly sha256: string
+        readonly media_type: string
+        readonly byte_length: number
+      }> = []
+      let inventorySummary!: WorkspaceBackupInventorySummary
+
+      let snapDb: DatabaseSync | undefined
+      try {
+        snapDb = new DatabaseSync(input.stagedSnapshotPath)
+        snapDb.exec("PRAGMA foreign_keys = ON;")
+        const uvRow = snapDb.prepare("PRAGMA user_version").get() as
+          | { user_version?: number }
+          | undefined
+        snapSchemaVersion = Number(uvRow?.user_version ?? this.schemaUserVersion)
+
+        snapDb.exec("BEGIN IMMEDIATE;")
+        try {
+          if (snapSchemaVersion >= 2) {
+            snapDb
+              .prepare(
+                "DELETE FROM backup_pins WHERE workspace_id = ? AND backup_id = ?",
+              )
+              .run(this.workspaceId, safeBackupId)
+          }
+          if (snapSchemaVersion >= 8) {
+            snapDb
+              .prepare(
+                "DELETE FROM asset_retention_pins WHERE workspace_id = ? AND retention_policy = ?",
+              )
+              .run(this.workspaceId, retentionPinPolicy)
+          }
+          snapDb.exec("COMMIT;")
+        } catch (err) {
+          try {
+            snapDb.exec("ROLLBACK;")
+          } catch {
+            // ignore
+          }
+          throw err
+        }
+
+        const integrityRows = snapDb
+          .prepare("PRAGMA integrity_check")
+          .all() as Array<{ integrity_check?: string }>
+        if (
+          integrityRows.length !== 1 ||
+          integrityRows[0]?.integrity_check !== "ok"
+        ) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            "Staged SQLite workspace backup snapshot failed PRAGMA integrity_check.",
+            { details: { backupId: safeBackupId } },
+          )
+        }
+
+        const fkRows = snapDb.prepare("PRAGMA foreign_key_check").all() as unknown[]
+        if (fkRows.length > 0) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged SQLite workspace backup snapshot failed PRAGMA foreign_key_check (${fkRows.length} violation(s)).`,
+            { details: { backupId: safeBackupId, violationCount: fkRows.length } },
+          )
+        }
+
+        snapAssetRows = this.collectProtectedAssetsFromDb(
+          snapDb,
+          snapSchemaVersion,
+          capturedAt,
+        )
+
+        const uniqueBySha = new Map<string, number>()
+        for (const r of snapAssetRows) {
+          if (!uniqueBySha.has(r.sha256)) {
+            uniqueBySha.set(r.sha256, r.byte_length)
+          }
+        }
+        let totalAssetBytes = 0
+        for (const b of uniqueBySha.values()) totalAssetBytes += b
+
+        inventorySummary = this.collectInventorySummaryFromDb(
+          snapDb,
+          snapSchemaVersion,
+          uniqueBySha.size,
+          totalAssetBytes,
+        )
+      } finally {
+        try {
+          snapDb?.close()
+        } catch {
+          // ignore close error
+        }
+      }
+
+      // 4. Ensure any asset committed by a concurrent writer between Step 1 & Step 2 is ALSO pinned in live DB
+      const newlySeenIds = snapAssetRows
+        .map((r) => r.asset_id)
+        .filter((id) => !prePinnedAssetIds.has(id))
+      if (newlySeenIds.length > 0) {
+        this.db.exec("BEGIN IMMEDIATE;")
+        try {
+          this.pinAssetsForWorkspaceBackupInTx({
+            backupId: safeBackupId,
+            retentionPinPolicy,
+            assetIds: newlySeenIds,
+            capturedAt,
+          })
+          for (const id of newlySeenIds) prePinnedAssetIds.add(id)
+          this.db.exec("COMMIT;")
+        } catch (err) {
+          try {
+            this.db.exec("ROLLBACK;")
+          } catch {
+            // ignore
+          }
+          throw err
+        }
+      }
+
+      // 5. Deduplicate snapshot assets by SHA-256 and verify presence & size on disk
+      const assetBySha = new Map<
+        string,
+        {
+          assetId: string
+          sourceAssetIds: Set<string>
+          sha256: string
+          byteLength: number
+          mediaType: string
+          archivePath: string
+          diskPath: string
+        }
+      >()
+      for (const row of snapAssetRows) {
+        const normalizedSha = row.sha256.toLowerCase()
+        const diskPath = assetDiskPath(this.paths.rootDir, normalizedSha)
+        if (!existsSync(diskPath)) {
+          throw new CoreStoreError(
+            "MISSING_EXPORT_DEPENDENCY",
+            `Referenced workspace asset "${row.asset_id}" (${normalizedSha.slice(0, 12)}...) is missing on disk during backup.`,
+            { details: { backupId: safeBackupId, assetId: row.asset_id, sha256: normalizedSha } },
+          )
+        }
+        const st = statSync(diskPath)
+        if (st.size !== row.byte_length) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Workspace asset "${row.asset_id}" byteLength mismatch on disk (expected ${row.byte_length}, actual ${st.size}).`,
+            {
+              details: {
+                backupId: safeBackupId,
+                assetId: row.asset_id,
+                expectedByteLength: row.byte_length,
+                actualByteLength: st.size,
+              },
+            },
+          )
+        }
+        const existing = assetBySha.get(normalizedSha)
+        if (existing) {
+          if (existing.byteLength !== row.byte_length) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Conflicting byteLength for content-addressed asset ${normalizedSha}.`,
+              { details: { backupId: safeBackupId, sha256: normalizedSha } },
+            )
+          }
+          existing.sourceAssetIds.add(row.asset_id)
+          continue
+        }
+        assetBySha.set(normalizedSha, {
+          assetId: row.asset_id,
+          sourceAssetIds: new Set([row.asset_id]),
+          sha256: normalizedSha,
+          byteLength: row.byte_length,
+          mediaType: row.media_type,
+          archivePath: assetRelativeRef(normalizedSha),
+          diskPath,
+        })
+      }
+
+      const assets: CapturedWorkspaceBackupAsset[] = [...assetBySha.values()]
+        .sort((a, b) => a.sha256.localeCompare(b.sha256))
+        .map((a) => ({
+          assetId: a.assetId,
+          sourceAssetIds: [...a.sourceAssetIds].sort(),
+          sha256: a.sha256,
+          byteLength: a.byteLength,
+          mediaType: a.mediaType,
+          archivePath: a.archivePath,
+          diskPath: a.diskPath,
+        }))
+
+      const hashedSnapshot = hashFileStreamingSync(input.stagedSnapshotPath)
+
+      return {
+        capturedAt,
+        workspaceId: this.workspaceId,
+        backupId: safeBackupId,
+        sqliteSchemaVersion: snapSchemaVersion,
+        minCompatibleSchemaVersion: WORKSPACE_BACKUP_MIN_COMPATIBLE_SCHEMA_VERSION,
+        stagedSnapshotPath: input.stagedSnapshotPath,
+        sqliteSnapshotSha256: hashedSnapshot.sha256,
+        sqliteSnapshotBytes: hashedSnapshot.byteLength,
+        assets,
+        pinnedAssetIds: [...prePinnedAssetIds].sort(),
+        retentionPinPolicy,
+        inventorySummary,
+      }
+    } catch (err) {
+      this.releaseWorkspaceBackupPins(safeBackupId)
+      try {
+        if (existsSync(input.stagedSnapshotPath)) {
+          rmSync(input.stagedSnapshotPath, { force: true })
+        }
+      } catch {
+        // best-effort cleanup
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to capture consistent SQLite workspace backup snapshot.",
+        { cause: err, details: { backupId: safeBackupId } },
+      )
+    }
+  }
+
+  releaseWorkspaceBackupPins(backupId: string): number {
+    if (this.closed) return 0
+    const safeBackupId = assertSafeSegment(backupId, "backupId")
+    const policy = `workspace-backup:${safeBackupId}`
+    let totalRemoved = 0
+    if (this.schemaUserVersion >= 8) {
+      const r1 = this.db
+        .prepare(
+          "DELETE FROM asset_retention_pins WHERE workspace_id = ? AND retention_policy = ?",
+        )
+        .run(this.workspaceId, policy)
+      totalRemoved += Number(r1.changes ?? 0)
+    }
+    if (this.schemaUserVersion >= 2) {
+      const r2 = this.db
+        .prepare(
+          "DELETE FROM backup_pins WHERE workspace_id = ? AND backup_id = ?",
+        )
+        .run(this.workspaceId, safeBackupId)
+      totalRemoved += Number(r2.changes ?? 0)
+    }
+    return totalRemoved
+  }
+
+  commitStagedWorkspaceBackup(
+    input: CommitStagedWorkspaceBackupInput,
+  ): CommitStagedWorkspaceBackupResult {
+    this.assertOpen()
+    const committedAt = this.nowFn()
+    const safeBackupId = assertSafeSegment(input.backupId, "backupId")
+    const faults = input.faults
+    const tmpBundleDirName = `.tmp-${safeBackupId}-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+    const tmpBundleDir = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      tmpBundleDirName,
+    )
+    const finalBundleDir = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      safeBackupId,
+    )
+    const writtenIndexPaths: string[] = []
+    let renamedToFinal = false
+    let emittedEvent: WorkspaceEvent | null = null
+    let result!: CommitStagedWorkspaceBackupResult
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      // Idempotency check inside transaction
+      const existingOp = this.findOperationReceipt({
+        scopeKey: WORKSPACE_SCOPE_SENTINEL,
+        actorId: input.actorId,
+        operationName: input.operationName,
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingOp) {
+        if (existingOp.inputHash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" was already used for "${input.operationName}" with different input parameters.`,
+            {
+              details: {
+                operationName: input.operationName,
+                idempotencyKey: input.idempotencyKey,
+              },
+            },
+          )
+        }
+        const replayedOutput = existingOp.result ?? {}
+        const replayedBackupId =
+          typeof replayedOutput.backupId === "string"
+            ? replayedOutput.backupId
+            : safeBackupId
+        const existingRecord =
+          this.getWorkspaceBackupRecord(replayedBackupId) ??
+          WorkspaceBackupRecordSchema.parse({
+            ...replayedOutput,
+            actorId: input.actorId,
+            manifest: input.manifest,
+          })
+        this.db.exec("COMMIT;")
+        tryRemoveDir(stagingDirPath(this.paths.rootDir, input.stagingOpId))
+        return {
+          backupRecord: existingRecord,
+          output: replayedOutput,
+          receipt: { ...existingOp, replayed: true },
+          replayed: true,
+        }
+      }
+
+      input.assertPublishAuthorized?.()
+
+      if (faults?.simulateEnospc) {
+        throw new CoreStoreError(
+          "INSUFFICIENT_EXPORT_CAPACITY",
+          "Simulated disk full (ENOSPC) before workspace backup publish; zero files were published.",
+          { retryable: true, details: { reason: "DISK_FULL", backupId: safeBackupId } },
+        )
+      }
+
+      if (existsSync(finalBundleDir)) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Workspace backup "${safeBackupId}" already exists.`,
+          { details: { backupId: safeBackupId, reason: "BACKUP_ID_ALREADY_EXISTS" } },
+        )
+      }
+
+      const stagingRoot = stagingDirPath(this.paths.rootDir, input.stagingOpId)
+      const verifyStaged = (
+        fileName: string,
+        expectedSha256: string,
+        expectedByteLength: number,
+        mediaType: string,
+      ): { stagedPath: string; safeFileName: string; asset: AssetRef } => {
+        const safeFileName = assertSafeSegment(fileName, "fileName")
+        const normalizedMediaType = validateMediaType(mediaType)
+        const normalizedSha = normalizeSha256(expectedSha256, "expectedSha256")
+        const stagedPath = resolveContainedPath(stagingRoot, safeFileName)
+        if (!existsSync(stagedPath)) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged workspace backup file "${safeFileName}" is missing before publish.`,
+            { details: { backupId: safeBackupId, fileName: safeFileName } },
+          )
+        }
+        const hashed = hashFileStreamingSync(stagedPath)
+        if (
+          hashed.byteLength !== expectedByteLength ||
+          hashed.sha256 !== normalizedSha
+        ) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged workspace backup file "${safeFileName}" failed byte-length or SHA-256 verification before publish.`,
+            {
+              details: {
+                backupId: safeBackupId,
+                fileName: safeFileName,
+                expectedSha256: normalizedSha,
+                actualSha256: hashed.sha256,
+                expectedByteLength,
+                actualByteLength: hashed.byteLength,
+              },
+            },
+          )
+        }
+        const scopeHash12 = createHash("sha256")
+          .update(`${WORKSPACE_SCOPE_SENTINEL}:${safeBackupId}:${safeFileName}`, "utf8")
+          .digest("hex")
+          .slice(0, 12)
+        const assetId = `exp-${scopeHash12}-${normalizedSha}`
+        return {
+          stagedPath,
+          safeFileName,
+          asset: AssetRefSchema.parse({
+            assetId,
+            sha256: normalizedSha,
+            mediaType: normalizedMediaType,
+            byteLength: hashed.byteLength,
+          }),
+        }
+      }
+
+      const verifiedPkg = verifyStaged(
+        input.packageFileName,
+        input.packageExpectedSha256,
+        input.packageExpectedByteLength,
+        input.packageMediaType,
+      )
+      const verifiedManifest = verifyStaged(
+        input.manifestFileName,
+        input.manifestExpectedSha256,
+        input.manifestExpectedByteLength,
+        "application/json",
+      )
+
+      if (faults?.failAfterStage) {
+        throw new CoreStoreError(
+          "WORKER_FAILED",
+          "Simulated failure after workspace backup staging; zero files were published.",
+          { retryable: true, details: { reason: "FAIL_AFTER_STAGE", backupId: safeBackupId } },
+        )
+      }
+
+      const backupRecord = WorkspaceBackupRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: this.workspaceId,
+        backupId: safeBackupId,
+        format: WORKSPACE_BACKUP_FORMAT_ID,
+        formatVersion: input.formatVersion,
+        sqliteSchemaVersion: input.sqliteSchemaVersion,
+        minCompatibleSchemaVersion: input.minCompatibleSchemaVersion,
+        actorId: input.actorId,
+        nonClinicalNotice: input.nonClinicalNotice,
+        packageFileName: verifiedPkg.safeFileName,
+        packageAsset: verifiedPkg.asset,
+        manifestFileName: verifiedManifest.safeFileName,
+        manifestAsset: verifiedManifest.asset,
+        sqliteSnapshotSha256: input.sqliteSnapshotSha256,
+        sqliteSnapshotBytes: input.sqliteSnapshotBytes,
+        manifestDigestSha256: input.manifestDigestSha256,
+        inventorySummary: input.inventorySummary,
+        excludedTransientState: input.excludedTransientState,
+        manifest: input.manifest,
+        createdAt: committedAt,
+      })
+
+      const finalOutput = input.buildResult({
+        backupRecord,
+        packageAsset: verifiedPkg.asset,
+        manifestAsset: verifiedManifest.asset,
+        createdAt: committedAt,
+      })
+
+      mkdirSync(tmpBundleDir, { recursive: true })
+      renameSync(
+        verifiedPkg.stagedPath,
+        resolveContainedPath(tmpBundleDir, verifiedPkg.safeFileName),
+      )
+      renameSync(
+        verifiedManifest.stagedPath,
+        resolveContainedPath(tmpBundleDir, verifiedManifest.safeFileName),
+      )
+      writeFileSync(
+        resolveContainedPath(tmpBundleDir, "workspace-backup-record.json"),
+        `${JSON.stringify(backupRecord, null, 2)}\n`,
+        "utf8",
+      )
+
+      faults?.onBeforeCommitTransaction?.()
+
+      renameSync(tmpBundleDir, finalBundleDir)
+      renamedToFinal = true
+
+      if (faults?.failAfterRename) {
+        throw new CoreStoreError(
+          "WORKER_FAILED",
+          "Simulated failure after workspace backup directory rename; rolling back published backup.",
+          { retryable: true, details: { reason: "FAIL_AFTER_RENAME", backupId: safeBackupId } },
+        )
+      }
+
+      for (const vf of [verifiedPkg, verifiedManifest]) {
+        const shard1 = vf.asset.sha256.slice(0, 2)
+        const shard2 = vf.asset.sha256.slice(2, 4)
+        const shardDir = resolveContainedPath(
+          this.paths.rootDir,
+          "exports",
+          "_index",
+          shard1,
+          shard2,
+        )
+        mkdirSync(shardDir, { recursive: true })
+        const idxPath = resolveContainedPath(
+          this.paths.rootDir,
+          "exports",
+          "_index",
+          shard1,
+          shard2,
+          `${vf.asset.assetId}.json`,
+        )
+        const idxTmpPath = resolveContainedPath(
+          this.paths.rootDir,
+          "exports",
+          "_index",
+          shard1,
+          shard2,
+          `.${vf.asset.assetId}.${randomUUID().slice(0, 8)}.tmp`,
+        )
+        const idxPayload = {
+          assetId: vf.asset.assetId,
+          projectId: WORKSPACE_SCOPE_SENTINEL,
+          exportId: safeBackupId,
+          fileName: vf.safeFileName,
+          sha256: vf.asset.sha256,
+          byteLength: vf.asset.byteLength,
+          mediaType: vf.asset.mediaType,
+          segmentIds: [],
+          isProjectBundle: false,
+          isWorkspaceBackup: true,
+        }
+        writeFileSync(idxTmpPath, `${JSON.stringify(idxPayload)}\n`, "utf8")
+        renameSync(idxTmpPath, idxPath)
+        writtenIndexPaths.push(idxPath)
+      }
+
+      const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: WORKSPACE_SCOPE_SENTINEL,
+        projectId: null,
+        actorId: input.actorId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: null,
+        artifactRevision: null,
+        resultJson: JSON.stringify(finalOutput),
+        createdAt: committedAt,
+        completedAt: committedAt,
+      })
+
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: input.operationName,
+        operationVersion: input.operationVersion,
+        workspaceId: this.workspaceId,
+        projectId: WORKSPACE_SCOPE_SENTINEL,
+        actorId: input.actorId,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: null,
+        result: finalOutput,
+        error: null,
+        replayed: false,
+        createdAt: committedAt,
+        completedAt: committedAt,
+      })
+
+      emittedEvent = this.insertEventRowInTx({
+        projectId: null,
+        eventType: "workspace.backup.completed",
+        operationId: input.operationName,
+        actorId: input.actorId,
+        payload: {
+          backupId: safeBackupId,
+          format: WORKSPACE_BACKUP_FORMAT_ID,
+          sqliteSchemaVersion: input.sqliteSchemaVersion,
+          manifestDigestSha256: input.manifestDigestSha256,
+          sqliteSnapshotSha256: input.sqliteSnapshotSha256,
+          packageSha256: verifiedPkg.asset.sha256,
+          packageByteLength: verifiedPkg.asset.byteLength,
+          assetCount: input.inventorySummary.assets,
+        },
+        createdAt: committedAt,
+      })
+
+      this.db.exec("COMMIT;")
+      result = {
+        backupRecord,
+        output: finalOutput,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      tryRemoveDir(tmpBundleDir)
+      if (renamedToFinal) {
+        tryRemoveDir(finalBundleDir)
+      }
+      for (const idxPath of writtenIndexPaths) {
+        try {
+          if (existsSync(idxPath)) unlinkSync(idxPath)
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      throw err
+    }
+
+    tryRemoveDir(stagingDirPath(this.paths.rootDir, input.stagingOpId))
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return result
+  }
+
   completeJobWithStagedProjectExport(
     input: CompleteJobWithStagedProjectExportInput,
   ): { committed: boolean; job: JobRecord } {
@@ -8984,6 +10117,15 @@ export class WorkspaceStore {
     this.db.prepare("DELETE FROM backup_pins WHERE pin_id = ?").run(pinId)
   }
 
+  protectStagingOpId(stagingOpId: string): void {
+    const safeId = assertSafeSegment(stagingOpId, "stagingOpId")
+    this.activeInProcessStagingOpIds.add(safeId)
+  }
+
+  releaseStagingOpId(stagingOpId: string): void {
+    this.activeInProcessStagingOpIds.delete(stagingOpId)
+  }
+
   private collectProtectedAssetSets(nowIso: string): {
     revisionSha256s: Set<string>
     jobSha256s: Set<string>
@@ -9031,7 +10173,7 @@ export class WorkspaceStore {
       pinned_assets_json: string
     }>
 
-    const activeStagingOpIds = new Set<string>()
+    const activeStagingOpIds = new Set<string>(this.activeInProcessStagingOpIds)
     const extraJobAssetIds = new Set<string>()
     for (const job of activeJobs) {
       if (job.staging_op_id) {
@@ -9055,17 +10197,24 @@ export class WorkspaceStore {
       this.schemaUserVersion >= 2
         ? (this.db
             .prepare(
-              `SELECT DISTINCT a.asset_id, a.sha256, a.byte_length
+              `SELECT DISTINCT bp.backup_id, a.asset_id, a.sha256, a.byte_length
                FROM backup_pins bp
                JOIN assets a ON a.asset_id = bp.asset_id
                WHERE bp.expires_at IS NULL OR bp.expires_at > ?`,
             )
             .all(nowIso) as Array<{
+            backup_id: string
             asset_id: string
             sha256: string
             byte_length: number
           }>)
         : []
+    for (const row of backupRows) {
+      if (row.backup_id) {
+        activeStagingOpIds.add(`wsbkp-stage-${row.backup_id}`)
+        activeStagingOpIds.add(row.backup_id)
+      }
+    }
 
     const revisionSha256s = new Set<string>(revRows.map((r) => r.sha256))
     const jobSha256s = new Set<string>(jobPinRows.map((r) => r.sha256))
@@ -9542,13 +10691,24 @@ export class WorkspaceStore {
         recovered.push(this.hydrateJobRow(this.selectJobRow(row.job_id)!))
       }
 
-      // Sweep any orphaned temporary export-snapshot:* retention pins left by an unclean process crash
+      // Sweep any orphaned temporary export-snapshot:* / workspace-backup:* retention pins
+      // and temporary workspace-backup backup_pins left by an unclean process crash
       if (this.schemaUserVersion >= 8) {
         this.db
           .prepare(
             `DELETE FROM asset_retention_pins
              WHERE workspace_id = ?
-               AND retention_policy LIKE 'export-snapshot:%'`,
+               AND (retention_policy LIKE 'export-snapshot:%'
+                    OR retention_policy LIKE 'workspace-backup:%')`,
+          )
+          .run(this.workspaceId)
+      }
+      if (this.schemaUserVersion >= 2) {
+        this.db
+          .prepare(
+            `DELETE FROM backup_pins
+             WHERE workspace_id = ?
+               AND pin_id LIKE 'wsbkp-pin-%'`,
           )
           .run(this.workspaceId)
       }
