@@ -577,6 +577,17 @@ reopenBtn?.addEventListener("click", doReopen)
     mprHandle?.getViewer()?.setSegmentOpacity(segId, opacity),
   setSelectedSegment: (segId: string | null) =>
     mprHandle?.getViewer()?.setSelectedSegment(segId),
+  loadSurfaceMeshFromCore: (
+    meshRef: ArtifactRef,
+    override?: Partial<MprHostConnectionConfig>,
+  ) => mprHandle?.loadSurfaceMeshFromCore(meshRef, override) ?? null,
+  setSurfaceCameraOrbit: (
+    azimuthRad: number,
+    elevationRad: number,
+    zoomFactor?: number,
+  ) => mprHandle?.setSurfaceCameraOrbit(azimuthRad, elevationRad, zoomFactor),
+  clearSurfaceMesh: () => mprHandle?.clearSurfaceMesh(),
+  getSurfaceTelemetry: () => mprHandle?.getSurfaceTelemetry() ?? null,
   abortHostSignal: () => mprHandle?.abortHostSignal(),
   mountMpr: (
     cfg?: Partial<MprHostConnectionConfig>,

@@ -19,6 +19,15 @@ import {
   WorkerAnnotationApplyStrokeResponseSchema,
   WorkerDicomDecodeCtRequestSchema,
   WorkerDicomDecodeCtResponseSchema,
+  type WorkerExportMeshPayload,
+  WorkerExportMeshRequestSchema,
+  WorkerExportMeshResponseSchema,
+  type WorkerExportNiftiPayload,
+  WorkerExportNiftiRequestSchema,
+  WorkerExportNiftiResponseSchema,
+  type WorkerExportSegPayload,
+  WorkerExportSegRequestSchema,
+  WorkerExportSegResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
   WorkerHistoryApplyPatchRequestSchema,
@@ -96,6 +105,10 @@ import type {
   DicomCtDecodeWorkerAdapter,
   DicomCtDecodeWorkerRequest,
   DicomCtDecodeWorkerResult,
+  ExportMeshWorkerResult,
+  ExportNiftiWorkerResult,
+  ExportSegWorkerResult,
+  ExportWorkerAdapter,
   HistoryApplyPatchWorkerRequest,
   HistoryApplyPatchWorkerResult,
   HistoryCompactCheckpointWorkerRequest,
@@ -357,7 +370,8 @@ export class WorkerManager
     SpatialSplitWorkerAdapter,
     SpatialDistanceWorkerAdapter,
     SpatialTransformWorkerAdapter,
-    AlgorithmGatewayWorkerAdapter
+    AlgorithmGatewayWorkerAdapter,
+    ExportWorkerAdapter
 {
   private readonly persistent: boolean
   private readonly commandSpec?: WorkerCommandSpec
@@ -2158,6 +2172,87 @@ export class WorkerManager
       pool: "background",
       request,
       responseSchema: WorkerAlgorithmApplyMaskResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeExportNifti(
+    payload: WorkerExportNiftiPayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ExportNiftiWorkerResult> {
+    const request = WorkerExportNiftiRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `export-nifti-${++this.sequence}`,
+      type: "operation",
+      operation: "export.nifti",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "export.nifti",
+      pool: "background",
+      request,
+      responseSchema: WorkerExportNiftiResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeExportSeg(
+    payload: WorkerExportSegPayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ExportSegWorkerResult> {
+    const request = WorkerExportSegRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `export-seg-${++this.sequence}`,
+      type: "operation",
+      operation: "export.seg",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "export.seg",
+      pool: "background",
+      request,
+      responseSchema: WorkerExportSegResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeExportMesh(
+    payload: WorkerExportMeshPayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ExportMeshWorkerResult> {
+    const request = WorkerExportMeshRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `export-mesh-${++this.sequence}`,
+      type: "operation",
+      operation: "export.mesh",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "export.mesh",
+      pool: "background",
+      request,
+      responseSchema: WorkerExportMeshResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })

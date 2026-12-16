@@ -62,9 +62,24 @@ import {
   DraftSubmitReviewOutputSchema,
   type DraftUndoOutput,
   DraftUndoOutputSchema,
+  type DicomSegExportManifest,
   type ErrorCode,
   ErrorCodeSchema,
   type ExternalAlgorithmProvenance,
+  type ExportApprovalStatus,
+  type ExportBundleRecord,
+  type ExportFileEntry,
+  type ExportFormat,
+  type ExportInspectOutput,
+  ExportInspectOutputSchema,
+  type ExportMeshOutput,
+  ExportMeshOutputSchema,
+  type ExportNiftiOutput,
+  ExportNiftiOutputSchema,
+  type ExportSegOutput,
+  ExportSegOutputSchema,
+  type FormalSurfaceExportManifest,
+  type FormalSurfaceSimplificationMetrics,
   type HealthResponse,
   HealthResponseSchema,
   type HistoryDiffOutput,
@@ -85,6 +100,9 @@ import {
   type NiftiImportSource,
   type NiftiImportVolumeOutput,
   NiftiImportVolumeOutputSchema,
+  type NiftiExportCompression,
+  type NiftiExportVersion,
+  type NiftiLabelManifest,
   type NiftiInspectHeaderOutput,
   NiftiInspectHeaderOutputSchema,
   type NiftiMaskSegmentInput,
@@ -317,6 +335,20 @@ export {
   type AlgorithmMeasurementPayload,
   type AlgorithmSubmitResultOutput,
   type AlgorithmInspectResultOutput,
+  type ExportFormat,
+  type ExportApprovalStatus,
+  type ExportFileEntry,
+  type ExportBundleRecord,
+  type NiftiExportCompression,
+  type NiftiExportVersion,
+  type NiftiLabelManifest,
+  type ExportNiftiOutput,
+  type DicomSegExportManifest,
+  type ExportSegOutput,
+  type FormalSurfaceSimplificationMetrics,
+  type FormalSurfaceExportManifest,
+  type ExportMeshOutput,
+  type ExportInspectOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -1906,6 +1938,94 @@ function isReadableStreamLike(
   )
 }
 
+export interface ExportWaitOptions {
+  pollIntervalMs?: number
+  timeoutMs?: number
+  onProgress?: (job: JobRecord) => void
+  signal?: AbortSignal
+}
+
+export interface ExportNiftiOptions {
+  segmentation: ArtifactRef
+  segmentIds?: string[]
+  compression?: NiftiExportCompression
+  niftiVersion?: NiftiExportVersion
+  exportId?: string
+  idempotencyKey?: string
+  signal?: AbortSignal
+}
+
+export interface ExportNiftiResult {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  job: JobRecord
+  receipt: OperationReceipt | null
+  output: ExportNiftiOutput
+}
+
+export interface ExportNiftiJobHandle {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  waitForResult: (options?: ExportWaitOptions) => Promise<ExportNiftiResult>
+}
+
+export interface ExportSegOptions {
+  segmentation: ArtifactRef
+  segmentIds?: string[]
+  omitEmptyFrames?: boolean
+  seriesDescription?: string
+  exportId?: string
+  idempotencyKey?: string
+  signal?: AbortSignal
+}
+
+export interface ExportSegResult {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  job: JobRecord
+  receipt: OperationReceipt | null
+  output: ExportSegOutput
+}
+
+export interface ExportSegJobHandle {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  waitForResult: (options?: ExportWaitOptions) => Promise<ExportSegResult>
+}
+
+export interface ExportMeshOptions {
+  mesh: ArtifactRef
+  exportId?: string
+  idempotencyKey?: string
+  signal?: AbortSignal
+}
+
+export interface ExportMeshResult {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  job: JobRecord
+  receipt: OperationReceipt | null
+  output: ExportMeshOutput
+}
+
+export interface ExportMeshJobHandle {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  waitForResult: (options?: ExportWaitOptions) => Promise<ExportMeshResult>
+}
+
 export class ProjectClient {
   readonly workspaceId: string
   readonly projectId: string
@@ -2103,6 +2223,16 @@ export class ProjectClient {
       artifact: ArtifactRef,
       options?: { signal?: AbortSignal },
     ) => Promise<AlgorithmInspectResultOutput>
+  }
+
+  readonly exports: {
+    nifti: (options: ExportNiftiOptions) => Promise<ExportNiftiJobHandle>
+    seg: (options: ExportSegOptions) => Promise<ExportSegJobHandle>
+    mesh: (options: ExportMeshOptions) => Promise<ExportMeshJobHandle>
+    inspect: (
+      exportId: string,
+      options?: { signal?: AbortSignal },
+    ) => Promise<ExportInspectOutput>
   }
 
   constructor(
@@ -2331,7 +2461,238 @@ export class ProjectClient {
       ) => this.inspectAlgorithmResult(artifact, options),
     })
 
+    this.exports = Object.freeze({
+      nifti: (options: ExportNiftiOptions) => this.submitExportNifti(options),
+      seg: (options: ExportSegOptions) => this.submitExportSeg(options),
+      mesh: (options: ExportMeshOptions) => this.submitExportMesh(options),
+      inspect: (exportId: string, options?: { signal?: AbortSignal }) =>
+        this.inspectExport(exportId, options),
+    })
+
     Object.freeze(this)
+  }
+
+  async submitExportNifti(
+    options: ExportNiftiOptions,
+  ): Promise<ExportNiftiJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-export-nifti-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      ...(options.segmentIds ? { segmentIds: options.segmentIds } : {}),
+      ...(options.compression ? { compression: options.compression } : {}),
+      ...(options.niftiVersion ? { niftiVersion: options.niftiVersion } : {}),
+      ...(options.exportId ? { exportId: options.exportId } : {}),
+    }
+    const res = await this.executeOperation("export.nifti", payload, {
+      idempotencyKey,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from export.nifti.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "export.nifti",
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, { workspaceId: this.workspaceId, signal: opts?.signal }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, { workspaceId: this.workspaceId, signal: opts?.signal }),
+      waitForResult: async (waitOpts?: ExportWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `export.nifti job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "export.nifti",
+          })
+        }
+        const output = ExportNiftiOutputSchema.parse(job.result)
+        return { jobId: job.jobId, status: job.status, replayed, job, receipt: job.receipt, output }
+      },
+    }
+  }
+
+  async submitExportSeg(
+    options: ExportSegOptions,
+  ): Promise<ExportSegJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-export-seg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      ...(options.segmentIds ? { segmentIds: options.segmentIds } : {}),
+      ...(options.omitEmptyFrames !== undefined
+        ? { omitEmptyFrames: options.omitEmptyFrames }
+        : {}),
+      ...(options.seriesDescription
+        ? { seriesDescription: options.seriesDescription }
+        : {}),
+      ...(options.exportId ? { exportId: options.exportId } : {}),
+    }
+    const res = await this.executeOperation("export.seg", payload, {
+      idempotencyKey,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from export.seg.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "export.seg",
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, { workspaceId: this.workspaceId, signal: opts?.signal }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, { workspaceId: this.workspaceId, signal: opts?.signal }),
+      waitForResult: async (waitOpts?: ExportWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `export.seg job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "export.seg",
+          })
+        }
+        const output = ExportSegOutputSchema.parse(job.result)
+        return { jobId: job.jobId, status: job.status, replayed, job, receipt: job.receipt, output }
+      },
+    }
+  }
+
+  async submitExportMesh(
+    options: ExportMeshOptions,
+  ): Promise<ExportMeshJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-export-mesh-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      mesh: options.mesh,
+      ...(options.exportId ? { exportId: options.exportId } : {}),
+    }
+    const res = await this.executeOperation("export.mesh", payload, {
+      idempotencyKey,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from export.mesh.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "export.mesh",
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, { workspaceId: this.workspaceId, signal: opts?.signal }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, { workspaceId: this.workspaceId, signal: opts?.signal }),
+      waitForResult: async (waitOpts?: ExportWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `export.mesh job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "export.mesh",
+          })
+        }
+        const output = ExportMeshOutputSchema.parse(job.result)
+        return { jobId: job.jobId, status: job.status, replayed, job, receipt: job.receipt, output }
+      },
+    }
+  }
+
+  async inspectExport(
+    exportId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ExportInspectOutput> {
+    const res = await this.executeOperation(
+      "export.inspect",
+      { schemaVersion: 1, exportId },
+      { signal: options?.signal },
+    )
+    if (isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected synchronous response from export.inspect.",
+        httpStatus: 202,
+        retryable: false,
+        operationId: "export.inspect",
+      })
+    }
+    return ExportInspectOutputSchema.parse(res.data)
   }
 
   async submitSpatialVolume(
