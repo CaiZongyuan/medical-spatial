@@ -104,6 +104,7 @@ export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
   const [verdictReason, setVerdictReason] = React.useState("")
   const [selectedAdoptSegments, setSelectedAdoptSegments] = React.useState<string[]>([])
   const [lastReviewId, setLastReviewId] = React.useState(review.reviewId)
+  const pointerPeekHeldRef = React.useRef(false)
 
   if (lastReviewId !== review.reviewId) {
     setLastReviewId(review.reviewId)
@@ -290,13 +291,38 @@ export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
                 type="button"
                 aria-pressed={spacePeekingBaseline}
                 data-testid="review-peek-baseline-btn"
-                title="按住空格键 (Space) 或按住此按钮暂看纯基线，松开即恢复差异叠加"
-                onPointerDown={() => onToggleSpacePeek(true)}
-                onPointerUp={() => onToggleSpacePeek(false)}
-                onPointerLeave={() => {
-                  if (spacePeekingBaseline) onToggleSpacePeek(false)
+                title="按住空格键 (Space) 或按住此按钮暂看纯基线，松开即恢复差异叠加；键盘聚焦此按钮按 Enter/Space 可切换"
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return
+                  pointerPeekHeldRef.current = true
+                  onToggleSpacePeek(true)
                 }}
-                onClick={() => onToggleSpacePeek(!spacePeekingBaseline)}
+                onPointerUp={() => {
+                  if (pointerPeekHeldRef.current) {
+                    onToggleSpacePeek(false)
+                  }
+                }}
+                onPointerCancel={() => {
+                  if (pointerPeekHeldRef.current) {
+                    pointerPeekHeldRef.current = false
+                    onToggleSpacePeek(false)
+                  }
+                }}
+                onPointerLeave={() => {
+                  if (pointerPeekHeldRef.current) {
+                    pointerPeekHeldRef.current = false
+                    onToggleSpacePeek(false)
+                  }
+                }}
+                onClick={(e) => {
+                  if (pointerPeekHeldRef.current) {
+                    pointerPeekHeldRef.current = false
+                    return
+                  }
+                  if (e.detail === 0) {
+                    onToggleSpacePeek(!spacePeekingBaseline)
+                  }
+                }}
                 className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                   spacePeekingBaseline
                     ? "bg-amber-600 text-white"

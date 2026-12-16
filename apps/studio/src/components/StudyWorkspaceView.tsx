@@ -222,6 +222,14 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return false
 }
 
+const INTERACTIVE_SPACE_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="combobox"]'
+
+function isSpaceConsumingInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR))
+}
+
 export function StudyWorkspaceView({
   client,
   workspaceId,
@@ -1713,6 +1721,9 @@ export function StudyWorkspaceView({
 
       const isSpace = event.code === "Space" || event.key === " "
       if (isSpace && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (isSpaceConsumingInteractiveTarget(event.target)) return
+        const curDiff = commentReviewController.getState().activeReviewDiff
+        if (!curDiff || curDiff.viewLayout !== "overlay") return
         event.preventDefault()
         if (!event.repeat) {
           commentReviewController.setSpacePeekingBaseline(true)
@@ -2241,6 +2252,11 @@ export function StudyWorkspaceView({
       setLiveAnnouncement(
         `已定位审核 ${reviewId} 首个变化层 z=${opened.firstChangedSlice ?? targetVoxel[2]}。`,
       )
+      queueMicrotask(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="review-diff-banner"]')
+          ?.focus({ preventScroll: true })
+      })
     },
     [
       commentReviewController,

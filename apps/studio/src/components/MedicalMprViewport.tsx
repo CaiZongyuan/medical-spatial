@@ -1220,6 +1220,7 @@ export function MedicalMprViewport({
   }
 
   const handleDoubleClick = () => {
+    if (disableEditing) return
     if (activeTool === "comment-roi" && activeCommentRoiPoints.length >= 3) {
       onFinalizeCommentRoi?.(plane, sliceIndex)
       return

@@ -2765,6 +2765,12 @@ function StudioWorkbenchShell({
                     sidebarCollapsed: userSidebarCollapsed,
                   })
                 }
+                syncUrlRouteHint({
+                  view: "history",
+                  projectId: nextPid,
+                  volumeId: null,
+                  sliceIndex: null,
+                })
               }}
               onOpenReviewInStudy={(study, reviewId, targetSlice) => {
                 openStudy(study, {

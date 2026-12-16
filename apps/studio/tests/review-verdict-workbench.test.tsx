@@ -392,6 +392,16 @@ interface MockHarnessOptions {
     | "stale_conflict"
     | "slow_succeed"
   readonly approveDeferred?: { promise: Promise<void> }
+  readonly runInspectHandler?: (
+    runId: string,
+    projectId: string,
+    signal?: AbortSignal | null,
+  ) => Promise<Response | null>
+  readonly runReplayHandler?: (
+    runId: string,
+    projectId: string,
+    signal?: AbortSignal | null,
+  ) => Promise<Response | null>
 }
 
 function createMs46FetchHarness(options: MockHarnessOptions = {}) {
@@ -995,6 +1005,10 @@ function createMs46FetchHarness(options: MockHarnessOptions = {}) {
 
       if (opId === "run.inspect") {
         const runId = String(inp.runId ?? "")
+        if (options.runInspectHandler) {
+          const custom = await options.runInspectHandler(runId, projId, init?.signal)
+          if (custom) return custom
+        }
         const run = (runsByProject[projId] ?? []).find((r) => r.runId === runId)
         if (!run) {
           return jsonRes(
@@ -1121,6 +1135,10 @@ function createMs46FetchHarness(options: MockHarnessOptions = {}) {
       if (opId === "run.replay") {
         replayCallCount += 1
         const runId = String(inp.runId ?? "")
+        if (options.runReplayHandler) {
+          const custom = await options.runReplayHandler(runId, projId, init?.signal)
+          if (custom) return custom
+        }
         return jsonRes({
           ok: true,
           operationId: opId,
@@ -2300,5 +2318,328 @@ describe("MS-46 (UI-02.b) Review Diff Overlay, Synced Side-by-Side, Human Verdic
     )
     expect(generic.kind).toBe("error")
     expect(generic.recoveryHint).toContain("已保留")
+  })
+
+  it("B1 & B2 regressions: Space does not hijack focused buttons or side-by-side layout; pointer hold-release on peek button never sticks ON", async () => {
+    const harness = createMs46FetchHarness()
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:46199",
+      workspaceId: "ws-ms46",
+      token: "test-token",
+      fetch: harness.fetchImpl,
+    })
+    const root = createRoot(container)
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={client}
+          workspaceId="ws-ms46"
+          study={makeStudy("proj-ms46-a")}
+          sliceIndex={22}
+          activeDraftId={null}
+          onSliceChange={() => {}}
+          onSelectDraft={() => {}}
+          onCreateDraft={async () => {
+            throw new Error("unexpected")
+          }}
+          onOpenImportSeg={() => {}}
+          onReturnToProject={() => {}}
+          onRefreshStudy={async () => {}}
+        />,
+      )
+    })
+    await flushUi(80)
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="review-queue-open-diff-rev-ms46-1"]')!
+        .click()
+    })
+    await flushUi(80)
+
+    const banner = container.querySelector('[data-testid="review-diff-banner"]')!
+
+    // B1a: Focusing a <button> and pressing Space MUST NOT hijack Space for baseline peek!
+    const nextBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="review-diff-next-slice-btn"]',
+    )!
+    await act(async () => {
+      nextBtn.focus()
+      nextBtn.dispatchEvent(
+        new KeyboardEvent("keydown", { code: "Space", key: " ", bubbles: true }),
+      )
+    })
+    expect(banner.getAttribute("data-space-peeking")).toBe("false")
+    expect(banner.getAttribute("data-overlay-mode")).toBe("diff")
+    nextBtn.blur()
+
+    // B2a: Pointer press + release + browser click (detail=1) on "暂看基线 (Space)" MUST NOT stick ON!
+    const peekBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="review-peek-baseline-btn"]',
+    )!
+    await act(async () => {
+      peekBtn.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+      )
+    })
+    expect(banner.getAttribute("data-space-peeking")).toBe("true")
+
+    await act(async () => {
+      peekBtn.dispatchEvent(
+        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+      )
+      peekBtn.dispatchEvent(
+        new MouseEvent("click", { detail: 1, bubbles: true }),
+      )
+    })
+    expect(banner.getAttribute("data-space-peeking")).toBe("false")
+    expect(banner.getAttribute("data-overlay-mode")).toBe("diff")
+
+    // B2b: Keyboard activation (click with detail=0) toggles cleanly ON then OFF!
+    await act(async () => {
+      peekBtn.dispatchEvent(new MouseEvent("click", { detail: 0, bubbles: true }))
+    })
+    expect(banner.getAttribute("data-space-peeking")).toBe("true")
+    await act(async () => {
+      peekBtn.dispatchEvent(new MouseEvent("click", { detail: 0, bubbles: true }))
+    })
+    expect(banner.getAttribute("data-space-peeking")).toBe("false")
+
+    // B1b: In side-by-side layout, Hold-Space MUST NOT activate baseline peek!
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="review-layout-side-by-side"]')!
+        .click()
+    })
+    expect(banner.getAttribute("data-view-layout")).toBe("side-by-side")
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { code: "Space", key: " ", bubbles: true }),
+      )
+    })
+    expect(banner.getAttribute("data-space-peeking")).toBe("false")
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B3 regression: ResearchHistoryView surfaces role=alert + Retry on runs.inspect and runs.replay failures without hiding loaded steps", async () => {
+    let failInspect = true
+    let failReplay = true
+    const harness = createMs46FetchHarness({
+      runInspectHandler: async () => {
+        if (failInspect) {
+          return jsonRes(
+            {
+              ok: false,
+              operationId: "run.inspect",
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "Simulated run.inspect backend error",
+                retryable: true,
+              },
+            },
+            500,
+          )
+        }
+        return null
+      },
+      runReplayHandler: async () => {
+        if (failReplay) {
+          return jsonRes(
+            {
+              ok: false,
+              operationId: "run.replay",
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "Simulated archived replay failure",
+                retryable: true,
+              },
+            },
+            500,
+          )
+        }
+        return null
+      },
+    })
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:46199",
+      workspaceId: "ws-ms46",
+      token: "test-token",
+      fetch: harness.fetchImpl,
+    })
+
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <ResearchHistoryView
+          client={client}
+          workspaceId="ws-ms46"
+          authorizedProjects={[
+            {
+              projectId: "proj-ms46-a",
+              name: "肝脏复核项目 A",
+              createdAt: MOCK_TIME,
+              updatedAt: MOCK_TIME,
+            },
+          ]}
+          activeProjectId="proj-ms46-a"
+          projectDetail={null}
+          onSelectProject={() => {}}
+          onOpenReviewInStudy={() => {}}
+          onOpenStudyAtSlice={() => {}}
+        />,
+      )
+    })
+    await flushUi(80)
+
+    // 1. run.inspect fails -> renders role="alert" with Retry button
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="history-run-inspect-run-ms46-a1"]')!
+        .click()
+    })
+    await flushUi(80)
+
+    const inspectErrEl = container.querySelector('[data-testid="history-run-inspect-error"]')
+    expect(inspectErrEl).not.toBeNull()
+    expect(inspectErrEl!.getAttribute("role")).toBe("alert")
+    expect(inspectErrEl!.textContent).toContain("INTERNAL_ERROR")
+
+    // 2. Retry run.inspect (now succeeds) while run.replay still fails ->
+    //    loaded step list stays visible AND replay failure renders role="alert" + Retry!
+    failInspect = false
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="history-run-inspect-retry-btn"]')!
+        .click()
+    })
+    await flushUi(80)
+
+    expect(container.querySelector('[data-testid="history-run-inspect-error"]')).toBeNull()
+    expect(container.querySelector('[data-testid="history-run-events-list"]')).not.toBeNull()
+    const replayErrEl = container.querySelector('[data-testid="history-run-replay-error"]')
+    expect(replayErrEl).not.toBeNull()
+    expect(replayErrEl!.getAttribute("role")).toBe("alert")
+    expect(replayErrEl!.textContent).toContain("Simulated archived replay failure")
+
+    // 3. Retry run.replay (now succeeds) -> clears alert and shows read-only replay badge!
+    failReplay = false
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="history-run-replay-retry-btn"]')!
+        .click()
+    })
+    await flushUi(80)
+
+    expect(container.querySelector('[data-testid="history-run-replay-error"]')).toBeNull()
+    expect(
+      container.querySelector('[data-testid="history-run-replay-badge"]')?.textContent,
+    ).toContain("副作用=0")
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B4 regression: switching projects / refreshHistory cancels in-flight run.inspect so late Project A response never renders under Project B", async () => {
+    let releaseProjAInspect!: () => void
+    let projASignalAborted = false
+    const projADeferred = new Promise<void>((resolve) => {
+      releaseProjAInspect = resolve
+    })
+    const harness = createMs46FetchHarness({
+      runInspectHandler: async (runId, projectId, signal) => {
+        if (projectId === "proj-ms46-a" && runId === "run-ms46-a1") {
+          signal?.addEventListener("abort", () => {
+            projASignalAborted = true
+          })
+          await projADeferred
+        }
+        return null
+      },
+    })
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:46199",
+      workspaceId: "ws-ms46",
+      token: "test-token",
+      fetch: harness.fetchImpl,
+    })
+
+    const projects = [
+      {
+        projectId: "proj-ms46-a",
+        name: "肝脏复核项目 A",
+        createdAt: MOCK_TIME,
+        updatedAt: MOCK_TIME,
+      },
+      {
+        projectId: "proj-ms46-b",
+        name: "对照项目 B",
+        createdAt: MOCK_TIME,
+        updatedAt: MOCK_TIME,
+      },
+    ]
+
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <ResearchHistoryView
+          client={client}
+          workspaceId="ws-ms46"
+          authorizedProjects={projects}
+          activeProjectId="proj-ms46-a"
+          projectDetail={null}
+          onSelectProject={() => {}}
+          onOpenReviewInStudy={() => {}}
+          onOpenStudyAtSlice={() => {}}
+        />,
+      )
+    })
+    await flushUi(80)
+
+    // Start inspecting Project A run (stays in flight)
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="history-run-inspect-run-ms46-a1"]')!
+        .click()
+    })
+    expect(container.querySelector('[data-testid="history-run-detail-panel"]')).not.toBeNull()
+
+    // Switch to Project B BEFORE Project A inspect resolves!
+    await act(async () => {
+      root.render(
+        <ResearchHistoryView
+          client={client}
+          workspaceId="ws-ms46"
+          authorizedProjects={projects}
+          activeProjectId="proj-ms46-b"
+          projectDetail={null}
+          onSelectProject={() => {}}
+          onOpenReviewInStudy={() => {}}
+          onOpenStudyAtSlice={() => {}}
+        />,
+      )
+    })
+    await flushUi(60)
+    expect(projASignalAborted).toBe(true)
+
+    // Now release the late Project A inspect response!
+    releaseProjAInspect()
+    await flushUi(80)
+
+    // Project B MUST NOT render Project A's run detail panel!
+    expect(container.querySelector('[data-testid="history-run-detail-panel"]')).toBeNull()
+    expect(
+      container
+        .querySelector('[data-testid="research-history-view"]')
+        ?.getAttribute("data-project-id"),
+    ).toBe("proj-ms46-b")
+
+    await act(async () => {
+      root.unmount()
+    })
   })
 })

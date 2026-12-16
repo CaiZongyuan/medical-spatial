@@ -136,6 +136,7 @@ export function ResearchHistoryView({
   const [selectedRunId, setSelectedRunId] = React.useState<string | null>(null)
   const [inspectLoading, setInspectLoading] = React.useState(false)
   const [inspectError, setInspectError] = React.useState<StudioDiagnosticError | null>(null)
+  const [replayError, setReplayError] = React.useState<StudioDiagnosticError | null>(null)
   const [inspectedRun, setInspectedRun] = React.useState<RunInspectOutput | null>(null)
   const [replayedRun, setReplayedRun] = React.useState<RunReplayOutput | null>(null)
 
@@ -160,6 +161,11 @@ export function ResearchHistoryView({
     const controller = new AbortController()
     abortRef.current = controller
 
+    // B4: Immediately cancel any in-flight run.inspect / run.replay from prior project/refresh!
+    inspectGenRef.current += 1
+    inspectAbortRef.current?.abort()
+    inspectAbortRef.current = null
+
     // Immediately clear prior project's data so Project A never flashes under Project B
     setRuns([])
     setReviews([])
@@ -167,9 +173,11 @@ export function ResearchHistoryView({
     setLoadedProjectId(activeProjectId)
     setError(null)
     setSelectedRunId(null)
+    setInspectLoading(false)
     setInspectedRun(null)
     setReplayedRun(null)
     setInspectError(null)
+    setReplayError(null)
 
     if (!workspaceId || !activeProjectId) {
       setLoading(false)
@@ -299,6 +307,7 @@ export function ResearchHistoryView({
   const handleInspectRun = React.useCallback(
     async (run: ResearchRunRecord) => {
       if (!workspaceId || !activeProjectId) return
+      const targetProjectId = activeProjectId
       const gen = ++inspectGenRef.current
       inspectAbortRef.current?.abort()
       const controller = new AbortController()
@@ -307,16 +316,23 @@ export function ResearchHistoryView({
       setSelectedRunId(run.runId)
       setInspectLoading(true)
       setInspectError(null)
+      setReplayError(null)
       setInspectedRun(null)
       setReplayedRun(null)
 
       try {
-        const pc = client.projects.open(activeProjectId, { workspaceId })
+        const pc = client.projects.open(targetProjectId, { workspaceId })
         const inspected = await pc.runs.inspect(run.runId, {
           includeEvents: true,
           signal: controller.signal,
         })
-        if (gen !== inspectGenRef.current || controller.signal.aborted) return
+        if (
+          gen !== inspectGenRef.current ||
+          controller.signal.aborted ||
+          inspected.run.projectId !== targetProjectId
+        ) {
+          return
+        }
         setInspectedRun(inspected)
 
         if (run.latestArchiveRef) {
@@ -325,11 +341,26 @@ export function ResearchHistoryView({
               runId: run.runId,
               signal: controller.signal,
             })
-            if (gen === inspectGenRef.current && !controller.signal.aborted) {
+            if (
+              gen === inspectGenRef.current &&
+              !controller.signal.aborted &&
+              replayed.projectId === targetProjectId
+            ) {
               setReplayedRun(replayed)
             }
-          } catch {
-            // Replay is strictly read-only optional enrichment when archive manifest exists
+          } catch (replayErr) {
+            if (
+              gen === inspectGenRef.current &&
+              !controller.signal.aborted &&
+              !isAbortError(replayErr)
+            ) {
+              setReplayError(
+                toStudioDiagnosticError(
+                  replayErr,
+                  "归档只读回放失败，已保留已加载的运行步骤列表。",
+                ),
+              )
+            }
           }
         }
         if (gen === inspectGenRef.current && !controller.signal.aborted) {
@@ -348,6 +379,11 @@ export function ResearchHistoryView({
       }
     },
     [client, workspaceId, activeProjectId],
+  )
+
+  const selectedRunRecord = React.useMemo(
+    () => (selectedRunId ? runs.find((r) => r.runId === selectedRunId) ?? null : null),
+    [runs, selectedRunId],
   )
 
   const reviewById = React.useMemo(() => {
@@ -797,11 +833,57 @@ export function ResearchHistoryView({
               {inspectLoading ? (
                 <p className="text-muted-foreground">正在只读加载运行步骤与证据…</p>
               ) : inspectError ? (
-                <p className="text-destructive">
-                  加载失败 ({inspectError.code}): {inspectError.message}
-                </p>
+                <Alert variant="destructive" data-testid="history-run-inspect-error">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangleIcon className="size-4 shrink-0" aria-hidden="true" />
+                    <AlertTitle>
+                      读取研究运行详情失败 ({inspectError.code})
+                    </AlertTitle>
+                  </div>
+                  <AlertDescription>{inspectError.message}</AlertDescription>
+                  {selectedRunRecord ? (
+                    <div className="mt-2">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        data-testid="history-run-inspect-retry-btn"
+                        onClick={() => void handleInspectRun(selectedRunRecord)}
+                      >
+                        <RefreshCwIcon className="mr-1 size-3" aria-hidden="true" />
+                        重试加载运行详情
+                      </Button>
+                    </div>
+                  ) : null}
+                </Alert>
               ) : inspectedRun ? (
                 <div className="flex flex-col gap-2">
+                  {replayError ? (
+                    <Alert variant="destructive" data-testid="history-run-replay-error">
+                      <div className="flex items-center gap-2">
+                        <AlertTriangleIcon className="size-4 shrink-0" aria-hidden="true" />
+                        <AlertTitle>
+                          归档只读回放失败 ({replayError.code})
+                        </AlertTitle>
+                      </div>
+                      <AlertDescription>{replayError.message}</AlertDescription>
+                      {selectedRunRecord ? (
+                        <div className="mt-2">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            data-testid="history-run-replay-retry-btn"
+                            onClick={() => void handleInspectRun(selectedRunRecord)}
+                          >
+                            <RefreshCwIcon className="mr-1 size-3" aria-hidden="true" />
+                            重试只读回放
+                          </Button>
+                        </div>
+                      ) : null}
+                    </Alert>
+                  ) : null}
+
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]">
                     <span>状态: {runStatusLabel(inspectedRun.run.status)}</span>
                     <span>
