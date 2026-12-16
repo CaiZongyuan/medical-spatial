@@ -1747,7 +1747,7 @@ async function runStressTier1000x104({
     })
     await new Promise((r) => requestAnimationFrame(() => r()))
     const st = window.__MS_HOST_MPR__.getState()
-    const bannerEl = document.querySelector('[data-testid="mpr-status-banner"]')
+    const bannerEl = document.querySelector('[data-testid="mpr-degradation-banner"]')
     return {
       degradationLevel: st.telemetry.degradationLevel,
       renderStrategy: st.telemetry.renderStrategy,
@@ -1997,8 +1997,7 @@ async function runStressTier1000x104({
       gpuBytesDuringDegradation: degradedSnap.gpuTextureBytes,
       degradationReasons: degradedSnap.degradationReasons,
       uiDegradationBannerVisible:
-        degradedSnap.bannerText.toLowerCase().includes("degrad") ||
-        degradedSnap.renderStrategy === "local-fullres-reslice",
+        degradedSnap.bannerText.toLowerCase().includes("degrad"),
       maxLpsDeltaMm,
       huDelta,
       recoveredRenderStrategy: recoveredSnap.renderStrategy,

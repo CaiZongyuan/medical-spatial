@@ -2699,6 +2699,7 @@ export class ViewerController {
         )
       }
       if (this.isStaleOrAborted(gen, signal)) return
+      this.overlayRevision += 1
       this.evaluateResourceBudget()
       this.capturePinnedRecoverySnapshot()
       this.renderAllPlanes()
@@ -2834,6 +2835,7 @@ export class ViewerController {
         axialSliceMasks: prev?.axialSliceMasks ?? new Map(),
       }
     })
+    this.overlayRevision += 1
   }
 
   private commitAxialSliceIntoSharedVolume(slice: ViewerAxialSliceData): void {

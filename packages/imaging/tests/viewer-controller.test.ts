@@ -1057,4 +1057,134 @@ describe("@medical-spatial/imaging ViewerController (MS-17)", () => {
     controller.dispose()
     container.remove()
   })
+
+  it("invalidates cached overlay mask immediately when hydrateMpr=false segmentation slice finishes after an in-flight render", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    const canvasLastImageData = new WeakMap<HTMLCanvasElement, Uint8ClampedArray>()
+    const overlayLastDrawnSource = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>()
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+
+    HTMLCanvasElement.prototype.getContext = function patchedGetContext(
+      this: HTMLCanvasElement,
+      contextId: string,
+    ): unknown {
+      if (contextId !== "2d") {
+        return null
+      }
+      const canvas = this
+      return {
+        imageSmoothingEnabled: true,
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        font: "",
+        textAlign: "left",
+        clearRect() {},
+        fillRect() {},
+        save() {},
+        restore() {},
+        translate() {},
+        scale() {},
+        setTransform() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fillText() {},
+        createImageData(w: number, h: number) {
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }
+        },
+        putImageData(imgData: { data: Uint8ClampedArray }) {
+          canvasLastImageData.set(canvas, new Uint8ClampedArray(imgData.data))
+        },
+        drawImage(source: HTMLCanvasElement) {
+          if (source && canvas.dataset?.testid?.includes("overlay")) {
+            overlayLastDrawnSource.set(canvas, source)
+          }
+        },
+      }
+    } as typeof HTMLCanvasElement.prototype.getContext
+
+    const countNonZeroAlphaPixels = (rgba: Uint8ClampedArray | undefined): number => {
+      if (!rgba) return 0
+      let count = 0
+      for (let i = 3; i < rgba.length; i += 4) {
+        if (rgba[i]! > 0) count += 1
+      }
+      return count
+    }
+
+    try {
+      let releaseMaskSlice!: () => void
+      const maskGate = new Promise<void>((resolve) => {
+        releaseMaskSlice = resolve
+      })
+      let maskRequestsStarted = 0
+      const base = createSyntheticFixture()
+      const dataSource: ViewerDataSource = {
+        ...base.dataSource,
+        async readSegmentMaskSlice(segRef, segmentId, z, opts) {
+          maskRequestsStarted += 1
+          await maskGate
+          return base.dataSource.readSegmentMaskSlice!(segRef, segmentId, z, opts)
+        },
+      }
+
+      const controller = mountViewer({
+        container,
+        dataSource,
+        autoHydrateMpr: false,
+        prefetchRadius: 0,
+      })
+
+      await controller.open(VOL_REF, {
+        initialSliceIndex: 5,
+        hydrateMpr: false,
+        segmentation: SEG_REF,
+      })
+
+      // Wait until getSegmentationMetadata has run and readSegmentMaskSlice is in flight
+      for (let i = 0; i < 10 && maskRequestsStarted === 0; i += 1) {
+        await Promise.resolve()
+      }
+      expect(maskRequestsStarted).toBeGreaterThanOrEqual(1)
+
+      // Trigger an in-flight render (e.g. window/level adjustment) before mask slices resolve.
+      // This primes the axial overlay maskCanvas cache with empty pixels.
+      controller.setWindowLevel(350, 50)
+
+      const axialOverlay = container.querySelector(
+        '[data-testid="ms-viewer-overlay-axial"]',
+      ) as HTMLCanvasElement | null
+      expect(axialOverlay).not.toBeNull()
+      const maskCanvasBefore = axialOverlay
+        ? overlayLastDrawnSource.get(axialOverlay)
+        : undefined
+      expect(
+        countNonZeroAlphaPixels(
+          maskCanvasBefore ? canvasLastImageData.get(maskCanvasBefore) : undefined,
+        ),
+      ).toBe(0)
+
+      // Now let readSegmentMaskSlice resolve and wait for loadSegmentationMetadataAndSlice to finish
+      releaseMaskSlice()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      const maskCanvasAfter = axialOverlay
+        ? overlayLastDrawnSource.get(axialOverlay)
+        : undefined
+      const nonZeroOverlayPixelsAfterLoad = countNonZeroAlphaPixels(
+        maskCanvasAfter ? canvasLastImageData.get(maskCanvasAfter) : undefined,
+      )
+      // On synthetic slice z=5, Liver covers [2..13]x[2..11] = 12*10 = 120 pixels (Tumor is inside Liver)
+      expect(nonZeroOverlayPixelsAfterLoad).toBe(120)
+
+      controller.dispose()
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext
+      container.remove()
+    }
+  })
 })
