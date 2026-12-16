@@ -28,6 +28,8 @@ import {
   type PartitionPolicy,
   type PatchEncoding,
   PatchEncodingSchema,
+  type ReviewMode,
+  ReviewModeSchema,
   type ReviewStatus,
   ReviewStatusSchema,
   SCHEMA_VERSION,
@@ -80,6 +82,11 @@ Commands:
   review validate                       Run independent spatial/asset/mask/job validation on a pinned candidate revision
   review inspect                        Inspect an immutable ReviewRequest, its validation report, and per-object/per-slice diffs
   review list                           List review requests in a project (filterable by status, artifact, or draft)
+  review approve                        Atomically approve a pending ReviewRequest (human-only, CAS on approvedHead)
+  review reject                         Reject a pending ReviewRequest with mandatory reason (leaves approvedHead unchanged)
+  review adopt-to-draft                 Open a new draft from current approvedHead recording adoptedFromReviewId provenance
+  review approved-head                  Query live approvedHead, project review policy, and historical approval audit trail
+  review set-policy                     Configure project review policy ('multi-reviewer' or 'solo-research', human admin only)
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
@@ -145,9 +152,14 @@ Project & Query Options:
   --candidate <segId>@<rev>             Pinned candidate segmentation ref (for 'review validate', 'draft submit-review')
   --validation <validationId>           Passed validationId from 'review validate' (for 'draft submit-review')
   --content-hash <sha256>               Optional expected collection contentHash (for 'draft submit-review')
-  --review <reviewId>                   Review request identifier (for 'review inspect')
+  --review <reviewId>                   Review request identifier (for 'review inspect/approve/reject/adopt-to-draft')
   --review-id <reviewId>                Optional explicit review request identifier (for 'draft submit-review')
-  --note <text>                         Optional submission note (for 'draft submit-review')
+  --base-approved <segId>@<rev>|null    Expected current approvedHead for CAS check (for 'review approve')
+  --explicit-self-review                Explicit self-review confirmation in solo-research mode (for 'review approve')
+  --reason <text>                       Approval note or mandatory rejection rationale (for 'review approve/reject')
+  --mode <multi-reviewer|solo-research> Project review policy mode (for 'review set-policy')
+  --adopted-from-review <reviewId>      Optional source reviewId provenance (for 'draft create')
+  --note <text>                         Optional submission or partial-adoption note
   --per-slice / --no-per-slice          Include or omit per-slice diff breakdown (for 'review inspect')
   --artifact <segId>                    Optional artifactId filter (for 'draft list')
   --status <open|submitted|closed>      Optional status filter (for 'draft list')
@@ -944,6 +956,11 @@ export async function runMedicalCli(
         "content-hash": { type: "string" },
         review: { type: "string" },
         "review-id": { type: "string" },
+        "base-approved": { type: "string" },
+        "explicit-self-review": { type: "boolean" },
+        reason: { type: "string" },
+        mode: { type: "string" },
+        "adopted-from-review": { type: "string" },
         note: { type: "string" },
         "per-slice": { type: "boolean" },
         "no-per-slice": { type: "boolean" },
@@ -3684,9 +3701,18 @@ export async function runMedicalCli(
         const idempotencyKey =
           values["idempotency-key"]?.trim() ||
           `cli-draft-create-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const adoptedSegmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0)
+          : undefined
         const created = await projectClient.drafts.create({
           base,
           draftId: values["draft-id"]?.trim() || undefined,
+          adoptedFromReviewId: values["adopted-from-review"]?.trim() || undefined,
+          adoptedSegmentIds,
+          adoptionNote: values.note?.trim() || undefined,
           idempotencyKey,
         })
         if (jsonMode) {
@@ -4728,9 +4754,247 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "approve") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        const candidateRaw = values.candidate?.trim()
+        const baseApprovedRaw = values["base-approved"]?.trim()
+        const contentHash = values["content-hash"]?.trim()
+        const validationId = values.validation?.trim()
+        if (
+          !reviewId ||
+          !candidateRaw ||
+          baseApprovedRaw === undefined ||
+          !contentHash ||
+          !validationId
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--review <reviewId>", "--candidate <segId>@<rev>", "--base-approved <segId>@<rev>|null", "--content-hash <sha256>", and "--validation <validationId>" are required for "medical review approve".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedCandidate = parsePinnedArtifactRef(candidateRaw)
+        const expectedBaseApproved =
+          baseApprovedRaw.toLowerCase() === "null"
+            ? null
+            : parsePinnedArtifactRef(baseApprovedRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-approve-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const approved = await projectClient.reviews.approve({
+          reviewId,
+          expectedCandidate,
+          expectedBaseApproved,
+          expectedContentHash: contentHash,
+          validationId,
+          explicitSelfReview: Boolean(values["explicit-self-review"]),
+          reason: values.reason?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = approved
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.approve",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Approved: ${data.reviewId} approvedHead=${data.approvedHead.id}@${data.approvedHead.revision} (prev=${data.previousApprovedHead ? `${data.previousApprovedHead.id}@${data.previousApprovedHead.revision}` : "null"}) decidedBy=${data.decidedBy} selfReviewed=${data.selfReviewed} mode=${data.reviewMode} policyV=${data.policyVersion}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "reject") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        const reason = values.reason?.trim()
+        if (!reviewId || !reason) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--review <reviewId>" and "--reason <text>" are required for "medical review reject".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedCandidate = values.candidate?.trim()
+          ? parsePinnedArtifactRef(values.candidate.trim())
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-reject-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const rejected = await projectClient.reviews.reject({
+          reviewId,
+          reason,
+          expectedCandidate,
+          expectedContentHash: values["content-hash"]?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = rejected
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.reject",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Rejected: ${data.reviewId} decidedBy=${data.decidedBy} currentApprovedHead=${data.currentApprovedHead ? `${data.currentApprovedHead.id}@${data.currentApprovedHead.revision}` : "null"} reason=${data.reason}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "adopt-to-draft") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        if (!reviewId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--review <reviewId>" is required for "medical review adopt-to-draft".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const base = values.from?.trim()
+          ? parsePinnedArtifactRef(values.from.trim())
+          : undefined
+        const adoptedSegmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0)
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-adopt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const adopted = await projectClient.reviews.adoptToDraft({
+          reviewId,
+          base,
+          draftId: values["draft-id"]?.trim() || undefined,
+          adoptedSegmentIds,
+          note: values.note?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = adopted
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.adoptToDraft",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Adopted Draft: ${data.draft.draftId} fromReview=${data.sourceReviewId} base=${data.base.id}@${data.base.revision} baseApproved=${data.baseApproved ? `${data.baseApproved.id}@${data.baseApproved.revision}` : "null"} author=${data.authorId}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "approved-head") {
+        const artifactId = values.artifact?.trim() || positionals[2]?.trim()
+        if (!artifactId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--artifact <segId>" is required for "medical review approved-head".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const headInfo = await projectClient.reviews.getApprovedHead(artifactId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.getApprovedHead",
+                data: headInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Artifact: ${headInfo.artifactId} status=${headInfo.status} approvedHead=${headInfo.approvedHead ? `${headInfo.approvedHead.id}@${headInfo.approvedHead.revision}` : "null"} latestRevision=${headInfo.latestRevision} mode=${headInfo.policy.mode} (v${headInfo.policy.policyVersion}) historyCount=${headInfo.approvalHistory.length}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "set-policy") {
+        const modeRaw = values.mode?.trim() || positionals[2]?.trim()
+        const parsedMode = ReviewModeSchema.safeParse(modeRaw)
+        if (!parsedMode.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--mode <multi-reviewer|solo-research>" is required for "medical review set-policy".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-set-policy-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const updated = await projectClient.reviews.setPolicy({
+          mode: parsedMode.data as ReviewMode,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = updated
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.setPolicy",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Policy: project=${data.projectId} mode=${data.policy.mode} version=${data.policy.policyVersion} allowSelfReview=${data.policy.allowSelfReviewWithExplicitFlag}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown review subcommand "${sub ?? ""}". Expected "validate", "inspect", or "list".`,
+        message: `Unknown review subcommand "${sub ?? ""}". Expected "validate", "inspect", "list", "approve", "reject", "adopt-to-draft", "approved-head", or "set-policy".`,
         httpStatus: 400,
         retryable: false,
       })

@@ -52,6 +52,48 @@ export type ValidationReport = z.infer<typeof ValidationReportSchema>
 export const ReviewStatusSchema = z.enum(["pending", "approved", "rejected"])
 export type ReviewStatus = z.infer<typeof ReviewStatusSchema>
 
+export const ReviewModeSchema = z.enum(["multi-reviewer", "solo-research"])
+export type ReviewMode = z.infer<typeof ReviewModeSchema>
+
+export const ReviewPolicySchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  policyVersion: z.number().int().min(1),
+  mode: ReviewModeSchema,
+  allowSelfReviewWithExplicitFlag: z.boolean(),
+  updatedBy: SafeIdSchema.optional(),
+  updatedAt: z.iso.datetime().optional(),
+})
+export type ReviewPolicy = z.infer<typeof ReviewPolicySchema>
+
+export const ApprovedHeadRecordSchema = z.looseObject({
+  artifactRef: ArtifactRefSchema,
+  reviewId: SafeIdSchema.nullable(),
+  approvedBy: SafeIdSchema,
+  approvedAt: z.iso.datetime(),
+})
+export type ApprovedHeadRecord = z.infer<typeof ApprovedHeadRecordSchema>
+
+export const ReviewApprovalHistoryEntrySchema = z.looseObject({
+  reviewId: SafeIdSchema,
+  draftId: SafeIdSchema,
+  candidate: ArtifactRefSchema,
+  baseApproved: ArtifactRefSchema.nullable(),
+  contentHash: Sha256HexSchema,
+  validationId: SafeIdSchema,
+  submittedBy: SafeIdSchema,
+  submittedAt: z.iso.datetime(),
+  decidedBy: SafeIdSchema,
+  decidedAt: z.iso.datetime(),
+  reason: SafePublicStringSchema.nullable(),
+  selfReviewed: z.boolean(),
+  policyVersion: z.number().int().min(1),
+  reviewMode: ReviewModeSchema,
+  isCurrentApprovedHead: z.boolean(),
+})
+export type ReviewApprovalHistoryEntry = z.infer<
+  typeof ReviewApprovalHistoryEntrySchema
+>
+
 export const ReviewDecisionSchema = z.enum([
   "submitted",
   "approved",
@@ -112,6 +154,15 @@ export const ReviewRequestRecordSchema = z.looseObject({
   summary: ReviewDiffSummarySchema,
   perSegmentDiffs: z.array(ReviewSegmentDiffEntrySchema),
   note: SafePublicStringSchema.optional(),
+  decidedBy: SafeIdSchema.optional(),
+  decidedAt: z.iso.datetime().optional(),
+  decisionReason: SafePublicStringSchema.nullable().optional(),
+  selfReviewed: z.boolean().optional(),
+  policyVersion: z.number().int().min(1).optional(),
+  reviewMode: ReviewModeSchema.optional(),
+  adoptedFromReviewId: SafeIdSchema.optional(),
+  adoptedFromCandidate: ArtifactRefSchema.optional(),
+  adoptedSegmentIds: z.array(SafeIdSchema).optional(),
 })
 
 export type ReviewRequestRecord = z.infer<typeof ReviewRequestRecordSchema>
@@ -210,6 +261,7 @@ export const ReviewInspectOutputSchema = z.looseObject({
   review: ReviewRequestRecordSchema,
   currentApprovedHead: ArtifactRefSchema.nullable(),
   isBaselineStale: z.boolean(),
+  isCurrentApprovedHead: z.boolean(),
   events: z.array(ReviewEventRecordSchema),
 })
 
@@ -240,3 +292,187 @@ export const ReviewListOutputSchema = z.looseObject({
 })
 
 export type ReviewListOutput = z.infer<typeof ReviewListOutputSchema>
+
+// --- Operation Contracts: review.approve (MS-35 / REV-01.b) ---
+
+export const ReviewApproveInputSchema = z.looseObject({
+  reviewId: SafeIdSchema.describe(
+    "Pending review request identifier to approve.",
+  ),
+  expectedCandidate: ArtifactRefSchema.describe(
+    "Expected pinned candidate revision ({ id, revision }) being approved; must match the frozen ReviewRequest.",
+  ),
+  expectedBaseApproved: ArtifactRefSchema.nullable().describe(
+    "Expected current approvedHead ({ id, revision } or null for the very first approval); atomically CAS-checked against approved_heads.",
+  ),
+  expectedContentHash: Sha256HexSchema.describe(
+    "Expected canonical whole-collection contentHash (SHA-256) of the candidate.",
+  ),
+  validationId: SafeIdSchema.describe(
+    "Validation report identifier bound to (candidate, contentHash) with passed === true.",
+  ),
+  explicitSelfReview: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe(
+      "Explicit self-review acknowledgement required when an authorized human reviewer approves their own submission in solo-research mode.",
+    ),
+  reason: SafePublicStringSchema.optional().describe(
+    "Optional human-readable approval note recorded in review_events.",
+  ),
+})
+
+export type ReviewApproveInput = z.infer<typeof ReviewApproveInputSchema>
+
+export const ReviewApproveOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  reviewId: SafeIdSchema,
+  decision: z.literal("approved"),
+  decidedBy: SafeIdSchema,
+  decidedAt: z.iso.datetime(),
+  selfReviewed: z.boolean(),
+  policyVersion: z.number().int().min(1),
+  reviewMode: ReviewModeSchema,
+  previousApprovedHead: ArtifactRefSchema.nullable(),
+  approvedHead: ArtifactRefSchema,
+  review: ReviewRequestRecordSchema,
+  events: z.array(ReviewEventRecordSchema),
+})
+
+export type ReviewApproveOutput = z.infer<typeof ReviewApproveOutputSchema>
+
+// --- Operation Contracts: review.reject (MS-35 / REV-01.b) ---
+
+export const ReviewRejectInputSchema = z.looseObject({
+  reviewId: SafeIdSchema.describe(
+    "Pending review request identifier to reject.",
+  ),
+  reason: SafePublicStringSchema.refine((v) => v.trim().length > 0, {
+    message: "Rejection reason must be a non-empty string.",
+  }).describe(
+    "Mandatory non-empty human-readable rationale for rejecting this review request.",
+  ),
+  expectedCandidate: ArtifactRefSchema.optional().describe(
+    "Optional expected pinned candidate revision ({ id, revision }) guard.",
+  ),
+  expectedContentHash: Sha256HexSchema.optional().describe(
+    "Optional expected canonical collection contentHash (SHA-256) guard.",
+  ),
+})
+
+export type ReviewRejectInput = z.infer<typeof ReviewRejectInputSchema>
+
+export const ReviewRejectOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  reviewId: SafeIdSchema,
+  decision: z.literal("rejected"),
+  decidedBy: SafeIdSchema,
+  decidedAt: z.iso.datetime(),
+  reason: SafePublicStringSchema,
+  policyVersion: z.number().int().min(1),
+  reviewMode: ReviewModeSchema,
+  currentApprovedHead: ArtifactRefSchema.nullable(),
+  review: ReviewRequestRecordSchema,
+  events: z.array(ReviewEventRecordSchema),
+})
+
+export type ReviewRejectOutput = z.infer<typeof ReviewRejectOutputSchema>
+
+// --- Operation Contracts: review.adoptToDraft (MS-35 / REV-01.b) ---
+
+export const ReviewAdoptToDraftInputSchema = z.looseObject({
+  reviewId: SafeIdSchema.describe(
+    "Source review request identifier to record partial-adoption provenance from.",
+  ),
+  base: ArtifactRefSchema.optional().describe(
+    "Optional explicit base segmentation revision ({ id, revision }); defaults to current approvedHead or source review base.",
+  ),
+  draftId: SafeIdSchema.optional().describe(
+    "Optional explicit identifier for the newly opened draft.",
+  ),
+  adoptedSegmentIds: z
+    .array(SafeIdSchema)
+    .min(1)
+    .optional()
+    .describe(
+      "Optional subset of segment identifiers intended for selective adoption into the new draft.",
+    ),
+  note: SafePublicStringSchema.optional().describe(
+    "Optional human-readable partial-adoption note.",
+  ),
+})
+
+export type ReviewAdoptToDraftInput = z.infer<
+  typeof ReviewAdoptToDraftInputSchema
+>
+
+export const ReviewAdoptToDraftOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  sourceReviewId: SafeIdSchema,
+  sourceCandidate: ArtifactRefSchema,
+  draft: DraftRecordSchema,
+  base: ArtifactRefSchema,
+  baseApproved: ArtifactRefSchema.nullable(),
+  head: ArtifactRefSchema,
+  authorId: SafeIdSchema,
+  adoptedSegmentIds: z.array(SafeIdSchema).optional(),
+})
+
+export type ReviewAdoptToDraftOutput = z.infer<
+  typeof ReviewAdoptToDraftOutputSchema
+>
+
+// --- Operation Contracts: review.getApprovedHead (MS-35 / REV-01.b) ---
+
+export const ReviewGetApprovedHeadInputSchema = z.looseObject({
+  artifactId: SafeIdSchema.describe(
+    "Segmentation artifact identifier whose approved head and historical approval audit trail to query.",
+  ),
+})
+
+export type ReviewGetApprovedHeadInput = z.infer<
+  typeof ReviewGetApprovedHeadInputSchema
+>
+
+export const ReviewGetApprovedHeadOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  artifactId: SafeIdSchema,
+  status: z.enum(["approved", "unapproved-reference"]),
+  approvedHead: ArtifactRefSchema.nullable(),
+  approvedRecord: ApprovedHeadRecordSchema.nullable(),
+  latestRevision: z.number().int().min(1),
+  policy: ReviewPolicySchema,
+  approvalHistory: z.array(ReviewApprovalHistoryEntrySchema),
+})
+
+export type ReviewGetApprovedHeadOutput = z.infer<
+  typeof ReviewGetApprovedHeadOutputSchema
+>
+
+// --- Operation Contracts: review.setPolicy (MS-35 / REV-01.b) ---
+
+export const ReviewSetPolicyInputSchema = z.looseObject({
+  mode: ReviewModeSchema.describe(
+    "Target project review policy mode: 'multi-reviewer' (default, self-review forbidden) or 'solo-research' (author with review.approve may self-approve with explicitSelfReview=true).",
+  ),
+})
+
+export type ReviewSetPolicyInput = z.infer<typeof ReviewSetPolicyInputSchema>
+
+export const ReviewSetPolicyOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  policy: ReviewPolicySchema,
+})
+
+export type ReviewSetPolicyOutput = z.infer<typeof ReviewSetPolicyOutputSchema>

@@ -86,14 +86,28 @@ import {
   ProjectListOutputSchema,
   type ProjectRecord,
   type RegularGrid,
+  type ApprovedHeadRecord,
+  type ReviewAdoptToDraftOutput,
+  ReviewAdoptToDraftOutputSchema,
+  type ReviewApprovalHistoryEntry,
+  type ReviewApproveOutput,
+  ReviewApproveOutputSchema,
   type ReviewDiffSummary,
   type ReviewEventRecord,
+  type ReviewGetApprovedHeadOutput,
+  ReviewGetApprovedHeadOutputSchema,
   type ReviewInspectOutput,
   ReviewInspectOutputSchema,
   type ReviewListOutput,
   ReviewListOutputSchema,
+  type ReviewMode,
+  type ReviewPolicy,
+  type ReviewRejectOutput,
+  ReviewRejectOutputSchema,
   type ReviewRequestRecord,
   type ReviewSegmentDiffEntry,
+  type ReviewSetPolicyOutput,
+  ReviewSetPolicyOutputSchema,
   type ReviewSliceDiffEntry,
   type ReviewStatus,
   type ReviewValidateCandidateOutput,
@@ -206,6 +220,10 @@ export {
   type ValidationCheckItem,
   type ValidationReport,
   type ReviewStatus,
+  type ReviewMode,
+  type ReviewPolicy,
+  type ApprovedHeadRecord,
+  type ReviewApprovalHistoryEntry,
   type ReviewEventRecord,
   type ReviewSliceDiffEntry,
   type ReviewSegmentDiffEntry,
@@ -215,6 +233,11 @@ export {
   type DraftSubmitReviewOutput,
   type ReviewInspectOutput,
   type ReviewListOutput,
+  type ReviewApproveOutput,
+  type ReviewRejectOutput,
+  type ReviewAdoptToDraftOutput,
+  type ReviewGetApprovedHeadOutput,
+  type ReviewSetPolicyOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -642,6 +665,9 @@ export interface SegmentationReadMaskResult extends SegmentationReadMaskOutput {
 export interface DraftCreateOptions {
   readonly base: ArtifactRef
   readonly draftId?: string
+  readonly adoptedFromReviewId?: string
+  readonly adoptedSegmentIds?: readonly string[]
+  readonly adoptionNote?: string
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
 }
@@ -690,6 +716,63 @@ export interface ReviewListOptions {
   readonly artifactId?: string
   readonly draftId?: string
   readonly signal?: AbortSignal
+}
+
+export interface ReviewApproveOptions {
+  readonly reviewId: string
+  readonly expectedCandidate: ArtifactRef
+  readonly expectedBaseApproved: ArtifactRef | null
+  readonly expectedContentHash: string
+  readonly validationId: string
+  readonly explicitSelfReview?: boolean
+  readonly reason?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewApproveResult extends ReviewApproveOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReviewRejectOptions {
+  readonly reviewId: string
+  readonly reason: string
+  readonly expectedCandidate?: ArtifactRef
+  readonly expectedContentHash?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewRejectResult extends ReviewRejectOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReviewAdoptToDraftOptions {
+  readonly reviewId: string
+  readonly base?: ArtifactRef
+  readonly draftId?: string
+  readonly adoptedSegmentIds?: readonly string[]
+  readonly note?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewAdoptToDraftResult extends ReviewAdoptToDraftOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReviewSetPolicyOptions {
+  readonly mode: ReviewMode
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewSetPolicyResult extends ReviewSetPolicyOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 export interface ApplyStrokeOptions {
@@ -1678,6 +1761,18 @@ export class ProjectClient {
       options?: ReviewInspectOptions,
     ) => Promise<ReviewInspectOutput>
     list: (options?: ReviewListOptions) => Promise<ReviewListOutput>
+    approve: (options: ReviewApproveOptions) => Promise<ReviewApproveResult>
+    reject: (options: ReviewRejectOptions) => Promise<ReviewRejectResult>
+    adoptToDraft: (
+      options: ReviewAdoptToDraftOptions,
+    ) => Promise<ReviewAdoptToDraftResult>
+    getApprovedHead: (
+      artifactId: string,
+      options?: { signal?: AbortSignal },
+    ) => Promise<ReviewGetApprovedHeadOutput>
+    setPolicy: (
+      options: ReviewSetPolicyOptions,
+    ) => Promise<ReviewSetPolicyResult>
   }
 
   readonly history: {
@@ -1877,6 +1972,16 @@ export class ProjectClient {
       inspect: (reviewId: string, options?: ReviewInspectOptions) =>
         this.inspectReview(reviewId, options),
       list: (options?: ReviewListOptions) => this.listReviews(options),
+      approve: (options: ReviewApproveOptions) => this.approveReview(options),
+      reject: (options: ReviewRejectOptions) => this.rejectReview(options),
+      adoptToDraft: (options: ReviewAdoptToDraftOptions) =>
+        this.adoptReviewToDraft(options),
+      getApprovedHead: (
+        artifactId: string,
+        options?: { signal?: AbortSignal },
+      ) => this.getApprovedHead(artifactId, options),
+      setPolicy: (options: ReviewSetPolicyOptions) =>
+        this.setReviewPolicy(options),
     })
 
     this.history = Object.freeze({
@@ -2651,6 +2756,15 @@ export class ProjectClient {
       {
         base: options.base,
         ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+        ...(options.adoptedFromReviewId !== undefined
+          ? { adoptedFromReviewId: options.adoptedFromReviewId }
+          : {}),
+        ...(options.adoptedSegmentIds !== undefined
+          ? { adoptedSegmentIds: [...options.adoptedSegmentIds] }
+          : {}),
+        ...(options.adoptionNote !== undefined
+          ? { adoptionNote: options.adoptionNote }
+          : {}),
       },
       {
         idempotencyKey: options.idempotencyKey,
@@ -2792,6 +2906,162 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "review.list")
     return ReviewListOutputSchema.parse(syncRes.data)
+  }
+
+  async approveReview(
+    options: ReviewApproveOptions,
+  ): Promise<ReviewApproveResult> {
+    const res = await this.executeOperation<ReviewApproveOutput>(
+      "review.approve",
+      {
+        reviewId: options.reviewId,
+        expectedCandidate: options.expectedCandidate,
+        expectedBaseApproved: options.expectedBaseApproved,
+        expectedContentHash: options.expectedContentHash,
+        validationId: options.validationId,
+        ...(options.explicitSelfReview !== undefined
+          ? { explicitSelfReview: options.explicitSelfReview }
+          : {}),
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.approve")
+    const data = ReviewApproveOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in review.approve response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "review.approve",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async rejectReview(
+    options: ReviewRejectOptions,
+  ): Promise<ReviewRejectResult> {
+    const res = await this.executeOperation<ReviewRejectOutput>(
+      "review.reject",
+      {
+        reviewId: options.reviewId,
+        reason: options.reason,
+        ...(options.expectedCandidate !== undefined
+          ? { expectedCandidate: options.expectedCandidate }
+          : {}),
+        ...(options.expectedContentHash !== undefined
+          ? { expectedContentHash: options.expectedContentHash }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.reject")
+    const data = ReviewRejectOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in review.reject response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "review.reject",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async adoptReviewToDraft(
+    options: ReviewAdoptToDraftOptions,
+  ): Promise<ReviewAdoptToDraftResult> {
+    const res = await this.executeOperation<ReviewAdoptToDraftOutput>(
+      "review.adoptToDraft",
+      {
+        reviewId: options.reviewId,
+        ...(options.base !== undefined ? { base: options.base } : {}),
+        ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+        ...(options.adoptedSegmentIds !== undefined
+          ? { adoptedSegmentIds: [...options.adoptedSegmentIds] }
+          : {}),
+        ...(options.note !== undefined ? { note: options.note } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.adoptToDraft")
+    const data = ReviewAdoptToDraftOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in review.adoptToDraft response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "review.adoptToDraft",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async getApprovedHead(
+    artifactId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ReviewGetApprovedHeadOutput> {
+    const res = await this.executeOperation<ReviewGetApprovedHeadOutput>(
+      "review.getApprovedHead",
+      { artifactId },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.getApprovedHead")
+    return ReviewGetApprovedHeadOutputSchema.parse(syncRes.data)
+  }
+
+  async setReviewPolicy(
+    options: ReviewSetPolicyOptions,
+  ): Promise<ReviewSetPolicyResult> {
+    const res = await this.executeOperation<ReviewSetPolicyOutput>(
+      "review.setPolicy",
+      { mode: options.mode },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.setPolicy")
+    const data = ReviewSetPolicyOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in review.setPolicy response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "review.setPolicy",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
   }
 
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {

@@ -269,16 +269,30 @@ import {
   WorkerThreadBudgetSchema,
 } from "./scheduler.js"
 import {
+  ApprovedHeadRecordSchema,
   DraftSubmitReviewInputSchema,
   DraftSubmitReviewOutputSchema,
+  ReviewAdoptToDraftInputSchema,
+  ReviewAdoptToDraftOutputSchema,
+  ReviewApprovalHistoryEntrySchema,
+  ReviewApproveInputSchema,
+  ReviewApproveOutputSchema,
   ReviewDiffSummarySchema,
   ReviewEventRecordSchema,
+  ReviewGetApprovedHeadInputSchema,
+  ReviewGetApprovedHeadOutputSchema,
   ReviewInspectInputSchema,
   ReviewInspectOutputSchema,
   ReviewListInputSchema,
   ReviewListOutputSchema,
+  ReviewModeSchema,
+  ReviewPolicySchema,
+  ReviewRejectInputSchema,
+  ReviewRejectOutputSchema,
   ReviewRequestRecordSchema,
   ReviewSegmentDiffEntrySchema,
+  ReviewSetPolicyInputSchema,
+  ReviewSetPolicyOutputSchema,
   ReviewSliceDiffEntrySchema,
   ReviewStatusSchema,
   ReviewValidateCandidateInputSchema,
@@ -747,6 +761,10 @@ export interface ContractJsonSchemas {
     ValidationCheckItem: Record<string, unknown>
     ValidationReport: Record<string, unknown>
     ReviewStatus: Record<string, unknown>
+    ReviewMode: Record<string, unknown>
+    ReviewPolicy: Record<string, unknown>
+    ApprovedHeadRecord: Record<string, unknown>
+    ReviewApprovalHistoryEntry: Record<string, unknown>
     ReviewEventRecord: Record<string, unknown>
     ReviewSliceDiffEntry: Record<string, unknown>
     ReviewSegmentDiffEntry: Record<string, unknown>
@@ -760,6 +778,16 @@ export interface ContractJsonSchemas {
     ReviewInspectOutput: Record<string, unknown>
     ReviewListInput: Record<string, unknown>
     ReviewListOutput: Record<string, unknown>
+    ReviewApproveInput: Record<string, unknown>
+    ReviewApproveOutput: Record<string, unknown>
+    ReviewRejectInput: Record<string, unknown>
+    ReviewRejectOutput: Record<string, unknown>
+    ReviewAdoptToDraftInput: Record<string, unknown>
+    ReviewAdoptToDraftOutput: Record<string, unknown>
+    ReviewGetApprovedHeadInput: Record<string, unknown>
+    ReviewGetApprovedHeadOutput: Record<string, unknown>
+    ReviewSetPolicyInput: Record<string, unknown>
+    ReviewSetPolicyOutput: Record<string, unknown>
     BooleanOperationKind: Record<string, unknown>
     BooleanOutputMode: Record<string, unknown>
     ConnectivityRule: Record<string, unknown>
@@ -1570,6 +1598,18 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ReviewMode: z.toJSONSchema(ReviewModeSchema) as Record<string, unknown>,
+      ReviewPolicy: z.toJSONSchema(ReviewPolicySchema) as Record<
+        string,
+        unknown
+      >,
+      ApprovedHeadRecord: z.toJSONSchema(ApprovedHeadRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewApprovalHistoryEntry: z.toJSONSchema(
+        ReviewApprovalHistoryEntrySchema,
+      ) as Record<string, unknown>,
       ReviewEventRecord: z.toJSONSchema(ReviewEventRecordSchema) as Record<
         string,
         unknown
@@ -1615,6 +1655,40 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ReviewApproveInput: z.toJSONSchema(ReviewApproveInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewApproveOutput: z.toJSONSchema(ReviewApproveOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewRejectInput: z.toJSONSchema(ReviewRejectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewRejectOutput: z.toJSONSchema(ReviewRejectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewAdoptToDraftInput: z.toJSONSchema(
+        ReviewAdoptToDraftInputSchema,
+      ) as Record<string, unknown>,
+      ReviewAdoptToDraftOutput: z.toJSONSchema(
+        ReviewAdoptToDraftOutputSchema,
+      ) as Record<string, unknown>,
+      ReviewGetApprovedHeadInput: z.toJSONSchema(
+        ReviewGetApprovedHeadInputSchema,
+      ) as Record<string, unknown>,
+      ReviewGetApprovedHeadOutput: z.toJSONSchema(
+        ReviewGetApprovedHeadOutputSchema,
+      ) as Record<string, unknown>,
+      ReviewSetPolicyInput: z.toJSONSchema(
+        ReviewSetPolicyInputSchema,
+      ) as Record<string, unknown>,
+      ReviewSetPolicyOutput: z.toJSONSchema(
+        ReviewSetPolicyOutputSchema,
+      ) as Record<string, unknown>,
       BooleanOperationKind: z.toJSONSchema(
         BooleanOperationKindSchema,
       ) as Record<string, unknown>,
