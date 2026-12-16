@@ -40,6 +40,11 @@ jobs:
       - name: Sync Python spatial worker environment (locked)
         run: uv sync --directory engine/spatial --locked --no-cache --no-config
 
+      - name: Check Python SDK lockfile & sync environment (locked)
+        run: |
+          uv lock --directory packages/sdk-python --check --no-config
+          uv sync --directory packages/sdk-python --locked --no-cache --no-config
+
       - name: Check workspace dependency direction boundaries
         run: pnpm check:deps
 
@@ -51,6 +56,18 @@ jobs:
 
       - name: Run Python worker test suite
         run: uv run --directory engine/spatial --locked --no-config pytest -v
+
+      - name: Run Python SDK test suite (unit, vectors & live 3-entrypoint parity)
+        run: uv run --directory packages/sdk-python --locked --no-config pytest -v
+
+      - name: Build Python SDK sdist & wheel and verify clean-venv install
+        run: |
+          DIST_DIR="${{ runner.temp }}/sdk-python-dist"
+          CLEAN_VENV="${{ runner.temp }}/sdk-python-clean-venv"
+          uv build --directory packages/sdk-python --sdist --wheel --out-dir "$DIST_DIR" --no-config
+          uv venv "$CLEAN_VENV" --python 3.12 --no-config
+          uv pip install --python "$CLEAN_VENV/bin/python" --no-config "$DIST_DIR"/medical_spatial-*.whl
+          "$CLEAN_VENV/bin/python" -c "import sys, medical_spatial; heavy = [m for m in ('vtk','vtkmodules','SimpleITK','numpy','scipy') if m in sys.modules]; assert not heavy, heavy; print('clean-venv ok:', medical_spatial.__version__)"
 
       - name: Run Node/TypeScript workspace test suite
         run: pnpm test
