@@ -1,4 +1,6 @@
 import {
+  type AnnotationCreatePointOutput,
+  AnnotationCreatePointOutputSchema,
   type AnnotationPlane,
   ApiErrorResponseSchema,
   type ApplyContourOutput,
@@ -39,6 +41,8 @@ import {
   type DraftRedoOutput,
   DraftRedoOutputSchema,
   type DraftStatus,
+  type DraftSubmitReviewOutput,
+  DraftSubmitReviewOutputSchema,
   type DraftUndoOutput,
   DraftUndoOutputSchema,
   type ErrorCode,
@@ -84,6 +88,18 @@ import {
   ProjectListOutputSchema,
   type ProjectRecord,
   type RegularGrid,
+  type ReviewDiffSummary,
+  type ReviewEventRecord,
+  type ReviewInspectOutput,
+  ReviewInspectOutputSchema,
+  type ReviewListOutput,
+  ReviewListOutputSchema,
+  type ReviewRequestRecord,
+  type ReviewSegmentDiffEntry,
+  type ReviewSliceDiffEntry,
+  type ReviewStatus,
+  type ReviewValidateCandidateOutput,
+  ReviewValidateCandidateOutputSchema,
   type RgbColor,
   SERVICE_PROTOCOL_VERSION,
   type SegmentationBooleanOutput,
@@ -116,7 +132,21 @@ import {
   SURFACE_BINARY_FORMAT_VERSION,
   type SpatialCompareGridsOutput,
   SpatialCompareGridsOutputSchema,
+  type DistanceDefinition,
+  type DistanceDiagnostic,
+  type DistanceEndpointRecord,
+  type DistanceMeasurementPayload,
+  type DistancePointOperand,
+  type DistanceSimplificationSummary,
+  type DistanceSourceProvenance,
+  type DistanceStaleSource,
+  type LocalCoordinateSystem,
+  type PointLandmarkAnnotationPayload,
+  type SpatialDistanceOutput,
+  SpatialDistanceOutputSchema,
   type SpatialExplicitTransformSpec,
+  type SpatialInspectDistanceOutput,
+  SpatialInspectDistanceOutputSchema,
   type SpatialInspectMeshOutput,
   SpatialInspectMeshOutputSchema,
   type SpatialReconstructOutput,
@@ -125,6 +155,7 @@ import {
   SpatialResampleOutputSchema,
   type SpatialTransformPointOutput,
   SpatialTransformPointOutputSchema,
+  type SurfaceDistanceApproximationMode,
   type SpatialAffineTransformStep,
   type ResampleInterpolation,
   type TransformDirection,
@@ -148,6 +179,8 @@ import {
   type UploadFileStageData,
   type UploadSession,
   UploadSessionResponseSchema,
+  type ValidationCheckItem,
+  type ValidationReport,
   type Vec2,
   type Vec3,
   type ViewerSnapshotOutput,
@@ -187,6 +220,32 @@ export {
   type MeshRole,
   type SpatialInspectMeshOutput,
   type SpatialReconstructOutput,
+  type AnnotationCreatePointOutput,
+  type PointLandmarkAnnotationPayload,
+  type DistanceDefinition,
+  type DistanceDiagnostic,
+  type DistanceEndpointRecord,
+  type DistanceMeasurementPayload,
+  type DistancePointOperand,
+  type DistanceSimplificationSummary,
+  type DistanceSourceProvenance,
+  type DistanceStaleSource,
+  type LocalCoordinateSystem,
+  type SpatialDistanceOutput,
+  type SpatialInspectDistanceOutput,
+  type SurfaceDistanceApproximationMode,
+  type ValidationCheckItem,
+  type ValidationReport,
+  type ReviewStatus,
+  type ReviewEventRecord,
+  type ReviewSliceDiffEntry,
+  type ReviewSegmentDiffEntry,
+  type ReviewDiffSummary,
+  type ReviewRequestRecord,
+  type ReviewValidateCandidateOutput,
+  type DraftSubmitReviewOutput,
+  type ReviewInspectOutput,
+  type ReviewListOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -627,6 +686,40 @@ export interface DraftCreateResult extends DraftCreateOutput {
 export interface DraftListOptions {
   readonly artifactId?: string
   readonly status?: DraftStatus
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewValidateCandidateOptions {
+  readonly candidate: ArtifactRef
+  readonly draftId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftSubmitReviewOptions {
+  readonly draftId: string
+  readonly expectedCandidate: ArtifactRef
+  readonly validationId?: string
+  readonly expectedContentHash?: string
+  readonly reviewId?: string
+  readonly note?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftSubmitReviewResult extends DraftSubmitReviewOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReviewInspectOptions {
+  readonly includeSliceBreakdown?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewListOptions {
+  readonly status?: ReviewStatus
+  readonly artifactId?: string
+  readonly draftId?: string
   readonly signal?: AbortSignal
 }
 
@@ -1206,6 +1299,80 @@ export interface SpatialResampleJobHandle {
   ) => Promise<SpatialResampleResult>
 }
 
+export interface AnnotationCreatePointOptions {
+  readonly label: string
+  readonly pointLPS: Vec3
+  readonly frameId?: string
+  readonly dicomFrameOfReferenceUID?: string
+  readonly referenceArtifact?: ArtifactRef
+  readonly segmentId?: string
+  readonly description?: string
+  readonly localPoint?: Vec3
+  readonly localCoordinateSystem?: LocalCoordinateSystem
+  readonly appliedTransforms?: readonly SpatialAffineTransformStep[]
+  readonly name?: string
+  readonly annotationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface AnnotationCreatePointResult {
+  readonly output: AnnotationCreatePointOutput
+  readonly annotation: ArtifactRef
+  readonly receipt: OperationReceipt | null
+  readonly replayed: boolean
+}
+
+export interface SpatialDistanceOptions {
+  readonly definition: DistanceDefinition
+  readonly pointA?: DistancePointOperand
+  readonly pointB?: DistancePointOperand
+  readonly meshA?: ArtifactRef
+  readonly meshB?: ArtifactRef
+  readonly approximationMode?: SurfaceDistanceApproximationMode
+  readonly rejectStaleSources?: boolean
+  readonly name?: string
+  readonly measurementArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialDistanceWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialDistanceResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialDistanceOutput
+  readonly measurement: ArtifactRef
+  readonly distanceMm: number
+  readonly pointA: Vec3
+  readonly pointB: Vec3
+  readonly isHistorical: boolean
+  readonly staleSources: readonly DistanceStaleSource[]
+  readonly diagnostics: readonly DistanceDiagnostic[]
+}
+
+export interface SpatialDistanceJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialDistanceWaitOptions,
+  ) => Promise<SpatialDistanceResult>
+}
+
 export interface DecodedSurfaceBinaryGeometry {
   readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
   readonly vertexCount: number
@@ -1599,6 +1766,23 @@ export class ProjectClient {
     updateSegmentSemantics: (
       options: UpdateSegmentSemanticsOptions,
     ) => Promise<UpdateSegmentSemanticsResult>
+    submitReview: (
+      options: DraftSubmitReviewOptions,
+    ) => Promise<DraftSubmitReviewResult>
+  }
+
+  readonly reviews: {
+    validateCandidate: (
+      options: ReviewValidateCandidateOptions,
+    ) => Promise<ReviewValidateCandidateOutput>
+    submit: (
+      options: DraftSubmitReviewOptions,
+    ) => Promise<DraftSubmitReviewResult>
+    inspect: (
+      reviewId: string,
+      options?: ReviewInspectOptions,
+    ) => Promise<ReviewInspectOutput>
+    list: (options?: ReviewListOptions) => Promise<ReviewListOutput>
   }
 
   readonly history: {
@@ -1616,6 +1800,12 @@ export class ProjectClient {
     viewerSnapshot: (
       options?: ViewerSnapshotOptions,
     ) => Promise<ViewerSnapshotOutput>
+  }
+
+  readonly annotations: {
+    createPoint: (
+      options: AnnotationCreatePointOptions,
+    ) => Promise<AnnotationCreatePointResult>
   }
 
   readonly spatial: {
@@ -1636,6 +1826,13 @@ export class ProjectClient {
     resample: (
       options: SpatialResampleOptions,
     ) => Promise<SpatialResampleJobHandle>
+    distance: (
+      options: SpatialDistanceOptions,
+    ) => Promise<SpatialDistanceJobHandle>
+    inspectDistance: (
+      measurement: ArtifactRef,
+      options?: { signal?: AbortSignal },
+    ) => Promise<SpatialInspectDistanceOutput>
   }
 
   constructor(
@@ -1786,6 +1983,18 @@ export class ProjectClient {
       applyPatch: (options: ApplyPatchOptions) => this.applyPatch(options),
       updateSegmentSemantics: (options: UpdateSegmentSemanticsOptions) =>
         this.updateSegmentSemantics(options),
+      submitReview: (options: DraftSubmitReviewOptions) =>
+        this.submitDraftReview(options),
+    })
+
+    this.reviews = Object.freeze({
+      validateCandidate: (options: ReviewValidateCandidateOptions) =>
+        this.validateReviewCandidate(options),
+      submit: (options: DraftSubmitReviewOptions) =>
+        this.submitDraftReview(options),
+      inspect: (reviewId: string, options?: ReviewInspectOptions) =>
+        this.inspectReview(reviewId, options),
+      list: (options?: ReviewListOptions) => this.listReviews(options),
     })
 
     this.history = Object.freeze({
@@ -1803,6 +2012,11 @@ export class ProjectClient {
         this.viewerSnapshot(options),
     })
 
+    this.annotations = Object.freeze({
+      createPoint: (options: AnnotationCreatePointOptions) =>
+        this.createPointLandmark(options),
+    })
+
     this.spatial = Object.freeze({
       volume: (options: SpatialVolumeOptions) =>
         this.submitSpatialVolume(options),
@@ -1816,6 +2030,12 @@ export class ProjectClient {
         this.transformPoint(options),
       resample: (options: SpatialResampleOptions) =>
         this.submitSpatialResample(options),
+      distance: (options: SpatialDistanceOptions) =>
+        this.submitSpatialDistance(options),
+      inspectDistance: (
+        measurement: ArtifactRef,
+        options?: { signal?: AbortSignal },
+      ) => this.inspectDistance(measurement, options),
     })
 
     Object.freeze(this)
@@ -2542,6 +2762,191 @@ export class ProjectClient {
     }
   }
 
+  async createPointLandmark(
+    options: AnnotationCreatePointOptions,
+  ): Promise<AnnotationCreatePointResult> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-ann-pt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      label: options.label,
+      pointLPS: options.pointLPS,
+      ...(options.frameId !== undefined ? { frameId: options.frameId } : {}),
+      ...(options.dicomFrameOfReferenceUID !== undefined
+        ? { dicomFrameOfReferenceUID: options.dicomFrameOfReferenceUID }
+        : {}),
+      ...(options.referenceArtifact !== undefined
+        ? { referenceArtifact: options.referenceArtifact }
+        : {}),
+      ...(options.segmentId !== undefined
+        ? { segmentId: options.segmentId }
+        : {}),
+      ...(options.description !== undefined
+        ? { description: options.description }
+        : {}),
+      ...(options.localPoint !== undefined
+        ? { localPoint: options.localPoint }
+        : {}),
+      ...(options.localCoordinateSystem !== undefined
+        ? { localCoordinateSystem: options.localCoordinateSystem }
+        : {}),
+      ...(options.appliedTransforms !== undefined
+        ? { appliedTransforms: options.appliedTransforms }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.annotationArtifactId !== undefined
+        ? { annotationArtifactId: options.annotationArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("annotation.createPoint", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected synchronous response from annotation.createPoint.",
+        httpStatus: 202,
+        retryable: false,
+        operationId: "annotation.createPoint",
+      })
+    }
+    const output = AnnotationCreatePointOutputSchema.parse(res.data)
+    return {
+      output,
+      annotation: output.annotation,
+      receipt: res.receipt ?? null,
+      replayed: Boolean(res.replayed),
+    }
+  }
+
+  async inspectDistance(
+    measurement: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<SpatialInspectDistanceOutput> {
+    const res = await this.executeOperation(
+      "spatial.inspectDistance",
+      {
+        schemaVersion: 1,
+        measurement,
+      },
+      { signal: options?.signal },
+    )
+    if (isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected synchronous response from spatial.inspectDistance.",
+        httpStatus: 202,
+        retryable: false,
+        operationId: "spatial.inspectDistance",
+      })
+    }
+    return SpatialInspectDistanceOutputSchema.parse(res.data)
+  }
+
+  async submitSpatialDistance(
+    options: SpatialDistanceOptions,
+  ): Promise<SpatialDistanceJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-dist-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      definition: options.definition,
+      ...(options.pointA !== undefined ? { pointA: options.pointA } : {}),
+      ...(options.pointB !== undefined ? { pointB: options.pointB } : {}),
+      ...(options.meshA !== undefined ? { meshA: options.meshA } : {}),
+      ...(options.meshB !== undefined ? { meshB: options.meshB } : {}),
+      ...(options.approximationMode !== undefined
+        ? { approximationMode: options.approximationMode }
+        : {}),
+      ...(options.rejectStaleSources !== undefined
+        ? { rejectStaleSources: options.rejectStaleSources }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.measurementArtifactId !== undefined
+        ? { measurementArtifactId: options.measurementArtifactId }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.distance", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from spatial.distance.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.distance",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialDistanceWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.distance job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.distance",
+          })
+        }
+        const output = SpatialDistanceOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          measurement: output.measurement,
+          distanceMm: output.distanceMm,
+          pointA: output.pointA,
+          pointB: output.pointB,
+          isHistorical: output.isHistorical,
+          staleSources: output.staleSources,
+          diagnostics: output.diagnostics,
+        }
+      },
+    }
+  }
+
   async resample(
     options: SpatialResampleOptions & SpatialResampleWaitOptions,
   ): Promise<SpatialResampleResult> {
@@ -2610,6 +3015,97 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "draft.list")
     return DraftListOutputSchema.parse(syncRes.data)
+  }
+
+  async validateReviewCandidate(
+    options: ReviewValidateCandidateOptions,
+  ): Promise<ReviewValidateCandidateOutput> {
+    const res = await this.executeOperation<ReviewValidateCandidateOutput>(
+      "review.validateCandidate",
+      {
+        candidate: options.candidate,
+        ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.validateCandidate")
+    return ReviewValidateCandidateOutputSchema.parse(syncRes.data)
+  }
+
+  async submitDraftReview(
+    options: DraftSubmitReviewOptions,
+  ): Promise<DraftSubmitReviewResult> {
+    const res = await this.executeOperation<DraftSubmitReviewOutput>(
+      "draft.submitReview",
+      {
+        draftId: options.draftId,
+        expectedCandidate: options.expectedCandidate,
+        ...(options.validationId !== undefined
+          ? { validationId: options.validationId }
+          : {}),
+        ...(options.expectedContentHash !== undefined
+          ? { expectedContentHash: options.expectedContentHash }
+          : {}),
+        ...(options.reviewId !== undefined
+          ? { reviewId: options.reviewId }
+          : {}),
+        ...(options.note !== undefined ? { note: options.note } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.submitReview")
+    const data = DraftSubmitReviewOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in draft.submitReview response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "draft.submitReview",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectReview(
+    reviewId: string,
+    options?: ReviewInspectOptions,
+  ): Promise<ReviewInspectOutput> {
+    const res = await this.executeOperation<ReviewInspectOutput>(
+      "review.inspect",
+      {
+        reviewId,
+        ...(options?.includeSliceBreakdown !== undefined
+          ? { includeSliceBreakdown: options.includeSliceBreakdown }
+          : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.inspect")
+    return ReviewInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async listReviews(options?: ReviewListOptions): Promise<ReviewListOutput> {
+    const res = await this.executeOperation<ReviewListOutput>(
+      "review.list",
+      {
+        ...(options?.status !== undefined ? { status: options.status } : {}),
+        ...(options?.artifactId !== undefined
+          ? { artifactId: options.artifactId }
+          : {}),
+        ...(options?.draftId !== undefined ? { draftId: options.draftId } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.list")
+    return ReviewListOutputSchema.parse(syncRes.data)
   }
 
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
