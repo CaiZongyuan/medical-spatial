@@ -10,6 +10,7 @@ import {
   SPATIAL_VOLUME_ALGORITHM_VERSION,
   SPATIAL_VOLUME_DEFINITION,
 } from "@medical-spatial/contracts"
+import { sha256CanonicalJson } from "./canonical.js"
 import { CORE_ENGINE_VERSION, type WorkspaceStore } from "./store.js"
 
 /**
@@ -100,22 +101,32 @@ export function seedCompleteRunArchiveFixture(params: {
     revision: volPut.revision.revision,
   }
 
-  const dummyMask = new TextEncoder().encode(`MASK-${suffix}`)
-  const dummySha = createHash("sha256").update(dummyMask).digest("hex")
   const segGrid: RegularGrid = { ...grid, dtype: "uint8" }
+  const [nx, ny, nz] = segGrid.dimensionsXYZ
+  const emptySliceToken = createHash("sha256")
+    .update(`empty-slice\0${ny}x${nx}`, "ascii")
+    .digest("hex")
+  const emptySliceDigests = Array.from({ length: nz }, () => emptySliceToken)
+  const emptyLogicalMaskSha256 = sha256CanonicalJson({
+    dimensionsXYZ: [nx, ny, nz],
+    sliceDigests: emptySliceDigests,
+    version: 1,
+  })
+  const dummyMask = new TextEncoder().encode(`MASK-${suffix}`)
+  const dummySha = emptyLogicalMaskSha256
   const makeSegEntry = (segId: string, num: number, label: string) => ({
     segmentId: segId,
     segmentNumber: num,
     label,
-    voxelCount: 128,
-    volumeMm3: 256,
-    volumeMl: 0.256,
-    bboxIjk: [2, 10, 2, 10, 2, 4] as [number, number, number, number, number, number],
-    nonEmptySlices: [2, 3],
-    nonEmptySliceCount: 2,
-    sliceDigestsSha256: Array.from({ length: 8 }, () => dummySha),
-    logicalMaskSha256: dummySha,
-    objectDigestSha256: dummySha,
+    voxelCount: 0,
+    volumeMm3: 0,
+    volumeMl: 0,
+    bboxIjk: null,
+    nonEmptySlices: [],
+    nonEmptySliceCount: 0,
+    sliceDigestsSha256: emptySliceDigests,
+    logicalMaskSha256: emptyLogicalMaskSha256,
+    objectDigestSha256: emptyLogicalMaskSha256,
     checkpointIndex: {
       schemaVersion: SCHEMA_VERSION,
       encodingVersion: 1 as const,
@@ -130,16 +141,16 @@ export function seedCompleteRunArchiveFixture(params: {
       localDimsXYZ: [0, 0, 0] as [number, number, number],
       rowStrideBytes: 0,
       voxelCount: 0,
-      logicalMaskSha256: dummySha,
+      logicalMaskSha256: emptyLogicalMaskSha256,
       payloadByteLength: 0,
       indexByteLength: 0,
       chunks: [],
     },
     checkpointAssetId: null,
     checkpointAsset: null,
-    referencedFrameCount: 2,
-    zeroFilledSliceCount: 6,
-    sourceFrameCount: 8,
+    referencedFrameCount: 0,
+    zeroFilledSliceCount: nz,
+    sourceFrameCount: nz,
     sourceSopReferences: [],
   })
 
@@ -199,15 +210,15 @@ export function seedCompleteRunArchiveFixture(params: {
         segmentId: "seg-tumor",
         segmentNumber: 1,
         label: "Tumor",
-        voxelCount: 128,
+        voxelCount: 0,
         voxelVolumeMm3: 2,
         affineDeterminant: 2,
-        volumeMm3: 256,
-        volumeMl: 0.256,
-        bboxIjk: [2, 10, 2, 10, 2, 4],
-        isEmpty: false,
+        volumeMm3: 0,
+        volumeMl: 0,
+        bboxIjk: null,
+        isEmpty: true,
         sourceCheckpointAssetId: null,
-        sourceLogicalMaskSha256: dummySha,
+        sourceLogicalMaskSha256: emptyLogicalMaskSha256,
       },
     ],
     totalMeasuredSegments: 1,
@@ -310,10 +321,10 @@ export function seedCompleteRunArchiveFixture(params: {
         addedVoxels: 0,
         removedVoxels: 0,
         netDeltaVoxels: 0,
-        voxelCountBefore: 128,
-        voxelCountAfter: 128,
-        volumeBeforeMm3: 256,
-        volumeAfterMm3: 256,
+        voxelCountBefore: 0,
+        voxelCountAfter: 0,
+        volumeBeforeMm3: 0,
+        volumeAfterMm3: 0,
         volumeDeltaMm3: 0,
         volumeDeltaMl: 0,
         changedSlices: [],
@@ -553,6 +564,7 @@ export interface DegradedRunArchiveFixtureResult {
   readonly manifestRef: ArtifactRef
   readonly missingEvidenceAssetId: string
   readonly corruptEvidenceAssetId: string
+  readonly unauthorizedSegmentAssetId: string
   readonly unauthorizedSegmentObservationId: string
 }
 
@@ -740,6 +752,8 @@ export function seedDegradedRunArchiveFixture(params: {
 
   const missingAssetId = arch.manifest.observationEvidence[0]!.pinnedAsset!.assetId
   const corruptAssetId = arch.manifest.observationEvidence[1]!.pinnedAsset!.assetId
+  const unauthorizedAssetId =
+    arch.manifest.observationEvidence[2]!.pinnedAsset!.assetId
 
   // Simulate missing file on disk & tampered bytes on disk
   const missingDisk = store.getAssetDiskPath(missingAssetId)!
@@ -753,6 +767,7 @@ export function seedDegradedRunArchiveFixture(params: {
     manifestRef: arch.manifestRef,
     missingEvidenceAssetId: missingAssetId,
     corruptEvidenceAssetId: corruptAssetId,
+    unauthorizedSegmentAssetId: unauthorizedAssetId,
     unauthorizedSegmentObservationId: obsSteps[2]!.obsId,
   }
 }

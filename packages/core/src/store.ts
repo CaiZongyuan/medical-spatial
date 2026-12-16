@@ -17509,6 +17509,133 @@ export class WorkspaceStore {
     return row?.ok === 1
   }
 
+  getAssetAuthorizationBindings(assetId: string): {
+    readonly revisions: Array<{
+      readonly revision: RevisionRecord
+      readonly role: string
+    }>
+    readonly retentionPins: Array<{
+      readonly runId: string | null
+      readonly manifestRef: ArtifactRef
+      readonly projectId: string
+      readonly assetId: string
+      readonly sourceAssetId: string | null
+    }>
+    readonly runObservationEvents: Array<{
+      readonly runId: string
+      readonly projectId: string
+      readonly commentGrantId: string | null
+      readonly segmentIds: string[]
+    }>
+  } {
+    this.assertOpen()
+
+    // Resolve all revisions referencing this asset (directly or via promoted retention pin)
+    const revRows = this.db
+      .prepare(
+        `SELECT DISTINCT ra.artifact_id, ra.revision, ra.role
+         FROM revision_assets ra
+         WHERE ra.asset_id = ?
+         ORDER BY ra.artifact_id ASC, ra.revision ASC`,
+      )
+      .all(assetId) as Array<{
+      artifact_id: string
+      revision: number
+      role: string
+    }>
+    const revisions: Array<{ revision: RevisionRecord; role: string }> = []
+    for (const r of revRows) {
+      const rev = this.getRevision({ id: r.artifact_id, revision: r.revision })
+      if (rev) {
+        revisions.push({ revision: rev, role: r.role })
+      }
+    }
+
+    const retentionPins: Array<{
+      runId: string | null
+      manifestRef: ArtifactRef
+      projectId: string
+      assetId: string
+      sourceAssetId: string | null
+    }> = []
+    if (this.schemaUserVersion >= 8) {
+      const pinRows = this.db
+        .prepare(
+          `SELECT run_id, manifest_artifact_id, manifest_revision, project_id, asset_id, source_asset_id
+           FROM asset_retention_pins
+           WHERE workspace_id = ? AND (asset_id = ? OR source_asset_id = ?)
+           ORDER BY manifest_revision ASC`,
+        )
+        .all(this.workspaceId, assetId, assetId) as Array<{
+        run_id: string | null
+        manifest_artifact_id: string
+        manifest_revision: number
+        project_id: string
+        asset_id: string
+        source_asset_id: string | null
+      }>
+      for (const p of pinRows) {
+        retentionPins.push({
+          runId: p.run_id,
+          manifestRef: {
+            id: p.manifest_artifact_id,
+            revision: p.manifest_revision,
+          },
+          projectId: p.project_id,
+          assetId: p.asset_id,
+          sourceAssetId: p.source_asset_id,
+        })
+      }
+    }
+
+    const runObservationEvents: Array<{
+      runId: string
+      projectId: string
+      commentGrantId: string | null
+      segmentIds: string[]
+    }> = []
+    if (this.schemaUserVersion >= 7) {
+      const evtRows = this.db
+        .prepare(
+          `SELECT e.run_id, e.project_id, r.comment_grant_id, e.observation_ref_json
+           FROM research_run_events e
+           JOIN research_runs r ON r.run_id = e.run_id
+           WHERE e.workspace_id = ? AND e.observation_ref_json IS NOT NULL`,
+        )
+        .all(this.workspaceId) as Array<{
+        run_id: string
+        project_id: string
+        comment_grant_id: string | null
+        observation_ref_json: string
+      }>
+      for (const row of evtRows) {
+        try {
+          const parsed = JSON.parse(row.observation_ref_json) as {
+            imageAssetId?: unknown
+            segmentIds?: unknown
+          }
+          if (parsed.imageAssetId === assetId) {
+            const segIds = Array.isArray(parsed.segmentIds)
+              ? parsed.segmentIds.filter(
+                  (s): s is string => typeof s === "string" && s.length > 0,
+                )
+              : []
+            runObservationEvents.push({
+              runId: row.run_id,
+              projectId: row.project_id,
+              commentGrantId: row.comment_grant_id,
+              segmentIds: segIds,
+            })
+          }
+        } catch {
+          // ignore malformed json
+        }
+      }
+    }
+
+    return { revisions, retentionPins, runObservationEvents }
+  }
+
   archiveResearchRun<TOutput extends Record<string, unknown>>(input: {
     readonly projectId: string
     readonly runId: string
@@ -17803,6 +17930,66 @@ export class WorkspaceStore {
         )
       }
 
+      const stripVolatileForStepDigest = (val: unknown): unknown => {
+        if (val === null || val === undefined || typeof val !== "object") {
+          return val
+        }
+        if (Array.isArray(val)) {
+          return val.map((item) => stripVolatileForStepDigest(item))
+        }
+        const volatileKeys = new Set([
+          "artifactId",
+          "id",
+          "revision",
+          "operationId",
+          "measurementId",
+          "observationId",
+          "createdAt",
+          "updatedAt",
+          "computedAt",
+          "completedAt",
+          "archivedAt",
+          "provenance",
+          "jobId",
+          "receiptOperationId",
+        ])
+        const out: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (volatileKeys.has(k)) continue
+          out[k] = stripVolatileForStepDigest(v)
+        }
+        return out
+      }
+
+      let outputResultDigestSha256: string | null = null
+      if (evt.receiptOperationId) {
+        const linkedReceipt = this.getOperationReceiptById(
+          evt.receiptOperationId,
+        )
+        if (linkedReceipt?.result) {
+          outputResultDigestSha256 = sha256CanonicalJson(
+            stripVolatileForStepDigest(linkedReceipt.result),
+          )
+        }
+      }
+      if (!outputResultDigestSha256) {
+        const rawExpectedDigest = evt.params.expectedOutputDigestSha256
+        if (
+          typeof rawExpectedDigest === "string" &&
+          SHA256_RE.test(rawExpectedDigest)
+        ) {
+          outputResultDigestSha256 = rawExpectedDigest
+        } else if (
+          evt.params.expectedOutput !== undefined &&
+          evt.params.expectedOutput !== null &&
+          typeof evt.params.expectedOutput === "object"
+        ) {
+          outputResultDigestSha256 = sha256CanonicalJson(
+            stripVolatileForStepDigest(evt.params.expectedOutput),
+          )
+        }
+      }
+
       stepRecords.push(
         ResearchRunArchiveStepRecordSchema.parse({
           seq: evt.seq,
@@ -17818,6 +18005,7 @@ export class WorkspaceStore {
           inputs: evt.inputs,
           outputs: evt.outputs,
           outputContentDigests,
+          outputResultDigestSha256,
           receiptOperationId: evt.receiptOperationId,
           jobId: evt.jobId,
           reviewId: evt.reviewId,

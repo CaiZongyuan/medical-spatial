@@ -14,6 +14,7 @@ import {
   OperationExecuteRequestSchema,
   PutVolumeRequestSchema,
   type ResearchRunEventRecord,
+  ResearchRunManifestPayloadSchema,
   RunSseEventEnvelopeSchema,
   RunSseResyncSnapshotSchema,
   SCHEMA_VERSION,
@@ -43,6 +44,7 @@ import {
   createUploadSession,
   readUploadSessionRecord,
   registerDefaultCoreOperations,
+  resolveEffectivePrincipalForGrant,
   stageUploadFileFromStream,
 } from "@medical-spatial/core"
 import {
@@ -2079,6 +2081,13 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         }
         manifestRevision = parsed
       }
+      if (manifestId && manifestRevision === undefined) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter manifestRevision is required when manifestId is specified.",
+          { details: { field: "manifestRevision" } },
+        )
+      }
       let toSequence: number | undefined
       if (toSeqRaw !== undefined && toSeqRaw !== "") {
         const parsed = Number(toSeqRaw)
@@ -2544,8 +2553,82 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         revision: revNum,
       })
       if (revRecord) {
-        assertRevisionSegmentsAuthorizedForPrincipal({
+        let boundGrant = null
+        const principalGrantId =
+          typeof principal.commentGrantId === "string" &&
+          principal.commentGrantId.trim().length > 0
+            ? principal.commentGrantId.trim()
+            : null
+        if (principalGrantId) {
+          const grant = mounted.store.getCommentGrant(principalGrantId)
+          if (!grant || grant.status !== "active") {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Comment grant "${principalGrantId}" is inactive or revoked and cannot read artifact "${artifactId}@${revNum}".`,
+              {
+                details: {
+                  workspaceId,
+                  artifactId,
+                  revision: revNum,
+                  reason: "COMMENT_GRANT_INACTIVE",
+                  grantId: principalGrantId,
+                },
+              },
+            )
+          }
+          if (grant.projectId !== revRecord.projectId) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Comment grant "${principalGrantId}" does not belong to the project owning artifact "${artifactId}@${revNum}".`,
+              {
+                details: {
+                  workspaceId,
+                  artifactId,
+                  revision: revNum,
+                  reason: "CROSS_PROJECT_GRANT",
+                  grantId: principalGrantId,
+                },
+              },
+            )
+          }
+          boundGrant = grant
+        }
+
+        const effectivePrincipal = resolveEffectivePrincipalForGrant({
           principal,
+          grant: boundGrant,
+          actionVerb: "read artifact revision for",
+        })
+
+        if (revRecord.kind === "research-run" && boundGrant) {
+          const parsedManifest = ResearchRunManifestPayloadSchema.safeParse(
+            revRecord.payload,
+          )
+          if (
+            !parsedManifest.success ||
+            parsedManifest.data.commentGrantId !== boundGrant.grantId
+          ) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Principal bound to comment grant "${boundGrant.grantId}" is not authorized to read research-run manifest "${artifactId}@${revNum}".`,
+              {
+                details: {
+                  workspaceId,
+                  artifactId,
+                  revision: revNum,
+                  reason: "COMMENT_GRANT_MISMATCH",
+                  grantId: boundGrant.grantId,
+                },
+              },
+            )
+          }
+        }
+
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal: effectivePrincipal,
           store: mounted.store,
           rev: revRecord,
           actionVerb: "read artifact revision for",

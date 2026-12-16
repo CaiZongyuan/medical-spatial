@@ -2335,13 +2335,14 @@ export function registerBuiltinRunOperations(
           }
         }
 
+        const isRevoked = missingReason === "PERMISSION_REVOKED"
         replayEvidence.push(
           ResearchRunReplayEvidenceItemSchema.parse({
             evidenceId: ev.evidenceId,
             observationId: ev.observationId,
             stepSeq: ev.stepSeq,
             stepId: ev.stepId,
-            label: ev.label,
+            label: isRevoked ? null : ev.label,
             pinMode: ev.pinMode,
             status,
             readable,
@@ -2350,17 +2351,42 @@ export function registerBuiltinRunOperations(
             substitutedWithNewer: false,
             diagnosticCode,
             diagnosticMessage,
-            ...(diagnosticDetails ? { diagnosticDetails } : {}),
-            pinnedAsset: ev.pinnedAsset,
-            reconstructionRecipe: ev.reconstructionRecipe,
-            actualOutputDimensions: ev.actualOutputDimensions,
-            spatialMapping: ev.spatialMapping,
+            ...(diagnosticDetails
+              ? {
+                  diagnosticDetails: isRevoked
+                    ? {
+                        reason: diagnosticCode ?? "PERMISSION_REVOKED",
+                        ...(principalGrantId
+                          ? { grantId: principalGrantId }
+                          : {}),
+                      }
+                    : diagnosticDetails,
+                }
+              : {}),
+            pinnedAsset: isRevoked ? null : ev.pinnedAsset,
+            reconstructionRecipe: isRevoked ? null : ev.reconstructionRecipe,
+            actualOutputDimensions: isRevoked
+              ? {
+                  widthPx: null,
+                  heightPx: null,
+                  frameCount: 0,
+                  pixelCount: null,
+                }
+              : ev.actualOutputDimensions,
+            spatialMapping: isRevoked ? null : ev.spatialMapping,
             algorithmVersion: ev.algorithmVersion,
             engineVersion: ev.engineVersion,
             environmentVersion: ev.environmentVersion,
-            cost: ev.cost,
-            exceptions: ev.exceptions,
-            anomalies: ev.anomalies,
+            cost: isRevoked
+              ? {
+                  durationMs: null,
+                  frameCount: 0,
+                  pixelCount: null,
+                  byteLength: null,
+                }
+              : ev.cost,
+            exceptions: isRevoked ? [] : ev.exceptions,
+            anomalies: isRevoked ? [] : ev.anomalies,
           }),
         )
       }
@@ -2454,6 +2480,103 @@ export function registerBuiltinRunOperations(
             ? "unavailable"
             : "degraded"
 
+      // B1: Strictly redact unauthorized inputRevisions, steps, and verdictSnapshots on PERMISSION_REVOKED
+      const revokedObsIds = new Set(
+        replayEvidence
+          .filter((e) => e.missingReason === "PERMISSION_REVOKED")
+          .map((e) => e.observationId),
+      )
+      const revokedArtifactKeys = new Set(
+        replayArtifacts
+          .filter((a) => a.missingReason === "PERMISSION_REVOKED")
+          .map((a) => `${a.artifact.id}@${a.artifact.revision}`),
+      )
+
+      const redactedInputRevisions = grantRevokedForViewer
+        ? []
+        : manifest.inputRevisions.filter(
+            (pinned) =>
+              checkSegmentAuthorization(pinned.segmentIds, pinned.artifact) ===
+              null,
+          )
+
+      const isReviewAuthorizedForViewer = (
+        reviewId: string | null,
+        candidateRef?: ArtifactRef,
+      ): boolean => {
+        if (grantRevokedForViewer || emptyIntersectionReason || !effectivePrincipal) {
+          return false
+        }
+        if (getPrincipalAllowedSegments(effectivePrincipal) === null) {
+          return true
+        }
+        if (candidateRef && checkSegmentAuthorization([], candidateRef) !== null) {
+          return false
+        }
+        if (reviewId) {
+          const rev = ctx.store.getReviewRequest(reviewId)
+          if (rev) {
+            try {
+              assertReviewSegmentsAuthorizedForPrincipal({
+                principal: effectivePrincipal,
+                store: ctx.store,
+                review: rev,
+                actionVerb: "replay review for",
+              })
+            } catch {
+              return false
+            }
+          }
+        }
+        return true
+      }
+
+      const redactedSteps = steps.map((step) => {
+        const stepTouchesRevokedEvidence =
+          step.observationId !== null && revokedObsIds.has(step.observationId)
+        const stepTouchesRevokedOutput = step.outputs.some(
+          (o) =>
+            revokedArtifactKeys.has(`${o.id}@${o.revision}`) ||
+            checkSegmentAuthorization([], o) !== null,
+        )
+        const stepTouchesRevokedInput = step.inputs.some(
+          (i) => checkSegmentAuthorization([], i) !== null,
+        )
+        const stepTouchesRevokedReview =
+          step.reviewId !== null && !isReviewAuthorizedForViewer(step.reviewId)
+
+        if (
+          grantRevokedForViewer ||
+          stepTouchesRevokedEvidence ||
+          stepTouchesRevokedOutput ||
+          stepTouchesRevokedInput ||
+          stepTouchesRevokedReview
+        ) {
+          return {
+            ...step,
+            params: {},
+            inputs: [],
+            outputs: [],
+            outputContentDigests: {},
+            outputResultDigestSha256: null,
+            receiptOperationId: grantRevokedForViewer
+              ? null
+              : step.receiptOperationId,
+            jobId: grantRevokedForViewer ? null : step.jobId,
+            reviewId: null,
+            observationId: grantRevokedForViewer ? null : step.observationId,
+            errorMessage: null,
+          }
+        }
+        return step
+      })
+
+      const redactedVerdictSnapshots = grantRevokedForViewer
+        ? []
+        : verdictsInRange.filter((v) =>
+            isReviewAuthorizedForViewer(v.reviewId, v.candidate),
+          )
+
       return RunReplayOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
         workspaceId: ctx.workspaceId,
@@ -2469,7 +2592,7 @@ export function registerBuiltinRunOperations(
         },
         manifestSequenceRange: manifest.sequenceRange,
         runStatus: manifest.runStatus,
-        terminalReason: manifest.terminalReason,
+        terminalReason: grantRevokedForViewer ? null : manifest.terminalReason,
         derivedFromRunId: manifest.derivedFromRunId ?? null,
         sourceManifestRef: manifest.sourceManifestRef ?? null,
         algorithmVersion: manifest.algorithmVersion,
@@ -2477,14 +2600,14 @@ export function registerBuiltinRunOperations(
         environmentVersion: manifest.environmentVersion,
         replayStatus,
         substitutedWithNewer: false,
-        inputRevisions: manifest.inputRevisions,
-        steps,
+        inputRevisions: redactedInputRevisions,
+        steps: redactedSteps,
         evidence: replayEvidence,
         outputArtifacts: replayArtifacts,
-        verdictSnapshots: verdictsInRange,
+        verdictSnapshots: redactedVerdictSnapshots,
         costSummary: manifest.costSummary,
-        exceptions: manifest.exceptions,
-        anomalies: manifest.anomalies,
+        exceptions: grantRevokedForViewer ? [] : manifest.exceptions,
+        anomalies: grantRevokedForViewer ? [] : manifest.anomalies,
         missingEvidenceCount,
         revokedEvidenceCount,
         corruptEvidenceCount,
@@ -2982,7 +3105,6 @@ const RECOMPUTABLE_OPERATION_MAP: Readonly<Record<string, string>> = {
   "segmentation.components": "segmentation.components",
   "spatial.compareGrids": "spatial.compareGrids",
   "spatial.transformPoint": "spatial.transformPoint",
-  "probe.syncRead": "probe.syncRead",
   "probe.asyncCompute": "probe.asyncCompute",
 }
 
@@ -3390,7 +3512,6 @@ function assertRecomputeAuthorized(params: {
         if (
           parsedPayload.success &&
           boundGrant &&
-          parsedPayload.data.commentGrantId !== null &&
           parsedPayload.data.commentGrantId !== boundGrant.grantId
         ) {
           throw new CoreStoreError(
@@ -3434,11 +3555,7 @@ function assertRecomputeAuthorized(params: {
             },
           )
         }
-        if (
-          boundGrant &&
-          run.commentGrantId !== null &&
-          run.commentGrantId !== boundGrant.grantId
-        ) {
+        if (boundGrant && run.commentGrantId !== boundGrant.grantId) {
           throw new CoreStoreError(
             "PERMISSION_DENIED",
             `Principal bound to comment grant "${boundGrant.grantId}" cannot recompute run "${run.runId}".`,
@@ -3494,6 +3611,8 @@ const STRIP_OUTPUT_ID_KEYS = new Set([
   "meshArtifactId",
   "outputArtifactId",
   "targetArtifactId",
+  "expectedOutput",
+  "expectedOutputDigestSha256",
 ])
 
 function buildDeterministicRecomputeInput(params: {
@@ -3872,20 +3991,117 @@ function compareRecomputedStepResult(params: {
     }
   }
 
-  // Case 3: Pure sync read result (e.g. image.sample, spatial.compareGrids, probe.syncRead)
-  const newDigest = sha256CanonicalJson(
-    stripVolatileKeysForCanonicalComparison(recomputedResult),
-  )
-  const expectedDigest =
-    obsEvidence?.reconstructionRecipe?.canonicalDigestSha256 ?? null
+  // Case 3: Pure sync deterministic operation (e.g. image.sample, spatial.compareGrids, spatial.transformPoint)
+  const newCanonical = stripVolatileKeysForCanonicalComparison(recomputedResult)
+  const newDigest = sha256CanonicalJson(newCanonical)
+
+  // Resolve archived output baseline (NEVER compare output digest against input reconstructionRecipe digest)
+  let origCanonical: unknown = null
+  let expectedDigest: string | null = step.outputResultDigestSha256 ?? null
+
+  if (step.receiptOperationId) {
+    const linkedReceipt = store.getOperationReceiptById(step.receiptOperationId)
+    if (linkedReceipt?.result) {
+      origCanonical = stripVolatileKeysForCanonicalComparison(
+        linkedReceipt.result,
+      )
+      expectedDigest = expectedDigest ?? sha256CanonicalJson(origCanonical)
+    }
+  }
+  if (
+    origCanonical === null &&
+    step.params.expectedOutput !== undefined &&
+    step.params.expectedOutput !== null &&
+    typeof step.params.expectedOutput === "object"
+  ) {
+    origCanonical = stripVolatileKeysForCanonicalComparison(
+      step.params.expectedOutput,
+    )
+    expectedDigest = expectedDigest ?? sha256CanonicalJson(origCanonical)
+  }
+  if (
+    expectedDigest === null &&
+    typeof step.params.expectedOutputDigestSha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(step.params.expectedOutputDigestSha256)
+  ) {
+    expectedDigest = step.params.expectedOutputDigestSha256
+  }
+
+  const metricDiffs: ResearchRunRecomputeMetricDiff[] = []
+  let maxAbsDiff: number | null = null
+  let allWithinTol = true
+  if (origCanonical !== null) {
+    const origNums = new Map<string, number>()
+    const newNums = new Map<string, number>()
+    collectNumericMetrics(origCanonical, "", origNums)
+    collectNumericMetrics(newCanonical, "", newNums)
+    for (const [k, origVal] of origNums) {
+      const newVal = newNums.get(k)
+      if (newVal === undefined) {
+        allWithinTol = false
+        continue
+      }
+      const absDiff = Math.abs(newVal - origVal)
+      if (maxAbsDiff === null || absDiff > maxAbsDiff) {
+        maxAbsDiff = absDiff
+      }
+      const ok = absDiff <= numericTolerance
+      if (!ok) allWithinTol = false
+      metricDiffs.push(
+        ResearchRunRecomputeMetricDiffSchema.parse({
+          metricPath: k,
+          originalValue: origVal,
+          recomputedValue: newVal,
+          absDiff,
+          withinTolerance: ok,
+        }),
+      )
+    }
+  }
+
+  if (expectedDigest === null && origCanonical === null) {
+    return {
+      comparisonStatus: "MISMATCH",
+      digestMatch: false,
+      originalDigestSha256: null,
+      recomputedDigestSha256: newDigest,
+      withinTolerance: false,
+      maxAbsDiff: null,
+      metricDiffs: [],
+      message: `No archived output baseline or digest was recorded for step "${step.stepId}" (${step.operationId}) to verify against recomputed output.`,
+    }
+  }
+
+  const digestMatch = expectedDigest !== null && expectedDigest === newDigest
+  let comparisonStatus: RecomputeComparisonStatus
+  if (digestMatch && (maxAbsDiff === null || maxAbsDiff === 0)) {
+    comparisonStatus = "EXACT_MATCH"
+  } else if (
+    metricDiffs.length > 0 &&
+    allWithinTol &&
+    maxAbsDiff !== null &&
+    maxAbsDiff <= numericTolerance
+  ) {
+    comparisonStatus = "WITHIN_TOLERANCE"
+  } else {
+    comparisonStatus = "MISMATCH"
+  }
+
   return {
-    comparisonStatus: "EXACT_MATCH",
-    digestMatch: expectedDigest ? expectedDigest === newDigest : true,
-    originalDigestSha256: expectedDigest ?? newDigest,
+    comparisonStatus,
+    digestMatch,
+    originalDigestSha256: expectedDigest,
     recomputedDigestSha256: newDigest,
-    withinTolerance: true,
-    maxAbsDiff: 0,
-    metricDiffs: [],
-    message: "Deterministic operation recomputed cleanly.",
+    withinTolerance:
+      comparisonStatus === "EXACT_MATCH" ||
+      comparisonStatus === "WITHIN_TOLERANCE",
+    maxAbsDiff: maxAbsDiff ?? (digestMatch ? 0 : null),
+    metricDiffs,
+    message:
+      comparisonStatus === "EXACT_MATCH"
+        ? `Recomputed ${step.operationId} output matched archived digest exactly.`
+        : comparisonStatus === "WITHIN_TOLERANCE"
+          ? `Recomputed ${step.operationId} output matched within declared numeric tolerance ${numericTolerance} (maxAbsDiff=${maxAbsDiff}).`
+          : `Recomputed ${step.operationId} output differed from archived baseline (expected=${expectedDigest?.slice(0, 12) ?? "none"}, actual=${newDigest.slice(0, 12)}).`,
   }
 }

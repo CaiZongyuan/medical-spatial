@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto"
 import {
   type AssetRef,
   type AuthPrincipal,
+  type CommentGrantRecord,
   type HostLease,
   HostLeaseSchema,
   type LoopbackHost,
+  ResearchRunManifestPayloadSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SERVICE_PROTOCOL_VERSION,
@@ -17,7 +19,10 @@ import {
   type WorkspaceLockHandle,
   WorkspaceStore,
   acquireOrDiscoverWorkspaceLock,
+  assertRevisionSegmentsAuthorizedForPrincipal,
+  assertSegmentsAllowedForPrincipal,
   canonicalizeWorkspaceDir,
+  resolveEffectivePrincipalForGrant,
 } from "@medical-spatial/core"
 import {
   AuthError,
@@ -396,32 +401,227 @@ export class WorkspaceRegistry {
       }
     }
 
-    // 3. After project ownership is verified, enforce segment-level restrictions for export assets
-    if (exportScope) {
-      const allowedRaw = (principal as { allowedSegments?: unknown }).allowedSegments
-      if (Array.isArray(allowedRaw)) {
-        const allowed = new Set(
-          allowedRaw.filter(
-            (s): s is string => typeof s === "string" && s.trim().length > 0,
-          ),
+    // 3. Validate commentGrantId (fail closed on missing/revoked/inactive/cross-project grant)
+    //    and compute effectivePrincipal via strict principal.allowedSegments ∩ grant.allowedSegments intersection.
+    let boundGrant: CommentGrantRecord | null = null
+    const principalGrantId =
+      typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+        ? principal.commentGrantId.trim()
+        : null
+    if (principalGrantId) {
+      const grant = mounted.store.getCommentGrant(principalGrantId)
+      if (!grant || grant.status !== "active") {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Comment grant "${principalGrantId}" is inactive or revoked and cannot authorize asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "COMMENT_GRANT_INACTIVE",
+              grantId: principalGrantId,
+            },
+          },
         )
-        for (const segId of exportScope.segmentIds) {
-          if (!allowed.has(segId)) {
-            throw new AuthError(
-              403,
-              "PERMISSION_DENIED",
-              `Principal "${principal.actorId}" is not authorized to download export asset "${assetId}" covering segment "${segId}".`,
-              {
-                details: {
-                  workspaceId,
-                  assetId,
-                  reason: "SEGMENT_NOT_AUTHORIZED",
-                  segmentId: segId,
-                },
-              },
+      }
+      if (
+        (requestedProjectId && grant.projectId !== requestedProjectId) ||
+        (ownerProjectIds.length > 0 && !ownerProjectIds.includes(grant.projectId))
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Comment grant "${principalGrantId}" does not belong to the project owning asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "CROSS_PROJECT_GRANT",
+              grantId: principalGrantId,
+            },
+          },
+        )
+      }
+      boundGrant = grant
+    }
+
+    const effectivePrincipal = resolveEffectivePrincipalForGrant({
+      principal,
+      grant: boundGrant,
+      actionVerb: "download asset",
+    })
+
+    // 4. Enforce segment-level restrictions for export assets using effectivePrincipal
+    if (exportScope && exportScope.segmentIds.length > 0) {
+      assertSegmentsAllowedForPrincipal(
+        effectivePrincipal,
+        exportScope.segmentIds,
+        "download export asset",
+      )
+    }
+
+    // 5. Enforce fail-closed grant & segment scope on revisions, retention pins, and run observation bindings
+    const bindings = mounted.store.getAssetAuthorizationBindings(assetId)
+
+    const checkResearchRunManifestAssetScope = (
+      manifestRev: (typeof bindings.revisions)[number]["revision"],
+      role?: string,
+    ): void => {
+      const parsed = ResearchRunManifestPayloadSchema.safeParse(
+        manifestRev.payload,
+      )
+      if (!parsed.success) {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal: effectivePrincipal,
+          store: mounted.store,
+          rev: manifestRev,
+          actionVerb: "download archived asset for",
+        })
+        return
+      }
+      const manifest = parsed.data
+      if (boundGrant && manifest.commentGrantId !== boundGrant.grantId) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal bound to comment grant "${boundGrant.grantId}" is not authorized to download asset "${assetId}" from research run "${manifest.runId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "COMMENT_GRANT_MISMATCH",
+              grantId: boundGrant.grantId,
+              runId: manifest.runId,
+            },
+          },
+        )
+      }
+
+      if (role === "manifest") {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal: effectivePrincipal,
+          store: mounted.store,
+          rev: manifestRev,
+          actionVerb: "download archived manifest for",
+        })
+        return
+      }
+
+      const matchingObs = manifest.observationEvidence.filter(
+        (ev) =>
+          ev.pinnedAsset?.assetId === assetId ||
+          ev.pinnedAsset?.sourceAssetId === assetId,
+      )
+      if (matchingObs.length > 0) {
+        for (const ev of matchingObs) {
+          if (ev.segmentIds.length > 0) {
+            assertSegmentsAllowedForPrincipal(
+              effectivePrincipal,
+              ev.segmentIds,
+              "download archived observation asset for",
             )
           }
         }
+        return
+      }
+
+      const matchingOutputs = manifest.outputArtifacts.filter((out) =>
+        out.pinnedAssetIds.includes(assetId),
+      )
+      if (matchingOutputs.length > 0) {
+        for (const out of matchingOutputs) {
+          if (out.segmentIds.length > 0) {
+            assertSegmentsAllowedForPrincipal(
+              effectivePrincipal,
+              out.segmentIds,
+              "download archived output asset for",
+            )
+          }
+          const outRev = mounted.store.getRevision(out.artifact)
+          if (outRev && outRev.kind !== "research-run") {
+            assertRevisionSegmentsAuthorizedForPrincipal({
+              principal: effectivePrincipal,
+              store: mounted.store,
+              rev: outRev,
+              actionVerb: "download archived output asset for",
+            })
+          }
+        }
+        return
+      }
+
+      // Fallback fail-closed check on entire manifest revision
+      assertRevisionSegmentsAuthorizedForPrincipal({
+        principal: effectivePrincipal,
+        store: mounted.store,
+        rev: manifestRev,
+        actionVerb: "download archived asset for",
+      })
+    }
+
+    for (const pin of bindings.retentionPins) {
+      const manifestRev = mounted.store.getRevision(pin.manifestRef)
+      if (manifestRev && manifestRev.kind === "research-run") {
+        checkResearchRunManifestAssetScope(manifestRev)
+      } else if (boundGrant && pin.runId) {
+        const run = mounted.store.getResearchRun(pin.runId)
+        if (run && run.commentGrantId !== boundGrant.grantId) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Principal bound to comment grant "${boundGrant.grantId}" is not authorized to download retention-pinned asset "${assetId}".`,
+            {
+              details: {
+                workspaceId,
+                assetId,
+                reason: "COMMENT_GRANT_MISMATCH",
+                grantId: boundGrant.grantId,
+                runId: pin.runId,
+              },
+            },
+          )
+        }
+      }
+    }
+
+    for (const bound of bindings.revisions) {
+      if (bound.revision.kind === "research-run") {
+        checkResearchRunManifestAssetScope(bound.revision, bound.role)
+      } else {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal: effectivePrincipal,
+          store: mounted.store,
+          rev: bound.revision,
+          actionVerb: "download asset for",
+        })
+      }
+    }
+
+    for (const obsEvt of bindings.runObservationEvents) {
+      if (boundGrant && obsEvt.commentGrantId !== boundGrant.grantId) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal bound to comment grant "${boundGrant.grantId}" is not authorized to download observation asset "${assetId}" from run "${obsEvt.runId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "COMMENT_GRANT_MISMATCH",
+              grantId: boundGrant.grantId,
+              runId: obsEvt.runId,
+            },
+          },
+        )
+      }
+      if (obsEvt.segmentIds.length > 0) {
+        assertSegmentsAllowedForPrincipal(
+          effectivePrincipal,
+          obsEvt.segmentIds,
+          "download observation asset for",
+        )
       }
     }
 

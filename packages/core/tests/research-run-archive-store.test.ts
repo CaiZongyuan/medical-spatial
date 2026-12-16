@@ -658,6 +658,20 @@ describe("MS-39 (RUN-01.b): Research Run Evidence Archive, Read-Only Replay & In
     expect(evRevoked!.readable).toBe(false)
     expect(evRevoked!.missingReason).toBe("PERMISSION_REVOKED")
     expect(evRevoked!.substitutedWithNewer).toBe(false)
+    // B1: Strictly redacted payload on PERMISSION_REVOKED (zero assetId / recipe / spatialMapping / label leak)
+    expect(evRevoked!.pinnedAsset).toBeNull()
+    expect(evRevoked!.reconstructionRecipe).toBeNull()
+    expect(evRevoked!.spatialMapping).toBeNull()
+    expect(evRevoked!.label).toBeNull()
+    expect(evRevoked!.cost.byteLength).toBeNull()
+    expect(evRevoked!.diagnosticDetails?.assetId).toBeUndefined()
+    const revokedStep = degReplay.steps.find(
+      (s) => s.stepId === "step-obs-revoked",
+    )
+    expect(revokedStep?.params).toEqual({})
+    expect(revokedStep?.inputs).toEqual([])
+    expect(revokedStep?.outputs).toEqual([])
+    expect(revokedStep?.outputContentDigests).toEqual({})
 
     // Also verify PERMISSION_REVOKED when viewer lacks ASSET_READ permission
     const noAssetPermViewer = makePrincipal("viewer-no-asset", [
@@ -1370,6 +1384,34 @@ describe("MS-39 (RUN-01.b): Research Run Evidence Archive, Read-Only Replay & In
       input: { runId: "run-grant-bound" },
     })
 
+    // B3: Active edit commentGrant-bound caller MUST NOT recompute an unrelated unbound (commentGrantId === null) run!
+    await expect(
+      registry.execute({
+        operationId: "run.recompute",
+        principal: editAgent,
+        workspaceId: "ws-ms39",
+        projectId: "proj-a",
+        idempotencyKey: "k-recomp-unbound-by-runid",
+        input: { runId: fixture.runId },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_MISMATCH" }),
+    })
+    await expect(
+      registry.execute({
+        operationId: "run.recompute",
+        principal: editAgent,
+        workspaceId: "ws-ms39",
+        projectId: "proj-a",
+        idempotencyKey: "k-recomp-unbound-by-manifest",
+        input: { manifest: fixture.manifestV1Ref },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_MISMATCH" }),
+    })
+
     // Cancel/revoke the comment grant
     await registry.execute({
       operationId: "comment.cancelDelivery",
@@ -1398,7 +1440,7 @@ describe("MS-39 (RUN-01.b): Research Run Evidence Archive, Read-Only Replay & In
       details: expect.objectContaining({ reason: "COMMENT_GRANT_INACTIVE" }),
     })
 
-    // Revoked grant on run.replay MUST explicitly diagnose PERMISSION_REVOKED (zero silent substitution)
+    // Revoked grant on run.replay MUST explicitly diagnose PERMISSION_REVOKED and strictly redact all payload data
     const revReplayExec = await registry.execute({
       operationId: "run.replay",
       principal: editAgent,
@@ -1413,6 +1455,245 @@ describe("MS-39 (RUN-01.b): Research Run Evidence Archive, Read-Only Replay & In
     expect(revReplay.evidence[0]!.missingReason).toBe("PERMISSION_REVOKED")
     expect(revReplay.evidence[0]!.diagnosticCode).toBe("COMMENT_GRANT_REVOKED")
     expect(revReplay.evidence[0]!.substitutedWithNewer).toBe(false)
+    expect(revReplay.evidence[0]!.pinnedAsset).toBeNull()
+    expect(revReplay.evidence[0]!.reconstructionRecipe).toBeNull()
+    expect(revReplay.evidence[0]!.spatialMapping).toBeNull()
+    expect(revReplay.evidence[0]!.label).toBeNull()
+    expect(revReplay.inputRevisions).toEqual([])
+    expect(revReplay.verdictSnapshots).toEqual([])
+    expect(revReplay.terminalReason).toBeNull()
+    for (const s of revReplay.steps) {
+      expect(s.params).toEqual({})
+      expect(s.inputs).toEqual([])
+      expect(s.outputs).toEqual([])
+      expect(s.outputContentDigests).toEqual({})
+    }
     expect(existsSync(store.paths.dbPath)).toBe(true)
+  })
+
+  it("B4 & Polish 3: compares pure sync deterministic ops truthfully (EXACT_MATCH / WITHIN_TOLERANCE / MISMATCH, never comparing output vs input recipe digest) and skips probe.syncRead", async () => {
+    const rootDir = makeTempDir("ms39-b4-sync-compare-")
+    const store = WorkspaceStore.open({
+      workspaceDir: rootDir,
+      workspaceId: "ws-ms39",
+    })
+    openStores.push(store)
+
+    const fixture = seedCompleteRunArchiveFixture({
+      store,
+      projectId: "proj-b4",
+      runId: "run-b4-seed",
+      suffix: "b4seed",
+    })
+    const registry = new OperationRegistry({ resolveStore: () => store })
+    registerDefaultCoreOperations(registry)
+    const clinician = makePrincipal("clinician-b4", ALL_PERMS)
+
+    // Execute a real spatial.compareGrids first to get its authentic deterministic output
+    const cgInput = {
+      source: fixture.volumeRef,
+      target: fixture.segmentationRef,
+      toleranceMm: 1e-4,
+    }
+    const cgExec = await registry.execute({
+      operationId: "spatial.compareGrids",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      input: cgInput,
+    })
+    if (cgExec.kind !== "sync") throw new Error("Expected sync")
+    const realCgOutput = cgExec.response.data as Record<string, unknown>
+    const driftedCgOutput = {
+      ...realCgOutput,
+      maxCornerDeltaMm: 0.0002,
+    }
+
+    await registry.execute({
+      operationId: "run.create",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-create",
+      input: {
+        runId: "run-b4-sync",
+        title: "Sync op comparison truthfulness",
+        inputRevisions: [
+          { role: "volume", artifact: fixture.volumeRef },
+          { role: "segmentation", artifact: fixture.segmentationRef },
+        ],
+      },
+    })
+
+    // Step 1: exact matching expectedOutput baseline + observationRef (recipe)
+    await registry.execute({
+      operationId: "run.recordStep",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-step-exact",
+      input: {
+        runId: "run-b4-sync",
+        stepId: "step-cg-exact",
+        parentStepId: "step-init",
+        eventKind: "observation.recorded",
+        operationId: "spatial.compareGrids",
+        stepStatus: "succeeded",
+        params: { ...cgInput, expectedOutput: realCgOutput },
+        inputs: [fixture.volumeRef, fixture.segmentationRef],
+        observationRef: {
+          observationId: "obs-cg-exact",
+          plane: "axial",
+          sliceIndex: 2,
+        },
+      },
+    })
+
+    // Step 2: drifted expectedOutput baseline (0.0002 mm drift)
+    await registry.execute({
+      operationId: "run.recordStep",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-step-drift",
+      input: {
+        runId: "run-b4-sync",
+        stepId: "step-cg-drift",
+        parentStepId: "step-cg-exact",
+        eventKind: "step.recorded",
+        operationId: "spatial.compareGrids",
+        stepStatus: "succeeded",
+        params: { ...cgInput, expectedOutput: driftedCgOutput },
+        inputs: [fixture.volumeRef, fixture.segmentationRef],
+      },
+    })
+
+    // Step 3: NO output baseline recorded (must NOT fabricate EXACT_MATCH!)
+    await registry.execute({
+      operationId: "run.recordStep",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-step-nobase",
+      input: {
+        runId: "run-b4-sync",
+        stepId: "step-cg-nobase",
+        parentStepId: "step-cg-drift",
+        eventKind: "observation.recorded",
+        operationId: "spatial.compareGrids",
+        stepStatus: "succeeded",
+        params: cgInput,
+        inputs: [fixture.volumeRef, fixture.segmentationRef],
+        observationRef: {
+          observationId: "obs-cg-nobase",
+          plane: "axial",
+          sliceIndex: 2,
+        },
+      },
+    })
+
+    // Step 4: probe.syncRead (non-project-scoped op -> must be skipped_non_deterministic!)
+    await registry.execute({
+      operationId: "run.recordStep",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-step-probe",
+      input: {
+        runId: "run-b4-sync",
+        stepId: "step-probe-sync",
+        parentStepId: "step-cg-nobase",
+        eventKind: "step.recorded",
+        operationId: "probe.syncRead",
+        stepStatus: "succeeded",
+        params: { echo: "hello" },
+      },
+    })
+
+    await registry.execute({
+      operationId: "run.complete",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-complete",
+      input: {
+        runId: "run-b4-sync",
+        status: "completed",
+        terminalReason: "Completed sync comparison steps.",
+      },
+    })
+    await registry.execute({
+      operationId: "run.archive",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-archive",
+      input: { runId: "run-b4-sync" },
+    })
+
+    // Recompute with loose tolerance 0.001 -> exact=EXACT_MATCH, drift=WITHIN_TOLERANCE, nobase=MISMATCH, probe.syncRead=skipped
+    const recLooseExec = await registry.execute({
+      operationId: "run.recompute",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-recomp-loose",
+      input: {
+        runId: "run-b4-sync",
+        newRunId: "run-b4-recomp-loose",
+        numericTolerance: 0.001,
+      },
+    })
+    if (recLooseExec.kind !== "sync") throw new Error("Expected sync")
+    const recLoose = RunRecomputeOutputSchema.parse(recLooseExec.response.data)
+
+    const cExact = recLoose.stepComparisons.find(
+      (c) => c.sourceStepId === "step-cg-exact",
+    )!
+    expect(cExact.comparisonStatus).toBe("EXACT_MATCH")
+    expect(cExact.digestMatch).toBe(true)
+    expect(cExact.withinTolerance).toBe(true)
+    expect(cExact.maxAbsDiff).toBe(0)
+
+    const cDriftLoose = recLoose.stepComparisons.find(
+      (c) => c.sourceStepId === "step-cg-drift",
+    )!
+    expect(cDriftLoose.comparisonStatus).toBe("WITHIN_TOLERANCE")
+    expect(cDriftLoose.digestMatch).toBe(false)
+    expect(cDriftLoose.withinTolerance).toBe(true)
+    expect(cDriftLoose.maxAbsDiff).toBeCloseTo(0.0002, 6)
+
+    const cNoBase = recLoose.stepComparisons.find(
+      (c) => c.sourceStepId === "step-cg-nobase",
+    )!
+    expect(cNoBase.comparisonStatus).toBe("MISMATCH")
+    expect(cNoBase.digestMatch).toBe(false)
+    expect(cNoBase.withinTolerance).toBe(false)
+
+    const cProbe = recLoose.stepComparisons.find(
+      (c) => c.sourceStepId === "step-probe-sync",
+    )!
+    expect(cProbe.status).toBe("skipped_non_deterministic")
+
+    // Recompute drift step with tight tolerance 1e-6 -> MISMATCH (withinTolerance === false)
+    const recTightExec = await registry.execute({
+      operationId: "run.recompute",
+      principal: clinician,
+      workspaceId: "ws-ms39",
+      projectId: "proj-b4",
+      idempotencyKey: "k-b4-recomp-tight",
+      input: {
+        runId: "run-b4-sync",
+        newRunId: "run-b4-recomp-tight",
+        stepIds: ["step-cg-drift"],
+        numericTolerance: 1e-6,
+      },
+    })
+    if (recTightExec.kind !== "sync") throw new Error("Expected sync")
+    const recTight = RunRecomputeOutputSchema.parse(recTightExec.response.data)
+    expect(recTight.overallComparisonStatus).toBe("MISMATCH")
+    expect(recTight.stepComparisons[0]!.comparisonStatus).toBe("MISMATCH")
+    expect(recTight.stepComparisons[0]!.digestMatch).toBe(false)
+    expect(recTight.stepComparisons[0]!.withinTolerance).toBe(false)
   })
 })

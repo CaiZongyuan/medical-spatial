@@ -12,7 +12,10 @@ import {
   SpatialVolumeOutputSchema,
   containsLocalFilesystemPath,
 } from "@medical-spatial/contracts"
-import { seedDegradedRunArchiveFixture } from "@medical-spatial/core"
+import {
+  seedCompleteRunArchiveFixture,
+  seedDegradedRunArchiveFixture,
+} from "@medical-spatial/core"
 import {
   createClient,
   isAsyncOperationResponse,
@@ -716,7 +719,33 @@ describe("MS-39 (RUN-01.b) HTTP / SDK / CLI E2E: Archive, Cache Wipe, Session Cl
     expect(degReplay.evidence.every((e) => e.substitutedWithNewer === false)).toBe(
       true,
     )
+    // B1: Verify PERMISSION_REVOKED evidence item is strictly redacted (no assetId/spatialMapping/recipe leak)
+    const revokedEv = degReplay.evidence[2]!
+    expect(revokedEv.pinnedAsset).toBeNull()
+    expect(revokedEv.reconstructionRecipe).toBeNull()
+    expect(revokedEv.spatialMapping).toBeNull()
+    expect(revokedEv.label).toBeNull()
     expect(containsLocalFilesystemPath(JSON.stringify(degBody))).toBe(false)
+
+    // Polish 2: manifestId without manifestRevision returns 400 INVALID_ARGUMENT
+    const missingRevRes = await fetch(
+      `${svc.baseUrl}/v1/runs/${encodeURIComponent(deg.runId)}/replay?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg&manifestId=${encodeURIComponent(deg.manifestRef.id)}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${narrowTok.token}` },
+      },
+    )
+    expect(missingRevRes.status).toBe(400)
+
+    // B1 Part 2: GET /v1/assets/:assetId MUST fail closed (403) for narrowed allowedSegments token
+    const narrowAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(deg.unauthorizedSegmentAssetId)}?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${narrowTok.token}` },
+      },
+    )
+    expect(narrowAssetRes.status).toBe(403)
 
     // 2. Direct GET /v1/artifacts/:id/revisions/:rev enforces segment scope on kind='research-run' -> 403!
     const artRes = await fetch(
@@ -727,6 +756,143 @@ describe("MS-39 (RUN-01.b) HTTP / SDK / CLI E2E: Archive, Cache Wipe, Session Cl
       },
     )
     expect(artRes.status).toBe(403)
+
+    // B1 & B2: Verify revoked commentGrantId AND mismatched/narrower active commentGrantId fail closed (403)
+    // on BOTH GET /v1/assets/:assetId AND GET /v1/artifacts/:id/revisions/:rev!
+    const completeFixture = seedCompleteRunArchiveFixture({
+      store,
+      projectId: "proj-deg",
+      runId: "run-grant-http",
+      suffix: "ghttp",
+    })
+    const adminTok = svc.authManager.issueCredential({
+      principal: {
+        actorId: "clinician-deg-admin",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: [wsId],
+        allowedProjects: ["proj-deg"],
+        permissions: ALL_PERMS,
+      },
+    })
+    const adminClient = createClient({
+      baseUrl: svc.baseUrl,
+      token: adminTok.token,
+      workspaceId: wsId,
+    })
+    const adminProj = adminClient.projects.open("proj-deg", {
+      workspaceId: wsId,
+    })
+    const cmt = await adminProj.comments.create({
+      volume: completeFixture.volumeRef,
+      target: completeFixture.segmentationRef,
+      segmentId: "seg-tumor",
+      frameId: "frame-ghttp",
+      anchor: { kind: "point", pointLPS: [0, 0, 0] },
+      message: "Check grant enforcement on REST endpoints.",
+      idempotencyKey: "k-cmt-ghttp",
+    })
+    const sent = await adminProj.comments.send({
+      commentId: cmt.comment.commentId,
+      intent: "edit",
+      allowedSegments: ["seg-tumor"],
+      roi: { roiIjk: [0, 16, 0, 16, 0, 8] },
+      idempotencyKey: "k-send-ghttp",
+    })
+    const grantBoundTok = svc.authManager.issueCredential({
+      principal: {
+        actorId: "agent-ghttp",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: [wsId],
+        allowedProjects: ["proj-deg"],
+        commentGrantId: sent.grant.grantId,
+        permissions: ALL_PERMS.filter(
+          (p) =>
+            p !== SERVICE_PERMISSIONS.REVIEW_APPROVE &&
+            p !== SERVICE_PERMISSIONS.REVIEW_REJECT,
+        ),
+      },
+    })
+
+    // Active mismatched grant (unbound run) -> 403 on BOTH /v1/artifacts and /v1/assets and /v1/runs/:id/recompute!
+    const mismatchArtRes = await fetch(
+      `${svc.baseUrl}/v1/artifacts/${encodeURIComponent(completeFixture.manifestV1Ref.id)}/revisions/1?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${grantBoundTok.token}` },
+      },
+    )
+    expect(mismatchArtRes.status).toBe(403)
+
+    const mismatchAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(completeFixture.pinnedObservationAssetId)}?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${grantBoundTok.token}` },
+      },
+    )
+    expect(mismatchAssetRes.status).toBe(403)
+
+    const mismatchRecompRes = await fetch(
+      `${svc.baseUrl}/v1/runs/${encodeURIComponent(completeFixture.runId)}/recompute`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${grantBoundTok.token}`,
+          "content-type": "application/json",
+          "idempotency-key": "k-mismatch-recomp-http",
+        },
+        body: JSON.stringify({
+          workspaceId: wsId,
+          projectId: "proj-deg",
+        }),
+      },
+    )
+    expect(mismatchRecompRes.status).toBe(403)
+
+    // Active grant with narrower grant.allowedSegments=["seg-tumor"] (principal.allowedSegments unset) -> 403 on degraded manifest covering seg-restricted-liver
+    const narrowerGrantArtRes = await fetch(
+      `${svc.baseUrl}/v1/artifacts/${encodeURIComponent(deg.manifestRef.id)}/revisions/${deg.manifestRef.revision}?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${grantBoundTok.token}` },
+      },
+    )
+    expect(narrowerGrantArtRes.status).toBe(403)
+
+    // Cancel/revoke grant -> 403 on BOTH /v1/artifacts and /v1/assets!
+    await adminProj.comments.cancelDelivery({
+      deliveryId: sent.grant.deliveryId,
+      reason: "Revoking grant for B1/B2 verification.",
+      idempotencyKey: "k-cancel-ghttp",
+    })
+    const revokedArtRes = await fetch(
+      `${svc.baseUrl}/v1/artifacts/${encodeURIComponent(completeFixture.manifestV1Ref.id)}/revisions/1?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${grantBoundTok.token}` },
+      },
+    )
+    expect(revokedArtRes.status).toBe(403)
+
+    const revokedAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(completeFixture.pinnedObservationAssetId)}?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${grantBoundTok.token}` },
+      },
+    )
+    expect(revokedAssetRes.status).toBe(403)
+
+    const revokedOrigObsAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(completeFixture.observationSourceAssetId)}?workspaceId=${encodeURIComponent(wsId)}&projectId=proj-deg`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${grantBoundTok.token}` },
+      },
+    )
+    expect(revokedOrigObsAssetRes.status).toBe(403)
 
     // 3. Cross-project replay & recompute return 403 PERMISSION_DENIED
     const xReplay = await fetch(
