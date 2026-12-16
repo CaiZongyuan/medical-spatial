@@ -328,6 +328,19 @@ export type ProjectPackageRedactionSummary = z.infer<
   typeof ProjectPackageRedactionSummarySchema
 >
 
+export const ProjectImportProvenanceHopSchema = z.looseObject({
+  hopIndex: z.number().int().nonnegative(),
+  sourceWorkspaceId: SafeIdSchema,
+  sourceProjectId: SafeIdSchema,
+  sourceSnapshotId: SafeIdSchema,
+  manifestDigestSha256: Sha256HexSchema,
+  exportedAt: z.iso.datetime(),
+  exportedBy: SafeIdSchema,
+})
+export type ProjectImportProvenanceHop = z.infer<
+  typeof ProjectImportProvenanceHopSchema
+>
+
 export const ProjectPackageManifestBodySchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   format: z.literal(PROJECT_PACKAGE_FORMAT_ID),
@@ -337,6 +350,7 @@ export const ProjectPackageManifestBodySchema = z.looseObject({
   exportedBy: SafeIdSchema,
   sourceWorkspaceId: SafeIdSchema,
   sourceProjectId: SafeIdSchema,
+  sourceProvenanceChain: z.array(ProjectImportProvenanceHopSchema).optional(),
   projectName: SafePublicTextSchema,
   projectCreatedAt: z.iso.datetime(),
   projectUpdatedAt: z.iso.datetime(),
@@ -480,6 +494,9 @@ export const ProjectBundleVerifyIssueCodeSchema = z.enum([
   "REDACTED_FIELD_LEAKED",
   "LOCAL_PATH_LEAKED",
   "INFLIGHT_JOB_LEAKED",
+  "IMPORT_LIMIT_EXCEEDED",
+  "INVALID_SPATIAL_GRID",
+  "MISSING_REPLAY_DEPENDENCY",
 ])
 export type ProjectBundleVerifyIssueCode = z.infer<
   typeof ProjectBundleVerifyIssueCodeSchema
@@ -535,4 +552,237 @@ export const ProjectBundleVerifyReportSchema = z.looseObject({
 })
 export type ProjectBundleVerifyReport = z.infer<
   typeof ProjectBundleVerifyReportSchema
+>
+
+// --- MS-55 / PROJ-02.b: Offline Project Bundle Import & Provenance Contracts ---
+
+export const ProjectImportDuplicateStrategySchema = z.enum([
+  "prompt",
+  "create_new_copy",
+])
+export type ProjectImportDuplicateStrategy = z.infer<
+  typeof ProjectImportDuplicateStrategySchema
+>
+
+export const ProjectImportLocalApprovalStatusSchema = z.enum([
+  "source_approved_local_pending",
+  "local_approved",
+  "unapproved_local_reference",
+])
+export type ProjectImportLocalApprovalStatus = z.infer<
+  typeof ProjectImportLocalApprovalStatusSchema
+>
+
+export const ProjectImportSourceReferenceRevisionSchema = z.looseObject({
+  pkgRef: PackageRefSchema,
+  artifactPkgRef: PackageRefSchema,
+  sourceArtifactId: SafeIdSchema,
+  sourceRevision: z.number().int().min(1),
+  localArtifactId: SafeIdSchema,
+  localRevision: z.number().int().min(1),
+  kind: ArtifactKindSchema,
+  sourceApprovedOnly: z.literal(true),
+  approvedBy: SafeIdSchema,
+  approvedAt: z.iso.datetime(),
+  sourceReviewPkgRef: PackageRefSchema.nullable(),
+  localApprovedHead: ArtifactRefSchema.nullable(),
+  localApprovalStatus: ProjectImportLocalApprovalStatusSchema,
+  statusBadge: SafePublicTextSchema,
+})
+export type ProjectImportSourceReferenceRevision = z.infer<
+  typeof ProjectImportSourceReferenceRevisionSchema
+>
+
+export const ProjectImportSourceReviewRecordSchema = z.looseObject({
+  pkgRef: PackageRefSchema,
+  sourceReviewId: SafeIdSchema,
+  sourceArtifactId: SafeIdSchema,
+  localArtifactId: SafeIdSchema,
+  sourceCandidateRevision: z.number().int().min(1),
+  localCandidateRef: ArtifactRefSchema,
+  sourceBaseRef: ArtifactRefSchema,
+  localBaseRef: ArtifactRefSchema,
+  contentHash: Sha256HexSchema,
+  status: z.enum(["pending", "approved", "rejected"]),
+  submittedBy: SafeIdSchema.optional(),
+  decidedBy: SafeIdSchema.optional(),
+  decidedAt: z.iso.datetime().optional(),
+  decisionReason: SafePublicTextSchema.nullable().optional(),
+  note: SafePublicTextSchema.optional(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  readOnlySourceProvenance: z.literal(true),
+})
+export type ProjectImportSourceReviewRecord = z.infer<
+  typeof ProjectImportSourceReviewRecordSchema
+>
+
+export const ProjectImportSourceReviewEventRecordSchema = z.looseObject({
+  pkgRef: PackageRefSchema,
+  sourceEventId: SafeIdSchema,
+  sourceReviewPkgRef: PackageRefSchema,
+  actorId: SafeIdSchema,
+  decision: z.enum(["submitted", "approved", "rejected"]),
+  reason: SafePublicTextSchema.nullable(),
+  createdAt: z.iso.datetime(),
+})
+export type ProjectImportSourceReviewEventRecord = z.infer<
+  typeof ProjectImportSourceReviewEventRecordSchema
+>
+
+export const ProjectImportProvenanceRecordSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  projectName: SafePublicTextSchema,
+  sourceWorkspaceId: SafeIdSchema,
+  sourceProjectId: SafeIdSchema,
+  sourceSnapshotId: SafeIdSchema,
+  manifestDigestSha256: Sha256HexSchema,
+  archiveSha256: Sha256HexSchema,
+  format: z.literal(PROJECT_PACKAGE_FORMAT_ID),
+  formatVersion: z.string().min(1),
+  exportedAt: z.iso.datetime(),
+  exportedBy: SafeIdSchema,
+  importedAt: z.iso.datetime(),
+  importedBy: SafeIdSchema,
+  entrySceneRef: ArtifactRefSchema.nullable(),
+  sourceProvenanceChain: z.array(ProjectImportProvenanceHopSchema),
+  pkgRefToLocalId: z.record(z.string(), z.string()),
+  sourceReferenceRevisions: z.array(ProjectImportSourceReferenceRevisionSchema),
+  sourceReviews: z.array(ProjectImportSourceReviewRecordSchema),
+  sourceReviewEvents: z.array(ProjectImportSourceReviewEventRecordSchema),
+  licensesAndProvenance: z.array(ProjectPackageLicenseProvenanceSchema),
+  nonClinicalNotice: SafePublicTextSchema,
+  scriptStaticOnly: z.literal(true),
+  scriptExecutions: z.literal(0),
+})
+export type ProjectImportProvenanceRecord = z.infer<
+  typeof ProjectImportProvenanceRecordSchema
+>
+
+export const ProjectImportSourceSchema = z.discriminatedUnion("kind", [
+  z.looseObject({
+    kind: z.literal("stagedBundle"),
+    stagedBundleId: SafeIdSchema.describe(
+      "Identifier of a staged .msproj.tar bundle uploaded into workspace staging.",
+    ),
+    archiveSha256: Sha256HexSchema.optional().describe(
+      "Optional expected SHA-256 of the staged .msproj.tar bundle.",
+    ),
+  }),
+  z.looseObject({
+    kind: z.literal("bundlePath"),
+    bundlePath: z
+      .string()
+      .min(1)
+      .describe(
+        "Server-authorized path to a local .msproj.tar bundle within allowedImportRoots.",
+      ),
+  }),
+  z.looseObject({
+    kind: z.literal("bundleBase64"),
+    bundleBase64: z
+      .string()
+      .min(1)
+      .describe("Base64-encoded .msproj.tar archive bytes for JSON invocation."),
+  }),
+])
+export type ProjectImportSource = z.infer<typeof ProjectImportSourceSchema>
+
+export const ProjectImportInputSchema = z.looseObject({
+  schemaVersion: z
+    .literal(SCHEMA_VERSION)
+    .optional()
+    .default(SCHEMA_VERSION)
+    .describe("Contract schema version (1)."),
+  source: ProjectImportSourceSchema.describe(
+    "Source .msproj.tar project bundle (staged upload, authorized local path, or base64 payload).",
+  ),
+  projectId: SafeIdSchema.optional().describe(
+    "Optional explicit local projectId to allocate (must not collide with existing projects).",
+  ),
+  projectName: SafePublicTextSchema.max(256)
+    .optional()
+    .describe("Optional local project display name override."),
+  duplicateStrategy: ProjectImportDuplicateStrategySchema.optional()
+    .default("prompt")
+    .describe(
+      'Duplicate source snapshot handling: "prompt" (default, returns 409 DUPLICATE_IMPORT_SOURCE with action options) or "create_new_copy" (allocates fresh local IDs without modifying existing copy).',
+    ),
+  maxImportBytes: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Optional maximum allowed archive size in bytes."),
+  maxImportEntries: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Optional maximum allowed archive entry count."),
+})
+export type ProjectImportInput = z.infer<typeof ProjectImportInputSchema>
+
+export const ProjectImportCountsSchema = z.looseObject({
+  artifacts: z.number().int().nonnegative(),
+  revisions: z.number().int().nonnegative(),
+  assets: z.number().int().nonnegative(),
+  comments: z.number().int().nonnegative(),
+  commentReplies: z.number().int().nonnegative(),
+  archivedResearchRuns: z.number().int().nonnegative(),
+  sourceReviews: z.number().int().nonnegative(),
+  sourceApprovedHeads: z.number().int().nonnegative(),
+})
+export type ProjectImportCounts = z.infer<typeof ProjectImportCountsSchema>
+
+export const ProjectImportOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  projectName: SafePublicTextSchema,
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  entrySceneRef: ArtifactRefSchema.nullable(),
+  sourceWorkspaceId: SafeIdSchema,
+  sourceProjectId: SafeIdSchema,
+  sourceSnapshotId: SafeIdSchema,
+  manifestDigestSha256: Sha256HexSchema,
+  archiveSha256: Sha256HexSchema,
+  exportedAt: z.iso.datetime(),
+  importedAt: z.iso.datetime(),
+  nameConflict: z.boolean(),
+  conflictingProjectIds: z.array(SafeIdSchema),
+  warnings: z.array(SafePublicTextSchema),
+  counts: ProjectImportCountsSchema,
+  pkgRefToLocalId: z.record(z.string(), z.string()),
+  sourceReferenceRevisions: z.array(ProjectImportSourceReferenceRevisionSchema),
+  sourceProvenanceChain: z.array(ProjectImportProvenanceHopSchema),
+  scriptStaticOnly: z.literal(true),
+  scriptExecutions: z.literal(0),
+  nonClinicalNotice: SafePublicTextSchema,
+})
+export type ProjectImportOutput = z.infer<typeof ProjectImportOutputSchema>
+
+export const ProjectInspectImportProvenanceInputSchema = z.looseObject({
+  schemaVersion: z
+    .literal(SCHEMA_VERSION)
+    .optional()
+    .default(SCHEMA_VERSION)
+    .describe("Contract schema version (1)."),
+})
+export type ProjectInspectImportProvenanceInput = z.infer<
+  typeof ProjectInspectImportProvenanceInputSchema
+>
+
+export const ProjectInspectImportProvenanceOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  imported: z.boolean(),
+  provenance: ProjectImportProvenanceRecordSchema.nullable(),
+})
+export type ProjectInspectImportProvenanceOutput = z.infer<
+  typeof ProjectInspectImportProvenanceOutputSchema
 >

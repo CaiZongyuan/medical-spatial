@@ -1279,6 +1279,10 @@ export function buildProjectPackagePlan(params: {
     exportedBy: sanitizeSafeText(exportedBy, counters, "unknown"),
     sourceWorkspaceId: snapshot.workspaceId,
     sourceProjectId: snapshot.project.projectId,
+    ...(snapshot.sourceProvenanceChain &&
+    snapshot.sourceProvenanceChain.length > 0
+      ? { sourceProvenanceChain: [...snapshot.sourceProvenanceChain] }
+      : {}),
     projectName: sanitizeSafeText(
       snapshot.project.name,
       counters,

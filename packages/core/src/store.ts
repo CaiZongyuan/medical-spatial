@@ -110,7 +110,21 @@ import {
   type OperationReceiptStatus,
   type ProjectExportBundleRecord,
   ProjectExportBundleRecordSchema,
+  type ProjectImportDuplicateStrategy,
+  type ProjectImportLocalApprovalStatus,
+  type ProjectImportProvenanceHop,
+  ProjectImportProvenanceHopSchema,
+  type ProjectImportProvenanceRecord,
+  ProjectImportProvenanceRecordSchema,
+  type ProjectImportSourceReferenceRevision,
+  ProjectImportSourceReferenceRevisionSchema,
+  type ProjectImportSourceReviewEventRecord,
+  ProjectImportSourceReviewEventRecordSchema,
+  type ProjectImportSourceReviewRecord,
+  ProjectImportSourceReviewRecordSchema,
   PROJECT_PACKAGE_FORMAT_ID,
+  type ProjectPackageLicenseProvenance,
+  ProjectPackageLicenseProvenanceSchema,
   type ProjectPackageManifest,
   type ProjectPackageRedactionSummary,
   type ProjectPackageSnapshotBoundary,
@@ -590,6 +604,183 @@ export interface CapturedProjectExportSnapshot {
     readonly byteLength: number
     readonly retentionPolicy: string
   }[]
+  readonly sourceProvenanceChain?: readonly ProjectImportProvenanceHop[]
+}
+
+export interface CommitImportedProjectAssetInput {
+  readonly pkgRef: string
+  readonly sha256: string
+  readonly byteLength: number
+  readonly mediaType: string
+  readonly stagedDiskPath: string
+  readonly sourceAssetIds: readonly string[]
+}
+
+export interface CommitImportedProjectArtifactInput {
+  readonly pkgRef: string
+  readonly localArtifactId: string
+  readonly sourceArtifactId: string
+  readonly kind: ArtifactKind
+  readonly name: string
+  readonly latestRevision: number
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface CommitImportedProjectRevisionInput {
+  readonly pkgRef: string
+  readonly localArtifactId: string
+  readonly revision: number
+  readonly kind: ArtifactKind
+  readonly name: string
+  readonly parentRevision: number | null
+  readonly restoredFrom: ArtifactRef | null
+  readonly spatial?: SpatialReference
+  readonly provenance: Provenance
+  readonly payload: Record<string, unknown>
+  readonly contentSha256: string
+  readonly createdAt: string
+  readonly assetBindings: readonly {
+    readonly role: string
+    readonly assetPkgRef: string
+    readonly mediaType: string
+  }[]
+  readonly sourceEdges: readonly {
+    readonly sourceArtifactId: string
+    readonly sourceRevision: number
+    readonly relation: string
+  }[]
+}
+
+export interface CommitImportedProjectCommentInput {
+  readonly localCommentId: string
+  readonly volume: ArtifactRef
+  readonly target: ArtifactRef | null
+  readonly segmentIds: readonly string[]
+  readonly frameId: string
+  readonly anchorKind: "point" | "sliceROI"
+  readonly anchor: Record<string, unknown>
+  readonly observation: Record<string, unknown> | null
+  readonly observationImageAssetPkgRef: string | null
+  readonly message: string
+  readonly authorId: string
+  readonly intent: CommentIntent
+  readonly status: CommentStatus
+  readonly resolvedBy: string | null
+  readonly resolvedAt: string | null
+  readonly resolutionNote: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface CommitImportedProjectCommentReplyInput {
+  readonly localReplyId: string
+  readonly localCommentId: string
+  readonly authorId: string
+  readonly message: string
+  readonly observationIds: readonly string[]
+  readonly evidenceRefs: readonly Record<string, unknown>[]
+  readonly evidenceAssetPkgRefs: readonly string[]
+  readonly candidate: ArtifactRef | null
+  readonly noChangeNeeded: boolean
+  readonly createdAt: string
+}
+
+export interface CommitImportedProjectArchivedRunInput {
+  readonly localRunId: string
+  readonly title: string
+  readonly question: string | null
+  readonly initiatorActorId: string
+  readonly initiatorActorType: ActorType
+  readonly archivedStatus:
+    | "completed"
+    | "completed_no_changes"
+    | "partial_failure"
+    | "cancelled"
+    | "failed"
+  readonly terminalReason: string | null
+  readonly localDerivedFromRunId: string | null
+  readonly localCommentId: string | null
+  readonly inputRevisions: readonly ResearchRunInputRevision[]
+  readonly latestArchiveRef: ArtifactRef
+  readonly archives: readonly {
+    readonly manifestArtifactId: string
+    readonly manifestRevision: number
+    readonly fromSequence: number
+    readonly toSequence: number
+    readonly manifestSha256: string
+    readonly archivedBy: string
+    readonly reason: string | null
+    readonly createdAt: string
+    readonly pinnedAssetPkgRefs: readonly string[]
+  }[]
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly completedAt: string | null
+}
+
+export interface CommitImportedProjectInput {
+  readonly localProjectId: string
+  readonly projectName: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion: string
+  readonly duplicateStrategy: ProjectImportDuplicateStrategy
+  readonly allowedProjectIds?: readonly string[]
+  readonly sourceWorkspaceId: string
+  readonly sourceProjectId: string
+  readonly sourceSnapshotId: string
+  readonly manifestDigestSha256: string
+  readonly archiveSha256: string
+  readonly format: typeof PROJECT_PACKAGE_FORMAT_ID
+  readonly formatVersion: string
+  readonly exportedAt: string
+  readonly exportedBy: string
+  readonly importedAt: string
+  readonly entrySceneRef: ArtifactRef | null
+  readonly sourceProvenanceChain: readonly ProjectImportProvenanceHop[]
+  readonly pkgRefToLocalId: Readonly<Record<string, string>>
+  readonly sourceReferenceRevisions: readonly ProjectImportSourceReferenceRevision[]
+  readonly sourceReviews: readonly ProjectImportSourceReviewRecord[]
+  readonly sourceReviewEvents: readonly ProjectImportSourceReviewEventRecord[]
+  readonly licensesAndProvenance: readonly ProjectPackageLicenseProvenance[]
+  readonly nonClinicalNotice: string
+  readonly assets: readonly CommitImportedProjectAssetInput[]
+  readonly artifacts: readonly CommitImportedProjectArtifactInput[]
+  readonly revisions: readonly CommitImportedProjectRevisionInput[]
+  readonly comments: readonly CommitImportedProjectCommentInput[]
+  readonly commentReplies: readonly CommitImportedProjectCommentReplyInput[]
+  readonly archivedRuns: readonly CommitImportedProjectArchivedRunInput[]
+  readonly finalizePayloads: (params: {
+    readonly localAssetIdByPkgRef: ReadonlyMap<string, string>
+    readonly localAssetIdBySourceAssetId: ReadonlyMap<string, string>
+  }) => {
+    readonly revisions: readonly CommitImportedProjectRevisionInput[]
+    readonly comments: readonly CommitImportedProjectCommentInput[]
+    readonly commentReplies: readonly CommitImportedProjectCommentReplyInput[]
+    readonly pkgRefToLocalId: Readonly<Record<string, string>>
+  }
+  readonly buildOutput: (committed: {
+    readonly project: ProjectRecord
+    readonly importedAt: string
+    readonly nameConflict: boolean
+    readonly conflictingProjectIds: readonly string[]
+    readonly warnings: readonly string[]
+    readonly pkgRefToLocalId: Readonly<Record<string, string>>
+    readonly localAssetIdByPkgRef: ReadonlyMap<string, string>
+  }) => Record<string, unknown>
+  readonly faults?: {
+    readonly failBeforeDbCommit?: boolean
+    readonly failAfterProjectInsert?: boolean
+    readonly storeFaults?: StoreFaultHooks
+  }
+}
+
+export interface CommitImportedProjectResult {
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 export interface CompleteJobWithStagedProjectExportInput {
@@ -830,6 +1021,9 @@ export interface SubmitReviewRequestInput {
   readonly idempotencyKey: string
   readonly inputHash: string
   readonly operationVersion?: string
+  readonly createAsIsDraft?: {
+    readonly base: ArtifactRef
+  }
 }
 
 export interface SubmitReviewRequestResult {
@@ -8153,6 +8347,31 @@ export class WorkspaceStore {
         }
       }
 
+      let sourceProvenanceChain: ProjectImportProvenanceHop[] | undefined
+      if (this.schemaUserVersion >= 10) {
+        const importRow = this.db
+          .prepare(
+            `SELECT source_provenance_chain_json
+             FROM project_imports
+             WHERE workspace_id = ? AND project_id = ?`,
+          )
+          .get(this.workspaceId, projectId) as
+          | { source_provenance_chain_json: string }
+          | undefined
+        if (importRow) {
+          try {
+            const parsed = JSON.parse(importRow.source_provenance_chain_json) as unknown
+            if (Array.isArray(parsed)) {
+              sourceProvenanceChain = parsed.map((hop) =>
+                ProjectImportProvenanceHopSchema.parse(hop),
+              )
+            }
+          } catch {
+            // ignore malformed historical chain json
+          }
+        }
+      }
+
       this.db.exec("COMMIT;")
 
       return {
@@ -8180,6 +8399,9 @@ export class WorkspaceStore {
         researchRunArchives,
         researchRunReviews,
         retentionPinAssets,
+        ...(sourceProvenanceChain && sourceProvenanceChain.length > 0
+          ? { sourceProvenanceChain }
+          : {}),
       }
     } catch (err) {
       try {
@@ -11312,12 +11534,16 @@ export class WorkspaceStore {
           typeof storedOutput.reviewId === "string"
             ? storedOutput.reviewId
             : requestedReviewId
+        const storedDraftId =
+          typeof storedOutput.draftId === "string"
+            ? storedOutput.draftId
+            : draftId
         const review = this.getReviewRequest(storedReviewId)
-        const draftRow = this.selectDraftRow(draftId)
+        const draftRow = this.selectDraftRow(storedDraftId)
         if (!review || !draftRow) {
           throw new CoreStoreError(
             "CORRUPT_ASSET",
-            `Review request "${storedReviewId}" or draft "${draftId}" referenced by stored receipt does not exist.`,
+            `Review request "${storedReviewId}" or draft "${storedDraftId}" referenced by stored receipt does not exist.`,
           )
         }
         const currentApprovedHead = this.getApprovedHead(review.artifactId)
@@ -11340,60 +11566,121 @@ export class WorkspaceStore {
         }
       }
 
-      const draftRow = this.selectDraftRow(draftId)
-      if (!draftRow) {
-        throw new CoreStoreError(
-          "RESOURCE_NOT_FOUND",
-          `Draft "${draftId}" does not exist.`,
-          { details: { draftId } },
-        )
-      }
-      if (draftRow.project_id !== projectId) {
-        throw new CoreStoreError(
-          "PERMISSION_DENIED",
-          `Draft "${draftId}" does not belong to project "${projectId}".`,
-          { details: { draftId, projectId } },
-        )
-      }
-      if (draftRow.status !== "open") {
-        throw new CoreStoreError(
-          "REVISION_CONFLICT",
-          `Draft "${draftId}" has status "${draftRow.status}" and cannot be submitted for review.`,
-          {
-            details: {
-              reason: "DRAFT_NOT_OPEN",
-              draftId,
-              status: draftRow.status,
+      let draftRow = this.selectDraftRow(draftId)
+      let insertAsIsDraftRow = false
+      if (input.createAsIsDraft) {
+        if (draftRow) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Draft "${draftId}" already exists.`,
+            { details: { reason: "DRAFT_ALREADY_EXISTS", draftId } },
+          )
+        }
+        const liveApprovedHead = this.getApprovedHead(expectedCandidate.id)
+        if (liveApprovedHead !== null) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Segmentation "${expectedCandidate.id}" already has a local approved head (${liveApprovedHead.id}@${liveApprovedHead.revision}) and cannot be submitted as-is.`,
+            {
+              details: {
+                reason: "ALREADY_LOCALLY_APPROVED",
+                candidate: expectedCandidate,
+                currentApprovedHead: liveApprovedHead,
+              },
+              suggestions: [
+                "Open a draft via draft.create and submit via draft.submitReview to propose changes against the current local approved head.",
+              ],
             },
-            suggestions: [
-              "Open a new draft via draft.create to make further edits or start a new review submission.",
-            ],
-          },
-        )
-      }
-      if (
-        draftRow.artifact_id !== expectedCandidate.id ||
-        draftRow.head_revision !== expectedCandidate.revision
-      ) {
-        throw new CoreStoreError(
-          "REVISION_CONFLICT",
-          `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedCandidate.id}@${expectedCandidate.revision}.`,
-          {
-            details: {
-              reason: "STALE_DRAFT_HEAD",
-              draftId,
-              artifactId: draftRow.artifact_id,
-              expectedCandidate,
-              currentHead: {
-                id: draftRow.artifact_id,
-                revision: draftRow.head_revision,
+          )
+        }
+        const asIsBase = ArtifactRefSchema.parse(input.createAsIsDraft.base)
+        if (
+          asIsBase.id !== expectedCandidate.id ||
+          asIsBase.revision !== expectedCandidate.revision
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `As-is submission requires base (${asIsBase.id}@${asIsBase.revision}) to match candidate (${expectedCandidate.id}@${expectedCandidate.revision}).`,
+            {
+              details: {
+                reason: "AS_IS_BASE_MISMATCH",
+                base: asIsBase,
+                expectedCandidate,
               },
             },
-            suggestions: [
-              "Inspect the current draft head via draft.inspect, validate the latest head, and re-submit.",
-            ],
-          },
-        )
+          )
+        }
+        insertAsIsDraftRow = true
+        draftRow = {
+          draft_id: draftId,
+          workspace_id: this.workspaceId,
+          project_id: projectId,
+          artifact_id: asIsBase.id,
+          base_revision: asIsBase.revision,
+          base_approved_revision: null,
+          head_revision: asIsBase.revision,
+          author_id: actorId,
+          status: "open",
+          created_at: now,
+          updated_at: now,
+          comment_grant_id: null,
+          comment_id: null,
+        }
+      } else {
+        if (!draftRow) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Draft "${draftId}" does not exist.`,
+            { details: { draftId } },
+          )
+        }
+        if (draftRow.project_id !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Draft "${draftId}" does not belong to project "${projectId}".`,
+            { details: { draftId, projectId } },
+          )
+        }
+        if (draftRow.status !== "open") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Draft "${draftId}" has status "${draftRow.status}" and cannot be submitted for review.`,
+            {
+              details: {
+                reason: "DRAFT_NOT_OPEN",
+                draftId,
+                status: draftRow.status,
+              },
+              suggestions: [
+                "Open a new draft via draft.create to make further edits or start a new review submission.",
+              ],
+            },
+          )
+        }
+        if (
+          draftRow.artifact_id !== expectedCandidate.id ||
+          draftRow.head_revision !== expectedCandidate.revision
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedCandidate.id}@${expectedCandidate.revision}.`,
+            {
+              details: {
+                reason: "STALE_DRAFT_HEAD",
+                draftId,
+                artifactId: draftRow.artifact_id,
+                expectedCandidate,
+                currentHead: {
+                  id: draftRow.artifact_id,
+                  revision: draftRow.head_revision,
+                },
+              },
+              suggestions: [
+                "Inspect the current draft head via draft.inspect, validate the latest head, and re-submit.",
+              ],
+            },
+          )
+        }
       }
 
       const activeJobIds = this.listActiveJobIdsForDraft(projectId, draftId)
@@ -11520,14 +11807,37 @@ export class WorkspaceStore {
         )
       }
 
-      // Freeze draft status to 'submitted'
-      this.db
-        .prepare(
-          `UPDATE drafts
-           SET status = 'submitted', updated_at = ?
-           WHERE draft_id = ? AND workspace_id = ?`,
-        )
-        .run(now, draftId, this.workspaceId)
+      // Create or freeze draft row to 'submitted' atomically within this transaction
+      if (insertAsIsDraftRow) {
+        this.db
+          .prepare(
+            `INSERT INTO drafts (
+              draft_id, workspace_id, project_id, artifact_id,
+              base_revision, base_approved_revision, head_revision,
+              author_id, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?)`,
+          )
+          .run(
+            draftId,
+            this.workspaceId,
+            projectId,
+            draftRow.artifact_id,
+            draftRow.base_revision,
+            draftRow.base_approved_revision,
+            draftRow.head_revision,
+            actorId,
+            now,
+            now,
+          )
+      } else {
+        this.db
+          .prepare(
+            `UPDATE drafts
+             SET status = 'submitted', updated_at = ?
+             WHERE draft_id = ? AND workspace_id = ?`,
+          )
+          .run(now, draftId, this.workspaceId)
+      }
 
       // Insert immutable review_requests row
       this.db
@@ -22186,6 +22496,958 @@ export class WorkspaceStore {
         // ignore rollback error
       }
       return null
+    }
+  }
+
+  // --- MS-55 / PROJ-02.b: Offline Project Import Provenance & Atomic Commit ---
+
+  getProjectImportProvenance(
+    projectId: string,
+  ): ProjectImportProvenanceRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 10) return null
+    const safeProjectId = assertSafeSegment(projectId, "projectId")
+    const project = this.getProject(safeProjectId)
+    if (!project) return null
+
+    const row = this.db
+      .prepare(
+        `SELECT * FROM project_imports
+         WHERE workspace_id = ? AND project_id = ?`,
+      )
+      .get(this.workspaceId, safeProjectId) as
+      | {
+          project_id: string
+          workspace_id: string
+          source_workspace_id: string
+          source_project_id: string
+          source_snapshot_id: string
+          manifest_digest_sha256: string
+          archive_sha256: string
+          format: string
+          format_version: string
+          exported_at: string
+          exported_by: string
+          imported_at: string
+          imported_by: string
+          entry_scene_artifact_id: string | null
+          entry_scene_revision: number | null
+          source_provenance_chain_json: string
+          pkg_ref_mapping_json: string
+          source_reference_revisions_json: string
+          source_reviews_json: string
+          source_review_events_json: string
+          source_approved_heads_json: string
+          licenses_and_provenance_json: string
+          non_clinical_notice: string
+        }
+      | undefined
+    if (!row) return null
+
+    const chainRaw = JSON.parse(row.source_provenance_chain_json) as unknown[]
+    const pkgRefToLocalId = JSON.parse(row.pkg_ref_mapping_json) as Record<
+      string,
+      string
+    >
+    const storedRefsRaw = JSON.parse(
+      row.source_reference_revisions_json,
+    ) as unknown[]
+    const sourceReviewsRaw = JSON.parse(row.source_reviews_json) as unknown[]
+    const sourceReviewEventsRaw = JSON.parse(
+      row.source_review_events_json,
+    ) as unknown[]
+    const licensesRaw = JSON.parse(
+      row.licenses_and_provenance_json,
+    ) as unknown[]
+
+    // Enrich each sourceReferenceRevision with live local approvedHead status!
+    const sourceReferenceRevisions: ProjectImportSourceReferenceRevision[] =
+      storedRefsRaw.map((entry) => {
+        const parsed = ProjectImportSourceReferenceRevisionSchema.parse(entry)
+        const liveApprovedHead = this.getApprovedHead(parsed.localArtifactId)
+        const localApprovalStatus: ProjectImportLocalApprovalStatus =
+          liveApprovedHead !== null
+            ? "local_approved"
+            : "source_approved_local_pending"
+        const statusBadge =
+          liveApprovedHead !== null
+            ? "本地已认可"
+            : "来源已批准 · 本地待认可"
+        return ProjectImportSourceReferenceRevisionSchema.parse({
+          ...parsed,
+          localApprovedHead: liveApprovedHead,
+          localApprovalStatus,
+          statusBadge,
+        })
+      })
+
+    const entrySceneRef =
+      this.getProjectEntrySceneRef(safeProjectId) ??
+      (row.entry_scene_artifact_id && row.entry_scene_revision !== null
+        ? { id: row.entry_scene_artifact_id, revision: row.entry_scene_revision }
+        : null)
+
+    return ProjectImportProvenanceRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: this.workspaceId,
+      projectId: safeProjectId,
+      projectName: project.name,
+      sourceWorkspaceId: row.source_workspace_id,
+      sourceProjectId: row.source_project_id,
+      sourceSnapshotId: row.source_snapshot_id,
+      manifestDigestSha256: row.manifest_digest_sha256,
+      archiveSha256: row.archive_sha256,
+      format: row.format,
+      formatVersion: row.format_version,
+      exportedAt: row.exported_at,
+      exportedBy: row.exported_by,
+      importedAt: row.imported_at,
+      importedBy: row.imported_by,
+      entrySceneRef,
+      sourceProvenanceChain: chainRaw.map((h) =>
+        ProjectImportProvenanceHopSchema.parse(h),
+      ),
+      pkgRefToLocalId,
+      sourceReferenceRevisions,
+      sourceReviews: sourceReviewsRaw.map((r) =>
+        ProjectImportSourceReviewRecordSchema.parse(r),
+      ),
+      sourceReviewEvents: sourceReviewEventsRaw.map((e) =>
+        ProjectImportSourceReviewEventRecordSchema.parse(e),
+      ),
+      licensesAndProvenance: licensesRaw.map((l) =>
+        ProjectPackageLicenseProvenanceSchema.parse(l),
+      ),
+      nonClinicalNotice: row.non_clinical_notice,
+      scriptStaticOnly: true,
+      scriptExecutions: 0,
+    })
+  }
+
+  findImportedProjectsBySource(params: {
+    readonly sourceSnapshotId: string
+    readonly manifestDigestSha256: string
+    readonly allowedProjectIds?: readonly string[]
+  }): Array<{
+    readonly projectId: string
+    readonly projectName: string
+    readonly importedAt: string
+  }> {
+    this.assertOpen()
+    if (this.schemaUserVersion < 10) return []
+    if (
+      params.allowedProjectIds !== undefined &&
+      params.allowedProjectIds.length === 0
+    ) {
+      return []
+    }
+    const clauses = [
+      "pi.workspace_id = ?",
+      "pi.source_snapshot_id = ?",
+      "pi.manifest_digest_sha256 = ?",
+    ]
+    const sqlParams: Array<string | number> = [
+      this.workspaceId,
+      params.sourceSnapshotId,
+      params.manifestDigestSha256,
+    ]
+    if (params.allowedProjectIds && params.allowedProjectIds.length > 0) {
+      const ph = params.allowedProjectIds.map(() => "?").join(", ")
+      clauses.push(`pi.project_id IN (${ph})`)
+      sqlParams.push(...params.allowedProjectIds)
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT pi.project_id, p.name AS project_name, pi.imported_at
+         FROM project_imports pi
+         JOIN projects p ON p.project_id = pi.project_id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY pi.imported_at ASC, pi.project_id ASC`,
+      )
+      .all(...sqlParams) as Array<{
+      project_id: string
+      project_name: string
+      imported_at: string
+    }>
+    return rows.map((r) => ({
+      projectId: r.project_id,
+      projectName: r.project_name,
+      importedAt: r.imported_at,
+    }))
+  }
+
+  findProjectsByName(params: {
+    readonly name: string
+    readonly allowedProjectIds?: readonly string[]
+    readonly excludeProjectId?: string
+  }): Array<{ readonly projectId: string; readonly name: string }> {
+    this.assertOpen()
+    if (
+      params.allowedProjectIds !== undefined &&
+      params.allowedProjectIds.length === 0
+    ) {
+      return []
+    }
+    const clauses = ["name = ?"]
+    const sqlParams: Array<string | number> = [params.name]
+    if (params.allowedProjectIds && params.allowedProjectIds.length > 0) {
+      const ph = params.allowedProjectIds.map(() => "?").join(", ")
+      clauses.push(`project_id IN (${ph})`)
+      sqlParams.push(...params.allowedProjectIds)
+    }
+    if (params.excludeProjectId) {
+      clauses.push("project_id != ?")
+      sqlParams.push(params.excludeProjectId)
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT project_id, name FROM projects
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at ASC, project_id ASC`,
+      )
+      .all(...sqlParams) as Array<{ project_id: string; name: string }>
+    return rows.map((r) => ({ projectId: r.project_id, name: r.name }))
+  }
+
+  commitImportedProject(
+    input: CommitImportedProjectInput,
+  ): CommitImportedProjectResult {
+    this.assertOpen()
+    if (this.schemaUserVersion < 10) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_SCHEMA_VERSION",
+        `Workspace schema version ${this.schemaUserVersion} does not support project.import (requires v10).`,
+      )
+    }
+
+    const localProjectId = assertSafeSegment(input.localProjectId, "projectId")
+    if (localProjectId === WORKSPACE_SCOPE_SENTINEL) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Project identifier "${WORKSPACE_SCOPE_SENTINEL}" is reserved.`,
+      )
+    }
+    const projectName = input.projectName.trim()
+    if (!projectName) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Imported project name must be non-empty.",
+      )
+    }
+
+    // 1. Pre-check & promote staged asset files to CAS BEFORE BEGIN IMMEDIATE
+    //    tracking newly created CAS files so we can unlink them on rollback!
+    const createdPhysicalFiles: Array<{ sha256: string; path: string }> = []
+    const seenShaInBatch = new Set<string>()
+    try {
+      for (const asset of input.assets) {
+        if (!existsSync(asset.stagedDiskPath)) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged asset file for "${asset.pkgRef}" is missing prior to atomic publish.`,
+            { details: { reason: "MISSING_ASSET", pkgRef: asset.pkgRef } },
+          )
+        }
+        const hashed = hashFileStreamingSync(asset.stagedDiskPath)
+        if (
+          hashed.byteLength !== asset.byteLength ||
+          hashed.sha256 !== asset.sha256
+        ) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Staged asset "${asset.pkgRef}" failed SHA-256 or byteLength verification prior to atomic publish.`,
+            {
+              details: {
+                reason: "ASSET_SHA256_MISMATCH",
+                pkgRef: asset.pkgRef,
+                expectedSha256: asset.sha256,
+                actualSha256: hashed.sha256,
+              },
+            },
+          )
+        }
+
+        const targetAssetPath = assetDiskPath(this.paths.rootDir, asset.sha256)
+        const targetParentDir = resolveContainedPath(
+          this.paths.rootDir,
+          "assets",
+          "sha256",
+          asset.sha256.slice(0, 2),
+          asset.sha256.slice(2, 4),
+        )
+        mkdirSync(targetParentDir, { recursive: true })
+
+        if (existsSync(targetAssetPath)) {
+          if (!seenShaInBatch.has(asset.sha256)) {
+            const existing = hashFileStreamingSync(targetAssetPath)
+            if (
+              existing.byteLength !== asset.byteLength ||
+              existing.sha256 !== asset.sha256
+            ) {
+              throw new CoreStoreError(
+                "CORRUPT_ASSET",
+                "Existing content-addressed asset on disk failed integrity verification during import deduplication.",
+                {
+                  details: {
+                    expectedSha256: asset.sha256,
+                    actualSha256: existing.sha256,
+                  },
+                },
+              )
+            }
+          }
+          if (existsSync(asset.stagedDiskPath)) {
+            unlinkSync(asset.stagedDiskPath)
+          }
+        } else {
+          try {
+            renameSync(asset.stagedDiskPath, targetAssetPath)
+            createdPhysicalFiles.push({
+              sha256: asset.sha256,
+              path: targetAssetPath,
+            })
+          } catch {
+            copyFileSync(asset.stagedDiskPath, targetAssetPath)
+            unlinkSync(asset.stagedDiskPath)
+            createdPhysicalFiles.push({
+              sha256: asset.sha256,
+              path: targetAssetPath,
+            })
+          }
+        }
+        seenShaInBatch.add(asset.sha256)
+      }
+
+      if (input.faults?.failBeforeDbCommit) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Simulated mid-import fault prior to SQLite commit; zero project rows created.",
+          {
+            retryable: true,
+            details: { reason: "SIMULATED_MID_IMPORT_FAULT", stage: "before-db-commit" },
+          },
+        )
+      }
+
+      let emittedEvent: WorkspaceEvent | null = null
+      let finalOutput: Record<string, unknown> | null = null
+      let finalReceipt: OperationReceipt | null = null
+      let replayed = false
+
+      this.db.exec("BEGIN IMMEDIATE;")
+      try {
+        // 2. Re-check idempotency receipt atomically inside BEGIN IMMEDIATE
+        const existingReceipt = this.findOperationReceipt({
+          scopeKey: WORKSPACE_SCOPE_SENTINEL,
+          actorId: input.actorId,
+          operationName: "project.import",
+          idempotencyKey: input.idempotencyKey,
+        })
+        if (existingReceipt) {
+          if (existingReceipt.inputHash !== input.inputHash) {
+            throw new CoreStoreError(
+              "IDEMPOTENCY_CONFLICT",
+              `Idempotency key "${input.idempotencyKey}" for operation "project.import" was already used with different input parameters.`,
+              {
+                details: {
+                  operationId: "project.import",
+                  idempotencyKey: input.idempotencyKey,
+                  existingOperationId: existingReceipt.operationId,
+                },
+              },
+            )
+          }
+          this.db.exec("ROLLBACK;")
+          return {
+            output: existingReceipt.result ?? {},
+            receipt: { ...existingReceipt, replayed: true },
+            replayed: true,
+          }
+        }
+
+        // 3. Re-check duplicate source snapshot inside BEGIN IMMEDIATE (scoped strictly to caller's authorized projects!)
+        if (input.duplicateStrategy === "prompt") {
+          const existingCopies = this.findImportedProjectsBySource({
+            sourceSnapshotId: input.sourceSnapshotId,
+            manifestDigestSha256: input.manifestDigestSha256,
+            allowedProjectIds: input.allowedProjectIds,
+          })
+          if (existingCopies.length > 0) {
+            const first = existingCopies[0]
+            throw new CoreStoreError(
+              "DUPLICATE_IMPORT_SOURCE",
+              `Source project snapshot "${input.sourceSnapshotId}" has already been imported as local project "${first.projectId}" ("${first.projectName}"). Open the existing copy or pass duplicateStrategy="create_new_copy" to create an independent copy.`,
+              {
+                retryable: false,
+                details: {
+                  duplicateDetected: true,
+                  existingProjectId: first.projectId,
+                  existingProjectName: first.projectName,
+                  existingProjectIds: existingCopies.map((c) => c.projectId),
+                  sourceWorkspaceId: input.sourceWorkspaceId,
+                  sourceProjectId: input.sourceProjectId,
+                  sourceSnapshotId: input.sourceSnapshotId,
+                  manifestDigestSha256: input.manifestDigestSha256,
+                  actionOptions: ["open_existing", "create_new_copy"],
+                },
+                suggestions: [
+                  `Open existing local project "${first.projectId}" to continue working without duplicating data.`,
+                  'Or retry project.import with a new idempotencyKey and duplicateStrategy: "create_new_copy" to create an independent second copy.',
+                ],
+              },
+            )
+          }
+        }
+
+        // 4. Verify explicit/allocated projectId does not collide with any existing project!
+        if (this.getProject(localProjectId)) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Local project "${localProjectId}" already exists; project.import never overwrites existing projects.`,
+            {
+              details: {
+                reason: "PROJECT_ID_COLLISION",
+                projectId: localProjectId,
+              },
+            },
+          )
+        }
+
+        // 5. Detect name conflict among caller's authorized projects (warning only; never overwrites!)
+        const sameNameProjects = this.findProjectsByName({
+          name: projectName,
+          allowedProjectIds: input.allowedProjectIds,
+          excludeProjectId: localProjectId,
+        })
+        const nameConflict = sameNameProjects.length > 0
+        const conflictingProjectIds = sameNameProjects.map((p) => p.projectId)
+        const warnings: string[] = []
+        if (nameConflict) {
+          warnings.push(
+            `Another project named "${projectName}" already exists (${conflictingProjectIds.join(", ")}); imported with fresh local projectId "${localProjectId}".`,
+          )
+        }
+
+        // 6. Insert project row
+        this.db
+          .prepare(
+            "INSERT INTO projects (project_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+          )
+          .run(localProjectId, projectName, input.importedAt, input.importedAt)
+
+        const projectRecord = ProjectRecordSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: this.workspaceId,
+          projectId: localProjectId,
+          name: projectName,
+          createdAt: input.importedAt,
+          updatedAt: input.importedAt,
+        })
+
+        if (input.faults?.failAfterProjectInsert) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            "Simulated mid-import fault after project insert; SQLite transaction will roll back cleanly.",
+            {
+              retryable: true,
+              details: {
+                reason: "SIMULATED_MID_IMPORT_FAULT",
+                stage: "after-project-insert",
+              },
+            },
+          )
+        }
+
+        // 7. Upsert CAS assets (reusing existing asset_id on sha256 match!)
+        const localAssetIdByPkgRef = new Map<string, string>()
+        const localAssetIdBySourceAssetId = new Map<string, string>()
+        const selectAssetBySha = this.db.prepare(
+          "SELECT asset_id FROM assets WHERE sha256 = ?",
+        )
+        const insertAsset = this.db.prepare(
+          `INSERT INTO assets (asset_id, sha256, media_type, byte_length, created_at, verified_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        for (const asset of input.assets) {
+          const existingRow = selectAssetBySha.get(asset.sha256) as
+            | { asset_id: string }
+            | undefined
+          let canonicalAssetId: string
+          if (existingRow) {
+            canonicalAssetId = existingRow.asset_id
+          } else {
+            canonicalAssetId = `asset-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+            insertAsset.run(
+              canonicalAssetId,
+              asset.sha256,
+              asset.mediaType,
+              asset.byteLength,
+              input.importedAt,
+              input.importedAt,
+            )
+          }
+          localAssetIdByPkgRef.set(asset.pkgRef, canonicalAssetId)
+          for (const srcId of asset.sourceAssetIds) {
+            localAssetIdBySourceAssetId.set(srcId, canonicalAssetId)
+          }
+        }
+
+        // 8. Finalize payloads & pkgRefToLocalId once canonical local assetIds are known
+        const finalized = input.finalizePayloads({
+          localAssetIdByPkgRef,
+          localAssetIdBySourceAssetId,
+        })
+
+        // 9. Insert artifacts
+        const insertArtifact = this.db.prepare(
+          `INSERT INTO artifacts (
+            artifact_id, workspace_id, project_id, kind, name,
+            latest_revision, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        for (const art of input.artifacts) {
+          insertArtifact.run(
+            art.localArtifactId,
+            this.workspaceId,
+            localProjectId,
+            art.kind,
+            art.name,
+            art.latestRevision,
+            art.createdAt,
+            art.updatedAt,
+          )
+        }
+
+        // 10. Insert revisions in topological order
+        const insertRevision = this.db.prepare(
+          `INSERT INTO revisions (
+            artifact_id, revision, workspace_id, project_id, kind, name,
+            parent_revision, restored_from_artifact_id, restored_from_revision,
+            spatial_json, payload_json, provenance_json, content_sha256, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        for (const rev of finalized.revisions) {
+          insertRevision.run(
+            rev.localArtifactId,
+            rev.revision,
+            this.workspaceId,
+            localProjectId,
+            rev.kind,
+            rev.name,
+            rev.parentRevision,
+            rev.restoredFrom?.id ?? null,
+            rev.restoredFrom?.revision ?? null,
+            rev.spatial ? JSON.stringify(rev.spatial) : null,
+            JSON.stringify(rev.payload),
+            JSON.stringify(rev.provenance),
+            rev.contentSha256,
+            rev.createdAt,
+          )
+        }
+
+        // 11. Insert revision_assets & source_edges
+        const insertRevAsset = this.db.prepare(
+          `INSERT OR IGNORE INTO revision_assets (
+            artifact_id, revision, role, asset_id, media_type
+          ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        const insertSourceEdge = this.db.prepare(
+          `INSERT OR IGNORE INTO source_edges (
+            artifact_id, revision, source_artifact_id, source_revision, relation
+          ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        for (const rev of finalized.revisions) {
+          for (const binding of rev.assetBindings) {
+            const localAssetId = localAssetIdByPkgRef.get(binding.assetPkgRef)
+            if (!localAssetId) {
+              throw new CoreStoreError(
+                "CORRUPT_ASSET",
+                `Asset pkgRef "${binding.assetPkgRef}" did not resolve during atomic import commit.`,
+              )
+            }
+            insertRevAsset.run(
+              rev.localArtifactId,
+              rev.revision,
+              binding.role,
+              localAssetId,
+              binding.mediaType,
+            )
+          }
+          for (const edge of rev.sourceEdges) {
+            insertSourceEdge.run(
+              rev.localArtifactId,
+              rev.revision,
+              edge.sourceArtifactId,
+              edge.sourceRevision,
+              edge.relation,
+            )
+          }
+        }
+
+        // 12. Insert spatial comments & replies (ZERO comment_grants reactivated!)
+        const insertComment = this.db.prepare(
+          `INSERT INTO comments (
+            comment_id, workspace_id, project_id,
+            volume_artifact_id, volume_revision,
+            target_artifact_id, target_revision,
+            segment_ids_json, frame_id, anchor_kind, anchor_json,
+            observation_json, message, author_id, intent, status,
+            resolved_by, resolved_at, resolution_note, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        const insertRetentionPin = this.db.prepare(
+          `INSERT OR REPLACE INTO asset_retention_pins (
+            pin_id, workspace_id, project_id, run_id,
+            manifest_artifact_id, manifest_revision, asset_id, source_asset_id,
+            retention_policy, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        const commentVolumeById = new Map<string, ArtifactRef>()
+        for (const cmt of finalized.comments) {
+          commentVolumeById.set(cmt.localCommentId, cmt.volume)
+          insertComment.run(
+            cmt.localCommentId,
+            this.workspaceId,
+            localProjectId,
+            cmt.volume.id,
+            cmt.volume.revision,
+            cmt.target?.id ?? null,
+            cmt.target?.revision ?? null,
+            JSON.stringify(cmt.segmentIds),
+            cmt.frameId,
+            cmt.anchorKind,
+            JSON.stringify(cmt.anchor),
+            cmt.observation ? JSON.stringify(cmt.observation) : null,
+            cmt.message,
+            cmt.authorId,
+            cmt.intent,
+            cmt.status,
+            cmt.resolvedBy,
+            cmt.resolvedAt,
+            cmt.resolutionNote,
+            cmt.createdAt,
+            cmt.updatedAt,
+          )
+          if (cmt.observationImageAssetPkgRef) {
+            const obsAssetId = localAssetIdByPkgRef.get(
+              cmt.observationImageAssetPkgRef,
+            )
+            if (obsAssetId) {
+              insertRetentionPin.run(
+                `imppin-cmt-${randomUUID().replaceAll("-", "").slice(0, 14)}`,
+                this.workspaceId,
+                localProjectId,
+                null,
+                cmt.volume.id,
+                cmt.volume.revision,
+                obsAssetId,
+                obsAssetId,
+                "comment-observation-evidence",
+                input.importedAt,
+              )
+            }
+          }
+        }
+
+        const insertReply = this.db.prepare(
+          `INSERT INTO comment_replies (
+            reply_id, comment_id, grant_id, workspace_id, project_id,
+            author_id, message, observation_ids_json,
+            candidate_artifact_id, candidate_revision,
+            review_id, no_change_needed, created_at,
+            delivery_id, evidence_refs_json, session_id
+          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, NULL)`,
+        )
+        for (const rep of finalized.commentReplies) {
+          insertReply.run(
+            rep.localReplyId,
+            rep.localCommentId,
+            this.workspaceId,
+            localProjectId,
+            rep.authorId,
+            rep.message,
+            JSON.stringify(rep.observationIds),
+            rep.candidate?.id ?? null,
+            rep.candidate?.revision ?? null,
+            rep.noChangeNeeded ? 1 : 0,
+            rep.createdAt,
+            JSON.stringify(rep.evidenceRefs),
+          )
+          const parentVol = commentVolumeById.get(rep.localCommentId)
+          if (parentVol) {
+            for (const assetPkgRef of rep.evidenceAssetPkgRefs) {
+              const evAssetId = localAssetIdByPkgRef.get(assetPkgRef)
+              if (evAssetId) {
+                insertRetentionPin.run(
+                  `imppin-rep-${randomUUID().replaceAll("-", "").slice(0, 14)}`,
+                  this.workspaceId,
+                  localProjectId,
+                  null,
+                  parentVol.id,
+                  parentVol.revision,
+                  evAssetId,
+                  evAssetId,
+                  "comment-reply-evidence",
+                  input.importedAt,
+                )
+              }
+            }
+          }
+        }
+
+        // 13. Insert archived research runs (strictly static, read-only replay only!) + retention pins
+        const insertRun = this.db.prepare(
+          `INSERT INTO research_runs (
+            run_id, workspace_id, project_id, title, question,
+            initiator_actor_id, initiator_actor_type, status, terminal_reason,
+            input_revisions_json, comment_id, delivery_id, comment_grant_id,
+            budget_json, latest_seq, steps_used, observations_used,
+            created_at, updated_at, completed_at, cancelled_at, cancelled_by,
+            derived_from_run_id, source_manifest_artifact_id, source_manifest_revision,
+            latest_archive_artifact_id, latest_archive_revision
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, 0, ?, ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?)`,
+        )
+        const insertRunArchive = this.db.prepare(
+          `INSERT INTO research_run_archives (
+            run_id, manifest_artifact_id, manifest_revision,
+            workspace_id, project_id, from_sequence, to_sequence,
+            manifest_sha256, archived_by, reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        const defaultRunBudgetJson = JSON.stringify(
+          ResearchRunBudgetSchema.parse({}),
+        )
+        for (const run of input.archivedRuns) {
+          const maxToSeq = run.archives.reduce(
+            (m, a) => Math.max(m, a.toSequence),
+            0,
+          )
+          insertRun.run(
+            run.localRunId,
+            this.workspaceId,
+            localProjectId,
+            run.title,
+            run.question,
+            run.initiatorActorId,
+            run.initiatorActorType,
+            run.archivedStatus,
+            run.terminalReason,
+            JSON.stringify(run.inputRevisions),
+            run.localCommentId,
+            defaultRunBudgetJson,
+            maxToSeq,
+            run.createdAt,
+            run.updatedAt,
+            run.completedAt,
+            run.localDerivedFromRunId,
+            run.latestArchiveRef.id,
+            run.latestArchiveRef.revision,
+          )
+          for (const arch of run.archives) {
+            insertRunArchive.run(
+              run.localRunId,
+              arch.manifestArtifactId,
+              arch.manifestRevision,
+              this.workspaceId,
+              localProjectId,
+              arch.fromSequence,
+              arch.toSequence,
+              arch.manifestSha256,
+              arch.archivedBy,
+              arch.reason,
+              arch.createdAt,
+            )
+            for (const assetPkgRef of arch.pinnedAssetPkgRefs) {
+              const pinnedAssetId = localAssetIdByPkgRef.get(assetPkgRef)
+              if (pinnedAssetId) {
+                insertRetentionPin.run(
+                  `imppin-run-${randomUUID().replaceAll("-", "").slice(0, 14)}`,
+                  this.workspaceId,
+                  localProjectId,
+                  run.localRunId,
+                  arch.manifestArtifactId,
+                  arch.manifestRevision,
+                  pinnedAssetId,
+                  pinnedAssetId,
+                  "research-run-archive",
+                  input.importedAt,
+                )
+              }
+            }
+          }
+        }
+
+        // 14. Insert project_imports lineage & source historical provenance
+        //     NOTE: approved_heads is deliberately NOT populated (local approvedHead === null)!
+        this.db
+          .prepare(
+            `INSERT INTO project_imports (
+              project_id, workspace_id,
+              source_workspace_id, source_project_id, source_snapshot_id,
+              manifest_digest_sha256, archive_sha256,
+              format, format_version, exported_at, exported_by,
+              imported_at, imported_by,
+              entry_scene_artifact_id, entry_scene_revision,
+              source_provenance_chain_json, pkg_ref_mapping_json,
+              source_reference_revisions_json, source_reviews_json,
+              source_review_events_json, source_approved_heads_json,
+              licenses_and_provenance_json, non_clinical_notice
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            localProjectId,
+            this.workspaceId,
+            input.sourceWorkspaceId,
+            input.sourceProjectId,
+            input.sourceSnapshotId,
+            input.manifestDigestSha256,
+            input.archiveSha256,
+            input.format,
+            input.formatVersion,
+            input.exportedAt,
+            input.exportedBy,
+            input.importedAt,
+            input.actorId,
+            input.entrySceneRef?.id ?? null,
+            input.entrySceneRef?.revision ?? null,
+            JSON.stringify(input.sourceProvenanceChain),
+            JSON.stringify(finalized.pkgRefToLocalId),
+            JSON.stringify(input.sourceReferenceRevisions),
+            JSON.stringify(input.sourceReviews),
+            JSON.stringify(input.sourceReviewEvents),
+            JSON.stringify(input.sourceReferenceRevisions),
+            JSON.stringify(input.licensesAndProvenance),
+            input.nonClinicalNotice,
+          )
+
+        // 15. Build output & record idempotent workspace-scoped operation receipt
+        const builtOutput = input.buildOutput({
+          project: projectRecord,
+          importedAt: input.importedAt,
+          nameConflict,
+          conflictingProjectIds,
+          warnings,
+          pkgRefToLocalId: finalized.pkgRefToLocalId,
+          localAssetIdByPkgRef,
+        })
+
+        const operationId = `op-${randomUUID()}`
+        this.db
+          .prepare(
+            `INSERT INTO operations (
+              operation_id, workspace_id, scope_key, project_id, actor_id,
+              operation_name, operation_version, idempotency_key, input_hash,
+              status, artifact_id, artifact_revision, result_json, error_json,
+              created_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
+          )
+          .run(
+            operationId,
+            this.workspaceId,
+            WORKSPACE_SCOPE_SENTINEL,
+            localProjectId,
+            input.actorId,
+            "project.import",
+            input.operationVersion,
+            input.idempotencyKey,
+            input.inputHash,
+            JSON.stringify(builtOutput),
+            input.importedAt,
+            input.importedAt,
+          )
+
+        emittedEvent = this.insertEventRowInTx({
+          projectId: localProjectId,
+          eventType: "project.imported",
+          operationId,
+          actorId: input.actorId,
+          payload: {
+            projectId: localProjectId,
+            projectName,
+            sourceWorkspaceId: input.sourceWorkspaceId,
+            sourceProjectId: input.sourceProjectId,
+            sourceSnapshotId: input.sourceSnapshotId,
+            manifestDigestSha256: input.manifestDigestSha256,
+            nameConflict,
+            scriptExecutions: 0,
+          },
+          createdAt: input.importedAt,
+        })
+
+        input.faults?.storeFaults?.onBeforeCommitTransaction?.()
+        if (input.faults?.storeFaults?.failAfterRename) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            "Injected failure before SQLite transaction commit for project.import.",
+            {
+              retryable: true,
+              details: { reason: "SIMULATED_MID_IMPORT_FAULT", stage: "before-commit" },
+            },
+          )
+        }
+
+        finalOutput = builtOutput
+        finalReceipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          workspaceId: this.workspaceId,
+          projectId: localProjectId,
+          actorId: input.actorId,
+          operationName: "project.import",
+          operationVersion: input.operationVersion,
+          idempotencyKey: input.idempotencyKey,
+          inputHash: input.inputHash,
+          status: "succeeded",
+          replayed: false,
+          artifactRef: null,
+          result: builtOutput,
+          error: null,
+          createdAt: input.importedAt,
+          completedAt: input.importedAt,
+        })
+        replayed = false
+
+        this.db.exec("COMMIT;")
+      } catch (txErr) {
+        try {
+          this.db.exec("ROLLBACK;")
+        } catch {
+          // ignore rollback error
+        }
+        throw txErr
+      }
+
+      if (emittedEvent) {
+        this.emitEventToListeners(emittedEvent)
+      }
+
+      return {
+        output: finalOutput!,
+        receipt: finalReceipt!,
+        replayed,
+      }
+    } catch (err) {
+      // Zero-residual cleanup of any brand-new CAS physical files written for this failed import!
+      for (const created of createdPhysicalFiles) {
+        try {
+          const refRow = this.db
+            .prepare("SELECT asset_id FROM assets WHERE sha256 = ?")
+            .get(created.sha256) as { asset_id: string } | undefined
+          if (!refRow && existsSync(created.path)) {
+            unlinkSync(created.path)
+          }
+        } catch {
+          // best-effort cleanup
+        }
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to commit imported project transactionally.",
+        { cause: err, details: { projectId: localProjectId } },
+      )
     }
   }
 }

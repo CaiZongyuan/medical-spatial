@@ -39,9 +39,11 @@ import {
   CoreStoreError,
   OperationRegistry,
   type ProjectExportFaultHooks,
+  type ProjectImportFaultHooks,
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  assertProjectImportPrincipalAuthorized,
   assertRevisionSegmentsAuthorizedForPrincipal,
   assertRunAuthorizedForPrincipal,
   assertRunEventAuthorizedForPrincipal,
@@ -49,6 +51,7 @@ import {
   readUploadSessionRecord,
   registerDefaultCoreOperations,
   resolveEffectivePrincipalForGrant,
+  stageProjectBundleFromStream,
   stageUploadFileFromStream,
 } from "@medical-spatial/core"
 import {
@@ -98,6 +101,7 @@ export interface ServerAppOptions {
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
+  getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -149,6 +153,7 @@ function httpStatusForCoreError(
       return 404
     case "REVISION_CONFLICT":
     case "STALE_OBSERVATION":
+    case "DUPLICATE_IMPORT_SOURCE":
     case "IDEMPOTENCY_CONFLICT":
     case "SERVICE_LOCK_CONFLICT":
     case "SERVICE_PROTOCOL_INCOMPATIBLE":
@@ -537,6 +542,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
         getProjectExportFaultHooks: options.getProjectExportFaultHooks,
+        getProjectImportFaultHooks: options.getProjectImportFaultHooks,
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
@@ -648,6 +654,8 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         "X-MS-File-Name",
         "X-MS-Workspace-Id",
         "X-MS-Project-Id",
+        "X-MS-Project-Name",
+        "X-MS-Duplicate-Strategy",
       ],
       exposeHeaders: [
         "X-MS-Cache",
@@ -3268,6 +3276,222 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       return c.json(execution.response, execution.httpStatus)
     } catch (err) {
       return respondError(c, err, "project.inspectExport")
+    }
+  })
+
+  // --- Offline Project Bundle Import & Provenance REST Routes (MS-55 / PROJ-02.b) ---
+
+  app.post("/v1/projects/import", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const contentType = (c.req.header("content-type") ?? "").toLowerCase()
+
+      if (contentType.includes("application/json")) {
+        let body: Record<string, unknown> = {}
+        try {
+          const parsed = (await c.req.json()) as unknown
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          } else {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "JSON request body for POST /v1/projects/import must be an object.",
+            )
+          }
+        } catch (err) {
+          if (err instanceof CoreStoreError) throw err
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Invalid JSON request body for POST /v1/projects/import.",
+          )
+        }
+
+        const workspaceId =
+          (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+          c.req.query("workspaceId")?.trim() ||
+          c.req.header("x-ms-workspace-id")?.trim() ||
+          ""
+        if (!workspaceId) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "workspaceId is required for POST /v1/projects/import.",
+            { details: { field: "workspaceId" } },
+          )
+        }
+        const idempotencyKey =
+          (typeof body.idempotencyKey === "string" &&
+            body.idempotencyKey.trim()) ||
+          c.req.header("idempotency-key")?.trim() ||
+          c.req.query("idempotencyKey")?.trim() ||
+          undefined
+
+        const nestedInput =
+          body.input &&
+          typeof body.input === "object" &&
+          !Array.isArray(body.input)
+            ? (body.input as Record<string, unknown>)
+            : body
+        const {
+          workspaceId: _ws,
+          idempotencyKey: _idem,
+          input: _inp,
+          ...importFields
+        } = nestedInput
+
+        const execution = await operationRegistry.execute({
+          operationId: "project.import",
+          principal,
+          workspaceId,
+          idempotencyKey,
+          input: importFields,
+        })
+        const statusCode =
+          execution.kind === "sync" && execution.response.replayed ? 200 : 201
+        return c.json(execution.response, statusCode)
+      }
+
+      // Raw binary .msproj.tar streaming upload path
+      const workspaceId =
+        c.req.query("workspaceId")?.trim() ||
+        c.req.header("x-ms-workspace-id")?.trim() ||
+        ""
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "workspaceId is required in query or X-MS-Workspace-Id header for POST /v1/projects/import.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+
+      const explicitProjectId =
+        c.req.query("projectId")?.trim() ||
+        c.req.header("x-ms-project-id")?.trim() ||
+        undefined
+
+      // D03 Step 1: Enforce workspace, project-import permissions AND project scope BEFORE reading limits or streaming any bytes to disk!
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      )
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.PROJECT_WRITE,
+      )
+      assertWorkspacePermission(
+        principal,
+        workspaceId,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      )
+      assertProjectImportPrincipalAuthorized({
+        principal,
+        workspaceId,
+        rawInput: explicitProjectId ? { projectId: explicitProjectId } : {},
+        allowedImportRoots: options.allowedImportRoots ?? [],
+      })
+
+      const idempotencyKey =
+        c.req.header("idempotency-key")?.trim() ||
+        c.req.query("idempotencyKey")?.trim() ||
+        undefined
+      const duplicateStrategy =
+        c.req.query("duplicateStrategy")?.trim() ||
+        c.req.header("x-ms-duplicate-strategy")?.trim() ||
+        undefined
+      const projectName =
+        c.req.query("projectName")?.trim() ||
+        c.req.header("x-ms-project-name")?.trim() ||
+        undefined
+
+      const maxImportBytesRaw = c.req.query("maxImportBytes")?.trim()
+      let maxImportBytes: number | undefined
+      if (maxImportBytesRaw !== undefined && maxImportBytesRaw !== "") {
+        const parsed = Number(maxImportBytesRaw)
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "maxImportBytes must be a positive integer.",
+            { details: { field: "maxImportBytes" } },
+          )
+        }
+        maxImportBytes = parsed
+      }
+
+      const maxImportEntriesRaw = c.req.query("maxImportEntries")?.trim()
+      let maxImportEntries: number | undefined
+      if (maxImportEntriesRaw !== undefined && maxImportEntriesRaw !== "") {
+        const parsed = Number(maxImportEntriesRaw)
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "maxImportEntries must be a positive integer.",
+            { details: { field: "maxImportEntries" } },
+          )
+        }
+        maxImportEntries = parsed
+      }
+
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const staged = await stageProjectBundleFromStream(mounted.store, {
+        actorId: principal.actorId,
+        stream: c.req.raw.body,
+        maxImportBytes,
+      })
+
+      try {
+        const execution = await operationRegistry.execute({
+          operationId: "project.import",
+          principal,
+          workspaceId,
+          idempotencyKey,
+          input: {
+            schemaVersion: SCHEMA_VERSION,
+            source: {
+              kind: "stagedBundle",
+              stagedBundleId: staged.stagedBundleId,
+              archiveSha256: staged.archiveSha256,
+            },
+            ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
+            ...(projectName ? { projectName } : {}),
+            ...(duplicateStrategy ? { duplicateStrategy } : {}),
+            ...(maxImportBytes !== undefined ? { maxImportBytes } : {}),
+            ...(maxImportEntries !== undefined ? { maxImportEntries } : {}),
+          },
+        })
+        const statusCode =
+          execution.kind === "sync" && execution.response.replayed ? 200 : 201
+        return c.json(execution.response, statusCode)
+      } finally {
+        staged.release()
+      }
+    } catch (err) {
+      return respondError(c, err, "project.import")
+    }
+  })
+
+  app.get("/v1/projects/:projectId/provenance", async (c) => {
+    const projectId = c.req.param("projectId")
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim() || ""
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/projects/:projectId/provenance.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+      const execution = await operationRegistry.execute({
+        operationId: "project.inspectImportProvenance",
+        principal,
+        workspaceId,
+        projectId,
+        input: { schemaVersion: SCHEMA_VERSION },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "project.inspectImportProvenance")
     }
   })
 

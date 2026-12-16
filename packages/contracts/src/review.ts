@@ -6,6 +6,10 @@ import {
   HistoryDiffSliceEntrySchema,
 } from "./history.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
+import {
+  ProjectImportLocalApprovalStatusSchema,
+  ProjectImportSourceReferenceRevisionSchema,
+} from "./project-package.js"
 import { ArtifactRefSchema, SCHEMA_VERSION } from "./spatial.js"
 import { SafeIdSchema } from "./store.js"
 
@@ -455,6 +459,9 @@ export const ReviewGetApprovedHeadOutputSchema = z.looseObject({
   latestRevision: z.number().int().min(1),
   policy: ReviewPolicySchema,
   approvalHistory: z.array(ReviewApprovalHistoryEntrySchema),
+  localApprovalStatus: ProjectImportLocalApprovalStatusSchema.optional(),
+  sourceApprovedReference:
+    ProjectImportSourceReferenceRevisionSchema.nullable().optional(),
 })
 
 export type ReviewGetApprovedHeadOutput = z.infer<
@@ -479,3 +486,40 @@ export const ReviewSetPolicyOutputSchema = z.looseObject({
 })
 
 export type ReviewSetPolicyOutput = z.infer<typeof ReviewSetPolicyOutputSchema>
+
+// --- Operation Contracts: review.submitAsIs (MS-55 / PROJ-02.b, Plan §5.5 & §5.6 #5) ---
+
+export const ReviewSubmitAsIsInputSchema = z.looseObject({
+  candidate: ArtifactRefSchema.describe(
+    "Pinned local reference segmentation revision ({ id, revision }) to validate and submit for local review as-is without requiring artificial edits.",
+  ),
+  draftId: SafeIdSchema.optional().describe(
+    "Optional explicit draft identifier to allocate for the as-is submission.",
+  ),
+  reviewId: SafeIdSchema.optional().describe(
+    "Optional explicit review request identifier.",
+  ),
+  note: SafePublicStringSchema.optional().describe(
+    "Optional human-readable submission note recorded with the as-is review request.",
+  ),
+})
+export type ReviewSubmitAsIsInput = z.infer<typeof ReviewSubmitAsIsInputSchema>
+
+export const ReviewSubmitAsIsOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  draftId: SafeIdSchema,
+  reviewId: SafeIdSchema,
+  validationId: SafeIdSchema,
+  candidate: ArtifactRefSchema,
+  comparisonBaseline: ArtifactRefSchema,
+  draft: DraftRecordSchema,
+  review: ReviewRequestRecordSchema,
+  currentApprovedHead: ArtifactRefSchema.nullable(),
+  isBaselineStale: z.boolean(),
+  events: z.array(ReviewEventRecordSchema),
+})
+export type ReviewSubmitAsIsOutput = z.infer<
+  typeof ReviewSubmitAsIsOutputSchema
+>

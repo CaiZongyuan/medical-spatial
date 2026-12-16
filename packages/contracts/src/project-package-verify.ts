@@ -11,7 +11,13 @@ import {
   type ProjectPackageManifest,
   ProjectPackageManifestSchema,
 } from "./project-package.js"
-import { SCHEMA_VERSION, checkSchemaVersion } from "./spatial.js"
+import {
+  ArtifactRefSchema,
+  type RegularGrid,
+  RegularGridSchema,
+  SCHEMA_VERSION,
+  checkSchemaVersion,
+} from "./spatial.js"
 
 const TAR_BLOCK_SIZE = 512
 const MAX_PAX_HEADER_BYTES = 1024 * 1024 // 1 MiB safety cap for PAX extended header
@@ -454,8 +460,18 @@ export interface ScanPaxTarOptions {
   readonly createSha256?: CreateSha256Hasher
   readonly captureContentPaths?: ReadonlySet<string>
   readonly maxCapturedContentBytes?: number
+  readonly maxArchiveBytes?: number
+  readonly maxEntries?: number
   readonly retainEntries?: boolean
   readonly onEntry?: (entry: ScannedPaxTarEntry) => void
+  readonly onEntryStart?: (entry: {
+    readonly path: string
+    readonly declaredSize: number
+    readonly usedPaxSize: boolean
+    readonly usedPaxPath: boolean
+  }) => Promise<void> | void
+  readonly onEntryChunk?: (path: string, chunk: Uint8Array) => Promise<void> | void
+  readonly onEntryEnd?: (entry: ScannedPaxTarEntry) => Promise<void> | void
 }
 
 function isAllZeroBlock(block: Uint8Array, offset: number): boolean {
@@ -569,6 +585,8 @@ export async function scanPaxTarStream(
   const createSha256 = options?.createSha256 ?? createPureJsSha256Hasher
   const captureSet = options?.captureContentPaths
   const maxCapture = options?.maxCapturedContentBytes ?? DEFAULT_MAX_MANIFEST_BYTES
+  const maxArchiveBytes = options?.maxArchiveBytes
+  const maxEntries = options?.maxEntries
   const retainEntries = options?.retainEntries ?? true
 
   const archiveHasher = createSha256()
@@ -625,10 +643,10 @@ export async function scanPaxTarStream(
     })
   }
 
-  const processHeaderBlock = (
+  const processHeaderBlock = async (
     header: Uint8Array,
     currentZeroBlocks: number,
-  ): State => {
+  ): Promise<State> => {
     const freshHeaderState = (zeroBlocks = 0): State => ({
       kind: "header",
       buf: new Uint8Array(TAR_BLOCK_SIZE),
@@ -726,6 +744,14 @@ export async function scanPaxTarStream(
       }
 
       const entryPath = paxPath ?? ustarPath
+      if (maxEntries !== undefined && entryCount + 1 > maxEntries) {
+        emitError(
+          "IMPORT_LIMIT_EXCEEDED",
+          `Archive entry count exceeds configured limit (${maxEntries}).`,
+        )
+        fatalContainerError = true
+        return freshHeaderState()
+      }
       if (!isSafeArchivePath(entryPath)) {
         emitError(
           "UNSAFE_ARCHIVE_PATH",
@@ -760,6 +786,12 @@ export async function scanPaxTarStream(
       const padRemaining = (TAR_BLOCK_SIZE - (entrySize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE
 
       if (entrySize === 0) {
+        await options?.onEntryStart?.({
+          path: entryPath,
+          declaredSize: 0,
+          usedPaxSize,
+          usedPaxPath,
+        })
         const scanned: ScannedPaxTarEntry = {
           path: entryPath,
           byteLength: 0,
@@ -770,9 +802,17 @@ export async function scanPaxTarStream(
         }
         entryCount += 1
         if (retainEntries) entries.push(scanned)
+        await options?.onEntryEnd?.(scanned)
         options?.onEntry?.(scanned)
         return freshHeaderState()
       }
+
+      await options?.onEntryStart?.({
+        path: entryPath,
+        declaredSize: entrySize,
+        usedPaxSize,
+        usedPaxPath,
+      })
 
       return {
         kind: "file",
@@ -815,6 +855,17 @@ export async function scanPaxTarStream(
     if (chunk.byteLength === 0) continue
     archiveHasher.update(chunk)
     archiveByteLength += chunk.byteLength
+    if (
+      maxArchiveBytes !== undefined &&
+      archiveByteLength > maxArchiveBytes
+    ) {
+      emitError(
+        "IMPORT_LIMIT_EXCEEDED",
+        `Archive byte length (${archiveByteLength} bytes) exceeds configured limit (${maxArchiveBytes} bytes).`,
+      )
+      fatalContainerError = true
+      break
+    }
     if (fatalContainerError) continue
 
     let offset = 0
@@ -825,7 +876,7 @@ export async function scanPaxTarStream(
         state.filled += take
         offset += take
         if (state.filled === TAR_BLOCK_SIZE) {
-          state = processHeaderBlock(state.buf, state.zeroBlocks)
+          state = await processHeaderBlock(state.buf, state.zeroBlocks)
         }
       } else if (state.kind === "pax") {
         const take = Math.min(state.remaining, chunk.byteLength - offset)
@@ -864,6 +915,7 @@ export async function scanPaxTarStream(
           state.captureBuf.set(slice, state.captureFilled)
           state.captureFilled += take
         }
+        await options?.onEntryChunk?.(state.path, slice)
         state.remaining -= take
         offset += take
         if (state.remaining === 0) {
@@ -877,6 +929,7 @@ export async function scanPaxTarStream(
           }
           entryCount += 1
           if (retainEntries) entries.push(scanned)
+          await options?.onEntryEnd?.(scanned)
           options?.onEntry?.(scanned)
 
           if (state.padRemaining > 0) {
@@ -1345,6 +1398,251 @@ export function verifyProjectBundleManifest(params: {
     }
   }
 
+  // 8b. Verify spatial regular-grid consistency & replayable checkpoint/patch/evidence asset bindings
+  const GRID_TOLERANCE = 1e-5
+  const gridsAlign = (a: RegularGrid, b: RegularGrid): boolean => {
+    if (a.spatial.frameId !== b.spatial.frameId) return false
+    if (a.storageOrder !== b.storageOrder) return false
+    if (
+      a.dimensionsXYZ[0] !== b.dimensionsXYZ[0] ||
+      a.dimensionsXYZ[1] !== b.dimensionsXYZ[1] ||
+      a.dimensionsXYZ[2] !== b.dimensionsXYZ[2]
+    ) {
+      return false
+    }
+    for (let i = 0; i < 16; i += 1) {
+      if (Math.abs(a.voxelToWorld[i] - b.voxelToWorld[i]) > GRID_TOLERANCE) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const revBySourceKey = new Map<string, ProjectPackageManifest["revisions"][number]>()
+  const assetBySourceId = new Map<string, ProjectPackageManifest["assets"][number]>()
+  const assetBySha256 = new Map<string, ProjectPackageManifest["assets"][number]>()
+  for (const rev of manifest.revisions) {
+    revBySourceKey.set(`${rev.sourceArtifactId}@${rev.sourceRevision}`, rev)
+  }
+  for (const asset of manifest.assets) {
+    assetBySha256.set(asset.sha256, asset)
+    for (const srcId of asset.sourceAssetIds) {
+      assetBySourceId.set(srcId, asset)
+    }
+  }
+
+  const validatedGridByRevPkgRef = new Map<string, RegularGrid>()
+  for (const rev of manifest.revisions) {
+    const rawGrid = rev.payload.regularGrid ?? rev.payload.grid
+    if (rawGrid !== undefined) {
+      const parsedGrid = RegularGridSchema.safeParse(rawGrid)
+      if (!parsedGrid.success) {
+        issues.push({
+          code: "INVALID_SPATIAL_GRID",
+          severity: "error",
+          pkgRef: rev.pkgRef,
+          path: `${rev.pkgRef}.payload.regularGrid`,
+          message: `Revision "${rev.pkgRef}" declares an invalid RegularGrid: ${parsedGrid.error.issues[0]?.message ?? "invalid geometry"}.`,
+        })
+      } else {
+        validatedGridByRevPkgRef.set(rev.pkgRef, parsedGrid.data)
+      }
+    }
+  }
+
+  for (const rev of manifest.revisions) {
+    const revAssetIds = new Set(rev.assetBindings.map((b) => b.sourceAssetId))
+    const revAssetShas = new Set(rev.assetBindings.map((b) => b.sha256))
+
+    // Volume compute asset check
+    if (rev.kind === "volume" && typeof rev.payload.computeAssetId === "string") {
+      const computeId = rev.payload.computeAssetId
+      if (!revAssetIds.has(computeId) && !assetBySourceId.has(computeId)) {
+        issues.push({
+          code: "MISSING_REPLAY_DEPENDENCY",
+          severity: "error",
+          pkgRef: rev.pkgRef,
+          path: `${rev.pkgRef}.payload.computeAssetId`,
+          message: `Volume revision "${rev.pkgRef}" references missing computeAssetId "${computeId}".`,
+        })
+      }
+    }
+
+    // Segmentation spatial grid alignment + checkpoint & patch replay asset checks
+    if (rev.kind === "segmentation") {
+      const segGrid = validatedGridByRevPkgRef.get(rev.pkgRef)
+      const targetVolRef = ArtifactRefSchema.safeParse(
+        rev.payload.targetVolume ?? rev.payload.volumeRef,
+      )
+      if (segGrid && targetVolRef.success) {
+        const targetVolRev = revBySourceKey.get(
+          `${targetVolRef.data.id}@${targetVolRef.data.revision}`,
+        )
+        const targetVolGrid = targetVolRev
+          ? validatedGridByRevPkgRef.get(targetVolRev.pkgRef)
+          : undefined
+        if (targetVolGrid && !gridsAlign(segGrid, targetVolGrid)) {
+          issues.push({
+            code: "INVALID_SPATIAL_GRID",
+            severity: "error",
+            pkgRef: rev.pkgRef,
+            path: `${rev.pkgRef}.payload.regularGrid`,
+            message: `Segmentation "${rev.pkgRef}" RegularGrid does not align with target volume "${targetVolRev!.pkgRef}".`,
+          })
+        }
+      }
+
+      if (Array.isArray(rev.payload.segments)) {
+        for (const rawSeg of rev.payload.segments) {
+          if (rawSeg === null || typeof rawSeg !== "object") continue
+          const seg = rawSeg as Record<string, unknown>
+          const ckptIdx =
+            seg.checkpointIndex !== null && typeof seg.checkpointIndex === "object"
+              ? (seg.checkpointIndex as Record<string, unknown>)
+              : null
+          const isEmpty = ckptIdx?.empty === true
+          if (ckptIdx && !isEmpty) {
+            const ckptAssetId =
+              typeof seg.checkpointAssetId === "string" ? seg.checkpointAssetId : null
+            const ckptAssetObj =
+              seg.checkpointAsset !== null && typeof seg.checkpointAsset === "object"
+                ? (seg.checkpointAsset as Record<string, unknown>)
+                : null
+            const ckptSha =
+              typeof ckptAssetObj?.sha256 === "string" ? ckptAssetObj.sha256 : null
+            const resolvedAsset =
+              (ckptAssetId ? assetBySourceId.get(ckptAssetId) : undefined) ??
+              (ckptSha ? assetBySha256.get(ckptSha) : undefined)
+            if (!resolvedAsset) {
+              issues.push({
+                code: "MISSING_REPLAY_DEPENDENCY",
+                severity: "error",
+                pkgRef: rev.pkgRef,
+                path: `${rev.pkgRef}.payload.segments`,
+                message: `Segmentation "${rev.pkgRef}" non-empty segment "${String(seg.segmentId ?? "unknown")}" is missing its mask checkpoint asset in the archive.`,
+              })
+            } else {
+              if (ckptSha && resolvedAsset.sha256 !== ckptSha) {
+                issues.push({
+                  code: "ASSET_SHA256_MISMATCH",
+                  severity: "error",
+                  pkgRef: resolvedAsset.pkgRef,
+                  message: `Segment "${String(seg.segmentId ?? "unknown")}" checkpoint SHA-256 disagrees with archive asset "${resolvedAsset.pkgRef}".`,
+                })
+              }
+              const minBytes =
+                typeof ckptIdx.payloadByteLength === "number"
+                  ? ckptIdx.payloadByteLength
+                  : 0
+              if (resolvedAsset.byteLength < minBytes) {
+                issues.push({
+                  code: "ASSET_BYTE_LENGTH_MISMATCH",
+                  severity: "error",
+                  pkgRef: resolvedAsset.pkgRef,
+                  message: `Segment "${String(seg.segmentId ?? "unknown")}" checkpoint asset is truncated (${resolvedAsset.byteLength} < ${minBytes}).`,
+                })
+              }
+            }
+          }
+        }
+      }
+
+      // Check declared edit patch references (patchAssetId / patchAsset / patches[])
+      const checkPatchRef = (rawPatchId: unknown, rawPatchSha: unknown, fieldPath: string) => {
+        const patchId = typeof rawPatchId === "string" ? rawPatchId : null
+        const patchSha = typeof rawPatchSha === "string" ? rawPatchSha : null
+        if (!patchId && !patchSha) return
+        const foundByBinding =
+          (patchId !== null && revAssetIds.has(patchId)) ||
+          (patchSha !== null && revAssetShas.has(patchSha))
+        const foundGlobal =
+          (patchId !== null && assetBySourceId.has(patchId)) ||
+          (patchSha !== null && assetBySha256.has(patchSha))
+        if (!foundByBinding && !foundGlobal) {
+          issues.push({
+            code: "MISSING_REPLAY_DEPENDENCY",
+            severity: "error",
+            pkgRef: rev.pkgRef,
+            path: fieldPath,
+            message: `Segmentation "${rev.pkgRef}" references missing patch asset at "${fieldPath}".`,
+          })
+        }
+      }
+      if (typeof rev.payload.patchAssetId === "string") {
+        const patchObj =
+          rev.payload.patchAsset !== null && typeof rev.payload.patchAsset === "object"
+            ? (rev.payload.patchAsset as Record<string, unknown>)
+            : null
+        checkPatchRef(rev.payload.patchAssetId, patchObj?.sha256, `${rev.pkgRef}.payload.patchAssetId`)
+      }
+      if (Array.isArray(rev.payload.patches)) {
+        rev.payload.patches.forEach((rawPatch, idx) => {
+          if (rawPatch === null || typeof rawPatch !== "object") return
+          const p = rawPatch as Record<string, unknown>
+          checkPatchRef(
+            p.patchAssetId ?? p.assetId,
+            p.sha256 ?? p.patchSha256,
+            `${rev.pkgRef}.payload.patches[${idx}]`,
+          )
+        })
+      }
+    }
+
+    // Archived research-run pinned observation evidence assets must be present in archive
+    if (
+      rev.kind === "research-run" &&
+      Array.isArray(rev.payload.observationEvidence)
+    ) {
+      rev.payload.observationEvidence.forEach((rawEv, idx) => {
+        if (rawEv === null || typeof rawEv !== "object") return
+        const ev = rawEv as Record<string, unknown>
+        const pinned =
+          ev.pinnedAsset !== null && typeof ev.pinnedAsset === "object"
+            ? (ev.pinnedAsset as Record<string, unknown>)
+            : null
+        if (!pinned) return
+        const pAssetId = typeof pinned.assetId === "string" ? pinned.assetId : null
+        const pSha = typeof pinned.sha256 === "string" ? pinned.sha256 : null
+        const resolved =
+          (pSha ? assetBySha256.get(pSha) : undefined) ??
+          (pAssetId ? assetBySourceId.get(pAssetId) : undefined)
+        if (!resolved) {
+          issues.push({
+            code: "MISSING_REPLAY_DEPENDENCY",
+            severity: "error",
+            pkgRef: rev.pkgRef,
+            path: `${rev.pkgRef}.payload.observationEvidence[${idx}].pinnedAsset`,
+            message: `Archived research run "${rev.pkgRef}" references missing observation evidence asset.`,
+          })
+        } else if (pSha && resolved.sha256 !== pSha) {
+          issues.push({
+            code: "ASSET_SHA256_MISMATCH",
+            severity: "error",
+            pkgRef: resolved.pkgRef,
+            message: `Archived research run "${rev.pkgRef}" observation evidence SHA-256 mismatch.`,
+          })
+        }
+      })
+    }
+  }
+
+  for (const comment of manifest.comments) {
+    const obsImgId =
+      comment.observation !== null &&
+      typeof comment.observation.imageAssetId === "string"
+        ? comment.observation.imageAssetId
+        : null
+    if (obsImgId && !comment.observationImageAssetPkgRef && !assetBySourceId.has(obsImgId)) {
+      issues.push({
+        code: "MISSING_REPLAY_DEPENDENCY",
+        severity: "error",
+        pkgRef: comment.pkgRef,
+        path: `${comment.pkgRef}.observation.imageAssetId`,
+        message: `Comment "${comment.pkgRef}" references missing observation image asset "${obsImgId}".`,
+      })
+    }
+  }
+
   const sanitizedIssues = issues.map(sanitizeVerifyIssue)
 
   return ProjectBundleVerifyReportSchema.parse({
@@ -1386,6 +1684,8 @@ export async function verifyProjectBundleStream(
   options?: {
     readonly createSha256?: CreateSha256Hasher
     readonly maxManifestBytes?: number
+    readonly maxArchiveBytes?: number
+    readonly maxEntries?: number
     readonly now?: () => string
   },
 ): Promise<{
@@ -1398,6 +1698,8 @@ export async function verifyProjectBundleStream(
     captureContentPaths: new Set([PROJECT_PACKAGE_MANIFEST_PATH]),
     maxCapturedContentBytes:
       options?.maxManifestBytes ?? DEFAULT_MAX_MANIFEST_BYTES,
+    maxArchiveBytes: options?.maxArchiveBytes,
+    maxEntries: options?.maxEntries,
     retainEntries: true,
   })
 

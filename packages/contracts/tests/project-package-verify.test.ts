@@ -291,3 +291,336 @@ describe("MS-54 Adversarial Security Regressions: project-package-verify", () =>
     expect(safeReport.issues).toEqual([])
   })
 })
+
+describe("MS-55 Import Integrity Verifier Extensions: project-package-verify", () => {
+  it("enforces maxArchiveBytes and maxEntries stream limits with IMPORT_LIMIT_EXCEEDED", async () => {
+    const manifestBytes = buildMinimalValidManifestBytes()
+    const payload = asciiBytes("hello-world-asset")
+    const archive = buildArchiveWithEntries([
+      { name: PROJECT_PACKAGE_MANIFEST_PATH, typeFlag: 0x30, payload: manifestBytes },
+      { name: "assets/sha256/aa", typeFlag: 0x30, payload },
+    ])
+
+    const { report: overBytes } = await verifyProjectBundleStream([archive], {
+      maxArchiveBytes: 512,
+    })
+    expect(() => ProjectBundleVerifyReportSchema.parse(overBytes)).not.toThrow()
+    expect(overBytes.ok).toBe(false)
+    expect(overBytes.issues.some((i) => i.code === "IMPORT_LIMIT_EXCEEDED")).toBe(true)
+
+    const { report: overEntries } = await verifyProjectBundleStream([archive], {
+      maxEntries: 1,
+    })
+    expect(() => ProjectBundleVerifyReportSchema.parse(overEntries)).not.toThrow()
+    expect(overEntries.ok).toBe(false)
+    expect(overEntries.issues.some((i) => i.code === "IMPORT_LIMIT_EXCEEDED")).toBe(true)
+  })
+
+  it("flags INVALID_SPATIAL_GRID when segmentation grid diverges from its target volume grid", () => {
+    const validGrid = {
+      schemaVersion: 1,
+      spatial: {
+        kind: "patient",
+        frameId: "frame-ct-001",
+        coordinateSystem: "LPS",
+        unit: "mm",
+      },
+      dimensionsXYZ: [16, 16, 8],
+      voxelToWorld: [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 2, 0,
+        0, 0, 0, 1,
+      ],
+      storageOrder: "x-fastest",
+      dtype: "int16",
+    }
+    const mismatchedGrid = {
+      ...validGrid,
+      dimensionsXYZ: [32, 16, 8],
+    }
+    const assetSha = "a".repeat(64)
+    const body: Record<string, unknown> = {
+      schemaVersion: SCHEMA_VERSION,
+      format: PROJECT_PACKAGE_FORMAT_ID,
+      formatVersion: PROJECT_PACKAGE_FORMAT_VERSION,
+      exportSnapshotId: "snap-grid-check",
+      exportedAt: "2026-12-16T00:00:00.000Z",
+      exportedBy: "researcher-owner",
+      sourceWorkspaceId: "ws-a",
+      sourceProjectId: "proj-a",
+      projectName: "Grid Check",
+      projectCreatedAt: "2026-12-16T00:00:00.000Z",
+      projectUpdatedAt: "2026-12-16T00:00:00.000Z",
+      entrySceneRef: null,
+      entryScenePkgRef: null,
+      nonClinicalNotice: PROJECT_PACKAGE_NON_CLINICAL_NOTICE,
+      snapshotBoundary: {
+        capturedAt: "2026-12-16T00:00:00.000Z",
+        latestWorkspaceEventSeq: 2,
+        artifactCount: 2,
+        revisionCount: 2,
+        assetCount: 1,
+        totalAssetBytes: 16,
+        draftCount: 0,
+        reviewCount: 0,
+        commentCount: 0,
+        archivedRunCount: 0,
+      },
+      redactionSummary: {
+        strippedActiveJobCount: 0,
+        strippedUnarchivedRunCount: 0,
+        strippedDeliveryGrantCount: 0,
+        strippedSensitiveFieldCount: 0,
+        strippedLocalPathCount: 0,
+      },
+      licensesAndProvenance: [],
+      artifacts: [
+        {
+          pkgRef: "pkg:artifact:0001",
+          sourceArtifactId: "art-vol",
+          kind: "volume",
+          name: "CT",
+          latestRevisionPkgRef: "pkg:revision:0001",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          pkgRef: "pkg:artifact:0002",
+          sourceArtifactId: "art-seg",
+          kind: "segmentation",
+          name: "Seg",
+          latestRevisionPkgRef: "pkg:revision:0002",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+      revisions: [
+        {
+          pkgRef: "pkg:revision:0001",
+          artifactPkgRef: "pkg:artifact:0001",
+          sourceArtifactId: "art-vol",
+          sourceRevision: 1,
+          kind: "volume",
+          name: "CT",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: [],
+          assetBindings: [
+            {
+              role: "primary",
+              assetPkgRef: "pkg:asset:0001",
+              sha256: assetSha,
+              mediaType: "application/octet-stream",
+              byteLength: 16,
+              sourceAssetId: "asset-vol-1",
+            },
+          ],
+          provenance: {
+            operationId: "nifti.importVolume",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "e".repeat(64),
+            actorId: "researcher-owner",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: { regularGrid: validGrid },
+          contentSha256: "b".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          pkgRef: "pkg:revision:0002",
+          artifactPkgRef: "pkg:artifact:0002",
+          sourceArtifactId: "art-seg",
+          sourceRevision: 1,
+          kind: "segmentation",
+          name: "Seg",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: [
+            {
+              targetPkgRef: "pkg:revision:0001",
+              relation: "targetVolume",
+              sourceArtifactId: "art-vol",
+              sourceRevision: 1,
+            },
+          ],
+          assetBindings: [
+            {
+              role: "checkpoint",
+              assetPkgRef: "pkg:asset:0001",
+              sha256: assetSha,
+              mediaType: "application/octet-stream",
+              byteLength: 16,
+              sourceAssetId: "asset-seg-1",
+            },
+          ],
+          provenance: {
+            operationId: "nifti.importMask",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "f".repeat(64),
+            actorId: "researcher-owner",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: {
+            targetVolume: { id: "art-vol", revision: 1 },
+            regularGrid: mismatchedGrid,
+          },
+          contentSha256: "c".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+      assets: [
+        {
+          pkgRef: "pkg:asset:0001",
+          archivePath: `assets/sha256/${assetSha}`,
+          sha256: assetSha,
+          byteLength: 16,
+          mediaType: "application/octet-stream",
+          sourceAssetIds: ["asset-vol-1", "asset-seg-1"],
+          referencedBy: ["pkg:revision:0001", "pkg:revision:0002"],
+        },
+      ],
+      drafts: [],
+      validationReports: [],
+      sourceReviews: [],
+      sourceReviewEvents: [],
+      sourceApprovedHeads: [],
+      comments: [],
+      commentReplies: [],
+      archivedResearchRuns: [],
+    }
+    const manifest = { ...body, manifestDigestSha256: computeManifestDigestSha256(body) }
+
+    const report = verifyProjectBundleManifest({
+      rawManifest: manifest,
+      archiveFiles: [
+        { path: PROJECT_PACKAGE_MANIFEST_PATH, sha256: "0".repeat(64), byteLength: 100 },
+        { path: `assets/sha256/${assetSha}`, sha256: assetSha, byteLength: 16 },
+      ],
+      archiveSha256: "1".repeat(64),
+      archiveByteLength: 2048,
+    })
+
+    expect(() => ProjectBundleVerifyReportSchema.parse(report)).not.toThrow()
+    expect(report.ok).toBe(false)
+    expect(report.issues.some((i) => i.code === "INVALID_SPATIAL_GRID")).toBe(true)
+  })
+
+  it("flags MISSING_REPLAY_DEPENDENCY when a non-empty segmentation checkpoint or patch asset is absent from the bundle", () => {
+    const body: Record<string, unknown> = {
+      schemaVersion: SCHEMA_VERSION,
+      format: PROJECT_PACKAGE_FORMAT_ID,
+      formatVersion: PROJECT_PACKAGE_FORMAT_VERSION,
+      exportSnapshotId: "snap-replay-check",
+      exportedAt: "2026-12-16T00:00:00.000Z",
+      exportedBy: "researcher-owner",
+      sourceWorkspaceId: "ws-a",
+      sourceProjectId: "proj-a",
+      projectName: "Replay Check",
+      projectCreatedAt: "2026-12-16T00:00:00.000Z",
+      projectUpdatedAt: "2026-12-16T00:00:00.000Z",
+      entrySceneRef: null,
+      entryScenePkgRef: null,
+      nonClinicalNotice: PROJECT_PACKAGE_NON_CLINICAL_NOTICE,
+      snapshotBoundary: {
+        capturedAt: "2026-12-16T00:00:00.000Z",
+        latestWorkspaceEventSeq: 1,
+        artifactCount: 1,
+        revisionCount: 1,
+        assetCount: 0,
+        totalAssetBytes: 0,
+        draftCount: 0,
+        reviewCount: 0,
+        commentCount: 0,
+        archivedRunCount: 0,
+      },
+      redactionSummary: {
+        strippedActiveJobCount: 0,
+        strippedUnarchivedRunCount: 0,
+        strippedDeliveryGrantCount: 0,
+        strippedSensitiveFieldCount: 0,
+        strippedLocalPathCount: 0,
+      },
+      licensesAndProvenance: [],
+      artifacts: [
+        {
+          pkgRef: "pkg:artifact:0001",
+          sourceArtifactId: "art-seg",
+          kind: "segmentation",
+          name: "Seg",
+          latestRevisionPkgRef: "pkg:revision:0001",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+      revisions: [
+        {
+          pkgRef: "pkg:revision:0001",
+          artifactPkgRef: "pkg:artifact:0001",
+          sourceArtifactId: "art-seg",
+          sourceRevision: 1,
+          kind: "segmentation",
+          name: "Seg",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: [],
+          assetBindings: [],
+          provenance: {
+            operationId: "nifti.importMask",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "f".repeat(64),
+            actorId: "researcher-owner",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: {
+            segments: [
+              {
+                segmentId: "seg-liver",
+                label: "Liver",
+                checkpointIndex: { empty: false, tileCount: 1 },
+                checkpointAssetId: "missing-checkpoint-asset",
+              },
+            ],
+            patches: [
+              {
+                patchId: "patch-1",
+                patchAssetId: "missing-patch-asset",
+              },
+            ],
+          },
+          contentSha256: "d".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+      assets: [],
+      drafts: [],
+      validationReports: [],
+      sourceReviews: [],
+      sourceReviewEvents: [],
+      sourceApprovedHeads: [],
+      comments: [],
+      commentReplies: [],
+      archivedResearchRuns: [],
+    }
+    const manifest = { ...body, manifestDigestSha256: computeManifestDigestSha256(body) }
+
+    const report = verifyProjectBundleManifest({
+      rawManifest: manifest,
+      archiveFiles: [
+        { path: PROJECT_PACKAGE_MANIFEST_PATH, sha256: "0".repeat(64), byteLength: 100 },
+      ],
+      archiveSha256: "2".repeat(64),
+      archiveByteLength: 1024,
+    })
+
+    expect(() => ProjectBundleVerifyReportSchema.parse(report)).not.toThrow()
+    expect(report.ok).toBe(false)
+    expect(report.issues.filter((i) => i.code === "MISSING_REPLAY_DEPENDENCY").length).toBeGreaterThanOrEqual(2)
+  })
+})
