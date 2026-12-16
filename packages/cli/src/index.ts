@@ -16,10 +16,14 @@ import {
   type BooleanOperationKind,
   type BooleanOutputMode,
   BooleanOutputModeSchema,
+  type CommentDeliveryStatus,
+  CommentDeliveryStatusSchema,
   type CommentDispatchIntent,
   CommentDispatchIntentSchema,
   type CommentEditRoiInput,
   CommentEditRoiInputSchema,
+  type CommentEvidenceRef,
+  CommentEvidenceRefSchema,
   type CommentIntent,
   CommentIntentSchema,
   type CommentObservationRef,
@@ -118,6 +122,11 @@ Commands:
   comment relocate                      Re-locate a spatial comment on its pinned volume and optionally project onto a view
   comment reply                         Post an auditable reply to a spatial comment (candidate/review forbidden under 'ask')
   comment resolve                       Mark a spatial comment resolved or open (separate from medical review approval)
+  comment claim-delivery                Atomically claim a pending comment delivery for a target session
+  comment reassign-delivery             Atomically reassign a pending delivery (or return existing progress if claimed/replied)
+  comment inspect-delivery              Inspect a comment delivery's lifecycle status, claim receipt, and linked replies
+  comment list-deliveries               List spatial comment deliveries in a project (filterable by status/session/comment)
+  comment cancel-delivery               Cancel a pending/claimed comment delivery and revoke its associated grant
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
@@ -1053,7 +1062,15 @@ export async function runMedicalCli(
         "comment-id": { type: "string" },
         "comment-grant": { type: "string" },
         "grant-id": { type: "string" },
+        delivery: { type: "string" },
         "delivery-id": { type: "string" },
+        "target-session": { type: "string" },
+        "expected-session": { type: "string" },
+        "claimed-by-session": { type: "string" },
+        "unassigned-only": { type: "boolean" },
+        "evidence-json": { type: "string" },
+        "linked-review": { type: "string" },
+        "no-change": { type: "boolean" },
         "reply-id": { type: "string" },
         intent: { type: "string" },
         message: { type: "string" },
@@ -6224,6 +6241,28 @@ export async function runMedicalCli(
         const candidate = values.candidate?.trim()
           ? parsePinnedArtifactRef(values.candidate.trim())
           : undefined
+        let evidenceRefs: CommentEvidenceRef[] | undefined
+        if (values["evidence-json"]?.trim()) {
+          try {
+            const parsedRaw = JSON.parse(values["evidence-json"].trim()) as unknown
+            if (!Array.isArray(parsedRaw)) {
+              throw new Error("not array")
+            }
+            evidenceRefs = parsedRaw.map((entry) =>
+              CommentEvidenceRefSchema.parse(entry),
+            )
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--evidence-json" must be a JSON array of valid CommentEvidenceRef objects.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        }
+        const deliveryId =
+          values.delivery?.trim() || values["delivery-id"]?.trim() || undefined
         const idempotencyKey =
           values["idempotency-key"]?.trim() ||
           `cli-comment-reply-${randomUUID().replaceAll("-", "").slice(0, 16)}`
@@ -6231,11 +6270,17 @@ export async function runMedicalCli(
           commentId,
           replyId: values["reply-id"]?.trim() || undefined,
           commentGrantId: values["comment-grant"]?.trim() || undefined,
+          deliveryId,
+          sessionId: values.session?.trim() || undefined,
           message,
           observationIds,
+          evidenceRefs,
           candidate,
           reviewId: values.review?.trim() || undefined,
-          noChangeNeeded: Boolean(values["no-change-needed"]),
+          linkedReviewId: values["linked-review"]?.trim() || undefined,
+          noChangeNeeded: Boolean(
+            values["no-change-needed"] || values["no-change"],
+          ),
           idempotencyKey,
         })
         const { receipt, replayed, ...data } = result
@@ -6306,9 +6351,238 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "claim-delivery") {
+        const deliveryId =
+          values.delivery?.trim() ||
+          values["delivery-id"]?.trim() ||
+          positionals[2]?.trim()
+        const sessionId =
+          values.session?.trim() || values["target-session"]?.trim()
+        if (!deliveryId || !sessionId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--delivery <deliveryId>" and "--session <sessionId>" are required for "medical comment claim-delivery".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-claim-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.claimDelivery({
+          deliveryId,
+          sessionId,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.claimDelivery",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Delivery ${data.delivery.deliveryId} status=${data.delivery.deliveryStatus} session=${data.delivery.claimedBySessionId ?? "none"} op=${data.claimReceiptOperationId}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "reassign-delivery") {
+        const deliveryId =
+          values.delivery?.trim() ||
+          values["delivery-id"]?.trim() ||
+          positionals[2]?.trim()
+        const rawTargetSession =
+          values["target-session"] !== undefined
+            ? values["target-session"].trim()
+            : values.session?.trim()
+        if (!deliveryId || rawTargetSession === undefined || rawTargetSession === "") {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--delivery <deliveryId>" and "--target-session <sessionId|null>" (or "--session") are required for "medical comment reassign-delivery".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const targetSessionId =
+          rawTargetSession.toLowerCase() === "null" ? null : rawTargetSession
+        let expectedTargetSessionId: string | null | undefined
+        if (values["expected-session"] !== undefined) {
+          const trimmed = values["expected-session"].trim()
+          expectedTargetSessionId =
+            trimmed.toLowerCase() === "null" ? null : trimmed
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-reassign-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.reassignDelivery({
+          deliveryId,
+          targetSessionId,
+          expectedTargetSessionId,
+          reason: values.reason?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.reassignDelivery",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Delivery ${data.delivery.deliveryId} outcome=${data.outcome} reassigned=${data.reassigned} targetSession=${data.delivery.targetSessionId ?? "null"} status=${data.delivery.deliveryStatus}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-delivery") {
+        const deliveryId =
+          values.delivery?.trim() ||
+          values["delivery-id"]?.trim() ||
+          positionals[2]?.trim()
+        if (!deliveryId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--delivery <deliveryId>" is required for "medical comment inspect-delivery".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const inspected = await projectClient.comments.inspectDelivery(deliveryId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.inspectDelivery",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Delivery ${inspected.delivery.deliveryId} comment=${inspected.delivery.commentId} status=${inspected.delivery.deliveryStatus} target=${inspected.delivery.targetSessionId ?? "null"} claimedBy=${inspected.delivery.claimedBySessionId ?? "none"} replies=${inspected.replies.length}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "list-deliveries") {
+        const statusFilter = values.status?.trim()
+          ? (CommentDeliveryStatusSchema.parse(
+              values.status.trim(),
+            ) as CommentDeliveryStatus)
+          : undefined
+        const intentFilter = values.intent?.trim()
+          ? (CommentDispatchIntentSchema.parse(
+              values.intent.trim(),
+            ) as CommentDispatchIntent)
+          : undefined
+        const listed = await projectClient.comments.listDeliveries({
+          commentId: values.comment?.trim() || undefined,
+          deliveryStatus: statusFilter,
+          targetSessionId:
+            values["target-session"]?.trim() || values.session?.trim() || undefined,
+          claimedBySessionId: values["claimed-by-session"]?.trim() || undefined,
+          unassignedOnly: values["unassigned-only"] ? true : undefined,
+          intent: intentFilter,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.listDeliveries",
+                data: listed,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(`Comment Deliveries (${listed.totalCount}):\n`)
+          for (const item of listed.items) {
+            io.stdout(
+              `  ${item.delivery.deliveryId} comment=${item.delivery.commentId} intent=${item.delivery.intent} status=${item.delivery.deliveryStatus} target=${item.delivery.targetSessionId ?? "null"} claimedBy=${item.delivery.claimedBySessionId ?? "none"}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "cancel-delivery") {
+        const deliveryId =
+          values.delivery?.trim() ||
+          values["delivery-id"]?.trim() ||
+          positionals[2]?.trim()
+        if (!deliveryId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--delivery <deliveryId>" is required for "medical comment cancel-delivery".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-cancel-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.cancelDelivery({
+          deliveryId,
+          reason: values.reason?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.cancelDelivery",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Delivery ${data.delivery.deliveryId} cancelled (was=${data.previousDeliveryStatus}, grantStatus=${data.grant.status})${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", or "resolve".`,
+        message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", "resolve", "claim-delivery", "reassign-delivery", "inspect-delivery", "list-deliveries", or "cancel-delivery".`,
         httpStatus: 400,
         retryable: false,
       })

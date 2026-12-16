@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 5 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 6 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -376,6 +376,35 @@ CREATE INDEX IF NOT EXISTS idx_drafts_comment_grant
   ON drafts(comment_grant_id);
 `
 
+const V6_COMMENT_DELIVERY_LIFECYCLE_SQL = `
+ALTER TABLE comment_grants ADD COLUMN claimed_by_session_id TEXT;
+ALTER TABLE comment_grants ADD COLUMN claimed_by_actor_id TEXT;
+ALTER TABLE comment_grants ADD COLUMN claimed_at TEXT;
+ALTER TABLE comment_grants ADD COLUMN claim_operation_id TEXT;
+ALTER TABLE comment_grants ADD COLUMN replied_at TEXT;
+ALTER TABLE comment_grants ADD COLUMN reply_id TEXT REFERENCES comment_replies(reply_id);
+ALTER TABLE comment_grants ADD COLUMN linked_review_id TEXT REFERENCES review_requests(review_id);
+ALTER TABLE comment_grants ADD COLUMN linked_evidence_refs_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE comment_grants ADD COLUMN reassigned_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE comment_grants ADD COLUMN reassigned_at TEXT;
+ALTER TABLE comment_grants ADD COLUMN reassigned_by TEXT;
+ALTER TABLE comment_grants ADD COLUMN previous_session_ids_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE comment_grants ADD COLUMN cancelled_at TEXT;
+ALTER TABLE comment_grants ADD COLUMN cancelled_by TEXT;
+ALTER TABLE comment_grants ADD COLUMN cancel_reason TEXT;
+
+ALTER TABLE comment_replies ADD COLUMN delivery_id TEXT REFERENCES comment_grants(delivery_id);
+ALTER TABLE comment_replies ADD COLUMN evidence_refs_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE comment_replies ADD COLUMN session_id TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_comment_grants_delivery_project
+  ON comment_grants(project_id, delivery_status, target_session_id);
+CREATE INDEX IF NOT EXISTS idx_comment_grants_claimed_session
+  ON comment_grants(project_id, claimed_by_session_id);
+CREATE INDEX IF NOT EXISTS idx_comment_replies_delivery
+  ON comment_replies(delivery_id, created_at, reply_id);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -401,6 +430,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 5,
     name: "v5_spatial_comments_and_grants",
     sql: V5_SPATIAL_COMMENTS_AND_GRANTS_SQL,
+  },
+  {
+    version: 6,
+    name: "v6_comment_delivery_lifecycle",
+    sql: V6_COMMENT_DELIVERY_LIFECYCLE_SQL,
   },
 ]
 

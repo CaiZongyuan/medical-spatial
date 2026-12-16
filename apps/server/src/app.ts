@@ -976,7 +976,37 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
         )
         if (evt.projectId === null) return isAdmin
-        return isProjectAllowed(activePrincipal, workspaceId, evt.projectId)
+        if (!isProjectAllowed(activePrincipal, workspaceId, evt.projectId)) {
+          return false
+        }
+        if (
+          typeof activePrincipal.commentGrantId === "string" &&
+          activePrincipal.commentGrantId.trim().length > 0
+        ) {
+          const grant = mounted.store.getCommentGrant(
+            activePrincipal.commentGrantId.trim(),
+          )
+          if (
+            !grant ||
+            grant.status !== "active" ||
+            evt.projectId !== grant.projectId
+          ) {
+            return false
+          }
+          if (evt.eventType.startsWith("comment.")) {
+            const evtCommentId =
+              typeof evt.payload.commentId === "string"
+                ? evt.payload.commentId
+                : null
+            const evtGrantId =
+              typeof evt.payload.grantId === "string"
+                ? evt.payload.grantId
+                : null
+            if (evtCommentId !== grant.commentId) return false
+            if (evtGrantId !== null && evtGrantId !== grant.grantId) return false
+          }
+        }
+        return true
       }
 
       const toSseEnvelope = (evt: WorkspaceEvent) =>

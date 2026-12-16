@@ -386,20 +386,35 @@ import {
   WorkerSpatialDistanceSurfaceResponseSchema,
 } from "./spatial-distance.js"
 import {
+  CommentCancelDeliveryInputSchema,
+  CommentCancelDeliveryOutputSchema,
+  CommentClaimDeliveryInputSchema,
+  CommentClaimDeliveryOutputSchema,
   CommentCreateInputSchema,
   CommentCreateOutputSchema,
+  CommentDeliveryListItemSchema,
+  CommentDeliveryProgressSchema,
+  CommentDeliveryReassignOutcomeSchema,
+  CommentDeliveryRecordSchema,
   CommentDeliveryStatusSchema,
   CommentDispatchIntentSchema,
   CommentEditRoiInputSchema,
+  CommentEvidenceRefSchema,
   CommentGrantRecordSchema,
   CommentGrantStatusSchema,
+  CommentInspectDeliveryInputSchema,
+  CommentInspectDeliveryOutputSchema,
   CommentInspectInputSchema,
   CommentInspectOutputSchema,
   CommentIntentSchema,
+  CommentListDeliveriesInputSchema,
+  CommentListDeliveriesOutputSchema,
   CommentListInputSchema,
   CommentListItemSchema,
   CommentListOutputSchema,
   CommentObservationRefSchema,
+  CommentReassignDeliveryInputSchema,
+  CommentReassignDeliveryOutputSchema,
   CommentRelocateInputSchema,
   CommentRelocateOutputSchema,
   CommentRelocateViewProjectionSchema,
@@ -1025,6 +1040,8 @@ export interface ContractJsonSchemas {
     CommentStatus: Record<string, unknown>
     CommentGrantStatus: Record<string, unknown>
     CommentDeliveryStatus: Record<string, unknown>
+    CommentDeliveryReassignOutcome: Record<string, unknown>
+    CommentEvidenceRef: Record<string, unknown>
     CommentObservationRef: Record<string, unknown>
     SpatialAnchorInput: Record<string, unknown>
     SpatialAnchor: Record<string, unknown>
@@ -1032,6 +1049,8 @@ export interface ContractJsonSchemas {
     CommentEditRoiInput: Record<string, unknown>
     CommentSideEffectSummary: Record<string, unknown>
     CommentGrantRecord: Record<string, unknown>
+    CommentDeliveryRecord: Record<string, unknown>
+    CommentDeliveryProgress: Record<string, unknown>
     CommentReplyRecord: Record<string, unknown>
     SpatialCommentRecord: Record<string, unknown>
     CommentTargetBaselineStatus: Record<string, unknown>
@@ -1051,6 +1070,17 @@ export interface ContractJsonSchemas {
     CommentReplyOutput: Record<string, unknown>
     CommentResolveInput: Record<string, unknown>
     CommentResolveOutput: Record<string, unknown>
+    CommentClaimDeliveryInput: Record<string, unknown>
+    CommentClaimDeliveryOutput: Record<string, unknown>
+    CommentReassignDeliveryInput: Record<string, unknown>
+    CommentReassignDeliveryOutput: Record<string, unknown>
+    CommentInspectDeliveryInput: Record<string, unknown>
+    CommentInspectDeliveryOutput: Record<string, unknown>
+    CommentDeliveryListItem: Record<string, unknown>
+    CommentListDeliveriesInput: Record<string, unknown>
+    CommentListDeliveriesOutput: Record<string, unknown>
+    CommentCancelDeliveryInput: Record<string, unknown>
+    CommentCancelDeliveryOutput: Record<string, unknown>
     AlgorithmResultType: Record<string, unknown>
     AlgorithmMaskFormat: Record<string, unknown>
     DeclaredAlgorithmMetadata: Record<string, unknown>
@@ -2234,6 +2264,12 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       CommentDeliveryStatus: z.toJSONSchema(
         CommentDeliveryStatusSchema,
       ) as Record<string, unknown>,
+      CommentDeliveryReassignOutcome: z.toJSONSchema(
+        CommentDeliveryReassignOutcomeSchema,
+      ) as Record<string, unknown>,
+      CommentEvidenceRef: z.toJSONSchema(
+        CommentEvidenceRefSchema,
+      ) as Record<string, unknown>,
       CommentObservationRef: z.toJSONSchema(
         CommentObservationRefSchema,
       ) as Record<string, unknown>,
@@ -2256,6 +2292,12 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      CommentDeliveryRecord: z.toJSONSchema(
+        CommentDeliveryRecordSchema,
+      ) as Record<string, unknown>,
+      CommentDeliveryProgress: z.toJSONSchema(
+        CommentDeliveryProgressSchema,
+      ) as Record<string, unknown>,
       CommentReplyRecord: z.toJSONSchema(CommentReplyRecordSchema) as Record<
         string,
         unknown
@@ -2329,6 +2371,39 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      CommentClaimDeliveryInput: z.toJSONSchema(
+        CommentClaimDeliveryInputSchema,
+      ) as Record<string, unknown>,
+      CommentClaimDeliveryOutput: z.toJSONSchema(
+        CommentClaimDeliveryOutputSchema,
+      ) as Record<string, unknown>,
+      CommentReassignDeliveryInput: z.toJSONSchema(
+        CommentReassignDeliveryInputSchema,
+      ) as Record<string, unknown>,
+      CommentReassignDeliveryOutput: z.toJSONSchema(
+        CommentReassignDeliveryOutputSchema,
+      ) as Record<string, unknown>,
+      CommentInspectDeliveryInput: z.toJSONSchema(
+        CommentInspectDeliveryInputSchema,
+      ) as Record<string, unknown>,
+      CommentInspectDeliveryOutput: z.toJSONSchema(
+        CommentInspectDeliveryOutputSchema,
+      ) as Record<string, unknown>,
+      CommentDeliveryListItem: z.toJSONSchema(
+        CommentDeliveryListItemSchema,
+      ) as Record<string, unknown>,
+      CommentListDeliveriesInput: z.toJSONSchema(
+        CommentListDeliveriesInputSchema,
+      ) as Record<string, unknown>,
+      CommentListDeliveriesOutput: z.toJSONSchema(
+        CommentListDeliveriesOutputSchema,
+      ) as Record<string, unknown>,
+      CommentCancelDeliveryInput: z.toJSONSchema(
+        CommentCancelDeliveryInputSchema,
+      ) as Record<string, unknown>,
+      CommentCancelDeliveryOutput: z.toJSONSchema(
+        CommentCancelDeliveryOutputSchema,
+      ) as Record<string, unknown>,
       AlgorithmResultType: z.toJSONSchema(AlgorithmResultTypeSchema) as Record<
         string,
         unknown
