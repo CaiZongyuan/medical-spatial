@@ -34,6 +34,13 @@ import {
   DraftRecordSchema,
   type DraftStatus,
   DraftStatusSchema,
+  type ExportApprovalStatus,
+  type ExportBundleRecord,
+  ExportBundleRecordSchema,
+  type ExportFileEntry,
+  ExportFileEntrySchema,
+  type ExportFileRole,
+  type ExportFormat,
   type JobProgress,
   JobProgressSchema,
   type JobRecord,
@@ -117,6 +124,7 @@ export const CORE_ENGINE_VERSION = "0.1.0" as const
 const MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i
 const SHA256_RE = /^[0-9a-f]{64}$/
 const DERIVED_OBS_ASSET_ID_RE = /^obs-([0-9a-f]{12})-([0-9a-f]{64})$/
+const EXPORT_ASSET_ID_RE = /^exp-([0-9a-f]{12})-([0-9a-f]{64})$/
 const ACTIVE_JOB_STATUSES: readonly JobStatus[] = [
   "queued",
   "running",
@@ -338,6 +346,40 @@ export interface CompleteJobResultInput {
   actorId: string
   result: Record<string, unknown>
   assertPublishAuthorized?: () => void
+}
+
+export interface StagedExportFileInput {
+  readonly fileName: string
+  readonly role: ExportFileRole
+  readonly expectedSha256: string
+  readonly expectedByteLength: number
+  readonly mediaType: string
+  readonly segmentId?: string
+  readonly segmentNumber?: number
+}
+
+export interface CompleteJobWithStagedExportInput {
+  readonly jobId: string
+  readonly actorId: string
+  readonly stagingOpId: string
+  readonly exportId: string
+  readonly format: ExportFormat
+  readonly sourceArtifact: ArtifactRef
+  readonly sourceSegmentation: ArtifactRef
+  readonly segmentIds: readonly string[]
+  readonly manifestFileName: string
+  readonly approvalStatus: ExportApprovalStatus
+  readonly nonClinicalNotice: string
+  readonly manifest: Record<string, unknown>
+  readonly files: readonly StagedExportFileInput[]
+  readonly assertPublishAuthorized?: () => void
+  readonly faults?: StoreFaultHooks
+  readonly buildResult: (published: {
+    readonly exportRecord: ExportBundleRecord
+    readonly files: readonly ExportFileEntry[]
+    readonly manifestAsset: AssetRef
+    readonly exportedAt: string
+  }) => Record<string, unknown>
 }
 
 interface RawJobRow {
@@ -2741,11 +2783,121 @@ export class WorkspaceStore {
     })
   }
 
+  private resolveExportAsset(assetId: string): {
+    asset: AssetRef
+    projectId: string
+    exportId: string
+    fileName: string
+    segmentIds: string[]
+    diskPath: string
+  } | null {
+    const match = EXPORT_ASSET_ID_RE.exec(assetId)
+    if (!match) return null
+    const sha256 = match[2]
+    const shard1 = sha256.slice(0, 2)
+    const shard2 = sha256.slice(2, 4)
+    const indexPath = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      "_index",
+      shard1,
+      shard2,
+      `${assetId}.json`,
+    )
+    if (!existsSync(indexPath)) return null
+    let rawMeta: unknown
+    try {
+      rawMeta = JSON.parse(readFileSync(indexPath, "utf8"))
+    } catch {
+      return null
+    }
+    if (rawMeta === null || typeof rawMeta !== "object") return null
+    const rec = rawMeta as Record<string, unknown>
+    if (
+      rec.assetId !== assetId ||
+      rec.sha256 !== sha256 ||
+      typeof rec.mediaType !== "string" ||
+      typeof rec.byteLength !== "number" ||
+      typeof rec.projectId !== "string" ||
+      rec.projectId.length === 0 ||
+      typeof rec.exportId !== "string" ||
+      rec.exportId.length === 0 ||
+      typeof rec.fileName !== "string" ||
+      rec.fileName.length === 0 ||
+      !Array.isArray(rec.segmentIds)
+    ) {
+      return null
+    }
+    const diskPath = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      rec.exportId,
+      rec.fileName,
+    )
+    const asset = AssetRefSchema.parse({
+      assetId,
+      sha256,
+      mediaType: rec.mediaType,
+      byteLength: rec.byteLength,
+    })
+    return {
+      asset,
+      projectId: rec.projectId,
+      exportId: rec.exportId,
+      fileName: rec.fileName,
+      segmentIds: rec.segmentIds.filter(
+        (v): v is string => typeof v === "string" && v.length > 0,
+      ),
+      diskPath,
+    }
+  }
+
+  getExportAssetScope(assetId: string): {
+    readonly projectId: string
+    readonly exportId: string
+    readonly segmentIds: readonly string[]
+  } | null {
+    this.assertOpen()
+    const exp = this.resolveExportAsset(assetId)
+    if (!exp) return null
+    return {
+      projectId: exp.projectId,
+      exportId: exp.exportId,
+      segmentIds: exp.segmentIds,
+    }
+  }
+
+  getExportRecord(exportId: string): ExportBundleRecord | null {
+    this.assertOpen()
+    const safeExportId = assertSafeSegment(exportId, "exportId")
+    const recordPath = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      safeExportId,
+      "bundle-record.json",
+    )
+    if (!existsSync(recordPath)) return null
+    try {
+      const raw = JSON.parse(readFileSync(recordPath, "utf8")) as unknown
+      return ExportBundleRecordSchema.parse(raw)
+    } catch {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        `Export bundle metadata for "${safeExportId}" is corrupted.`,
+        { details: { exportId: safeExportId } },
+      )
+    }
+  }
+
   getAssetProjectIds(assetId: string): string[] {
     this.assertOpen()
     const derived = this.resolveDerivedObservationAsset(assetId)
     if (derived) {
       return [derived.projectId]
+    }
+    const exp = this.resolveExportAsset(assetId)
+    if (exp) {
+      return [exp.projectId]
     }
     const rows = this.db
       .prepare(
@@ -3118,6 +3270,10 @@ export class WorkspaceStore {
     if (derived) {
       return derived.asset
     }
+    const exp = this.resolveExportAsset(assetId)
+    if (exp) {
+      return exp.asset
+    }
     const row = this.db
       .prepare(
         "SELECT asset_id, sha256, media_type, byte_length FROM assets WHERE asset_id = ?",
@@ -3147,6 +3303,10 @@ export class WorkspaceStore {
     if (derived) {
       return { asset: derived.asset, diskPath: derived.diskPath }
     }
+    const exp = this.resolveExportAsset(assetId)
+    if (exp) {
+      return { asset: exp.asset, diskPath: exp.diskPath }
+    }
     const asset = this.getAssetMetadata(assetId)
     if (!asset) return null
     const diskPath = assetDiskPath(this.paths.rootDir, asset.sha256)
@@ -3160,7 +3320,12 @@ export class WorkspaceStore {
   ): ReadAssetRangeResult {
     this.assertOpen()
     const derived = this.resolveDerivedObservationAsset(assetId)
-    const asset = derived ? derived.asset : this.getAssetMetadata(assetId)
+    const exp = derived ? null : this.resolveExportAsset(assetId)
+    const asset = derived
+      ? derived.asset
+      : exp
+        ? exp.asset
+        : this.getAssetMetadata(assetId)
     if (!asset) {
       throw new CoreStoreError(
         "RESOURCE_NOT_FOUND",
@@ -3191,7 +3356,9 @@ export class WorkspaceStore {
 
     const diskPath = derived
       ? derived.diskPath
-      : assetDiskPath(this.paths.rootDir, asset.sha256)
+      : exp
+        ? exp.diskPath
+        : assetDiskPath(this.paths.rootDir, asset.sha256)
     if (!existsSync(diskPath)) {
       throw new CoreStoreError(
         "CORRUPT_ASSET",
@@ -3296,6 +3463,53 @@ export class WorkspaceStore {
       }
       return {
         asset: derived.asset,
+        bytes: new Uint8Array(
+          rawBytes.buffer,
+          rawBytes.byteOffset,
+          rawBytes.byteLength,
+        ),
+      }
+    }
+
+    const exp = this.resolveExportAsset(assetId)
+    if (exp) {
+      if (!existsSync(exp.diskPath)) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Export asset payload is missing from export storage.",
+          {
+            retryable: false,
+            details: {
+              assetId: exp.asset.assetId,
+              expectedSha256: exp.asset.sha256,
+              reason: "missing_file",
+            },
+          },
+        )
+      }
+      const rawBytes = readFileSync(exp.diskPath)
+      const actualSha256 = sha256Bytes(rawBytes)
+      if (
+        rawBytes.byteLength !== exp.asset.byteLength ||
+        actualSha256 !== exp.asset.sha256
+      ) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Export asset payload failed byte-length or SHA-256 verification.",
+          {
+            retryable: false,
+            details: {
+              assetId: exp.asset.assetId,
+              expectedSha256: exp.asset.sha256,
+              actualSha256,
+              expectedByteLength: exp.asset.byteLength,
+              actualByteLength: rawBytes.byteLength,
+            },
+          },
+        )
+      }
+      return {
+        asset: exp.asset,
         bytes: new Uint8Array(
           rawBytes.buffer,
           rawBytes.byteOffset,
@@ -6207,6 +6421,417 @@ export class WorkspaceStore {
         this.db.exec("ROLLBACK;")
       } catch {
         // ignore
+      }
+      throw err
+    }
+
+    if (stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingToClean))
+    }
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    return { committed, job: committedJob }
+  }
+
+  completeJobWithStagedExport(
+    input: CompleteJobWithStagedExportInput,
+  ): { committed: boolean; job: JobRecord } {
+    this.assertOpen()
+    const committedAt = this.nowFn()
+    const safeExportId = assertSafeSegment(input.exportId, "exportId")
+    const faults = input.faults
+    let emittedEvent: WorkspaceEvent | null = null
+    let committedJob!: JobRecord
+    let committed = false
+    let stagingToClean: string | null = input.stagingOpId
+
+    const tmpBundleDirName = `.tmp-${safeExportId}-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+    const tmpBundleDir = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      tmpBundleDirName,
+    )
+    const finalBundleDir = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      safeExportId,
+    )
+    const writtenIndexPaths: string[] = []
+    let renamedToFinal = false
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const jobRow = this.selectJobRow(input.jobId)
+      if (!jobRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${input.jobId}" does not exist.`,
+          { details: { jobId: input.jobId } },
+        )
+      }
+      stagingToClean = jobRow.staging_op_id ?? input.stagingOpId
+
+      if (jobRow.status === "cancelling" || jobRow.status === "cancelled") {
+        const cancelError: ApiError = {
+          code: "CANCELLED",
+          message: "Export job cancellation raced with publish; zero files were published.",
+          details: { jobId: input.jobId, exportId: safeExportId },
+          retryable: false,
+        }
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
+        emittedEvent = this.insertEventRowInTx({
+          projectId: jobRow.project_id,
+          eventType: "job.cancelled",
+          operationId: jobRow.operation_name,
+          actorId: input.actorId,
+          payload: {
+            jobId: input.jobId,
+            operationId: jobRow.operation_name,
+            exportId: safeExportId,
+            status: "cancelled",
+          },
+          createdAt: committedAt,
+        })
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = false
+      } else {
+        // 1. Re-verify live authorization BEFORE staging or publishing any export file!
+        input.assertPublishAuthorized?.()
+
+        if (faults?.simulateEnospc) {
+          throw new CoreStoreError(
+            "LIMIT_EXCEEDED",
+            "Simulated disk full (ENOSPC) before export publish; zero files were published.",
+            {
+              retryable: true,
+              details: { reason: "DISK_FULL", exportId: safeExportId },
+            },
+          )
+        }
+
+        if (existsSync(finalBundleDir)) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Export bundle "${safeExportId}" already exists.`,
+            { details: { exportId: safeExportId, reason: "EXPORT_ID_ALREADY_EXISTS" } },
+          )
+        }
+
+        if (input.files.length === 0) {
+          throw new CoreStoreError(
+            "WORKER_FAILED",
+            "Export produced zero staged files.",
+            { details: { exportId: safeExportId } },
+          )
+        }
+
+        // 2. Verify every staged file (exists, byte length, streaming SHA-256) BEFORE moving!
+        const stagingRoot = stagingDirPath(this.paths.rootDir, input.stagingOpId)
+        const scopeHash12 = createHash("sha256")
+          .update(`${jobRow.project_id}:${safeExportId}`, "utf8")
+          .digest("hex")
+          .slice(0, 12)
+
+        const verifiedFiles: Array<{
+          readonly spec: StagedExportFileInput
+          readonly stagedPath: string
+          readonly asset: AssetRef
+          readonly fileEntry: ExportFileEntry
+        }> = []
+
+        for (const spec of input.files) {
+          const safeFileName = assertSafeSegment(spec.fileName, "fileName")
+          const mediaType = validateMediaType(spec.mediaType)
+          const expectedSha = normalizeSha256(spec.expectedSha256, "expectedSha256")
+          if (!Number.isInteger(spec.expectedByteLength) || spec.expectedByteLength < 1) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Export file "${safeFileName}" has invalid byte length.`,
+              { details: { exportId: safeExportId, fileName: safeFileName } },
+            )
+          }
+          const stagedPath = resolveContainedPath(stagingRoot, safeFileName)
+          if (!existsSync(stagedPath)) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Staged export file "${safeFileName}" is missing before publish.`,
+              { details: { exportId: safeExportId, fileName: safeFileName, reason: "MISSING_STAGED_FILE" } },
+            )
+          }
+          const hashed = hashFileStreamingSync(stagedPath)
+          const actualSha = hashed.sha256
+          if (hashed.byteLength !== spec.expectedByteLength || actualSha !== expectedSha) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Staged export file "${safeFileName}" failed byte-length or SHA-256 verification before publish.`,
+              {
+                details: {
+                  exportId: safeExportId,
+                  fileName: safeFileName,
+                  expectedSha256: expectedSha,
+                  actualSha256: actualSha,
+                  expectedByteLength: spec.expectedByteLength,
+                  actualByteLength: hashed.byteLength,
+                },
+              },
+            )
+          }
+          const assetId = `exp-${scopeHash12}-${expectedSha}`
+          const asset = AssetRefSchema.parse({
+            assetId,
+            sha256: expectedSha,
+            mediaType,
+            byteLength: hashed.byteLength,
+          })
+          const fileEntry = ExportFileEntrySchema.parse({
+            fileName: safeFileName,
+            role: spec.role,
+            asset,
+            ...(spec.segmentId ? { segmentId: spec.segmentId } : {}),
+            ...(spec.segmentNumber !== undefined ? { segmentNumber: spec.segmentNumber } : {}),
+          })
+          verifiedFiles.push({ spec, stagedPath, asset, fileEntry })
+        }
+
+        if (faults?.failAfterStage) {
+          throw new CoreStoreError(
+            "WORKER_FAILED",
+            "Simulated failure after export staging; zero export files were published.",
+            { retryable: true, details: { reason: "FAIL_AFTER_STAGE", exportId: safeExportId } },
+          )
+        }
+
+        const manifestMatch = verifiedFiles.find(
+          (f) => f.fileEntry.fileName === input.manifestFileName,
+        )
+        if (!manifestMatch) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Export manifest file "${input.manifestFileName}" was not found among staged export files.`,
+            { details: { exportId: safeExportId, manifestFileName: input.manifestFileName } },
+          )
+        }
+
+        const fileEntries = verifiedFiles.map((v) => v.fileEntry)
+        const exportRecord = ExportBundleRecordSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: this.workspaceId,
+          projectId: jobRow.project_id,
+          exportId: safeExportId,
+          format: input.format,
+          actorId: jobRow.actor_id || input.actorId,
+          sourceArtifact: input.sourceArtifact,
+          sourceSegmentation: input.sourceSegmentation,
+          segmentIds: [...input.segmentIds],
+          manifestFileName: input.manifestFileName,
+          manifestAsset: manifestMatch.asset,
+          files: fileEntries,
+          approvalStatus: input.approvalStatus,
+          nonClinicalNotice: input.nonClinicalNotice,
+          manifest: input.manifest,
+          exportedAt: committedAt,
+        })
+
+        const finalResult = input.buildResult({
+          exportRecord,
+          files: fileEntries,
+          manifestAsset: manifestMatch.asset,
+          exportedAt: committedAt,
+        })
+
+        // 3. Stage bundle inside workspace/exports/.tmp-<exportId>/ before atomic rename
+        mkdirSync(tmpBundleDir, { recursive: true })
+        for (const vf of verifiedFiles) {
+          const destPath = resolveContainedPath(tmpBundleDir, vf.fileEntry.fileName)
+          const rawBytes = readFileSync(vf.stagedPath)
+          writeFileSync(destPath, rawBytes)
+        }
+        const recordPath = resolveContainedPath(tmpBundleDir, "bundle-record.json")
+        writeFileSync(
+          recordPath,
+          `${JSON.stringify(exportRecord, null, 2)}\n`,
+          "utf8",
+        )
+
+        faults?.onBeforeCommitTransaction?.()
+
+        // 4. Atomic rename of bundle directory & index metadata before SQLite COMMIT
+        renameSync(tmpBundleDir, finalBundleDir)
+        renamedToFinal = true
+
+        if (faults?.failAfterRename) {
+          throw new CoreStoreError(
+            "WORKER_FAILED",
+            "Simulated failure after export directory rename; rolling back published bundle.",
+            { retryable: true, details: { reason: "FAIL_AFTER_RENAME", exportId: safeExportId } },
+          )
+        }
+
+        for (const vf of verifiedFiles) {
+          const shard1 = vf.asset.sha256.slice(0, 2)
+          const shard2 = vf.asset.sha256.slice(2, 4)
+          const shardDir = resolveContainedPath(
+            this.paths.rootDir,
+            "exports",
+            "_index",
+            shard1,
+            shard2,
+          )
+          mkdirSync(shardDir, { recursive: true })
+          const idxPath = resolveContainedPath(
+            this.paths.rootDir,
+            "exports",
+            "_index",
+            shard1,
+            shard2,
+            `${vf.asset.assetId}.json`,
+          )
+          const idxTmpPath = resolveContainedPath(
+            this.paths.rootDir,
+            "exports",
+            "_index",
+            shard1,
+            shard2,
+            `.${vf.asset.assetId}.${randomUUID().slice(0, 8)}.tmp`,
+          )
+          const idxPayload = {
+            assetId: vf.asset.assetId,
+            projectId: jobRow.project_id,
+            exportId: safeExportId,
+            fileName: vf.fileEntry.fileName,
+            sha256: vf.asset.sha256,
+            byteLength: vf.asset.byteLength,
+            mediaType: vf.asset.mediaType,
+            segmentIds: vf.fileEntry.segmentId
+              ? [vf.fileEntry.segmentId]
+              : [...input.segmentIds],
+          }
+          writeFileSync(idxTmpPath, `${JSON.stringify(idxPayload)}\n`, "utf8")
+          renameSync(idxTmpPath, idxPath)
+          writtenIndexPaths.push(idxPath)
+        }
+
+        // 5. Commit SQLite receipt, job state, and event
+        const operationId =
+          jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+        const operationName = jobRow.operation_name
+        const operationVersion = jobRow.operation_version || "1.0.0"
+        const idempotencyKey = jobRow.idempotency_key || input.jobId
+        const inputHash =
+          jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
+        const actorId = jobRow.actor_id || input.actorId
+
+        this.insertOperationRowInTx({
+          operationId,
+          scopeKey: jobRow.project_id,
+          projectId: jobRow.project_id,
+          actorId,
+          operationName,
+          operationVersion,
+          idempotencyKey,
+          inputHash,
+          artifactId: null,
+          artifactRevision: null,
+          resultJson: JSON.stringify(finalResult),
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+          replace: true,
+        })
+
+        const receipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          operationName,
+          operationVersion,
+          workspaceId: this.workspaceId,
+          projectId: jobRow.project_id,
+          actorId,
+          idempotencyKey,
+          inputHash,
+          status: "succeeded",
+          artifactRef: null,
+          result: finalResult,
+          error: null,
+          replayed: false,
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+        })
+        const doneProgress = JobProgressSchema.parse({
+          percent: 100,
+          phase: "succeeded",
+          message: `Export ${safeExportId} published and verified.`,
+          updatedAt: committedAt,
+        })
+
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'succeeded',
+                 progress_json = ?,
+                 result_json = ?,
+                 receipt_json = ?,
+                 error_json = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE job_id = ?`,
+          )
+          .run(
+            JSON.stringify(doneProgress),
+            JSON.stringify(finalResult),
+            JSON.stringify(receipt),
+            committedAt,
+            committedAt,
+            input.jobId,
+          )
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
+
+        emittedEvent = this.insertEventRowInTx({
+          projectId: jobRow.project_id,
+          eventType: "export.published",
+          operationId: operationName,
+          actorId,
+          payload: {
+            jobId: input.jobId,
+            operationId: operationName,
+            exportId: safeExportId,
+            format: input.format,
+            fileCount: fileEntries.length,
+            status: "succeeded",
+          },
+          createdAt: committedAt,
+        })
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = true
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      // Clean up ANY temporary or partially published export files on failure!
+      tryRemoveDir(tmpBundleDir)
+      if (renamedToFinal) {
+        tryRemoveDir(finalBundleDir)
+      }
+      for (const idxPath of writtenIndexPaths) {
+        try {
+          if (existsSync(idxPath)) unlinkSync(idxPath)
+        } catch {
+          // ignore cleanup error
+        }
       }
       throw err
     }

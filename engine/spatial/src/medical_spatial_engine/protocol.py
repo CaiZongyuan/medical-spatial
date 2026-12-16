@@ -1527,6 +1527,74 @@ def handle_message(
                 False,
             )
 
+        if operation in ("export.nifti", "export.seg", "export.mesh"):
+            from .export_io import (
+                ExportIoError,
+                export_dicom_seg,
+                export_formal_mesh,
+                export_nifti_segmentation,
+            )
+
+            def _emit_export_progress(pct: int, phase: str, msg: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": max(0, min(100, int(pct))),
+                            "phase": phase,
+                            "message": msg,
+                        }
+                    )
+
+            handlers = {
+                "export.nifti": export_nifti_segmentation,
+                "export.seg": export_dicom_seg,
+                "export.mesh": export_formal_mesh,
+            }
+            try:
+                result = handlers[operation](
+                    payload.get("payload"),
+                    emit_progress=_emit_export_progress,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
+                )
+            except ExportIoError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": f"Spatial worker failed while executing {operation}.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

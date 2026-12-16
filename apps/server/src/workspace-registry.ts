@@ -330,6 +330,49 @@ export class WorkspaceRegistry {
     )
 
     const mounted = this.getMountedWorkspace(workspaceId)
+    const exportScope = mounted.store.getExportAssetScope(assetId)
+    if (exportScope) {
+      if (!hasPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_EXPORT)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" lacks required permission "${SERVICE_PERMISSIONS.ARTIFACT_EXPORT}" to download export asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              requiredPermission: SERVICE_PERMISSIONS.ARTIFACT_EXPORT,
+            },
+          },
+        )
+      }
+      const allowedRaw = (principal as { allowedSegments?: unknown }).allowedSegments
+      if (Array.isArray(allowedRaw)) {
+        const allowed = new Set(
+          allowedRaw.filter(
+            (s): s is string => typeof s === "string" && s.trim().length > 0,
+          ),
+        )
+        for (const segId of exportScope.segmentIds) {
+          if (!allowed.has(segId)) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Principal "${principal.actorId}" is not authorized to download export asset "${assetId}" covering segment "${segId}".`,
+              {
+                details: {
+                  workspaceId,
+                  assetId,
+                  reason: "SEGMENT_NOT_AUTHORIZED",
+                  segmentId: segId,
+                },
+              },
+            )
+          }
+        }
+      }
+    }
+
     const ownerProjectIds = mounted.store.getAssetProjectIds(assetId)
 
     // 2. Verify project-level ownership & scope BEFORE touching cache
