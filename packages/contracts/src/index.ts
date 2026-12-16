@@ -565,6 +565,15 @@ import {
   RunSseEventEnvelopeSchema,
   RunSseResyncSnapshotSchema,
 } from "./runs.js"
+import {
+  ProjectBundleVerifyReportSchema,
+  ProjectExportBundleRecordSchema,
+  ProjectExportInputSchema,
+  ProjectExportOutputSchema,
+  ProjectInspectExportInputSchema,
+  ProjectInspectExportOutputSchema,
+  ProjectPackageManifestSchema,
+} from "./project-package.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
@@ -579,6 +588,8 @@ export * from "./mask-checkpoint.js"
 export * from "./obs.js"
 export * from "./operations.js"
 export * from "./paths.js"
+export * from "./project-package.js"
+export * from "./project-package-verify.js"
 export * from "./projects.js"
 export * from "./review.js"
 export * from "./runs.js"
@@ -610,6 +621,8 @@ export const ErrorCodeSchema = z.enum([
   "UNAUTHORIZED",
   "PERMISSION_DENIED",
   "LIMIT_EXCEEDED",
+  "MISSING_EXPORT_DEPENDENCY",
+  "INSUFFICIENT_EXPORT_CAPACITY",
   "IDEMPOTENCY_CONFLICT",
   "SERVICE_PROTOCOL_INCOMPATIBLE",
   "SERVICE_UNREACHABLE",
@@ -1262,6 +1275,13 @@ export interface ContractJsonSchemas {
     ResearchRunRecomputeStepComparison: Record<string, unknown>
     RunRecomputeInput: Record<string, unknown>
     RunRecomputeOutput: Record<string, unknown>
+    ProjectPackageManifest: Record<string, unknown>
+    ProjectExportInput: Record<string, unknown>
+    ProjectExportOutput: Record<string, unknown>
+    ProjectExportBundleRecord: Record<string, unknown>
+    ProjectInspectExportInput: Record<string, unknown>
+    ProjectInspectExportOutput: Record<string, unknown>
+    ProjectBundleVerifyReport: Record<string, unknown>
   }
 }
 
@@ -2933,6 +2953,29 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ProjectPackageManifest: z.toJSONSchema(
+        ProjectPackageManifestSchema,
+      ) as Record<string, unknown>,
+      ProjectExportInput: z.toJSONSchema(ProjectExportInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectExportOutput: z.toJSONSchema(ProjectExportOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectExportBundleRecord: z.toJSONSchema(
+        ProjectExportBundleRecordSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectExportInput: z.toJSONSchema(
+        ProjectInspectExportInputSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectExportOutput: z.toJSONSchema(
+        ProjectInspectExportOutputSchema,
+      ) as Record<string, unknown>,
+      ProjectBundleVerifyReport: z.toJSONSchema(
+        ProjectBundleVerifyReportSchema,
+      ) as Record<string, unknown>,
     },
   }
 }

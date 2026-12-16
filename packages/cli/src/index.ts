@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -74,7 +80,10 @@ import {
   StrokeOperationSchema,
   SurfaceDistanceApproximationModeSchema,
   type Vec3,
+  type ProjectBundleVerifyReport,
+  type StreamingSha256Hasher,
   sanitizePublicMessage,
+  verifyProjectBundleStream,
 } from "@medical-spatial/contracts"
 import {
   MedicalSpatialApiError,
@@ -299,6 +308,7 @@ export function exitCodeForErrorCode(code: string): number {
       return 3
     case "RESOURCE_NOT_FOUND":
     case "CORRUPT_ASSET":
+    case "MISSING_EXPORT_DEPENDENCY":
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "REVISION_CONFLICT":
@@ -311,6 +321,7 @@ export function exitCodeForErrorCode(code: string): number {
     case "SPATIAL_MISMATCH":
       return 6
     case "LIMIT_EXCEEDED":
+    case "INSUFFICIENT_EXPORT_CAPACITY":
     case "WORKER_FAILED":
     case "WORKER_UNAVAILABLE":
     case "WORKER_PROTOCOL_MISMATCH":
@@ -1119,6 +1130,7 @@ export async function runMedicalCli(
         unit: { type: "string" },
         "expected-sha256": { type: "string" },
         "out-dir": { type: "string" },
+        "max-output-bytes": { type: "string" },
         compression: { type: "string" },
         "nifti-version": { type: "string" },
         "omit-empty-frames": { type: "boolean" },
@@ -1177,6 +1189,75 @@ export async function runMedicalCli(
         io.stdout(USAGE_TEXT)
       }
       return 0
+    }
+
+    // Offline project bundle verifier (MS-54 / PROJ-02.a) — requires ZERO running Core server or token!
+    if (cmd === "project" && positionals[1] === "verify-bundle") {
+      const bundlePath = (positionals[2] ?? values.path)?.trim()
+      if (!bundlePath) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message:
+            'Missing <bundlePath> for "medical project verify-bundle <path>".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      if (!existsSync(bundlePath)) {
+        throw new MedicalSpatialApiError({
+          code: "RESOURCE_NOT_FOUND",
+          message: "Project bundle file does not exist.",
+          httpStatus: 404,
+          retryable: false,
+        })
+      }
+      const createNodeSha256 = (): StreamingSha256Hasher => {
+        const hash = createHash("sha256")
+        return {
+          update(chunk: Uint8Array): void {
+            hash.update(chunk)
+          },
+          digestHex(): string {
+            return hash.digest("hex")
+          },
+        }
+      }
+      const verified = await verifyProjectBundleStream(
+        createReadStream(bundlePath, { highWaterMark: 1024 * 1024 }),
+        { createSha256: createNodeSha256 },
+      )
+      const report: ProjectBundleVerifyReport = verified.report
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: report.ok,
+              operationId: "project.verifyBundle",
+              data: report,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Bundle verification: ${report.ok ? "OK" : "FAILED"} (${report.format}${report.formatVersion ? ` v${report.formatVersion}` : ""})\n` +
+            `Snapshot: ${report.exportSnapshotId ?? "(unknown)"} | Project: ${report.sourceProjectId ?? "(unknown)"}${report.projectName ? ` (${report.projectName})` : ""}\n` +
+            `Entry scene: ${report.entrySceneRef ? `${report.entrySceneRef.id}@${report.entrySceneRef.revision}` : "(none)"}\n` +
+            `Archive: ${report.archiveByteLength} bytes | sha256=${report.archiveSha256}\n` +
+            `Manifest digest: ${report.manifestDigestSha256 ?? "(invalid)"}\n` +
+            `Counts: tarEntries=${report.counts.tarEntries}, artifacts=${report.counts.artifacts}, revisions=${report.counts.revisions}, assets=${report.counts.assets} (${report.counts.totalAssetBytes} bytes), drafts=${report.counts.drafts}, reviews=${report.counts.sourceReviews}, comments=${report.counts.comments}, archivedRuns=${report.counts.archivedResearchRuns}\n`,
+        )
+        if (report.issues.length > 0) {
+          io.stdout(`Issues (${report.issues.length}):\n`)
+          for (const issue of report.issues) {
+            io.stdout(
+              `  - [${issue.severity.toUpperCase()} ${issue.code}] ${issue.message}\n`,
+            )
+          }
+        }
+      }
+      return report.ok ? 0 : 4
     }
 
     const baseUrl = requireUrl(values.url, env)
@@ -1417,9 +1498,113 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "export") {
+        const targetProjectId = requireProjectId(
+          positionals[2]?.trim() || projectId,
+        )
+        const maxOutputBytes =
+          values["max-output-bytes"] !== undefined
+            ? parseIntArg(values["max-output-bytes"], "max-output-bytes")
+            : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-proj-export-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const exported = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .export({
+            exportId: values["export-id"]?.trim() || undefined,
+            maxOutputBytes,
+            idempotencyKey,
+          })
+
+        let downloaded = false
+        const outPath = values.out?.trim()
+        if (outPath) {
+          const downloadedAsset = await client.assets.read(
+            exported.output.packageAsset.assetId,
+            { workspaceId: wsId, projectId: targetProjectId },
+          )
+          const actualSha = createHash("sha256")
+            .update(downloadedAsset.bytes)
+            .digest("hex")
+          if (actualSha !== exported.output.packageAsset.sha256) {
+            throw new MedicalSpatialApiError({
+              code: "CORRUPT_ASSET",
+              message:
+                "Downloaded project bundle SHA-256 did not match packageAsset digest.",
+              httpStatus: 422,
+              retryable: true,
+              operationId: "project.export",
+            })
+          }
+          mkdirSync(dirname(resolve(outPath)), { recursive: true })
+          writeFileSync(resolve(outPath), downloadedAsset.bytes)
+          downloaded = true
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.export",
+                jobId: exported.jobId,
+                replayed: exported.replayed,
+                downloaded,
+                data: exported.output,
+                receipt: exported.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Exported project ${exported.output.projectId} -> ${exported.output.exportId} (${exported.output.format})\n` +
+              `Snapshot: ${exported.output.exportSnapshotId} | Package: ${exported.output.packageFileName} (${exported.output.packageAsset.byteLength} bytes, sha256=${exported.output.packageAsset.sha256.slice(0, 12)}...)\n` +
+              `Manifest digest: ${exported.output.manifestDigestSha256}\n` +
+              `Boundary: artifacts=${exported.output.snapshotBoundary.artifactCount}, revisions=${exported.output.snapshotBoundary.revisionCount}, assets=${exported.output.snapshotBoundary.assetCount}, comments=${exported.output.snapshotBoundary.commentCount}, reviews=${exported.output.snapshotBoundary.reviewCount}, archivedRuns=${exported.output.snapshotBoundary.archivedRunCount}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-export") {
+        const targetExportId = (positionals[2] ?? values["export-id"] ?? values.export)?.trim()
+        if (!targetExportId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <exportId> for "medical project inspect-export <exportId>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const targetProjectId = requireProjectId(projectId)
+        const record = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .inspectProjectExport(targetExportId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "project.inspectExport", data: record },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Project export: ${record.exportId} (${record.format} v${record.formatVersion}) project=${record.projectId}\n` +
+              `Package asset: ${record.packageAsset.assetId} (${record.packageAsset.byteLength} bytes)\n` +
+              `Manifest digest: ${record.manifestDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", or "inspect".`,
+        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", "inspect", "export", "inspect-export", or "verify-bundle".`,
         httpStatus: 400,
         retryable: false,
       })

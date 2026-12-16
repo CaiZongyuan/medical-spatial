@@ -14,6 +14,7 @@ import {
   type CheckpointPolicyOptions,
   type CoreResourceBudget,
   CoreStoreError,
+  type ProjectExportFaultHooks,
   type StoreFaultHooks,
   type UploadQuotaConfig,
   acquireOrDiscoverWorkspaceLock,
@@ -49,6 +50,7 @@ export interface EnsureWorkspaceServiceOptions {
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -107,6 +109,7 @@ export interface StartMultiWorkspaceServiceOptions {
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -298,6 +301,7 @@ export async function ensureWorkspaceService(
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
+    getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
@@ -426,6 +430,7 @@ export async function startMultiWorkspaceService(
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
+    getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,

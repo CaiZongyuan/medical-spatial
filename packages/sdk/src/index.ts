@@ -125,6 +125,7 @@ import {
   type ImageSliceOutput,
   ImageSliceOutputSchema,
   type JobRecord,
+  type JobStatus,
   JobRecordSchema,
   type LocalBinaryPatchSpec,
   type NiftiImportMaskOutput,
@@ -150,11 +151,26 @@ import {
   type PatchEncoding,
   type ProjectCreateOutput,
   ProjectCreateOutputSchema,
+  type ProjectBundleVerifyReport,
+  type ProjectExportBundleRecord,
+  type ProjectExportOutput,
+  ProjectExportOutputSchema,
+  type ProjectInspectExportOutput,
+  ProjectInspectExportOutputSchema,
   type ProjectInspectOutput,
   ProjectInspectOutputSchema,
   type ProjectListOutput,
   ProjectListOutputSchema,
+  type ProjectPackageManifest,
+  PROJECT_PACKAGE_FILE_EXTENSION,
+  PROJECT_PACKAGE_FORMAT_ID,
+  PROJECT_PACKAGE_FORMAT_VERSION,
+  PROJECT_PACKAGE_MANIFEST_PATH,
+  PROJECT_PACKAGE_MEDIA_TYPE,
   type ProjectRecord,
+  scanPaxTarStream,
+  verifyProjectBundleManifest,
+  verifyProjectBundleStream,
   type RegularGrid,
   type RecomputeComparisonStatus,
   type ReplayMissingEvidenceReason,
@@ -457,6 +473,19 @@ export {
   type FormalSurfaceExportManifest,
   type ExportMeshOutput,
   type ExportInspectOutput,
+  type ProjectPackageManifest,
+  type ProjectExportOutput,
+  type ProjectExportBundleRecord,
+  type ProjectInspectExportOutput,
+  type ProjectBundleVerifyReport,
+  PROJECT_PACKAGE_FORMAT_ID,
+  PROJECT_PACKAGE_FORMAT_VERSION,
+  PROJECT_PACKAGE_MEDIA_TYPE,
+  PROJECT_PACKAGE_FILE_EXTENSION,
+  PROJECT_PACKAGE_MANIFEST_PATH,
+  scanPaxTarStream,
+  verifyProjectBundleManifest,
+  verifyProjectBundleStream,
   type SceneLayoutMode,
   type ScenePlane,
   type SceneCamera3D,
@@ -611,6 +640,33 @@ export interface ProjectInspectOptions {
   readonly limit?: number
   readonly cursor?: string
   readonly signal?: AbortSignal
+}
+
+export interface ProjectExportOptions {
+  readonly exportId?: string
+  readonly maxOutputBytes?: number
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ProjectExportResult {
+  readonly jobId: string
+  readonly status: JobStatus
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: ProjectExportOutput
+}
+
+export interface ProjectExportSubmission {
+  readonly jobId: string
+  readonly status: JobStatus
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: ExportWaitOptions,
+  ) => Promise<ProjectExportResult>
 }
 
 export interface ListArtifactsOptions {
@@ -7040,6 +7096,112 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "project.inspect")
     return ProjectInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async submitProjectExport(
+    options?: ProjectExportOptions,
+  ): Promise<ProjectExportSubmission> {
+    const idempotencyKey =
+      options?.idempotencyKey?.trim() ||
+      `sdk-proj-export-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const res = await this.executeOperation(
+      "project.export",
+      {
+        schemaVersion: 1,
+        ...(options?.exportId !== undefined ? { exportId: options.exportId } : {}),
+        ...(options?.maxOutputBytes !== undefined
+          ? { maxOutputBytes: options.maxOutputBytes }
+          : {}),
+      },
+      {
+        idempotencyKey,
+        signal: options?.signal,
+      },
+    )
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected async job response from project.export.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "project.export",
+      })
+    }
+    const jobId = res.jobId
+    const replayed = res.replayed ?? false
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: ExportWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `project.export job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus:
+              parsedErrCode.success &&
+              parsedErrCode.data === "INSUFFICIENT_EXPORT_CAPACITY"
+                ? 507
+                : 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "project.export",
+          })
+        }
+        const output = ProjectExportOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+        }
+      },
+    }
+  }
+
+  async export(
+    options?: ProjectExportOptions & ExportWaitOptions,
+  ): Promise<ProjectExportResult> {
+    const submission = await this.submitProjectExport(options)
+    return submission.waitForResult(options)
+  }
+
+  async inspectProjectExport(
+    exportId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ProjectInspectExportOutput> {
+    const res = await this.executeOperation(
+      "project.inspectExport",
+      { schemaVersion: 1, exportId },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "project.inspectExport")
+    return ProjectInspectExportOutputSchema.parse(syncRes.data)
   }
 
   executeOperation<TData = unknown>(
