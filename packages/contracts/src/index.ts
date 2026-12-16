@@ -635,6 +635,17 @@ import {
   ExecRunOutputSchema,
   ExecWriteIntentSchema,
 } from "./exec.js"
+import {
+  WorkspaceBackupInputSchema,
+  WorkspaceBackupManifestSchema,
+  WorkspaceBackupOutputSchema,
+  WorkspaceBackupRecordSchema,
+  WorkspaceBackupVerifyReportSchema,
+  WorkspaceInspectBackupInputSchema,
+  WorkspaceInspectBackupOutputSchema,
+  WorkspaceRestoreInputSchema,
+  WorkspaceRestoreOutputSchema,
+} from "./workspace-backup.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
@@ -668,6 +679,8 @@ export * from "./spatial-transform.js"
 export * from "./spatial.js"
 export * from "./store.js"
 export * from "./surface.js"
+export * from "./workspace-backup.js"
+export * from "./workspace-backup-verify.js"
 
 export const WORKER_PROTOCOL_VERSION = 1 as const
 
@@ -689,6 +702,8 @@ export const ErrorCodeSchema = z.enum([
   "MISSING_EXPORT_DEPENDENCY",
   "INSUFFICIENT_EXPORT_CAPACITY",
   "DUPLICATE_IMPORT_SOURCE",
+  "TARGET_WORKSPACE_NOT_EMPTY",
+  "SOURCE_WORKSPACE_NOT_QUIESCED",
   "IDEMPOTENCY_CONFLICT",
   "SERVICE_PROTOCOL_INCOMPATIBLE",
   "SERVICE_UNREACHABLE",
@@ -1396,6 +1411,15 @@ export interface ContractJsonSchemas {
     ExecGetAvailabilityOutput: Record<string, unknown>
     ExecCancelInput: Record<string, unknown>
     ExecCancelOutput: Record<string, unknown>
+    WorkspaceBackupManifest: Record<string, unknown>
+    WorkspaceBackupVerifyReport: Record<string, unknown>
+    WorkspaceBackupInput: Record<string, unknown>
+    WorkspaceBackupOutput: Record<string, unknown>
+    WorkspaceBackupRecord: Record<string, unknown>
+    WorkspaceInspectBackupInput: Record<string, unknown>
+    WorkspaceInspectBackupOutput: Record<string, unknown>
+    WorkspaceRestoreInput: Record<string, unknown>
+    WorkspaceRestoreOutput: Record<string, unknown>
     ObservationBundleBudget: Record<string, unknown>
     ObservationBundleItemInput: Record<string, unknown>
     ObservationBundleInput: Record<string, unknown>
@@ -3259,6 +3283,34 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      WorkspaceBackupManifest: z.toJSONSchema(
+        WorkspaceBackupManifestSchema,
+      ) as Record<string, unknown>,
+      WorkspaceBackupVerifyReport: z.toJSONSchema(
+        WorkspaceBackupVerifyReportSchema,
+      ) as Record<string, unknown>,
+      WorkspaceBackupInput: z.toJSONSchema(WorkspaceBackupInputSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkspaceBackupOutput: z.toJSONSchema(
+        WorkspaceBackupOutputSchema,
+      ) as Record<string, unknown>,
+      WorkspaceBackupRecord: z.toJSONSchema(
+        WorkspaceBackupRecordSchema,
+      ) as Record<string, unknown>,
+      WorkspaceInspectBackupInput: z.toJSONSchema(
+        WorkspaceInspectBackupInputSchema,
+      ) as Record<string, unknown>,
+      WorkspaceInspectBackupOutput: z.toJSONSchema(
+        WorkspaceInspectBackupOutputSchema,
+      ) as Record<string, unknown>,
+      WorkspaceRestoreInput: z.toJSONSchema(
+        WorkspaceRestoreInputSchema,
+      ) as Record<string, unknown>,
+      WorkspaceRestoreOutput: z.toJSONSchema(
+        WorkspaceRestoreOutputSchema,
+      ) as Record<string, unknown>,
       ObservationBundleBudget: z.toJSONSchema(
         ObservationBundleBudgetSchema,
       ) as Record<string, unknown>,

@@ -97,8 +97,10 @@ import {
   type ProjectImportDuplicateStrategy,
   ProjectImportDuplicateStrategySchema,
   type StreamingSha256Hasher,
+  type WorkspaceBackupVerifyReport,
   sanitizePublicMessage,
   verifyProjectBundleStream,
+  verifyWorkspaceBackupStream,
 } from "@medical-spatial/contracts"
 import {
   MedicalSpatialApiError,
@@ -118,6 +120,10 @@ const USAGE_TEXT = `Usage: medical <command> [options]
 Commands:
   health                                Check Core service, SQLite, and Python worker health
   workspace inspect                     Inspect workspace metadata, authorized projects, active jobs, and operations
+  workspace backup                      Create a point-in-time consistent .msbackup.tar workspace backup (admin only)
+  workspace inspect-backup <backupId>   Inspect a committed workspace backup manifest and downloadable AssetRefs
+  workspace verify-backup <backupPath>  Verify a .msbackup.tar backup 100% offline (zero server required)
+  workspace restore <backupPath>        Restore a verified .msbackup.tar backup into a strictly empty --target directory
   project create                        Create a project (workspace-scoped idempotent)
   project list                          List authorized projects in the workspace
   project use <projectId>               Select active project in caller-local CLI context file
@@ -463,6 +469,8 @@ export function exitCodeForErrorCode(code: string): number {
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "DUPLICATE_IMPORT_SOURCE":
+    case "TARGET_WORKSPACE_NOT_EMPTY":
+    case "SOURCE_WORKSPACE_NOT_QUIESCED":
     case "REVISION_CONFLICT":
     case "STALE_OBSERVATION":
     case "VERIFICATION_EVIDENCE_STALE":
@@ -1438,6 +1446,11 @@ export async function runMedicalCli(
         "duplicate-strategy": { type: "string" },
         "max-import-bytes": { type: "string" },
         "max-import-entries": { type: "string" },
+        "backup-id": { type: "string" },
+        "source-workspace-dir": { type: "string" },
+        "source-quiesced": { type: "string" },
+        "max-restore-bytes": { type: "string" },
+        "max-restore-entries": { type: "string" },
       },
     })
 
@@ -1465,6 +1478,74 @@ export async function runMedicalCli(
         io.stdout(helpText)
       }
       return 0
+    }
+
+    // Offline workspace backup verifier (MS-56 / BACKUP-01) — requires ZERO running Core server or token!
+    if (cmd === "workspace" && positionals[1] === "verify-backup") {
+      const backupPath = (positionals[2] ?? values.path)?.trim()
+      if (!backupPath) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message:
+            'Missing <backupPath> for "medical workspace verify-backup <path>".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      if (!existsSync(backupPath)) {
+        throw new MedicalSpatialApiError({
+          code: "RESOURCE_NOT_FOUND",
+          message: "Workspace backup file does not exist.",
+          httpStatus: 404,
+          retryable: false,
+        })
+      }
+      const createNodeSha256 = (): StreamingSha256Hasher => {
+        const hash = createHash("sha256")
+        return {
+          update(chunk: Uint8Array): void {
+            hash.update(chunk)
+          },
+          digestHex(): string {
+            return hash.digest("hex")
+          },
+        }
+      }
+      const verified = await verifyWorkspaceBackupStream(
+        createReadStream(backupPath, { highWaterMark: 1024 * 1024 }),
+        { createSha256: createNodeSha256 },
+      )
+      const report: WorkspaceBackupVerifyReport = verified.report
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: report.ok,
+              operationId: "workspace.verifyBackup",
+              data: report,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Workspace backup verification: ${report.ok ? "OK" : "FAILED"} (${report.format}${report.formatVersion ? ` v${report.formatVersion}` : ""})\n` +
+            `Backup: ${report.backupId ?? "(unknown)"} | Workspace: ${report.workspaceId ?? "(unknown)"} | SQLite schema: v${report.sqliteSchemaVersion ?? "?"}\n` +
+            `Archive: ${report.archiveByteLength} bytes | sha256=${report.archiveSha256}\n` +
+            `Manifest digest: ${report.manifestDigestSha256 ?? "(invalid)"}\n` +
+            `Verified assets: ${report.verifiedAssetCount} | TAR entries: ${report.tarEntryCount}\n`,
+        )
+        if (report.issues.length > 0) {
+          io.stdout(`Issues (${report.issues.length}):\n`)
+          for (const issue of report.issues) {
+            io.stdout(
+              `  - [${issue.severity.toUpperCase()} ${issue.code}] ${issue.message}\n`,
+            )
+          }
+        }
+      }
+      return report.ok ? 0 : 4
     }
 
     // Offline project bundle verifier (MS-54 / PROJ-02.a) — requires ZERO running Core server or token!
@@ -1577,38 +1658,232 @@ export async function runMedicalCli(
 
     if (cmd === "workspace") {
       const sub = positionals[1]
-      if (sub !== "inspect") {
-        throw new MedicalSpatialApiError({
-          code: "INVALID_ARGUMENT",
-          message: `Unknown workspace subcommand "${sub ?? ""}". Expected "inspect".`,
-          httpStatus: 400,
-          retryable: false,
+
+      if (sub === "inspect") {
+        const wsId = requireWorkspaceId(workspaceId)
+        const projectLimit =
+          values.limit !== undefined
+            ? parseIntArg(values.limit, "limit")
+            : undefined
+        const info = await client.workspaceInspect({
+          workspaceId: wsId,
+          projectLimit,
+          projectCursor: values.cursor?.trim() || undefined,
         })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "workspace.inspect", data: info },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Workspace: ${info.workspaceId} (protocol=v${info.protocolVersion}, schema=v${info.schemaVersion})\n` +
+              `Authorized projects (${info.totalProjectCount}): ${info.projects.map((p) => `${p.projectId} (${p.name})`).join(", ") || "(none)"}\n` +
+              `Active jobs: ${info.activeJobs.length} | Available ops: ${info.availableOperationIds.join(", ")}\n`,
+          )
+        }
+        return 0
       }
-      const wsId = requireWorkspaceId(workspaceId)
-      const projectLimit =
-        values.limit !== undefined ? parseIntArg(values.limit, "limit") : undefined
-      const info = await client.workspaceInspect({
-        workspaceId: wsId,
-        projectLimit,
-        projectCursor: values.cursor?.trim() || undefined,
+
+      if (sub === "backup") {
+        const wsId = requireWorkspaceId(workspaceId)
+        const maxOutputBytes =
+          values["max-output-bytes"] !== undefined
+            ? parseIntArg(values["max-output-bytes"], "max-output-bytes")
+            : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-ws-backup-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const backed = await client.workspaces.open(wsId).backup({
+          backupId: values["backup-id"]?.trim() || undefined,
+          maxOutputBytes,
+          idempotencyKey,
+        })
+
+        let downloaded = false
+        const outPath = values.out?.trim()
+        if (outPath) {
+          const downloadedAsset = await client.assets.read(
+            backed.data.packageAsset.assetId,
+            { workspaceId: wsId },
+          )
+          const actualSha = createHash("sha256")
+            .update(downloadedAsset.bytes)
+            .digest("hex")
+          if (actualSha !== backed.data.packageAsset.sha256) {
+            throw new MedicalSpatialApiError({
+              code: "CORRUPT_ASSET",
+              message:
+                "Downloaded workspace backup SHA-256 did not match packageAsset digest.",
+              httpStatus: 422,
+              retryable: true,
+              operationId: "workspace.backup",
+            })
+          }
+          mkdirSync(dirname(resolve(outPath)), { recursive: true })
+          writeFileSync(resolve(outPath), downloadedAsset.bytes)
+          downloaded = true
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "workspace.backup",
+                replayed: backed.replayed,
+                downloaded,
+                data: backed.data,
+                receipt: backed.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Backed up workspace ${backed.data.workspaceId} -> ${backed.data.backupId} (${backed.data.format} SQLite v${backed.data.sqliteSchemaVersion})${backed.replayed ? " [replayed]" : ""}\n` +
+              `Package: ${backed.data.packageFileName} (${backed.data.packageAsset.byteLength} bytes, sha256=${backed.data.packageAsset.sha256.slice(0, 12)}...)\n` +
+              `Manifest digest: ${backed.data.manifestDigestSha256}\n` +
+              `Inventory: projects=${backed.data.inventorySummary.projects}, artifacts=${backed.data.inventorySummary.artifacts}, revisions=${backed.data.inventorySummary.revisions}, approvedHeads=${backed.data.inventorySummary.approvedHeads}, assets=${backed.data.inventorySummary.assets}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-backup") {
+        const wsId = requireWorkspaceId(workspaceId)
+        const targetBackupId = (positionals[2] ?? values["backup-id"])?.trim()
+        if (!targetBackupId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <backupId> for "medical workspace inspect-backup <backupId>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const record = await client.workspaces
+          .open(wsId)
+          .inspectBackup(targetBackupId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "workspace.inspectBackup", data: record },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Workspace backup: ${record.backupId} (${record.format} v${record.formatVersion}) workspace=${record.workspaceId} SQLite=v${record.sqliteSchemaVersion}\n` +
+              `Package asset: ${record.packageAsset.assetId} (${record.packageAsset.byteLength} bytes)\n` +
+              `Manifest digest: ${record.manifestDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "restore") {
+        const backupPath = (positionals[2] ?? values.path)?.trim()
+        if (!backupPath) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <backupPath> for "medical workspace restore <backupPath> --target <emptyDir>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        if (!existsSync(backupPath)) {
+          throw new MedicalSpatialApiError({
+            code: "RESOURCE_NOT_FOUND",
+            message: "Workspace backup file does not exist.",
+            httpStatus: 404,
+            retryable: false,
+          })
+        }
+        const targetDir = values.target?.trim()
+        if (!targetDir) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--target <emptyDir>" is required for "medical workspace restore".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        let sourceQuiesced: boolean | undefined
+        if (values["source-quiesced"]?.trim()) {
+          const raw = values["source-quiesced"].trim()
+          if (raw === "true") sourceQuiesced = true
+          else if (raw === "false") sourceQuiesced = false
+          else {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--source-quiesced" must be "true" or "false".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        }
+        const maxRestoreBytes =
+          values["max-restore-bytes"] !== undefined
+            ? parseIntArg(values["max-restore-bytes"], "max-restore-bytes")
+            : undefined
+        const maxRestoreEntries =
+          values["max-restore-entries"] !== undefined
+            ? parseIntArg(values["max-restore-entries"], "max-restore-entries")
+            : undefined
+
+        const explicitRestoreWorkspaceId =
+          values.workspace?.trim() || env.MS_WORKSPACE_ID?.trim() || undefined
+        const backupBytes = new Uint8Array(readFileSync(backupPath))
+        const restored = await client.restoreWorkspace({
+          ...(explicitRestoreWorkspaceId
+            ? { workspaceId: explicitRestoreWorkspaceId }
+            : {}),
+          backupBytes,
+          targetWorkspaceDir: resolve(targetDir),
+          ...(values["source-workspace-dir"]?.trim()
+            ? { sourceWorkspaceDir: resolve(values["source-workspace-dir"].trim()) }
+            : {}),
+          ...(sourceQuiesced !== undefined ? { sourceQuiesced } : {}),
+          ...(maxRestoreBytes !== undefined ? { maxRestoreBytes } : {}),
+          ...(maxRestoreEntries !== undefined ? { maxRestoreEntries } : {}),
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "workspace.restore",
+                data: restored,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Restored workspace ${restored.workspaceId} from backup ${restored.backupId} (SQLite v${restored.sqliteSchemaVersion}, verifyOk=${restored.verifyOk})\n` +
+              `Inventory: projects=${restored.postRestoreInventory.projects}, artifacts=${restored.postRestoreInventory.artifacts}, revisions=${restored.postRestoreInventory.revisions}, approvedHeads=${restored.postRestoreInventory.approvedHeads}, assets=${restored.restoredAssetCount}\n` +
+              `Reconciled jobs: ${restored.reconciledJobIds.length} | Active host leases inherited: ${restored.activeHostLeasesInherited} (reauthRequired=${restored.reauthRequired})\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown workspace subcommand "${sub ?? ""}". Expected "inspect", "backup", "inspect-backup", "verify-backup", or "restore".`,
+        httpStatus: 400,
+        retryable: false,
       })
-      if (jsonMode) {
-        io.stdout(
-          `${JSON.stringify(
-            { ok: true, operationId: "workspace.inspect", data: info },
-            null,
-            2,
-          )}\n`,
-        )
-      } else {
-        io.stdout(
-          `Workspace: ${info.workspaceId} (protocol=v${info.protocolVersion}, schema=v${info.schemaVersion})\n` +
-            `Authorized projects (${info.totalProjectCount}): ${info.projects.map((p) => `${p.projectId} (${p.name})`).join(", ") || "(none)"}\n` +
-            `Active jobs: ${info.activeJobs.length} | Available ops: ${info.availableOperationIds.join(", ")}\n`,
-        )
-      }
-      return 0
     }
 
     if (cmd === "project") {

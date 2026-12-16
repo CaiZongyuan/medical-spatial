@@ -108,6 +108,11 @@ import {
   type ProjectImportFaultHooks,
   registerBuiltinProjectImportOperations,
 } from "./project-import.js"
+import {
+  type WorkspaceBackupFaultHooks,
+  type WorkspaceRestoreFaultHooks,
+  registerBuiltinWorkspaceBackupOperations,
+} from "./workspace-backup.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -2615,12 +2620,19 @@ export function registerDefaultCoreOperations(
   options?: {
     workerAdapter?: CoreOperationsWorkerAdapter
     allowedImportRoots?: readonly string[]
+    allowedRestoreRoots?: readonly string[]
     now?: () => string
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
     getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
     getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
     getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
+    getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
+    getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
+    getActiveWorkspaceScope?: () => {
+      readonly workspaceIds: ReadonlySet<string>
+      readonly canonicalDirs: ReadonlySet<string>
+    }
     checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
@@ -2844,6 +2856,14 @@ export function registerDefaultCoreOperations(
   registerBuiltinProjectImportOperations(registry, {
     allowedImportRoots: options?.allowedImportRoots,
     getFaultHooks: options?.getProjectImportFaultHooks,
+    now: options?.now,
+  })
+  registerBuiltinWorkspaceBackupOperations(registry, {
+    allowedImportRoots: options?.allowedImportRoots,
+    allowedRestoreRoots: options?.allowedRestoreRoots,
+    getBackupFaultHooks: options?.getWorkspaceBackupFaultHooks,
+    getRestoreFaultHooks: options?.getWorkspaceRestoreFaultHooks,
+    getActiveWorkspaceScope: options?.getActiveWorkspaceScope,
     now: options?.now,
   })
   return registry
