@@ -38,16 +38,28 @@ import {
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
   type ClientPatchInput,
+  type CommentCancelDeliveryOutput,
+  CommentCancelDeliveryOutputSchema,
+  type CommentClaimDeliveryOutput,
+  CommentClaimDeliveryOutputSchema,
   type CommentCreateOutput,
   CommentCreateOutputSchema,
+  type CommentDeliveryStatus,
   type CommentDispatchIntent,
   type CommentEditRoiInput,
+  type CommentEvidenceRef,
+  type CommentInspectDeliveryOutput,
+  CommentInspectDeliveryOutputSchema,
   type CommentInspectOutput,
   CommentInspectOutputSchema,
   type CommentIntent,
+  type CommentListDeliveriesOutput,
+  CommentListDeliveriesOutputSchema,
   type CommentListOutput,
   CommentListOutputSchema,
   type CommentObservationRef,
+  type CommentReassignDeliveryOutput,
+  CommentReassignDeliveryOutputSchema,
   type CommentRelocateOutput,
   CommentRelocateOutputSchema,
   type CommentReplyOutput,
@@ -1084,7 +1096,7 @@ export interface CommentSendOptions {
   readonly intent: CommentDispatchIntent
   readonly grantId?: string
   readonly deliveryId?: string
-  readonly targetSessionId?: string
+  readonly targetSessionId?: string | null
   readonly allowedSegments?: readonly string[]
   readonly roi?: CommentEditRoiInput
   readonly editBase?: ArtifactRef
@@ -1124,11 +1136,16 @@ export interface CommentReplyOptions {
   readonly commentId: string
   readonly replyId?: string
   readonly commentGrantId?: string
+  readonly deliveryId?: string
+  readonly sessionId?: string
   readonly message: string
   readonly observationIds?: readonly string[]
+  readonly evidenceRefs?: readonly CommentEvidenceRef[]
   readonly candidate?: ArtifactRef
   readonly reviewId?: string
+  readonly linkedReviewId?: string
   readonly noChangeNeeded?: boolean
+  readonly noChangeConclusion?: boolean
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
 }
@@ -1147,6 +1164,61 @@ export interface CommentResolveOptions {
 }
 
 export interface CommentResolveResult extends CommentResolveOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommentClaimDeliveryOptions {
+  readonly deliveryId: string
+  readonly sessionId: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentClaimDeliveryResult extends CommentClaimDeliveryOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommentReassignDeliveryOptions {
+  readonly deliveryId: string
+  readonly targetSessionId: string | null
+  readonly expectedTargetSessionId?: string | null
+  readonly reason?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentReassignDeliveryResult
+  extends CommentReassignDeliveryOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommentInspectDeliveryOptions {
+  readonly includeComment?: boolean
+  readonly includeReplies?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface CommentListDeliveriesOptions {
+  readonly commentId?: string
+  readonly deliveryStatus?: CommentDeliveryStatus
+  readonly targetSessionId?: string
+  readonly claimedBySessionId?: string
+  readonly unassignedOnly?: boolean
+  readonly intent?: CommentDispatchIntent
+  readonly signal?: AbortSignal
+}
+
+export interface CommentCancelDeliveryOptions {
+  readonly deliveryId: string
+  readonly reason?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentCancelDeliveryResult extends CommentCancelDeliveryOutput {
   readonly receipt: OperationReceipt
   readonly replayed: boolean
 }
@@ -2286,6 +2358,22 @@ export class ProjectClient {
     relocate: (options: CommentRelocateOptions) => Promise<CommentRelocateOutput>
     reply: (options: CommentReplyOptions) => Promise<CommentReplyResult>
     resolve: (options: CommentResolveOptions) => Promise<CommentResolveResult>
+    claimDelivery: (
+      options: CommentClaimDeliveryOptions,
+    ) => Promise<CommentClaimDeliveryResult>
+    reassignDelivery: (
+      options: CommentReassignDeliveryOptions,
+    ) => Promise<CommentReassignDeliveryResult>
+    inspectDelivery: (
+      deliveryId: string,
+      options?: CommentInspectDeliveryOptions,
+    ) => Promise<CommentInspectDeliveryOutput>
+    listDeliveries: (
+      options?: CommentListDeliveriesOptions,
+    ) => Promise<CommentListDeliveriesOutput>
+    cancelDelivery: (
+      options: CommentCancelDeliveryOptions,
+    ) => Promise<CommentCancelDeliveryResult>
   }
 
   readonly history: {
@@ -2546,6 +2634,18 @@ export class ProjectClient {
         this.relocateComment(options),
       reply: (options: CommentReplyOptions) => this.replyToComment(options),
       resolve: (options: CommentResolveOptions) => this.resolveComment(options),
+      claimDelivery: (options: CommentClaimDeliveryOptions) =>
+        this.claimCommentDelivery(options),
+      reassignDelivery: (options: CommentReassignDeliveryOptions) =>
+        this.reassignCommentDelivery(options),
+      inspectDelivery: (
+        deliveryId: string,
+        options?: CommentInspectDeliveryOptions,
+      ) => this.inspectCommentDelivery(deliveryId, options),
+      listDeliveries: (options?: CommentListDeliveriesOptions) =>
+        this.listCommentDeliveries(options),
+      cancelDelivery: (options: CommentCancelDeliveryOptions) =>
+        this.cancelCommentDelivery(options),
     })
 
     this.history = Object.freeze({
@@ -4392,9 +4492,18 @@ export class ProjectClient {
         ...(options.commentGrantId !== undefined
           ? { commentGrantId: options.commentGrantId }
           : {}),
+        ...(options.deliveryId !== undefined
+          ? { deliveryId: options.deliveryId }
+          : {}),
+        ...(options.sessionId !== undefined
+          ? { sessionId: options.sessionId }
+          : {}),
         message: options.message,
         ...(options.observationIds !== undefined
           ? { observationIds: [...options.observationIds] }
+          : {}),
+        ...(options.evidenceRefs !== undefined
+          ? { evidenceRefs: [...options.evidenceRefs] }
           : {}),
         ...(options.candidate !== undefined
           ? { candidate: options.candidate }
@@ -4402,8 +4511,14 @@ export class ProjectClient {
         ...(options.reviewId !== undefined
           ? { reviewId: options.reviewId }
           : {}),
+        ...(options.linkedReviewId !== undefined
+          ? { linkedReviewId: options.linkedReviewId }
+          : {}),
         ...(options.noChangeNeeded !== undefined
           ? { noChangeNeeded: options.noChangeNeeded }
+          : {}),
+        ...(options.noChangeConclusion !== undefined
+          ? { noChangeConclusion: options.noChangeConclusion }
           : {}),
       },
       {
@@ -4455,6 +4570,156 @@ export class ProjectClient {
         httpStatus: 200,
         retryable: false,
         operationId: "comment.resolve",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async claimCommentDelivery(
+    options: CommentClaimDeliveryOptions,
+  ): Promise<CommentClaimDeliveryResult> {
+    const res = await this.executeOperation<CommentClaimDeliveryOutput>(
+      "comment.claimDelivery",
+      {
+        deliveryId: options.deliveryId,
+        sessionId: options.sessionId,
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.claimDelivery")
+    const data = CommentClaimDeliveryOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.claimDelivery response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.claimDelivery",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async reassignCommentDelivery(
+    options: CommentReassignDeliveryOptions,
+  ): Promise<CommentReassignDeliveryResult> {
+    const res = await this.executeOperation<CommentReassignDeliveryOutput>(
+      "comment.reassignDelivery",
+      {
+        deliveryId: options.deliveryId,
+        targetSessionId: options.targetSessionId,
+        ...(options.expectedTargetSessionId !== undefined
+          ? { expectedTargetSessionId: options.expectedTargetSessionId }
+          : {}),
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.reassignDelivery")
+    const data = CommentReassignDeliveryOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.reassignDelivery response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.reassignDelivery",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectCommentDelivery(
+    deliveryId: string,
+    options?: CommentInspectDeliveryOptions,
+  ): Promise<CommentInspectDeliveryOutput> {
+    const res = await this.executeOperation<CommentInspectDeliveryOutput>(
+      "comment.inspectDelivery",
+      {
+        deliveryId,
+        ...(options?.includeComment !== undefined
+          ? { includeComment: options.includeComment }
+          : {}),
+        ...(options?.includeReplies !== undefined
+          ? { includeReplies: options.includeReplies }
+          : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.inspectDelivery")
+    return CommentInspectDeliveryOutputSchema.parse(syncRes.data)
+  }
+
+  async listCommentDeliveries(
+    options?: CommentListDeliveriesOptions,
+  ): Promise<CommentListDeliveriesOutput> {
+    const res = await this.executeOperation<CommentListDeliveriesOutput>(
+      "comment.listDeliveries",
+      {
+        ...(options?.commentId !== undefined
+          ? { commentId: options.commentId }
+          : {}),
+        ...(options?.deliveryStatus !== undefined
+          ? { deliveryStatus: options.deliveryStatus }
+          : {}),
+        ...(options?.targetSessionId !== undefined
+          ? { targetSessionId: options.targetSessionId }
+          : {}),
+        ...(options?.claimedBySessionId !== undefined
+          ? { claimedBySessionId: options.claimedBySessionId }
+          : {}),
+        ...(options?.unassignedOnly !== undefined
+          ? { unassignedOnly: options.unassignedOnly }
+          : {}),
+        ...(options?.intent !== undefined ? { intent: options.intent } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.listDeliveries")
+    return CommentListDeliveriesOutputSchema.parse(syncRes.data)
+  }
+
+  async cancelCommentDelivery(
+    options: CommentCancelDeliveryOptions,
+  ): Promise<CommentCancelDeliveryResult> {
+    const res = await this.executeOperation<CommentCancelDeliveryOutput>(
+      "comment.cancelDelivery",
+      {
+        deliveryId: options.deliveryId,
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.cancelDelivery")
+    const data = CommentCancelDeliveryOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.cancelDelivery response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.cancelDelivery",
       })
     }
     return {

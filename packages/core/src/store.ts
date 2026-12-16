@@ -34,9 +34,17 @@ import {
   ArtifactRevisionDetailDataSchema,
   type AssetRef,
   AssetRefSchema,
+  type CommentDeliveryProgress,
+  CommentDeliveryProgressSchema,
+  type CommentDeliveryReassignOutcome,
+  type CommentDeliveryRecord,
+  CommentDeliveryRecordSchema,
+  type CommentDeliveryStatus,
   CommentDeliveryStatusSchema,
   type CommentDispatchIntent,
   CommentDispatchIntentSchema,
+  type CommentEvidenceRef,
+  CommentEvidenceRefSchema,
   type CommentGrantRecord,
   CommentGrantRecordSchema,
   CommentGrantStatusSchema,
@@ -827,6 +835,21 @@ interface RawCommentGrantRow {
   status: string
   delivery_status: string
   target_session_id: string | null
+  claimed_by_session_id?: string | null
+  claimed_by_actor_id?: string | null
+  claimed_at?: string | null
+  claim_operation_id?: string | null
+  replied_at?: string | null
+  reply_id?: string | null
+  linked_review_id?: string | null
+  linked_evidence_refs_json?: string | null
+  reassigned_count?: number | null
+  reassigned_at?: string | null
+  reassigned_by?: string | null
+  previous_session_ids_json?: string | null
+  cancelled_at?: string | null
+  cancelled_by?: string | null
+  cancel_reason?: string | null
   granted_by: string
   target_artifact_id: string | null
   target_revision: number | null
@@ -849,11 +872,14 @@ interface RawCommentReplyRow {
   reply_id: string
   comment_id: string
   grant_id: string | null
+  delivery_id?: string | null
+  session_id?: string | null
   workspace_id: string
   project_id: string
   author_id: string
   message: string
   observation_ids_json: string
+  evidence_refs_json?: string | null
   candidate_artifact_id: string | null
   candidate_revision: number | null
   review_id: string | null
@@ -913,6 +939,7 @@ export interface CreateCommentGrantStoreInput {
   readonly buildOutput: (
     comment: SpatialCommentRecord,
     grant: CommentGrantRecord,
+    delivery: CommentDeliveryRecord,
     sideEffects: CommentSideEffectSummary,
   ) => Record<string, unknown>
 }
@@ -920,6 +947,7 @@ export interface CreateCommentGrantStoreInput {
 export interface CreateCommentGrantStoreResult {
   readonly comment: SpatialCommentRecord
   readonly grant: CommentGrantRecord
+  readonly delivery: CommentDeliveryRecord
   readonly output: Record<string, unknown>
   readonly receipt: OperationReceipt
   readonly replayed: boolean
@@ -930,8 +958,11 @@ export interface CreateCommentReplyStoreInput {
   readonly commentId: string
   readonly replyId?: string
   readonly grantId: string | null
+  readonly deliveryId: string | null
+  readonly sessionId: string | null
   readonly message: string
   readonly observationIds: readonly string[]
+  readonly evidenceRefs: readonly CommentEvidenceRef[]
   readonly candidate: ArtifactRef | null
   readonly reviewId: string | null
   readonly noChangeNeeded: boolean
@@ -941,12 +972,102 @@ export interface CreateCommentReplyStoreInput {
   readonly operationVersion?: string
   readonly buildOutput: (
     reply: CommentReplyRecord,
+    delivery: CommentDeliveryRecord | null,
     sideEffects: CommentSideEffectSummary,
   ) => Record<string, unknown>
 }
 
 export interface CreateCommentReplyStoreResult {
   readonly reply: CommentReplyRecord
+  readonly delivery: CommentDeliveryRecord | null
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ClaimCommentDeliveryStoreInput {
+  readonly projectId: string
+  readonly deliveryId: string
+  readonly sessionId: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (params: {
+    readonly delivery: CommentDeliveryRecord
+    readonly grant: CommentGrantRecord
+    readonly comment: SpatialCommentRecord
+    readonly alreadyClaimedBySelf: boolean
+    readonly claimReceiptOperationId: string
+  }) => Record<string, unknown>
+}
+
+export interface ClaimCommentDeliveryStoreResult {
+  readonly delivery: CommentDeliveryRecord
+  readonly grant: CommentGrantRecord
+  readonly comment: SpatialCommentRecord
+  readonly alreadyClaimedBySelf: boolean
+  readonly claimReceiptOperationId: string
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReassignCommentDeliveryStoreInput {
+  readonly projectId: string
+  readonly deliveryId: string
+  readonly targetSessionId: string | null
+  readonly expectedTargetSessionId?: string | null
+  readonly reason?: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (params: {
+    readonly reassigned: boolean
+    readonly outcome: CommentDeliveryReassignOutcome
+    readonly previousTargetSessionId: string | null
+    readonly delivery: CommentDeliveryRecord
+    readonly existingProgress: CommentDeliveryProgress | null
+    readonly grant: CommentGrantRecord
+    readonly comment: SpatialCommentRecord
+  }) => Record<string, unknown>
+}
+
+export interface ReassignCommentDeliveryStoreResult {
+  readonly reassigned: boolean
+  readonly outcome: CommentDeliveryReassignOutcome
+  readonly previousTargetSessionId: string | null
+  readonly delivery: CommentDeliveryRecord
+  readonly existingProgress: CommentDeliveryProgress | null
+  readonly grant: CommentGrantRecord
+  readonly comment: SpatialCommentRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CancelCommentDeliveryStoreInput {
+  readonly projectId: string
+  readonly deliveryId: string
+  readonly reason?: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (params: {
+    readonly previousDeliveryStatus: CommentDeliveryStatus
+    readonly delivery: CommentDeliveryRecord
+    readonly grant: CommentGrantRecord
+    readonly comment: SpatialCommentRecord
+  }) => Record<string, unknown>
+}
+
+export interface CancelCommentDeliveryStoreResult {
+  readonly previousDeliveryStatus: CommentDeliveryStatus
+  readonly delivery: CommentDeliveryRecord
+  readonly grant: CommentGrantRecord
+  readonly comment: SpatialCommentRecord
   readonly output: Record<string, unknown>
   readonly receipt: OperationReceipt
   readonly replayed: boolean
@@ -12094,6 +12215,69 @@ export class WorkspaceStore {
     }
   }
 
+  private assertSchemaV6(feature: string): void {
+    if (this.schemaUserVersion < 6) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        `${feature} requires workspace schema version >= 6.`,
+        { details: { schemaUserVersion: this.schemaUserVersion, requiredVersion: 6 } },
+      )
+    }
+  }
+
+  getOperationReceiptById(operationId: string): OperationReceipt | null {
+    this.assertOpen()
+    const safeOpId = assertSafeSegment(operationId, "operationId")
+    const cols =
+      this.schemaUserVersion >= 4
+        ? `operation_id, workspace_id, scope_key, project_id, actor_id, operation_name, operation_version,
+           idempotency_key, input_hash, status, artifact_id, artifact_revision,
+           result_json, error_json, created_at, completed_at`
+        : `operation_id, workspace_id, project_id, actor_id, operation_name, operation_version,
+           idempotency_key, input_hash, status, artifact_id, artifact_revision,
+           result_json, error_json, created_at, completed_at`
+    const row = this.db
+      .prepare(
+        `SELECT ${cols} FROM operations WHERE operation_id = ? AND workspace_id = ?`,
+      )
+      .get(safeOpId, this.workspaceId) as RawOperationRow | undefined
+    return row ? this.rowToOperationReceipt(row, false) : null
+  }
+
+  private getCommentGrantSelectColumns(): string {
+    return this.schemaUserVersion >= 6
+      ? `grant_id, delivery_id, comment_id, workspace_id, project_id,
+         intent, status, delivery_status, target_session_id,
+         claimed_by_session_id, claimed_by_actor_id, claimed_at, claim_operation_id,
+         replied_at, reply_id, linked_review_id, linked_evidence_refs_json,
+         reassigned_count, reassigned_at, reassigned_by, previous_session_ids_json,
+         cancelled_at, cancelled_by, cancel_reason,
+         granted_by, target_artifact_id, target_revision,
+         base_approved_artifact_id, base_approved_revision,
+         allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
+         allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
+         note, created_at, updated_at`
+      : `grant_id, delivery_id, comment_id, workspace_id, project_id,
+         intent, status, delivery_status, target_session_id, granted_by,
+         target_artifact_id, target_revision,
+         base_approved_artifact_id, base_approved_revision,
+         allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
+         allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
+         note, created_at, updated_at`
+  }
+
+  private getCommentReplySelectColumns(): string {
+    return this.schemaUserVersion >= 6
+      ? `reply_id, comment_id, grant_id, delivery_id, session_id, workspace_id, project_id,
+         author_id, message, observation_ids_json, evidence_refs_json,
+         candidate_artifact_id, candidate_revision, review_id,
+         no_change_needed, created_at`
+      : `reply_id, comment_id, grant_id, workspace_id, project_id,
+         author_id, message, observation_ids_json,
+         candidate_artifact_id, candidate_revision, review_id,
+         no_change_needed, created_at`
+  }
+
   private insertOperationReceiptRow(params: {
     readonly operationId: string
     readonly scopeKey: string
@@ -12189,6 +12373,14 @@ export class WorkspaceStore {
       ? CommentRoiPolygonConstraintSchema.parse(JSON.parse(row.roi_polygon_json))
       : null
     const allowedOperations = JSON.parse(row.allowed_operations_json) as string[]
+    const linkedEvidenceRefs = row.linked_evidence_refs_json
+      ? (JSON.parse(row.linked_evidence_refs_json) as unknown[]).map((ref) =>
+          CommentEvidenceRefSchema.parse(ref),
+        )
+      : []
+    const previousSessionIds = row.previous_session_ids_json
+      ? (JSON.parse(row.previous_session_ids_json) as string[])
+      : []
     return CommentGrantRecordSchema.parse({
       schemaVersion: SCHEMA_VERSION,
       grantId: row.grant_id,
@@ -12200,6 +12392,21 @@ export class WorkspaceStore {
       status: CommentGrantStatusSchema.parse(row.status),
       deliveryStatus: CommentDeliveryStatusSchema.parse(row.delivery_status),
       targetSessionId: row.target_session_id,
+      claimedBySessionId: row.claimed_by_session_id ?? null,
+      claimedByActorId: row.claimed_by_actor_id ?? null,
+      claimedAt: row.claimed_at ?? null,
+      claimOperationId: row.claim_operation_id ?? null,
+      repliedAt: row.replied_at ?? null,
+      replyId: row.reply_id ?? null,
+      linkedReviewId: row.linked_review_id ?? null,
+      linkedEvidenceRefs,
+      reassignedCount: row.reassigned_count ?? 0,
+      reassignedAt: row.reassigned_at ?? null,
+      reassignedBy: row.reassigned_by ?? null,
+      previousSessionIds,
+      cancelledAt: row.cancelled_at ?? null,
+      cancelledBy: row.cancelled_by ?? null,
+      cancelReason: row.cancel_reason ?? null,
       grantedBy: row.granted_by,
       target:
         row.target_artifact_id !== null && row.target_revision !== null
@@ -12228,18 +12435,80 @@ export class WorkspaceStore {
     })
   }
 
+  private hydrateCommentDeliveryFromGrant(
+    grant: CommentGrantRecord,
+  ): CommentDeliveryRecord {
+    let linkedCandidate: ArtifactRef | null = null
+    let noChangeConclusion = false
+    if (grant.replyId) {
+      const replyRow = this.selectCommentReplyRow(grant.replyId)
+      if (replyRow) {
+        if (
+          replyRow.candidate_artifact_id !== null &&
+          replyRow.candidate_revision !== null
+        ) {
+          linkedCandidate = {
+            id: replyRow.candidate_artifact_id,
+            revision: replyRow.candidate_revision,
+          }
+        }
+        noChangeConclusion = replyRow.no_change_needed === 1
+      }
+    }
+    return CommentDeliveryRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      deliveryId: grant.deliveryId,
+      grantId: grant.grantId,
+      commentId: grant.commentId,
+      workspaceId: grant.workspaceId,
+      projectId: grant.projectId,
+      intent: grant.intent,
+      grantStatus: grant.status,
+      deliveryStatus: grant.deliveryStatus,
+      targetSessionId: grant.targetSessionId,
+      claimedBySessionId: grant.claimedBySessionId,
+      claimedByActorId: grant.claimedByActorId,
+      claimedAt: grant.claimedAt,
+      claimOperationId: grant.claimOperationId,
+      repliedAt: grant.repliedAt,
+      replyId: grant.replyId,
+      linkedCandidate,
+      linkedReviewId: grant.linkedReviewId,
+      linkedEvidenceRefs: grant.linkedEvidenceRefs,
+      noChangeConclusion,
+      reassignedCount: grant.reassignedCount,
+      reassignedAt: grant.reassignedAt,
+      reassignedBy: grant.reassignedBy,
+      previousSessionIds: grant.previousSessionIds,
+      cancelledAt: grant.cancelledAt,
+      cancelledBy: grant.cancelledBy,
+      cancelReason: grant.cancelReason,
+      dispatchedBy: grant.grantedBy,
+      createdAt: grant.createdAt,
+      updatedAt: grant.updatedAt,
+    })
+  }
+
   private hydrateCommentReplyRow(row: RawCommentReplyRow): CommentReplyRecord {
     const observationIds = JSON.parse(row.observation_ids_json) as string[]
+    const evidenceRefs = row.evidence_refs_json
+      ? (JSON.parse(row.evidence_refs_json) as unknown[]).map((ref) =>
+          CommentEvidenceRefSchema.parse(ref),
+        )
+      : []
     return CommentReplyRecordSchema.parse({
       schemaVersion: SCHEMA_VERSION,
       replyId: row.reply_id,
       commentId: row.comment_id,
       grantId: row.grant_id,
+      deliveryId: row.delivery_id ?? null,
+      sessionId: row.session_id ?? null,
       workspaceId: row.workspace_id,
       projectId: row.project_id,
       authorId: row.author_id,
       message: row.message,
       observationIds,
+      evidenceRefs,
       candidate:
         row.candidate_artifact_id !== null && row.candidate_revision !== null
           ? { id: row.candidate_artifact_id, revision: row.candidate_revision }
@@ -12268,17 +12537,33 @@ export class WorkspaceStore {
   private selectCommentGrantRow(grantId: string): RawCommentGrantRow | undefined {
     return this.db
       .prepare(
-        `SELECT grant_id, delivery_id, comment_id, workspace_id, project_id,
-                intent, status, delivery_status, target_session_id, granted_by,
-                target_artifact_id, target_revision,
-                base_approved_artifact_id, base_approved_revision,
-                allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
-                allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
-                note, created_at, updated_at
+        `SELECT ${this.getCommentGrantSelectColumns()}
          FROM comment_grants
          WHERE grant_id = ? AND workspace_id = ?`,
       )
       .get(grantId, this.workspaceId) as RawCommentGrantRow | undefined
+  }
+
+  private selectCommentGrantRowByDeliveryId(
+    deliveryId: string,
+  ): RawCommentGrantRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT ${this.getCommentGrantSelectColumns()}
+         FROM comment_grants
+         WHERE delivery_id = ? AND workspace_id = ?`,
+      )
+      .get(deliveryId, this.workspaceId) as RawCommentGrantRow | undefined
+  }
+
+  private selectCommentReplyRow(replyId: string): RawCommentReplyRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT ${this.getCommentReplySelectColumns()}
+         FROM comment_replies
+         WHERE reply_id = ? AND workspace_id = ?`,
+      )
+      .get(replyId, this.workspaceId) as RawCommentReplyRow | undefined
   }
 
   getComment(commentId: string): SpatialCommentRecord | null {
@@ -12351,19 +12636,30 @@ export class WorkspaceStore {
     return row ? this.hydrateCommentGrantRow(row) : null
   }
 
+  getCommentGrantByDeliveryId(deliveryId: string): CommentGrantRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return null
+    const safeId = assertSafeSegment(deliveryId, "deliveryId")
+    const row = this.selectCommentGrantRowByDeliveryId(safeId)
+    return row ? this.hydrateCommentGrantRow(row) : null
+  }
+
+  getCommentDelivery(deliveryId: string): CommentDeliveryRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return null
+    const safeId = assertSafeSegment(deliveryId, "deliveryId")
+    const row = this.selectCommentGrantRowByDeliveryId(safeId)
+    if (!row) return null
+    return this.hydrateCommentDeliveryFromGrant(this.hydrateCommentGrantRow(row))
+  }
+
   listCommentGrants(commentId: string): CommentGrantRecord[] {
     this.assertOpen()
     if (this.schemaUserVersion < 5) return []
     const safeId = assertSafeSegment(commentId, "commentId")
     const rows = this.db
       .prepare(
-        `SELECT grant_id, delivery_id, comment_id, workspace_id, project_id,
-                intent, status, delivery_status, target_session_id, granted_by,
-                target_artifact_id, target_revision,
-                base_approved_artifact_id, base_approved_revision,
-                allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
-                allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
-                note, created_at, updated_at
+        `SELECT ${this.getCommentGrantSelectColumns()}
          FROM comment_grants
          WHERE comment_id = ? AND workspace_id = ?
          ORDER BY created_at ASC, grant_id ASC`,
@@ -12372,21 +12668,129 @@ export class WorkspaceStore {
     return rows.map((row) => this.hydrateCommentGrantRow(row))
   }
 
+  listCommentDeliveries(filter?: {
+    projectId?: string
+    commentId?: string
+    deliveryStatus?: CommentDeliveryStatus
+    targetSessionId?: string
+    claimedBySessionId?: string
+    unassignedOnly?: boolean
+    intent?: CommentDispatchIntent
+    grantId?: string
+  }): Array<{
+    readonly delivery: CommentDeliveryRecord
+    readonly grant: CommentGrantRecord
+  }> {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return []
+    const clauses: string[] = ["workspace_id = ?"]
+    const params: string[] = [this.workspaceId]
+    if (filter?.projectId) {
+      clauses.push("project_id = ?")
+      params.push(assertSafeSegment(filter.projectId, "projectId"))
+    }
+    if (filter?.commentId) {
+      clauses.push("comment_id = ?")
+      params.push(assertSafeSegment(filter.commentId, "commentId"))
+    }
+    if (filter?.deliveryStatus) {
+      clauses.push("delivery_status = ?")
+      params.push(CommentDeliveryStatusSchema.parse(filter.deliveryStatus))
+    }
+    if (filter?.targetSessionId) {
+      clauses.push("target_session_id = ?")
+      params.push(assertSafeSegment(filter.targetSessionId, "targetSessionId"))
+    }
+    if (filter?.unassignedOnly) {
+      clauses.push("target_session_id IS NULL")
+    }
+    if (filter?.claimedBySessionId && this.schemaUserVersion >= 6) {
+      clauses.push("claimed_by_session_id = ?")
+      params.push(
+        assertSafeSegment(filter.claimedBySessionId, "claimedBySessionId"),
+      )
+    }
+    if (filter?.intent) {
+      clauses.push("intent = ?")
+      params.push(CommentDispatchIntentSchema.parse(filter.intent))
+    }
+    if (filter?.grantId) {
+      clauses.push("grant_id = ?")
+      params.push(assertSafeSegment(filter.grantId, "grantId"))
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT ${this.getCommentGrantSelectColumns()}
+         FROM comment_grants
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at ASC, delivery_id ASC`,
+      )
+      .all(...params) as unknown as RawCommentGrantRow[]
+    return rows.map((row) => {
+      const grant = this.hydrateCommentGrantRow(row)
+      const delivery = this.hydrateCommentDeliveryFromGrant(grant)
+      return { delivery, grant }
+    })
+  }
+
   listCommentReplies(commentId: string): CommentReplyRecord[] {
     this.assertOpen()
     if (this.schemaUserVersion < 5) return []
     const safeId = assertSafeSegment(commentId, "commentId")
     const rows = this.db
       .prepare(
-        `SELECT reply_id, comment_id, grant_id, workspace_id, project_id,
-                author_id, message, observation_ids_json,
-                candidate_artifact_id, candidate_revision, review_id,
-                no_change_needed, created_at
+        `SELECT ${this.getCommentReplySelectColumns()}
          FROM comment_replies
          WHERE comment_id = ? AND workspace_id = ?
          ORDER BY created_at ASC, reply_id ASC`,
       )
       .all(safeId, this.workspaceId) as unknown as RawCommentReplyRow[]
+    return rows.map((row) => this.hydrateCommentReplyRow(row))
+  }
+
+  listCommentRepliesByDelivery(
+    deliveryId: string,
+    grantId?: string | null,
+  ): CommentReplyRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return []
+    const safeDeliveryId = assertSafeSegment(deliveryId, "deliveryId")
+    if (this.schemaUserVersion >= 6) {
+      const rows = grantId
+        ? (this.db
+            .prepare(
+              `SELECT ${this.getCommentReplySelectColumns()}
+               FROM comment_replies
+               WHERE workspace_id = ? AND (delivery_id = ? OR grant_id = ?)
+               ORDER BY created_at ASC, reply_id ASC`,
+            )
+            .all(
+              this.workspaceId,
+              safeDeliveryId,
+              assertSafeSegment(grantId, "grantId"),
+            ) as unknown as RawCommentReplyRow[])
+        : (this.db
+            .prepare(
+              `SELECT ${this.getCommentReplySelectColumns()}
+               FROM comment_replies
+               WHERE workspace_id = ? AND delivery_id = ?
+               ORDER BY created_at ASC, reply_id ASC`,
+            )
+            .all(this.workspaceId, safeDeliveryId) as unknown as RawCommentReplyRow[])
+      return rows.map((row) => this.hydrateCommentReplyRow(row))
+    }
+    if (!grantId) return []
+    const rows = this.db
+      .prepare(
+        `SELECT ${this.getCommentReplySelectColumns()}
+         FROM comment_replies
+         WHERE workspace_id = ? AND grant_id = ?
+         ORDER BY created_at ASC, reply_id ASC`,
+      )
+      .all(
+        this.workspaceId,
+        assertSafeSegment(grantId, "grantId"),
+      ) as unknown as RawCommentReplyRow[]
     return rows.map((row) => this.hydrateCommentReplyRow(row))
   }
 
@@ -12745,9 +13149,11 @@ export class WorkspaceStore {
             `Comment grant "${storedGrantId}" referenced by stored receipt does not exist.`,
           )
         }
+        const hydratedGrant = this.hydrateCommentGrantRow(grantRow)
         return {
           comment: this.hydrateCommentRow(commentRow),
-          grant: this.hydrateCommentGrantRow(grantRow),
+          grant: hydratedGrant,
+          delivery: this.hydrateCommentDeliveryFromGrant(hydratedGrant),
           output: storedOutput,
           receipt,
           replayed: true,
@@ -12838,9 +13244,10 @@ export class WorkspaceStore {
       const updatedCommentRow = this.selectCommentRow(commentId)!
       const comment = this.hydrateCommentRow(updatedCommentRow)
       const grant = this.hydrateCommentGrantRow(this.selectCommentGrantRow(grantId)!)
+      const delivery = this.hydrateCommentDeliveryFromGrant(grant)
       const sideEffects = this.computeCommentSideEffects(commentId)
 
-      const output = input.buildOutput(comment, grant, sideEffects)
+      const output = input.buildOutput(comment, grant, delivery, sideEffects)
       const receipt = this.insertOperationReceiptRow({
         operationId,
         scopeKey: projectId,
@@ -12857,6 +13264,18 @@ export class WorkspaceStore {
         completedAt: now,
       })
 
+      const eventPayload = {
+        commentId,
+        grantId,
+        deliveryId,
+        deliveryStatus: "pending",
+        targetSessionId: input.targetSessionId,
+        intent: input.intent,
+        allowMaskWrite: input.allowMaskWrite,
+        allowedSegments: [...input.allowedSegments],
+        roiIjk: input.roiIjk,
+      }
+
       const eventRes = this.db
         .prepare(
           `INSERT INTO events (
@@ -12872,15 +13291,7 @@ export class WorkspaceStore {
           input.target?.id ?? comment.volume.id,
           input.target?.revision ?? comment.volume.revision,
           actorId,
-          JSON.stringify({
-            commentId,
-            grantId,
-            deliveryId,
-            intent: input.intent,
-            allowMaskWrite: input.allowMaskWrite,
-            allowedSegments: [...input.allowedSegments],
-            roiIjk: input.roiIjk,
-          }),
+          JSON.stringify(eventPayload),
           now,
         )
 
@@ -12893,21 +13304,13 @@ export class WorkspaceStore {
         operationId,
         artifactRef: input.target ?? comment.volume,
         actorId,
-        payload: {
-          commentId,
-          grantId,
-          deliveryId,
-          intent: input.intent,
-          allowMaskWrite: input.allowMaskWrite,
-          allowedSegments: [...input.allowedSegments],
-          roiIjk: input.roiIjk,
-        },
+        payload: eventPayload,
         createdAt: now,
       })
 
       this.db.exec("COMMIT;")
       this.emitEventToListeners(emittedEvent)
-      return { comment, grant, output, receipt, replayed: false }
+      return { comment, grant, delivery, output, receipt, replayed: false }
     } catch (err) {
       try {
         this.db.exec("ROLLBACK;")
@@ -12975,8 +13378,15 @@ export class WorkspaceStore {
         const receipt = this.rowToOperationReceipt(existingReceipt, true)
         const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
         const storedReply = CommentReplyRecordSchema.parse(storedOutput.reply)
+        const storedDelivery =
+          storedOutput.delivery !== undefined && storedOutput.delivery !== null
+            ? CommentDeliveryRecordSchema.parse(storedOutput.delivery)
+            : storedReply.deliveryId
+              ? this.getCommentDelivery(storedReply.deliveryId)
+              : null
         return {
           reply: storedReply,
+          delivery: storedDelivery,
           output: storedOutput,
           receipt,
           replayed: true,
@@ -13010,38 +13420,289 @@ export class WorkspaceStore {
         )
       }
 
-      this.db
-        .prepare(
-          `INSERT INTO comment_replies (
-            reply_id, comment_id, grant_id, workspace_id, project_id,
-            author_id, message, observation_ids_json,
-            candidate_artifact_id, candidate_revision, review_id,
-            no_change_needed, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      // Resolve and enforce delivery lifecycle atomically inside BEGIN IMMEDIATE
+      let resolvedGrantRow: RawCommentGrantRow | undefined
+      if (input.deliveryId) {
+        resolvedGrantRow = this.selectCommentGrantRowByDeliveryId(
+          assertSafeSegment(input.deliveryId, "deliveryId"),
         )
-        .run(
-          replyId,
-          commentId,
-          input.grantId,
-          this.workspaceId,
-          projectId,
-          actorId,
-          input.message,
-          JSON.stringify([...input.observationIds]),
-          input.candidate?.id ?? null,
-          input.candidate?.revision ?? null,
-          input.reviewId,
-          input.noChangeNeeded ? 1 : 0,
-          now,
+        if (!resolvedGrantRow) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Comment delivery "${input.deliveryId}" does not exist.`,
+            { details: { reason: "DELIVERY_NOT_FOUND", deliveryId: input.deliveryId } },
+          )
+        }
+        if (input.grantId && resolvedGrantRow.grant_id !== input.grantId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment delivery "${input.deliveryId}" belongs to grant "${resolvedGrantRow.grant_id}", not "${input.grantId}".`,
+            {
+              details: {
+                reason: "COMMENT_GRANT_MISMATCH",
+                deliveryId: input.deliveryId,
+                expectedGrantId: resolvedGrantRow.grant_id,
+              },
+            },
+          )
+        }
+      } else if (input.grantId) {
+        resolvedGrantRow = this.selectCommentGrantRow(
+          assertSafeSegment(input.grantId, "grantId"),
         )
+        if (!resolvedGrantRow) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Comment grant "${input.grantId}" does not exist.`,
+            { details: { reason: "COMMENT_GRANT_NOT_FOUND", grantId: input.grantId } },
+          )
+        }
+      }
 
-      if (input.grantId) {
+      const effectiveGrantId = resolvedGrantRow?.grant_id ?? input.grantId
+      const effectiveDeliveryId = resolvedGrantRow?.delivery_id ?? input.deliveryId
+      const effectiveSessionId = input.sessionId
+        ? assertSafeSegment(input.sessionId, "sessionId")
+        : null
+
+      if (resolvedGrantRow) {
+        if (resolvedGrantRow.project_id !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment delivery "${resolvedGrantRow.delivery_id}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_DELIVERY",
+                deliveryId: resolvedGrantRow.delivery_id,
+                projectId,
+              },
+            },
+          )
+        }
+        if (resolvedGrantRow.comment_id !== commentId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment delivery "${resolvedGrantRow.delivery_id}" is bound to comment "${resolvedGrantRow.comment_id}", not "${commentId}".`,
+            {
+              details: {
+                reason: "COMMENT_GRANT_MISMATCH",
+                deliveryId: resolvedGrantRow.delivery_id,
+                expectedCommentId: resolvedGrantRow.comment_id,
+              },
+            },
+          )
+        }
+        if (
+          resolvedGrantRow.delivery_status === "cancelled" ||
+          resolvedGrantRow.status === "revoked"
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Comment delivery "${resolvedGrantRow.delivery_id}" has been cancelled and cannot accept replies.`,
+            {
+              details: {
+                reason: "DELIVERY_CANCELLED",
+                deliveryId: resolvedGrantRow.delivery_id,
+                grantId: resolvedGrantRow.grant_id,
+                deliveryStatus: resolvedGrantRow.delivery_status,
+                cancelledAt: resolvedGrantRow.cancelled_at ?? null,
+              },
+            },
+          )
+        }
+        if (resolvedGrantRow.delivery_status === "replied") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Comment delivery "${resolvedGrantRow.delivery_id}" already has a recorded reply ("${resolvedGrantRow.reply_id ?? "unknown"}").`,
+            {
+              details: {
+                reason: "DELIVERY_ALREADY_REPLIED",
+                deliveryId: resolvedGrantRow.delivery_id,
+                grantId: resolvedGrantRow.grant_id,
+                existingReplyId: resolvedGrantRow.reply_id ?? null,
+                repliedAt: resolvedGrantRow.replied_at ?? null,
+              },
+            },
+          )
+        }
+        if (resolvedGrantRow.delivery_status === "claimed") {
+          const claimedSess = resolvedGrantRow.claimed_by_session_id ?? null
+          const claimedActor = resolvedGrantRow.claimed_by_actor_id ?? null
+          if (effectiveSessionId !== null && claimedSess !== null && effectiveSessionId !== claimedSess) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Comment delivery "${resolvedGrantRow.delivery_id}" was claimed by session "${claimedSess}", not "${effectiveSessionId}".`,
+              {
+                details: {
+                  reason: "DELIVERY_SESSION_MISMATCH",
+                  deliveryId: resolvedGrantRow.delivery_id,
+                  grantId: resolvedGrantRow.grant_id,
+                  claimedBySessionId: claimedSess,
+                  claimedByActorId: claimedActor,
+                  requestedSessionId: effectiveSessionId,
+                },
+              },
+            )
+          }
+          if (claimedActor !== null && claimedActor !== actorId) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Comment delivery "${resolvedGrantRow.delivery_id}" was claimed by actor "${claimedActor}", not "${actorId}".`,
+              {
+                details: {
+                  reason: "DELIVERY_ALREADY_CLAIMED",
+                  deliveryId: resolvedGrantRow.delivery_id,
+                  grantId: resolvedGrantRow.grant_id,
+                  claimedBySessionId: claimedSess,
+                  claimedByActorId: claimedActor,
+                },
+              },
+            )
+          }
+        } else if (
+          resolvedGrantRow.delivery_status === "pending" &&
+          resolvedGrantRow.target_session_id !== null &&
+          effectiveSessionId !== null &&
+          effectiveSessionId !== resolvedGrantRow.target_session_id
+        ) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Comment delivery "${resolvedGrantRow.delivery_id}" is assigned to session "${resolvedGrantRow.target_session_id}", not "${effectiveSessionId}".`,
+            {
+              details: {
+                reason: "DELIVERY_SESSION_MISMATCH",
+                deliveryId: resolvedGrantRow.delivery_id,
+                grantId: resolvedGrantRow.grant_id,
+                expectedSessionId: resolvedGrantRow.target_session_id,
+                requestedSessionId: effectiveSessionId,
+              },
+            },
+          )
+        }
+      }
+
+      // Normalize combined linkedEvidenceRefs for delivery record
+      const combinedEvidenceRefs: CommentEvidenceRef[] = [...input.evidenceRefs]
+      const seenObs = new Set(
+        combinedEvidenceRefs
+          .filter((r) => r.kind === "observation")
+          .map((r) => r.observationId),
+      )
+      for (const obsId of input.observationIds) {
+        if (!seenObs.has(obsId)) {
+          seenObs.add(obsId)
+          combinedEvidenceRefs.push({ kind: "observation", observationId: obsId })
+        }
+      }
+
+      if (this.schemaUserVersion >= 6) {
         this.db
           .prepare(
-            `UPDATE comment_grants SET delivery_status = 'replied', updated_at = ?
-             WHERE grant_id = ? AND delivery_status IN ('pending', 'claimed')`,
+            `INSERT INTO comment_replies (
+              reply_id, comment_id, grant_id, delivery_id, session_id,
+              workspace_id, project_id, author_id, message,
+              observation_ids_json, evidence_refs_json,
+              candidate_artifact_id, candidate_revision, review_id,
+              no_change_needed, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(now, input.grantId)
+          .run(
+            replyId,
+            commentId,
+            effectiveGrantId,
+            effectiveDeliveryId,
+            effectiveSessionId,
+            this.workspaceId,
+            projectId,
+            actorId,
+            input.message,
+            JSON.stringify([...input.observationIds]),
+            JSON.stringify(combinedEvidenceRefs),
+            input.candidate?.id ?? null,
+            input.candidate?.revision ?? null,
+            input.reviewId,
+            input.noChangeNeeded ? 1 : 0,
+            now,
+          )
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO comment_replies (
+              reply_id, comment_id, grant_id, workspace_id, project_id,
+              author_id, message, observation_ids_json,
+              candidate_artifact_id, candidate_revision, review_id,
+              no_change_needed, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            replyId,
+            commentId,
+            effectiveGrantId,
+            this.workspaceId,
+            projectId,
+            actorId,
+            input.message,
+            JSON.stringify([...input.observationIds]),
+            input.candidate?.id ?? null,
+            input.candidate?.revision ?? null,
+            input.reviewId,
+            input.noChangeNeeded ? 1 : 0,
+            now,
+          )
+      }
+
+      let updatedDelivery: CommentDeliveryRecord | null = null
+      if (resolvedGrantRow) {
+        if (this.schemaUserVersion >= 6) {
+          const upd = this.db
+            .prepare(
+              `UPDATE comment_grants
+               SET delivery_status = 'replied',
+                   replied_at = ?,
+                   reply_id = ?,
+                   linked_review_id = ?,
+                   linked_evidence_refs_json = ?,
+                   updated_at = ?
+               WHERE grant_id = ?
+                 AND workspace_id = ?
+                 AND delivery_status IN ('pending', 'claimed')
+                 AND status = 'active'`,
+            )
+            .run(
+              now,
+              replyId,
+              input.reviewId,
+              JSON.stringify(combinedEvidenceRefs),
+              now,
+              resolvedGrantRow.grant_id,
+              this.workspaceId,
+            )
+          if (upd.changes !== 1) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Comment delivery "${resolvedGrantRow.delivery_id}" could not transition to "replied" due to concurrent state change.`,
+              {
+                details: {
+                  reason: "DELIVERY_STATE_CONFLICT",
+                  deliveryId: resolvedGrantRow.delivery_id,
+                },
+              },
+            )
+          }
+        } else {
+          this.db
+            .prepare(
+              `UPDATE comment_grants SET delivery_status = 'replied', updated_at = ?
+               WHERE grant_id = ? AND delivery_status IN ('pending', 'claimed')`,
+            )
+            .run(now, resolvedGrantRow.grant_id)
+        }
+        const refreshedGrantRow = this.selectCommentGrantRow(
+          resolvedGrantRow.grant_id,
+        )!
+        updatedDelivery = this.hydrateCommentDeliveryFromGrant(
+          this.hydrateCommentGrantRow(refreshedGrantRow),
+        )
       }
 
       this.db
@@ -13052,12 +13713,15 @@ export class WorkspaceStore {
         schemaVersion: SCHEMA_VERSION,
         replyId,
         commentId,
-        grantId: input.grantId,
+        grantId: effectiveGrantId,
+        deliveryId: effectiveDeliveryId,
+        sessionId: effectiveSessionId,
         workspaceId: this.workspaceId,
         projectId,
         authorId: actorId,
         message: input.message,
         observationIds: [...input.observationIds],
+        evidenceRefs: combinedEvidenceRefs,
         candidate: input.candidate,
         reviewId: input.reviewId,
         noChangeNeeded: input.noChangeNeeded,
@@ -13065,7 +13729,7 @@ export class WorkspaceStore {
       })
 
       const sideEffects = this.computeCommentSideEffects(commentId)
-      const output = input.buildOutput(reply, sideEffects)
+      const output = input.buildOutput(reply, updatedDelivery, sideEffects)
       const artifactRef: ArtifactRef =
         input.candidate ??
         (commentRow.target_artifact_id !== null &&
@@ -13095,6 +13759,18 @@ export class WorkspaceStore {
         completedAt: now,
       })
 
+      const replyEventPayload = {
+        commentId,
+        replyId,
+        grantId: effectiveGrantId,
+        deliveryId: effectiveDeliveryId,
+        sessionId: effectiveSessionId,
+        candidate: input.candidate,
+        reviewId: input.reviewId,
+        evidenceRefs: combinedEvidenceRefs,
+        noChangeNeeded: input.noChangeNeeded,
+      }
+
       const eventRes = this.db
         .prepare(
           `INSERT INTO events (
@@ -13110,14 +13786,7 @@ export class WorkspaceStore {
           artifactRef.id,
           artifactRef.revision,
           actorId,
-          JSON.stringify({
-            commentId,
-            replyId,
-            grantId: input.grantId,
-            candidate: input.candidate,
-            reviewId: input.reviewId,
-            noChangeNeeded: input.noChangeNeeded,
-          }),
+          JSON.stringify(replyEventPayload),
           now,
         )
 
@@ -13130,20 +13799,19 @@ export class WorkspaceStore {
         operationId,
         artifactRef,
         actorId,
-        payload: {
-          commentId,
-          replyId,
-          grantId: input.grantId,
-          candidate: input.candidate,
-          reviewId: input.reviewId,
-          noChangeNeeded: input.noChangeNeeded,
-        },
+        payload: replyEventPayload,
         createdAt: now,
       })
 
       this.db.exec("COMMIT;")
       this.emitEventToListeners(emittedEvent)
-      return { reply, output, receipt, replayed: false }
+      return {
+        reply,
+        delivery: updatedDelivery,
+        output,
+        receipt,
+        replayed: false,
+      }
     } catch (err) {
       try {
         this.db.exec("ROLLBACK;")
@@ -13325,6 +13993,1005 @@ export class WorkspaceStore {
       throw new CoreStoreError(
         "INTERNAL_ERROR",
         "Failed to resolve spatial comment in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  claimCommentDelivery(
+    input: ClaimCommentDeliveryStoreInput,
+  ): ClaimCommentDeliveryStoreResult {
+    this.assertOpen()
+    this.assertSchemaV6("Comment delivery claim")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const deliveryId = assertSafeSegment(input.deliveryId, "deliveryId")
+    const sessionId = assertSafeSegment(input.sessionId, "sessionId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.claimDelivery",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.claimDelivery" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.claimDelivery",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const grantRow = this.selectCommentGrantRowByDeliveryId(deliveryId)
+        if (!grantRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Comment delivery "${deliveryId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const commentRow = this.selectCommentRow(grantRow.comment_id)
+        if (!commentRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Spatial comment "${grantRow.comment_id}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const grant = this.hydrateCommentGrantRow(grantRow)
+        const delivery = this.hydrateCommentDeliveryFromGrant(grant)
+        return {
+          delivery,
+          grant,
+          comment: this.hydrateCommentRow(commentRow),
+          alreadyClaimedBySelf: false,
+          claimReceiptOperationId: grant.claimOperationId ?? receipt.operationId,
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const grantRow = this.selectCommentGrantRowByDeliveryId(deliveryId)
+      if (!grantRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Comment delivery "${deliveryId}" does not exist.`,
+          { details: { reason: "DELIVERY_NOT_FOUND", deliveryId } },
+        )
+      }
+      if (grantRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment delivery "${deliveryId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_DELIVERY", deliveryId, projectId } },
+        )
+      }
+      if (grantRow.delivery_status === "cancelled" || grantRow.status === "revoked") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" has been cancelled and cannot be claimed.`,
+          {
+            details: {
+              reason: "DELIVERY_CANCELLED",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              deliveryStatus: grantRow.delivery_status,
+              cancelledAt: grantRow.cancelled_at ?? null,
+            },
+          },
+        )
+      }
+      if (grantRow.delivery_status === "replied") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" has already been replied to ("${grantRow.reply_id ?? "unknown"}").`,
+          {
+            details: {
+              reason: "DELIVERY_ALREADY_REPLIED",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              claimedBySessionId: grantRow.claimed_by_session_id ?? null,
+              replyId: grantRow.reply_id ?? null,
+              repliedAt: grantRow.replied_at ?? null,
+            },
+          },
+        )
+      }
+
+      const commentRow = this.selectCommentRow(grantRow.comment_id)
+      if (!commentRow) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          `Spatial comment "${grantRow.comment_id}" bound to delivery "${deliveryId}" does not exist.`,
+        )
+      }
+
+      // Idempotent single-claim: repeated polling / re-delivery by the EXACT SAME session & actor
+      // returns the exact single original claim receipt without creating duplicate claim rows or events!
+      if (grantRow.delivery_status === "claimed") {
+        if (
+          grantRow.claimed_by_session_id === sessionId &&
+          grantRow.claimed_by_actor_id === actorId
+        ) {
+          this.db.exec("ROLLBACK;")
+          const grant = this.hydrateCommentGrantRow(grantRow)
+          const delivery = this.hydrateCommentDeliveryFromGrant(grant)
+          const comment = this.hydrateCommentRow(commentRow)
+          const origOpId = grant.claimOperationId ?? operationId
+          const origReceipt = grant.claimOperationId
+            ? this.getOperationReceiptById(grant.claimOperationId)
+            : null
+          const output = input.buildOutput({
+            delivery,
+            grant,
+            comment,
+            alreadyClaimedBySelf: true,
+            claimReceiptOperationId: origOpId,
+          })
+          const receipt = origReceipt
+            ? OperationReceiptSchema.parse({
+                ...origReceipt,
+                replayed: true,
+              })
+            : OperationReceiptSchema.parse({
+                schemaVersion: SCHEMA_VERSION,
+                operationId: origOpId,
+                operationName: "comment.claimDelivery",
+                operationVersion,
+                workspaceId: this.workspaceId,
+                projectId,
+                actorId,
+                idempotencyKey,
+                inputHash: input.inputHash,
+                status: "succeeded",
+                artifactRef: grant.target ?? comment.volume,
+                result: output,
+                error: null,
+                replayed: true,
+                createdAt: grant.claimedAt ?? now,
+                completedAt: grant.claimedAt ?? now,
+              })
+          return {
+            delivery,
+            grant,
+            comment,
+            alreadyClaimedBySelf: true,
+            claimReceiptOperationId: origOpId,
+            output,
+            receipt,
+            replayed: true,
+          }
+        }
+
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" was already claimed by session "${grantRow.claimed_by_session_id ?? "unknown"}".`,
+          {
+            details: {
+              reason: "DELIVERY_ALREADY_CLAIMED",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              commentId: grantRow.comment_id,
+              deliveryStatus: grantRow.delivery_status,
+              claimedBySessionId: grantRow.claimed_by_session_id ?? null,
+              claimedByActorId: grantRow.claimed_by_actor_id ?? null,
+              claimedAt: grantRow.claimed_at ?? null,
+              requestedSessionId: sessionId,
+            },
+          },
+        )
+      }
+
+      // delivery_status === 'pending': enforce pinned target_session_id if set
+      if (
+        grantRow.target_session_id !== null &&
+        grantRow.target_session_id !== sessionId
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" is assigned to session "${grantRow.target_session_id}" and cannot be claimed by session "${sessionId}".`,
+          {
+            details: {
+              reason: "DELIVERY_SESSION_MISMATCH",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              commentId: grantRow.comment_id,
+              expectedSessionId: grantRow.target_session_id,
+              requestedSessionId: sessionId,
+              reassignedCount: grantRow.reassigned_count ?? 0,
+            },
+          },
+        )
+      }
+
+      // Atomic conditional single-claim UPDATE guarded by delivery_status = 'pending' & target_session_id
+      const upd = this.db
+        .prepare(
+          `UPDATE comment_grants
+           SET delivery_status = 'claimed',
+               target_session_id = COALESCE(target_session_id, ?),
+               claimed_by_session_id = ?,
+               claimed_by_actor_id = ?,
+               claimed_at = ?,
+               claim_operation_id = ?,
+               updated_at = ?
+           WHERE delivery_id = ?
+             AND workspace_id = ?
+             AND delivery_status = 'pending'
+             AND status = 'active'
+             AND (target_session_id IS NULL OR target_session_id = ?)`,
+        )
+        .run(
+          sessionId,
+          sessionId,
+          actorId,
+          now,
+          operationId,
+          now,
+          deliveryId,
+          this.workspaceId,
+          sessionId,
+        )
+
+      if (upd.changes !== 1) {
+        const latest = this.selectCommentGrantRowByDeliveryId(deliveryId)
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" could not be claimed due to concurrent update.`,
+          {
+            details: {
+              reason:
+                latest?.delivery_status === "claimed"
+                  ? "DELIVERY_ALREADY_CLAIMED"
+                  : "DELIVERY_SESSION_MISMATCH",
+              deliveryId,
+              deliveryStatus: latest?.delivery_status ?? null,
+              claimedBySessionId: latest?.claimed_by_session_id ?? null,
+              expectedSessionId: latest?.target_session_id ?? null,
+              requestedSessionId: sessionId,
+            },
+          },
+        )
+      }
+
+      const refreshedGrant = this.hydrateCommentGrantRow(
+        this.selectCommentGrantRowByDeliveryId(deliveryId)!,
+      )
+      const delivery = this.hydrateCommentDeliveryFromGrant(refreshedGrant)
+      const comment = this.hydrateCommentRow(commentRow)
+
+      const output = input.buildOutput({
+        delivery,
+        grant: refreshedGrant,
+        comment,
+        alreadyClaimedBySelf: false,
+        claimReceiptOperationId: operationId,
+      })
+
+      const artifactRef: ArtifactRef = refreshedGrant.target ?? comment.volume
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.claimDelivery",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventPayload = {
+        commentId: comment.commentId,
+        grantId: refreshedGrant.grantId,
+        deliveryId,
+        deliveryStatus: "claimed",
+        sessionId,
+        claimedBySessionId: sessionId,
+        claimedByActorId: actorId,
+        claimOperationId: operationId,
+      }
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.delivery.claimed",
+          operationId,
+          artifactRef.id,
+          artifactRef.revision,
+          actorId,
+          JSON.stringify(eventPayload),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.delivery.claimed",
+        operationId,
+        artifactRef,
+        actorId,
+        payload: eventPayload,
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return {
+        delivery,
+        grant: refreshedGrant,
+        comment,
+        alreadyClaimedBySelf: false,
+        claimReceiptOperationId: operationId,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to claim spatial comment delivery in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  reassignCommentDelivery(
+    input: ReassignCommentDeliveryStoreInput,
+  ): ReassignCommentDeliveryStoreResult {
+    this.assertOpen()
+    this.assertSchemaV6("Comment delivery reassignment")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const deliveryId = assertSafeSegment(input.deliveryId, "deliveryId")
+    const targetSessionId =
+      input.targetSessionId !== null
+        ? assertSafeSegment(input.targetSessionId, "targetSessionId")
+        : null
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.reassignDelivery",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.reassignDelivery" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.reassignDelivery",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const grantRow = this.selectCommentGrantRowByDeliveryId(deliveryId)
+        if (!grantRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Comment delivery "${deliveryId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const commentRow = this.selectCommentRow(grantRow.comment_id)
+        if (!commentRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Spatial comment "${grantRow.comment_id}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const grant = this.hydrateCommentGrantRow(grantRow)
+        const delivery = this.hydrateCommentDeliveryFromGrant(grant)
+        return {
+          reassigned: Boolean(storedOutput.reassigned),
+          outcome: (storedOutput.outcome ??
+            "reassigned") as CommentDeliveryReassignOutcome,
+          previousTargetSessionId:
+            (storedOutput.previousTargetSessionId as string | null) ?? null,
+          delivery,
+          existingProgress:
+            storedOutput.existingProgress !== undefined &&
+            storedOutput.existingProgress !== null
+              ? CommentDeliveryProgressSchema.parse(
+                  storedOutput.existingProgress,
+                )
+              : null,
+          grant,
+          comment: this.hydrateCommentRow(commentRow),
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const grantRow = this.selectCommentGrantRowByDeliveryId(deliveryId)
+      if (!grantRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Comment delivery "${deliveryId}" does not exist.`,
+          { details: { reason: "DELIVERY_NOT_FOUND", deliveryId } },
+        )
+      }
+      if (grantRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment delivery "${deliveryId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_DELIVERY", deliveryId, projectId } },
+        )
+      }
+      if (grantRow.delivery_status === "cancelled" || grantRow.status === "revoked") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" has been cancelled and cannot be reassigned.`,
+          {
+            details: {
+              reason: "DELIVERY_CANCELLED",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              deliveryStatus: grantRow.delivery_status,
+              cancelledAt: grantRow.cancelled_at ?? null,
+            },
+          },
+        )
+      }
+
+      const commentRow = this.selectCommentRow(grantRow.comment_id)
+      if (!commentRow) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          `Spatial comment "${grantRow.comment_id}" bound to delivery "${deliveryId}" does not exist.`,
+        )
+      }
+
+      const comment = this.hydrateCommentRow(commentRow)
+      const previousTargetSessionId = grantRow.target_session_id
+
+      // If ALREADY claimed or replied: do NOT clobber or reassign — return existing progress clearly!
+      if (
+        grantRow.delivery_status === "claimed" ||
+        grantRow.delivery_status === "replied"
+      ) {
+        const grant = this.hydrateCommentGrantRow(grantRow)
+        const delivery = this.hydrateCommentDeliveryFromGrant(grant)
+        const outcome: CommentDeliveryReassignOutcome =
+          grantRow.delivery_status === "claimed"
+            ? "already_claimed"
+            : "already_replied"
+        const existingProgress = CommentDeliveryProgressSchema.parse({
+          deliveryStatus: delivery.deliveryStatus,
+          claimedBySessionId: delivery.claimedBySessionId,
+          claimedByActorId: delivery.claimedByActorId,
+          claimedAt: delivery.claimedAt,
+          claimOperationId: delivery.claimOperationId,
+          replyId: delivery.replyId,
+          repliedAt: delivery.repliedAt,
+          linkedCandidate: delivery.linkedCandidate,
+          linkedReviewId: delivery.linkedReviewId,
+          linkedEvidenceRefs: delivery.linkedEvidenceRefs,
+          noChangeConclusion: delivery.noChangeConclusion,
+        })
+
+        const output = input.buildOutput({
+          reassigned: false,
+          outcome,
+          previousTargetSessionId,
+          delivery,
+          existingProgress,
+          grant,
+          comment,
+        })
+
+        const receipt = this.insertOperationReceiptRow({
+          operationId,
+          scopeKey: projectId,
+          projectId,
+          actorId,
+          operationName: "comment.reassignDelivery",
+          operationVersion,
+          idempotencyKey,
+          inputHash: input.inputHash,
+          status: "succeeded",
+          artifactRef: grant.target ?? comment.volume,
+          result: output,
+          createdAt: now,
+          completedAt: now,
+        })
+
+        this.db.exec("COMMIT;")
+        return {
+          reassigned: false,
+          outcome,
+          previousTargetSessionId,
+          delivery,
+          existingProgress,
+          grant,
+          comment,
+          output,
+          receipt,
+          replayed: false,
+        }
+      }
+
+      // delivery_status === 'pending': optional CAS check on expectedTargetSessionId
+      if (
+        input.expectedTargetSessionId !== undefined &&
+        grantRow.target_session_id !== input.expectedTargetSessionId
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Delivery "${deliveryId}" targetSessionId is "${grantRow.target_session_id ?? "null"}", expected "${input.expectedTargetSessionId ?? "null"}".`,
+          {
+            details: {
+              reason: "DELIVERY_SESSION_MISMATCH",
+              deliveryId,
+              expectedTargetSessionId: input.expectedTargetSessionId,
+              actualTargetSessionId: grantRow.target_session_id,
+            },
+          },
+        )
+      }
+
+      const priorSessions: string[] = grantRow.previous_session_ids_json
+        ? (JSON.parse(grantRow.previous_session_ids_json) as string[])
+        : []
+      if (previousTargetSessionId !== null) {
+        priorSessions.push(previousTargetSessionId)
+      }
+
+      const upd = this.db
+        .prepare(
+          `UPDATE comment_grants
+           SET target_session_id = ?,
+               reassigned_count = reassigned_count + 1,
+               reassigned_at = ?,
+               reassigned_by = ?,
+               previous_session_ids_json = ?,
+               updated_at = ?
+           WHERE delivery_id = ?
+             AND workspace_id = ?
+             AND delivery_status = 'pending'
+             AND status = 'active'`,
+        )
+        .run(
+          targetSessionId,
+          now,
+          actorId,
+          JSON.stringify(priorSessions),
+          now,
+          deliveryId,
+          this.workspaceId,
+        )
+
+      if (upd.changes !== 1) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" changed state concurrently before reassignment completed.`,
+          { details: { reason: "DELIVERY_STATE_CONFLICT", deliveryId } },
+        )
+      }
+
+      const refreshedGrant = this.hydrateCommentGrantRow(
+        this.selectCommentGrantRowByDeliveryId(deliveryId)!,
+      )
+      const delivery = this.hydrateCommentDeliveryFromGrant(refreshedGrant)
+      const output = input.buildOutput({
+        reassigned: true,
+        outcome: "reassigned",
+        previousTargetSessionId,
+        delivery,
+        existingProgress: null,
+        grant: refreshedGrant,
+        comment,
+      })
+
+      const artifactRef: ArtifactRef = refreshedGrant.target ?? comment.volume
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.reassignDelivery",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventPayload = {
+        commentId: comment.commentId,
+        grantId: refreshedGrant.grantId,
+        deliveryId,
+        deliveryStatus: "pending",
+        previousTargetSessionId,
+        targetSessionId,
+        reassignedCount: refreshedGrant.reassignedCount,
+        reason: input.reason ?? null,
+      }
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.delivery.reassigned",
+          operationId,
+          artifactRef.id,
+          artifactRef.revision,
+          actorId,
+          JSON.stringify(eventPayload),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.delivery.reassigned",
+        operationId,
+        artifactRef,
+        actorId,
+        payload: eventPayload,
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return {
+        reassigned: true,
+        outcome: "reassigned",
+        previousTargetSessionId,
+        delivery,
+        existingProgress: null,
+        grant: refreshedGrant,
+        comment,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to reassign spatial comment delivery in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  cancelCommentDelivery(
+    input: CancelCommentDeliveryStoreInput,
+  ): CancelCommentDeliveryStoreResult {
+    this.assertOpen()
+    this.assertSchemaV6("Comment delivery cancellation")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const deliveryId = assertSafeSegment(input.deliveryId, "deliveryId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.cancelDelivery",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.cancelDelivery" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.cancelDelivery",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const grantRow = this.selectCommentGrantRowByDeliveryId(deliveryId)
+        if (!grantRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Comment delivery "${deliveryId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const commentRow = this.selectCommentRow(grantRow.comment_id)
+        if (!commentRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Spatial comment "${grantRow.comment_id}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const grant = this.hydrateCommentGrantRow(grantRow)
+        const delivery = this.hydrateCommentDeliveryFromGrant(grant)
+        return {
+          previousDeliveryStatus: (storedOutput.previousDeliveryStatus ??
+            "pending") as CommentDeliveryStatus,
+          delivery,
+          grant,
+          comment: this.hydrateCommentRow(commentRow),
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const grantRow = this.selectCommentGrantRowByDeliveryId(deliveryId)
+      if (!grantRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Comment delivery "${deliveryId}" does not exist.`,
+          { details: { reason: "DELIVERY_NOT_FOUND", deliveryId } },
+        )
+      }
+      if (grantRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment delivery "${deliveryId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_DELIVERY", deliveryId, projectId } },
+        )
+      }
+      if (grantRow.delivery_status === "replied") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" has already been replied to and cannot be cancelled.`,
+          {
+            details: {
+              reason: "DELIVERY_ALREADY_REPLIED",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              replyId: grantRow.reply_id ?? null,
+              repliedAt: grantRow.replied_at ?? null,
+            },
+          },
+        )
+      }
+      if (grantRow.delivery_status === "cancelled") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" is already cancelled.`,
+          {
+            details: {
+              reason: "DELIVERY_CANCELLED",
+              deliveryId,
+              grantId: grantRow.grant_id,
+              cancelledAt: grantRow.cancelled_at ?? null,
+            },
+          },
+        )
+      }
+
+      const commentRow = this.selectCommentRow(grantRow.comment_id)
+      if (!commentRow) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          `Spatial comment "${grantRow.comment_id}" bound to delivery "${deliveryId}" does not exist.`,
+        )
+      }
+
+      const previousDeliveryStatus = CommentDeliveryStatusSchema.parse(
+        grantRow.delivery_status,
+      )
+      const upd = this.db
+        .prepare(
+          `UPDATE comment_grants
+           SET delivery_status = 'cancelled',
+               status = 'revoked',
+               cancelled_at = ?,
+               cancelled_by = ?,
+               cancel_reason = ?,
+               updated_at = ?
+           WHERE delivery_id = ?
+             AND workspace_id = ?
+             AND delivery_status IN ('pending', 'claimed')`,
+        )
+        .run(
+          now,
+          actorId,
+          input.reason ?? null,
+          now,
+          deliveryId,
+          this.workspaceId,
+        )
+
+      if (upd.changes !== 1) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment delivery "${deliveryId}" changed state concurrently before cancellation completed.`,
+          { details: { reason: "DELIVERY_STATE_CONFLICT", deliveryId } },
+        )
+      }
+
+      const refreshedGrant = this.hydrateCommentGrantRow(
+        this.selectCommentGrantRowByDeliveryId(deliveryId)!,
+      )
+      const delivery = this.hydrateCommentDeliveryFromGrant(refreshedGrant)
+      const comment = this.hydrateCommentRow(commentRow)
+
+      const output = input.buildOutput({
+        previousDeliveryStatus,
+        delivery,
+        grant: refreshedGrant,
+        comment,
+      })
+
+      const artifactRef: ArtifactRef = refreshedGrant.target ?? comment.volume
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.cancelDelivery",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventPayload = {
+        commentId: comment.commentId,
+        grantId: refreshedGrant.grantId,
+        deliveryId,
+        previousDeliveryStatus,
+        deliveryStatus: "cancelled",
+        reason: input.reason ?? null,
+      }
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.delivery.cancelled",
+          operationId,
+          artifactRef.id,
+          artifactRef.revision,
+          actorId,
+          JSON.stringify(eventPayload),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.delivery.cancelled",
+        operationId,
+        artifactRef,
+        actorId,
+        payload: eventPayload,
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return {
+        previousDeliveryStatus,
+        delivery,
+        grant: refreshedGrant,
+        comment,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to cancel spatial comment delivery in SQLite.",
         { cause: err },
       )
     }

@@ -14,7 +14,11 @@ import {
   ObservationTransformsAppliedSchema,
 } from "./obs.js"
 import { ArtifactRefSchema, SCHEMA_VERSION, Vec3Schema } from "./spatial.js"
-import { SafeIdSchema, SafePublicTextSchema } from "./store.js"
+import {
+  OperationReceiptSchema,
+  SafeIdSchema,
+  SafePublicTextSchema,
+} from "./store.js"
 
 // --- Geometric Validation Constants (MS-36 / CMT-01.a, Plan §10.3, D09) ---
 
@@ -50,6 +54,40 @@ export const CommentDeliveryStatusSchema = z.enum([
   "cancelled",
 ])
 export type CommentDeliveryStatus = z.infer<typeof CommentDeliveryStatusSchema>
+
+export const CommentDeliveryReassignOutcomeSchema = z.enum([
+  "reassigned",
+  "already_claimed",
+  "already_replied",
+])
+export type CommentDeliveryReassignOutcome = z.infer<
+  typeof CommentDeliveryReassignOutcomeSchema
+>
+
+export const CommentEvidenceRefSchema = z.discriminatedUnion("kind", [
+  z.looseObject({
+    kind: z.literal("observation"),
+    observationId: SafeIdSchema,
+    imageAssetId: SafeIdSchema.optional(),
+    label: SafePublicStringSchema.optional(),
+  }),
+  z.looseObject({
+    kind: z.literal("artifact"),
+    artifact: ArtifactRefSchema,
+    label: SafePublicStringSchema.optional(),
+  }),
+  z.looseObject({
+    kind: z.literal("measurement"),
+    artifact: ArtifactRefSchema,
+    label: SafePublicStringSchema.optional(),
+  }),
+  z.looseObject({
+    kind: z.literal("asset"),
+    assetId: SafeIdSchema,
+    label: SafePublicStringSchema.optional(),
+  }),
+])
+export type CommentEvidenceRef = z.infer<typeof CommentEvidenceRefSchema>
 
 export const VoxelIndex3DSchema = z.tuple([
   z.number().int(),
@@ -281,6 +319,21 @@ export const CommentGrantRecordSchema = z.looseObject({
   status: CommentGrantStatusSchema,
   deliveryStatus: CommentDeliveryStatusSchema,
   targetSessionId: SafeIdSchema.nullable(),
+  claimedBySessionId: SafeIdSchema.nullable().default(null),
+  claimedByActorId: SafeIdSchema.nullable().default(null),
+  claimedAt: z.iso.datetime().nullable().default(null),
+  claimOperationId: SafeIdSchema.nullable().default(null),
+  repliedAt: z.iso.datetime().nullable().default(null),
+  replyId: SafeIdSchema.nullable().default(null),
+  linkedReviewId: SafeIdSchema.nullable().default(null),
+  linkedEvidenceRefs: z.array(CommentEvidenceRefSchema).default([]),
+  reassignedCount: z.number().int().nonnegative().default(0),
+  reassignedAt: z.iso.datetime().nullable().default(null),
+  reassignedBy: SafeIdSchema.nullable().default(null),
+  previousSessionIds: z.array(SafeIdSchema).default([]),
+  cancelledAt: z.iso.datetime().nullable().default(null),
+  cancelledBy: SafeIdSchema.nullable().default(null),
+  cancelReason: SafePublicStringSchema.nullable().default(null),
   grantedBy: SafeIdSchema,
   target: ArtifactRefSchema.nullable(),
   baseApprovedAtGrant: ArtifactRefSchema.nullable(),
@@ -299,16 +352,70 @@ export const CommentGrantRecordSchema = z.looseObject({
 })
 export type CommentGrantRecord = z.infer<typeof CommentGrantRecordSchema>
 
+export const CommentDeliveryRecordSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  deliveryId: SafeIdSchema,
+  grantId: SafeIdSchema,
+  commentId: SafeIdSchema,
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  intent: CommentDispatchIntentSchema,
+  grantStatus: CommentGrantStatusSchema,
+  deliveryStatus: CommentDeliveryStatusSchema,
+  targetSessionId: SafeIdSchema.nullable(),
+  claimedBySessionId: SafeIdSchema.nullable(),
+  claimedByActorId: SafeIdSchema.nullable(),
+  claimedAt: z.iso.datetime().nullable(),
+  claimOperationId: SafeIdSchema.nullable(),
+  repliedAt: z.iso.datetime().nullable(),
+  replyId: SafeIdSchema.nullable(),
+  linkedCandidate: ArtifactRefSchema.nullable(),
+  linkedReviewId: SafeIdSchema.nullable(),
+  linkedEvidenceRefs: z.array(CommentEvidenceRefSchema),
+  noChangeConclusion: z.boolean(),
+  reassignedCount: z.number().int().nonnegative(),
+  reassignedAt: z.iso.datetime().nullable(),
+  reassignedBy: SafeIdSchema.nullable(),
+  previousSessionIds: z.array(SafeIdSchema),
+  cancelledAt: z.iso.datetime().nullable(),
+  cancelledBy: SafeIdSchema.nullable(),
+  cancelReason: SafePublicStringSchema.nullable(),
+  dispatchedBy: SafeIdSchema,
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+})
+export type CommentDeliveryRecord = z.infer<typeof CommentDeliveryRecordSchema>
+
+export const CommentDeliveryProgressSchema = z.looseObject({
+  deliveryStatus: CommentDeliveryStatusSchema,
+  claimedBySessionId: SafeIdSchema.nullable(),
+  claimedByActorId: SafeIdSchema.nullable(),
+  claimedAt: z.iso.datetime().nullable(),
+  claimOperationId: SafeIdSchema.nullable(),
+  replyId: SafeIdSchema.nullable(),
+  repliedAt: z.iso.datetime().nullable(),
+  linkedCandidate: ArtifactRefSchema.nullable(),
+  linkedReviewId: SafeIdSchema.nullable(),
+  linkedEvidenceRefs: z.array(CommentEvidenceRefSchema),
+  noChangeConclusion: z.boolean(),
+})
+export type CommentDeliveryProgress = z.infer<
+  typeof CommentDeliveryProgressSchema
+>
+
 export const CommentReplyRecordSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   replyId: SafeIdSchema,
   commentId: SafeIdSchema,
   grantId: SafeIdSchema.nullable(),
+  deliveryId: SafeIdSchema.nullable().default(null),
+  sessionId: SafeIdSchema.nullable().default(null),
   workspaceId: SafeIdSchema,
   projectId: SafeIdSchema,
   authorId: SafeIdSchema,
   message: SafePublicTextSchema,
   observationIds: z.array(SafeIdSchema),
+  evidenceRefs: z.array(CommentEvidenceRefSchema).default([]),
   candidate: ArtifactRefSchema.nullable(),
   reviewId: SafeIdSchema.nullable(),
   noChangeNeeded: z.boolean(),
@@ -424,9 +531,11 @@ export const CommentSendInputSchema = z
     deliveryId: SafeIdSchema.optional().describe(
       "Optional stable delivery identifier for downstream session claim/reassignment.",
     ),
-    targetSessionId: SafeIdSchema.optional().describe(
-      "Optional target recipient session identifier.",
-    ),
+    targetSessionId: SafeIdSchema.nullable()
+      .optional()
+      .describe(
+        "Optional target recipient session identifier (omit or null to leave pending/unassigned until claimed or reassigned).",
+      ),
     allowedSegments: z
       .array(SafeIdSchema)
       .min(1)
@@ -493,6 +602,7 @@ export const CommentSendOutputSchema = z.looseObject({
   projectId: SafeIdSchema,
   comment: SpatialCommentRecordSchema,
   grant: CommentGrantRecordSchema,
+  delivery: CommentDeliveryRecordSchema,
   baselineStatus: CommentTargetBaselineStatusSchema,
   sideEffects: CommentSideEffectSummarySchema,
 })
@@ -609,6 +719,12 @@ export const CommentReplyInputSchema = z.looseObject({
   commentGrantId: SafeIdSchema.optional().describe(
     "Optional active comment grant identifier authorizing this reply.",
   ),
+  deliveryId: SafeIdSchema.optional().describe(
+    "Optional stable delivery identifier binding this reply to a specific comment delivery.",
+  ),
+  sessionId: SafeIdSchema.optional().describe(
+    "Optional responder session identifier verified against the delivery's claimed/target session.",
+  ),
   message: SafePublicTextSchema.refine((v) => v.trim().length > 0, {
     message: "Reply message must be a non-empty string.",
   }).describe("Reply text (never expands authorization or mutates masks)."),
@@ -616,17 +732,32 @@ export const CommentReplyInputSchema = z.looseObject({
     .array(SafeIdSchema)
     .optional()
     .describe("Optional observationIds cited as visual evidence."),
+  evidenceRefs: z
+    .array(CommentEvidenceRefSchema)
+    .optional()
+    .describe(
+      "Optional structured evidence references (observations, measurements, artifacts, or assets).",
+    ),
   candidate: ArtifactRefSchema.optional().describe(
     "Optional candidate segmentation revision (forbidden under 'ask' grant).",
   ),
   reviewId: SafeIdSchema.optional().describe(
     "Optional review request identifier (forbidden under 'ask' grant).",
   ),
+  linkedReviewId: SafeIdSchema.optional().describe(
+    "Optional alias for reviewId binding a created review request (forbidden under 'ask' grant).",
+  ),
   noChangeNeeded: z
     .boolean()
     .optional()
     .default(false)
     .describe("Indicates the responder concluded no mask modification is required."),
+  noChangeConclusion: z
+    .boolean()
+    .optional()
+    .describe(
+      "Optional alias for noChangeNeeded recording an explicit no-modification conclusion.",
+    ),
 })
 export type CommentReplyInput = z.infer<typeof CommentReplyInputSchema>
 
@@ -636,6 +767,7 @@ export const CommentReplyOutputSchema = z.looseObject({
   projectId: SafeIdSchema,
   commentId: SafeIdSchema,
   reply: CommentReplyRecordSchema,
+  delivery: CommentDeliveryRecordSchema.nullable().optional(),
   baselineStatus: CommentTargetBaselineStatusSchema,
   sideEffects: CommentSideEffectSummarySchema,
 })
@@ -663,3 +795,174 @@ export const CommentResolveOutputSchema = z.looseObject({
   sideEffects: CommentSideEffectSummarySchema,
 })
 export type CommentResolveOutput = z.infer<typeof CommentResolveOutputSchema>
+
+// --- Operation 8: comment.claimDelivery (MS-37 / CMT-01.b — Atomic single-claim concurrency) ---
+
+export const CommentClaimDeliveryInputSchema = z.looseObject({
+  deliveryId: SafeIdSchema.describe(
+    "Stable comment delivery identifier created by comment.send.",
+  ),
+  sessionId: SafeIdSchema.describe(
+    "Session identifier claiming this delivery (verified against targetSessionId when pinned).",
+  ),
+})
+export type CommentClaimDeliveryInput = z.infer<
+  typeof CommentClaimDeliveryInputSchema
+>
+
+export const CommentClaimDeliveryOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  delivery: CommentDeliveryRecordSchema,
+  grant: CommentGrantRecordSchema,
+  comment: SpatialCommentRecordSchema,
+  baselineStatus: CommentTargetBaselineStatusSchema,
+  alreadyClaimedBySelf: z.boolean(),
+  claimReceiptOperationId: SafeIdSchema,
+})
+export type CommentClaimDeliveryOutput = z.infer<
+  typeof CommentClaimDeliveryOutputSchema
+>
+
+// --- Operation 9: comment.reassignDelivery (MS-37 — Atomic reassignment of pending deliveries) ---
+
+export const CommentReassignDeliveryInputSchema = z.looseObject({
+  deliveryId: SafeIdSchema.describe(
+    "Stable comment delivery identifier to reassign.",
+  ),
+  targetSessionId: SafeIdSchema.nullable().describe(
+    "New target recipient session identifier (or null to release back to unassigned pending state).",
+  ),
+  expectedTargetSessionId: SafeIdSchema.nullable()
+    .optional()
+    .describe(
+      "Optional CAS expectation for the previous targetSessionId before reassignment.",
+    ),
+  reason: SafePublicStringSchema.optional().describe(
+    "Optional human-readable reason for reassigning the delivery (e.g. previous session disconnected).",
+  ),
+})
+export type CommentReassignDeliveryInput = z.infer<
+  typeof CommentReassignDeliveryInputSchema
+>
+
+export const CommentReassignDeliveryOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  reassigned: z.boolean(),
+  outcome: CommentDeliveryReassignOutcomeSchema,
+  previousTargetSessionId: SafeIdSchema.nullable(),
+  delivery: CommentDeliveryRecordSchema,
+  existingProgress: CommentDeliveryProgressSchema.nullable(),
+  grant: CommentGrantRecordSchema,
+  comment: SpatialCommentRecordSchema,
+  baselineStatus: CommentTargetBaselineStatusSchema,
+})
+export type CommentReassignDeliveryOutput = z.infer<
+  typeof CommentReassignDeliveryOutputSchema
+>
+
+// --- Operation 10: comment.inspectDelivery (MS-37 — Inspect delivery receipt & lifecycle) ---
+
+export const CommentInspectDeliveryInputSchema = z.looseObject({
+  deliveryId: SafeIdSchema.describe("Stable comment delivery identifier."),
+  includeComment: z.boolean().optional().default(true),
+  includeReplies: z.boolean().optional().default(true),
+})
+export type CommentInspectDeliveryInput = z.infer<
+  typeof CommentInspectDeliveryInputSchema
+>
+
+export const CommentInspectDeliveryOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  delivery: CommentDeliveryRecordSchema,
+  grant: CommentGrantRecordSchema,
+  comment: SpatialCommentRecordSchema.nullable(),
+  replies: z.array(CommentReplyRecordSchema),
+  baselineStatus: CommentTargetBaselineStatusSchema,
+  claimReceipt: OperationReceiptSchema.nullable(),
+})
+export type CommentInspectDeliveryOutput = z.infer<
+  typeof CommentInspectDeliveryOutputSchema
+>
+
+// --- Operation 11: comment.listDeliveries (MS-37 — List & filter deliveries in project) ---
+
+export const CommentListDeliveriesInputSchema = z.looseObject({
+  commentId: SafeIdSchema.optional().describe(
+    "Optional filter by spatial comment identifier.",
+  ),
+  deliveryStatus: CommentDeliveryStatusSchema.optional().describe(
+    "Optional filter by delivery lifecycle status ('pending', 'claimed', 'replied', or 'cancelled').",
+  ),
+  targetSessionId: SafeIdSchema.optional().describe(
+    "Optional filter by assigned target session identifier.",
+  ),
+  claimedBySessionId: SafeIdSchema.optional().describe(
+    "Optional filter by claiming session identifier.",
+  ),
+  unassignedOnly: z
+    .boolean()
+    .optional()
+    .describe(
+      "When true, return only deliveries with no assigned targetSessionId (null).",
+    ),
+  intent: CommentDispatchIntentSchema.optional().describe(
+    "Optional filter by dispatch intent ('ask' or 'edit').",
+  ),
+})
+export type CommentListDeliveriesInput = z.infer<
+  typeof CommentListDeliveriesInputSchema
+>
+
+export const CommentDeliveryListItemSchema = z.looseObject({
+  delivery: CommentDeliveryRecordSchema,
+  grant: CommentGrantRecordSchema,
+  baselineStatus: CommentTargetBaselineStatusSchema,
+})
+export type CommentDeliveryListItem = z.infer<
+  typeof CommentDeliveryListItemSchema
+>
+
+export const CommentListDeliveriesOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  totalCount: z.number().int().nonnegative(),
+  items: z.array(CommentDeliveryListItemSchema),
+})
+export type CommentListDeliveriesOutput = z.infer<
+  typeof CommentListDeliveriesOutputSchema
+>
+
+// --- Operation 12: comment.cancelDelivery (MS-37 — Cancel pending/claimed delivery & revoke grant) ---
+
+export const CommentCancelDeliveryInputSchema = z.looseObject({
+  deliveryId: SafeIdSchema.describe(
+    "Stable comment delivery identifier to cancel.",
+  ),
+  reason: SafePublicStringSchema.optional().describe(
+    "Optional human-readable cancellation reason.",
+  ),
+})
+export type CommentCancelDeliveryInput = z.infer<
+  typeof CommentCancelDeliveryInputSchema
+>
+
+export const CommentCancelDeliveryOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  previousDeliveryStatus: CommentDeliveryStatusSchema,
+  delivery: CommentDeliveryRecordSchema,
+  grant: CommentGrantRecordSchema,
+  comment: SpatialCommentRecordSchema,
+  baselineStatus: CommentTargetBaselineStatusSchema,
+})
+export type CommentCancelDeliveryOutput = z.infer<
+  typeof CommentCancelDeliveryOutputSchema
+>

@@ -4,21 +4,43 @@ import {
   type AuthPrincipal,
   COMMENT_MATCHED_VOXELS_PREVIEW_LIMIT,
   COMMENT_PIXEL_LPS_PARITY_TOLERANCE_MM,
+  type CommentCancelDeliveryInput,
+  CommentCancelDeliveryInputSchema,
+  type CommentCancelDeliveryOutput,
+  CommentCancelDeliveryOutputSchema,
+  type CommentClaimDeliveryInput,
+  CommentClaimDeliveryInputSchema,
+  type CommentClaimDeliveryOutput,
+  CommentClaimDeliveryOutputSchema,
   type CommentCreateInput,
   CommentCreateInputSchema,
   type CommentCreateOutput,
   CommentCreateOutputSchema,
   type CommentEditRoiInput,
+  type CommentEvidenceRef,
+  CommentEvidenceRefSchema,
   type CommentGrantRecord,
+  type CommentInspectDeliveryInput,
+  CommentInspectDeliveryInputSchema,
+  type CommentInspectDeliveryOutput,
+  CommentInspectDeliveryOutputSchema,
   type CommentInspectInput,
   CommentInspectInputSchema,
   type CommentInspectOutput,
   CommentInspectOutputSchema,
+  type CommentListDeliveriesInput,
+  CommentListDeliveriesInputSchema,
+  type CommentListDeliveriesOutput,
+  CommentListDeliveriesOutputSchema,
   type CommentListInput,
   CommentListInputSchema,
   type CommentListOutput,
   CommentListOutputSchema,
   type CommentObservationRef,
+  type CommentReassignDeliveryInput,
+  CommentReassignDeliveryInputSchema,
+  type CommentReassignDeliveryOutput,
+  CommentReassignDeliveryOutputSchema,
   type CommentRelocateInput,
   CommentRelocateInputSchema,
   type CommentRelocateOutput,
@@ -86,6 +108,9 @@ const ASK_ALLOWED_OPERATIONS: readonly string[] = [
   "comment.list",
   "comment.relocate",
   "comment.reply",
+  "comment.claimDelivery",
+  "comment.inspectDelivery",
+  "comment.listDeliveries",
 ]
 
 const EDIT_ALLOWED_OPERATIONS: readonly string[] = [
@@ -1144,8 +1169,197 @@ export function resolveAndEnforceEditGrantScope(params: {
   }
 }
 
+function assertDeliveryAuthorizedInAuthHook(params: {
+  readonly principal: AuthPrincipal
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly rawDeliveryId: unknown
+  readonly actionVerb: string
+  readonly requireDispatchCapabilities?: boolean
+}): CommentGrantRecord | null {
+  if (typeof params.rawDeliveryId !== "string") return null
+  const parsedId = SafeIdSchema.safeParse(params.rawDeliveryId.trim())
+  if (!parsedId.success) return null
+  const grant = params.store.getCommentGrantByDeliveryId(parsedId.data)
+  if (!grant) return null
+  if (grant.projectId !== params.projectId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Comment delivery "${grant.deliveryId}" does not belong to project "${params.projectId}".`,
+      {
+        details: {
+          reason: "CROSS_PROJECT_DELIVERY",
+          deliveryId: grant.deliveryId,
+          projectId: params.projectId,
+        },
+      },
+    )
+  }
+  if (
+    typeof params.principal.commentGrantId === "string" &&
+    params.principal.commentGrantId.trim().length > 0 &&
+    params.principal.commentGrantId.trim() !== grant.grantId
+  ) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Principal "${params.principal.actorId}" is scoped to comment grant "${params.principal.commentGrantId.trim()}" and cannot ${params.actionVerb} delivery "${grant.deliveryId}" (grant "${grant.grantId}").`,
+      {
+        details: {
+          reason: "COMMENT_GRANT_MISMATCH",
+          deliveryId: grant.deliveryId,
+          grantId: grant.grantId,
+          principalGrantId: params.principal.commentGrantId.trim(),
+        },
+      },
+    )
+  }
+  if (grant.allowedSegments.length > 0) {
+    assertSegmentsAllowedForPrincipal(
+      params.principal,
+      grant.allowedSegments,
+      params.actionVerb,
+    )
+  }
+  const comment = params.store.getComment(grant.commentId)
+  if (comment && comment.segmentIds.length > 0) {
+    assertSegmentsAllowedForPrincipal(
+      params.principal,
+      comment.segmentIds,
+      params.actionVerb,
+    )
+  }
+  if (params.requireDispatchCapabilities) {
+    if (grant.intent === "ask") {
+      if (!hasPrincipalPermission(params.principal, SERVICE_PERMISSIONS.ARTIFACT_READ)) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${params.principal.actorId}" lacks "${SERVICE_PERMISSIONS.ARTIFACT_READ}" required to manage an "ask" delivery.`,
+          {
+            details: {
+              reason: "CAPABILITY_ESCALATION_FORBIDDEN",
+              requiredPermission: SERVICE_PERMISSIONS.ARTIFACT_READ,
+              intent: "ask",
+              deliveryId: grant.deliveryId,
+            },
+          },
+        )
+      }
+    } else if (grant.intent === "edit") {
+      for (const reqPerm of [
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      ]) {
+        if (!hasPrincipalPermission(params.principal, reqPerm)) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Principal "${params.principal.actorId}" lacks "${reqPerm}" required to manage an "edit" delivery.`,
+            {
+              details: {
+                reason: "CAPABILITY_ESCALATION_FORBIDDEN",
+                requiredPermission: reqPerm,
+                intent: "edit",
+                deliveryId: grant.deliveryId,
+              },
+            },
+          )
+        }
+      }
+    }
+  }
+  return grant
+}
+
+function validateSingleEvidenceRef(params: {
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly ref: CommentEvidenceRef
+  readonly requireExists: boolean
+}): void {
+  const { store, projectId, ref, requireExists } = params
+  if (ref.kind === "artifact" || ref.kind === "measurement") {
+    const rev = store.getRevision(ref.artifact)
+    if (!rev) {
+      if (requireExists) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Evidence ${ref.kind} ${ref.artifact.id}@${ref.artifact.revision} does not exist.`,
+          { details: { reason: "EVIDENCE_NOT_FOUND", artifact: ref.artifact } },
+        )
+      }
+      return
+    }
+    if (rev.projectId !== projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Evidence ${ref.kind} ${ref.artifact.id}@${ref.artifact.revision} does not belong to project "${projectId}".`,
+        {
+          details: {
+            reason: "CROSS_PROJECT_EVIDENCE",
+            artifactId: ref.artifact.id,
+            revision: ref.artifact.revision,
+            projectId,
+          },
+        },
+      )
+    }
+    return
+  }
+
+  const assetId =
+    ref.kind === "asset" ? ref.assetId : (ref.imageAssetId ?? null)
+  if (!assetId) return
+  if (requireExists && !store.getAssetMetadata(assetId)) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Evidence asset "${assetId}" does not exist.`,
+      { details: { reason: "EVIDENCE_NOT_FOUND", assetId } },
+    )
+  }
+  const ownerProjects = store.getAssetProjectIds(assetId)
+  if (ownerProjects.length > 0 && !ownerProjects.includes(projectId)) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Evidence asset "${assetId}" does not belong to project "${projectId}".`,
+      { details: { reason: "CROSS_PROJECT_EVIDENCE", assetId, projectId } },
+    )
+  }
+}
+
+function assertEvidenceRefsAuthorizedInAuthHook(params: {
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly rawEvidenceRefs: unknown
+}): void {
+  if (!Array.isArray(params.rawEvidenceRefs)) return
+  for (const item of params.rawEvidenceRefs) {
+    const parsed = CommentEvidenceRefSchema.safeParse(item)
+    if (!parsed.success) continue
+    validateSingleEvidenceRef({
+      store: params.store,
+      projectId: params.projectId,
+      ref: parsed.data,
+      requireExists: false,
+    })
+  }
+}
+
+function validateEvidenceRefsForProject(params: {
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly evidenceRefs: readonly CommentEvidenceRef[]
+}): void {
+  for (const ref of params.evidenceRefs) {
+    validateSingleEvidenceRef({
+      store: params.store,
+      projectId: params.projectId,
+      ref,
+      requireExists: true,
+    })
+  }
+}
+
 // =============================================================================
-// Registration of Spatial Comment Operations (MS-36 / Plan §10.1–10.3)
+// Registration of Spatial Comment Operations (MS-36 / MS-37 / Plan §10.1–10.3)
 // =============================================================================
 
 export function registerBuiltinCommentOperations(
@@ -1495,12 +1709,13 @@ export function registerBuiltinCommentOperations(
           idempotencyKey: ctx.idempotencyKey,
           inputHash: ctx.inputHash,
           operationVersion: "1.0.0",
-          buildOutput: (updatedComment, grant, sideEffects) => ({
+          buildOutput: (updatedComment, grant, delivery, sideEffects) => ({
             schemaVersion: SCHEMA_VERSION,
             workspaceId: ctx.workspaceId,
             projectId,
             comment: updatedComment,
             grant,
+            delivery,
             baselineStatus,
             sideEffects,
           }),
@@ -1652,12 +1867,13 @@ export function registerBuiltinCommentOperations(
         idempotencyKey: ctx.idempotencyKey,
         inputHash: ctx.inputHash,
         operationVersion: "1.0.0",
-        buildOutput: (updatedComment, grant, sideEffects) => ({
+        buildOutput: (updatedComment, grant, delivery, sideEffects) => ({
           schemaVersion: SCHEMA_VERSION,
           workspaceId: ctx.workspaceId,
           projectId,
           comment: updatedComment,
           grant,
+          delivery,
           baselineStatus,
           sideEffects,
         }),
@@ -1998,7 +2214,7 @@ export function registerBuiltinCommentOperations(
     id: "comment.reply",
     version: "1.0.0",
     description:
-      "Appends an auditable reply to a spatial comment (optionally referencing observation evidence, a candidate revision, or a review request). Under an 'ask' grant, attaching candidate/review write references is forbidden.",
+      "Appends an auditable reply to a spatial comment (optionally binding deliveryId/sessionId, observation/artifact/measurement evidenceRefs, a candidate revision, a linkedReviewId, or a no-modification conclusion). Pure reply never mutates approvedHead; under an 'ask' grant, attaching candidate/review write references is forbidden.",
     inputSchema: CommentReplyInputSchema,
     outputSchema: CommentReplyOutputSchema,
     mode: "sync",
@@ -2019,9 +2235,42 @@ export function registerBuiltinCommentOperations(
       const raw = rawInput as {
         commentId?: unknown
         commentGrantId?: unknown
+        deliveryId?: unknown
         candidate?: unknown
         reviewId?: unknown
+        linkedReviewId?: unknown
+        evidenceRefs?: unknown
       }
+
+      const store = resolveStore(workspaceId)
+      const deliveryGrant = assertDeliveryAuthorizedInAuthHook({
+        principal,
+        store,
+        projectId,
+        rawDeliveryId: raw.deliveryId,
+        actionVerb: "reply to",
+      })
+      if (
+        deliveryGrant &&
+        typeof raw.commentGrantId === "string" &&
+        raw.commentGrantId.trim().length > 0 &&
+        raw.commentGrantId.trim() !== deliveryGrant.grantId
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment delivery "${deliveryGrant.deliveryId}" belongs to grant "${deliveryGrant.grantId}", not "${raw.commentGrantId.trim()}".`,
+          {
+            details: {
+              reason: "COMMENT_GRANT_MISMATCH",
+              deliveryId: deliveryGrant.deliveryId,
+              expectedGrantId: deliveryGrant.grantId,
+            },
+          },
+        )
+      }
+
+      const effectiveRawGrantId = raw.commentGrantId ?? deliveryGrant?.grantId
+      const effectiveRawReviewId = raw.reviewId ?? raw.linkedReviewId
 
       assertCommentGrantAuthorizedInAuthHook({
         principal,
@@ -2030,13 +2279,12 @@ export function registerBuiltinCommentOperations(
         resolveStore,
         operationId: "comment.reply",
         operationKind: "reply",
-        rawCommentGrantId: raw.commentGrantId,
+        rawCommentGrantId: effectiveRawGrantId,
         rawCommentId: raw.commentId,
         rawCandidate: raw.candidate,
-        rawReviewId: raw.reviewId,
+        rawReviewId: effectiveRawReviewId,
       })
 
-      const store = resolveStore(workspaceId)
       if (typeof raw.commentId === "string") {
         const parsedId = SafeIdSchema.safeParse(raw.commentId)
         if (parsedId.success) {
@@ -2071,19 +2319,27 @@ export function registerBuiltinCommentOperations(
           )
         }
       }
-      if (typeof raw.reviewId === "string") {
-        const parsedRev = SafeIdSchema.safeParse(raw.reviewId)
-        if (parsedRev.success) {
-          const review = store.getReviewRequest(parsedRev.data)
-          if (review && review.projectId !== projectId) {
-            throw new CoreStoreError(
-              "PERMISSION_DENIED",
-              `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
-              { details: { reviewId: review.reviewId, projectId } },
-            )
+      for (const candidateReviewId of [raw.reviewId, raw.linkedReviewId]) {
+        if (typeof candidateReviewId === "string") {
+          const parsedRev = SafeIdSchema.safeParse(candidateReviewId)
+          if (parsedRev.success) {
+            const review = store.getReviewRequest(parsedRev.data)
+            if (review && review.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
+                { details: { reviewId: review.reviewId, projectId } },
+              )
+            }
           }
         }
       }
+
+      assertEvidenceRefsAuthorizedInAuthHook({
+        store,
+        projectId,
+        rawEvidenceRefs: raw.evidenceRefs,
+      })
     },
     async execute(input, ctx) {
       if (!ctx.projectId || !ctx.idempotencyKey) {
@@ -2109,9 +2365,64 @@ export function registerBuiltinCommentOperations(
         )
       }
 
+      if (
+        input.reviewId !== undefined &&
+        input.linkedReviewId !== undefined &&
+        input.reviewId !== input.linkedReviewId
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `Conflicting reviewId ("${input.reviewId}") and linkedReviewId ("${input.linkedReviewId}") in comment.reply.`,
+          {
+            details: {
+              reviewId: input.reviewId,
+              linkedReviewId: input.linkedReviewId,
+            },
+          },
+        )
+      }
+      const effectiveReviewId = input.reviewId ?? input.linkedReviewId ?? null
+      const effectiveNoChangeNeeded = Boolean(
+        input.noChangeNeeded || input.noChangeConclusion,
+      )
+
+      let deliveryGrantId: string | undefined
+      if (input.deliveryId) {
+        const deliveryGrant = ctx.store.getCommentGrantByDeliveryId(
+          input.deliveryId,
+        )
+        if (!deliveryGrant) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Comment delivery "${input.deliveryId}" does not exist.`,
+            {
+              details: {
+                reason: "DELIVERY_NOT_FOUND",
+                deliveryId: input.deliveryId,
+              },
+            },
+          )
+        }
+        if (deliveryGrant.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment delivery "${input.deliveryId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_DELIVERY",
+                deliveryId: input.deliveryId,
+                projectId,
+              },
+            },
+          )
+        }
+        deliveryGrantId = deliveryGrant.grantId
+      }
+
       const effectiveGrantId = resolveCombinedGrantId({
         principal: ctx.principal,
         inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: deliveryGrantId,
       })
 
       if (input.candidate) {
@@ -2131,23 +2442,30 @@ export function registerBuiltinCommentOperations(
           )
         }
       }
-      if (input.reviewId) {
-        const review = ctx.store.getReviewRequest(input.reviewId)
+      if (effectiveReviewId) {
+        const review = ctx.store.getReviewRequest(effectiveReviewId)
         if (!review) {
           throw new CoreStoreError(
             "RESOURCE_NOT_FOUND",
-            `Review request "${input.reviewId}" does not exist.`,
-            { details: { reviewId: input.reviewId } },
+            `Review request "${effectiveReviewId}" does not exist.`,
+            { details: { reviewId: effectiveReviewId } },
           )
         }
         if (review.projectId !== projectId) {
           throw new CoreStoreError(
             "PERMISSION_DENIED",
-            `Review request "${input.reviewId}" does not belong to project "${projectId}".`,
-            { details: { reviewId: input.reviewId, projectId } },
+            `Review request "${effectiveReviewId}" does not belong to project "${projectId}".`,
+            { details: { reviewId: effectiveReviewId, projectId } },
           )
         }
       }
+
+      const evidenceRefs = input.evidenceRefs ?? []
+      validateEvidenceRefsForProject({
+        store: ctx.store,
+        projectId,
+        evidenceRefs,
+      })
 
       const baselineStatus = computeTargetBaselineStatus(ctx.store, comment.target)
 
@@ -2156,21 +2474,25 @@ export function registerBuiltinCommentOperations(
         commentId: comment.commentId,
         replyId: input.replyId,
         grantId: effectiveGrantId,
+        deliveryId: input.deliveryId ?? null,
+        sessionId: input.sessionId ?? null,
         message: input.message,
         observationIds: input.observationIds ?? [],
+        evidenceRefs,
         candidate: input.candidate ?? null,
-        reviewId: input.reviewId ?? null,
-        noChangeNeeded: input.noChangeNeeded,
+        reviewId: effectiveReviewId,
+        noChangeNeeded: effectiveNoChangeNeeded,
         actorId: ctx.principal.actorId,
         idempotencyKey: ctx.idempotencyKey,
         inputHash: ctx.inputHash,
         operationVersion: "1.0.0",
-        buildOutput: (reply, sideEffects) => ({
+        buildOutput: (reply, delivery, sideEffects) => ({
           schemaVersion: SCHEMA_VERSION,
           workspaceId: ctx.workspaceId,
           projectId,
           commentId: comment.commentId,
           reply,
+          delivery,
           baselineStatus,
           sideEffects,
         }),
@@ -2275,6 +2597,451 @@ export function registerBuiltinCommentOperations(
         output: CommentResolveOutputSchema.parse(resolved.output),
         receipt: resolved.receipt,
         replayed: resolved.replayed,
+      }
+    },
+  })
+
+  // 8. comment.claimDelivery (MS-37 / CMT-01.b — Atomic single-claim concurrency)
+  registry.register<CommentClaimDeliveryInput, CommentClaimDeliveryOutput>({
+    id: "comment.claimDelivery",
+    version: "1.0.0",
+    description:
+      "Atomically claims a pending spatial comment delivery for a target session. Guarantees strictly one winner under concurrent races and returns the exact single claim receipt on repeated polling/re-delivery by the same session.",
+    inputSchema: CommentClaimDeliveryInputSchema,
+    outputSchema: CommentClaimDeliveryOutputSchema,
+    mode: "sync",
+    effect: "comment-write",
+    permissions: [SERVICE_PERMISSIONS.COMMENT_WRITE],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (projectId === undefined || rawInput === null || typeof rawInput !== "object") {
+        return
+      }
+      const raw = rawInput as { deliveryId?: unknown }
+      const store = resolveStore(workspaceId)
+      assertDeliveryAuthorizedInAuthHook({
+        principal,
+        store,
+        projectId,
+        rawDeliveryId: raw.deliveryId,
+        actionVerb: "claim",
+      })
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId || !ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "comment.claimDelivery" requires projectId and idempotencyKey.',
+        )
+      }
+      const projectId = ctx.projectId
+      const claimed = ctx.store.claimCommentDelivery({
+        projectId,
+        deliveryId: input.deliveryId,
+        sessionId: input.sessionId,
+        actorId: ctx.principal.actorId,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+        buildOutput: ({
+          delivery,
+          grant,
+          comment,
+          alreadyClaimedBySelf,
+          claimReceiptOperationId,
+        }) => ({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId,
+          delivery,
+          grant,
+          comment,
+          baselineStatus: computeTargetBaselineStatus(ctx.store, comment.target),
+          alreadyClaimedBySelf,
+          claimReceiptOperationId,
+        }),
+      })
+
+      return {
+        kind: "sync-with-receipt",
+        output: CommentClaimDeliveryOutputSchema.parse(claimed.output),
+        receipt: claimed.receipt,
+        replayed: claimed.replayed,
+      }
+    },
+  })
+
+  // 9. comment.reassignDelivery (MS-37 — Atomic reassignment of pending deliveries; dispatcher/human-only)
+  registry.register<CommentReassignDeliveryInput, CommentReassignDeliveryOutput>({
+    id: "comment.reassignDelivery",
+    version: "1.0.0",
+    description:
+      "Atomically reassigns an unclaimed ('pending') comment delivery to a new session (invalidating the previous session). If the delivery is already 'claimed' or 'replied', does not clobber and returns the existing progress.",
+    inputSchema: CommentReassignDeliveryInputSchema,
+    outputSchema: CommentReassignDeliveryOutputSchema,
+    mode: "sync",
+    effect: "comment-write",
+    permissions: [SERVICE_PERMISSIONS.COMMENT_DISPATCH],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (projectId === undefined || rawInput === null || typeof rawInput !== "object") {
+        return
+      }
+      const raw = rawInput as { deliveryId?: unknown }
+      const store = resolveStore(workspaceId)
+      assertDeliveryAuthorizedInAuthHook({
+        principal,
+        store,
+        projectId,
+        rawDeliveryId: raw.deliveryId,
+        actionVerb: "reassign",
+        requireDispatchCapabilities: true,
+      })
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId || !ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "comment.reassignDelivery" requires projectId and idempotencyKey.',
+        )
+      }
+      const projectId = ctx.projectId
+      const result = ctx.store.reassignCommentDelivery({
+        projectId,
+        deliveryId: input.deliveryId,
+        targetSessionId: input.targetSessionId,
+        expectedTargetSessionId: input.expectedTargetSessionId,
+        reason: input.reason,
+        actorId: ctx.principal.actorId,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+        buildOutput: ({
+          reassigned,
+          outcome,
+          previousTargetSessionId,
+          delivery,
+          existingProgress,
+          grant,
+          comment,
+        }) => ({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId,
+          reassigned,
+          outcome,
+          previousTargetSessionId,
+          delivery,
+          existingProgress,
+          grant,
+          comment,
+          baselineStatus: computeTargetBaselineStatus(ctx.store, comment.target),
+        }),
+      })
+
+      return {
+        kind: "sync-with-receipt",
+        output: CommentReassignDeliveryOutputSchema.parse(result.output),
+        receipt: result.receipt,
+        replayed: result.replayed,
+      }
+    },
+  })
+
+  // 10. comment.inspectDelivery (MS-37 — Inspect delivery lifecycle, claim receipt & linked replies)
+  registry.register<CommentInspectDeliveryInput, CommentInspectDeliveryOutput>({
+    id: "comment.inspectDelivery",
+    version: "1.0.0",
+    description:
+      "Inspects a spatial comment delivery's lifecycle status ('pending'/'claimed'/'replied'/'cancelled'), claim receipt, reassignment history, linked replies, and live target baseline status.",
+    inputSchema: CommentInspectDeliveryInputSchema,
+    outputSchema: CommentInspectDeliveryOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.COMMENT_READ],
+    idempotencyRequired: false,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (projectId === undefined || rawInput === null || typeof rawInput !== "object") {
+        return
+      }
+      const raw = rawInput as { deliveryId?: unknown }
+      const store = resolveStore(workspaceId)
+      assertDeliveryAuthorizedInAuthHook({
+        principal,
+        store,
+        projectId,
+        rawDeliveryId: raw.deliveryId,
+        actionVerb: "inspect",
+      })
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "comment.inspectDelivery" requires a projectId.',
+        )
+      }
+      const grant = ctx.store.getCommentGrantByDeliveryId(input.deliveryId)
+      if (!grant) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Comment delivery "${input.deliveryId}" does not exist.`,
+          {
+            details: {
+              reason: "DELIVERY_NOT_FOUND",
+              deliveryId: input.deliveryId,
+            },
+          },
+        )
+      }
+      if (grant.projectId !== ctx.projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment delivery "${input.deliveryId}" does not belong to project "${ctx.projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_DELIVERY",
+              deliveryId: input.deliveryId,
+              projectId: ctx.projectId,
+            },
+          },
+        )
+      }
+      const delivery = ctx.store.getCommentDelivery(input.deliveryId)!
+      const comment = ctx.store.getComment(grant.commentId)
+      const baselineStatus = computeTargetBaselineStatus(
+        ctx.store,
+        comment?.target ?? grant.target,
+      )
+      const replies = input.includeReplies
+        ? ctx.store.listCommentRepliesByDelivery(grant.deliveryId, grant.grantId)
+        : []
+      const claimReceipt = delivery.claimOperationId
+        ? ctx.store.getOperationReceiptById(delivery.claimOperationId)
+        : null
+
+      return CommentInspectDeliveryOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        delivery,
+        grant,
+        comment: input.includeComment ? comment : null,
+        replies,
+        baselineStatus,
+        claimReceipt,
+      })
+    },
+  })
+
+  // 11. comment.listDeliveries (MS-37 — List & filter deliveries in authorized project)
+  registry.register<CommentListDeliveriesInput, CommentListDeliveriesOutput>({
+    id: "comment.listDeliveries",
+    version: "1.0.0",
+    description:
+      "Lists spatial comment deliveries in the authorized project, filterable by commentId, deliveryStatus, targetSessionId, claimedBySessionId, unassignedOnly, or intent.",
+    inputSchema: CommentListDeliveriesInputSchema,
+    outputSchema: CommentListDeliveriesOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.COMMENT_READ],
+    idempotencyRequired: false,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (projectId === undefined || rawInput === null || typeof rawInput !== "object") {
+        return
+      }
+      const raw = rawInput as { commentId?: unknown }
+      if (typeof raw.commentId === "string") {
+        const parsedId = SafeIdSchema.safeParse(raw.commentId)
+        if (parsedId.success) {
+          const store = resolveStore(workspaceId)
+          const comment = store.getComment(parsedId.data)
+          if (comment) {
+            if (comment.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Spatial comment "${comment.commentId}" does not belong to project "${projectId}".`,
+                { details: { commentId: comment.commentId, projectId } },
+              )
+            }
+            if (comment.segmentIds.length > 0) {
+              assertSegmentsAllowedForPrincipal(
+                principal,
+                comment.segmentIds,
+                "list deliveries for",
+              )
+            }
+          }
+        }
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "comment.listDeliveries" requires a projectId.',
+        )
+      }
+      const scopedGrantId =
+        typeof ctx.principal.commentGrantId === "string" &&
+        ctx.principal.commentGrantId.trim().length > 0
+          ? ctx.principal.commentGrantId.trim()
+          : undefined
+      const rawItems = ctx.store.listCommentDeliveries({
+        projectId: ctx.projectId,
+        commentId: input.commentId,
+        deliveryStatus: input.deliveryStatus,
+        targetSessionId: input.targetSessionId,
+        claimedBySessionId: input.claimedBySessionId,
+        unassignedOnly: input.unassignedOnly,
+        intent: input.intent,
+        grantId: scopedGrantId,
+      })
+
+      const allowedSegs = getPrincipalAllowedSegments(ctx.principal)
+      const filtered =
+        allowedSegs === null
+          ? rawItems
+          : rawItems.filter(({ grant }) => {
+              if (
+                grant.allowedSegments.length > 0 &&
+                !grant.allowedSegments.every((s) => allowedSegs.includes(s))
+              ) {
+                return false
+              }
+              const comment = ctx.store.getComment(grant.commentId)
+              if (
+                comment &&
+                comment.segmentIds.length > 0 &&
+                !comment.segmentIds.every((s) => allowedSegs.includes(s))
+              ) {
+                return false
+              }
+              return true
+            })
+
+      const items = filtered.map(({ delivery, grant }) => {
+        const comment = ctx.store.getComment(grant.commentId)
+        return {
+          delivery,
+          grant,
+          baselineStatus: computeTargetBaselineStatus(
+            ctx.store,
+            comment?.target ?? grant.target,
+          ),
+        }
+      })
+
+      return CommentListDeliveriesOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        totalCount: items.length,
+        items,
+      })
+    },
+  })
+
+  // 12. comment.cancelDelivery (MS-37 — Cancel pending/claimed delivery & revoke grant; dispatcher/human-only)
+  registry.register<CommentCancelDeliveryInput, CommentCancelDeliveryOutput>({
+    id: "comment.cancelDelivery",
+    version: "1.0.0",
+    description:
+      "Cancels a pending or claimed spatial comment delivery and atomically revokes its associated comment grant so no further edits or replies can occur under that delivery.",
+    inputSchema: CommentCancelDeliveryInputSchema,
+    outputSchema: CommentCancelDeliveryOutputSchema,
+    mode: "sync",
+    effect: "comment-write",
+    permissions: [SERVICE_PERMISSIONS.COMMENT_DISPATCH],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (projectId === undefined || rawInput === null || typeof rawInput !== "object") {
+        return
+      }
+      const raw = rawInput as { deliveryId?: unknown }
+      const store = resolveStore(workspaceId)
+      assertDeliveryAuthorizedInAuthHook({
+        principal,
+        store,
+        projectId,
+        rawDeliveryId: raw.deliveryId,
+        actionVerb: "cancel",
+        requireDispatchCapabilities: true,
+      })
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId || !ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "comment.cancelDelivery" requires projectId and idempotencyKey.',
+        )
+      }
+      const projectId = ctx.projectId
+      const cancelled = ctx.store.cancelCommentDelivery({
+        projectId,
+        deliveryId: input.deliveryId,
+        reason: input.reason,
+        actorId: ctx.principal.actorId,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+        buildOutput: ({
+          previousDeliveryStatus,
+          delivery,
+          grant,
+          comment,
+        }) => ({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId,
+          previousDeliveryStatus,
+          delivery,
+          grant,
+          comment,
+          baselineStatus: computeTargetBaselineStatus(ctx.store, comment.target),
+        }),
+      })
+
+      return {
+        kind: "sync-with-receipt",
+        output: CommentCancelDeliveryOutputSchema.parse(cancelled.output),
+        receipt: cancelled.receipt,
+        replayed: cancelled.replayed,
       }
     },
   })
