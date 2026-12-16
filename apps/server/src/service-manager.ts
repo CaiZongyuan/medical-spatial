@@ -54,6 +54,8 @@ export interface EnsureWorkspaceServiceOptions {
   researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
+  webDir?: string
+  allowedEmbedOrigins?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
@@ -119,6 +121,8 @@ export interface StartMultiWorkspaceServiceOptions {
   researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
+  webDir?: string
+  allowedEmbedOrigins?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
@@ -317,6 +321,8 @@ export async function ensureWorkspaceService(
     researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     allowedRestoreRoots: options.allowedRestoreRoots,
+    webDir: options.webDir,
+    allowedEmbedOrigins: options.allowedEmbedOrigins,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
@@ -452,6 +458,8 @@ export async function startMultiWorkspaceService(
     researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     allowedRestoreRoots: options.allowedRestoreRoots,
+    webDir: options.webDir,
+    allowedEmbedOrigins: options.allowedEmbedOrigins,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,

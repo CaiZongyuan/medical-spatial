@@ -68,6 +68,7 @@ export function Surface3DPanel({
   const viewportRef = React.useRef<Surface3DViewport | null>(null)
   const onOrbitChangeRef = React.useRef(onCameraOrbitChange)
   const [webglActive, setWebglActive] = React.useState(false)
+  const [webglProbeEpoch, setWebglProbeEpoch] = React.useState(0)
   const [gpuBytes, setGpuBytes] = React.useState(0)
 
   React.useEffect(() => {
@@ -105,7 +106,7 @@ export function Surface3DPanel({
       setWebglActive(false)
       setGpuBytes(0)
     }
-  }, [])
+  }, [webglProbeEpoch])
 
   // Build visible surface set: if inspecting a specific historical mesh, show it prominently;
   // otherwise show all latest loaded meshes matching current segment visibility/opacity!
@@ -315,7 +316,34 @@ export function Surface3DPanel({
           data-testid="surface-3d-viewport-host"
         />
 
-        {surfacesToRender.length === 0 ? (
+        {!webglActive ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-2 bg-medical-canvas/95 p-4 text-center"
+            data-testid="webgl-unavailable-banner"
+          >
+            <AlertTriangleIcon className="size-7 text-amber-400" aria-hidden="true" />
+            <p className="text-xs font-semibold text-amber-200">
+              WebGL2 不可用 — 3D 表面渲染已降级
+            </p>
+            <p className="max-w-[290px] text-[11px] leading-relaxed text-medical-canvas-muted">
+              2D 三平面 MPR 阅片、分割编辑与定量体积计算可继续正常使用。如需查看 3D
+              表面，请在浏览器设置中开启硬件加速 / WebGL2（或检查图形驱动）后重新检测。
+            </p>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="webgl-retry-btn"
+              onClick={() => setWebglProbeEpoch((n) => n + 1)}
+              className="border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+            >
+              <RotateCcwIcon className="mr-1 size-3" aria-hidden="true" />
+              重新检测 WebGL2
+            </Button>
+          </div>
+        ) : surfacesToRender.length === 0 ? (
           <div
             className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-2 bg-medical-canvas/85 p-4 text-center"
             data-testid="surface-3d-empty-state"

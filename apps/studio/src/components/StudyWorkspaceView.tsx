@@ -101,6 +101,12 @@ import {
   StudioDraftController,
   type StudioDraftControllerState,
 } from "@/lib/studio-draft-controller"
+import type {
+  EmbedCommentCreatedPayload,
+  EmbedCommentFocusedPayload,
+  EmbedFrameShownPayload,
+  EmbedRevisionCommittedPayload,
+} from "@/lib/studio-embed-bridge"
 import {
   type MprPlane,
   STUDIO_WINDOW_PRESETS,
@@ -137,6 +143,7 @@ import { StudioVolumeStore } from "@/lib/studio-volume-store"
 export interface StudyUnsavedGuardState {
   readonly dirty: boolean
   readonly unconfirmedCount: number
+  readonly activeDraftId: string | null
   readonly commitLifecycle: StudioCommitLifecycle
   readonly discardPending: () => void
 }
@@ -147,6 +154,14 @@ export interface StudyWorkspaceViewProps {
   readonly study: StudioStudyItem
   readonly sliceIndex: number
   readonly activeDraftId: string | null
+  readonly readOnly?: boolean
+  readonly availableOperationIds?: readonly string[]
+  readonly initialCommentId?: string | null
+  readonly focusCommentCommand?: {
+    readonly commentId: string
+    readonly nonce: number
+    readonly requestId?: string
+  } | null
   readonly onSliceChange: (
     projectId: string,
     volumeId: string,
@@ -169,6 +184,22 @@ export interface StudyWorkspaceViewProps {
     readonly head: ArtifactRef
     readonly approvedHead: ArtifactRef | null
   }) => void
+  readonly onFrameShown?: (payload: EmbedFrameShownPayload) => void
+  readonly onRevisionCommitted?: (payload: EmbedRevisionCommittedPayload) => void
+  readonly onCommentCreated?: (payload: EmbedCommentCreatedPayload) => void
+  readonly onCommentFocused?: (
+    payload: EmbedCommentFocusedPayload,
+    requestId?: string,
+  ) => void
+  readonly onCommentFocusError?: (
+    info: { readonly code: string; readonly message: string },
+    requestId?: string,
+  ) => void
+  readonly onWriteRejected?: (info: {
+    readonly code: string
+    readonly message: string
+  }) => void
+  readonly onWorkerUnavailable?: (message: string) => void
   readonly onUnsavedStateChange?: (state: StudyUnsavedGuardState) => void
   readonly onOpenImportSeg: (study: StudioStudyItem) => void
   readonly onReturnToProject: () => void
@@ -245,10 +276,21 @@ export function StudyWorkspaceView({
   study,
   sliceIndex,
   activeDraftId,
+  readOnly = false,
+  availableOperationIds,
+  initialCommentId = null,
+  focusCommentCommand = null,
   onSliceChange,
   onSelectDraft,
   onCreateDraft,
   onDraftHeadUpdated,
+  onFrameShown,
+  onRevisionCommitted,
+  onCommentCreated,
+  onCommentFocused,
+  onCommentFocusError,
+  onWriteRejected,
+  onWorkerUnavailable,
   onUnsavedStateChange,
   onOpenImportSeg,
   onReturnToProject,
@@ -462,6 +504,16 @@ export function StudyWorkspaceView({
           head: info.head,
           approvedHead: info.approvedHead,
         })
+        onRevisionCommitted?.({
+          projectId: study.projectId,
+          artifactRef: info.head,
+          revision: info.head.revision,
+          previousRef: info.previousHead,
+          draftId: info.draftId,
+          operationId: info.operationId,
+          commandId: info.commandId,
+          approvedHead: info.approvedHead,
+        })
       },
     })
   }, [
@@ -470,6 +522,7 @@ export function StudyWorkspaceView({
     activeSeg,
     onSelectDraft,
     onDraftHeadUpdated,
+    onRevisionCommitted,
     study.projectId,
     study.volumeRef.id,
   ])
@@ -492,6 +545,7 @@ export function StudyWorkspaceView({
     onUnsavedStateChange?.({
       dirty: draftState.hasUnconfirmedChanges,
       unconfirmedCount: draftState.unconfirmedCount,
+      activeDraftId: draftState.draftId,
       commitLifecycle: draftState.commitLifecycle,
       discardPending: () => {
         draftController.discardPending()
@@ -501,6 +555,7 @@ export function StudyWorkspaceView({
     onUnsavedStateChange,
     draftState.hasUnconfirmedChanges,
     draftState.unconfirmedCount,
+    draftState.draftId,
     draftState.commitLifecycle,
     draftController,
   ])
@@ -510,6 +565,7 @@ export function StudyWorkspaceView({
       onUnsavedStateChange?.({
         dirty: false,
         unconfirmedCount: 0,
+        activeDraftId: null,
         commitLifecycle: "idle",
         discardPending: () => {},
       })
@@ -739,6 +795,7 @@ export function StudyWorkspaceView({
 
   // Register live view session with Core on mount and disconnect cleanly on unmount / study switch
   React.useEffect(() => {
+    if (readOnly) return
     const projectClient = client.projects.open(study.projectId, { workspaceId })
     void projectClient.viewSessions
       .register(viewSessionId, {
@@ -754,7 +811,7 @@ export function StudyWorkspaceView({
         .disconnect(viewSessionId, { reason: "study_switched" })
         .catch(() => {})
     }
-  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId])
+  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, readOnly])
 
   // Expose live controller bridge for MS-44 Agent Presence & Playwright E2E verification
   React.useEffect(() => {
@@ -1559,8 +1616,35 @@ export function StudyWorkspaceView({
     )
   }, [activeTool])
 
+  const isReadOnly = React.useMemo(() => {
+    if (readOnly) return true
+    if (
+      Array.isArray(availableOperationIds) &&
+      availableOperationIds.length > 0
+    ) {
+      const canWriteOps =
+        availableOperationIds.includes("annotation.applyStroke") ||
+        availableOperationIds.includes("draft.create") ||
+        availableOperationIds.includes("segmentation.applyContour")
+      if (!canWriteOps) return true
+    }
+    return false
+  }, [readOnly, availableOperationIds])
+
   const handleCommitStroke = React.useCallback(
     (payload: StrokeCommitPayload) => {
+      if (isReadOnly) {
+        setDraftError({
+          code: "PERMISSION_DENIED",
+          message: "当前处于只读模式，禁止执行分割笔划写入。",
+          retryable: false,
+        })
+        onWriteRejected?.({
+          code: "PERMISSION_DENIED",
+          message: "Read-only session cannot apply segmentation strokes.",
+        })
+        return
+      }
       if (!activeSeg || !selectedSegmentId) return
       void draftController.enqueueStroke({
         baseSegmentation: activeSeg.ref,
@@ -1577,11 +1661,23 @@ export function StudyWorkspaceView({
         previewMask: payload.previewMask,
       })
     },
-    [activeSeg, selectedSegmentId, draftController],
+    [isReadOnly, onWriteRejected, activeSeg, selectedSegmentId, draftController],
   )
 
   const handleCommitContour = React.useCallback(
     (payload: ContourCommitPayload) => {
+      if (isReadOnly) {
+        setDraftError({
+          code: "PERMISSION_DENIED",
+          message: "当前处于只读模式，禁止执行矢量轮廓写入。",
+          retryable: false,
+        })
+        onWriteRejected?.({
+          code: "PERMISSION_DENIED",
+          message: "Read-only session cannot apply segmentation contours.",
+        })
+        return
+      }
       if (!activeSeg || !selectedSegmentId) return
       setActiveContourPoints([])
       const hiddenSegmentIds = segmentLayers
@@ -1599,7 +1695,7 @@ export function StudyWorkspaceView({
         hiddenSegmentIds,
       })
     },
-    [activeSeg, selectedSegmentId, segmentLayers, draftController],
+    [isReadOnly, onWriteRejected, activeSeg, selectedSegmentId, segmentLayers, draftController],
   )
 
   const commitActiveContourPoints = React.useCallback(() => {
@@ -1626,6 +1722,18 @@ export function StudyWorkspaceView({
   }, [activeTool, activeContourPoints, study.regularGrid, activePlane, crosshairVoxel, handleCommitContour])
 
   const handleCreateDraft = async () => {
+    if (isReadOnly) {
+      setDraftError({
+        code: "PERMISSION_DENIED",
+        message: "当前处于只读模式，禁止创建独立草稿。",
+        retryable: false,
+      })
+      onWriteRejected?.({
+        code: "PERMISSION_DENIED",
+        message: "Read-only session cannot create a segmentation draft.",
+      })
+      return
+    }
     if (!activeSeg) return
     const ownerProjectId = study.projectId
     const ownerVolumeId = study.volumeRef.id
@@ -1642,7 +1750,11 @@ export function StudyWorkspaceView({
       onSelectDraft(ownerProjectId, ownerVolumeId, created.draftId)
     } catch (err) {
       if (!mountedRef.current) return
-      setDraftError(toStudioDiagnosticError(err, "创建独立草稿失败。"))
+      const diag = toStudioDiagnosticError(err, "创建独立草稿失败。")
+      setDraftError(diag)
+      if (diag.code === "PERMISSION_DENIED" || diag.code === "UNAUTHORIZED") {
+        onWriteRejected?.({ code: diag.code, message: diag.message })
+      }
     } finally {
       if (mountedRef.current) {
         setIsCreatingDraft(false)
@@ -1878,7 +1990,22 @@ export function StudyWorkspaceView({
     crosshairVoxel[2],
   )
 
-  const canEdit = Boolean(activeSeg && selectedSegmentId)
+  const canEdit = Boolean(activeSeg && selectedSegmentId && !isReadOnly)
+
+  React.useEffect(() => {
+    if (spatialState.lastNotice?.code === "WORKER_UNAVAILABLE") {
+      onWorkerUnavailable?.(spatialState.lastNotice.message)
+    }
+  }, [spatialState.lastNotice, onWorkerUnavailable])
+
+  React.useEffect(() => {
+    if (draftState.lastError?.kind === "permission-denied") {
+      onWriteRejected?.({
+        code: draftState.lastError.code,
+        message: draftState.lastError.message,
+      })
+    }
+  }, [draftState.lastError, onWriteRejected])
 
   const selectedSegmentMeta = React.useMemo(
     () => activeSeg?.segments.find((s) => s.segmentId === selectedSegmentId) ?? null,
@@ -2321,7 +2448,7 @@ export function StudyWorkspaceView({
   }, [initialReviewId, handleOpenReviewDiff])
 
   const handleRelocateComment = React.useCallback(
-    async (commentId: string) => {
+    async (commentId: string, requestId?: string): Promise<boolean> => {
       const curSlice = getSliceIndexForPlane(crosshairVoxel, activePlane)
       const obs = computePlaneObservationMapping(
         study.regularGrid,
@@ -2350,7 +2477,16 @@ export function StudyWorkspaceView({
         },
         currentViewSnapshot: captureCurrentViewSnapshot(),
       })
-      if (!relocated) return
+      if (!relocated) {
+        onCommentFocusError?.(
+          {
+            code: "RESOURCE_NOT_FOUND",
+            message: `Spatial comment "${commentId}" could not be located in project "${study.projectId}".`,
+          },
+          requestId,
+        )
+        return false
+      }
       const targetVoxel = clampVoxel(study.regularGrid, relocated.targetVoxel)
       setActivePlane(relocated.targetPlane)
       setCrosshairVoxel(targetVoxel)
@@ -2359,6 +2495,17 @@ export function StudyWorkspaceView({
       setLiveAnnouncement(
         `已定位空间评论 ${commentId} 到 ${relocated.targetPlane} z=${relocated.targetSlice}。`,
       )
+      onCommentFocused?.(
+        {
+          projectId: study.projectId,
+          commentId,
+          targetPlane: relocated.targetPlane,
+          targetSlice: relocated.targetSlice,
+          targetVoxel,
+        },
+        requestId,
+      )
+      return true
     },
     [
       crosshairVoxel,
@@ -2373,8 +2520,31 @@ export function StudyWorkspaceView({
       commentReviewController,
       captureCurrentViewSnapshot,
       onSliceChange,
+      onCommentFocused,
+      onCommentFocusError,
     ],
   )
+
+  const focusedInitialCommentRef = React.useRef<string | null>(null)
+  React.useEffect(() => {
+    if (!initialCommentId || focusedInitialCommentRef.current === initialCommentId) {
+      return
+    }
+    focusedInitialCommentRef.current = initialCommentId
+    void handleRelocateComment(initialCommentId)
+  }, [initialCommentId, handleRelocateComment])
+
+  const lastFocusNonceRef = React.useRef<number>(0)
+  React.useEffect(() => {
+    if (!focusCommentCommand || focusCommentCommand.nonce === lastFocusNonceRef.current) {
+      return
+    }
+    lastFocusNonceRef.current = focusCommentCommand.nonce
+    void handleRelocateComment(
+      focusCommentCommand.commentId,
+      focusCommentCommand.requestId,
+    )
+  }, [focusCommentCommand, handleRelocateComment])
 
   const availableCommentSegments = React.useMemo(
     () =>
@@ -2436,11 +2606,27 @@ export function StudyWorkspaceView({
               ? `已发送只读询问 ${result.comment.commentId}。`
               : `已发送限定 ROI 修改请求 ${result.comment.commentId}。`,
         )
+        onCommentCreated?.({
+          projectId: study.projectId,
+          commentId: result.comment.commentId,
+          intent: action,
+          targetVolume: study.volumeRef,
+          targetSegmentation: effectiveSegRef,
+          anchorKind: stagedCommentAnchor.kind,
+          createdAt: result.comment.createdAt,
+        })
         return true
       }
       return false
     },
-    [stagedCommentAnchor, commentReviewController, effectiveSegRef],
+    [
+      stagedCommentAnchor,
+      commentReviewController,
+      effectiveSegRef,
+      onCommentCreated,
+      study.projectId,
+      study.volumeRef,
+    ],
   )
 
   const handleRefreshCommentsAndReviews = React.useCallback(() => {
@@ -2700,6 +2886,17 @@ export function StudyWorkspaceView({
       }}
       onFinalizeCommentRoi={finalizeCommentRoi}
       onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
+      onFrameRendered={(frameInfo) => {
+        onFrameShown?.({
+          projectId: study.projectId,
+          volumeRef: study.volumeRef,
+          segmentationRef: displayedSegRef,
+          plane: frameInfo.plane,
+          sliceIndex: frameInfo.sliceIndex,
+          widthPx: frameInfo.widthPx,
+          heightPx: frameInfo.heightPx,
+        })
+      }}
     />
   )
 
@@ -2781,6 +2978,15 @@ export function StudyWorkspaceView({
             <Badge variant="outline" data-testid="study-status-badge">
               {studyStatusLabel(study.status)}
             </Badge>
+            {isReadOnly ? (
+              <Badge
+                variant="outline"
+                data-testid="studio-readonly-badge"
+                className="border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+              >
+                只读模式 (Read-Only)
+              </Badge>
+            ) : null}
           </div>
 
           {/* Authoritative Status Pills (AC2): Current Revision, Approved Head (or null), Commit Lifecycle */}
@@ -4686,7 +4892,7 @@ export function StudyWorkspaceView({
               <Button
                 type="button"
                 size="xs"
-                disabled={isCreatingDraft}
+                disabled={isCreatingDraft || isReadOnly}
                 onClick={() => void handleCreateDraft()}
                 data-testid="study-create-draft-btn"
               >

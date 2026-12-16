@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Medical Spatial · Second-Site Iframe Embed Host</title>
+    <style>
+      :root {
+        --bg: #f6f5f2;
+        --panel: #ffffff;
+        --border: #dfdbd4;
+        --text: #1c1917;
+        --muted: #67605a;
+        --accent: #b85634;
+        --danger: #b42318;
+        --ok: #157f4b;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        height: 100vh;
+        display: grid;
+        grid-template-rows: auto 1fr;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 14px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+      }
+      .title-group {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .title-group h1 {
+        margin: 0;
+        font-size: 15px;
+      }
+      .pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: #faf9f7;
+      }
+      .pill.ok {
+        border-color: #86efac;
+        background: #ecfdf3;
+        color: var(--ok);
+      }
+      .pill.err {
+        border-color: #fca5a5;
+        background: #fef2f2;
+        color: var(--danger);
+      }
+      main {
+        display: grid;
+        grid-template-columns: 360px 1fr;
+        min-height: 0;
+      }
+      aside {
+        background: var(--panel);
+        border-right: 1px solid var(--border);
+        padding: 12px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .section {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .section h2 {
+        margin: 0;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      input[type="text"],
+      input[type="password"] {
+        width: 100%;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: var(--text);
+        background: #fff;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      button {
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: #fff;
+        color: var(--text);
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      button.danger {
+        border-color: #fca5a5;
+        color: var(--danger);
+        background: #fff5f5;
+      }
+      button:hover {
+        filter: brightness(0.97);
+      }
+      .timeline {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        max-height: 280px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .event-row {
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px;
+        background: #faf9f7;
+        word-break: break-word;
+      }
+      .event-row.inbound {
+        border-left: 3px solid var(--ok);
+      }
+      .event-row.outbound {
+        border-left: 3px solid var(--accent);
+      }
+      .event-row.error {
+        border-left: 3px solid var(--danger);
+        background: #fef2f2;
+      }
+      .stage {
+        position: relative;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        background: #14171d;
+      }
+      iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        flex: 1;
+        background: #0f1115;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="title-group">
+        <h1>Second-Site Embed Host (Cross-Origin)</h1>
+        <span class="pill" id="host-origin-pill" data-testid="host-origin-pill"></span>
+        <span class="pill" id="session-pill" data-testid="host-session-pill">session: (unmounted)</span>
+        <span class="pill" id="dirty-pill" data-testid="host-dirty-pill">dirty: false</span>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="btn-mount" data-testid="host-mount-btn">
+          Mount / Remount Iframe
+        </button>
+        <button type="button" id="btn-unmount" data-testid="host-unmount-btn">
+          Unmount
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <aside>
+        <div class="section">
+          <h2>1. Embed Target &amp; Scope</h2>
+          <label>
+            Studio Origin (distinct from Host)
+            <input type="text" id="input-studio-origin" data-testid="input-studio-origin" value="http://127.0.0.1:46301" />
+          </label>
+          <label>
+            Workspace ID
+            <input type="text" id="input-workspace-id" data-testid="input-workspace-id" value="" />
+          </label>
+          <label>
+            Project ID
+            <input type="text" id="input-project-id" data-testid="input-project-id" value="" />
+          </label>
+          <label>
+            Volume Ref (id@rev)
+            <input type="text" id="input-volume-ref" data-testid="input-volume-ref" value="" />
+          </label>
+          <label>
+            Segmentation Ref (id@rev)
+            <input type="text" id="input-seg-ref" data-testid="input-seg-ref" value="" />
+          </label>
+          <label>
+            Comment ID
+            <input type="text" id="input-comment-id" data-testid="input-comment-id" value="" />
+          </label>
+          <label>
+            Session Token (passed via postMessage, never in URL)
+            <input type="password" id="input-session-token" data-testid="input-session-token" value="" />
+          </label>
+          <label style="flex-direction: row; align-items: center; gap: 6px;">
+            <input type="checkbox" id="input-readonly" data-testid="input-readonly" />
+            <span>Open in Read-Only Embed Mode</span>
+          </label>
+        </div>
+
+        <div class="section">
+          <h2>2. Valid Protocol Commands</h2>
+          <div class="row">
+            <button type="button" class="primary" id="btn-open" data-testid="host-open-btn">
+              Send open
+            </button>
+            <button type="button" id="btn-focus-comment" data-testid="host-focus-comment-btn">
+              Send focusComment
+            </button>
+            <button type="button" id="btn-query-unsaved" data-testid="host-query-unsaved-btn">
+              queryUnsavedState
+            </button>
+            <button type="button" id="btn-close-check" data-testid="host-close-check-btn">
+              closeCheck
+            </button>
+          </div>
+        </div>
+
+        <div class="section">
+          <h2>3. Adversarial / Rejection Probes</h2>
+          <div class="row">
+            <button type="button" class="danger" id="btn-bad-version" data-testid="host-bad-version-btn">
+              Bad protocolVersion (9.9)
+            </button>
+            <button type="button" class="danger" id="btn-stale-session" data-testid="host-stale-session-btn">
+              Stale sessionId
+            </button>
+            <button type="button" class="danger" id="btn-unauth-project" data-testid="host-unauth-project-btn">
+              Unauthorized Project
+            </button>
+          </div>
+        </div>
+
+        <div class="section" style="flex: 1; min-height: 180px;">
+          <div class="row" style="justify-content: space-between;">
+            <h2>4. Message Timeline (<span id="timeline-count" data-testid="host-timeline-count">0</span>)</h2>
+            <button type="button" id="btn-clear-timeline">Clear</button>
+          </div>
+          <div class="timeline" id="timeline" data-testid="host-timeline"></div>
+        </div>
+      </aside>
+
+      <section class="stage" id="iframe-stage" data-testid="host-iframe-stage"></section>
+    </main>
+
+    <script>
+      (function () {
+        const PROTOCOL = "medical-spatial.studio.embed"
+        const PROTOCOL_VERSION = "1.0"
+
+        const params = new URLSearchParams(window.location.search)
+        const el = {
+          hostOriginPill: document.getElementById("host-origin-pill"),
+          sessionPill: document.getElementById("session-pill"),
+          dirtyPill: document.getElementById("dirty-pill"),
+          studioOrigin: document.getElementById("input-studio-origin"),
+          workspaceId: document.getElementById("input-workspace-id"),
+          projectId: document.getElementById("input-project-id"),
+          volumeRef: document.getElementById("input-volume-ref"),
+          segRef: document.getElementById("input-seg-ref"),
+          commentId: document.getElementById("input-comment-id"),
+          sessionToken: document.getElementById("input-session-token"),
+          readOnly: document.getElementById("input-readonly"),
+          timeline: document.getElementById("timeline"),
+          timelineCount: document.getElementById("timeline-count"),
+          stage: document.getElementById("iframe-stage"),
+        }
+
+        el.hostOriginPill.textContent = "host: " + window.location.origin
+        if (params.get("studioOrigin")) el.studioOrigin.value = params.get("studioOrigin")
+        if (params.get("workspaceId")) el.workspaceId.value = params.get("workspaceId")
+        if (params.get("projectId")) el.projectId.value = params.get("projectId")
+        if (params.get("volumeRef")) el.volumeRef.value = params.get("volumeRef")
+        if (params.get("segmentationRef")) el.segRef.value = params.get("segmentationRef")
+        if (params.get("commentId")) el.commentId.value = params.get("commentId")
+        if (params.get("sessionToken")) el.sessionToken.value = params.get("sessionToken")
+        if (params.get("readOnly") === "1" || params.get("readOnly") === "true") {
+          el.readOnly.checked = true
+        }
+
+        // Scrub sessionToken from host URL immediately if passed during scripted bootstrap.
+        if (params.has("sessionToken")) {
+          params.delete("sessionToken")
+          const cleaned = window.location.pathname + (params.toString() ? "?" + params.toString() : "")
+          window.history.replaceState(null, "", cleaned)
+        }
+
+        let currentIframe = null
+        let activeSessionId = null
+        let expectedStudioOrigin = null
+        let mountCount = 0
+        let requestSeq = 0
+        const events = []
+        const sessionHistory = []
+
+        function logEntry(direction, type, detail, isError) {
+          const entry = {
+            seq: events.length + 1,
+            at: new Date().toISOString(),
+            direction,
+            type,
+            detail,
+          }
+          events.push(entry)
+          el.timelineCount.textContent = String(events.length)
+          const row = document.createElement("div")
+          row.className = "event-row " + (isError ? "error" : direction)
+          row.setAttribute("data-event-type", type)
+          row.setAttribute("data-event-direction", direction)
+          row.textContent =
+            "[" +
+            entry.seq +
+            "] " +
+            direction.toUpperCase() +
+            " " +
+            type +
+            " " +
+            JSON.stringify(detail)
+          el.timeline.appendChild(row)
+          el.timeline.scrollTop = el.timeline.scrollHeight
+        }
+
+        function unmountIframe() {
+          if (currentIframe) {
+            currentIframe.remove()
+            currentIframe = null
+          }
+          activeSessionId = null
+          el.sessionPill.textContent = "session: (unmounted)"
+          el.sessionPill.className = "pill"
+        }
+
+        function mountIframe(overrides) {
+          unmountIframe()
+          mountCount += 1
+          const originStr = ((overrides && overrides.studioOrigin) || el.studioOrigin.value || "").trim()
+          const parsed = new URL(originStr)
+          expectedStudioOrigin = parsed.origin
+
+          const iframeUrl = new URL(expectedStudioOrigin + "/")
+          iframeUrl.searchParams.set("embed", "1")
+          iframeUrl.searchParams.set("parentOrigin", window.location.origin)
+          const wsId = ((overrides && overrides.workspaceId) || el.workspaceId.value || "").trim()
+          if (wsId) iframeUrl.searchParams.set("workspaceId", wsId)
+          const isRo =
+            overrides && typeof overrides.readOnly === "boolean"
+              ? overrides.readOnly
+              : el.readOnly.checked
+          if (isRo) iframeUrl.searchParams.set("readOnly", "1")
+
+          const iframe = document.createElement("iframe")
+          iframe.id = "studio-embed-iframe"
+          iframe.setAttribute("data-testid", "studio-embed-iframe")
+          iframe.setAttribute("data-mount-count", String(mountCount))
+          iframe.title = "Medical Spatial Studio Embed"
+          iframe.src = iframeUrl.toString()
+          el.stage.appendChild(iframe)
+          currentIframe = iframe
+
+          logEntry("outbound", "mount", {
+            mountCount,
+            studioOrigin: expectedStudioOrigin,
+            readOnly: isRo,
+          })
+          return mountCount
+        }
+
+        function sendCommand(type, payload, customEnvelope) {
+          if (!currentIframe || !currentIframe.contentWindow || !expectedStudioOrigin) {
+            logEntry("error", "hostNotMounted", { type }, true)
+            return null
+          }
+          requestSeq += 1
+          const requestId = "host-req-" + requestSeq
+          const envelope = Object.assign(
+            {
+              protocol: PROTOCOL,
+              protocolVersion: PROTOCOL_VERSION,
+              sessionId: activeSessionId,
+              requestId,
+              type,
+              payload: payload || {},
+            },
+            customEnvelope || {},
+          )
+          // Strictly post ONLY to exact expectedStudioOrigin — NEVER "*"!
+          currentIframe.contentWindow.postMessage(envelope, expectedStudioOrigin)
+          const safeLogPayload = Object.assign({}, envelope.payload)
+          if ("sessionToken" in safeLogPayload) safeLogPayload.sessionToken = "[redacted]"
+          if ("authToken" in safeLogPayload) safeLogPayload.authToken = "[redacted]"
+          logEntry("outbound", type, {
+            requestId: envelope.requestId,
+            protocolVersion: envelope.protocolVersion,
+            sessionId: envelope.sessionId,
+            payload: safeLogPayload,
+          })
+          return requestId
+        }
+
+        window.addEventListener("message", function (event) {
+          const data = event.data
+          if (!data || typeof data !== "object" || data.protocol !== PROTOCOL) {
+            return
+          }
+          if (!currentIframe || event.source !== currentIframe.contentWindow) {
+            logEntry("error", "rejectedWrongSource", { origin: event.origin }, true)
+            return
+          }
+          if (!expectedStudioOrigin || event.origin !== expectedStudioOrigin) {
+            logEntry("error", "rejectedOrigin", { origin: event.origin }, true)
+            return
+          }
+          if (data.protocolVersion !== PROTOCOL_VERSION) {
+            logEntry(
+              "error",
+              "rejectedVersion",
+              { protocolVersion: data.protocolVersion },
+              true,
+            )
+            return
+          }
+
+          if (data.type === "ready") {
+            activeSessionId = data.sessionId
+            sessionHistory.push(activeSessionId)
+            el.sessionPill.textContent = "session: " + activeSessionId
+            el.sessionPill.className = "pill ok"
+            logEntry("inbound", "ready", {
+              sessionId: data.sessionId,
+              capabilities: data.payload && data.payload.capabilities,
+            })
+            return
+          }
+
+          if (!activeSessionId || data.sessionId !== activeSessionId) {
+            logEntry(
+              "error",
+              "rejectedStaleInbound",
+              { receivedSessionId: data.sessionId, activeSessionId },
+              true,
+            )
+            return
+          }
+
+          if (data.type === "dirtyChanged" || data.type === "unsavedState") {
+            const dirty = Boolean(data.payload && data.payload.dirty)
+            const count = Number((data.payload && data.payload.pendingStrokeCount) || 0)
+            el.dirtyPill.textContent = "dirty: " + dirty + " (" + count + ")"
+            el.dirtyPill.className = dirty ? "pill err" : "pill ok"
+          }
+
+          logEntry(
+            "inbound",
+            data.type,
+            {
+              requestId: data.requestId || null,
+              sessionId: data.sessionId,
+              payload: data.payload,
+            },
+            data.type === "error",
+          )
+        })
+
+        document.getElementById("btn-mount").addEventListener("click", function () {
+          mountIframe()
+        })
+        document.getElementById("btn-unmount").addEventListener("click", function () {
+          unmountIframe()
+          logEntry("outbound", "unmount", { mountCount })
+        })
+        document.getElementById("btn-open").addEventListener("click", function () {
+          const payload = {
+            projectId: el.projectId.value.trim(),
+            readOnly: el.readOnly.checked,
+          }
+          if (el.workspaceId.value.trim()) payload.workspaceId = el.workspaceId.value.trim()
+          if (el.volumeRef.value.trim()) payload.volumeRef = el.volumeRef.value.trim()
+          if (el.segRef.value.trim()) payload.segmentationRef = el.segRef.value.trim()
+          if (el.commentId.value.trim()) payload.commentId = el.commentId.value.trim()
+          if (el.sessionToken.value.trim()) payload.sessionToken = el.sessionToken.value.trim()
+          sendCommand("open", payload)
+        })
+        document.getElementById("btn-focus-comment").addEventListener("click", function () {
+          sendCommand("focusComment", {
+            projectId: el.projectId.value.trim(),
+            commentId: el.commentId.value.trim(),
+          })
+        })
+        document.getElementById("btn-query-unsaved").addEventListener("click", function () {
+          sendCommand("queryUnsavedState", {})
+        })
+        document.getElementById("btn-close-check").addEventListener("click", function () {
+          sendCommand("closeCheck", { teardown: false })
+        })
+        document.getElementById("btn-bad-version").addEventListener("click", function () {
+          sendCommand("queryUnsavedState", {}, { protocolVersion: "9.9" })
+        })
+        document.getElementById("btn-stale-session").addEventListener("click", function () {
+          sendCommand(
+            "queryUnsavedState",
+            {},
+            { sessionId: "embed-sess-stale-previous-mount" },
+          )
+        })
+        document.getElementById("btn-unauth-project").addEventListener("click", function () {
+          sendCommand("open", { projectId: "proj-unauthorized-forbidden" })
+        })
+        document.getElementById("btn-clear-timeline").addEventListener("click", function () {
+          events.length = 0
+          el.timeline.innerHTML = ""
+          el.timelineCount.textContent = "0"
+        })
+
+        // Expose deterministic programmatic hook for E2E verification.
+        window.__EMBED_HOST__ = {
+          mountIframe,
+          unmountIframe,
+          sendCommand,
+          getEvents: () => events.slice(),
+          getActiveSessionId: () => activeSessionId,
+          getSessionHistory: () => sessionHistory.slice(),
+        }
+
+        if (params.get("autoMount") === "1") {
+          mountIframe()
+        }
+      })()
+    </script>
+  </body>
+</html>

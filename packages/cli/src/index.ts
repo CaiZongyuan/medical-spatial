@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn as nodeSpawn, type SpawnOptions } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import {
   createReadStream,
@@ -60,6 +61,7 @@ import {
   ExecWriteIntentSchema,
   type JobRecord,
   LocalCoordinateSystemSchema,
+  LoopbackHostSchema,
   type NiftiExportCompression,
   NiftiExportCompressionSchema,
   type NiftiExportVersion,
@@ -114,11 +116,17 @@ export interface MedicalCliIo {
   stderr: (chunk: string) => void
   env?: NodeJS.ProcessEnv
   fetch?: typeof globalThis.fetch
+  spawn?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnOptions,
+  ) => ReturnType<typeof nodeSpawn>
 }
 
 const USAGE_TEXT = `Usage: medical <command> [options]
 
 Commands:
+  serve                                 Start or attach to a local loopback Core service (add --web to mount Studio)
   health                                Check Core service, SQLite, and Python worker health
   workspace inspect                     Inspect workspace metadata, authorized projects, active jobs, and operations
   workspace backup                      Create a point-in-time consistent .msbackup.tar workspace backup (admin only)
@@ -444,6 +452,28 @@ Key Subcommands:
   segmentation inspect --segmentation <seg@rev>
   segmentation overlay --volume <vol@rev> --segmentation <seg@rev> --plane axial --index <z>
   segmentation components --segmentation <seg@rev> --segment <id> [--connectivity 6-face|18-edge|26-corner]
+`,
+  serve: `Usage: medical serve --workspace <dir> [options]
+
+Options:
+  --workspace <dir>                     Workspace root directory (required)
+  --workspace-id <id>                   Optional logical workspace ID (default: directory basename or existing ID)
+  --host <127.0.0.1|localhost|::1>      Loopback bind host (default: 127.0.0.1)
+  --port <n>                            Listening port (default: 43100, or 0 for ephemeral)
+  --web                                 Mount pre-built Studio static web bundle on the same origin
+  --web-dir <dir>                       Explicit path to built Studio dist directory (implies --web)
+  --allowed-embed-origins <csv>         Comma-separated exact http(s) origins allowed in CSP frame-ancestors
+  --allowed-import-roots <paths>        Optional authorized local import roots
+  --browser-token <token>               Optional explicit browser session token
+  --read-only-token <token>             Optional explicit read-only browser session token
+  --cli-token <token>                   Optional explicit CLI Bearer token
+  --no-persistent-worker                Disable persistent Python spatial worker warm-up
+  --json                                Print machine-readable startup JSON line on stdout
+
+Examples:
+  medical serve --workspace ./research
+  medical serve --workspace ./research --web --port 43100
+  medical serve --workspace ./research --web --web-dir ./apps/studio/dist --allowed-embed-origins http://127.0.0.1:46310
 `,
 }
 
@@ -1454,6 +1484,19 @@ export async function runMedicalCli(
         "source-quiesced": { type: "string" },
         "max-restore-bytes": { type: "string" },
         "max-restore-entries": { type: "string" },
+        host: { type: "string" },
+        port: { type: "string" },
+        "workspace-id": { type: "string" },
+        web: { type: "boolean" },
+        "web-dir": { type: "string" },
+        "allowed-embed-origins": { type: "string" },
+        "allowed-import-roots": { type: "string" },
+        "browser-token": { type: "string" },
+        "read-only-token": { type: "string" },
+        "cli-token": { type: "string" },
+        "browser-origin": { type: "string" },
+        "no-persistent-worker": { type: "boolean" },
+        "server-entry": { type: "string" },
       },
     })
 
@@ -1481,6 +1524,191 @@ export async function runMedicalCli(
         io.stdout(helpText)
       }
       return 0
+    }
+
+    // Local loopback service launcher (MS-63 / WEB-01.b) — zero static dependency on server or Studio!
+    if (cmd === "serve") {
+      const workspaceDirRaw = (values.workspace ?? positionals[1])?.trim()
+      if (!workspaceDirRaw) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: 'Missing required "--workspace <dir>" for "medical serve".',
+          httpStatus: 400,
+          retryable: false,
+          suggestions: ['Run: medical serve --workspace ./research [--web]'],
+        })
+      }
+
+      const rawHost = values.host?.trim() || "127.0.0.1"
+      const parsedHost = LoopbackHostSchema.safeParse(rawHost)
+      if (!parsedHost.success) {
+        throw new MedicalSpatialApiError({
+          code: "PERMISSION_DENIED",
+          message:
+            'Core service binds strictly to loopback hosts ("127.0.0.1", "localhost", or "::1").',
+          httpStatus: 403,
+          retryable: false,
+          details: { reason: "DISALLOWED_REMOTE_HOST" },
+        })
+      }
+
+      const rawPort = values.port?.trim()
+      let port = 43100
+      if (rawPort !== undefined) {
+        const parsedPort = Number(rawPort)
+        if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--port" must be an integer between 0 and 65535.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        port = parsedPort
+      }
+
+      const webEnabled = Boolean(values.web || values["web-dir"]?.trim())
+      const explicitWebDir = values["web-dir"]?.trim()
+      if (explicitWebDir) {
+        const resolvedWeb = resolve(explicitWebDir)
+        if (!existsSync(join(resolvedWeb, "index.html"))) {
+          throw new MedicalSpatialApiError({
+            code: "RESOURCE_NOT_FOUND",
+            message:
+              'Specified "--web-dir" does not contain a built index.html bundle.',
+            httpStatus: 404,
+            retryable: false,
+          })
+        }
+      }
+
+      const rawEmbedOrigins = values["allowed-embed-origins"]?.trim()
+      if (rawEmbedOrigins) {
+        const parts = rawEmbedOrigins
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        for (const origin of parts) {
+          let validOrigin = false
+          if (origin !== "*" && !origin.includes("*")) {
+            try {
+              const u = new URL(origin)
+              validOrigin =
+                (u.protocol === "http:" || u.protocol === "https:") &&
+                u.origin === origin &&
+                u.pathname === "/" &&
+                u.search === "" &&
+                u.hash === ""
+            } catch {
+              validOrigin = false
+            }
+          }
+          if (!validOrigin) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--allowed-embed-origins" requires comma-separated exact http(s) origins without wildcards or paths.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        }
+      }
+
+      const cliDir = dirname(fileURLToPath(import.meta.url))
+      const env = io.env ?? process.env
+      const serverEntryCandidates = [
+        values["server-entry"]?.trim(),
+        env.MS_SERVER_ENTRY?.trim(),
+        resolve(cliDir, "..", "..", "..", "apps", "server", "dist", "index.js"),
+        resolve(process.cwd(), "apps", "server", "dist", "index.js"),
+      ].filter((p): p is string => Boolean(p))
+
+      const serverEntry = serverEntryCandidates.find((p) => existsSync(p))
+      if (!serverEntry) {
+        throw new MedicalSpatialApiError({
+          code: "RESOURCE_NOT_FOUND",
+          message:
+            "Built Core server entrypoint not found. Run `pnpm build` or pass --server-entry / MS_SERVER_ENTRY.",
+          httpStatus: 404,
+          retryable: false,
+        })
+      }
+
+      const serverArgs: string[] = [
+        serverEntry,
+        "--workspace",
+        resolve(workspaceDirRaw),
+        "--host",
+        parsedHost.data,
+        "--port",
+        String(port),
+      ]
+      if (values["workspace-id"]?.trim()) {
+        serverArgs.push("--workspace-id", values["workspace-id"].trim())
+      }
+      if (webEnabled) {
+        serverArgs.push("--web")
+      }
+      if (explicitWebDir) {
+        serverArgs.push("--web-dir", resolve(explicitWebDir))
+      }
+      if (rawEmbedOrigins) {
+        serverArgs.push("--allowed-embed-origins", rawEmbedOrigins)
+      }
+      if (values["allowed-import-roots"]?.trim()) {
+        serverArgs.push("--allowed-import-roots", values["allowed-import-roots"].trim())
+      }
+      if (values["browser-token"]?.trim()) {
+        serverArgs.push("--browser-token", values["browser-token"].trim())
+      }
+      if (values["read-only-token"]?.trim()) {
+        serverArgs.push("--read-only-token", values["read-only-token"].trim())
+      }
+      if (values["cli-token"]?.trim()) {
+        serverArgs.push("--cli-token", values["cli-token"].trim())
+      }
+      if (values["browser-origin"]?.trim()) {
+        serverArgs.push("--browser-origin", values["browser-origin"].trim())
+      }
+      if (values["no-persistent-worker"]) {
+        serverArgs.push("--no-persistent-worker")
+      }
+      if (jsonMode) {
+        serverArgs.push("--json")
+      }
+
+      const spawnFn = io.spawn ?? nodeSpawn
+      const child = spawnFn(process.execPath, serverArgs, {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        io.stdout(typeof chunk === "string" ? chunk : chunk.toString("utf8"))
+      })
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        io.stderr(typeof chunk === "string" ? chunk : chunk.toString("utf8"))
+      })
+
+      const forwardSigint = () => {
+        child.kill("SIGINT")
+      }
+      const forwardSigterm = () => {
+        child.kill("SIGTERM")
+      }
+      process.on("SIGINT", forwardSigint)
+      process.on("SIGTERM", forwardSigterm)
+
+      const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
+        child.on("error", (err) => rejectExit(err))
+        child.on("close", (code) => resolveExit(code ?? 0))
+      }).finally(() => {
+        process.off("SIGINT", forwardSigint)
+        process.off("SIGTERM", forwardSigterm)
+      })
+
+      return exitCode
     }
 
     // Offline workspace backup verifier (MS-56 / BACKUP-01) — requires ZERO running Core server or token!

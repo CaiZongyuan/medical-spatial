@@ -115,6 +115,7 @@ export interface StudioDraftControllerOptions {
   readonly onHeadCommitted?: (info: {
     readonly projectId: string
     readonly draftId: string
+    readonly operationId: string
     readonly commandId?: string
     readonly previousHead: ArtifactRef
     readonly head: ArtifactRef
@@ -708,6 +709,8 @@ export class StudioDraftController {
       this.onHeadCommitted?.({
         projectId: this.projectId,
         draftId: res.draftId,
+        operationId: "segmentation.applyContour",
+        commandId: res.commandId,
         previousHead: res.previousHead,
         head: res.head,
         approvedHead: res.approvedHead,
@@ -804,6 +807,8 @@ export class StudioDraftController {
           this.onHeadCommitted?.({
             projectId: this.projectId,
             draftId,
+            operationId: "draft.undo",
+            commandId: res.commandId,
             previousHead: res.previousHead,
             head: res.head,
             approvedHead: this.approvedHead,
@@ -885,6 +890,8 @@ export class StudioDraftController {
           this.onHeadCommitted?.({
             projectId: this.projectId,
             draftId,
+            operationId: "draft.redo",
+            commandId: res.commandId,
             previousHead: res.previousHead,
             head: res.head,
             approvedHead: this.approvedHead,
@@ -1159,6 +1166,7 @@ export class StudioDraftController {
       this.onHeadCommitted?.({
         projectId: this.projectId,
         draftId: receipt.draftId,
+        operationId: "annotation.applyStroke",
         commandId: ev.commandId,
         previousHead: receipt.previousHead,
         head: receipt.head,
