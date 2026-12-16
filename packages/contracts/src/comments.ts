@@ -11,6 +11,8 @@ import {
 } from "./mask-checkpoint.js"
 import {
   ObservationPlaneSchema,
+  ObservationSamplingScaleSchema,
+  ObservationSourceKindSchema,
   ObservationTransformsAppliedSchema,
 } from "./obs.js"
 import { ArtifactRefSchema, SCHEMA_VERSION, Vec3Schema } from "./spatial.js"
@@ -133,6 +135,18 @@ export const CommentObservationRefSchema = z.looseObject({
   sourceViewportRevision: z.number().int().nonnegative().optional(),
   windowWidth: z.number().finite().positive().optional(),
   windowLevel: z.number().finite().optional(),
+  sourceKind: ObservationSourceKindSchema.optional(),
+  samplingScale: ObservationSamplingScaleSchema.optional(),
+  hasDepthBuffer: z.boolean().optional(),
+  hasPickRayHit: z.boolean().optional(),
+  hasDepthOrPickRay: z.boolean().optional(),
+  pickRayHitLPS: Vec3Schema.nullable().optional(),
+  missingFrame: z.boolean().optional(),
+  missingFrameFlag: z.boolean().optional(),
+  suitableForPreciseWrite: z.boolean().optional(),
+  isNativeResolution: z.boolean().optional(),
+  downsampleFactor: z.number().finite().positive().optional(),
+  providerDownsampleScale: z.number().finite().positive().optional(),
 })
 export type CommentObservationRef = z.infer<typeof CommentObservationRefSchema>
 

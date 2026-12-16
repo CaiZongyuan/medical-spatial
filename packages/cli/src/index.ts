@@ -172,8 +172,10 @@ Commands:
   algorithm read-roi                    Read an authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests
   algorithm submit-result               Validate and atomically publish an externally computed uploaded mask or JSON measurement
   algorithm inspect-result              Inspect a published external algorithm result and its declared vs Core-measured provenance
+  image overview                        Produce multi-scale overview (orientation, LPS coverage, segment bboxes, stride/downsample thumbnail)
+  image montage                         Render ordered multi-slice montage PNG with per-tile LPS mapping and missing-frame flags
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
-  image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
+  image crop                            Render headless cropped ROI PNG with edge clamping, direct anchor, orthogonal planes & LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
   viewer snapshot                       Request live browser viewport snapshot (reports UI_SESSION_UNAVAILABLE headless)
   nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
@@ -487,7 +489,10 @@ function parseCliObservationCommonFlags(values: {
   "flip-h"?: boolean
   "flip-v"?: boolean
   scale?: string
+  downsample?: string
+  "provider-scale"?: string
   "allow-missing-frame"?: boolean
+  run?: string
 }) {
   const hasAnyCropBound =
     values.u0 !== undefined ||
@@ -554,7 +559,19 @@ function parseCliObservationCommonFlags(values: {
     ...(values.scale !== undefined
       ? { scaleFactor: parseFiniteNumArg(values.scale, "scale") }
       : {}),
+    ...(values.downsample !== undefined
+      ? { downsampleFactor: parseSignedIntArg(values.downsample, "downsample") }
+      : {}),
+    ...(values["provider-scale"] !== undefined
+      ? {
+          providerDownsampleScale: parseFiniteNumArg(
+            values["provider-scale"],
+            "provider-scale",
+          ),
+        }
+      : {}),
     ...(values["allow-missing-frame"] ? { allowMissingFrame: true } : {}),
+    ...(values.run?.trim() ? { runId: values.run.trim() } : {}),
   }
 }
 
@@ -990,6 +1007,19 @@ export async function runMedicalCli(
         "flip-h": { type: "boolean" },
         "flip-v": { type: "boolean" },
         scale: { type: "string" },
+        downsample: { type: "string" },
+        "provider-scale": { type: "string" },
+        stride: { type: "string" },
+        slices: { type: "string" },
+        "start-slice": { type: "string" },
+        count: { type: "string" },
+        columns: { type: "string" },
+        rows: { type: "string" },
+        gutter: { type: "string" },
+        "anchor-lps": { type: "string" },
+        orthogonal: { type: "boolean" },
+        "orthogonal-planes": { type: "string" },
+        "no-allow-missing-frames": { type: "boolean" },
         "allow-missing-frame": { type: "boolean" },
         u0: { type: "string" },
         u1: { type: "string" },
@@ -2442,6 +2472,170 @@ export async function runMedicalCli(
       }
       const volume = parsePinnedArtifactRef(volArg)
 
+      if (sub === "overview") {
+        const plane = parsePlaneArg(values.plane)
+        const segmentation = values.segmentation?.trim()
+          ? parsePinnedArtifactRef(values.segmentation.trim())
+          : undefined
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const common = parseCliObservationCommonFlags(values)
+        const obs = await projectClient.observations.overview({
+          volume,
+          ...(segmentation ? { segmentation } : {}),
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          ...(values.opacity !== undefined
+            ? { opacity: parseFiniteNumArg(values.opacity, "opacity") }
+            : {}),
+          plane,
+          ...(values.index !== undefined
+            ? { representativeSliceIndex: parseSignedIntArg(values.index, "index") }
+            : {}),
+          ...(common.downsampleFactor !== undefined
+            ? { downsampleFactor: common.downsampleFactor }
+            : {}),
+          ...(values.stride !== undefined
+            ? { sliceStride: parseSignedIntArg(values.stride, "stride") }
+            : {}),
+          ...(common.windowWidth !== undefined
+            ? { windowWidth: common.windowWidth }
+            : {}),
+          ...(common.windowLevel !== undefined
+            ? { windowLevel: common.windowLevel }
+            : {}),
+          ...(common.rotateDeg !== undefined ? { rotateDeg: common.rotateDeg } : {}),
+          ...(common.flipHorizontal !== undefined
+            ? { flipHorizontal: common.flipHorizontal }
+            : {}),
+          ...(common.flipVertical !== undefined
+            ? { flipVertical: common.flipVertical }
+            : {}),
+          ...(common.providerDownsampleScale !== undefined
+            ? { providerDownsampleScale: common.providerDownsampleScale }
+            : {}),
+          ...(common.runId ? { runId: common.runId } : {}),
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.overview",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Overview: ${obs.observationId} ${obs.plane}[${obs.representativeSliceIndex}] ${obs.widthPx}x${obs.heightPx} downsample=${obs.downsampleFactor} stride=${obs.sliceStride} segments=${obs.segmentBoundingBoxes.length} asset=${obs.image.assetId}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "montage") {
+        const plane = parsePlaneArg(values.plane)
+        const segmentation = values.segmentation?.trim()
+          ? parsePinnedArtifactRef(values.segmentation.trim())
+          : undefined
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const sliceIndices = values.slices?.trim()
+          ? values.slices
+              .split(",")
+              .map((s) => parseSignedIntArg(s.trim(), "slices"))
+          : undefined
+        const startSlice =
+          values["start-slice"] !== undefined
+            ? parseSignedIntArg(values["start-slice"], "start-slice")
+            : undefined
+        const count =
+          values.count !== undefined
+            ? parseSignedIntArg(values.count, "count")
+            : undefined
+        const stride =
+          values.stride !== undefined
+            ? parseSignedIntArg(values.stride, "stride")
+            : undefined
+        const columns =
+          values.columns !== undefined
+            ? parseSignedIntArg(values.columns, "columns")
+            : undefined
+        const rows =
+          values.rows !== undefined
+            ? parseSignedIntArg(values.rows, "rows")
+            : undefined
+        const gutterPx =
+          values.gutter !== undefined
+            ? parseSignedIntArg(values.gutter, "gutter")
+            : undefined
+        const common = parseCliObservationCommonFlags(values)
+        const obs = await projectClient.observations.montage({
+          volume,
+          ...(segmentation ? { segmentation } : {}),
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          ...(values.opacity !== undefined
+            ? { opacity: parseFiniteNumArg(values.opacity, "opacity") }
+            : {}),
+          plane,
+          ...(sliceIndices ? { sliceIndices } : {}),
+          ...(startSlice !== undefined ? { startSlice } : {}),
+          ...(count !== undefined ? { count } : {}),
+          ...(stride !== undefined ? { stride } : {}),
+          ...(columns !== undefined ? { columns } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          ...(gutterPx !== undefined ? { gutterPx } : {}),
+          ...(values["no-allow-missing-frames"]
+            ? { allowMissingFrames: false }
+            : {}),
+          ...common,
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.montage",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Montage: ${obs.observationId} ${obs.plane} ${obs.columns}x${obs.rows} tiles=${obs.tileCount} missing=${obs.missingFrameCount} ${obs.widthPx}x${obs.heightPx} asset=${obs.image.assetId}\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "slice") {
         if (values.index === undefined) {
           throw new MedicalSpatialApiError({
@@ -2462,7 +2656,10 @@ export async function runMedicalCli(
           flipHorizontal: common.flipHorizontal,
           flipVertical: common.flipVertical,
           scaleFactor: common.scaleFactor,
+          downsampleFactor: common.downsampleFactor,
+          providerDownsampleScale: common.providerDownsampleScale,
           allowMissingFrame: common.allowMissingFrame,
+          ...(common.runId ? { runId: common.runId } : {}),
         })
 
         const outInfo = await maybeWriteObservationPng(
@@ -2498,11 +2695,24 @@ export async function runMedicalCli(
           values.index !== undefined
             ? parseSignedIntArg(values.index, "index")
             : undefined
+        const anchorLPS = values["anchor-lps"]?.trim()
+          ? (parseFloatTupleArg(values["anchor-lps"].trim(), 3, "anchor-lps") as Vec3)
+          : undefined
+        const commentId = values.comment?.trim() || undefined
+        const orthogonalPlanes = values["orthogonal-planes"]?.trim()
+          ? values["orthogonal-planes"]
+              .split(",")
+              .map((p) => parsePlaneArg(p.trim()))
+          : undefined
 
         const obs = await projectClient.observations.crop({
           volume,
           plane,
           ...(sliceIndex !== undefined ? { sliceIndex } : {}),
+          ...(anchorLPS ? { anchorLPS } : {}),
+          ...(commentId ? { commentId } : {}),
+          ...(values.orthogonal ? { includeOrthogonalPlanes: true } : {}),
+          ...(orthogonalPlanes ? { orthogonalPlanes } : {}),
           ...parseCliObservationCommonFlags(values),
         })
 
@@ -2573,6 +2783,7 @@ export async function runMedicalCli(
           ...(pointsLPS ? { pointsLPS } : {}),
           ...(voxelsIjk ? { voxelsIjk } : {}),
           ...(roiIjk ? { roiIjk } : {}),
+          ...(values.run?.trim() ? { runId: values.run.trim() } : {}),
         })
 
         if (jsonMode) {
@@ -2597,7 +2808,7 @@ export async function runMedicalCli(
 
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown image subcommand "${sub ?? ""}". Expected "slice", "crop", or "sample".`,
+        message: `Unknown image subcommand "${sub ?? ""}". Expected "overview", "montage", "slice", "crop", or "sample".`,
         httpStatus: 400,
         retryable: false,
       })

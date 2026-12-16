@@ -185,10 +185,18 @@ import {
 import {
   ImageCropInputSchema,
   ImageCropOutputSchema,
+  ImageMontageInputSchema,
+  ImageMontageOutputSchema,
+  ImageOverviewInputSchema,
+  ImageOverviewOutputSchema,
   ImageSampleInputSchema,
   ImageSampleOutputSchema,
   ImageSliceInputSchema,
   ImageSliceOutputSchema,
+  MontageTileSchema,
+  ObservationBudgetExceededDetailsSchema,
+  ObservationViewStateSchema,
+  Screenshot3DPointPromotionInputSchema,
   SegmentationOverlayInputSchema,
   SegmentationOverlayOutputSchema,
   SliceObservationSchema,
@@ -196,6 +204,10 @@ import {
   ViewerSnapshotOutputSchema,
   WorkerImageCropRequestSchema,
   WorkerImageCropResponseSchema,
+  WorkerImageMontageRequestSchema,
+  WorkerImageMontageResponseSchema,
+  WorkerImageOverviewRequestSchema,
+  WorkerImageOverviewResponseSchema,
   WorkerImageSampleRequestSchema,
   WorkerImageSampleResponseSchema,
   WorkerImageSliceRequestSchema,
@@ -526,6 +538,7 @@ import {
   ResearchRunLinkedJobSchema,
   ResearchRunManifestPayloadSchema,
   ResearchRunObservationEvidenceSchema,
+  ResearchRunObservationLedgerSchema,
   ResearchRunObservationRefSchema,
   ResearchRunPinnedAssetSchema,
   ResearchRunPreservedOutputsSchema,
@@ -942,6 +955,14 @@ export interface ContractJsonSchemas {
     WorkerAnnotationApplyStrokeRequest: Record<string, unknown>
     WorkerAnnotationApplyStrokeResponse: Record<string, unknown>
     SliceObservation: Record<string, unknown>
+    ObservationViewState: Record<string, unknown>
+    ObservationBudgetExceededDetails: Record<string, unknown>
+    Screenshot3DPointPromotionInput: Record<string, unknown>
+    ImageOverviewInput: Record<string, unknown>
+    ImageOverviewOutput: Record<string, unknown>
+    ImageMontageInput: Record<string, unknown>
+    ImageMontageOutput: Record<string, unknown>
+    MontageTile: Record<string, unknown>
     ImageSliceInput: Record<string, unknown>
     ImageSliceOutput: Record<string, unknown>
     ImageCropInput: Record<string, unknown>
@@ -952,6 +973,10 @@ export interface ContractJsonSchemas {
     SegmentationOverlayOutput: Record<string, unknown>
     ViewerSnapshotInput: Record<string, unknown>
     ViewerSnapshotOutput: Record<string, unknown>
+    WorkerImageOverviewRequest: Record<string, unknown>
+    WorkerImageOverviewResponse: Record<string, unknown>
+    WorkerImageMontageRequest: Record<string, unknown>
+    WorkerImageMontageResponse: Record<string, unknown>
     WorkerImageSliceRequest: Record<string, unknown>
     WorkerImageSliceResponse: Record<string, unknown>
     WorkerImageCropRequest: Record<string, unknown>
@@ -1285,6 +1310,7 @@ export interface ContractJsonSchemas {
     ResearchRunEvidenceAnomaly: Record<string, unknown>
     ResearchRunPinnedAsset: Record<string, unknown>
     ResearchRunObservationEvidence: Record<string, unknown>
+    ResearchRunObservationLedger: Record<string, unknown>
     ResearchRunArchivedOutputArtifact: Record<string, unknown>
     ResearchRunVerdictSnapshot: Record<string, unknown>
     ResearchRunArchiveStepRecord: Record<string, unknown>
@@ -1814,6 +1840,32 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ObservationViewState: z.toJSONSchema(
+        ObservationViewStateSchema,
+      ) as Record<string, unknown>,
+      ObservationBudgetExceededDetails: z.toJSONSchema(
+        ObservationBudgetExceededDetailsSchema,
+      ) as Record<string, unknown>,
+      Screenshot3DPointPromotionInput: z.toJSONSchema(
+        Screenshot3DPointPromotionInputSchema,
+      ) as Record<string, unknown>,
+      ImageOverviewInput: z.toJSONSchema(ImageOverviewInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageOverviewOutput: z.toJSONSchema(ImageOverviewOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageMontageInput: z.toJSONSchema(ImageMontageInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageMontageOutput: z.toJSONSchema(ImageMontageOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      MontageTile: z.toJSONSchema(MontageTileSchema) as Record<string, unknown>,
       ImageSliceInput: z.toJSONSchema(ImageSliceInputSchema) as Record<
         string,
         unknown
@@ -1850,6 +1902,18 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       >,
       ViewerSnapshotOutput: z.toJSONSchema(
         ViewerSnapshotOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerImageOverviewRequest: z.toJSONSchema(
+        WorkerImageOverviewRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageOverviewResponse: z.toJSONSchema(
+        WorkerImageOverviewResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerImageMontageRequest: z.toJSONSchema(
+        WorkerImageMontageRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageMontageResponse: z.toJSONSchema(
+        WorkerImageMontageResponseSchema,
       ) as Record<string, unknown>,
       WorkerImageSliceRequest: z.toJSONSchema(
         WorkerImageSliceRequestSchema,
@@ -2945,6 +3009,9 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       ResearchRunObservationEvidence: z.toJSONSchema(
         ResearchRunObservationEvidenceSchema,
+      ) as Record<string, unknown>,
+      ResearchRunObservationLedger: z.toJSONSchema(
+        ResearchRunObservationLedgerSchema,
       ) as Record<string, unknown>,
       ResearchRunArchivedOutputArtifact: z.toJSONSchema(
         ResearchRunArchivedOutputArtifactSchema,

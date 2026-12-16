@@ -137,6 +137,10 @@ import {
   HistoryRestoreOutputSchema,
   type ImageCropOutput,
   ImageCropOutputSchema,
+  type ImageMontageOutput,
+  ImageMontageOutputSchema,
+  type ImageOverviewOutput,
+  ImageOverviewOutputSchema,
   type ImageSampleOutput,
   ImageSampleOutputSchema,
   type ImageSliceOutput,
@@ -157,9 +161,30 @@ import {
   NiftiInspectHeaderOutputSchema,
   type NiftiMaskSegmentInput,
   NiftiVolumePayloadSchema,
+  type MontagePixelRect,
+  type MontageTile,
+  type MontageTileMappingLike,
+  type MontagePixelToLpsResult,
+  type ObservationBudgetCounters,
+  type ObservationBudgetExceededDetails,
+  type ObservationBudgetRemaining,
   type ObservationCrop2D,
+  type ObservationNarrowingOption,
   type ObservationPlane,
   type ObservationRotateDeg,
+  type ObservationRunAccounting,
+  type ObservationSamplingScale,
+  type ObservationUncoveredRange,
+  type ObservationViewState,
+  type ObservationWriteEligibilityResult,
+  type ObservationWriteGrounding,
+  type OverviewSegmentBbox,
+  type ProviderDownsampledMapping,
+  type ResearchRunObservationLedger,
+  type ResearchRunObservationLedgerEntry,
+  type Screenshot3DPointPromotionInput,
+  type Screenshot3DPointPromotionResult,
+  type VolumeOrientationMetadata,
   type OperationDescriptor,
   OperationDescriptorSchema,
   type OperationReceipt,
@@ -390,16 +415,49 @@ import {
   type WorldToPixelProjection,
   type WorkspaceInspectOutput,
   WorkspaceInspectOutputSchema,
+  applyProviderDownsampleMapping,
+  checkObservationWriteEligibility,
+  montagePixelToLps,
+  pixelToLps,
   pixelToWorldLPS,
+  validate3DScreenshotPointPromotion,
   worldLPSToPixel,
 } from "@medical-spatial/contracts"
 
 export {
+  applyProviderDownsampleMapping,
+  checkObservationWriteEligibility,
+  montagePixelToLps,
+  pixelToLps,
   pixelToWorldLPS,
+  validate3DScreenshotPointPromotion,
   worldLPSToPixel,
   type SliceObservation,
   type SliceObservationPlaneMapping,
   type WorldToPixelProjection,
+  type ProviderDownsampledMapping,
+  type MontageTileMappingLike,
+  type MontagePixelToLpsResult,
+  type Screenshot3DPointPromotionInput,
+  type Screenshot3DPointPromotionResult,
+  type ObservationWriteGrounding,
+  type ObservationWriteEligibilityResult,
+  type ObservationViewState,
+  type ObservationSamplingScale,
+  type ObservationBudgetCounters,
+  type ObservationBudgetRemaining,
+  type ObservationRunAccounting,
+  type ObservationNarrowingOption,
+  type ObservationUncoveredRange,
+  type ObservationBudgetExceededDetails,
+  type VolumeOrientationMetadata,
+  type OverviewSegmentBbox,
+  type MontagePixelRect,
+  type MontageTile,
+  type ImageOverviewOutput,
+  type ImageMontageOutput,
+  type ResearchRunObservationLedger,
+  type ResearchRunObservationLedgerEntry,
   type ImageSliceOutput,
   type ImageCropOutput,
   type ImageSampleOutput,
@@ -1656,24 +1714,44 @@ export interface UpdateSegmentSemanticsResult
   readonly replayed: boolean
 }
 
-export interface ImageSliceOptions {
+export interface ImageOverviewOptions {
   readonly volume: ArtifactRef
+  readonly segmentation?: ArtifactRef
+  readonly segmentIds?: readonly string[]
+  readonly segmentColors?: Readonly<Record<string, RgbColor>>
+  readonly opacity?: number
   readonly plane?: ObservationPlane
-  readonly sliceIndex: number
+  readonly representativeSliceIndex?: number
+  readonly downsampleFactor?: number
+  readonly sliceStride?: number
   readonly windowWidth?: number
   readonly windowLevel?: number
   readonly rotateDeg?: ObservationRotateDeg
   readonly flipHorizontal?: boolean
   readonly flipVertical?: boolean
-  readonly scaleFactor?: number
-  readonly allowMissingFrame?: boolean
+  readonly flipX?: boolean
+  readonly flipY?: boolean
+  readonly providerDownsampleScale?: number
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
   readonly signal?: AbortSignal
 }
 
-export interface ImageCropOptions {
+export interface ImageMontageOptions {
   readonly volume: ArtifactRef
+  readonly segmentation?: ArtifactRef
+  readonly segmentIds?: readonly string[]
+  readonly segmentColors?: Readonly<Record<string, RgbColor>>
+  readonly opacity?: number
   readonly plane?: ObservationPlane
-  readonly sliceIndex?: number
+  readonly sliceIndices?: readonly number[]
+  readonly startSlice?: number
+  readonly count?: number
+  readonly stride?: number
+  readonly columns?: number
+  readonly rows?: number
+  readonly gutterPx?: number
   readonly crop?: ObservationCrop2D
   readonly centerLPS?: Vec3
   readonly sizePx?: [number, number]
@@ -1683,8 +1761,68 @@ export interface ImageCropOptions {
   readonly rotateDeg?: ObservationRotateDeg
   readonly flipHorizontal?: boolean
   readonly flipVertical?: boolean
+  readonly flipX?: boolean
+  readonly flipY?: boolean
+  readonly zoom?: number
   readonly scaleFactor?: number
+  readonly downsampleFactor?: number
+  readonly providerDownsampleScale?: number
+  readonly allowMissingFrames?: boolean
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ImageSliceOptions {
+  readonly volume: ArtifactRef
+  readonly plane?: ObservationPlane
+  readonly sliceIndex: number
+  readonly windowWidth?: number
+  readonly windowLevel?: number
+  readonly rotateDeg?: ObservationRotateDeg
+  readonly flipHorizontal?: boolean
+  readonly flipVertical?: boolean
+  readonly flipX?: boolean
+  readonly flipY?: boolean
+  readonly zoom?: number
+  readonly scaleFactor?: number
+  readonly downsampleFactor?: number
+  readonly providerDownsampleScale?: number
   readonly allowMissingFrame?: boolean
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ImageCropOptions {
+  readonly volume: ArtifactRef
+  readonly plane?: ObservationPlane
+  readonly sliceIndex?: number
+  readonly crop?: ObservationCrop2D
+  readonly centerLPS?: Vec3
+  readonly anchorLPS?: Vec3
+  readonly commentId?: string
+  readonly sizePx?: [number, number]
+  readonly extentMm?: [number, number]
+  readonly includeOrthogonalPlanes?: boolean
+  readonly orthogonalPlanes?: readonly ObservationPlane[]
+  readonly windowWidth?: number
+  readonly windowLevel?: number
+  readonly rotateDeg?: ObservationRotateDeg
+  readonly flipHorizontal?: boolean
+  readonly flipVertical?: boolean
+  readonly flipX?: boolean
+  readonly flipY?: boolean
+  readonly zoom?: number
+  readonly scaleFactor?: number
+  readonly downsampleFactor?: number
+  readonly providerDownsampleScale?: number
+  readonly allowMissingFrame?: boolean
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
   readonly signal?: AbortSignal
 }
 
@@ -1693,6 +1831,9 @@ export interface ImageSampleOptions {
   readonly pointsLPS?: readonly Vec3[]
   readonly voxelsIjk?: ReadonlyArray<readonly [number, number, number]>
   readonly roiIjk?: readonly [number, number, number, number, number, number]
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
   readonly signal?: AbortSignal
 }
 
@@ -1713,8 +1854,16 @@ export interface SegmentationOverlayOptions {
   readonly rotateDeg?: ObservationRotateDeg
   readonly flipHorizontal?: boolean
   readonly flipVertical?: boolean
+  readonly flipX?: boolean
+  readonly flipY?: boolean
+  readonly zoom?: number
   readonly scaleFactor?: number
+  readonly downsampleFactor?: number
+  readonly providerDownsampleScale?: number
   readonly allowMissingFrame?: boolean
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
   readonly signal?: AbortSignal
 }
 
@@ -2833,6 +2982,8 @@ export class ProjectClient {
   }
 
   readonly observations: {
+    overview: (options: ImageOverviewOptions) => Promise<ImageOverviewOutput>
+    montage: (options: ImageMontageOptions) => Promise<ImageMontageOutput>
     slice: (options: ImageSliceOptions) => Promise<ImageSliceOutput>
     crop: (options: ImageCropOptions) => Promise<ImageCropOutput>
     sample: (options: ImageSampleOptions) => Promise<ImageSampleOutput>
@@ -3164,6 +3315,8 @@ export class ProjectClient {
     })
 
     this.observations = Object.freeze({
+      overview: (options: ImageOverviewOptions) => this.imageOverview(options),
+      montage: (options: ImageMontageOptions) => this.imageMontage(options),
       slice: (options: ImageSliceOptions) => this.imageSlice(options),
       crop: (options: ImageCropOptions) => this.imageCrop(options),
       sample: (options: ImageSampleOptions) => this.imageSample(options),
@@ -6990,13 +7143,33 @@ export class ProjectClient {
     }
   }
 
-  async imageSlice(options: ImageSliceOptions): Promise<ImageSliceOutput> {
-    const res = await this.executeOperation<ImageSliceOutput>(
-      "image.slice",
+  async imageOverview(
+    options: ImageOverviewOptions,
+  ): Promise<ImageOverviewOutput> {
+    const res = await this.executeOperation<ImageOverviewOutput>(
+      "image.overview",
       {
         volume: options.volume,
+        ...(options.segmentation !== undefined
+          ? { segmentation: options.segmentation }
+          : {}),
+        ...(options.segmentIds !== undefined
+          ? { segmentIds: [...options.segmentIds] }
+          : {}),
+        ...(options.segmentColors !== undefined
+          ? { segmentColors: { ...options.segmentColors } }
+          : {}),
+        ...(options.opacity !== undefined ? { opacity: options.opacity } : {}),
         plane: options.plane ?? "axial",
-        sliceIndex: options.sliceIndex,
+        ...(options.representativeSliceIndex !== undefined
+          ? { representativeSliceIndex: options.representativeSliceIndex }
+          : {}),
+        ...(options.downsampleFactor !== undefined
+          ? { downsampleFactor: options.downsampleFactor }
+          : {}),
+        ...(options.sliceStride !== undefined
+          ? { sliceStride: options.sliceStride }
+          : {}),
         ...(options.windowWidth !== undefined
           ? { windowWidth: options.windowWidth }
           : {}),
@@ -7012,28 +7185,52 @@ export class ProjectClient {
         ...(options.flipVertical !== undefined
           ? { flipVertical: options.flipVertical }
           : {}),
-        ...(options.scaleFactor !== undefined
-          ? { scaleFactor: options.scaleFactor }
+        ...(options.flipX !== undefined ? { flipX: options.flipX } : {}),
+        ...(options.flipY !== undefined ? { flipY: options.flipY } : {}),
+        ...(options.providerDownsampleScale !== undefined
+          ? { providerDownsampleScale: options.providerDownsampleScale }
           : {}),
-        ...(options.allowMissingFrame !== undefined
-          ? { allowMissingFrame: options.allowMissingFrame }
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
           : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
       },
       { signal: options.signal },
     )
-    const syncRes = assertSyncOperationResponse(res, "image.slice")
-    return ImageSliceOutputSchema.parse(syncRes.data)
+    const syncRes = assertSyncOperationResponse(res, "image.overview")
+    return ImageOverviewOutputSchema.parse(syncRes.data)
   }
 
-  async imageCrop(options: ImageCropOptions): Promise<ImageCropOutput> {
-    const res = await this.executeOperation<ImageCropOutput>(
-      "image.crop",
+  async imageMontage(
+    options: ImageMontageOptions,
+  ): Promise<ImageMontageOutput> {
+    const res = await this.executeOperation<ImageMontageOutput>(
+      "image.montage",
       {
         volume: options.volume,
-        plane: options.plane ?? "axial",
-        ...(options.sliceIndex !== undefined
-          ? { sliceIndex: options.sliceIndex }
+        ...(options.segmentation !== undefined
+          ? { segmentation: options.segmentation }
           : {}),
+        ...(options.segmentIds !== undefined
+          ? { segmentIds: [...options.segmentIds] }
+          : {}),
+        ...(options.segmentColors !== undefined
+          ? { segmentColors: { ...options.segmentColors } }
+          : {}),
+        ...(options.opacity !== undefined ? { opacity: options.opacity } : {}),
+        plane: options.plane ?? "axial",
+        ...(options.sliceIndices !== undefined
+          ? { sliceIndices: [...options.sliceIndices] }
+          : {}),
+        ...(options.startSlice !== undefined
+          ? { startSlice: options.startSlice }
+          : {}),
+        ...(options.count !== undefined ? { count: options.count } : {}),
+        ...(options.stride !== undefined ? { stride: options.stride } : {}),
+        ...(options.columns !== undefined ? { columns: options.columns } : {}),
+        ...(options.rows !== undefined ? { rows: options.rows } : {}),
+        ...(options.gutterPx !== undefined ? { gutterPx: options.gutterPx } : {}),
         ...(options.crop !== undefined ? { crop: options.crop } : {}),
         ...(options.centerLPS !== undefined
           ? { centerLPS: options.centerLPS }
@@ -7057,12 +7254,146 @@ export class ProjectClient {
         ...(options.flipVertical !== undefined
           ? { flipVertical: options.flipVertical }
           : {}),
+        ...(options.flipX !== undefined ? { flipX: options.flipX } : {}),
+        ...(options.flipY !== undefined ? { flipY: options.flipY } : {}),
+        ...(options.zoom !== undefined ? { zoom: options.zoom } : {}),
         ...(options.scaleFactor !== undefined
           ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.downsampleFactor !== undefined
+          ? { downsampleFactor: options.downsampleFactor }
+          : {}),
+        ...(options.providerDownsampleScale !== undefined
+          ? { providerDownsampleScale: options.providerDownsampleScale }
+          : {}),
+        ...(options.allowMissingFrames !== undefined
+          ? { allowMissingFrames: options.allowMissingFrames }
+          : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "image.montage")
+    return ImageMontageOutputSchema.parse(syncRes.data)
+  }
+
+  async imageSlice(options: ImageSliceOptions): Promise<ImageSliceOutput> {
+    const res = await this.executeOperation<ImageSliceOutput>(
+      "image.slice",
+      {
+        volume: options.volume,
+        plane: options.plane ?? "axial",
+        sliceIndex: options.sliceIndex,
+        ...(options.windowWidth !== undefined
+          ? { windowWidth: options.windowWidth }
+          : {}),
+        ...(options.windowLevel !== undefined
+          ? { windowLevel: options.windowLevel }
+          : {}),
+        ...(options.rotateDeg !== undefined
+          ? { rotateDeg: options.rotateDeg }
+          : {}),
+        ...(options.flipHorizontal !== undefined
+          ? { flipHorizontal: options.flipHorizontal }
+          : {}),
+        ...(options.flipVertical !== undefined
+          ? { flipVertical: options.flipVertical }
+          : {}),
+        ...(options.flipX !== undefined ? { flipX: options.flipX } : {}),
+        ...(options.flipY !== undefined ? { flipY: options.flipY } : {}),
+        ...(options.zoom !== undefined ? { zoom: options.zoom } : {}),
+        ...(options.scaleFactor !== undefined
+          ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.downsampleFactor !== undefined
+          ? { downsampleFactor: options.downsampleFactor }
+          : {}),
+        ...(options.providerDownsampleScale !== undefined
+          ? { providerDownsampleScale: options.providerDownsampleScale }
           : {}),
         ...(options.allowMissingFrame !== undefined
           ? { allowMissingFrame: options.allowMissingFrame }
           : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "image.slice")
+    return ImageSliceOutputSchema.parse(syncRes.data)
+  }
+
+  async imageCrop(options: ImageCropOptions): Promise<ImageCropOutput> {
+    const res = await this.executeOperation<ImageCropOutput>(
+      "image.crop",
+      {
+        volume: options.volume,
+        plane: options.plane ?? "axial",
+        ...(options.sliceIndex !== undefined
+          ? { sliceIndex: options.sliceIndex }
+          : {}),
+        ...(options.crop !== undefined ? { crop: options.crop } : {}),
+        ...(options.centerLPS !== undefined
+          ? { centerLPS: options.centerLPS }
+          : {}),
+        ...(options.anchorLPS !== undefined
+          ? { anchorLPS: options.anchorLPS }
+          : {}),
+        ...(options.commentId !== undefined
+          ? { commentId: options.commentId }
+          : {}),
+        ...(options.sizePx !== undefined ? { sizePx: options.sizePx } : {}),
+        ...(options.extentMm !== undefined
+          ? { extentMm: options.extentMm }
+          : {}),
+        ...(options.includeOrthogonalPlanes !== undefined
+          ? { includeOrthogonalPlanes: options.includeOrthogonalPlanes }
+          : {}),
+        ...(options.orthogonalPlanes !== undefined
+          ? { orthogonalPlanes: [...options.orthogonalPlanes] }
+          : {}),
+        ...(options.windowWidth !== undefined
+          ? { windowWidth: options.windowWidth }
+          : {}),
+        ...(options.windowLevel !== undefined
+          ? { windowLevel: options.windowLevel }
+          : {}),
+        ...(options.rotateDeg !== undefined
+          ? { rotateDeg: options.rotateDeg }
+          : {}),
+        ...(options.flipHorizontal !== undefined
+          ? { flipHorizontal: options.flipHorizontal }
+          : {}),
+        ...(options.flipVertical !== undefined
+          ? { flipVertical: options.flipVertical }
+          : {}),
+        ...(options.flipX !== undefined ? { flipX: options.flipX } : {}),
+        ...(options.flipY !== undefined ? { flipY: options.flipY } : {}),
+        ...(options.zoom !== undefined ? { zoom: options.zoom } : {}),
+        ...(options.scaleFactor !== undefined
+          ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.downsampleFactor !== undefined
+          ? { downsampleFactor: options.downsampleFactor }
+          : {}),
+        ...(options.providerDownsampleScale !== undefined
+          ? { providerDownsampleScale: options.providerDownsampleScale }
+          : {}),
+        ...(options.allowMissingFrame !== undefined
+          ? { allowMissingFrame: options.allowMissingFrame }
+          : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
       },
       { signal: options.signal },
     )
@@ -7082,6 +7413,11 @@ export class ProjectClient {
           ? { voxelsIjk: options.voxelsIjk.map((v) => [...v]) }
           : {}),
         ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
       },
       { signal: options.signal },
     )
@@ -7131,12 +7467,26 @@ export class ProjectClient {
         ...(options.flipVertical !== undefined
           ? { flipVertical: options.flipVertical }
           : {}),
+        ...(options.flipX !== undefined ? { flipX: options.flipX } : {}),
+        ...(options.flipY !== undefined ? { flipY: options.flipY } : {}),
+        ...(options.zoom !== undefined ? { zoom: options.zoom } : {}),
         ...(options.scaleFactor !== undefined
           ? { scaleFactor: options.scaleFactor }
+          : {}),
+        ...(options.downsampleFactor !== undefined
+          ? { downsampleFactor: options.downsampleFactor }
+          : {}),
+        ...(options.providerDownsampleScale !== undefined
+          ? { providerDownsampleScale: options.providerDownsampleScale }
           : {}),
         ...(options.allowMissingFrame !== undefined
           ? { allowMissingFrame: options.allowMissingFrame }
           : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
       },
       { signal: options.signal },
     )

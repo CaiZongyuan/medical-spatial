@@ -14,6 +14,10 @@ import {
   SafePublicStringSchema,
 } from "./mask-checkpoint.js"
 import {
+  ObservationSamplingScaleSchema,
+  ObservationSourceKindSchema,
+} from "./obs.js"
+import {
   ArtifactRefSchema,
   AssetRefSchema,
   RegularGridSchema,
@@ -104,6 +108,20 @@ export const StrokeObservationMappingSchema = z.looseObject({
   widthPx: z.number().int().min(1).optional(),
   heightPx: z.number().int().min(1).optional(),
   pixelConvention: z.literal("zero-based pixel center").optional(),
+  sourceKind: ObservationSourceKindSchema.optional(),
+  samplingScale: ObservationSamplingScaleSchema.optional(),
+  hasDepthBuffer: z.boolean().optional(),
+  hasPickRayHit: z.boolean().optional(),
+  hasDepthOrPickRay: z.boolean().optional(),
+  pickRayHitLPS: Vec3Schema.nullable().optional(),
+  missingFrame: z.boolean().optional(),
+  missingFrameFlag: z.boolean().optional(),
+  suitableForPreciseWrite: z.boolean().optional(),
+  isNativeResolution: z.boolean().optional(),
+  downsampleFactor: z.number().finite().positive().optional(),
+  providerDownsampleScale: z.number().finite().positive().optional(),
+  providerDownsampleRatio: z.number().finite().positive().optional(),
+  scaleFactor: z.number().finite().positive().optional(),
 })
 
 export type StrokeObservationMapping = z.infer<

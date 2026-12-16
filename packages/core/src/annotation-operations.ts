@@ -40,6 +40,7 @@ import {
   type WorkerAnnotationApplyStrokeData,
   type WorkerAnnotationOtherSegmentInput,
   type WorkerAnnotationTargetSegmentInput,
+  checkObservationWriteEligibility,
 } from "@medical-spatial/contracts"
 import { sha256CanonicalJson } from "./canonical.js"
 import {
@@ -317,6 +318,17 @@ function validateObservationAndResolvePointsLPS(params: {
   let mappedFromPixel: Vec3[] | null = null
 
   if (obs !== undefined) {
+    // MS-40 AC2: Reject ungrounded 3D screenshots, missing frames, overview, and downsampled observations
+    const eligibility = checkObservationWriteEligibility(obs)
+    if (!eligibility.ok) {
+      throw new CoreStoreError(eligibility.code, eligibility.message, {
+        details: eligibility.details,
+        suggestions: [
+          "Request a native-resolution, non-missing-frame image.crop before applying precise edits.",
+        ],
+      })
+    }
+
     if (
       obs.expectedViewportRevision !== undefined &&
       obs.viewportRevision !== undefined &&
@@ -461,6 +473,26 @@ function validateObservationAndResolvePointsLPS(params: {
             plane: input.plane,
             sliceIndex: input.sliceIndex,
           },
+        },
+      )
+    }
+
+    // MS-40 AC2: Reject downsampled step vectors (> 1 voxel per displayed pixel) even if metadata flags were omitted
+    const stepUVoxNorm = Math.hypot(stepUIjk[0], stepUIjk[1], stepUIjk[2])
+    const stepVVoxNorm = Math.hypot(stepVIjk[0], stepVIjk[1], stepVIjk[2])
+    if (stepUVoxNorm > 1.01 || stepVVoxNorm > 1.01) {
+      throw new CoreStoreError(
+        "SPATIAL_MISMATCH",
+        `Observation pixel step spans (${stepUVoxNorm.toFixed(3)}, ${stepVVoxNorm.toFixed(3)}) voxels per pixel (> 1.0 native resolution); downsampled images cannot be used for precise writes.`,
+        {
+          details: {
+            reason: "DOWNSAMPLED_OBSERVATION",
+            stepUVoxelsPerPixel: Number(stepUVoxNorm.toFixed(6)),
+            stepVVoxelsPerPixel: Number(stepVVoxNorm.toFixed(6)),
+          },
+          suggestions: [
+            "Request a native-resolution image.crop (downsampleFactor=1, providerDownsampleScale=1) before editing.",
+          ],
         },
       )
     }

@@ -276,6 +276,16 @@ export function assertRunEventAuthorizedForPrincipal(params: {
       actionVerb,
     })
   }
+  if (event.observationRef?.companionImageAssetIds) {
+    for (const compAssetId of event.observationRef.companionImageAssetIds) {
+      assertAssetSegmentsAuthorizedForPrincipal({
+        principal: effectivePrincipal,
+        store,
+        assetId: compAssetId,
+        actionVerb,
+      })
+    }
+  }
 }
 
 export function assertRunAuthorizedForPrincipal(params: {
