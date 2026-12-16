@@ -100,7 +100,6 @@ const EDIT_ALLOWED_OPERATIONS: readonly string[] = [
   "draft.undo",
   "draft.redo",
   "history.diff",
-  "history.restore",
   "review.validateCandidate",
   "draft.submitReview",
 ]
@@ -881,6 +880,26 @@ export function assertCommentGrantAuthorizedInAuthHook(params: {
           suggestions: [
             'Issue an explicit comment.send(intent="edit") with allowedSegments and physical ROI before attempting mask writes.',
           ],
+        },
+      )
+    }
+
+    if (
+      params.operationId === "history.restore" ||
+      !grant.allowedOperations.includes(params.operationId)
+    ) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Operation "${params.operationId}" is not permitted under comment grant "${grantId}" (intent="${grant.intent}").`,
+        {
+          details: {
+            reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+            grantId,
+            commentId: grant.commentId,
+            intent: grant.intent,
+            operationId: params.operationId,
+            allowedOperations: grant.allowedOperations,
+          },
         },
       )
     }

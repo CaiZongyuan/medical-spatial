@@ -656,8 +656,34 @@ export class OperationRegistry {
     principal: AuthPrincipal,
     workspaceId?: string,
   ): string[] {
+    let grantAllowedOps: Set<string> | null = null
+    if (
+      typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+    ) {
+      if (workspaceId === undefined) {
+        return []
+      }
+      const grantId = principal.commentGrantId.trim()
+      let grant
+      try {
+        grant = this.resolveStore(workspaceId).getCommentGrant(grantId)
+      } catch {
+        return []
+      }
+      if (!grant || grant.status !== "active") {
+        return []
+      }
+      grantAllowedOps = new Set(
+        grant.allowedOperations.filter((opId) => opId !== "history.restore"),
+      )
+    }
+
     return this.listDescriptors()
       .filter((desc) => {
+        if (grantAllowedOps !== null && !grantAllowedOps.has(desc.id)) {
+          return false
+        }
         if (
           !desc.permissions.every((perm) =>
             hasPrincipalPermission(principal, perm),
@@ -730,6 +756,100 @@ export class OperationRegistry {
           "PERMISSION_DENIED",
           `Principal "${principal.actorId}" is not authorized for project "${projectId}" in workspace "${workspaceId}".`,
           { details: { workspaceId, projectId, operationId: definition.id } },
+        )
+      }
+    }
+
+    // B1 Central D03 Step 1 enforcement for principal.commentGrantId (STRICTLY BEFORE idempotency lookup!)
+    if (
+      typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+    ) {
+      const grantId = principal.commentGrantId.trim()
+      const store = this.resolveStore(workspaceId)
+      const grant = store.getCommentGrant(grantId)
+      if (!grant) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment authorization grant "${grantId}" bound to principal "${principal.actorId}" does not exist.`,
+          {
+            details: {
+              reason: "COMMENT_GRANT_NOT_FOUND",
+              grantId,
+              operationId: definition.id,
+            },
+          },
+        )
+      }
+      if (grant.status !== "active") {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment authorization grant "${grantId}" has status "${grant.status}" and is no longer active.`,
+          {
+            details: {
+              reason: "COMMENT_GRANT_INACTIVE",
+              grantId,
+              status: grant.status,
+              operationId: definition.id,
+            },
+          },
+        )
+      }
+      if (projectId === undefined) {
+        const isAskWrite = grant.intent === "ask" && definition.effect !== "read"
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Operation "${definition.id}" requires project context matching comment grant "${grantId}" (project "${grant.projectId}").`,
+          {
+            details: {
+              reason: isAskWrite
+                ? "COMMENT_INTENT_WRITE_FORBIDDEN"
+                : "COMMENT_GRANT_OPERATION_FORBIDDEN",
+              grantId,
+              commentId: grant.commentId,
+              intent: grant.intent,
+              operationId: definition.id,
+              allowedOperations: grant.allowedOperations,
+            },
+          },
+        )
+      }
+      if (grant.projectId !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Comment grant "${grantId}" does not belong to project "${projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_GRANT",
+              grantId,
+              projectId,
+              operationId: definition.id,
+            },
+          },
+        )
+      }
+      if (
+        definition.id === "history.restore" ||
+        !grant.allowedOperations.includes(definition.id)
+      ) {
+        const isAskWrite =
+          grant.intent === "ask" &&
+          (definition.effect !== "read" || definition.id === "comment.send")
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Operation "${definition.id}" is forbidden under comment grant "${grantId}" (intent="${grant.intent}").`,
+          {
+            details: {
+              reason: isAskWrite
+                ? "COMMENT_INTENT_WRITE_FORBIDDEN"
+                : "COMMENT_GRANT_OPERATION_FORBIDDEN",
+              grantId,
+              commentId: grant.commentId,
+              intent: grant.intent,
+              operationId: definition.id,
+              allowedOperations: grant.allowedOperations,
+            },
+          },
         )
       }
     }

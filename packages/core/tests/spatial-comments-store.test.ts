@@ -777,4 +777,317 @@ describe("MS-36 Spatial Comments — Migration v5, Geometry Validation, 3-Intent
     expect(reopened.listCommentReplies("cmt-roles")).toHaveLength(1)
     expect(reopened.verifyWorkspace().ok).toBe(true)
   })
+
+  it("enforces centralized principal.commentGrantId whitelist (B1), blocks history.restore under edit grant (B2), and guards grant-scoped drafts against boolean/split writes", async () => {
+    const dir = makeTempWorkspaceDir()
+    const store = WorkspaceStore.open({ workspaceDir: dir, workspaceId: "ws-ms36" })
+    openStores.push(store)
+
+    const { grid, volumeRef: volRef, segRef } = seedProjectWithVolumeAndSeg(store, "proj-a")
+    store.createProject({ projectId: "proj-b", name: "Other Project" })
+
+    const registry = new OperationRegistry({ resolveStore: () => store })
+    registerDefaultCoreOperations(registry)
+
+    const allPerms = [
+      SERVICE_PERMISSIONS.WORKSPACE_READ,
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      SERVICE_PERMISSIONS.PROJECT_WRITE,
+      SERVICE_PERMISSIONS.ARTIFACT_READ,
+      SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      SERVICE_PERMISSIONS.ASSET_READ,
+      SERVICE_PERMISSIONS.COMMENT_READ,
+      SERVICE_PERMISSIONS.COMMENT_WRITE,
+      SERVICE_PERMISSIONS.COMMENT_DISPATCH,
+    ]
+    const pEditor = makePrincipal("clinician-a", allPerms, {
+      allowedProjects: ["ws-ms36:*"],
+    })
+
+    await registry.execute({
+      operationId: "comment.create",
+      principal: pEditor,
+      workspaceId: "ws-ms36",
+      projectId: "proj-a",
+      idempotencyKey: "k-b1-cmt",
+      input: {
+        commentId: "cmt-b1",
+        volume: volRef,
+        target: segRef,
+        segmentId: "seg-tumor",
+        frameId: grid.spatial.frameId,
+        anchor: { kind: "point", pointLPS: voxelToLps(grid, 6, 6, 2) },
+        message: "Anchor for B1/B2 security checks",
+      },
+    })
+
+    await registry.execute({
+      operationId: "comment.send",
+      principal: pEditor,
+      workspaceId: "ws-ms36",
+      projectId: "proj-a",
+      idempotencyKey: "k-b1-ask",
+      input: {
+        commentId: "cmt-b1",
+        grantId: "cgrant-b1-ask",
+        intent: "ask",
+      },
+    })
+
+    await registry.execute({
+      operationId: "comment.send",
+      principal: pEditor,
+      workspaceId: "ws-ms36",
+      projectId: "proj-a",
+      idempotencyKey: "k-b1-edit",
+      input: {
+        commentId: "cmt-b1",
+        grantId: "cgrant-b1-edit",
+        intent: "edit",
+        allowedSegments: ["seg-tumor"],
+        roi: { roiIjk: [4, 9, 4, 9, 2, 3] },
+      },
+    })
+
+    // 1. Ask-bound principal even WITH full permissions gets strictly filtered catalog
+    const pAskBound = makePrincipal("agent-ask-bound", allPerms, {
+      actorType: "agent",
+      allowedProjects: ["ws-ms36:*"],
+      commentGrantId: "cgrant-b1-ask",
+    })
+    const askOps = registry.listAuthorizedOperationIds(pAskBound, "ws-ms36")
+    expect(askOps).toContain("comment.inspect")
+    expect(askOps).toContain("comment.reply")
+    expect(askOps).toContain("image.slice")
+    expect(askOps).not.toContain("comment.send")
+    expect(askOps).not.toContain("draft.create")
+    expect(askOps).not.toContain("segmentation.union")
+    expect(askOps).not.toContain("segmentation.components")
+    expect(askOps).not.toContain("spatial.resample")
+    expect(askOps).not.toContain("spatial.splitByPlane")
+    expect(askOps).not.toContain("history.restore")
+    // Fail-closed when workspaceId is omitted
+    expect(registry.listAuthorizedOperationIds(pAskBound)).toEqual([])
+
+    // 2. Ask-bound principal CANNOT self-escalate via comment.send(edit)
+    await expect(
+      registry.execute({
+        operationId: "comment.send",
+        principal: pAskBound,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b1-self-escalate",
+        input: {
+          commentId: "cmt-b1",
+          intent: "edit",
+          allowedSegments: ["seg-tumor"],
+          roi: { roiIjk: [4, 9, 4, 9, 2, 3] },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_INTENT_WRITE_FORBIDDEN" }),
+    })
+
+    // 3. Ask-bound principal CANNOT invoke unwired write/compute ops (segmentation.union, spatial.resample, spatial.splitByPlane, project.create)
+    await expect(
+      registry.execute({
+        operationId: "segmentation.union",
+        principal: pAskBound,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b1-union-deny",
+        input: {
+          operands: [
+            { segmentation: segRef, segmentId: "seg-tumor" },
+            { segmentation: segRef, segmentId: "seg-liver" },
+          ],
+          outputMode: "new-segmentation",
+          outputLabel: "Escaped",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_INTENT_WRITE_FORBIDDEN" }),
+    })
+
+    await expect(
+      registry.execute({
+        operationId: "spatial.resample",
+        principal: pAskBound,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b1-resample-deny",
+        input: {
+          source: volRef,
+          targetGrid: grid,
+          interpolation: "linear",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_INTENT_WRITE_FORBIDDEN" }),
+    })
+
+    await expect(
+      registry.execute({
+        operationId: "project.create",
+        principal: pAskBound,
+        workspaceId: "ws-ms36",
+        idempotencyKey: "k-b1-proj-deny",
+        input: { projectId: "proj-sneak", name: "Sneak" },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_INTENT_WRITE_FORBIDDEN" }),
+    })
+
+    // Cross-project check on grant-bound principal
+    await expect(
+      registry.execute({
+        operationId: "comment.list",
+        principal: pAskBound,
+        workspaceId: "ws-ms36",
+        projectId: "proj-b",
+        input: {},
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "CROSS_PROJECT_GRANT" }),
+    })
+
+    // 4. Edit-bound principal catalog excludes history.restore, comment.send, boolean, split, resample
+    const pEditBound = makePrincipal("agent-edit-bound", allPerms, {
+      actorType: "agent",
+      commentGrantId: "cgrant-b1-edit",
+    })
+    const editOps = registry.listAuthorizedOperationIds(pEditBound, "ws-ms36")
+    expect(editOps).toContain("draft.create")
+    expect(editOps).toContain("annotation.applyStroke")
+    expect(editOps).toContain("draft.undo")
+    expect(editOps).toContain("draft.redo")
+    expect(editOps).toContain("draft.submitReview")
+    expect(editOps).not.toContain("history.restore")
+    expect(editOps).not.toContain("comment.send")
+    expect(editOps).not.toContain("segmentation.union")
+    expect(editOps).not.toContain("spatial.splitByPlane")
+    expect(editOps).not.toContain("spatial.resample")
+
+    // Create a grant-scoped draft under cgrant-b1-edit
+    await registry.execute({
+      operationId: "draft.create",
+      principal: pEditBound,
+      workspaceId: "ws-ms36",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-draft",
+      input: {
+        draftId: "draft-b2-scoped",
+        base: segRef,
+        commentGrantId: "cgrant-b1-edit",
+      },
+    })
+
+    // 5. B2: history.restore REJECTED both for edit-bound principal AND for unrestricted caller targeting grant-scoped draft
+    await expect(
+      registry.execute({
+        operationId: "history.restore",
+        principal: pEditBound,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b2-restore-bound",
+        input: {
+          draftId: "draft-b2-scoped",
+          expectedHead: segRef,
+          restoreFrom: segRef,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_OPERATION_FORBIDDEN" }),
+    })
+
+    await expect(
+      registry.execute({
+        operationId: "history.restore",
+        principal: pEditor,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b2-restore-draft-scoped",
+        input: {
+          draftId: "draft-b2-scoped",
+          expectedHead: segRef,
+          restoreFrom: segRef,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_OPERATION_FORBIDDEN" }),
+    })
+
+    // 6. B1 draft-segment guard: boolean/components/splitByPlane targeting grant-scoped draft MUST fail with 403
+    await expect(
+      registry.execute({
+        operationId: "segmentation.union",
+        principal: pEditor,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b1-draft-union-deny",
+        input: {
+          operands: [
+            { segmentation: segRef, segmentId: "seg-tumor" },
+            { segmentation: segRef, segmentId: "seg-liver" },
+          ],
+          outputMode: "draft-segment",
+          draftId: "draft-b2-scoped",
+          expectedHead: segRef,
+          outputSegmentId: "seg-tumor",
+          outputLabel: "Tumor_1",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_OPERATION_FORBIDDEN" }),
+    })
+
+    await expect(
+      registry.execute({
+        operationId: "segmentation.components",
+        principal: pEditor,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b1-draft-comp-deny",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-tumor",
+          outputMode: "draft-segment",
+          draftId: "draft-b2-scoped",
+          expectedHead: segRef,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_OPERATION_FORBIDDEN" }),
+    })
+
+    await expect(
+      registry.execute({
+        operationId: "spatial.splitByPlane",
+        principal: pEditor,
+        workspaceId: "ws-ms36",
+        projectId: "proj-a",
+        idempotencyKey: "k-b1-draft-split-deny",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-tumor",
+          plane: { originLPS: voxelToLps(grid, 6, 6, 2), normalLPS: [1, 0, 0] },
+          outputMode: "draft-segment",
+          draftId: "draft-b2-scoped",
+          expectedHead: segRef,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_OPERATION_FORBIDDEN" }),
+    })
+  })
 })

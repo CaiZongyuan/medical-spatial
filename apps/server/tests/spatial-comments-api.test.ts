@@ -669,6 +669,138 @@ describe("MS-36 End-to-End Spatial Comments — Back-Projection Parity, 3-Intent
       const draftCheck = await alice.drafts.inspect(editDraft.draft.draftId)
       expect(draftCheck.draft.head.revision).toBe(2)
 
+      // 5e. B1 HTTP E2E: ask-bound bearer credential (even with full perms) CANNOT call comment.send(edit), segmentation.union, or spatial.resample!
+      const askBoundCred = svc.authManager.issueCredential({
+        principal: {
+          actorId: "agent-ask-bound-http",
+          actorType: "agent",
+          principalKind: "cli",
+          allowedWorkspaces: ["ws-ms36"],
+          allowedProjects: ["ws-ms36:proj-liver"],
+          permissions: [...fullPerms],
+          commentGrantId: askSent.grant.grantId,
+        },
+      })
+      const askBoundClient = createClient({
+        baseUrl: svc.baseUrl,
+        token: askBoundCred.token,
+        workspaceId: "ws-ms36",
+      }).projects.open("proj-liver")
+
+      await expect(
+        askBoundClient.comments.send({
+          commentId: basePolyCommentId,
+          intent: "edit",
+          allowedSegments: ["seg-tumor"],
+          roi: { useAnchorRoi: true },
+          idempotencyKey: "k-b1-http-self-escalate",
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        httpStatus: 403,
+        details: expect.objectContaining({
+          reason: "COMMENT_INTENT_WRITE_FORBIDDEN",
+        }),
+      })
+
+      await expect(
+        askBoundClient.executeOperation(
+          "segmentation.union",
+          {
+            operands: [
+              { segmentation: segImp.segmentation, segmentId: "seg-tumor" },
+              { segmentation: segImp.segmentation, segmentId: "seg-liver" },
+            ],
+            outputMode: "new-segmentation",
+            outputLabel: "SneakUnion",
+          },
+          { idempotencyKey: "k-b1-http-union-deny" },
+        ),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        httpStatus: 403,
+        details: expect.objectContaining({
+          reason: "COMMENT_INTENT_WRITE_FORBIDDEN",
+        }),
+      })
+
+      await expect(
+        askBoundClient.executeOperation(
+          "spatial.resample",
+          {
+            source: volImp.volume,
+            targetGrid: grid,
+            interpolation: "linear",
+          },
+          { idempotencyKey: "k-b1-http-resample-deny" },
+        ),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        httpStatus: 403,
+        details: expect.objectContaining({
+          reason: "COMMENT_INTENT_WRITE_FORBIDDEN",
+        }),
+      })
+
+      // 5f. B2 HTTP E2E: history.restore under active edit grant MUST be rejected with 403 COMMENT_GRANT_OPERATION_FORBIDDEN!
+      await expect(
+        agent.executeOperation(
+          "history.restore",
+          {
+            draftId: editDraft.draft.draftId,
+            expectedHead: inTriStroke.head,
+            restoreFrom: segImp.segmentation,
+            commentGrantId: editSent.grant.grantId,
+          },
+          { idempotencyKey: "k-b2-http-restore-deny" },
+        ),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        httpStatus: 403,
+        details: expect.objectContaining({
+          reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+        }),
+      })
+
+      // Prepare an open grant-scoped draft with both undo & redo stacks BEFORE approval advances approvedHead (for B3)
+      const staleCheckDraft = await agent.drafts.create({
+        draftId: "draft-b3-stale-check",
+        base: segImp.segmentation,
+        commentGrantId: editSent.grant.grantId,
+        idempotencyKey: "k-b3-draft",
+      })
+      const s1 = await agent.drafts.applyStroke({
+        draftId: staleCheckDraft.draft.draftId,
+        expectedHead: segImp.segmentation,
+        segmentId: "seg-tumor",
+        operation: "erase",
+        plane: "axial",
+        sliceIndex: targetSliceZ,
+        pointsLPS: [voxelToLps(grid, 11, 11, targetSliceZ)],
+        radiusMm: 0.4,
+        idempotencyKey: "k-b3-s1",
+      })
+      const s2 = await agent.drafts.applyStroke({
+        draftId: staleCheckDraft.draft.draftId,
+        expectedHead: s1.head,
+        segmentId: "seg-tumor",
+        operation: "erase",
+        plane: "axial",
+        sliceIndex: targetSliceZ,
+        pointsLPS: [voxelToLps(grid, 11, 12, targetSliceZ)],
+        radiusMm: 0.4,
+        idempotencyKey: "k-b3-s2",
+      })
+      const undoneOnce = await agent.drafts.undo({
+        draftId: staleCheckDraft.draft.draftId,
+        expectedHead: s2.head,
+        idempotencyKey: "k-b3-undo-pre",
+      })
+      const valStaleDraft = await agent.reviews.validateCandidate({
+        candidate: undoneOnce.head,
+        draftId: staleCheckDraft.draft.draftId,
+      })
+
       // 6. AC3 Stale Baseline Re-Check: Approve rev 2 -> approvedHead advances from null to seg-syn@2!
       const val2 = await agent.reviews.validateCandidate({
         candidate: inTriStroke.head,
@@ -730,6 +862,47 @@ describe("MS-36 End-to-End Spatial Comments — Back-Projection Parity, 3-Intent
       ).rejects.toMatchObject({
         code: "REVISION_CONFLICT",
         httpStatus: 409,
+        details: expect.objectContaining({ reason: "STALE_COMMENT_BASELINE" }),
+      })
+
+      // B3 HTTP E2E: draft.undo, draft.redo, and draft.submitReview on the open draft under the stale edit grant -> ALL 409 STALE_COMMENT_BASELINE!
+      await expect(
+        agent.drafts.undo({
+          draftId: staleCheckDraft.draft.draftId,
+          expectedHead: undoneOnce.head,
+          idempotencyKey: "k-b3-stale-undo-deny",
+        }),
+      ).rejects.toMatchObject({
+        code: "REVISION_CONFLICT",
+        httpStatus: 409,
+        details: expect.objectContaining({ reason: "STALE_COMMENT_BASELINE" }),
+      })
+
+      await expect(
+        agent.drafts.redo({
+          draftId: staleCheckDraft.draft.draftId,
+          expectedHead: undoneOnce.head,
+          idempotencyKey: "k-b3-stale-redo-deny",
+        }),
+      ).rejects.toMatchObject({
+        code: "REVISION_CONFLICT",
+        httpStatus: 409,
+        details: expect.objectContaining({ reason: "STALE_COMMENT_BASELINE" }),
+      })
+
+      await expect(
+        agent.drafts.submitReview({
+          draftId: staleCheckDraft.draft.draftId,
+          expectedCandidate: undoneOnce.head,
+          validationId: valStaleDraft.validationId,
+          expectedContentHash: valStaleDraft.contentHash,
+          reviewId: "rev-b3-stale-deny",
+          idempotencyKey: "k-b3-stale-submit-deny",
+        }),
+      ).rejects.toMatchObject({
+        code: "REVISION_CONFLICT",
+        httpStatus: 409,
+        details: expect.objectContaining({ reason: "STALE_COMMENT_BASELINE" }),
       })
 
       // Explicitly re-basing onto current approvedHead (seg-syn@2) succeeds!
