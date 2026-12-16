@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "releaseName": "medical-spatial-studio-web",
+  "releaseVersion": "0.1.0",
+  "releaseProfile": "studio-web-v1",
+  "installOrderPolicy": "Install Released Core v1.0 first, verify Core SHA256SUMS.txt and `/v1/health`, then unpack Web Studio v1.0 against the installed Core service via `medical serve --workspace <dir> --web --web-dir <studio-dir>`.",
+  "requiredCoreRelease": {
+    "releaseName": "medical-spatial-core",
+    "releaseVersion": "0.1.0",
+    "releaseProfile": "standalone-core-v1",
+    "sqliteSchemaVersion": 10,
+    "sqliteUpgradePath": "v1 -> v10",
+    "serviceProtocolVersion": 1,
+    "workerProtocolVersion": 1,
+    "contractSchemaVersion": 1,
+    "coreReleaseDocs": {
+      "sbom": "docs/release/core-v1/sbom.cdx.json",
+      "licenses": "docs/release/core-v1/licenses.json",
+      "compatibilityMatrix": "docs/release/core-v1/compatibility-matrix.json",
+      "apiAndPermissions": "docs/release/core-v1/api-and-permissions.md"
+    },
+    "coreCompatibilityMatrixSha256": "ae5c75757bda22e0172938a2e5f8884f7ec7df66e2737a0a06a45d3fb51b4467",
+    "coreSbomComponentCount": 107,
+    "coreReleaseArtifactCount": 17,
+    "lockfiles": {
+      "engine/spatial/uv.lock": {
+        "byteLength": 42776,
+        "sha256": "ca5c85a4f60ba31074fdd6171214e3f0074f8172da0f53fae2e5ffde9401b054"
+      },
+      "packages/sdk-python/uv.lock": {
+        "byteLength": 30932,
+        "sha256": "7594c0b9fc42dd98bc650fda5ccef61e0e1a03c73a366d0d7e99450d28247e28"
+      },
+      "pnpm-lock.yaml": {
+        "byteLength": 164614,
+        "sha256": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
+      }
+    }
+  },
+  "webBuildProvenance": {
+    "studioPackageName": "@medical-spatial/studio",
+    "studioVersion": "0.1.0",
+    "reactVersion": "^19.3.1",
+    "uiSdkVersion": "0.1.0-beta.25",
+    "viteVersion": "8.4.3",
+    "offlineSelfContained": true,
+    "externalCdnUrlCount": 0,
+    "bundledFontCount": 5,
+    "onlineLlmMandatory": false,
+    "defaultAssistantMode": "disabled (zero model init, zero extra image fetches)",
+    "assistantSessionStorage": "separate_from_core_sqlite"
+  },
+  "toolchain": {
+    "node": {
+      "supportedRange": ">=24.0.0 <25.0.0",
+      "verifiedVersion": "v24.18.0"
+    },
+    "pnpm": {
+      "supportedRange": ">=11.0.0",
+      "packageManager": "pnpm@11.22.0",
+      "verifiedVersion": "11.22.0"
+    },
+    "browser": {
+      "verifiedEngine": "Chromium 156 (WebGL2 + 2D Canvas fallback)",
+      "coldCacheOfflineVerified": true,
+      "webglFallbackVerified": true
+    }
+  },
+  "embedProtocol": {
+    "protocolId": "medical-spatial.studio.embed",
+    "protocolVersion": "1.0",
+    "frameAncestorsDefault": "'none'",
+    "wildcardOriginsForbidden": true,
+    "inboundCommands": [
+      "open",
+      "focusComment",
+      "queryUnsavedState",
+      "closeCheck"
+    ],
+    "outboundEvents": [
+      "ready",
+      "frameShown",
+      "dirtyChanged",
+      "revisionCommitted",
+      "commentCreated",
+      "commentFocused",
+      "unsavedState",
+      "closeCheckResult",
+      "error"
+    ]
+  },
+  "deliverables": {
+    "studioWebBundle": {
+      "archivePath": "web/studio-web-bundle-v1.0.tar.gz",
+      "sourcePath": "apps/studio/dist",
+      "offlineSelfContained": true
+    },
+    "embedHostExample": {
+      "archivePath": "examples/embed-host-v1.0.tar.gz",
+      "sourcePath": "examples/embed-host",
+      "externalNpmDependencies": 0
+    },
+    "optionalAgentPackages": [
+      {
+        "name": "@medical-spatial/agent-sdk",
+        "version": "0.1.0",
+        "scope": "web-optional-agent-sdk",
+        "workspacePath": "packages/agent-sdk",
+        "optional": true
+      },
+      {
+        "name": "@medical-spatial/agent-sdk-ui",
+        "version": "0.1.0",
+        "scope": "web-optional-agent-sdk-ui",
+        "workspacePath": "packages/agent-sdk-ui",
+        "optional": true
+      }
+    ],
+    "defaultCaseReference": {
+      "caseId": "CRLM-CT-1005",
+      "license": "CC-BY-4.0",
+      "manifestPath": "fixtures/default-case-crlm-ct-1005/manifest.json",
+      "aggregateInventorySha256": "e0dfe9b8e50b4513260d0a6ea15c6b8f785bb8247a6320ef43be6a2b3903f5f2"
+    },
+    "operatorDeliveryGuide": "docs/release/web-v1/delivery-guide.md"
+  },
+  "lockfiles": {
+    "pnpm-lock.yaml": {
+      "byteLength": 164614,
+      "sha256": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
+    }
+  },
+  "releaseArtifacts": [
+    {
+      "kind": "embed-host-bundle",
+      "packageName": "medical-spatial-embed-host",
+      "relativePath": "examples/embed-host-v1.0.tar.gz",
+      "mediaType": "application/gzip",
+      "byteLength": 7083,
+      "sha256": "3f750b973f42e1be0245561db4df293c86431645e3dba50c60a8ef44959653a0"
+    },
+    {
+      "kind": "optional-npm-tarball",
+      "packageName": "@medical-spatial/agent-sdk",
+      "relativePath": "npm/medical-spatial-agent-sdk-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 56368,
+      "sha256": "70d9afcb398833a40d3b8030547d1d0c1a063c976a7c72a8f7c426897aa068b6"
+    },
+    {
+      "kind": "optional-npm-tarball",
+      "packageName": "@medical-spatial/agent-sdk-ui",
+      "relativePath": "npm/medical-spatial-agent-sdk-ui-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 56970,
+      "sha256": "29e2a06c781504e8d822dbc9821a6845a9b6b49484feec5ba5d94ee36957fcaf"
+    },
+    {
+      "kind": "studio-web-bundle",
+      "packageName": "@medical-spatial/studio",
+      "relativePath": "web/studio-web-bundle-v1.0.tar.gz",
+      "mediaType": "application/gzip",
+      "byteLength": 505316,
+      "sha256": "343f39607befaf7c592c0e5aa94e59e3dbaf675fdd7b4500b29c379f7daeb675"
+    }
+  ],
+  "linkedEvidenceReports": {
+    "m5CorePerfAndStress": "docs/evidence/M5/MS-60.md",
+    "m5StandaloneCoreRelease": "docs/evidence/M5/MS-61.md",
+    "m5WebGeometryAndExchange": "docs/evidence/M5/MS-62.md",
+    "m5OfflineBundleAndIframe": "docs/evidence/M5/MS-63.md",
+    "m5StudioPiAssistant": "docs/evidence/M5/MS-68.md",
+    "m5AgentEvalBenchmark": "docs/evidence/M5/MS-69.md",
+    "m5WebStudioRelease": "docs/evidence/M5/MS-70.md"
+  },
+  "acceptanceVerdicts": {
+    "coreV1": {
+      "verdict": "PASS_WITH_DISCLOSED_CAVEAT",
+      "evidenceRef": "docs/evidence/M5/MS-61.md",
+      "summary": "Standalone Programmable Medical Core v1.0 verified independently in clean external directories (0 Studio/Agent/LLM deps, SQLite v10, 107 SBOM components, 0 unknown/copyleft licenses). Disclosed post-v1.0 caveat: 100-stroke rapid burst queued receipt p95 (MS-60) exceeds 250 ms target while preserving 100/100 correctness and 5.6–13.3 ms brush preview."
+    },
+    "webStudioV1": {
+      "verdict": "PASS_WITH_DISCLOSED_LIMITS",
+      "evidenceRef": "docs/evidence/M5/MS-70.md",
+      "summary": "Web Studio v1.0 verified installed on top of Released Core v1.0 in clean external directories: cold-cache offline boot (0 external requests, 0 console/page errors), upgrade failure -> safe rollback, all 3 paths (No-Model Deterministic, Assistant Collaboration, Second-Site iframe Embed), integrated Studio perf & memory separated from Minimal Host baseline, and all 4 required runtime diagnostics. Disclosed limits: cloud multimodal LLM remains unconfigured opt-in (honestly marked not_executed_unconfigured_credential) and MS-60 100-stroke burst receipt p95 caveat applies at the Core layer."
+    }
+  }
+}

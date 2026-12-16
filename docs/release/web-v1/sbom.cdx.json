@@ -1,0 +1,7548 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:0f041051-c7c7-5abd-8dbe-ba014a6337ba",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "bom-ref": "pkg:generic/medical-spatial-studio-web@0.1.0",
+      "type": "application",
+      "name": "medical-spatial-studio-web",
+      "version": "0.1.0",
+      "description": "Medical Spatial Studio Web v1.0 release (offline-capable Studio static bundle, zero-dependency second-site iframe embed host, and optional Shared Agent SDK packages) installed against Released Core v1.0.",
+      "purl": "pkg:generic/medical-spatial-studio-web@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "ms:releaseProfile",
+        "value": "studio-web-v1"
+      },
+      {
+        "name": "ms:requiredCoreReleaseVersion",
+        "value": "0.1.0"
+      },
+      {
+        "name": "ms:requiredCoreProtocolVersion",
+        "value": "1"
+      },
+      {
+        "name": "ms:requiredCoreWorkerProtocolVersion",
+        "value": "1"
+      },
+      {
+        "name": "ms:requiredCoreContractSchemaVersion",
+        "value": "1"
+      },
+      {
+        "name": "ms:requiredCoreSqliteSchemaVersion",
+        "value": "10"
+      },
+      {
+        "name": "ms:embedProtocol",
+        "value": "medical-spatial.studio.embed@1.0"
+      },
+      {
+        "name": "ms:offlineSelfContained",
+        "value": "true"
+      },
+      {
+        "name": "ms:onlineLlmMandatory",
+        "value": "false"
+      },
+      {
+        "name": "ms:coreServerBundled",
+        "value": "false"
+      },
+      {
+        "name": "ms:coreReleaseDocsRef",
+        "value": "docs/release/core-v1/sbom.cdx.json"
+      },
+      {
+        "name": "ms:coreSbomSha256",
+        "value": "23ffcc9c19549f5665afdd0b88d8795c3275bb90d2f918d9135c3bdd9a99c8e4"
+      },
+      {
+        "name": "ms:lockSha256:pnpm-lock.yaml",
+        "value": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
+      }
+    ]
+  },
+  "components": [
+    {
+      "bom-ref": "pkg:generic/medical-spatial-embed-host@0.1.0",
+      "type": "application",
+      "name": "medical-spatial-embed-host",
+      "version": "0.1.0",
+      "description": "Zero-dependency standalone second-site iframe host demonstrating cross-origin embed handshake, read-only enforcement, remount isolation, and adversarial message rejection.",
+      "purl": "pkg:generic/medical-spatial-embed-host@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3f750b973f42e1be0245561db4df293c86431645e3dba50c60a8ef44959653a0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-embed-host-example"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "examples/embed-host"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "type": "library",
+      "name": "@cornerstonejs/calculate-suv",
+      "version": "1.0.3",
+      "purl": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d92c1524acc2d43cf2c5dc49b4286df5d853343d861632f0861903cb20bbbc9ab9b4881b87180f935092c28bced69c66a326c05f38cec676ae6e59712e0a13fb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "type": "library",
+      "name": "@cornerstonejs/core",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "30a4298f9bbf3c67d10e670ae351b716382d8ce2ba25ce65027e91a5a5caac1a776804045c03b852e4d8c973f915d18a029f140704421152657c5fd3c6f255c7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "type": "library",
+      "name": "@cornerstonejs/metadata",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9de4b08db7503a253ee13329065ab72d7f2597bdb69deed8188a5368e9c7d12f978665e8555b3327d729aefa742b555b3e0d68988ab4ab0d86896286ea1686a3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "type": "library",
+      "name": "@cornerstonejs/utils",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fd67c7c158b5a43d362e8da43129941b0c8d90de8209cbdf514dccc5008cd2dc049e37d305b6549a799e0d632498fa322330c6b70fdc6e3b6a6509d1cf473b43"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "type": "library",
+      "name": "@dcmjs-org/core",
+      "version": "1.1.1",
+      "purl": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7ad309155db98403c36ac298b9d1e0d808f9486df02b5f50ad0d7c4a42c089b13f69d85b8b37af55571812f1aefd1e1ddaf56fe004e2b86726b0eaf329619f21"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "type": "library",
+      "name": "@dcmjs-org/legacy",
+      "version": "1.1.1",
+      "purl": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b1a3a9b3f3136aa36508cf2956e58bf60abb4a9e0e082a1fc1a4fabe2164f2145c9054f7231428e2532bd5d73d6e2d0adb6d8df14a8c98de09b9fed13b3bb235"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/aix-ppc64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/aix-ppc64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/aix-ppc64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5c4c5c3be76f2cabd5b4d4e26d24c17a3d4d0806da1a15a7f56c3564fc7cd2ab1a8613c57bff238163f421c84d7b41771f0914ee7f1e8e11fc6e3a27aa1b7c99"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/android-arm@0.28.2",
+      "type": "library",
+      "name": "@esbuild/android-arm",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/android-arm@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9175e888f55519072721818e79aa2fc0e511a678830694aae00d37aa443e04c42ab461ba1d86a9df19def42d4ed72a384d1deac65097e48aaa997e9f168d8baa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/android-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/android-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/android-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e587ca79e23ca967c16485febb6c590b76656f73acfe02d2dac6c428cf88e1939cb169874b658bcac09c4190c0151b250d45393a2ab8e207fa3d8375bc6c06e4"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/android-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/android-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/android-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3b7f3b8ad7bb4b353209ccb72505f83f86cbb4403b6cb2e4c7e7acbdee491e7c987cd4f1715a57668f6385d07495328de38833b442d3754ee74bc36bd7a16cd5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/darwin-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/darwin-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/darwin-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9f82aa90e42badac4725c82333546fc1b8a07d028828956933bc69f8ab318b2512ad17485e7b7bdd586b3c0c747d5e388607e62152a3c4c37d275b798f249593"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/darwin-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/darwin-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/darwin-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "baaeacb885983f7eeacc675d04a3f0e501103e2e8788b1ac3bb5269297f2698350dc3fab37ac3a59fc07fa7baa7065d6bdac06c31384ae83b86069c587de5acf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/freebsd-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/freebsd-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/freebsd-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9fe234053491228cbe77a44f2a7115c2a979530049a25cadbd8e2600e204268aca96a80f208f22c7ab25555adf6794e78fb825219be5a3295b07f1093cc5845f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/freebsd-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/freebsd-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/freebsd-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "efc5c94c992f3ecd24cf6c3ad77d353c98d797883bab726a898319fccff2548ef710706b0914e0921bbda2a1bbbcfaaaf9aff269d116f1a0fe6a02a5939c6b9a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-arm@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-arm",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-arm@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5e50e7bb6ab9ca8a9e9acfb16b2eb0480720f430c3ecaf512ca64404e3199b7724369241bce5f6d2d49f6f2f0a7ebae120d0f2bfd57661564a63f4a9a06248f3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a56e000b43f78adf1cedda3d315338a79d45cc7cdd33f4d9adeaeeae045c1c9d964dad55435088ab5f319dc7e9049c38a23922659aca5b6c8805604ff768fa52"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-ia32@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-ia32",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-ia32@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0986e78fbf07b08780f8386050a80509fbcdb131c584c32b8a752b319a435c95ca37c4f75d589367ffb0b47795c44598f1ec12cd314dfa74664b03b6b5968b51"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-loong64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-loong64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-loong64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6eec2477c9eca61e11f9a8d1bf0d2a3391e36bf4d7428c37a6dcd63b611b1bf72a70890796846b76506d425b21c98193345bdf91f279b693cb5646380edb0f7d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-mips64el@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-mips64el",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-mips64el@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "655ca46c3ca4ef9d7d57088d6fd2dc8fd9bc5cceafe55f6e28fbeb10c92411e7557b07fed22b6485a869e070e98044578702d1a56172a6c19b1bf27cb3442324"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-ppc64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-ppc64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-ppc64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0805e5f83b5df5452e25df2928a77087a30b9b7314322a8c3e6859ded4d25cfa9fc90def0e5e91e6165d67f918a232b8a1f5ed75f4afd6d16af17cd6c7785e35"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-riscv64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-riscv64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-riscv64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "19e5c27a3e0842d53507e4250d5f16fd146f6f32373bf4adb2cfbf6c25efe25665b3958646dbb66bedc9900de2e2a21494c5e970779b5a917c024261013a30b8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-s390x@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-s390x",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-s390x@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "dc7d707936193f1b7f58e841caccd06726d2f70e652b3527d450ccb2010285b1d64301d841045f071802719bcf8631df2b22632227afbcc98451ac09add63d0e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/linux-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/linux-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/linux-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e314d9af5154992a105b85c85a68addedcd0ad44d933e3773f45d5f3144e298179d177c8ef178ef74fb56d9bcdc3122e7d0f610d0551247e588603d517c03f1d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/netbsd-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/netbsd-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/netbsd-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b120134633de0c1837a5d807a107e8601a1bd752a4d4519af65ba2e51207642a029096bd40a96f977fef2b3daeb02998623b3bca6251ff6367b2a7be1e3b799f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/netbsd-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/netbsd-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/netbsd-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "96a9f3095fa633480800368a8a188283a89f81f5362f7879137deb35004dd58e0c6951a7cebcb39afbdfed41f1a6ba50744f21a6a2e8949f5197e4a42110e9cb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/openbsd-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/openbsd-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/openbsd-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "00bdaa2482c7ee5363ac3982403bddc4c7c0508bfc28c3593afaf0010f22f3ffe7b4bf457e584ec8c27c39948c05bf3f0165dedffe6fe52db4cb7cc2a1958aa1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/openbsd-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/openbsd-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/openbsd-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "42d8ae3f2b5c851c82e2bc142a17b125d40abc3b99ea15a5a22de282a3d03542424b5feff4488edd44ce5d1e80dc5a0ca387e700a6d625da9a23084ece1f2a13"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/openharmony-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/openharmony-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/openharmony-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5a48580e6a538cbbc6952700d6bc234549a197893ca174777086eda969842e053f7457871e51259710ef75670d255f6b6f309ec41e6fcfc82d35ec162e0093ed"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/sunos-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/sunos-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/sunos-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "18f3129133ad327bf653617c8317b8228eaa995b3e60aca9f37d84b6aab1af48459e0997437af3c32b5e966dc6227ed3e15be245495fdec3a004e89376f69fee"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/win32-arm64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/win32-arm64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/win32-arm64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3c886112413db8f06579106b404269527ecc06789b6736c6cd858f998df1f98a1583ff79cdb8c1e02c4f3ce43c979b5860ce2631a0ad845f3fd4321f05043259"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/win32-ia32@0.28.2",
+      "type": "library",
+      "name": "@esbuild/win32-ia32",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/win32-ia32@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "62625b7d396f53b49d9fd041fb83d1112e2807aa71812dfb30038d8fe841aff7295d2d5a04f297c4d9c36eef900963e3d28f5d832c5eabbf60e9ce4ff0a7ae60"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40esbuild/win32-x64@0.28.2",
+      "type": "library",
+      "name": "@esbuild/win32-x64",
+      "version": "0.28.2",
+      "purl": "pkg:npm/%40esbuild/win32-x64@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e5e6e9c6bde758cceb2ffae7508ef9e4992e79ed1b1cbfc6ab459317d96f729bfbdf0029e5ebbc31f0548162bd6e15af6638fbc97f1eb5fffcb48f0d7b2ebde6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40fontsource-variable/geist@5.3.1",
+      "type": "library",
+      "name": "@fontsource-variable/geist",
+      "version": "5.3.1",
+      "purl": "pkg:npm/%40fontsource-variable/geist@5.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b3cec73902795b40a36dc5257a8ad23c50991ecfcff22fdadcf97f39653a5342c0289018d351eec157b6251b21bb46a0642427b9ff12603643a7446e056377f3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40jridgewell/gen-mapping@0.3.5",
+      "type": "library",
+      "name": "@jridgewell/gen-mapping",
+      "version": "0.3.5",
+      "purl": "pkg:npm/%40jridgewell/gen-mapping@0.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2332fc66810320145613394271184e682ba963237981d20af90e9f6c574f0e0e87a97ea3a6422d9fb0c52295bd2d0cd71ba0dff6c03bf8e2a7ab4aa5cff19a42"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40jridgewell/remapping@2.3.5",
+      "type": "library",
+      "name": "@jridgewell/remapping",
+      "version": "2.3.5",
+      "purl": "pkg:npm/%40jridgewell/remapping@2.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2c8f6effe95a606e03b354c3292256d983eb22571560ec22d9f502eb1078de5b9e0a383157895f7ce0990ad605887e9334e5feb50297c7ded3e082876e1c8711"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40jridgewell/resolve-uri@3.1.3",
+      "type": "library",
+      "name": "@jridgewell/resolve-uri",
+      "version": "3.1.3",
+      "purl": "pkg:npm/%40jridgewell/resolve-uri@3.1.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9614ed8eda0402b5818e2b26b5f4bbeb54bd1e5ca7fa7219a8e6556286755e7f363cc34c56793e8e3fcd842e1f017193b3bc9d38d709891e6fc90053303bb6ee"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40jridgewell/set-array@1.2.1",
+      "type": "library",
+      "name": "@jridgewell/set-array",
+      "version": "1.2.1",
+      "purl": "pkg:npm/%40jridgewell/set-array@1.2.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "47c80b45365eca9d37ca6ccfffa2e297fdbcb46786133871d6ada4ef4dca19644023555dbcf217746ef4549736a40330dcd03a24a2f986116ed6c257d0c9e7fc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40jridgewell/sourcemap-codec@1.6.0",
+      "type": "library",
+      "name": "@jridgewell/sourcemap-codec",
+      "version": "1.6.0",
+      "purl": "pkg:npm/%40jridgewell/sourcemap-codec@1.6.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4fb8dffb9ce0b191f0349e25bd0eff69ecdbca4d27357fb32555a998703b558b04c7b6bbaabe5183921bb4916a920cdee58dacaeeab545463c43cdfb39dee217"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40jridgewell/trace-mapping@0.3.31",
+      "type": "library",
+      "name": "@jridgewell/trace-mapping",
+      "version": "0.3.31",
+      "purl": "pkg:npm/%40jridgewell/trace-mapping@0.3.31",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "cf3351f9275048327373c8e869e3fc410a0242bf0db98c76748232b65d507811191c9f6e5ba85e6ecad881bcfc849c1441aa374d608cb667d5f0dbb5b7038b03"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "type": "library",
+      "name": "@kitware/vtk.js",
+      "version": "36.4.1",
+      "purl": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bc78223994c74bbc20130e826eebfabd2fb3953c7c1e07a93eaab450c4d6c7a4fe39c98fdaa242191a472357933ea29c37649a10720aec34ac55ab531d9f4e3f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/agent-sdk-ui@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/agent-sdk-ui",
+      "version": "0.1.0",
+      "description": "Optional shared React assistant UI primitives (model picker, thinking picker, waiting line, status bar, grouped event timeline, and approval card) built on @medical-spatial/agent-sdk.",
+      "purl": "pkg:npm/%40medical-spatial/agent-sdk-ui@0.1.0",
+      "scope": "optional",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "29e2a06c781504e8d822dbc9821a6845a9b6b49484feec5ba5d94ee36957fcaf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-optional-agent-sdk-ui"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/agent-sdk-ui"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/agent-sdk@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/agent-sdk",
+      "version": "0.1.0",
+      "description": "Optional harness-agnostic Agent SDK runtime (model catalog, egress destination policy, thinking-level fallback, durable sessions, compaction, SSE resume, and receipt-first recovery).",
+      "purl": "pkg:npm/%40medical-spatial/agent-sdk@0.1.0",
+      "scope": "optional",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "70d9afcb398833a40d3b8030547d1d0c1a063c976a7c72a8f7c426897aa068b6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-optional-agent-sdk"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/agent-sdk"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/contracts",
+      "version": "0.1.0",
+      "description": "Consumed Released Core v1.0 client library (packages/contracts).",
+      "purl": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party-core-ref"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-client-consumed-by-web"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/contracts"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/imaging",
+      "version": "0.1.0",
+      "description": "Consumed Released Core v1.0 client library (packages/imaging).",
+      "purl": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party-core-ref"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-client-consumed-by-web"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/imaging"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/sdk",
+      "version": "0.1.0",
+      "description": "Consumed Released Core v1.0 client library (packages/sdk).",
+      "purl": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party-core-ref"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-client-consumed-by-web"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/sdk"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "type": "library",
+      "name": "@medical-spatial/spatial",
+      "version": "0.1.0",
+      "description": "Consumed Released Core v1.0 client library (packages/spatial).",
+      "purl": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party-core-ref"
+        },
+        {
+          "name": "ms:scope",
+          "value": "core-client-consumed-by-web"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "packages/spatial"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40medical-spatial/studio@0.1.0",
+      "type": "application",
+      "name": "@medical-spatial/studio",
+      "version": "0.1.0",
+      "description": "First-party offline-capable Medical Spatial Web Studio (React, UI SDK, Cornerstone3D MPR, Surface3D, annotation editor, review queue, research history, and optional Pi assistant panel).",
+      "purl": "pkg:npm/%40medical-spatial/studio@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "343f39607befaf7c592c0e5aa94e59e3dbaf675fdd7b4500b29c379f7daeb675"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "first-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-app"
+        },
+        {
+          "name": "ms:workspacePath",
+          "value": "apps/studio"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "type": "library",
+      "name": "@msgpack/msgpack",
+      "version": "2.8.0",
+      "purl": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "87dbb8bbf8e221129bab6e4f33ecf2993c96e9b853cc42ef3a851df80bd8ae258e00aa4b1a721a99a113de99c7628239898a61007048e1acb1d0c7a147e5553d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "type": "library",
+      "name": "@oozcitak/dom",
+      "version": "2.0.2",
+      "purl": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1a3a4a8644980b7323e3e95fc04c88d5daa7b0a4e0c06cb8f32b591219b803fc671fff33f4cdd95572abfd81908b7b822ecd401014bec794f624f8ae7840d6f3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "type": "library",
+      "name": "@oozcitak/infra",
+      "version": "2.0.2",
+      "purl": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "da0f84ee1a04d9d802cff00f3ce10ae6cdeb32126f37148c06b3fe53e8f5396b086ed4a95b1c65523ab5954f1122c149358bfb34c96756c0ae1dc533256fbcbc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/url@3.0.0",
+      "type": "library",
+      "name": "@oozcitak/url",
+      "version": "3.0.0",
+      "purl": "pkg:npm/%40oozcitak/url@3.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "64a7c44fc024d70b0b0222d635f16465cfc1ada0dc72e4c9291eacbd361ceec5636d1f88bb4bed5dd883318e28ea36859794d6d93952ee36cb978568bed00959"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oozcitak/util@10.0.0",
+      "type": "library",
+      "name": "@oozcitak/util",
+      "version": "10.0.0",
+      "purl": "pkg:npm/%40oozcitak/util@10.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8405f4a53ffbdf5f7434ba813cf592741546b5b63a54e85660adeaa87aad5d0d602bb912db2cf8fa2bec374ee1a49e88dda78cb4a3fa27a9e9b0428e033b932c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40oxc-project/types@0.161.0",
+      "type": "library",
+      "name": "@oxc-project/types",
+      "version": "0.161.0",
+      "purl": "pkg:npm/%40oxc-project/types@0.161.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f6f25dc1686696603f6eaca44b87dd44423b683bc28e862e717001f0046c2195852f1ff535e3578533e041a6fa66e0e9f7d7b1257065635998fe825feeb5d8aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-android-arm-eabi@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-android-arm-eabi",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-android-arm-eabi@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5efa2e3a60b0895e9eacb867e2ede0b734f7444fed5e6b46fb41d2e2beedd6c6d49922f32b8654b22f3f75ec5f6ff8c61209a3761fbdbd68ec3b3ea98e91f0d1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-android-arm64@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-android-arm64",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-android-arm64@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "629fa2559de33f296370b8c7fb4b89bdc599e069fddbe852a16c8427be982fb2e53d3d43e63c487618bbb4574025cb335551e7d1b1375e78d6b6878cad09c68c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-darwin-arm64@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-darwin-arm64",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-darwin-arm64@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bd1386c4b6de870a442739f3a15980b7aba702bad10815535c06819e57711c20120e17a73142e83e3a99ce45b09d0dffdb40bfa44463fda7534ebf4f4329e5eb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-darwin-x64@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-darwin-x64",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-darwin-x64@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "035d8d847a4d6140509facf24370e2e7c56f19d709203d8a9ddd3e7e33a2100f409ce625fc0e03eb5b2473f27fd83354e17501eafe7d00b86e250c0f505c575f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-freebsd-x64@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-freebsd-x64",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-freebsd-x64@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2501066c2232877262399c16778478009512a3483a7f88ddb092248058b356ac3fe7badcf23e1add5030f202547a14974c7d190cf4942564efb9ec6a663eb795"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-arm-gnueabihf@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-arm-gnueabihf",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-arm-gnueabihf@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b88a8839a54bf9f5dea67f78e7abc27dcea477555e8fd8ee0a24073f9e6d89f8ed28ebe5ea4e3355378450d7095075c249298381c4eebccb5053ca3d49a0d0ad"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-arm64-gnu@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-arm64-gnu",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-arm64-gnu@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "38b2c88dbb615dd576e6dbedd2dfc983594e41bdc1208051777170069211f30e692c95b94645b010453a8b372687c9130453b3efd30aba4a8daede4136e60b0b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-arm64-musl@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-arm64-musl",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-arm64-musl@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9bcd9cabff1e5631303478aa639d0f5a53141fb1f8d4f255ba3e01e62ea81e344bbecb79b9e96a7c4e2cb1dfa939c456d1b167e1ccb3679d205e29998219704a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-ppc64-gnu@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-ppc64-gnu",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-ppc64-gnu@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3c4d1ce05d1848512ef027b44270a823ade0b4542a4f65ab24cd8f18dde5711d225cbe8234b331f61d8dac67f89ce5aeac8be3281531f12274a25d758cdbe3f9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-s390x-gnu@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-s390x-gnu",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-s390x-gnu@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "759772cfa268a6eb3e1cfa0652716efb2db326805db9e5b0f965750779ce68a8bffec527c69ea08cb35895bfecadf3e7151fda497e27dc96dd85c9736600d10c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-x64-gnu@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-x64-gnu",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-x64-gnu@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "39184ee36abafaf1e6a6ef639ecd960775a805818b24b258aad1492d1a30d09f96a9d1a5b345ba5937d820f4ba534fe3e0947391c747fca1008b53daf3799c8d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-linux-x64-musl@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-linux-x64-musl",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-linux-x64-musl@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "eef7c5755004c4615fd8a87d44324ab480ff33fa7f043a215e35971e89c036616ef9c3e062aa53163b26eca80190a9c1a352d8733e324e7d5021297e5bd186cf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-openharmony-arm64@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-openharmony-arm64",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-openharmony-arm64@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c51f5c3e4e4eacf625bd57db9c8f5576899e786c1e7ae54095c67e29ea699648519261b7fb24965bbb40bdd3c27c7d2a5e9ad9512614acae737861fcfd8b3213"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-wasm32-wasi@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-wasm32-wasi",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-wasm32-wasi@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "062eea73f549cf876ec9e5d32759c8d073bf0fe99aa2735c227ac2171de5957596549bd95915a95943cd9c671d99ff57f9c66d5f4bc9685582edd5542851a9bf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-win32-arm64-msvc@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-win32-arm64-msvc",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-win32-arm64-msvc@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fcc31babc322fa3b8f99b4b6f0406e185f5e84fde2376131cb1b9915a7bc9ac5875746ceb31183e3ff464bf6b0393cb7e7509a9133d43015911c55dd2988c583"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/binding-win32-x64-msvc@1.4.0",
+      "type": "library",
+      "name": "@rolldown/binding-win32-x64-msvc",
+      "version": "1.4.0",
+      "purl": "pkg:npm/%40rolldown/binding-win32-x64-msvc@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e68f6b96161a71326383a9665bf1710cdcd55215e36b4388b0467479ec53e5a6ae09a1655aee1bbf9cc2b7665c5eadd6ab60ba4564841e305e9a5766c083a3e0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40rolldown/pluginutils@1.1.2",
+      "type": "library",
+      "name": "@rolldown/pluginutils",
+      "version": "1.1.2",
+      "purl": "pkg:npm/%40rolldown/pluginutils@1.1.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f6bd5c0ed0f44f134117d955a16dd78f6f71cbe2beeb9f35c3848dfbec29a820e9f8f1bb8ba84bd6253a1f7a71cb450b900a402da867e2cf2ebcdfc0b0a00858"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/node@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/node",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/node@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c93e7717357891ed1caff060b83c6158ca66e4c26ed4eda6bb393eb4ac3a94a1e338302c600ac16d6c056c989a92c7f316fd6da643bd4071b399fb358494faea"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-android-arm64@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-android-arm64",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-android-arm64@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "49ed33e7132a71241a9c90f521898ed1c1a92b78afd1fa7766c213ef14496750dae4f821bcda1ce3acf3e232109fe69a9f7755f53f007ab98534df503e6b21d1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-darwin-arm64@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-darwin-arm64",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-darwin-arm64@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "50fae04c3b946ef9aa18c66e0a7988dc529e7bfb582b329da74d3f92e078a12181db5dd5620f104dd17b9558673e8057abf9887c9f882e8045a8d39ba1670cc1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-darwin-x64@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-darwin-x64",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-darwin-x64@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "13ea7b1c4b632346fc0fb91b6d6c47d3aedc1ae8ba77873bf42386928f5f00f544debc1cd44ee57761c509b686f3a00e1964b954a418a9939a7f7f326b8bb14d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-freebsd-x64@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-freebsd-x64",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-freebsd-x64@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c96116716c801bbad639c4e92538dd850de971a158da1fb46ea4d17e05371b67f3f3b654dc029dbdd64a86c943fa4c879e305458abcd7516302180b9748d6d22"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-linux-arm-gnueabihf@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-linux-arm-gnueabihf",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-linux-arm-gnueabihf@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5a67958ed261665afeb26a6a71d4769109249fa6ab1c82675080714ced8425c4cb198d5e7155cda3685b4a7f31734207d9a12dcacf77ea2316286ca3d0668a9c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-linux-arm64-gnu@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-linux-arm64-gnu",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-linux-arm64-gnu@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0d3092cae71ce9284ca7540ca95e51f7867bc6580d814ce41a6145d6b2f91c7d908f2e1e4a612acbe60b1a4aaa62f59ae2c20bb60ac1b7526344a6e7790b6215"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-linux-arm64-musl@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-linux-arm64-musl",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-linux-arm64-musl@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1fd96cbcee31f44e271381e2f21ecd1c7c343bf91c552bbe88ec851cd19d6336b31a00e314765b13a4b7850f2431c6cd5d206531d362ebb2d5e4456ab69689b7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-linux-x64-gnu@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-linux-x64-gnu",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-linux-x64-gnu@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e2ec50bed06f3ee21d975dd67d4063f713191c7d783ed1d9f0e65db4b99dc83b46ebab026b5b79f7d3594fe8da82453346d5a1bae975a91650d67009b1c5cde6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-linux-x64-musl@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-linux-x64-musl",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-linux-x64-musl@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d09400cecee3c1b03b3bafb3fda754f89937017c2cbb79e9021b6be5eb1c5d2ed3a84a9671a0d5eea1ee23ed15cbf29046e5469cb41111c4895986aec95de8aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-wasm32-wasi@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-wasm32-wasi",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-wasm32-wasi@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3898459a511f77332bf9abc009d8b8d113ed9e45b407a857cb12fff2bfad9c41c15998e2dfa098463117aebbe0066698b03de810e06ac181512ac62fcc57bb07"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-win32-arm64-msvc@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-win32-arm64-msvc",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-win32-arm64-msvc@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f68f2382d862f9013979a9dd9dba22253eb85507e7200adf6734937606e110ae5a69f762bb68d35bd1e89e2fe6c181f1059b87d6f002e7b205cab87ed222b91a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide-win32-x64-msvc@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide-win32-x64-msvc",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide-win32-x64-msvc@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5e22857c8cb54567bba8ae16a81cb1356ececf5fe790ecbca3f0568479a29f25753e6a5477c11e763e6fd80f21da4a6a795973eb1467c24f45aff65734b7197e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/oxide@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/oxide",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/oxide@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3f29ea18b66c66fc0cf6da83fc253190e21fc9de8ae5e959d8ca286aecc9af23ff52a5d8822df261bb6ddcdd177be30757f78528f1500847c8280aa5012d4206"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40tailwindcss/vite@4.3.5",
+      "type": "library",
+      "name": "@tailwindcss/vite",
+      "version": "4.3.5",
+      "purl": "pkg:npm/%40tailwindcss/vite@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0423626346b566374e1d5ab0ee4c9bed4ef60707cc17775f52e37eb50b0b5a4cbf27924e23fafb69b89b8255dfca0ad98553bfdeedd5f84db992429378c91769"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40types/node@24.19.5",
+      "type": "library",
+      "name": "@types/node",
+      "version": "24.19.5",
+      "purl": "pkg:npm/%40types/node@24.19.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "79cfeb159a805198bf102ed42e50b3fb93c0d4b855c8946e2a8b0d5b1230c6a993065dacdc7acd7c778fc496e83cacf38cf9783cea12a756f46d2cab8f3dac45"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40types/react@19.3.3",
+      "type": "library",
+      "name": "@types/react",
+      "version": "19.3.3",
+      "purl": "pkg:npm/%40types/react@19.3.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2bcb96a49738b5e8ae38f7623f5ba68de03dac632054f897ba82fae9f712d50970053d5632a63c3ce466b9bf4569da2922cf91096eac89812cecba6afaf0e5a2"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40types/webxr@0.5.5",
+      "type": "library",
+      "name": "@types/webxr",
+      "version": "0.5.5",
+      "purl": "pkg:npm/%40types/webxr@0.5.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1d53ac4914d0631df3a559747341419a699c63feb406440bcd59e913d335686e1fd99d1a2a50567e3e17676cebfbe5cd05f910598730846966baee384493c3aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40ui-sdk/core@0.1.0-beta.25",
+      "type": "library",
+      "name": "@ui-sdk/core",
+      "version": "0.1.0-beta.25",
+      "purl": "pkg:npm/%40ui-sdk/core@0.1.0-beta.25",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "84a17698561d0fe9f35bc8fa337f305de2cf5b3fc43f50f70eca173745c48e74714d73604c9be80222fe30e97bc68a8c3ea30640078ac76b2135e441d3187bca"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/%40ui-sdk/react@0.1.0-beta.25",
+      "type": "library",
+      "name": "@ui-sdk/react",
+      "version": "0.1.0-beta.25",
+      "purl": "pkg:npm/%40ui-sdk/react@0.1.0-beta.25",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bfa809fd5bcc251534663280e8d279b6a202ade99b678582f15318f98cdcf926e758066f3375aa2acf2fd50f7f52a9d675368613819f766f0e7203dd7c94be73"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/argparse@2.0.1",
+      "type": "library",
+      "name": "argparse",
+      "version": "2.0.1",
+      "purl": "pkg:npm/argparse@2.0.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "Python-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f3ef56a9e6db173a57f4e47e59ae8edbd6ac22881e44ccdc1ad00835da4c1c7c80835d1fd3969215505b704a867ff3d7c35123019faadbf6c4060dc3beeacadd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/autoprefixer@10.7.1",
+      "type": "library",
+      "name": "autoprefixer",
+      "version": "10.7.1",
+      "purl": "pkg:npm/autoprefixer@10.7.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "df5832b4f103506fdde8131660a3f7d84cb22e60347f1711d6c46e2ec68e5ebc6ae2a35515c44bc7d494b9646aaa8373a729e5c5cc831ef0ae38c8e758d27d99"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/balanced-match@1.0.0",
+      "type": "library",
+      "name": "balanced-match",
+      "version": "1.0.0",
+      "purl": "pkg:npm/balanced-match@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f58d20d10f2b992b7e1f7dc37cabfb14e737bfe89123ea3595bcedf2319c228b185b7ec8216ff65d562ae4d3dd99a0f9350e7d364dba2a5fef65bc16f45afcbe"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "type": "library",
+      "name": "baseline-browser-mapping",
+      "version": "2.11.44",
+      "purl": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3cba49600639d84438339c102ef7f73f8c5437962430a82f4a3e1b971370529847ec0aa01f35d2b1c2e0d711951c9a7443b6d600e36f4d0f0d8d4a3747911123"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/brace-expansion@1.1.22",
+      "type": "library",
+      "name": "brace-expansion",
+      "version": "1.1.22",
+      "purl": "pkg:npm/brace-expansion@1.1.22",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "08a2c34ee4ac374fabd5384cd16933cc123b7673c8eb11067dafc99d56082bd24d040d4dd4dc8fc17547a2bfff34a0ffcb7b03c69efae2c65d2e114aee91fc5d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/browserslist@4.29.6",
+      "type": "library",
+      "name": "browserslist",
+      "version": "4.29.6",
+      "purl": "pkg:npm/browserslist@4.29.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0a6555210dd155ce47c5811cf57f381afc4afc2f02d701fc4e528088eeee4f117c3c3c2deebf2df5093727d36430e5735f93bf1db2efdf2cf1660f473eb9c8f7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/caniuse-lite@1.0.30001833",
+      "type": "library",
+      "name": "caniuse-lite",
+      "version": "1.0.30001833",
+      "purl": "pkg:npm/caniuse-lite@1.0.30001833",
+      "licenses": [
+        {
+          "license": {
+            "id": "CC-BY-4.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5c97279d8155db85e6c2d8f3496b8bd245f1233553ee8ed5dc541ebe817f8df327e0060b86bdc5197033530c92f36997c955ba5fd8bdadbe12801fe350f3d814"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/class-variance-authority@0.7.1",
+      "type": "library",
+      "name": "class-variance-authority",
+      "version": "0.7.1",
+      "purl": "pkg:npm/class-variance-authority@0.7.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "29afbd4ebbadbfb1bc33a593e927a2456cfbf762b9a84a881841b35ca84013ac4e58063aa4f1fc53ef48637a0232fea4a9398bb2fed787fdb0d918a091e3ccb2"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/clsx@2.1.1",
+      "type": "library",
+      "name": "clsx",
+      "version": "2.1.1",
+      "purl": "pkg:npm/clsx@2.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7989b441606d52b0566561b4777f3a386030d7a67df793e2395a3607b6e35926c779d1a5e5ed1959aabae6438681448d7ac1080e407d2126d383f24af5d84264"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/cn@0.5.2",
+      "type": "library",
+      "name": "cn",
+      "version": "0.5.2",
+      "purl": "pkg:npm/cn@0.5.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c26d7413a8ae277eeb00b3b0dc3fb771f6975d948b34c876bb1a509f774d202a9f24ce7dc97aa06c0f7ff488b3d79e63e6460d2dd2ba5ab78d756dcd42dc7739"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/comlink@4.4.2",
+      "type": "library",
+      "name": "comlink",
+      "version": "4.4.2",
+      "purl": "pkg:npm/comlink@4.4.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3b119dbc1989b8d29208c3b83539752f8ed5469eb19f6c06e05ff6858cc1ead8826fbd3da2d3b1b446024af2bcd0fb633837d75d9bbc76cf8dc399150a3a9dda"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/commander@9.2.0",
+      "type": "library",
+      "name": "commander",
+      "version": "9.2.0",
+      "purl": "pkg:npm/commander@9.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7b68b8c003508925e09eb06521ab721ed3f5a1d7d4a7405b5796399c419bc6d22b4ad9043800330948abbcb04d5c72ebee4c0bbc997a57ee15dd757dc7b59df7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/concat-map@0.0.1",
+      "type": "library",
+      "name": "concat-map",
+      "version": "0.0.1",
+      "purl": "pkg:npm/concat-map@0.0.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fd2aefe1db30c903417e8846a73f68e986f71b3dd2ad40ea047e6b4ee84647b6a1b656d82a7571c366c214c4658da03b1171da5d9f30b07768745bdb9212a6aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/csstype@3.2.4",
+      "type": "library",
+      "name": "csstype",
+      "version": "3.2.4",
+      "purl": "pkg:npm/csstype@3.2.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3e829aa0fcd06a99c4a2a5129c7c75bba5ba92ef0254480ab27a669b35379b59f09227693c143c57f66adbe6d636bb0e2a828bc1319d6f1eb117b0573f5ccb55"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-array@3.2.5",
+      "type": "library",
+      "name": "d3-array",
+      "version": "3.2.5",
+      "purl": "pkg:npm/d3-array@3.2.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4e1f2a197a016a5996b2cb6992e86606e4ec050205a98389b63941bcd56f05f27c137b98bac054c1447c1d4db4534a8a2909200af2b24756238a8cd669d93940"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-color@3.1.1",
+      "type": "library",
+      "name": "d3-color",
+      "version": "3.1.1",
+      "purl": "pkg:npm/d3-color@3.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "95f69bf31d018f450eed236c63c75949b34803a8a96e41375f4346f67aa30aee827c21d9b1eb839ce48963b86274aae3a4ffbe8b5336a93f8594074f29846294"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-format@3.1.3",
+      "type": "library",
+      "name": "d3-format",
+      "version": "3.1.3",
+      "purl": "pkg:npm/d3-format@3.1.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f85fbfe3db30aa61ae4099922a754c2031ff424105579962f50463d319bf2a1c80501bf4f7d3b93ebbe9405c41a76e0f629875ecc9efb7d9a32905748a2d2730"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-interpolate@3.0.2",
+      "type": "library",
+      "name": "d3-interpolate",
+      "version": "3.0.2",
+      "purl": "pkg:npm/d3-interpolate@3.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "211cc653ad83b7186fb2749358c408767a19ea003e0425b00689f510923a4a3a0de7de7bf7d6facff4110735df16113c8aea543e9df4e36c81368d124cfaa7cd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-scale@4.0.2",
+      "type": "library",
+      "name": "d3-scale",
+      "version": "4.0.2",
+      "purl": "pkg:npm/d3-scale@4.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1995b8eb8835487eda83763b8578dff11a14b80148aa494e02adcc465e0e69669b4c5258f4f37f1356249615cb87e390ddf33dc92da73a40a84be58b67a92fc5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-time-format@4.1.1",
+      "type": "library",
+      "name": "d3-time-format",
+      "version": "4.1.1",
+      "purl": "pkg:npm/d3-time-format@4.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "db65daaa3c828e9aa075adb47ab86c3a31a60b7bef6304cd62788a01de395b95162c3178de6a1e3ae57da98a51aa86c896c9cad148672998d45099b756039150"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/d3-time@3.1.1",
+      "type": "library",
+      "name": "d3-time",
+      "version": "3.1.1",
+      "purl": "pkg:npm/d3-time@3.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "65eeeb8eb84ccdd7ae961d3f86371f163ed72c01ce7e8c2d10c7eca06e8353ceba1cfca740d5bb59f7a7ea1cd772a293bfc5f3c6f17a1f3af95c3e9b307af6ba"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/detect-libc@2.1.2",
+      "type": "library",
+      "name": "detect-libc",
+      "version": "2.1.2",
+      "purl": "pkg:npm/detect-libc@2.1.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "06d8f604e38ef37a375b21f9f5ef0c817b3111055c6ab9143a9118aee6c1d2eaf09cdd74c90dfae2bb22072535d67665a966199b4e62fe87fb8a8e26ce2841b5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/electron-to-chromium@1.5.506",
+      "type": "library",
+      "name": "electron-to-chromium",
+      "version": "1.5.506",
+      "purl": "pkg:npm/electron-to-chromium@1.5.506",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "26116c92e781a27a3a13fcce517b516828a0059fe331c1d7939c619b7c88a10c534d28e6b5f7fcf6e8fc25b23bc54c5162e4c9e45840ad495fa85d4c903fb08f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/enhanced-resolve@5.27.2",
+      "type": "library",
+      "name": "enhanced-resolve",
+      "version": "5.27.2",
+      "purl": "pkg:npm/enhanced-resolve@5.27.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0a9a779ee688ed976012cbd53facf3934f2ec6b7c64d25270f08a3bfa3d97def2a1e371462fe57f5b245ef5593b791f039e69e55a9dd7fdcc008ae23716ae837"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/es-errors@1.3.0",
+      "type": "library",
+      "name": "es-errors",
+      "version": "1.3.0",
+      "purl": "pkg:npm/es-errors@1.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "65fe47d8ac6ddb18d3bdb26f3f66562c4202c40ea3fa1026333225ca9cb8c5c060d6f2959f1f3d5b2d066d2fa47f9730095145cdd0858765d20853542d2e9cb3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/esbuild@0.28.2",
+      "type": "library",
+      "name": "esbuild",
+      "version": "0.28.2",
+      "purl": "pkg:npm/esbuild@0.28.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1ca54b4bc76f208fb1a0a5bd926ab16d12ab9d61177c926bfc56618499a2a880747b4e7740d605a8e068b9330efe4e6c203e0cbc28940afbfc6fd338877db020"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/escalade@3.2.0",
+      "type": "library",
+      "name": "escalade",
+      "version": "3.2.0",
+      "purl": "pkg:npm/escalade@3.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5948f6aa5c5a42d3b883a3eae5cdbd193716183c9df22b4bf334e58a98040b3dc97ac02288e2a8b5df0953aa2d0773c00a01bac64254c9585ba0c4be6e37bf8c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fast-deep-equal@3.1.3",
+      "type": "library",
+      "name": "fast-deep-equal",
+      "version": "3.1.3",
+      "purl": "pkg:npm/fast-deep-equal@3.1.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7f7a90f68432f63d808417bf1fd542f75c0b98a042094fe00ce9ca340606e61b303bb04b2a3d3d1dce4760dcfd70623efb19690c22200da8ad56cd3701347ce1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fdir@6.5.0",
+      "type": "library",
+      "name": "fdir",
+      "version": "6.5.0",
+      "purl": "pkg:npm/fdir@6.5.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b486d8b596ee70eb340511aa3c992c84951874bf920c7edd54cf208f2f84469dd60148cb105244fb4da46a7c87b708d63a7c2b298062c0098cd29e242c90275e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fflate@0.7.3",
+      "type": "library",
+      "name": "fflate",
+      "version": "0.7.3",
+      "purl": "pkg:npm/fflate@0.7.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d19cf58cecc9584461ca1b22992e78553a8eb5e08dc11b48961f22b1d2f40172e8d20ef13537d32fba16ae49829cf8591a870a224587062b2d06bae9a0d1f76b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fraction.js@5.3.4",
+      "type": "library",
+      "name": "fraction.js",
+      "version": "5.3.4",
+      "purl": "pkg:npm/fraction.js@5.3.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d57d4d4ed889a61af29ffb8b433df086d63a8caddf4eaa04de884ab34b53f948ebd56e7da28a719a8121ecbbb9a7abc168f6e0a0cd1bcef7805b8422e51c960d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fs.realpath@1.0.0",
+      "type": "library",
+      "name": "fs.realpath",
+      "version": "1.0.0",
+      "purl": "pkg:npm/fs.realpath@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "38ed291f694ae9ad2166701d6aee48b731cf23aa5496f23b8cc567c54411b70e28c05db093c94e49a6ed1830933f81a0ae0d8c6c69d63bd5fc2b5b78f9f18c0f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/fsevents@2.3.3",
+      "type": "library",
+      "name": "fsevents",
+      "version": "2.3.3",
+      "purl": "pkg:npm/fsevents@2.3.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e71a037d7f9f2fb7da0139da82658fa5b16dc21fd1efb5a630caaa1c64bae42defbc1d181eb805f81d58999df8e35b4c8f99fade4d36d765cda09c339617df43"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/function-bind@1.1.2",
+      "type": "library",
+      "name": "function-bind",
+      "version": "1.1.2",
+      "purl": "pkg:npm/function-bind@1.1.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ed71cdc47eea5fdc46e66230c6486e993a31fcc21135c3a00ebc56b0cb76a40af6dd61e9e8cad194dec50521690a9afea153b417be38894811f369c931f1b648"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/gl-matrix@3.4.3",
+      "type": "library",
+      "name": "gl-matrix",
+      "version": "3.4.3",
+      "purl": "pkg:npm/gl-matrix@3.4.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c1c0a9f2fbbc153db6067bca54f8d76bf20205646aff38c57dda1f672d564a9419a6985b96fd76fdb3902c10b5acc33b4863854bd96d56628e1e2979f8c97b80"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/glob@7.2.0",
+      "type": "library",
+      "name": "glob",
+      "version": "7.2.0",
+      "purl": "pkg:npm/glob@7.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9662dfea0b72acfabcb538d29ab3bde3005e41b151dc76cb1dbbb20faf70bb2424226a76856a8c181e3b397eb914190f7df3bae3520ff6359ad73e22bea1b6e9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/graceful-fs@4.2.12",
+      "type": "library",
+      "name": "graceful-fs",
+      "version": "4.2.12",
+      "purl": "pkg:npm/graceful-fs@4.2.12",
+      "licenses": [
+        {
+          "license": {
+            "id": "BlueOak-1.0.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8aec86176138a1a7d07cfb11ac6db0b58d882eea4c86fb5dae1cebc41fb455c8ec3e948fb6da5f61d8e71851ac4e2e4c6891632358ce2873d0e944db4e3f5303"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/hasown@2.0.4",
+      "type": "library",
+      "name": "hasown",
+      "version": "2.0.4",
+      "purl": "pkg:npm/hasown@2.0.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4f651b7db044177db089ea5722c3254d6f7e743602eb0321fedfef600e2db8e30aa96cff9f7bebd4d152c508b23fece4da65eca0c03f8bfeea57a2cabadd6dd4"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/inflight@1.0.6",
+      "type": "library",
+      "name": "inflight",
+      "version": "1.0.6",
+      "purl": "pkg:npm/inflight@1.0.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "93dd88fdbd3cab8c2f16c71708bbea7ec1c2ae3ac5ef2897b10b8856f544ecdf365b7f9aaa9cee51d05b7e159ccbf159477ff82207e532028b3acbcf0eb18224"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/inherits@2.0.4",
+      "type": "library",
+      "name": "inherits",
+      "version": "2.0.4",
+      "purl": "pkg:npm/inherits@2.0.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "93fbc6697e3f6256b75b3c8c0af4d039761e207bea38ab67a8176ecd31e9ce9419cc0b2428c859d8af849c189233dcc64a820578ca572b16b8758799210a9ec1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/internmap@2.0.3",
+      "type": "library",
+      "name": "internmap",
+      "version": "2.0.3",
+      "purl": "pkg:npm/internmap@2.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e4787b635c106ef639a281a03db0da2f98982c03f331352b8ccba5b241cb1fac27bff03ed6ae6b8046a2baa12307ea3119721566cd4517e47f28f37765241862"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/interpret@1.4.0",
+      "type": "library",
+      "name": "interpret",
+      "version": "1.4.0",
+      "purl": "pkg:npm/interpret@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6a013841f0762e4a7db880a7ec102aa2c730e1264ff644c4da1c62148de304f99725f76a89a8536d4b8a1ac3283761ada8bf40c61622a00715be0b1bd47bd16c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/is-core-module@2.18.0",
+      "type": "library",
+      "name": "is-core-module",
+      "version": "2.18.0",
+      "purl": "pkg:npm/is-core-module@2.18.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ab26b1f5f81a28e102e2a2bc5999fb43821ca190bd442d4ed5f17145c453abfa0c324593fee5e9aa95dad76933591e34f7302dd5dad837d37d04edba5260429b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/jiti@2.7.0",
+      "type": "library",
+      "name": "jiti",
+      "version": "2.7.0",
+      "purl": "pkg:npm/jiti@2.7.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "002ffb2687c9bd91abae779635a12725e38b531f89946b7bb4d6b4c198913d3e0c635c267ca8eddbee8eda9daecf6fac92597c39966624c36a7a47bb90a6cd81"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/js-yaml@4.3.3",
+      "type": "library",
+      "name": "js-yaml",
+      "version": "4.3.3",
+      "purl": "pkg:npm/js-yaml@4.3.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "05af2a0ac357c6f7e7189c84c5bab0b2d9f9205c2af170b61e4cd69896acb6d0f2d01fb00cf859e827f0712a5251c8230a189cf1504f406d32ba6161a1f4f4ad"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-android-arm64@1.33.0",
+      "type": "library",
+      "name": "lightningcss-android-arm64",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-android-arm64@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "804a514da94a768b29e016fca96b5cda23a013949e2079694b5ba9f5b16adb003262197551d4ce6d88877bdf3310cf5242f4a8a906752100f424da60dcc979a6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-darwin-arm64@1.33.0",
+      "type": "library",
+      "name": "lightningcss-darwin-arm64",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-darwin-arm64@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "49c89acfc79e9cd4ca9fd6f7b7bfb1af48a94e9f58c4a418e27a704379ab46e2f404054704bc99c687e168a04056dce6b5167fcd3ca8d3fb68e01d6e586fc38e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-darwin-x64@1.33.0",
+      "type": "library",
+      "name": "lightningcss-darwin-x64",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-darwin-x64@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "67950f031ceb8e558d3721b2ea2eb9709cf3be02790f74fac0cbecfa05a963d77ba9184036bc6a029e8b871220661584c35f117c94c6711c63b8b201afe9bc5d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-freebsd-x64@1.33.0",
+      "type": "library",
+      "name": "lightningcss-freebsd-x64",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-freebsd-x64@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "41033f4e2fe141a8c9c0263e4625ae099f6c76d23f5d093b9c32b9bc2f2491dc22c5ecce94382f0f1efe453f908cae857054f8329b2ea019c7228fcedd2b5146"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-linux-arm-gnueabihf@1.33.0",
+      "type": "library",
+      "name": "lightningcss-linux-arm-gnueabihf",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-linux-arm-gnueabihf@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "37b15505eea24b6e0c94ce91ff84414f11a14217991aceed890f54df652d17be4dccfe50ef158f46a2c108ac65450464deb6358c220f2f3c7b5b33a1b942112d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-linux-arm64-gnu@1.33.0",
+      "type": "library",
+      "name": "lightningcss-linux-arm64-gnu",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-linux-arm64-gnu@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8f6bff8ad9b2e0794dc6573abe829762006a362d0d8362d2860e33ec6b9fa4482cd393fedacb815728bd23a607ab9ba8545c7d1138a7dde08484b5725c64272a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-linux-arm64-musl@1.33.0",
+      "type": "library",
+      "name": "lightningcss-linux-arm64-musl",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-linux-arm64-musl@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ca23b944e32e6108176c2eb4ca3654e4261215918a5cbd071404d7b7d987267d7ecd6e79a02b4c23d35f7158582cc1432fb815ee804fa27fc498c3068363afb5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-linux-x64-gnu@1.33.0",
+      "type": "library",
+      "name": "lightningcss-linux-x64-gnu",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-linux-x64-gnu@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6abf89bbb2e670dd09a381692f88691726f0346f7fdc0fc1af9296da7da3c8e0e0dcc1195da0d800375e9a8352f810cd7cc80abf29492e3e12e6dc9101cb6e02"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-linux-x64-musl@1.33.0",
+      "type": "library",
+      "name": "lightningcss-linux-x64-musl",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-linux-x64-musl@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4588986e4a24c34b6b7caaaacdf179e658229f010fac3dce2437d3b89cc5b3530aea21670de9dacf57ea2cbb57e084c6dce92d2505ce7936b0d5ac2b0409593f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-win32-arm64-msvc@1.33.0",
+      "type": "library",
+      "name": "lightningcss-win32-arm64-msvc",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-win32-arm64-msvc@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d4af8c3df2d2155a69873a5d6df92195693ac01ad339b0734b64fa75bd743cd399811f46a15b005b3c0dcae8546186d3a76de3fb846b9dc7ee8d9e2e0335efc0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss-win32-x64-msvc@1.33.0",
+      "type": "library",
+      "name": "lightningcss-win32-x64-msvc",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss-win32-x64-msvc@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3a5108083c7f5e5d05a92a786ebcbccc59c2bc6a628371a5e200aabaf6301eea892840b5fa7f4d8039e216fa871a632fd5992a0c9ac3a8a292ca44c35fe7a1b8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lightningcss@1.33.0",
+      "type": "library",
+      "name": "lightningcss",
+      "version": "1.33.0",
+      "purl": "pkg:npm/lightningcss@1.33.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5a4503ae88ee26cd3192019fdae756c5adf21814713edc54901efd8ba68264b46073b3ccf1f65ef53a2c7cf0dcbc4a5065bb850129c762644b04b51b98b38820"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/loglevel@1.9.2",
+      "type": "library",
+      "name": "loglevel",
+      "version": "1.9.2",
+      "purl": "pkg:npm/loglevel@1.9.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1e03260aa2094802aaa3af25d2b4b601a9c459f931699e703621056f98209b4f250ecf579762b10655f73d371a0f672104cd605c061fe3dd7f33646ff09c1aca"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/lucide-react@1.91.0",
+      "type": "library",
+      "name": "lucide-react",
+      "version": "1.91.0",
+      "purl": "pkg:npm/lucide-react@1.91.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bfca2e22f765a0167f10c56fc8236f43dc22a64311968d17284a2d9bc71076abae64ec1f854761f161527422697a33eb1460ba3e3bf63db15a8d1547f2867b52"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/magic-string@1.4.5",
+      "type": "library",
+      "name": "magic-string",
+      "version": "1.4.5",
+      "purl": "pkg:npm/magic-string@1.4.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a0b2c2dbe62f4147c06bebf1a2e7c4ff273589c6fceccf625c846a02847fd84844ffc71bdd217ff868b4736072d41fb9573d9edaf42d52f1e2bb5fbadd99e1fb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/minimatch@3.1.5",
+      "type": "library",
+      "name": "minimatch",
+      "version": "3.1.5",
+      "purl": "pkg:npm/minimatch@3.1.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "5608d652c9e74fa9fe35493a799abbef37857695b62d60f33facc51ab09b1d789836e9790f3aa4d871d0e6e147d83356e576e9f3e8d5cda78db7de2cb04125e3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/nanoid@3.3.20",
+      "type": "library",
+      "name": "nanoid",
+      "version": "3.3.20",
+      "purl": "pkg:npm/nanoid@3.3.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b8a760d86dc63422909fd6f260ea716c6aab4f67c63b9291b7927ff1bde9a24f2b4faab119617a871332262118b407fe155c98b83f6145a0ea5f9b8f15827865"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/napi-windows-process-start-time@0.1.0",
+      "type": "library",
+      "name": "napi-windows-process-start-time",
+      "version": "0.1.0",
+      "purl": "pkg:npm/napi-windows-process-start-time@0.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "cc7c61ccab0816edde95c877785c3af5611419cefd0c585b7379c3fd610ecd62ffa4514b6515b5dc41e7b8ed1cfb46239dc139b82692f48087c4e05791beaf3f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/node-releases@2.0.69",
+      "type": "library",
+      "name": "node-releases",
+      "version": "2.0.69",
+      "purl": "pkg:npm/node-releases@2.0.69",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "779178da506cda3a1090636b20c5705af33dc1f4aabd4fdadcb83ed4624c6cd85f960384eab8988f08e47c2c8dccda6f6e558f78b2149f967bf11c7a98019706"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/once@1.4.0",
+      "type": "library",
+      "name": "once",
+      "version": "1.4.0",
+      "purl": "pkg:npm/once@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "94d689808fb643951140191c7042874d038f697754c67659125413658d0c15402e684a9ed44f8dcaf81dcff688c8d8ba67d3333b976fd47f27e7cfc610ba77fb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/pako@1.0.5",
+      "type": "library",
+      "name": "pako",
+      "version": "1.0.5",
+      "purl": "pkg:npm/pako@1.0.5",
+      "licenses": [
+        {
+          "expression": "(MIT AND Zlib)"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ba6ba6af14ad17d2381bc399961cc481397092d8e9e1ba1f62aec4d267c7fc833b7dcb49d69ccb06156b84d98ff3a840d5bdd134fe60033c492789a38f4529e9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/pako@2.1.0",
+      "type": "library",
+      "name": "pako",
+      "version": "2.1.0",
+      "purl": "pkg:npm/pako@2.1.0",
+      "licenses": [
+        {
+          "expression": "(MIT AND Zlib)"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c3e7ae7e26755ae25880f5db57f3cedcd08c11cdf1ab2964287ce9f1bc69d6e5b8a9a48d41493098b2c473790ab1fcfc96957517c1eddd4d429bef52ae8836ba"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/path-is-absolute@1.0.1",
+      "type": "library",
+      "name": "path-is-absolute",
+      "version": "1.0.1",
+      "purl": "pkg:npm/path-is-absolute@1.0.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "0156f0dd42767bd6eaeb8bd2692f409b47e37b53daf296c6a934ec9977da2223299ebe4394385f24eb8b8fd49ff7964f5430147ab0df124f3c30f98f7bb50242"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/path-parse@1.0.7",
+      "type": "library",
+      "name": "path-parse",
+      "version": "1.0.7",
+      "purl": "pkg:npm/path-parse@1.0.7",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2c32733d510410f47ecb8f33f7703411dd325dbf29001c865a8fe4e5861d620a58dbfd84b0eb24b09aeaee5387c6bcab54e9f57a31baa00a7c6a1bce2100fcb3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/picocolors@1.1.1",
+      "type": "library",
+      "name": "picocolors",
+      "version": "1.1.1",
+      "purl": "pkg:npm/picocolors@1.1.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c5c787dac9e1b5be4cf658aa0ec984c39ea57b7efa993664117fe311bfd1c4d1727a036e97b78db250973fd1438ff2dcbb45fc284c8c71e3f69eda5a1eb0c454"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/picomatch@4.0.7",
+      "type": "library",
+      "name": "picomatch",
+      "version": "4.0.7",
+      "purl": "pkg:npm/picomatch@4.0.7",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a9c26ef3c436216a89b030f9dbd24a31dc069bf76f2275b81ef427470887f49b62849bf318eb1c0ed1c4df1d6904a794393cac43c91598b9c9da426eef285c18"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/postcss-value-parser@4.2.0",
+      "type": "library",
+      "name": "postcss-value-parser",
+      "version": "4.2.0",
+      "purl": "pkg:npm/postcss-value-parser@4.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d4d342b3abaeadf9156de5c6e12f09153f6dd7d9b8e480a789ff3358b779a0f499e74427c0c7caf87de3bf8d3c7788f0ffb06db6fe5ac52e48887a0b69534779"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/postcss@8.5.35",
+      "type": "library",
+      "name": "postcss",
+      "version": "8.5.35",
+      "purl": "pkg:npm/postcss@8.5.35",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "05c3b60084eb99c2cc4fd13a78f31e3c5d9bf3320eddb0d0af07288e7099167709d15e5c7484d2d3d4ce493ee68f5c26fe508230f9b0918517de4639cdd2e27c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/react-dom@19.3.1",
+      "type": "library",
+      "name": "react-dom",
+      "version": "19.3.1",
+      "purl": "pkg:npm/react-dom@19.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6346c0473e77961102d4d302012b34fe3f9f681ff3aaddd1f21a6f8357bcfbad59549e142f451d0b87016d77d931c22e86b7e07882d32def9978109abd03ed29"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/react@19.3.1",
+      "type": "library",
+      "name": "react",
+      "version": "19.3.1",
+      "purl": "pkg:npm/react@19.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "40d85676dee7ae05565901b9f10b86b004778efdc76dee266f8bf3ef0d9cb271dabdc89926075ad423cd6a5745e9e571bfdd2e7778d45e92a51cbebd80edfccb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/rechoir@0.6.2",
+      "type": "library",
+      "name": "rechoir",
+      "version": "0.6.2",
+      "purl": "pkg:npm/rechoir@0.6.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1c533cae467e8b7ceb57ee0b423c10d16f9ecfdf290293063371d4acdd388f70aaccf3b397d9e63f5e58f185cd9bc4071affde69c395123aa1996a64455d0d03"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/resolve@1.22.14",
+      "type": "library",
+      "name": "resolve",
+      "version": "1.22.14",
+      "purl": "pkg:npm/resolve@1.22.14",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d598d8bd1f6c6e48b00b9fbd4077ada96e47980da91d131aa2ea43d35b761e562757fbf2742db33f02e2c61b0c89e496559b74249460e4b5489343b0d43fd3ac"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/rolldown@1.4.0",
+      "type": "library",
+      "name": "rolldown",
+      "version": "1.4.0",
+      "purl": "pkg:npm/rolldown@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4daf2c98b76d855a616fa666972bf8622b2a0e22180c46c1ab562b79d38a29e676062036d2240d7571f63b1ea4f32d20faca87dc93aee3aaef9da5363263bc9d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/scheduler@0.28.0",
+      "type": "library",
+      "name": "scheduler",
+      "version": "0.28.0",
+      "purl": "pkg:npm/scheduler@0.28.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8eea2b7c2988908c3cb53fa9e415d29ba3c98d017fc9c11898acb3511088b7f45a64884bf8fba56d0f58bb6cf51dd3890dda834e5c40d7ec4a0661d726c73303"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/seedrandom@3.0.5",
+      "type": "library",
+      "name": "seedrandom",
+      "version": "3.0.5",
+      "purl": "pkg:npm/seedrandom@3.0.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f0ec266e4954373c1ece31889e667ed9c950984c503efa26aa32fb2c5a8e62ab66bb1460418a8e0f7987694f8cbd99f914b51e57155f423c0b656fe7fc916eaa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/shelljs@0.8.5",
+      "type": "library",
+      "name": "shelljs",
+      "version": "0.8.5",
+      "purl": "pkg:npm/shelljs@0.8.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4e2c1c45cae4847bdbad96e745c15830b977d037e8bf71caab3a79b4ee5be29b7a1bf49ecca7188660e0d79cd7541b301e672d48040ace7a8d5b62cee6d4c3a3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/source-map-js@1.3.0",
+      "type": "library",
+      "name": "source-map-js",
+      "version": "1.3.0",
+      "purl": "pkg:npm/source-map-js@1.3.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a5d5157c859c2b490280af37d626ea9190dc2fb23dce58e33aed134059c0f9f890eb2d4262a601ed19133871cee39146320e4ffccbe4ffee13a10ee001800be5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/spark-md5@3.0.2",
+      "type": "library",
+      "name": "spark-md5",
+      "version": "3.0.2",
+      "purl": "pkg:npm/spark-md5@3.0.2",
+      "licenses": [
+        {
+          "expression": "(WTFPL OR MIT)"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c1c173cfd7037dbbaa7b4159cdf8b6a2bd6c83222bb03c263f07d90b886236274f74f20d8de53035fbf992575cce810072397d6352f748ced4cf63d4110cf143"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "type": "library",
+      "name": "supports-preserve-symlinks-flag",
+      "version": "1.0.0",
+      "purl": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a2dd169d74bd7e076480871e3dee911cd935580f3e9ae3dae9c4a3791dd5f0adbbabd041d6b4c4dd1d69ec7bf4cf567201cf2ce95beff0323259febcd4c02dd3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/tailwindcss@4.3.5",
+      "type": "library",
+      "name": "tailwindcss",
+      "version": "4.3.5",
+      "purl": "pkg:npm/tailwindcss@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "15c424f41b9f7e610724fd86d17981d92a6553568b4c8ee3d3b2ae9e4f94ef8372f978963adcd7cfd6ae8c567f6af9edc357b670ebffdcf920cdf950ee05f6bd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/tapable@2.3.6",
+      "type": "library",
+      "name": "tapable",
+      "version": "2.3.6",
+      "purl": "pkg:npm/tapable@2.3.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3cbbf00551ce913f88de8d37b3cf194cd7fdc62775fbb912e6a18ac485d4b02f2211fa66bd1602ce9b4b89a8c37296d2f2d56631494015093d35d805d5451058"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/tinyglobby@0.2.17",
+      "type": "library",
+      "name": "tinyglobby",
+      "version": "0.2.17",
+      "purl": "pkg:npm/tinyglobby@0.2.17",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c1747f758a5ca8a99f5a911d66388a24ec023459dd0f40cc9eb5bf7188d51adb449017d581c2c51e836b963e3b9a339589cf72c8dbbae5a96c805e0d4324dada"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/tsx@4.23.16",
+      "type": "library",
+      "name": "tsx",
+      "version": "4.23.16",
+      "purl": "pkg:npm/tsx@4.23.16",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "01d010176f505dfa21ca6b45a3b0c02554df9225ab7cf355c657ecd2fad2f52972fc565f3c12511b7d3c939d4b34763a9713c2763225c4ac02195636932aa628"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/tw-animate-css@1.5.0",
+      "type": "library",
+      "name": "tw-animate-css",
+      "version": "1.5.0",
+      "purl": "pkg:npm/tw-animate-css@1.5.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b77cc0085df53fbfdc26b9441c91fe683b94422dfa3e84963a5cd9e0fbabc3ea2680f70b0453b16b9d190a77e5315bdc1cf35a8c8ec2fd4184d6ee9efdc47358"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/undici-types@7.24.6",
+      "type": "library",
+      "name": "undici-types",
+      "version": "7.24.6",
+      "purl": "pkg:npm/undici-types@7.24.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "591356fac2608f9381378ff42691c5aadab38696e75741ae07e3a8cc0f6008bedaf7ddd2994fb5241642ccb37162c6cc7c87832fe953b29843e6337937e9f4ce"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/update-browserslist-db@1.4.0",
+      "type": "library",
+      "name": "update-browserslist-db",
+      "version": "1.4.0",
+      "purl": "pkg:npm/update-browserslist-db@1.4.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "58f26e3a78c8f4558372de1f07e7a3e0ccfca292dac39083719dade38b45674bc8415616cc18564779a48b1b948ff03bfaf63857df80a4e6766182f0760ab8eb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/utif@3.1.0",
+      "type": "library",
+      "name": "utif",
+      "version": "3.1.0",
+      "purl": "pkg:npm/utif@3.1.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "584a380ffc4ebc55b9dcae5fe504da4db6e2391726dbfa422fd3faaa6267ba9fb5ede61f29a1210de5fd3de424bb212823195b1a4943b8697cc70b9760caeb5d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/vite@8.4.3",
+      "type": "library",
+      "name": "vite",
+      "version": "8.4.3",
+      "purl": "pkg:npm/vite@8.4.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9a74dc0db435eb6a5293d9ffe9138323f8cad29cf909ba8bdb7b08ab0aba414077cac7912d06505f4973aca3fbdef71cc2213468a09c23f5834155f6765a7662"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/webworker-promise@0.5.0",
+      "type": "library",
+      "name": "webworker-promise",
+      "version": "0.5.0",
+      "purl": "pkg:npm/webworker-promise@0.5.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d78891efd8c7015ee8cf0bdb7e27fedf009a0294f723583c2e8d2b259af002eeb0c591b1ff4f18f0a5f3e9ab3a64b354104b9f7a2101058aeac830429573ac13"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/wrappy@1.0.2",
+      "type": "library",
+      "name": "wrappy",
+      "version": "1.0.2",
+      "purl": "pkg:npm/wrappy@1.0.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9784a9fc346c7a8afdc0be84bd5dbe4ee427eb774c90f8d9feca7d5e48214c46d5f4a94f4b5c54b19deeeff2103b8c31b5c141e1b82940f45c477402bdeccf71"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/wslink@2.5.0",
+      "type": "library",
+      "name": "wslink",
+      "version": "2.5.0",
+      "purl": "pkg:npm/wslink@2.5.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fa6ec6587f46dd8da200df423fc339cff45edaefd0d4a117bd46762121a57bb085e93d3bcf68d2f2c59f829e18f194546d4087a7a2099c42f5c646f378d9f5f1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/xmlbuilder2@4.0.3",
+      "type": "library",
+      "name": "xmlbuilder2",
+      "version": "4.0.3",
+      "purl": "pkg:npm/xmlbuilder2@4.0.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6f1f10d524dcb6735a683ca65a791f40b2a87ecd2618d37bacb2daa49946b95dd596f7a00fb2ece2080c8c4dda512588b420b35343c4bf8e6523cee24a282208"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:npm/zod@4.6.7",
+      "type": "library",
+      "name": "zod",
+      "version": "4.6.7",
+      "purl": "pkg:npm/zod@4.6.7",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "83c5b60f6914e9af2e9ed734e777d7d6e5412b333bcaa0315bfdf3c24f37fba472176f9228eb95f9cd30043854c335753da19aa66647fab99c5333dffb7086c2"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ms:origin",
+          "value": "third-party"
+        },
+        {
+          "name": "ms:scope",
+          "value": "web-optional-agent-sdk,web-studio-frontend"
+        },
+        {
+          "name": "ms:lockfile",
+          "value": "pnpm-lock.yaml"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:generic/medical-spatial-embed-host@0.1.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:generic/medical-spatial-studio-web@0.1.0",
+      "dependsOn": [
+        "pkg:generic/medical-spatial-embed-host@0.1.0",
+        "pkg:npm/%40medical-spatial/agent-sdk-ui@0.1.0",
+        "pkg:npm/%40medical-spatial/agent-sdk@0.1.0",
+        "pkg:npm/%40medical-spatial/studio@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/core@5.29.5",
+      "dependsOn": [
+        "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+        "pkg:npm/%40cornerstonejs/utils@5.29.5",
+        "pkg:npm/%40kitware/vtk.js@36.4.1",
+        "pkg:npm/comlink@4.4.2",
+        "pkg:npm/gl-matrix@3.4.3",
+        "pkg:npm/loglevel@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "dependsOn": [
+        "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
+        "pkg:npm/%40cornerstonejs/utils@5.29.5",
+        "pkg:npm/%40dcmjs-org/core@1.1.1",
+        "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+        "pkg:npm/gl-matrix@3.4.3",
+        "pkg:npm/loglevel@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40cornerstonejs/utils@5.29.5",
+      "dependsOn": [
+        "pkg:npm/loglevel@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40dcmjs-org/core@1.1.1",
+      "dependsOn": [
+        "pkg:npm/loglevel@1.9.2",
+        "pkg:npm/pako@2.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40dcmjs-org/legacy@1.1.1",
+      "dependsOn": [
+        "pkg:npm/%40dcmjs-org/core@1.1.1",
+        "pkg:npm/pako@2.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/aix-ppc64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/android-arm@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/android-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/android-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/darwin-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/darwin-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/freebsd-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/freebsd-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-arm@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-ia32@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-loong64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-mips64el@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-ppc64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-riscv64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-s390x@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/linux-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/netbsd-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/netbsd-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/openbsd-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/openbsd-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/openharmony-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/sunos-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/win32-arm64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/win32-ia32@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40esbuild/win32-x64@0.28.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40fontsource-variable/geist@5.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40jridgewell/gen-mapping@0.3.5",
+      "dependsOn": [
+        "pkg:npm/%40jridgewell/set-array@1.2.1",
+        "pkg:npm/%40jridgewell/sourcemap-codec@1.6.0",
+        "pkg:npm/%40jridgewell/trace-mapping@0.3.31"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40jridgewell/remapping@2.3.5",
+      "dependsOn": [
+        "pkg:npm/%40jridgewell/gen-mapping@0.3.5",
+        "pkg:npm/%40jridgewell/trace-mapping@0.3.31"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40jridgewell/resolve-uri@3.1.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40jridgewell/set-array@1.2.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40jridgewell/sourcemap-codec@1.6.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40jridgewell/trace-mapping@0.3.31",
+      "dependsOn": [
+        "pkg:npm/%40jridgewell/resolve-uri@3.1.3",
+        "pkg:npm/%40jridgewell/sourcemap-codec@1.6.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40kitware/vtk.js@36.4.1",
+      "dependsOn": [
+        "pkg:npm/%40types/webxr@0.5.5",
+        "pkg:npm/autoprefixer@10.7.1",
+        "pkg:npm/commander@9.2.0",
+        "pkg:npm/d3-scale@4.0.2",
+        "pkg:npm/fast-deep-equal@3.1.3",
+        "pkg:npm/fflate@0.7.3",
+        "pkg:npm/gl-matrix@3.4.3",
+        "pkg:npm/seedrandom@3.0.5",
+        "pkg:npm/shelljs@0.8.5",
+        "pkg:npm/spark-md5@3.0.2",
+        "pkg:npm/utif@3.1.0",
+        "pkg:npm/webworker-promise@0.5.0",
+        "pkg:npm/wslink@2.5.0",
+        "pkg:npm/xmlbuilder2@4.0.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/agent-sdk-ui@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/agent-sdk@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/agent-sdk@0.1.0",
+      "dependsOn": [
+        "pkg:npm/zod@4.6.7"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/contracts@0.1.0",
+      "dependsOn": [
+        "pkg:npm/zod@4.6.7"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/imaging@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40cornerstonejs/core@5.29.5",
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/spatial@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/sdk@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/contracts@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/spatial@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40medical-spatial/contracts@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40medical-spatial/studio@0.1.0",
+      "dependsOn": [
+        "pkg:npm/%40fontsource-variable/geist@5.3.1",
+        "pkg:npm/%40medical-spatial/agent-sdk-ui@0.1.0",
+        "pkg:npm/%40medical-spatial/agent-sdk@0.1.0",
+        "pkg:npm/%40medical-spatial/contracts@0.1.0",
+        "pkg:npm/%40medical-spatial/imaging@0.1.0",
+        "pkg:npm/%40medical-spatial/sdk@0.1.0",
+        "pkg:npm/%40medical-spatial/spatial@0.1.0",
+        "pkg:npm/%40tailwindcss/vite@4.3.5",
+        "pkg:npm/%40ui-sdk/core@0.1.0-beta.25",
+        "pkg:npm/%40ui-sdk/react@0.1.0-beta.25",
+        "pkg:npm/class-variance-authority@0.7.1",
+        "pkg:npm/cn@0.5.2",
+        "pkg:npm/lucide-react@1.91.0",
+        "pkg:npm/react-dom@19.3.1",
+        "pkg:npm/react@19.3.1",
+        "pkg:npm/tailwindcss@4.3.5",
+        "pkg:npm/tw-animate-css@1.5.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40msgpack/msgpack@2.8.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/dom@2.0.2",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/infra@2.0.2",
+        "pkg:npm/%40oozcitak/url@3.0.0",
+        "pkg:npm/%40oozcitak/util@10.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/infra@2.0.2",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/util@10.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/url@3.0.0",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/infra@2.0.2",
+        "pkg:npm/%40oozcitak/util@10.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40oozcitak/util@10.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40oxc-project/types@0.161.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-android-arm-eabi@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-android-arm64@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-darwin-arm64@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-darwin-x64@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-freebsd-x64@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-arm-gnueabihf@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-arm64-gnu@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-arm64-musl@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-ppc64-gnu@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-s390x-gnu@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-x64-gnu@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-linux-x64-musl@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-openharmony-arm64@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-wasm32-wasi@1.4.0",
+      "dependsOn": [
+        "pkg:npm/%40oxc-project/types@0.161.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-win32-arm64-msvc@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/binding-win32-x64-msvc@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40rolldown/pluginutils@1.1.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/node@4.3.5",
+      "dependsOn": [
+        "pkg:npm/%40jridgewell/remapping@2.3.5",
+        "pkg:npm/enhanced-resolve@5.27.2",
+        "pkg:npm/jiti@2.7.0",
+        "pkg:npm/lightningcss@1.33.0",
+        "pkg:npm/magic-string@1.4.5",
+        "pkg:npm/source-map-js@1.3.0",
+        "pkg:npm/tailwindcss@4.3.5"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-android-arm64@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-darwin-arm64@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-darwin-x64@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-freebsd-x64@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-linux-arm-gnueabihf@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-linux-arm64-gnu@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-linux-arm64-musl@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-linux-x64-gnu@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-linux-x64-musl@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-wasm32-wasi@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-win32-arm64-msvc@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide-win32-x64-msvc@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/oxide@4.3.5",
+      "dependsOn": [
+        "pkg:npm/%40tailwindcss/oxide-android-arm64@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-darwin-arm64@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-darwin-x64@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-freebsd-x64@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-linux-arm-gnueabihf@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-linux-arm64-gnu@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-linux-arm64-musl@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-linux-x64-gnu@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-linux-x64-musl@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-wasm32-wasi@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-win32-arm64-msvc@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide-win32-x64-msvc@4.3.5"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40tailwindcss/vite@4.3.5",
+      "dependsOn": [
+        "pkg:npm/%40tailwindcss/node@4.3.5",
+        "pkg:npm/%40tailwindcss/oxide@4.3.5",
+        "pkg:npm/tailwindcss@4.3.5",
+        "pkg:npm/vite@8.4.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40types/node@24.19.5",
+      "dependsOn": [
+        "pkg:npm/undici-types@7.24.6"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40types/react@19.3.3",
+      "dependsOn": [
+        "pkg:npm/csstype@3.2.4"
+      ]
+    },
+    {
+      "ref": "pkg:npm/%40types/webxr@0.5.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40ui-sdk/core@0.1.0-beta.25",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/%40ui-sdk/react@0.1.0-beta.25",
+      "dependsOn": [
+        "pkg:npm/%40types/react@19.3.3",
+        "pkg:npm/%40ui-sdk/core@0.1.0-beta.25",
+        "pkg:npm/react-dom@19.3.1",
+        "pkg:npm/react@19.3.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/argparse@2.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/autoprefixer@10.7.1",
+      "dependsOn": [
+        "pkg:npm/browserslist@4.29.6",
+        "pkg:npm/caniuse-lite@1.0.30001833",
+        "pkg:npm/fraction.js@5.3.4",
+        "pkg:npm/picocolors@1.1.1",
+        "pkg:npm/postcss-value-parser@4.2.0",
+        "pkg:npm/postcss@8.5.35"
+      ]
+    },
+    {
+      "ref": "pkg:npm/balanced-match@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/baseline-browser-mapping@2.11.44",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/brace-expansion@1.1.22",
+      "dependsOn": [
+        "pkg:npm/balanced-match@1.0.0",
+        "pkg:npm/concat-map@0.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/browserslist@4.29.6",
+      "dependsOn": [
+        "pkg:npm/baseline-browser-mapping@2.11.44",
+        "pkg:npm/caniuse-lite@1.0.30001833",
+        "pkg:npm/electron-to-chromium@1.5.506",
+        "pkg:npm/node-releases@2.0.69",
+        "pkg:npm/update-browserslist-db@1.4.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/caniuse-lite@1.0.30001833",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/class-variance-authority@0.7.1",
+      "dependsOn": [
+        "pkg:npm/clsx@2.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/clsx@2.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/cn@0.5.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/comlink@4.4.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/commander@9.2.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/concat-map@0.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/csstype@3.2.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/d3-array@3.2.5",
+      "dependsOn": [
+        "pkg:npm/internmap@2.0.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-color@3.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/d3-format@3.1.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/d3-interpolate@3.0.2",
+      "dependsOn": [
+        "pkg:npm/d3-color@3.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-scale@4.0.2",
+      "dependsOn": [
+        "pkg:npm/d3-array@3.2.5",
+        "pkg:npm/d3-format@3.1.3",
+        "pkg:npm/d3-interpolate@3.0.2",
+        "pkg:npm/d3-time-format@4.1.1",
+        "pkg:npm/d3-time@3.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-time-format@4.1.1",
+      "dependsOn": [
+        "pkg:npm/d3-time@3.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/d3-time@3.1.1",
+      "dependsOn": [
+        "pkg:npm/d3-array@3.2.5"
+      ]
+    },
+    {
+      "ref": "pkg:npm/detect-libc@2.1.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/electron-to-chromium@1.5.506",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/enhanced-resolve@5.27.2",
+      "dependsOn": [
+        "pkg:npm/graceful-fs@4.2.12",
+        "pkg:npm/tapable@2.3.6"
+      ]
+    },
+    {
+      "ref": "pkg:npm/es-errors@1.3.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/esbuild@0.28.2",
+      "dependsOn": [
+        "pkg:npm/%40esbuild/aix-ppc64@0.28.2",
+        "pkg:npm/%40esbuild/android-arm64@0.28.2",
+        "pkg:npm/%40esbuild/android-arm@0.28.2",
+        "pkg:npm/%40esbuild/android-x64@0.28.2",
+        "pkg:npm/%40esbuild/darwin-arm64@0.28.2",
+        "pkg:npm/%40esbuild/darwin-x64@0.28.2",
+        "pkg:npm/%40esbuild/freebsd-arm64@0.28.2",
+        "pkg:npm/%40esbuild/freebsd-x64@0.28.2",
+        "pkg:npm/%40esbuild/linux-arm64@0.28.2",
+        "pkg:npm/%40esbuild/linux-arm@0.28.2",
+        "pkg:npm/%40esbuild/linux-ia32@0.28.2",
+        "pkg:npm/%40esbuild/linux-loong64@0.28.2",
+        "pkg:npm/%40esbuild/linux-mips64el@0.28.2",
+        "pkg:npm/%40esbuild/linux-ppc64@0.28.2",
+        "pkg:npm/%40esbuild/linux-riscv64@0.28.2",
+        "pkg:npm/%40esbuild/linux-s390x@0.28.2",
+        "pkg:npm/%40esbuild/linux-x64@0.28.2",
+        "pkg:npm/%40esbuild/netbsd-arm64@0.28.2",
+        "pkg:npm/%40esbuild/netbsd-x64@0.28.2",
+        "pkg:npm/%40esbuild/openbsd-arm64@0.28.2",
+        "pkg:npm/%40esbuild/openbsd-x64@0.28.2",
+        "pkg:npm/%40esbuild/openharmony-arm64@0.28.2",
+        "pkg:npm/%40esbuild/sunos-x64@0.28.2",
+        "pkg:npm/%40esbuild/win32-arm64@0.28.2",
+        "pkg:npm/%40esbuild/win32-ia32@0.28.2",
+        "pkg:npm/%40esbuild/win32-x64@0.28.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/escalade@3.2.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fast-deep-equal@3.1.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fdir@6.5.0",
+      "dependsOn": [
+        "pkg:npm/picomatch@4.0.7"
+      ]
+    },
+    {
+      "ref": "pkg:npm/fflate@0.7.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fraction.js@5.3.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fs.realpath@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/fsevents@2.3.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/function-bind@1.1.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/gl-matrix@3.4.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/glob@7.2.0",
+      "dependsOn": [
+        "pkg:npm/fs.realpath@1.0.0",
+        "pkg:npm/inflight@1.0.6",
+        "pkg:npm/inherits@2.0.4",
+        "pkg:npm/minimatch@3.1.5",
+        "pkg:npm/once@1.4.0",
+        "pkg:npm/path-is-absolute@1.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/graceful-fs@4.2.12",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/hasown@2.0.4",
+      "dependsOn": [
+        "pkg:npm/function-bind@1.1.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/inflight@1.0.6",
+      "dependsOn": [
+        "pkg:npm/once@1.4.0",
+        "pkg:npm/wrappy@1.0.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/inherits@2.0.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/internmap@2.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/interpret@1.4.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/is-core-module@2.18.0",
+      "dependsOn": [
+        "pkg:npm/hasown@2.0.4"
+      ]
+    },
+    {
+      "ref": "pkg:npm/jiti@2.7.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/js-yaml@4.3.3",
+      "dependsOn": [
+        "pkg:npm/argparse@2.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/lightningcss-android-arm64@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-darwin-arm64@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-darwin-x64@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-freebsd-x64@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-linux-arm-gnueabihf@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-linux-arm64-gnu@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-linux-arm64-musl@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-linux-x64-gnu@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-linux-x64-musl@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-win32-arm64-msvc@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss-win32-x64-msvc@1.33.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lightningcss@1.33.0",
+      "dependsOn": [
+        "pkg:npm/detect-libc@2.1.2",
+        "pkg:npm/lightningcss-android-arm64@1.33.0",
+        "pkg:npm/lightningcss-darwin-arm64@1.33.0",
+        "pkg:npm/lightningcss-darwin-x64@1.33.0",
+        "pkg:npm/lightningcss-freebsd-x64@1.33.0",
+        "pkg:npm/lightningcss-linux-arm-gnueabihf@1.33.0",
+        "pkg:npm/lightningcss-linux-arm64-gnu@1.33.0",
+        "pkg:npm/lightningcss-linux-arm64-musl@1.33.0",
+        "pkg:npm/lightningcss-linux-x64-gnu@1.33.0",
+        "pkg:npm/lightningcss-linux-x64-musl@1.33.0",
+        "pkg:npm/lightningcss-win32-arm64-msvc@1.33.0",
+        "pkg:npm/lightningcss-win32-x64-msvc@1.33.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/loglevel@1.9.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/lucide-react@1.91.0",
+      "dependsOn": [
+        "pkg:npm/%40types/react@19.3.3",
+        "pkg:npm/react@19.3.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/magic-string@1.4.5",
+      "dependsOn": [
+        "pkg:npm/%40jridgewell/sourcemap-codec@1.6.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/minimatch@3.1.5",
+      "dependsOn": [
+        "pkg:npm/brace-expansion@1.1.22"
+      ]
+    },
+    {
+      "ref": "pkg:npm/nanoid@3.3.20",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/napi-windows-process-start-time@0.1.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/node-releases@2.0.69",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/once@1.4.0",
+      "dependsOn": [
+        "pkg:npm/wrappy@1.0.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/pako@1.0.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/pako@2.1.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/path-is-absolute@1.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/path-parse@1.0.7",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/picocolors@1.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/picomatch@4.0.7",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/postcss-value-parser@4.2.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/postcss@8.5.35",
+      "dependsOn": [
+        "pkg:npm/nanoid@3.3.20",
+        "pkg:npm/picocolors@1.1.1",
+        "pkg:npm/source-map-js@1.3.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/react-dom@19.3.1",
+      "dependsOn": [
+        "pkg:npm/react@19.3.1",
+        "pkg:npm/scheduler@0.28.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/react@19.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/rechoir@0.6.2",
+      "dependsOn": [
+        "pkg:npm/resolve@1.22.14"
+      ]
+    },
+    {
+      "ref": "pkg:npm/resolve@1.22.14",
+      "dependsOn": [
+        "pkg:npm/es-errors@1.3.0",
+        "pkg:npm/is-core-module@2.18.0",
+        "pkg:npm/path-parse@1.0.7",
+        "pkg:npm/supports-preserve-symlinks-flag@1.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/rolldown@1.4.0",
+      "dependsOn": [
+        "pkg:npm/%40oxc-project/types@0.161.0",
+        "pkg:npm/%40rolldown/binding-android-arm-eabi@1.4.0",
+        "pkg:npm/%40rolldown/binding-android-arm64@1.4.0",
+        "pkg:npm/%40rolldown/binding-darwin-arm64@1.4.0",
+        "pkg:npm/%40rolldown/binding-darwin-x64@1.4.0",
+        "pkg:npm/%40rolldown/binding-freebsd-x64@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-arm-gnueabihf@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-arm64-gnu@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-arm64-musl@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-ppc64-gnu@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-s390x-gnu@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-x64-gnu@1.4.0",
+        "pkg:npm/%40rolldown/binding-linux-x64-musl@1.4.0",
+        "pkg:npm/%40rolldown/binding-openharmony-arm64@1.4.0",
+        "pkg:npm/%40rolldown/binding-wasm32-wasi@1.4.0",
+        "pkg:npm/%40rolldown/binding-win32-arm64-msvc@1.4.0",
+        "pkg:npm/%40rolldown/binding-win32-x64-msvc@1.4.0",
+        "pkg:npm/%40rolldown/pluginutils@1.1.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/scheduler@0.28.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/seedrandom@3.0.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/shelljs@0.8.5",
+      "dependsOn": [
+        "pkg:npm/glob@7.2.0",
+        "pkg:npm/interpret@1.4.0",
+        "pkg:npm/rechoir@0.6.2"
+      ]
+    },
+    {
+      "ref": "pkg:npm/source-map-js@1.3.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/spark-md5@3.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/supports-preserve-symlinks-flag@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/tailwindcss@4.3.5",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/tapable@2.3.6",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/tinyglobby@0.2.17",
+      "dependsOn": [
+        "pkg:npm/fdir@6.5.0",
+        "pkg:npm/picomatch@4.0.7"
+      ]
+    },
+    {
+      "ref": "pkg:npm/tsx@4.23.16",
+      "dependsOn": [
+        "pkg:npm/esbuild@0.28.2",
+        "pkg:npm/fsevents@2.3.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/tw-animate-css@1.5.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/undici-types@7.24.6",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/update-browserslist-db@1.4.0",
+      "dependsOn": [
+        "pkg:npm/browserslist@4.29.6",
+        "pkg:npm/escalade@3.2.0",
+        "pkg:npm/picocolors@1.1.1"
+      ]
+    },
+    {
+      "ref": "pkg:npm/utif@3.1.0",
+      "dependsOn": [
+        "pkg:npm/pako@1.0.5"
+      ]
+    },
+    {
+      "ref": "pkg:npm/vite@8.4.3",
+      "dependsOn": [
+        "pkg:npm/%40types/node@24.19.5",
+        "pkg:npm/esbuild@0.28.2",
+        "pkg:npm/fsevents@2.3.3",
+        "pkg:npm/jiti@2.7.0",
+        "pkg:npm/lightningcss@1.33.0",
+        "pkg:npm/napi-windows-process-start-time@0.1.0",
+        "pkg:npm/picomatch@4.0.7",
+        "pkg:npm/postcss@8.5.35",
+        "pkg:npm/rolldown@1.4.0",
+        "pkg:npm/tinyglobby@0.2.17",
+        "pkg:npm/tsx@4.23.16"
+      ]
+    },
+    {
+      "ref": "pkg:npm/webworker-promise@0.5.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/wrappy@1.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:npm/wslink@2.5.0",
+      "dependsOn": [
+        "pkg:npm/%40msgpack/msgpack@2.8.0"
+      ]
+    },
+    {
+      "ref": "pkg:npm/xmlbuilder2@4.0.3",
+      "dependsOn": [
+        "pkg:npm/%40oozcitak/dom@2.0.2",
+        "pkg:npm/%40oozcitak/infra@2.0.2",
+        "pkg:npm/%40oozcitak/util@10.0.0",
+        "pkg:npm/js-yaml@4.3.3"
+      ]
+    },
+    {
+      "ref": "pkg:npm/zod@4.6.7",
+      "dependsOn": []
+    }
+  ]
+}
