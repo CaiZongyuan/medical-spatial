@@ -1,4 +1,17 @@
 import {
+  type AlgorithmInspectResultOutput,
+  AlgorithmInspectResultOutputSchema,
+  type AlgorithmMaskDeltaSummary,
+  type AlgorithmMaskFormat,
+  type AlgorithmMeasurementPayload,
+  type AlgorithmReadRoiInputOutput,
+  AlgorithmReadRoiInputOutputSchema,
+  type AlgorithmResultType,
+  type AlgorithmSubmitMaskPayload,
+  type AlgorithmSubmitMeasurementPayload,
+  type AlgorithmSubmitResultOutput,
+  AlgorithmSubmitResultOutputSchema,
+  type AlgorithmSubmitUploadRef,
   type AnnotationCreatePointOutput,
   AnnotationCreatePointOutputSchema,
   type AnnotationPlane,
@@ -20,6 +33,7 @@ import {
   AsyncOperationResponseSchema,
   type BooleanOperationKind,
   type BooleanOutputMode,
+  type CallerDeclaredAlgorithmProvenance,
   type CheckpointCompactOutput,
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
@@ -27,8 +41,11 @@ import {
   type ConnectedComponentRecord,
   type ConnectivityRule,
   type ContourAction,
+  type CoreMeasuredAlgorithmProvenance,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
+  type DeclaredAlgorithmInputs,
+  type DeclaredAlgorithmMetadata,
   type DicomCodedEntry,
   type DisplayLayerState,
   type DraftCreateOutput,
@@ -48,6 +65,7 @@ import {
   type DicomSegExportManifest,
   type ErrorCode,
   ErrorCodeSchema,
+  type ExternalAlgorithmProvenance,
   type ExportApprovalStatus,
   type ExportBundleRecord,
   type ExportFileEntry,
@@ -302,6 +320,21 @@ export {
   type ReviewAdoptToDraftOutput,
   type ReviewGetApprovedHeadOutput,
   type ReviewSetPolicyOutput,
+  type AlgorithmResultType,
+  type AlgorithmMaskFormat,
+  type DeclaredAlgorithmMetadata,
+  type DeclaredAlgorithmInputs,
+  type CallerDeclaredAlgorithmProvenance,
+  type CoreMeasuredAlgorithmProvenance,
+  type ExternalAlgorithmProvenance,
+  type AlgorithmReadRoiInputOutput,
+  type AlgorithmSubmitUploadRef,
+  type AlgorithmSubmitMaskPayload,
+  type AlgorithmSubmitMeasurementPayload,
+  type AlgorithmMaskDeltaSummary,
+  type AlgorithmMeasurementPayload,
+  type AlgorithmSubmitResultOutput,
+  type AlgorithmInspectResultOutput,
   type ExportFormat,
   type ExportApprovalStatus,
   type ExportFileEntry,
@@ -1571,6 +1604,49 @@ export interface SpatialDistanceJobHandle {
   ) => Promise<SpatialDistanceResult>
 }
 
+export interface AlgorithmReadRoiInputOptions {
+  readonly sourceVolume: ArtifactRef
+  readonly sourceSegmentation?: ArtifactRef
+  readonly segmentId?: string
+  readonly roiIjk: [number, number, number, number, number, number]
+  readonly includeVolumeData?: boolean
+  readonly maskEncoding?: MaskReadEncoding
+  readonly signal?: AbortSignal
+}
+
+export interface AlgorithmSubmitResultOptions {
+  readonly upload: AlgorithmSubmitUploadRef
+  readonly resultType: AlgorithmResultType
+  readonly declaredAlgorithm: DeclaredAlgorithmMetadata
+  readonly declaredInputs: DeclaredAlgorithmInputs
+  readonly targetGrid: RegularGrid
+  readonly authorizedRoiIjk?: [number, number, number, number, number, number]
+  readonly maskPayload?: AlgorithmSubmitMaskPayload
+  readonly measurementPayload?: AlgorithmSubmitMeasurementPayload
+  readonly name?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface AlgorithmSubmitResultCompleted {
+  readonly job: JobRecord
+  readonly data: AlgorithmSubmitResultOutput
+  readonly receipt: OperationReceipt | null
+  readonly replayed: boolean
+}
+
+export interface AlgorithmSubmitResultJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialVolumeWaitOptions,
+  ) => Promise<AlgorithmSubmitResultCompleted>
+}
+
 export interface DecodedSurfaceBinaryGeometry {
   readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
   readonly vertexCount: number
@@ -2136,6 +2212,19 @@ export class ProjectClient {
     ) => Promise<SpatialInspectDistanceOutput>
   }
 
+  readonly algorithm: {
+    readRoiInput: (
+      options: AlgorithmReadRoiInputOptions,
+    ) => Promise<AlgorithmReadRoiInputOutput>
+    submitResult: (
+      options: AlgorithmSubmitResultOptions,
+    ) => Promise<AlgorithmSubmitResultJobHandle>
+    inspectResult: (
+      artifact: ArtifactRef,
+      options?: { signal?: AbortSignal },
+    ) => Promise<AlgorithmInspectResultOutput>
+  }
+
   readonly exports: {
     nifti: (options: ExportNiftiOptions) => Promise<ExportNiftiJobHandle>
     seg: (options: ExportSegOptions) => Promise<ExportSegJobHandle>
@@ -2359,6 +2448,17 @@ export class ProjectClient {
         measurement: ArtifactRef,
         options?: { signal?: AbortSignal },
       ) => this.inspectDistance(measurement, options),
+    })
+
+    this.algorithm = Object.freeze({
+      readRoiInput: (options: AlgorithmReadRoiInputOptions) =>
+        this.readAlgorithmRoiInput(options),
+      submitResult: (options: AlgorithmSubmitResultOptions) =>
+        this.submitAlgorithmResult(options),
+      inspectResult: (
+        artifact: ArtifactRef,
+        options?: { signal?: AbortSignal },
+      ) => this.inspectAlgorithmResult(artifact, options),
     })
 
     this.exports = Object.freeze({
@@ -5233,6 +5333,148 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "viewer.snapshot")
     return ViewerSnapshotOutputSchema.parse(syncRes.data)
+  }
+
+  async readAlgorithmRoiInput(
+    options: AlgorithmReadRoiInputOptions,
+  ): Promise<AlgorithmReadRoiInputOutput> {
+    const res = await this.executeOperation<AlgorithmReadRoiInputOutput>(
+      "algorithm.readRoiInput",
+      {
+        sourceVolume: options.sourceVolume,
+        ...(options.sourceSegmentation !== undefined
+          ? { sourceSegmentation: options.sourceSegmentation }
+          : {}),
+        ...(options.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        roiIjk: options.roiIjk,
+        ...(options.includeVolumeData !== undefined
+          ? { includeVolumeData: options.includeVolumeData }
+          : {}),
+        ...(options.maskEncoding !== undefined
+          ? { maskEncoding: options.maskEncoding }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "algorithm.readRoiInput")
+    return AlgorithmReadRoiInputOutputSchema.parse(syncRes.data)
+  }
+
+  async submitAlgorithmResult(
+    options: AlgorithmSubmitResultOptions,
+  ): Promise<AlgorithmSubmitResultJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-alg-submit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      upload: options.upload,
+      resultType: options.resultType,
+      declaredAlgorithm: options.declaredAlgorithm,
+      declaredInputs: options.declaredInputs,
+      targetGrid: options.targetGrid,
+      ...(options.authorizedRoiIjk !== undefined
+        ? { authorizedRoiIjk: options.authorizedRoiIjk }
+        : {}),
+      ...(options.maskPayload !== undefined
+        ? { maskPayload: options.maskPayload }
+        : {}),
+      ...(options.measurementPayload !== undefined
+        ? { measurementPayload: options.measurementPayload }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+    }
+
+    const res = await this.executeOperation("algorithm.submitResult", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from algorithm.submitResult.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "algorithm.submitResult",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialVolumeWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 120_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `algorithm.submitResult job "${jobId}" ended with status "${job.status}".`,
+            httpStatus:
+              job.error?.code === "PERMISSION_DENIED"
+                ? 403
+                : job.error?.code === "REVISION_CONFLICT"
+                  ? 409
+                  : job.error?.code === "INVALID_ARGUMENT"
+                    ? 400
+                    : job.error?.code === "SPATIAL_MISMATCH" ||
+                        job.error?.code === "LIMIT_EXCEEDED" ||
+                        job.error?.code === "UNSUPPORTED_FORMAT"
+                      ? 422
+                      : job.status === "cancelled"
+                        ? 409
+                        : 502,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "algorithm.submitResult",
+          })
+        }
+        return {
+          job,
+          data: AlgorithmSubmitResultOutputSchema.parse(job.result),
+          receipt: job.receipt,
+          replayed,
+        }
+      },
+    }
+  }
+
+  async inspectAlgorithmResult(
+    artifact: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<AlgorithmInspectResultOutput> {
+    const res = await this.executeOperation<AlgorithmInspectResultOutput>(
+      "algorithm.inspectResult",
+      { artifact },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "algorithm.inspectResult")
+    return AlgorithmInspectResultOutputSchema.parse(syncRes.data)
   }
 
   async inspect(

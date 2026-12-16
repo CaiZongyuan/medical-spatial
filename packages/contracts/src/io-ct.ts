@@ -104,6 +104,7 @@ export const UploadFileStageDataSchema = z.looseObject({
   totalBytes: z.number().int().nonnegative(),
   fileCount: z.number().int().nonnegative(),
   expiresAt: z.iso.datetime(),
+  duplicate: z.boolean().optional(),
 })
 
 export type UploadFileStageData = z.infer<typeof UploadFileStageDataSchema>

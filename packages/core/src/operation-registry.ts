@@ -73,6 +73,10 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
+  type AlgorithmGatewayWorkerAdapter,
+  registerBuiltinAlgorithmOperations,
+} from "./algorithm-operations.js"
+import {
   type AnnotationWorkerAdapter,
   registerBuiltinAnnotationOperations,
 } from "./annotation-operations.js"
@@ -388,6 +392,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialSplitWorkerAdapter>,
     Partial<SpatialDistanceWorkerAdapter>,
     Partial<SpatialTransformWorkerAdapter>,
+    Partial<AlgorithmGatewayWorkerAdapter>,
     Partial<ExportWorkerAdapter> {}
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
@@ -2462,6 +2467,18 @@ export function registerDefaultCoreOperations(
       typeof options.workerAdapter.executeSpatialDistanceSurface === "function"
         ? (options.workerAdapter as SpatialDistanceWorkerAdapter)
         : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinAlgorithmOperations(registry, {
+    algorithmGatewayWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeAlgorithmReadRoi === "function" &&
+      typeof options.workerAdapter.executeAlgorithmApplyMask === "function"
+        ? (options.workerAdapter as AlgorithmGatewayWorkerAdapter)
+        : undefined,
+    nowMs: options?.nowMs,
+    now: options?.now,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
   })

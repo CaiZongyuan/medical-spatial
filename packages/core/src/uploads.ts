@@ -37,6 +37,246 @@ export const DEFAULT_UPLOAD_MAX_FILE_BYTES = 64 * 1024 * 1024
 export const DEFAULT_UPLOAD_MAX_FILES = 2048
 const STREAM_HASH_CHUNK_BYTES = 1024 * 1024
 const MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i
+const HEADER_SNIFF_BYTES = 512
+
+const FORBIDDEN_EXECUTABLE_EXTENSIONS = new Set([
+  ".py",
+  ".pyc",
+  ".pyo",
+  ".pyw",
+  ".so",
+  ".dll",
+  ".dylib",
+  ".exe",
+  ".bat",
+  ".cmd",
+  ".ps1",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".wasm",
+  ".jar",
+  ".class",
+  ".msi",
+  ".com",
+  ".scr",
+  ".vbs",
+  ".rb",
+  ".pl",
+  ".php",
+  ".elf",
+  ".node",
+])
+
+const FORBIDDEN_EXECUTABLE_MEDIA_TYPES = new Set([
+  "text/x-python",
+  "text/x-script.python",
+  "application/x-python-code",
+  "application/x-python",
+  "application/javascript",
+  "text/javascript",
+  "application/x-javascript",
+  "application/wasm",
+  "application/x-executable",
+  "application/x-sharedlib",
+  "application/x-dosexec",
+  "application/x-msdownload",
+  "application/x-elf",
+  "application/x-mach-binary",
+  "application/x-sh",
+  "text/x-shellscript",
+  "application/vnd.microsoft.portable-executable",
+  "application/x-msdos-program",
+  "application/x-native-plugin",
+  "application/x-plugin",
+])
+
+function isPlausibleShebangHeader(header: Uint8Array): boolean {
+  if (header.byteLength < 3 || header[0] !== 0x23 || header[1] !== 0x21) {
+    return false
+  }
+  let lineEnd = header.byteLength
+  for (let i = 2; i < header.byteLength; i += 1) {
+    const b = header[i]
+    if (b === 0x0a || b === 0x0d) {
+      lineEnd = i
+      break
+    }
+    if (b === 0x00 || (b < 0x20 && b !== 0x09) || b > 0x7e) {
+      return false
+    }
+  }
+  const firstLine = Buffer.from(header.subarray(0, lineEnd)).toString("ascii")
+  return /^#![ \t]*(?:\/[\x21-\x7e]+|[A-Za-z0-9._-]+(?:\/[\x21-\x7e]+)*)(?:[ \t]+[\x20-\x7e]*)?$/.test(
+    firstLine,
+  )
+}
+
+function detectExecutableMagicBytes(header: Uint8Array): string | null {
+  if (header.byteLength >= 4) {
+    // ELF: 0x7F 'E' 'L' 'F'
+    if (
+      header[0] === 0x7f &&
+      header[1] === 0x45 &&
+      header[2] === 0x4c &&
+      header[3] === 0x46
+    ) {
+      return "ELF_BINARY"
+    }
+    // WebAssembly: 0x00 'a' 's' 'm'
+    if (
+      header[0] === 0x00 &&
+      header[1] === 0x61 &&
+      header[2] === 0x73 &&
+      header[3] === 0x6d
+    ) {
+      return "WASM_BINARY"
+    }
+    // Mach-O 32/64 & Fat Universal binary magics
+    const u32be =
+      ((header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3]) >>> 0
+    if (
+      u32be === 0xfeedface ||
+      u32be === 0xcefaedfe ||
+      u32be === 0xfeedfacf ||
+      u32be === 0xcffaedfe ||
+      u32be === 0xcafebabe ||
+      u32be === 0xbebafeca
+    ) {
+      return "MACHO_BINARY"
+    }
+  }
+  if (header.byteLength >= 2) {
+    // Shebang script: "#!" followed by a plausible ASCII interpreter line (avoids false positives on packed-lsb binary masks)
+    if (isPlausibleShebangHeader(header)) {
+      return "SHEBANG_SCRIPT"
+    }
+    // Windows PE / DLL / EXE: "MZ" followed by standard DOS stub (0x90 0x00) or "PE\0\0" signature
+    if (header[0] === 0x4d && header[1] === 0x5a) {
+      const hasDosStubPrefix =
+        header.byteLength >= 4 && header[2] === 0x90 && header[3] === 0x00
+      let hasPeSig = false
+      for (let i = 2; i + 3 < header.byteLength; i += 1) {
+        if (
+          header[i] === 0x50 &&
+          header[i + 1] === 0x45 &&
+          header[i + 2] === 0x00 &&
+          header[i + 3] === 0x00
+        ) {
+          hasPeSig = true
+          break
+        }
+      }
+      if (hasDosStubPrefix || hasPeSig) {
+        return "PE_EXECUTABLE"
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Enforces D11 / AC3 security boundary: the Core service strictly refuses to stage,
+ * accept, load, or execute uploaded executable binaries, shared libraries, scripts,
+ * or dynamic plugins.
+ */
+export function assertNotExecutableOrPluginUpload(params: {
+  readonly fileName: string
+  readonly mediaType?: string
+  readonly headerBytes?: Uint8Array
+}): void {
+  const lowerName = params.fileName.trim().toLowerCase()
+  const dotIdx = lowerName.lastIndexOf(".")
+  if (dotIdx > 0) {
+    const ext = lowerName.slice(dotIdx)
+    if (FORBIDDEN_EXECUTABLE_EXTENSIONS.has(ext)) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_FORMAT",
+        `Uploaded file "${params.fileName}" has forbidden executable or plugin extension "${ext}". Medical Spatial Core accepts data artifacts only and never loads or executes uploaded plugins.`,
+        {
+          details: {
+            reason: "EXECUTABLE_PLUGIN_FORBIDDEN",
+            fileName: params.fileName,
+            detectedExtension: ext,
+          },
+          suggestions: [
+            "Run external algorithms in your own environment and upload only passive data outputs (binary mask or structured JSON measurement).",
+          ],
+        },
+      )
+    }
+  }
+
+  const normalizedMediaType = (params.mediaType ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase()
+  if (
+    normalizedMediaType &&
+    FORBIDDEN_EXECUTABLE_MEDIA_TYPES.has(normalizedMediaType)
+  ) {
+    throw new CoreStoreError(
+      "UNSUPPORTED_FORMAT",
+      `Uploaded mediaType "${normalizedMediaType}" is forbidden. Medical Spatial Core accepts passive data artifacts only and never loads or executes uploaded plugins.`,
+      {
+        details: {
+          reason: "EXECUTABLE_PLUGIN_FORBIDDEN",
+          fileName: params.fileName,
+          detectedMediaType: normalizedMediaType,
+        },
+        suggestions: [
+          "Upload passive data payloads (application/octet-stream, application/json, application/dicom) produced externally.",
+        ],
+      },
+    )
+  }
+
+  if (params.headerBytes && params.headerBytes.byteLength > 0) {
+    const magic = detectExecutableMagicBytes(params.headerBytes)
+    if (magic !== null) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_FORMAT",
+        `Uploaded file "${params.fileName}" contains executable or script binary signature (${magic}). Medical Spatial Core never loads or executes uploaded plugins.`,
+        {
+          details: {
+            reason: "EXECUTABLE_PLUGIN_FORBIDDEN",
+            fileName: params.fileName,
+            detectedSignature: magic,
+          },
+          suggestions: [
+            "Run external algorithms outside Core and upload only passive binary masks or JSON measurement data.",
+          ],
+        },
+      )
+    }
+  }
+}
+
+export function assertStagedFileNotExecutableOrPlugin(
+  filePath: string,
+  fileName: string,
+  mediaType?: string,
+): void {
+  const headerBuf = Buffer.alloc(HEADER_SNIFF_BYTES)
+  let bytesRead = 0
+  const fd = openSync(filePath, "r")
+  try {
+    bytesRead = readSync(fd, headerBuf, 0, HEADER_SNIFF_BYTES, 0)
+  } finally {
+    closeSync(fd)
+  }
+  assertNotExecutableOrPluginUpload({
+    fileName,
+    mediaType,
+    headerBytes: headerBuf.subarray(0, bytesRead),
+  })
+}
 
 // Tracks currently streaming in-flight bytes per upload session so concurrent over-quota streams fail fast.
 const inFlightUploadBytesBySession = new Map<string, number>()
@@ -528,6 +768,10 @@ export async function stageUploadFileFromStream(
     ? rawMediaType
     : "application/octet-stream"
 
+  // Enforce D11 / AC3 security boundary before staging any bytes
+  assertNotExecutableOrPluginUpload({ fileName, mediaType: rawMediaType })
+  assertNotExecutableOrPluginUpload({ fileName, mediaType })
+
   const session = readUploadSessionRecord(store.paths.rootDir, safeSessionId)
   if (!session) {
     throw new CoreStoreError(
@@ -648,6 +892,8 @@ export async function stageUploadFileFromStream(
   )
 
   const hash = createHash("sha256")
+  const headerSniffBuf = Buffer.alloc(HEADER_SNIFF_BYTES)
+  let headerSniffLen = 0
   let byteLength = 0
   let reservedInFlightBytes = 0
   let fd: number | null = null
@@ -728,6 +974,11 @@ export async function stageUploadFileFromStream(
       byteLength = nextFileBytes
 
       hash.update(chunk)
+      if (headerSniffLen < HEADER_SNIFF_BYTES) {
+        const take = Math.min(chunk.byteLength, HEADER_SNIFF_BYTES - headerSniffLen)
+        headerSniffBuf.set(chunk.subarray(0, take), headerSniffLen)
+        headerSniffLen += take
+      }
       let offset = 0
       while (offset < chunk.byteLength) {
         const written = writeSync(fd, chunk, offset, chunk.byteLength - offset)
@@ -769,6 +1020,13 @@ export async function stageUploadFileFromStream(
     closeSync(fd)
     fd = null
 
+    // Inspect captured header bytes to block disguised executables/scripts/plugins (ELF/PE/Mach-O/WASM/#!)
+    assertNotExecutableOrPluginUpload({
+      fileName,
+      mediaType,
+      headerBytes: headerSniffBuf.subarray(0, headerSniffLen),
+    })
+
     // Synchronous post-stream commit section (ZERO awaits until after session.json update):
     // Re-read authoritative latestSession and enforce existence, expiry, maxFiles, and maxBytes
     // BEFORE renaming tmpFilePath into files/ or mutating session.json.
@@ -807,72 +1065,105 @@ export async function stageUploadFileFromStream(
 
     const sha256 = hash.digest("hex")
     const uploadedAt = new Date(commitNowMs).toISOString()
-    const stagedFile: UploadStagedFile = UploadStagedFileSchema.parse({
-      fileName,
-      sha256,
-      byteLength,
-      mediaType,
-      uploadedAt,
-    })
-
-    const updatedFiles = [
-      ...latestSession.files.filter((f) => f.fileName !== fileName),
-      stagedFile,
-    ].sort((a, b) => a.fileName.localeCompare(b.fileName))
-
-    if (updatedFiles.length > latestSession.maxFiles) {
-      throw new CoreStoreError(
-        "LIMIT_EXCEEDED",
-        `Upload session exceeds maximum file limit of ${latestSession.maxFiles}.`,
-        {
-          details: {
-            reason: "UPLOAD_FILE_LIMIT_EXCEEDED",
-            maxFiles: latestSession.maxFiles,
-            currentFileCount: latestSession.fileCount,
-          },
-        },
-      )
-    }
-
-    const totalBytes = updatedFiles.reduce((acc, f) => acc + f.byteLength, 0)
-    if (totalBytes > latestSession.maxBytes) {
-      throw new CoreStoreError(
-        "LIMIT_EXCEEDED",
-        `Upload session exceeds total byte quota of ${latestSession.maxBytes} bytes.`,
-        {
-          details: {
-            reason: "UPLOAD_QUOTA_EXCEEDED",
-            maxBytes: latestSession.maxBytes,
-            currentTotalBytes: latestSession.totalBytes,
-          },
-        },
-      )
-    }
-
-    const updatedSession = UploadSessionSchema.parse({
-      ...latestSession,
-      totalBytes,
-      fileCount: updatedFiles.length,
-      files: updatedFiles,
-    })
-
-    renameSync(tmpFilePath, targetFilePath)
-    writeJsonAtomically(
-      uploadSessionMetaPath(store.paths.rootDir, safeSessionId),
-      updatedSession,
+    const existingLatestFile = latestSession.files.find(
+      (f) => f.fileName === fileName,
     )
-    releaseInFlightBytes()
+    const isDuplicateIdentical =
+      existingLatestFile !== undefined &&
+      existingLatestFile.sha256 === sha256 &&
+      existingLatestFile.byteLength === byteLength &&
+      existsSync(targetFilePath)
 
-    committedStageData = UploadFileStageDataSchema.parse({
-      schemaVersion: SCHEMA_VERSION,
-      uploadSessionId: safeSessionId,
-      workspaceId: updatedSession.workspaceId,
-      projectId: updatedSession.projectId,
-      file: stagedFile,
-      totalBytes: updatedSession.totalBytes,
-      fileCount: updatedSession.fileCount,
-      expiresAt: updatedSession.expiresAt,
-    })
+    if (isDuplicateIdentical) {
+      // Idempotent duplicate upload of identical file bytes: discard temp file and return existing measured metadata
+      if (existsSync(tmpFilePath)) {
+        try {
+          unlinkSync(tmpFilePath)
+        } catch {
+          // best effort
+        }
+      }
+      releaseInFlightBytes()
+      committedStageData = UploadFileStageDataSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        uploadSessionId: safeSessionId,
+        workspaceId: latestSession.workspaceId,
+        projectId: latestSession.projectId,
+        file: existingLatestFile,
+        totalBytes: latestSession.totalBytes,
+        fileCount: latestSession.fileCount,
+        expiresAt: latestSession.expiresAt,
+        duplicate: true,
+      })
+    } else {
+      const stagedFile: UploadStagedFile = UploadStagedFileSchema.parse({
+        fileName,
+        sha256,
+        byteLength,
+        mediaType,
+        uploadedAt,
+      })
+
+      const updatedFiles = [
+        ...latestSession.files.filter((f) => f.fileName !== fileName),
+        stagedFile,
+      ].sort((a, b) => a.fileName.localeCompare(b.fileName))
+
+      if (updatedFiles.length > latestSession.maxFiles) {
+        throw new CoreStoreError(
+          "LIMIT_EXCEEDED",
+          `Upload session exceeds maximum file limit of ${latestSession.maxFiles}.`,
+          {
+            details: {
+              reason: "UPLOAD_FILE_LIMIT_EXCEEDED",
+              maxFiles: latestSession.maxFiles,
+              currentFileCount: latestSession.fileCount,
+            },
+          },
+        )
+      }
+
+      const totalBytes = updatedFiles.reduce((acc, f) => acc + f.byteLength, 0)
+      if (totalBytes > latestSession.maxBytes) {
+        throw new CoreStoreError(
+          "LIMIT_EXCEEDED",
+          `Upload session exceeds total byte quota of ${latestSession.maxBytes} bytes.`,
+          {
+            details: {
+              reason: "UPLOAD_QUOTA_EXCEEDED",
+              maxBytes: latestSession.maxBytes,
+              currentTotalBytes: latestSession.totalBytes,
+            },
+          },
+        )
+      }
+
+      const updatedSession = UploadSessionSchema.parse({
+        ...latestSession,
+        totalBytes,
+        fileCount: updatedFiles.length,
+        files: updatedFiles,
+      })
+
+      renameSync(tmpFilePath, targetFilePath)
+      writeJsonAtomically(
+        uploadSessionMetaPath(store.paths.rootDir, safeSessionId),
+        updatedSession,
+      )
+      releaseInFlightBytes()
+
+      committedStageData = UploadFileStageDataSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        uploadSessionId: safeSessionId,
+        workspaceId: updatedSession.workspaceId,
+        projectId: updatedSession.projectId,
+        file: stagedFile,
+        totalBytes: updatedSession.totalBytes,
+        fileCount: updatedSession.fileCount,
+        expiresAt: updatedSession.expiresAt,
+        duplicate: false,
+      })
+    }
   } catch (err) {
     releaseInFlightBytes()
     if (fd !== null) {
