@@ -55,6 +55,16 @@ import {
   type PartitionPolicy,
   type PatchEncoding,
   PatchEncodingSchema,
+  type ResearchRunCompleteStatus,
+  ResearchRunCompleteStatusSchema,
+  type ResearchRunInputRevisionInput,
+  ResearchRunInputRevisionInputSchema,
+  type ResearchRunObservationRef,
+  ResearchRunObservationRefSchema,
+  type ResearchRunStatus,
+  ResearchRunStatusSchema,
+  type ResearchRunStepStatus,
+  ResearchRunStepStatusSchema,
   type ReviewMode,
   ReviewModeSchema,
   type ReviewStatus,
@@ -163,6 +173,13 @@ Commands:
   assets read <assetId>                 Read authorized asset bytes (supports HTTP Range and --out)
   operations list                       List registered operations and their metadata
   operations describe <id>              Inspect runtime schema, permissions, and parameters for an operation
+  run create                            Create a pinned Research Run (project, initiator, input revisions, budget, optional comment)
+  run record-step                       Record a monotonic ordered step event on an active Research Run
+  run complete                          Complete a Research Run with explicit status & terminal reason (never mutates approvedHead)
+  run cancel                            Atomically cancel a Research Run, rejecting new steps & cancelling active linked jobs
+  run inspect                           Inspect a Research Run's authoritative snapshot, grants, reviews, jobs & events
+  run list                              List Research Runs in the authorized project
+  run events                            Stream or list monotonic Research Run events with Last-Event-ID resume & gap resync
   run <operationId>                     Execute a synchronous or asynchronous operation
   jobs status <jobId>                   Query persistent job status, progress, and committed result
   jobs cancel <jobId>                   Request cancellation of an active job
@@ -1109,6 +1126,33 @@ export async function runMedicalCli(
         "series-description": { type: "string" },
         "export-id": { type: "string" },
         export: { type: "string" },
+        run: { type: "string" },
+        "run-id": { type: "string" },
+        title: { type: "string" },
+        question: { type: "string" },
+        "input-rev": { type: "string", multiple: true },
+        "input-revisions-json": { type: "string" },
+        "budget-json": { type: "string" },
+        "max-steps": { type: "string" },
+        "max-observations": { type: "string" },
+        "max-jobs": { type: "string" },
+        "max-duration-ms": { type: "string" },
+        "step-id": { type: "string" },
+        "parent-step": { type: "string" },
+        "event-kind": { type: "string" },
+        "step-status": { type: "string" },
+        "inputs-json": { type: "string" },
+        "outputs-json": { type: "string" },
+        "receipt-op": { type: "string" },
+        job: { type: "string" },
+        "obs-ref-json": { type: "string" },
+        "duration-ms": { type: "string" },
+        "error-code": { type: "string" },
+        "error-message": { type: "string" },
+        initiator: { type: "string" },
+        "retention-limit": { type: "string" },
+        "no-events": { type: "boolean" },
+        "rest-list": { type: "boolean" },
       },
     })
 
@@ -4172,6 +4216,721 @@ export async function runMedicalCli(
     }
 
     if (cmd === "run") {
+      const sub = positionals[1]
+      const RESEARCH_RUN_SUBCOMMANDS = new Set([
+        "create",
+        "record-step",
+        "complete",
+        "cancel",
+        "inspect",
+        "list",
+        "events",
+      ])
+      if (sub && RESEARCH_RUN_SUBCOMMANDS.has(sub)) {
+        const wsId = requireWorkspaceId(workspaceId)
+        const projId = requireProjectId(projectId)
+        const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+        if (sub === "create") {
+          const title = values.title?.trim() || values.name?.trim()
+          if (!title) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--title <title>" is required for "medical run create".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+
+          let inputRevisions: ResearchRunInputRevisionInput[] = []
+          if (values["input-revisions-json"]?.trim()) {
+            let parsedJson: unknown
+            try {
+              parsedJson = JSON.parse(values["input-revisions-json"].trim())
+            } catch {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--input-revisions-json" must be valid JSON.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            if (!Array.isArray(parsedJson)) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--input-revisions-json" must be a JSON array.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            inputRevisions = parsedJson.map((item) =>
+              ResearchRunInputRevisionInputSchema.parse(item),
+            )
+          } else {
+            const rawRevs = values["input-rev"] ?? []
+            for (const entry of rawRevs) {
+              const eqIdx = entry.indexOf("=")
+              if (eqIdx <= 0 || eqIdx === entry.length - 1) {
+                throw new MedicalSpatialApiError({
+                  code: "INVALID_ARGUMENT",
+                  message:
+                    'Flag "--input-rev" must use "<role>=<artifactId>@<revision>" syntax.',
+                  httpStatus: 400,
+                  retryable: false,
+                })
+              }
+              const role = entry.slice(0, eqIdx).trim()
+              const artifact = parsePinnedArtifactRef(entry.slice(eqIdx + 1))
+              inputRevisions.push({ role, artifact })
+            }
+          }
+          if (inputRevisions.length === 0) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'At least one "--input-rev <role>=<id>@<rev>" or "--input-revisions-json" is required for "medical run create".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+
+          let budget: Record<string, unknown> | undefined
+          if (values["budget-json"]?.trim()) {
+            try {
+              budget = JSON.parse(values["budget-json"].trim()) as Record<
+                string,
+                unknown
+              >
+            } catch {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--budget-json" must be valid JSON.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+          }
+          if (
+            values["max-steps"] !== undefined ||
+            values["max-observations"] !== undefined ||
+            values["max-jobs"] !== undefined ||
+            values["max-duration-ms"] !== undefined
+          ) {
+            budget = {
+              ...(budget ?? {}),
+              ...(values["max-steps"] !== undefined
+                ? { maxSteps: parseIntArg(values["max-steps"], "max-steps") }
+                : {}),
+              ...(values["max-observations"] !== undefined
+                ? {
+                    maxObservations: parseIntArg(
+                      values["max-observations"],
+                      "max-observations",
+                    ),
+                  }
+                : {}),
+              ...(values["max-jobs"] !== undefined
+                ? { maxJobs: parseIntArg(values["max-jobs"], "max-jobs") }
+                : {}),
+              ...(values["max-duration-ms"] !== undefined
+                ? {
+                    maxDurationMs: parseIntArg(
+                      values["max-duration-ms"],
+                      "max-duration-ms",
+                    ),
+                  }
+                : {}),
+            }
+          }
+
+          const idempotencyKey =
+            values["idempotency-key"]?.trim() ||
+            `cli-run-create-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+          const created = await projectClient.runs.create({
+            runId: values["run-id"]?.trim() || undefined,
+            title,
+            question: values.question?.trim() || undefined,
+            inputRevisions,
+            commentId:
+              values.comment?.trim() || values["comment-id"]?.trim() || undefined,
+            deliveryId:
+              values.delivery?.trim() ||
+              values["delivery-id"]?.trim() ||
+              undefined,
+            commentGrantId:
+              values["comment-grant"]?.trim() ||
+              values["grant-id"]?.trim() ||
+              undefined,
+            ...(budget ? { budget } : {}),
+            idempotencyKey,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "run.create",
+                  replayed: created.replayed,
+                  receipt: created.receipt,
+                  data: {
+                    schemaVersion: created.schemaVersion,
+                    workspaceId: created.workspaceId,
+                    projectId: created.projectId,
+                    run: created.run,
+                    initialEvent: created.initialEvent,
+                    toolAuthorization: created.toolAuthorization,
+                    reviewSummary: created.reviewSummary,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Created run ${created.run.runId} status=${created.run.status} seq=${created.run.latestSeq} initiator=${created.run.initiatorActorId}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "record-step") {
+          const runId = values.run?.trim() || positionals[2]?.trim()
+          if (!runId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" is required for "medical run record-step".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const stepOp = values.op?.trim()
+          if (!stepOp) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--op <operationId>" is required for "medical run record-step".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const stepStatusRaw = values["step-status"]?.trim()
+          let stepStatus: ResearchRunStepStatus | undefined
+          if (stepStatusRaw) {
+            const parsedStatus =
+              ResearchRunStepStatusSchema.safeParse(stepStatusRaw)
+            if (!parsedStatus.success) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: `Invalid --step-status "${sanitizePublicMessage(stepStatusRaw, "unknown")}".`,
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            stepStatus = parsedStatus.data
+          }
+
+          let paramsObj: Record<string, unknown> | undefined
+          if (values.params?.trim()) {
+            try {
+              paramsObj = JSON.parse(values.params.trim()) as Record<
+                string,
+                unknown
+              >
+            } catch {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--params" must be valid JSON.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+          }
+
+          let inputsArr: Array<{ id: string; revision: number }> | undefined
+          if (values["inputs-json"]?.trim()) {
+            try {
+              inputsArr = JSON.parse(values["inputs-json"].trim()) as Array<{
+                id: string
+                revision: number
+              }>
+            } catch {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--inputs-json" must be valid JSON.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+          }
+
+          let outputsArr: Array<{ id: string; revision: number }> | undefined
+          if (values["outputs-json"]?.trim()) {
+            try {
+              outputsArr = JSON.parse(values["outputs-json"].trim()) as Array<{
+                id: string
+                revision: number
+              }>
+            } catch {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--outputs-json" must be valid JSON.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+          }
+
+          let observationRef: ResearchRunObservationRef | undefined
+          if (values["obs-ref-json"]?.trim()) {
+            try {
+              observationRef = ResearchRunObservationRefSchema.parse(
+                JSON.parse(values["obs-ref-json"].trim()),
+              )
+            } catch {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--obs-ref-json" must be a valid ResearchRunObservationRef JSON object.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+          }
+
+          const eventKindRaw = values["event-kind"]?.trim()
+          const durationMs =
+            values["duration-ms"] !== undefined
+              ? parseIntArg(values["duration-ms"], "duration-ms")
+              : undefined
+
+          const idempotencyKey =
+            values["idempotency-key"]?.trim() ||
+            `cli-run-step-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+          const recorded = await projectClient.runs.recordStep({
+            runId,
+            stepId: values["step-id"]?.trim() || undefined,
+            parentStepId: values["parent-step"]?.trim() || undefined,
+            ...(eventKindRaw
+              ? {
+                  eventKind: eventKindRaw as
+                    | "step.recorded"
+                    | "observation.recorded"
+                    | "job.linked"
+                    | "job.updated"
+                    | "review.linked"
+                    | "review.verdict_linked",
+                }
+              : {}),
+            operationId: stepOp,
+            ...(stepStatus ? { stepStatus } : {}),
+            ...(paramsObj ? { params: paramsObj } : {}),
+            ...(inputsArr ? { inputs: inputsArr } : {}),
+            ...(outputsArr ? { outputs: outputsArr } : {}),
+            receiptOperationId: values["receipt-op"]?.trim() || undefined,
+            jobId: values.job?.trim() || undefined,
+            reviewId:
+              values.review?.trim() ||
+              values["linked-review"]?.trim() ||
+              undefined,
+            ...(observationRef ? { observationRef } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            errorCode: values["error-code"]?.trim() || undefined,
+            errorMessage: values["error-message"]?.trim() || undefined,
+            idempotencyKey,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "run.recordStep",
+                  replayed: recorded.replayed,
+                  receipt: recorded.receipt,
+                  data: {
+                    schemaVersion: recorded.schemaVersion,
+                    workspaceId: recorded.workspaceId,
+                    projectId: recorded.projectId,
+                    run: recorded.run,
+                    event: recorded.event,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Recorded step #${recorded.event.seq} (${recorded.event.stepId}) op=${recorded.event.operationId} status=${recorded.event.stepStatus}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "complete") {
+          const runId = values.run?.trim() || positionals[2]?.trim()
+          if (!runId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" is required for "medical run complete".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const terminalReason = values.reason?.trim()
+          if (!terminalReason) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--reason <text>" is required for "medical run complete".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          let status: ResearchRunCompleteStatus | undefined
+          if (values.status?.trim()) {
+            const parsedStatus = ResearchRunCompleteStatusSchema.safeParse(
+              values.status.trim(),
+            )
+            if (!parsedStatus.success) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: `Invalid --status "${sanitizePublicMessage(values.status.trim(), "unknown")}" for run complete.`,
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            status = parsedStatus.data
+          }
+          const idempotencyKey =
+            values["idempotency-key"]?.trim() ||
+            `cli-run-complete-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+          const completed = await projectClient.runs.complete({
+            runId,
+            ...(status ? { status } : {}),
+            terminalReason,
+            idempotencyKey,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "run.complete",
+                  replayed: completed.replayed,
+                  receipt: completed.receipt,
+                  data: {
+                    schemaVersion: completed.schemaVersion,
+                    workspaceId: completed.workspaceId,
+                    projectId: completed.projectId,
+                    run: completed.run,
+                    terminalEvent: completed.terminalEvent,
+                    toolAuthorization: completed.toolAuthorization,
+                    reviewSummary: completed.reviewSummary,
+                    linkedJobs: completed.linkedJobs,
+                    preservedOutputs: completed.preservedOutputs,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Completed run ${completed.run.runId} status=${completed.run.status} seq=${completed.run.latestSeq} pendingReviews=${completed.reviewSummary.pendingReviewIds.length}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "cancel") {
+          const runId = values.run?.trim() || positionals[2]?.trim()
+          if (!runId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" is required for "medical run cancel".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const reason = values.reason?.trim()
+          if (!reason) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--reason <text>" is required for "medical run cancel".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const idempotencyKey =
+            values["idempotency-key"]?.trim() ||
+            `cli-run-cancel-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+          const cancelled = await projectClient.runs.cancel({
+            runId,
+            reason,
+            idempotencyKey,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "run.cancel",
+                  replayed: cancelled.replayed,
+                  receipt: cancelled.receipt,
+                  data: {
+                    schemaVersion: cancelled.schemaVersion,
+                    workspaceId: cancelled.workspaceId,
+                    projectId: cancelled.projectId,
+                    run: cancelled.run,
+                    cancelEvent: cancelled.cancelEvent,
+                    cancelledJobIds: cancelled.cancelledJobIds,
+                    alreadyCancelled: cancelled.alreadyCancelled,
+                    toolAuthorization: cancelled.toolAuthorization,
+                    reviewSummary: cancelled.reviewSummary,
+                    linkedJobs: cancelled.linkedJobs,
+                    preservedOutputs: cancelled.preservedOutputs,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Cancelled run ${cancelled.run.runId} status=${cancelled.run.status} seq=${cancelled.run.latestSeq} cancelledJobs=${cancelled.cancelledJobIds.length}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "inspect") {
+          const runId = values.run?.trim() || positionals[2]?.trim()
+          if (!runId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" is required for "medical run inspect".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const afterSeq =
+            values["after-seq"] !== undefined
+              ? parseIntArg(values["after-seq"], "after-seq")
+              : undefined
+          const limit =
+            values.limit !== undefined
+              ? parseIntArg(values.limit, "limit")
+              : undefined
+          const snapshot = await projectClient.runs.inspect(runId, {
+            includeEvents: !values["no-events"],
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                { ok: true, operationId: "run.inspect", data: snapshot },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Run: ${snapshot.run.runId} "${snapshot.run.title}" status=${snapshot.run.status} seq=${snapshot.latestSeq}\n` +
+                `Initiator: ${snapshot.run.initiatorActorId} (${snapshot.run.initiatorActorType})\n` +
+                `Reviews: linked=${snapshot.reviewSummary.linkedReviewIds.length} pending=${snapshot.reviewSummary.pendingReviewIds.length} approved=${snapshot.reviewSummary.approvedReviewIds.length}\n` +
+                `Jobs: ${snapshot.linkedJobs.length} | Preserved succeeded steps: ${snapshot.preservedOutputs.succeededStepCount}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "list") {
+          let status: ResearchRunStatus | undefined
+          if (values.status?.trim()) {
+            const parsedStatus = ResearchRunStatusSchema.safeParse(
+              values.status.trim(),
+            )
+            if (!parsedStatus.success) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: `Invalid --status "${sanitizePublicMessage(values.status.trim(), "unknown")}" for run list.`,
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            status = parsedStatus.data
+          }
+          const limit =
+            values.limit !== undefined
+              ? parseIntArg(values.limit, "limit")
+              : undefined
+          const listed = await projectClient.runs.list({
+            ...(status ? { status } : {}),
+            commentId:
+              values.comment?.trim() || values["comment-id"]?.trim() || undefined,
+            deliveryId:
+              values.delivery?.trim() ||
+              values["delivery-id"]?.trim() ||
+              undefined,
+            initiatorActorId: values.initiator?.trim() || undefined,
+            ...(limit !== undefined ? { limit } : {}),
+            cursor: values.cursor?.trim() || undefined,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                { ok: true, operationId: "run.list", data: listed },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(`Runs (${listed.totalCount}):\n`)
+            for (const item of listed.items) {
+              io.stdout(
+                `  ${item.runId} [${item.status}] seq=${item.latestSeq} "${item.title}"\n`,
+              )
+            }
+          }
+          return 0
+        }
+
+        if (sub === "events") {
+          const runId = values.run?.trim() || positionals[2]?.trim()
+          if (!runId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" is required for "medical run events".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const afterSeq =
+            values["after-seq"] !== undefined
+              ? parseIntArg(values["after-seq"], "after-seq")
+              : undefined
+          const lastEventId =
+            values["last-event-id"] !== undefined
+              ? parseIntArg(values["last-event-id"], "last-event-id")
+              : undefined
+          const maxEvents =
+            values["max-events"] !== undefined
+              ? parseIntArg(values["max-events"], "max-events")
+              : undefined
+          const retentionLimit =
+            values["retention-limit"] !== undefined
+              ? parseIntArg(values["retention-limit"], "retention-limit")
+              : undefined
+          const limit =
+            values.limit !== undefined
+              ? parseIntArg(values.limit, "limit")
+              : undefined
+
+          if (values["rest-list"]) {
+            const listed = await projectClient.runs.listEvents(runId, {
+              ...(afterSeq !== undefined ? { afterSeq } : {}),
+              ...(limit !== undefined ? { limit } : {}),
+              ...(retentionLimit !== undefined ? { retentionLimit } : {}),
+            })
+            if (jsonMode) {
+              io.stdout(
+                `${JSON.stringify(
+                  { ok: true, operationId: "run.listEvents", data: listed },
+                  null,
+                  2,
+                )}\n`,
+              )
+            } else {
+              io.stdout(
+                `Run ${listed.runId} events (latestSeq=${listed.latestSeq}, resyncRequired=${listed.resyncRequired}):\n`,
+              )
+              for (const evt of listed.events) {
+                io.stdout(
+                  `  #${evt.seq} ${evt.eventKind} step=${evt.stepId} op=${evt.operationId} status=${evt.stepStatus}\n`,
+                )
+              }
+            }
+            return 0
+          }
+
+          const follow = !values["no-follow"]
+          const collectedEvents = []
+          const collectedResyncs = []
+          let latestId: number | null = null
+
+          io.stderr(`[medical] subscribing to run SSE events for run=${runId}\n`)
+          for await (const item of projectClient.runs.subscribeEvents(runId, {
+            afterSeq,
+            lastEventId,
+            maxEvents,
+            retentionLimit,
+            follow,
+          })) {
+            latestId = item.id
+            if (item.kind === "resync_required") {
+              collectedResyncs.push(item.snapshot)
+              if (jsonMode && maxEvents === undefined && follow) {
+                io.stdout(
+                  `${JSON.stringify({ kind: "resync_required", id: item.id, snapshot: item.snapshot })}\n`,
+                )
+              } else if (!jsonMode) {
+                io.stdout(
+                  `[resync_required] run=${item.snapshot.runId} reason=${item.snapshot.reason} latestSeq=${item.snapshot.latestSeq}\n`,
+                )
+              }
+            } else {
+              collectedEvents.push(item.event)
+              if (jsonMode && maxEvents === undefined && follow) {
+                io.stdout(
+                  `${JSON.stringify({ kind: "event", id: item.id, event: item.event })}\n`,
+                )
+              } else if (!jsonMode) {
+                io.stdout(
+                  `#${item.event.seq} ${item.event.event.eventKind} step=${item.event.event.stepId} op=${item.event.event.operationId}\n`,
+                )
+              }
+            }
+          }
+
+          if (jsonMode && (maxEvents !== undefined || !follow)) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "runs.events.stream",
+                  workspaceId: wsId,
+                  projectId: projId,
+                  runId,
+                  lastEventId: latestId,
+                  events: collectedEvents,
+                  resyncs: collectedResyncs,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          }
+          return 0
+        }
+      }
+
       const opId = positionals[1]
       if (!opId) {
         throw new MedicalSpatialApiError({

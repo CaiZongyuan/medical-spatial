@@ -95,6 +95,31 @@ import {
   type Provenance,
   ProvenanceSchema,
   type RegularGrid,
+  type ResearchRunBudget,
+  ResearchRunBudgetSchema,
+  type ResearchRunBudgetUsage,
+  ResearchRunBudgetUsageSchema,
+  type ResearchRunCompleteStatus,
+  type ResearchRunEventKind,
+  type ResearchRunEventRecord,
+  ResearchRunEventRecordSchema,
+  type ResearchRunInputRevision,
+  ResearchRunInputRevisionSchema,
+  type ResearchRunLinkedJob,
+  ResearchRunLinkedJobSchema,
+  type ResearchRunObservationRef,
+  type ResearchRunPreservedOutputs,
+  ResearchRunPreservedOutputsSchema,
+  type ResearchRunRecord,
+  ResearchRunRecordSchema,
+  type ResearchRunReviewSummary,
+  ResearchRunReviewSummarySchema,
+  type ResearchRunSnapshotData,
+  ResearchRunSnapshotDataSchema,
+  type ResearchRunStatus,
+  type ResearchRunStepStatus,
+  type ResearchRunToolAuthorization,
+  ResearchRunToolAuthorizationSchema,
   type ReviewApprovalHistoryEntry,
   ReviewApprovalHistoryEntrySchema,
   type ReviewDiffSummary,
@@ -1304,6 +1329,10 @@ export class WorkspaceStore {
   private readonly nowFn: () => string
   private readonly schemaUserVersion: number
   private readonly eventListeners = new Set<(event: WorkspaceEvent) => void>()
+  private readonly runEventListeners = new Map<
+    string,
+    Set<(event: ResearchRunEventRecord) => void>
+  >()
   private closed = false
 
   private constructor(params: {
@@ -4183,6 +4212,38 @@ export class WorkspaceStore {
     }
   }
 
+  subscribeRunEvents(
+    runId: string,
+    listener: (event: ResearchRunEventRecord) => void,
+  ): () => void {
+    let set = this.runEventListeners.get(runId)
+    if (!set) {
+      set = new Set()
+      this.runEventListeners.set(runId, set)
+    }
+    set.add(listener)
+    return () => {
+      const current = this.runEventListeners.get(runId)
+      if (!current) return
+      current.delete(listener)
+      if (current.size === 0) {
+        this.runEventListeners.delete(runId)
+      }
+    }
+  }
+
+  private emitRunEventToListeners(event: ResearchRunEventRecord): void {
+    const listeners = this.runEventListeners.get(event.runId)
+    if (!listeners || listeners.size === 0) return
+    for (const listener of [...listeners]) {
+      try {
+        listener(event)
+      } catch {
+        // isolate subscriber callback failures from store commits
+      }
+    }
+  }
+
   private emitEventToListeners(event: WorkspaceEvent): void {
     for (const listener of [...this.eventListeners]) {
       try {
@@ -5150,6 +5211,9 @@ export class WorkspaceStore {
     if (emittedEvent) {
       this.emitEventToListeners(emittedEvent)
     }
+    if (resultJob.status === "cancelled") {
+      this.tryFinalizeCancellingRunsForJob(jobId, actorId)
+    }
 
     return { job: resultJob, previousStatus }
   }
@@ -5238,6 +5302,9 @@ export class WorkspaceStore {
     if (emittedEvent) {
       this.emitEventToListeners(emittedEvent)
     }
+    if (resultJob.status === "cancelled") {
+      this.tryFinalizeCancellingRunsForJob(jobId, actorId)
+    }
     return resultJob
   }
 
@@ -5307,6 +5374,9 @@ export class WorkspaceStore {
     }
     if (emittedEvent) {
       this.emitEventToListeners(emittedEvent)
+    }
+    if (resultJob.status === "failed") {
+      this.tryFinalizeCancellingRunsForJob(jobId, actorId)
     }
     return resultJob
   }
@@ -5799,6 +5869,7 @@ export class WorkspaceStore {
     for (const evt of emittedEvents) {
       this.emitEventToListeners(evt)
     }
+    this.tryFinalizeCancellingRunsForJob(input.jobId, input.actorId)
 
     return { committed, job: committedJob, revision: committedRevision }
   }
@@ -6742,6 +6813,7 @@ export class WorkspaceStore {
     for (const evt of emittedEvents) {
       this.emitEventToListeners(evt)
     }
+    this.tryFinalizeCancellingRunsForJob(input.jobId, input.actorId)
 
     return { committed, job: committedJob, revisionsByKey }
   }
@@ -6909,6 +6981,7 @@ export class WorkspaceStore {
     if (emittedEvent) {
       this.emitEventToListeners(emittedEvent)
     }
+    this.tryFinalizeCancellingRunsForJob(input.jobId, input.actorId)
     return { committed, job: committedJob }
   }
 
@@ -7319,6 +7392,7 @@ export class WorkspaceStore {
     if (emittedEvent) {
       this.emitEventToListeners(emittedEvent)
     }
+    this.tryFinalizeCancellingRunsForJob(input.jobId, input.actorId)
     return { committed, job: committedJob }
   }
 
@@ -7999,6 +8073,9 @@ export class WorkspaceStore {
     }
     for (const ev of emittedEvents) {
       this.emitEventToListeners(ev)
+    }
+    for (const job of recovered) {
+      this.tryFinalizeCancellingRunsForJob(job.jobId, "system")
     }
 
     return recovered
@@ -14997,6 +15074,1926 @@ export class WorkspaceStore {
         "Failed to cancel spatial comment delivery in SQLite.",
         { cause: err },
       )
+    }
+  }
+
+  // ===========================================================================
+  // Research Runs & Monotonic Run Events (MS-38 / RUN-01.a, Migration v7)
+  // ===========================================================================
+
+  private selectResearchRunRow(runId: string):
+    | {
+        run_id: string
+        workspace_id: string
+        project_id: string
+        title: string
+        question: string | null
+        initiator_actor_id: string
+        initiator_actor_type: string
+        status: string
+        terminal_reason: string | null
+        input_revisions_json: string
+        comment_id: string | null
+        delivery_id: string | null
+        comment_grant_id: string | null
+        budget_json: string
+        latest_seq: number
+        steps_used: number
+        observations_used: number
+        created_at: string
+        updated_at: string
+        completed_at: string | null
+        cancelled_at: string | null
+        cancelled_by: string | null
+      }
+    | undefined {
+    return this.db
+      .prepare("SELECT * FROM research_runs WHERE run_id = ? AND workspace_id = ?")
+      .get(runId, this.workspaceId) as
+      | {
+          run_id: string
+          workspace_id: string
+          project_id: string
+          title: string
+          question: string | null
+          initiator_actor_id: string
+          initiator_actor_type: string
+          status: string
+          terminal_reason: string | null
+          input_revisions_json: string
+          comment_id: string | null
+          delivery_id: string | null
+          comment_grant_id: string | null
+          budget_json: string
+          latest_seq: number
+          steps_used: number
+          observations_used: number
+          created_at: string
+          updated_at: string
+          completed_at: string | null
+          cancelled_at: string | null
+          cancelled_by: string | null
+        }
+      | undefined
+  }
+
+  private hydrateResearchRunEventRow(row: {
+    event_id: string
+    run_id: string
+    workspace_id: string
+    project_id: string
+    seq: number
+    workspace_event_seq: number | null
+    event_kind: string
+    step_id: string
+    parent_step_id: string | null
+    operation_id: string
+    operation_version: string | null
+    step_status: string
+    actor_id: string
+    params_json: string
+    inputs_json: string
+    outputs_json: string
+    receipt_operation_id: string | null
+    job_id: string | null
+    review_id: string | null
+    observation_ref_json: string | null
+    duration_ms: number | null
+    error_code: string | null
+    error_message: string | null
+    created_at: string
+  }): ResearchRunEventRecord {
+    return ResearchRunEventRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      eventId: row.event_id,
+      runId: row.run_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      seq: row.seq,
+      workspaceEventSeq: row.workspace_event_seq,
+      eventKind: row.event_kind,
+      stepId: row.step_id,
+      parentStepId: row.parent_step_id,
+      operationId: row.operation_id,
+      operationVersion: row.operation_version,
+      stepStatus: row.step_status,
+      actorId: row.actor_id,
+      params: JSON.parse(row.params_json) as Record<string, unknown>,
+      inputs: JSON.parse(row.inputs_json) as ArtifactRef[],
+      outputs: JSON.parse(row.outputs_json) as ArtifactRef[],
+      receiptOperationId: row.receipt_operation_id,
+      jobId: row.job_id,
+      reviewId: row.review_id,
+      observationRef: row.observation_ref_json
+        ? (JSON.parse(row.observation_ref_json) as ResearchRunObservationRef)
+        : null,
+      durationMs: row.duration_ms,
+      errorCode: row.error_code,
+      errorMessage: row.error_message,
+      createdAt: row.created_at,
+    })
+  }
+
+  private hydrateResearchRunRow(row: {
+    run_id: string
+    workspace_id: string
+    project_id: string
+    title: string
+    question: string | null
+    initiator_actor_id: string
+    initiator_actor_type: string
+    status: string
+    terminal_reason: string | null
+    input_revisions_json: string
+    comment_id: string | null
+    delivery_id: string | null
+    comment_grant_id: string | null
+    budget_json: string
+    latest_seq: number
+    steps_used: number
+    observations_used: number
+    created_at: string
+    updated_at: string
+    completed_at: string | null
+    cancelled_at: string | null
+    cancelled_by: string | null
+  }): ResearchRunRecord {
+    const budget = ResearchRunBudgetSchema.parse(JSON.parse(row.budget_json))
+    const inputRevisions = (
+      JSON.parse(row.input_revisions_json) as unknown[]
+    ).map((item) => ResearchRunInputRevisionSchema.parse(item))
+
+    const jobRows = this.db
+      .prepare(
+        "SELECT job_id FROM research_run_jobs WHERE run_id = ? ORDER BY linked_at_seq ASC, job_id ASC",
+      )
+      .all(row.run_id) as Array<{ job_id: string }>
+    const linkedJobIds = jobRows.map((r) => r.job_id)
+
+    const reviewRows = this.db
+      .prepare(
+        "SELECT review_id FROM research_run_reviews WHERE run_id = ? ORDER BY linked_at_seq ASC, review_id ASC",
+      )
+      .all(row.run_id) as Array<{ review_id: string }>
+    const linkedReviewIds = reviewRows.map((r) => r.review_id)
+
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM research_run_events WHERE run_id = ?")
+      .get(row.run_id) as { cnt?: number } | undefined
+    const eventCount = countRow?.cnt ?? row.latest_seq
+
+    const endReferenceIso = row.completed_at ?? row.cancelled_at ?? this.nowFn()
+    const elapsedMs = Math.max(
+      0,
+      Math.trunc(Date.parse(endReferenceIso) - Date.parse(row.created_at)),
+    )
+    const exceeded =
+      row.steps_used > budget.maxSteps ||
+      row.observations_used > budget.maxObservations ||
+      linkedJobIds.length > budget.maxJobs ||
+      elapsedMs > budget.maxDurationMs
+
+    const budgetUsage: ResearchRunBudgetUsage = ResearchRunBudgetUsageSchema.parse({
+      stepsUsed: row.steps_used,
+      observationsUsed: row.observations_used,
+      jobsLinked: linkedJobIds.length,
+      elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : 0,
+      exceeded,
+    })
+
+    return ResearchRunRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      runId: row.run_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      title: row.title,
+      question: row.question,
+      initiatorActorId: row.initiator_actor_id,
+      initiatorActorType: row.initiator_actor_type,
+      status: row.status,
+      terminalReason: row.terminal_reason,
+      inputRevisions,
+      commentId: row.comment_id,
+      deliveryId: row.delivery_id,
+      commentGrantId: row.comment_grant_id,
+      budget,
+      budgetUsage,
+      latestSeq: row.latest_seq,
+      eventCount,
+      linkedJobIds,
+      linkedReviewIds,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      completedAt: row.completed_at,
+      cancelledAt: row.cancelled_at,
+      cancelledBy: row.cancelled_by,
+    })
+  }
+
+  getResearchRun(runId: string): ResearchRunRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) return null
+    const row = this.selectResearchRunRow(runId)
+    return row ? this.hydrateResearchRunRow(row) : null
+  }
+
+  listResearchRuns(options: {
+    readonly projectId: string
+    readonly status?: ResearchRunStatus
+    readonly commentId?: string
+    readonly deliveryId?: string
+    readonly commentGrantId?: string
+    readonly initiatorActorId?: string
+    readonly limit?: number
+    readonly cursor?: string
+  }): {
+    readonly items: ResearchRunRecord[]
+    readonly totalCount: number
+    readonly nextCursor: string | null
+  } {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) {
+      return { items: [], totalCount: 0, nextCursor: null }
+    }
+    const clauses = ["workspace_id = ?", "project_id = ?"]
+    const params: Array<string | number> = [this.workspaceId, options.projectId]
+
+    if (options.status) {
+      clauses.push("status = ?")
+      params.push(options.status)
+    }
+    if (options.commentId) {
+      clauses.push("comment_id = ?")
+      params.push(options.commentId)
+    }
+    if (options.deliveryId) {
+      clauses.push("delivery_id = ?")
+      params.push(options.deliveryId)
+    }
+    if (options.commentGrantId) {
+      clauses.push("comment_grant_id = ?")
+      params.push(options.commentGrantId)
+    }
+    if (options.initiatorActorId) {
+      clauses.push("initiator_actor_id = ?")
+      params.push(options.initiatorActorId)
+    }
+
+    const whereSql = clauses.join(" AND ")
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM research_runs WHERE ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined
+    const totalCount = totalRow?.cnt ?? 0
+
+    let offset = 0
+    if (options.cursor) {
+      const parsedOffset = Number(options.cursor)
+      if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Invalid pagination cursor for run.list.",
+          { details: { field: "cursor" } },
+        )
+      }
+      offset = parsedOffset
+    }
+
+    const limit = Math.min(200, Math.max(1, options.limit ?? 50))
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM research_runs WHERE ${whereSql} ORDER BY created_at DESC, run_id ASC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Array<
+      NonNullable<ReturnType<WorkspaceStore["selectResearchRunRow"]>>
+    >
+
+    const items = rows.map((row) => this.hydrateResearchRunRow(row))
+    const nextCursor =
+      offset + items.length < totalCount ? String(offset + items.length) : null
+
+    return { items, totalCount, nextCursor }
+  }
+
+  getRunEventSequenceWindow(
+    runId: string,
+    retentionLimit?: number,
+  ): {
+    readonly earliestRetainedSeq: number
+    readonly latestSeq: number
+    readonly totalCount: number
+  } {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) {
+      return { earliestRetainedSeq: 0, latestSeq: 0, totalCount: 0 }
+    }
+    const stats = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt, COALESCE(MIN(seq), 0) AS min_seq, COALESCE(MAX(seq), 0) AS max_seq FROM research_run_events WHERE run_id = ? AND workspace_id = ?",
+      )
+      .get(runId, this.workspaceId) as
+      | { cnt?: number; min_seq?: number; max_seq?: number }
+      | undefined
+    const totalCount = stats?.cnt ?? 0
+    const latestSeq = stats?.max_seq ?? 0
+    if (totalCount === 0) {
+      return { earliestRetainedSeq: 0, latestSeq: 0, totalCount: 0 }
+    }
+    if (
+      retentionLimit !== undefined &&
+      Number.isInteger(retentionLimit) &&
+      retentionLimit > 0 &&
+      totalCount > retentionLimit
+    ) {
+      const offset = totalCount - retentionLimit
+      const row = this.db
+        .prepare(
+          "SELECT seq FROM research_run_events WHERE run_id = ? AND workspace_id = ? ORDER BY seq ASC LIMIT 1 OFFSET ?",
+        )
+        .get(runId, this.workspaceId, offset) as { seq?: number } | undefined
+      return {
+        earliestRetainedSeq: row?.seq ?? stats?.min_seq ?? 1,
+        latestSeq,
+        totalCount,
+      }
+    }
+    return {
+      earliestRetainedSeq: stats?.min_seq ?? 1,
+      latestSeq,
+      totalCount,
+    }
+  }
+
+  listResearchRunEvents(
+    runId: string,
+    options?: {
+      readonly afterSeq?: number
+      readonly minSeq?: number
+      readonly limit?: number
+    },
+  ): ResearchRunEventRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) return []
+    const afterSeq = Math.max(0, Math.trunc(options?.afterSeq ?? 0))
+    const minSeq = Math.max(1, Math.trunc(options?.minSeq ?? 1))
+    const effectiveMin = Math.max(afterSeq + 1, minSeq)
+    const limit = Math.min(10_000, Math.max(1, options?.limit ?? 500))
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM research_run_events WHERE run_id = ? AND workspace_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?",
+      )
+      .all(runId, this.workspaceId, effectiveMin, limit) as Array<{
+      event_id: string
+      run_id: string
+      workspace_id: string
+      project_id: string
+      seq: number
+      workspace_event_seq: number | null
+      event_kind: string
+      step_id: string
+      parent_step_id: string | null
+      operation_id: string
+      operation_version: string | null
+      step_status: string
+      actor_id: string
+      params_json: string
+      inputs_json: string
+      outputs_json: string
+      receipt_operation_id: string | null
+      job_id: string | null
+      review_id: string | null
+      observation_ref_json: string | null
+      duration_ms: number | null
+      error_code: string | null
+      error_message: string | null
+      created_at: string
+    }>
+    return rows.map((row) => this.hydrateResearchRunEventRow(row))
+  }
+
+  listResearchRunJobs(runId: string): ResearchRunLinkedJob[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) return []
+    const rows = this.db
+      .prepare(
+        `SELECT rj.job_id, rj.linked_at_seq, j.operation_name, j.status, j.operation_id, j.completed_at, j.error_json
+         FROM research_run_jobs rj
+         JOIN jobs j ON j.job_id = rj.job_id
+         WHERE rj.run_id = ? AND rj.workspace_id = ?
+         ORDER BY rj.linked_at_seq ASC, rj.job_id ASC`,
+      )
+      .all(runId, this.workspaceId) as Array<{
+      job_id: string
+      linked_at_seq: number
+      operation_name: string
+      status: string
+      operation_id: string | null
+      completed_at: string | null
+      error_json: string | null
+    }>
+
+    return rows.map((r) => {
+      let errorCode: string | null = null
+      if (r.error_json) {
+        try {
+          const parsed = JSON.parse(r.error_json) as { code?: unknown }
+          if (typeof parsed.code === "string" && parsed.code.length > 0) {
+            errorCode = parsed.code
+          }
+        } catch {
+          // ignore malformed error json
+        }
+      }
+      return ResearchRunLinkedJobSchema.parse({
+        jobId: r.job_id,
+        operationName: r.operation_name,
+        status: r.status,
+        linkedAtSeq: r.linked_at_seq,
+        receiptOperationId: r.operation_id,
+        completedAt: r.completed_at,
+        errorCode,
+      })
+    })
+  }
+
+  listResearchRunReviews(runId: string): ReviewRequestRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) return []
+    const rows = this.db
+      .prepare(
+        "SELECT review_id FROM research_run_reviews WHERE run_id = ? AND workspace_id = ? ORDER BY linked_at_seq ASC, review_id ASC",
+      )
+      .all(runId, this.workspaceId) as Array<{ review_id: string }>
+    const results: ReviewRequestRecord[] = []
+    for (const row of rows) {
+      const review = this.getReviewRequest(row.review_id)
+      if (review) results.push(review)
+    }
+    return results
+  }
+
+  buildResearchRunToolAuthorization(
+    run: ResearchRunRecord,
+  ): ResearchRunToolAuthorization {
+    const grant = run.commentGrantId
+      ? this.getCommentGrant(run.commentGrantId)
+      : run.deliveryId
+        ? this.getCommentGrantByDeliveryId(run.deliveryId)
+        : null
+
+    return ResearchRunToolAuthorizationSchema.parse({
+      commentId: run.commentId ?? grant?.commentId ?? null,
+      deliveryId: run.deliveryId ?? grant?.deliveryId ?? null,
+      commentGrantId: run.commentGrantId ?? grant?.grantId ?? null,
+      grantIntent: grant?.intent ?? null,
+      grantStatus: grant?.status ?? null,
+      allowMaskWrite: grant ? grant.allowMaskWrite && grant.status === "active" : false,
+      allowDraftCreate: grant
+        ? grant.allowDraftCreate && grant.status === "active"
+        : false,
+      allowSubmitReview: grant
+        ? grant.allowSubmitReview && grant.status === "active"
+        : false,
+      allowReviewVerdict: false,
+      allowedSegments: grant ? [...grant.allowedSegments] : [],
+    })
+  }
+
+  buildResearchRunReviewSummary(runId: string): ResearchRunReviewSummary {
+    const reviews = this.listResearchRunReviews(runId)
+    const linkedReviewIds: string[] = []
+    const pendingReviewIds: string[] = []
+    const approvedReviewIds: string[] = []
+    const rejectedReviewIds: string[] = []
+
+    for (const review of reviews) {
+      linkedReviewIds.push(review.reviewId)
+      if (review.status === "pending") {
+        pendingReviewIds.push(review.reviewId)
+      } else if (review.status === "approved") {
+        approvedReviewIds.push(review.reviewId)
+      } else if (review.status === "rejected") {
+        rejectedReviewIds.push(review.reviewId)
+      }
+    }
+
+    return ResearchRunReviewSummarySchema.parse({
+      linkedReviewIds,
+      pendingReviewIds,
+      approvedReviewIds,
+      rejectedReviewIds,
+      approvedHeadMutatedByRun: false,
+    })
+  }
+
+  buildResearchRunPreservedOutputs(
+    runId: string,
+  ): ResearchRunPreservedOutputs {
+    const allEvents = this.listResearchRunEvents(runId, {
+      afterSeq: 0,
+      limit: 10_000,
+    })
+    let succeededStepCount = 0
+    let failedStepCount = 0
+    let cancelledStepCount = 0
+    const outputMap = new Map<string, ArtifactRef>()
+    const receiptSet = new Set<string>()
+    const obsSet = new Set<string>()
+    const reviewSet = new Set<string>()
+
+    for (const evt of allEvents) {
+      const isUserStep =
+        evt.eventKind !== "run.started" &&
+        evt.eventKind !== "run.cancelling" &&
+        evt.eventKind !== "run.completed" &&
+        evt.eventKind !== "run.cancelled" &&
+        evt.eventKind !== "run.failed"
+      if (isUserStep) {
+        if (evt.stepStatus === "succeeded") {
+          succeededStepCount += 1
+        } else if (evt.stepStatus === "failed") {
+          failedStepCount += 1
+        } else if (evt.stepStatus === "cancelled") {
+          cancelledStepCount += 1
+        }
+      }
+      if (evt.stepStatus === "succeeded" || evt.stepStatus === "partial") {
+        for (const out of evt.outputs) {
+          outputMap.set(`${out.id}@${out.revision}`, out)
+        }
+        if (evt.receiptOperationId) {
+          receiptSet.add(evt.receiptOperationId)
+        }
+        if (evt.observationRef?.observationId) {
+          obsSet.add(evt.observationRef.observationId)
+        }
+        if (evt.reviewId) {
+          reviewSet.add(evt.reviewId)
+        }
+      }
+    }
+
+    return ResearchRunPreservedOutputsSchema.parse({
+      succeededStepCount,
+      failedStepCount,
+      cancelledStepCount,
+      outputArtifacts: [...outputMap.values()],
+      receiptOperationIds: [...receiptSet],
+      observationIds: [...obsSet],
+      linkedReviewIds: [...reviewSet],
+    })
+  }
+
+  buildResearchRunSnapshot(
+    runId: string,
+    options?: {
+      readonly includeEvents?: boolean
+      readonly afterSeq?: number
+      readonly limit?: number
+      readonly retentionLimit?: number
+    },
+  ): ResearchRunSnapshotData | null {
+    const run = this.getResearchRun(runId)
+    if (!run) return null
+    const windowInfo = this.getRunEventSequenceWindow(
+      runId,
+      options?.retentionLimit,
+    )
+    const includeEvents = options?.includeEvents ?? true
+    const events = includeEvents
+      ? this.listResearchRunEvents(runId, {
+          afterSeq: options?.afterSeq ?? 0,
+          minSeq:
+            options?.retentionLimit !== undefined
+              ? Math.max(1, windowInfo.earliestRetainedSeq)
+              : 1,
+          limit: options?.limit ?? 500,
+        })
+      : []
+
+    return ResearchRunSnapshotDataSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: run.workspaceId,
+      projectId: run.projectId,
+      run,
+      toolAuthorization: this.buildResearchRunToolAuthorization(run),
+      reviewSummary: this.buildResearchRunReviewSummary(runId),
+      linkedJobs: this.listResearchRunJobs(runId),
+      preservedOutputs: this.buildResearchRunPreservedOutputs(runId),
+      earliestRetainedSeq: windowInfo.earliestRetainedSeq,
+      latestSeq: windowInfo.latestSeq,
+      events,
+    })
+  }
+
+  createResearchRun<TOutput extends Record<string, unknown>>(input: {
+    readonly projectId: string
+    readonly runId?: string
+    readonly title: string
+    readonly question: string | null
+    readonly initiatorActorId: string
+    readonly initiatorActorType: ActorType
+    readonly inputRevisions: readonly ResearchRunInputRevision[]
+    readonly commentId: string | null
+    readonly deliveryId: string | null
+    readonly commentGrantId: string | null
+    readonly budget: ResearchRunBudget
+    readonly idempotencyKey: string
+    readonly inputHash: string
+    readonly operationVersion?: string
+    readonly buildOutput: (created: {
+      readonly run: ResearchRunRecord
+      readonly initialEvent: ResearchRunEventRecord
+      readonly toolAuthorization: ResearchRunToolAuthorization
+      readonly reviewSummary: ResearchRunReviewSummary
+    }) => TOutput
+  }): {
+    readonly run: ResearchRunRecord
+    readonly initialEvent: ResearchRunEventRecord
+    readonly output: TOutput
+    readonly receipt: OperationReceipt
+    readonly replayed: boolean
+  } {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const runId = input.runId
+      ? assertSafeSegment(input.runId, "runId")
+      : `run-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const actorId = assertSafeSegment(input.initiatorActorId, "actorId")
+    const operationVersion = input.operationVersion ?? "1.0.0"
+    const now = this.nowFn()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const initEventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.create",
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingReceipt) {
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" for operation "run.create" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "run.create",
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const replayedReceipt = this.rowToOperationReceipt(
+          existingReceipt,
+          true,
+        )
+        const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+        const existingRunField = (
+          replayedOutput as unknown as { run?: { runId?: unknown } }
+        ).run
+        const existingRunId =
+          typeof existingRunField?.runId === "string"
+            ? existingRunField.runId
+            : runId
+        const existingRun = this.hydrateResearchRunRow(
+          this.selectResearchRunRow(existingRunId)!,
+        )
+        const existingInit = this.listResearchRunEvents(existingRunId, {
+          afterSeq: 0,
+          limit: 1,
+        })[0]
+        this.db.exec("COMMIT;")
+        return {
+          run: existingRun,
+          initialEvent: existingInit,
+          output: replayedOutput,
+          receipt: replayedReceipt,
+          replayed: true,
+        }
+      }
+
+      if (this.selectResearchRunRow(runId)) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Research run "${runId}" already exists.`,
+          { details: { reason: "RUN_ALREADY_EXISTS", runId } },
+        )
+      }
+
+      const primaryArtifact: ArtifactRef | null =
+        input.inputRevisions[0]?.artifact ?? null
+
+      this.db
+        .prepare(
+          `INSERT INTO research_runs (
+            run_id, workspace_id, project_id, title, question,
+            initiator_actor_id, initiator_actor_type, status, terminal_reason,
+            input_revisions_json, comment_id, delivery_id, comment_grant_id,
+            budget_json, latest_seq, steps_used, observations_used,
+            created_at, updated_at, completed_at, cancelled_at, cancelled_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, NULL, NULL, NULL)`,
+        )
+        .run(
+          runId,
+          this.workspaceId,
+          projectId,
+          input.title,
+          input.question,
+          actorId,
+          input.initiatorActorType,
+          JSON.stringify(input.inputRevisions),
+          input.commentId,
+          input.deliveryId,
+          input.commentGrantId,
+          JSON.stringify(input.budget),
+          now,
+          now,
+        )
+
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: "run.started",
+        operationId,
+        artifactRef: primaryArtifact,
+        actorId,
+        payload: {
+          runId,
+          seq: 1,
+          stepId: "step-init",
+          operationId: "run.create",
+          status: "running",
+          commentId: input.commentId,
+          deliveryId: input.deliveryId,
+          commentGrantId: input.commentGrantId,
+        },
+        createdAt: now,
+      })
+
+      const initInputs = input.inputRevisions.map((r) => r.artifact)
+      const initParams: Record<string, unknown> = {
+        title: input.title,
+        ...(input.question ? { question: input.question } : {}),
+        ...(input.commentId ? { commentId: input.commentId } : {}),
+        ...(input.deliveryId ? { deliveryId: input.deliveryId } : {}),
+        ...(input.commentGrantId ? { commentGrantId: input.commentGrantId } : {}),
+        budget: input.budget,
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_events (
+            event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+            event_kind, step_id, parent_step_id, operation_id, operation_version,
+            step_status, actor_id, params_json, inputs_json, outputs_json,
+            receipt_operation_id, job_id, review_id, observation_ref_json,
+            duration_ms, error_code, error_message, created_at
+          ) VALUES (?, ?, ?, ?, 1, ?, 'run.started', 'step-init', NULL, 'run.create', ?, 'succeeded', ?, ?, ?, '[]', ?, NULL, NULL, NULL, 0, NULL, NULL, ?)`,
+        )
+        .run(
+          initEventId,
+          runId,
+          this.workspaceId,
+          projectId,
+          emittedWorkspaceEvent.sequence,
+          operationVersion,
+          actorId,
+          JSON.stringify(initParams),
+          JSON.stringify(initInputs),
+          operationId,
+          now,
+        )
+
+      const run = this.hydrateResearchRunRow(this.selectResearchRunRow(runId)!)
+      const initialEvent = this.listResearchRunEvents(runId, {
+        afterSeq: 0,
+        limit: 1,
+      })[0]
+      emittedRunEvent = initialEvent
+      const toolAuthorization = this.buildResearchRunToolAuthorization(run)
+      const reviewSummary = this.buildResearchRunReviewSummary(runId)
+      const output = input.buildOutput({
+        run,
+        initialEvent,
+        toolAuthorization,
+        reviewSummary,
+      })
+
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.create",
+        operationVersion,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: primaryArtifact,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) this.emitEventToListeners(emittedWorkspaceEvent)
+      if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+
+      return {
+        run,
+        initialEvent,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to create research run in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  recordResearchRunStep<TOutput extends Record<string, unknown>>(input: {
+    readonly projectId: string
+    readonly runId: string
+    readonly actorId: string
+    readonly stepId?: string
+    readonly parentStepId: string | null
+    readonly eventKind: ResearchRunEventKind
+    readonly operationId: string
+    readonly operationVersion: string | null
+    readonly stepStatus: ResearchRunStepStatus
+    readonly params: Record<string, unknown>
+    readonly inputs: readonly ArtifactRef[]
+    readonly outputs: readonly ArtifactRef[]
+    readonly receiptOperationId: string | null
+    readonly jobId: string | null
+    readonly reviewId: string | null
+    readonly observationRef: ResearchRunObservationRef | null
+    readonly durationMs: number | null
+    readonly errorCode: string | null
+    readonly errorMessage: string | null
+    readonly idempotencyKey: string
+    readonly inputHash: string
+    readonly recordOperationVersion?: string
+    readonly buildOutput: (recorded: {
+      readonly run: ResearchRunRecord
+      readonly event: ResearchRunEventRecord
+    }) => TOutput
+  }): {
+    readonly run: ResearchRunRecord
+    readonly event: ResearchRunEventRecord
+    readonly output: TOutput
+    readonly receipt: OperationReceipt
+    readonly replayed: boolean
+  } {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const runId = assertSafeSegment(input.runId, "runId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const recordOpVersion = input.recordOperationVersion ?? "1.0.0"
+    const now = this.nowFn()
+    const opReceiptId = `op-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const stepId = input.stepId
+      ? assertSafeSegment(input.stepId, "stepId")
+      : `step-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.recordStep",
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingReceipt) {
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" for operation "run.recordStep" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "run.recordStep",
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const replayedReceipt = this.rowToOperationReceipt(
+          existingReceipt,
+          true,
+        )
+        const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+        const run = this.hydrateResearchRunRow(this.selectResearchRunRow(runId)!)
+        const replayedEventField = (
+          replayedOutput as unknown as { event?: { seq?: unknown } }
+        ).event
+        const replayedSeq =
+          typeof replayedEventField?.seq === "number"
+            ? replayedEventField.seq
+            : run.latestSeq
+        const event = this.listResearchRunEvents(runId, {
+          afterSeq: Math.max(0, replayedSeq - 1),
+          limit: 1,
+        })[0]
+        this.db.exec("COMMIT;")
+        return {
+          run,
+          event,
+          output: replayedOutput,
+          receipt: replayedReceipt,
+          replayed: true,
+        }
+      }
+
+      const row = this.selectResearchRunRow(runId)
+      if (!row) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${runId}" does not exist.`,
+          { details: { reason: "RUN_NOT_FOUND", runId } },
+        )
+      }
+      if (row.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Research run "${runId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_RUN", runId, projectId } },
+        )
+      }
+
+      // Atomic stop-race guard: reject all new steps once run is no longer 'running'!
+      if (row.status !== "running") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Research run "${runId}" has status "${row.status}" and cannot accept new steps.`,
+          {
+            details: {
+              reason: "RUN_NOT_ACTIVE",
+              runId,
+              runStatus: row.status,
+              terminalReason: row.terminal_reason,
+            },
+          },
+        )
+      }
+
+      const budget = ResearchRunBudgetSchema.parse(JSON.parse(row.budget_json))
+      const nextStepsUsed = row.steps_used + 1
+      if (nextStepsUsed > budget.maxSteps) {
+        throw new CoreStoreError(
+          "LIMIT_EXCEEDED",
+          `Research run "${runId}" exceeded maxSteps budget (${budget.maxSteps}).`,
+          {
+            details: {
+              reason: "RUN_BUDGET_EXCEEDED",
+              runId,
+              budgetField: "maxSteps",
+              limit: budget.maxSteps,
+              current: row.steps_used,
+            },
+          },
+        )
+      }
+
+      const countsAsObservation =
+        input.observationRef !== null ||
+        input.eventKind === "observation.recorded"
+      const nextObsUsed = row.observations_used + (countsAsObservation ? 1 : 0)
+      if (countsAsObservation && nextObsUsed > budget.maxObservations) {
+        throw new CoreStoreError(
+          "LIMIT_EXCEEDED",
+          `Research run "${runId}" exceeded maxObservations budget (${budget.maxObservations}).`,
+          {
+            details: {
+              reason: "RUN_BUDGET_EXCEEDED",
+              runId,
+              budgetField: "maxObservations",
+              limit: budget.maxObservations,
+              current: row.observations_used,
+            },
+          },
+        )
+      }
+
+      const elapsedMs = Math.max(
+        0,
+        Math.trunc(Date.parse(now) - Date.parse(row.created_at)),
+      )
+      if (Number.isFinite(elapsedMs) && elapsedMs > budget.maxDurationMs) {
+        throw new CoreStoreError(
+          "LIMIT_EXCEEDED",
+          `Research run "${runId}" exceeded maxDurationMs budget (${budget.maxDurationMs} ms).`,
+          {
+            details: {
+              reason: "RUN_BUDGET_EXCEEDED",
+              runId,
+              budgetField: "maxDurationMs",
+              limit: budget.maxDurationMs,
+              elapsedMs,
+            },
+          },
+        )
+      }
+
+      let isNewJobLink = false
+      if (input.jobId !== null) {
+        const existingLink = this.db
+          .prepare(
+            "SELECT 1 FROM research_run_jobs WHERE run_id = ? AND job_id = ?",
+          )
+          .get(runId, input.jobId)
+        if (!existingLink) {
+          isNewJobLink = true
+          const linkedJobCountRow = this.db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM research_run_jobs WHERE run_id = ?",
+            )
+            .get(runId) as { cnt?: number } | undefined
+          const linkedCount = linkedJobCountRow?.cnt ?? 0
+          if (linkedCount + 1 > budget.maxJobs) {
+            throw new CoreStoreError(
+              "LIMIT_EXCEEDED",
+              `Research run "${runId}" exceeded maxJobs budget (${budget.maxJobs}).`,
+              {
+                details: {
+                  reason: "RUN_BUDGET_EXCEEDED",
+                  runId,
+                  budgetField: "maxJobs",
+                  limit: budget.maxJobs,
+                  current: linkedCount,
+                },
+              },
+            )
+          }
+        }
+      }
+
+      if (input.parentStepId !== null) {
+        const parentExists = this.db
+          .prepare(
+            "SELECT 1 FROM research_run_events WHERE run_id = ? AND step_id = ? LIMIT 1",
+          )
+          .get(runId, input.parentStepId)
+        if (!parentExists) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Parent step "${input.parentStepId}" does not exist in research run "${runId}".`,
+            {
+              details: {
+                reason: "PARENT_STEP_NOT_FOUND",
+                runId,
+                parentStepId: input.parentStepId,
+              },
+            },
+          )
+        }
+      }
+
+      const nextSeq = row.latest_seq + 1
+      this.db
+        .prepare(
+          `UPDATE research_runs
+           SET latest_seq = ?, steps_used = ?, observations_used = ?, updated_at = ?
+           WHERE run_id = ? AND status = 'running'`,
+        )
+        .run(nextSeq, nextStepsUsed, nextObsUsed, now, runId)
+
+      if (input.jobId !== null && isNewJobLink) {
+        this.db
+          .prepare(
+            `INSERT INTO research_run_jobs (
+              run_id, job_id, workspace_id, project_id, linked_at_seq, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(runId, input.jobId, this.workspaceId, projectId, nextSeq, now)
+      }
+
+      if (input.reviewId !== null) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO research_run_reviews (
+              run_id, review_id, workspace_id, project_id, linked_at_seq, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(runId, input.reviewId, this.workspaceId, projectId, nextSeq, now)
+      }
+
+      const primaryArtifact: ArtifactRef | null =
+        input.outputs[0] ?? input.inputs[0] ?? null
+
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: "run.step.recorded",
+        operationId: opReceiptId,
+        artifactRef: primaryArtifact,
+        actorId,
+        payload: {
+          runId,
+          seq: nextSeq,
+          eventKind: input.eventKind,
+          stepId,
+          parentStepId: input.parentStepId,
+          operationId: input.operationId,
+          stepStatus: input.stepStatus,
+          commentId: row.comment_id,
+          deliveryId: row.delivery_id,
+          commentGrantId: row.comment_grant_id,
+          receiptOperationId: input.receiptOperationId,
+          jobId: input.jobId,
+          reviewId: input.reviewId,
+          inputs: input.inputs,
+          outputs: input.outputs,
+        },
+        createdAt: now,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_events (
+            event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+            event_kind, step_id, parent_step_id, operation_id, operation_version,
+            step_status, actor_id, params_json, inputs_json, outputs_json,
+            receipt_operation_id, job_id, review_id, observation_ref_json,
+            duration_ms, error_code, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          eventId,
+          runId,
+          this.workspaceId,
+          projectId,
+          nextSeq,
+          emittedWorkspaceEvent.sequence,
+          input.eventKind,
+          stepId,
+          input.parentStepId,
+          input.operationId,
+          input.operationVersion,
+          input.stepStatus,
+          actorId,
+          JSON.stringify(input.params),
+          JSON.stringify(input.inputs),
+          JSON.stringify(input.outputs),
+          input.receiptOperationId,
+          input.jobId,
+          input.reviewId,
+          input.observationRef ? JSON.stringify(input.observationRef) : null,
+          input.durationMs,
+          input.errorCode,
+          input.errorMessage,
+          now,
+        )
+
+      const updatedRun = this.hydrateResearchRunRow(
+        this.selectResearchRunRow(runId)!,
+      )
+      const recordedEvent = this.listResearchRunEvents(runId, {
+        afterSeq: nextSeq - 1,
+        limit: 1,
+      })[0]
+      emittedRunEvent = recordedEvent
+
+      const output = input.buildOutput({
+        run: updatedRun,
+        event: recordedEvent,
+      })
+
+      const receipt = this.insertOperationReceiptRow({
+        operationId: opReceiptId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.recordStep",
+        operationVersion: recordOpVersion,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: primaryArtifact,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) this.emitEventToListeners(emittedWorkspaceEvent)
+      if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+
+      return {
+        run: updatedRun,
+        event: recordedEvent,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to record research run step in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  completeResearchRun<TOutput extends Record<string, unknown>>(input: {
+    readonly projectId: string
+    readonly runId: string
+    readonly actorId: string
+    readonly status: ResearchRunCompleteStatus
+    readonly terminalReason: string
+    readonly idempotencyKey: string
+    readonly inputHash: string
+    readonly operationVersion?: string
+    readonly buildOutput: (completed: {
+      readonly run: ResearchRunRecord
+      readonly terminalEvent: ResearchRunEventRecord
+      readonly toolAuthorization: ResearchRunToolAuthorization
+      readonly reviewSummary: ResearchRunReviewSummary
+      readonly linkedJobs: ResearchRunLinkedJob[]
+      readonly preservedOutputs: ResearchRunPreservedOutputs
+    }) => TOutput
+  }): {
+    readonly run: ResearchRunRecord
+    readonly terminalEvent: ResearchRunEventRecord
+    readonly output: TOutput
+    readonly receipt: OperationReceipt
+    readonly replayed: boolean
+  } {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const runId = assertSafeSegment(input.runId, "runId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const operationVersion = input.operationVersion ?? "1.0.0"
+    const now = this.nowFn()
+    const opReceiptId = `op-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.complete",
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingReceipt) {
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" for operation "run.complete" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "run.complete",
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const replayedReceipt = this.rowToOperationReceipt(
+          existingReceipt,
+          true,
+        )
+        const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+        const run = this.hydrateResearchRunRow(this.selectResearchRunRow(runId)!)
+        const terminalEvent = this.listResearchRunEvents(runId, {
+          afterSeq: Math.max(0, run.latestSeq - 1),
+          limit: 1,
+        })[0]
+        this.db.exec("COMMIT;")
+        return {
+          run,
+          terminalEvent,
+          output: replayedOutput,
+          receipt: replayedReceipt,
+          replayed: true,
+        }
+      }
+
+      const row = this.selectResearchRunRow(runId)
+      if (!row) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${runId}" does not exist.`,
+          { details: { reason: "RUN_NOT_FOUND", runId } },
+        )
+      }
+      if (row.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Research run "${runId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_RUN", runId, projectId } },
+        )
+      }
+
+      if (row.status !== "running") {
+        const isCancelled =
+          row.status === "cancelling" || row.status === "cancelled"
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Research run "${runId}" has status "${row.status}" and cannot be completed.`,
+          {
+            details: {
+              reason: isCancelled
+                ? "RUN_ALREADY_CANCELLED"
+                : "RUN_ALREADY_TERMINAL",
+              runId,
+              runStatus: row.status,
+              terminalReason: row.terminal_reason,
+            },
+          },
+        )
+      }
+
+      const nextSeq = row.latest_seq + 1
+      const eventKind: ResearchRunEventKind =
+        input.status === "failed" ? "run.failed" : "run.completed"
+      const stepStatus: ResearchRunStepStatus =
+        input.status === "failed"
+          ? "failed"
+          : input.status === "partial_failure"
+            ? "partial"
+            : "succeeded"
+
+      this.db
+        .prepare(
+          `UPDATE research_runs
+           SET status = ?, terminal_reason = ?, latest_seq = ?, completed_at = ?, updated_at = ?
+           WHERE run_id = ? AND status = 'running'`,
+        )
+        .run(input.status, input.terminalReason, nextSeq, now, now, runId)
+
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: eventKind,
+        operationId: opReceiptId,
+        actorId,
+        payload: {
+          runId,
+          seq: nextSeq,
+          status: input.status,
+          terminalReason: input.terminalReason,
+          commentId: row.comment_id,
+          deliveryId: row.delivery_id,
+          commentGrantId: row.comment_grant_id,
+        },
+        createdAt: now,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_events (
+            event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+            event_kind, step_id, parent_step_id, operation_id, operation_version,
+            step_status, actor_id, params_json, inputs_json, outputs_json,
+            receipt_operation_id, job_id, review_id, observation_ref_json,
+            duration_ms, error_code, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'step-complete', NULL, 'run.complete', ?, ?, ?, ?, '[]', '[]', ?, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+        )
+        .run(
+          eventId,
+          runId,
+          this.workspaceId,
+          projectId,
+          nextSeq,
+          emittedWorkspaceEvent.sequence,
+          eventKind,
+          operationVersion,
+          stepStatus,
+          actorId,
+          JSON.stringify({
+            status: input.status,
+            terminalReason: input.terminalReason,
+          }),
+          opReceiptId,
+          input.status === "failed" ? "WORKER_FAILED" : null,
+          input.status === "failed" ? input.terminalReason : null,
+          now,
+        )
+
+      const updatedRun = this.hydrateResearchRunRow(
+        this.selectResearchRunRow(runId)!,
+      )
+      const terminalEvent = this.listResearchRunEvents(runId, {
+        afterSeq: nextSeq - 1,
+        limit: 1,
+      })[0]
+      emittedRunEvent = terminalEvent
+
+      const toolAuthorization = this.buildResearchRunToolAuthorization(updatedRun)
+      const reviewSummary = this.buildResearchRunReviewSummary(runId)
+      const linkedJobs = this.listResearchRunJobs(runId)
+      const preservedOutputs = this.buildResearchRunPreservedOutputs(runId)
+
+      const output = input.buildOutput({
+        run: updatedRun,
+        terminalEvent,
+        toolAuthorization,
+        reviewSummary,
+        linkedJobs,
+        preservedOutputs,
+      })
+
+      const receipt = this.insertOperationReceiptRow({
+        operationId: opReceiptId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.complete",
+        operationVersion,
+        idempotencyKey: input.idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: null,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) this.emitEventToListeners(emittedWorkspaceEvent)
+      if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+
+      return {
+        run: updatedRun,
+        terminalEvent,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to complete research run in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  requestResearchRunCancellation(input: {
+    readonly projectId: string
+    readonly runId: string
+    readonly actorId: string
+    readonly reason: string
+    readonly operationVersion?: string
+  }): {
+    readonly run: ResearchRunRecord
+    readonly cancelEvent: ResearchRunEventRecord
+    readonly activeLinkedJobIds: string[]
+    readonly alreadyCancelled: boolean
+  } {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const runId = assertSafeSegment(input.runId, "runId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const operationVersion = input.operationVersion ?? "1.0.0"
+    const now = this.nowFn()
+    const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const row = this.selectResearchRunRow(runId)
+      if (!row) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${runId}" does not exist.`,
+          { details: { reason: "RUN_NOT_FOUND", runId } },
+        )
+      }
+      if (row.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Research run "${runId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_RUN", runId, projectId } },
+        )
+      }
+
+      if (
+        row.status === "completed" ||
+        row.status === "completed_no_changes" ||
+        row.status === "partial_failure" ||
+        row.status === "failed"
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Research run "${runId}" already reached terminal status "${row.status}" and cannot be cancelled.`,
+          {
+            details: {
+              reason: "RUN_ALREADY_TERMINAL",
+              runId,
+              runStatus: row.status,
+              terminalReason: row.terminal_reason,
+            },
+          },
+        )
+      }
+
+      const activeJobRows = this.db
+        .prepare(
+          `SELECT rj.job_id
+           FROM research_run_jobs rj
+           JOIN jobs j ON j.job_id = rj.job_id
+           WHERE rj.run_id = ? AND j.status IN ('queued', 'running', 'validating', 'cancelling')
+           ORDER BY rj.linked_at_seq ASC, rj.job_id ASC`,
+        )
+        .all(runId) as Array<{ job_id: string }>
+      const activeLinkedJobIds = activeJobRows.map((r) => r.job_id)
+
+      if (row.status === "cancelled") {
+        const existingRun = this.hydrateResearchRunRow(row)
+        const latestEvent = this.listResearchRunEvents(runId, {
+          afterSeq: Math.max(0, existingRun.latestSeq - 1),
+          limit: 1,
+        })[0]
+        this.db.exec("COMMIT;")
+        return {
+          run: existingRun,
+          cancelEvent: latestEvent,
+          activeLinkedJobIds: [],
+          alreadyCancelled: true,
+        }
+      }
+
+      if (row.status === "cancelling") {
+        if (activeLinkedJobIds.length === 0) {
+          const nextSeq = row.latest_seq + 1
+          this.db
+            .prepare(
+              `UPDATE research_runs
+               SET status = 'cancelled', latest_seq = ?, completed_at = ?, updated_at = ?
+               WHERE run_id = ? AND status = 'cancelling'`,
+            )
+            .run(nextSeq, now, now, runId)
+
+          emittedWorkspaceEvent = this.insertEventRowInTx({
+            projectId,
+            eventType: "run.cancelled",
+            operationId: "run.cancel",
+            actorId,
+            payload: {
+              runId,
+              seq: nextSeq,
+              status: "cancelled",
+              terminalReason: row.terminal_reason ?? input.reason,
+              commentId: row.comment_id,
+              deliveryId: row.delivery_id,
+              commentGrantId: row.comment_grant_id,
+            },
+            createdAt: now,
+          })
+
+          this.db
+            .prepare(
+              `INSERT INTO research_run_events (
+                event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+                event_kind, step_id, parent_step_id, operation_id, operation_version,
+                step_status, actor_id, params_json, inputs_json, outputs_json,
+                receipt_operation_id, job_id, review_id, observation_ref_json,
+                duration_ms, error_code, error_message, created_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'run.cancelled', 'step-cancelled', NULL, 'run.cancel', ?, 'cancelled', ?, ?, '[]', '[]', NULL, NULL, NULL, NULL, NULL, 'CANCELLED', ?, ?)`,
+            )
+            .run(
+              eventId,
+              runId,
+              this.workspaceId,
+              projectId,
+              nextSeq,
+              emittedWorkspaceEvent.sequence,
+              operationVersion,
+              actorId,
+              JSON.stringify({
+                reason: row.terminal_reason ?? input.reason,
+                finalizedAfterJobs: true,
+              }),
+              row.terminal_reason ?? input.reason,
+              now,
+            )
+
+          const finalizedRun = this.hydrateResearchRunRow(
+            this.selectResearchRunRow(runId)!,
+          )
+          const finalizedEvent = this.listResearchRunEvents(runId, {
+            afterSeq: nextSeq - 1,
+            limit: 1,
+          })[0]
+          emittedRunEvent = finalizedEvent
+          this.db.exec("COMMIT;")
+          if (emittedWorkspaceEvent)
+            this.emitEventToListeners(emittedWorkspaceEvent)
+          if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+          return {
+            run: finalizedRun,
+            cancelEvent: finalizedEvent,
+            activeLinkedJobIds: [],
+            alreadyCancelled: true,
+          }
+        }
+
+        const existingRun = this.hydrateResearchRunRow(row)
+        const latestEvent = this.listResearchRunEvents(runId, {
+          afterSeq: Math.max(0, existingRun.latestSeq - 1),
+          limit: 1,
+        })[0]
+        this.db.exec("COMMIT;")
+        return {
+          run: existingRun,
+          cancelEvent: latestEvent,
+          activeLinkedJobIds,
+          alreadyCancelled: true,
+        }
+      }
+
+      // Transition 'running' -> 'cancelling' (if active linked jobs) or 'cancelled' (if zero active linked jobs)
+      const targetStatus: ResearchRunStatus =
+        activeLinkedJobIds.length > 0 ? "cancelling" : "cancelled"
+      const eventKind: ResearchRunEventKind =
+        targetStatus === "cancelled" ? "run.cancelled" : "run.cancelling"
+      const nextSeq = row.latest_seq + 1
+
+      this.db
+        .prepare(
+          `UPDATE research_runs
+           SET status = ?, terminal_reason = ?, latest_seq = ?,
+               cancelled_at = ?, cancelled_by = ?,
+               completed_at = ?, updated_at = ?
+           WHERE run_id = ? AND status = 'running'`,
+        )
+        .run(
+          targetStatus,
+          input.reason,
+          nextSeq,
+          now,
+          actorId,
+          targetStatus === "cancelled" ? now : null,
+          now,
+          runId,
+        )
+
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: eventKind,
+        operationId: "run.cancel",
+        actorId,
+        payload: {
+          runId,
+          seq: nextSeq,
+          status: targetStatus,
+          terminalReason: input.reason,
+          activeLinkedJobIds,
+          commentId: row.comment_id,
+          deliveryId: row.delivery_id,
+          commentGrantId: row.comment_grant_id,
+        },
+        createdAt: now,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_events (
+            event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+            event_kind, step_id, parent_step_id, operation_id, operation_version,
+            step_status, actor_id, params_json, inputs_json, outputs_json,
+            receipt_operation_id, job_id, review_id, observation_ref_json,
+            duration_ms, error_code, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'run.cancel', ?, 'cancelled', ?, ?, '[]', '[]', NULL, NULL, NULL, NULL, NULL, 'CANCELLED', ?, ?)`,
+        )
+        .run(
+          eventId,
+          runId,
+          this.workspaceId,
+          projectId,
+          nextSeq,
+          emittedWorkspaceEvent.sequence,
+          eventKind,
+          targetStatus === "cancelled" ? "step-cancelled" : "step-cancelling",
+          operationVersion,
+          actorId,
+          JSON.stringify({
+            reason: input.reason,
+            activeLinkedJobIds,
+          }),
+          input.reason,
+          now,
+        )
+
+      const updatedRun = this.hydrateResearchRunRow(
+        this.selectResearchRunRow(runId)!,
+      )
+      const cancelEvent = this.listResearchRunEvents(runId, {
+        afterSeq: nextSeq - 1,
+        limit: 1,
+      })[0]
+      emittedRunEvent = cancelEvent
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) this.emitEventToListeners(emittedWorkspaceEvent)
+      if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+
+      return {
+        run: updatedRun,
+        cancelEvent,
+        activeLinkedJobIds,
+        alreadyCancelled: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to cancel research run in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  tryFinalizeCancellingRun(
+    runId: string,
+    actorId: string,
+  ): {
+    readonly finalized: boolean
+    readonly run: ResearchRunRecord | null
+    readonly cancelEvent: ResearchRunEventRecord | null
+  } {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) {
+      return { finalized: false, run: null, cancelEvent: null }
+    }
+    const now = this.nowFn()
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const row = this.selectResearchRunRow(runId)
+      if (!row) {
+        this.db.exec("COMMIT;")
+        return { finalized: false, run: null, cancelEvent: null }
+      }
+      if (row.status !== "cancelling") {
+        const existingRun = this.hydrateResearchRunRow(row)
+        const latestEvent = this.listResearchRunEvents(runId, {
+          afterSeq: Math.max(0, existingRun.latestSeq - 1),
+          limit: 1,
+        })[0] ?? null
+        this.db.exec("COMMIT;")
+        return { finalized: false, run: existingRun, cancelEvent: latestEvent }
+      }
+
+      const remaining = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM research_run_jobs rj
+           JOIN jobs j ON j.job_id = rj.job_id
+           WHERE rj.run_id = ? AND j.status IN ('queued', 'running', 'validating', 'cancelling')`,
+        )
+        .get(runId) as { cnt?: number } | undefined
+
+      if ((remaining?.cnt ?? 0) > 0) {
+        const currentRun = this.hydrateResearchRunRow(row)
+        const latestEvent = this.listResearchRunEvents(runId, {
+          afterSeq: Math.max(0, currentRun.latestSeq - 1),
+          limit: 1,
+        })[0] ?? null
+        this.db.exec("COMMIT;")
+        return { finalized: false, run: currentRun, cancelEvent: latestEvent }
+      }
+
+      const nextSeq = row.latest_seq + 1
+      const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+      const reason =
+        row.terminal_reason ?? "Run cancelled and all linked jobs terminated."
+
+      this.db
+        .prepare(
+          `UPDATE research_runs
+           SET status = 'cancelled', latest_seq = ?, completed_at = ?, updated_at = ?
+           WHERE run_id = ? AND status = 'cancelling'`,
+        )
+        .run(nextSeq, now, now, runId)
+
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId: row.project_id,
+        eventType: "run.cancelled",
+        operationId: "run.cancel",
+        actorId,
+        payload: {
+          runId,
+          seq: nextSeq,
+          status: "cancelled",
+          terminalReason: reason,
+          commentId: row.comment_id,
+          deliveryId: row.delivery_id,
+          commentGrantId: row.comment_grant_id,
+        },
+        createdAt: now,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_events (
+            event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+            event_kind, step_id, parent_step_id, operation_id, operation_version,
+            step_status, actor_id, params_json, inputs_json, outputs_json,
+            receipt_operation_id, job_id, review_id, observation_ref_json,
+            duration_ms, error_code, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'run.cancelled', 'step-cancelled', NULL, 'run.cancel', '1.0.0', 'cancelled', ?, ?, '[]', '[]', NULL, NULL, NULL, NULL, NULL, 'CANCELLED', ?, ?)`,
+        )
+        .run(
+          eventId,
+          runId,
+          this.workspaceId,
+          row.project_id,
+          nextSeq,
+          emittedWorkspaceEvent.sequence,
+          actorId,
+          JSON.stringify({ reason, finalizedAfterJobs: true }),
+          reason,
+          now,
+        )
+
+      const finalizedRun = this.hydrateResearchRunRow(
+        this.selectResearchRunRow(runId)!,
+      )
+      const cancelEvent = this.listResearchRunEvents(runId, {
+        afterSeq: nextSeq - 1,
+        limit: 1,
+      })[0]
+      emittedRunEvent = cancelEvent
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) this.emitEventToListeners(emittedWorkspaceEvent)
+      if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+
+      return { finalized: true, run: finalizedRun, cancelEvent }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      throw err
+    }
+  }
+
+  private tryFinalizeCancellingRunsForJob(jobId: string, actorId: string): void {
+    if (this.closed || this.schemaUserVersion < 7) return
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT r.run_id
+           FROM research_run_jobs rj
+           JOIN research_runs r ON r.run_id = rj.run_id
+           WHERE rj.job_id = ? AND r.workspace_id = ? AND r.status = 'cancelling'`,
+        )
+        .all(jobId, this.workspaceId) as Array<{ run_id: string }>
+      for (const row of rows) {
+        this.tryFinalizeCancellingRun(row.run_id, actorId)
+      }
+    } catch {
+      // isolate background run finalization errors when store is closing
     }
   }
 }

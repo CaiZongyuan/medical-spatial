@@ -13,6 +13,9 @@ import {
   HostDisconnectRequestSchema,
   OperationExecuteRequestSchema,
   PutVolumeRequestSchema,
+  type ResearchRunEventRecord,
+  RunSseEventEnvelopeSchema,
+  RunSseResyncSnapshotSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SERVICE_PROTOCOL_VERSION,
@@ -34,6 +37,8 @@ import {
   OperationRegistry,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  assertRunAuthorizedForPrincipal,
+  assertRunEventAuthorizedForPrincipal,
   createUploadSession,
   readUploadSessionRecord,
   registerDefaultCoreOperations,
@@ -86,6 +91,7 @@ export interface ServerAppOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
+  runEventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdownRequested?: () => void
 }
@@ -464,7 +470,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     scheduler: workerScheduler,
     ...options.workerOptions,
   })
-  const authManager = options.authManager ?? new AuthManager()
+  const authManager =
+    options.authManager ??
+    new AuthManager(options.nowMs ? { nowMs: options.nowMs } : undefined)
   const protocolVersion = options.protocolVersion ?? SERVICE_PROTOCOL_VERSION
   const workspaceRegistry =
     options.workspaceRegistry ??
@@ -497,6 +505,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     )
 
   const eventRetentionLimit = options.eventRetentionLimit ?? 10_000
+  const runEventRetentionLimit = options.runEventRetentionLimit ?? 10_000
   const sseKeepaliveMs = options.sseKeepaliveMs ?? 15_000
   const activeSseCleanups = new Set<() => void>()
 
@@ -894,6 +903,47 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         )
       }
 
+      const runIdFilter = c.req.query("runId")?.trim() || undefined
+      const mountedForFilter = workspaceRegistry.getMountedWorkspace(workspaceId)
+      if (runIdFilter) {
+        const targetRun = mountedForFilter.store.getResearchRun(runIdFilter)
+        if (!targetRun) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Research run "${runIdFilter}" does not exist.`,
+            { details: { reason: "RUN_NOT_FOUND", runId: runIdFilter } },
+          )
+        }
+        if (projectId && targetRun.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Research run "${runIdFilter}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_RUN",
+                runId: runIdFilter,
+                projectId,
+              },
+            },
+          )
+        }
+        if (!isProjectAllowed(livePrincipal, workspaceId, targetRun.projectId)) {
+          throw new AuthError(
+            403,
+            "PERMISSION_DENIED",
+            `Principal "${livePrincipal.actorId}" is not authorized to stream events for research run "${runIdFilter}".`,
+            { details: { workspaceId, runId: runIdFilter } },
+          )
+        }
+        assertRunAuthorizedForPrincipal({
+          principal: livePrincipal,
+          store: mountedForFilter.store,
+          projectId: targetRun.projectId,
+          run: targetRun,
+          actionVerb: "stream events for",
+        })
+      }
+
       const rawCursor =
         c.req.header("last-event-id")?.trim() ||
         c.req.query("afterSeq")?.trim() ||
@@ -948,6 +998,41 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
               message: `Principal "${fresh.actorId}" is no longer authorized for project "${projectId}".`,
             }
           }
+          if (runIdFilter) {
+            const targetRun = mounted.store.getResearchRun(runIdFilter)
+            if (!targetRun) {
+              return {
+                ok: false,
+                code: "PERMISSION_DENIED",
+                message: `Research run "${runIdFilter}" is no longer accessible.`,
+              }
+            }
+            if (!isProjectAllowed(fresh, workspaceId, targetRun.projectId)) {
+              return {
+                ok: false,
+                code: "PERMISSION_DENIED",
+                message: `Principal "${fresh.actorId}" is no longer authorized for research run "${runIdFilter}".`,
+              }
+            }
+            try {
+              assertRunAuthorizedForPrincipal({
+                principal: fresh,
+                store: mounted.store,
+                projectId: targetRun.projectId,
+                run: targetRun,
+                actionVerb: "stream events for",
+              })
+            } catch (runAuthErr) {
+              return {
+                ok: false,
+                code: "PERMISSION_DENIED",
+                message:
+                  runAuthErr instanceof Error
+                    ? runAuthErr.message
+                    : "Run authorization is no longer valid.",
+              }
+            }
+          }
           livePrincipal = fresh
           return { ok: true, principal: fresh }
         } catch (authErr) {
@@ -971,6 +1056,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         activePrincipal: AuthPrincipal,
       ): boolean => {
         if (projectId && evt.projectId !== projectId) return false
+        if (runIdFilter) {
+          const evtRunId =
+            typeof evt.payload.runId === "string" ? evt.payload.runId : null
+          if (evtRunId !== runIdFilter) return false
+        }
         const isAdmin = hasPermission(
           activePrincipal,
           SERVICE_PERMISSIONS.WORKSPACE_ADMIN,
@@ -1005,6 +1095,35 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
             if (evtCommentId !== grant.commentId) return false
             if (evtGrantId !== null && evtGrantId !== grant.grantId) return false
           }
+          if (evt.eventType.startsWith("run.")) {
+            const evtGrantId =
+              typeof evt.payload.commentGrantId === "string"
+                ? evt.payload.commentGrantId
+                : null
+            if (evtGrantId !== grant.grantId) return false
+          }
+        }
+        if (
+          evt.eventType.startsWith("run.") &&
+          Array.isArray(activePrincipal.allowedSegments)
+        ) {
+          const evtRunId =
+            typeof evt.payload.runId === "string" ? evt.payload.runId : null
+          if (evtRunId) {
+            const run = mounted.store.getResearchRun(evtRunId)
+            if (!run) return false
+            try {
+              assertRunAuthorizedForPrincipal({
+                principal: activePrincipal,
+                store: mounted.store,
+                projectId: run.projectId,
+                run,
+                actionVerb: "stream events for",
+              })
+            } catch {
+              return false
+            }
+          }
         }
         return true
       }
@@ -1035,6 +1154,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           let unsubscribe: (() => void) | null = null
           let unsubscribeAuth: (() => void) | null = null
           let keepaliveTimer: ReturnType<typeof setInterval> | null = null
+          let expiryTimer: ReturnType<typeof setTimeout> | null = null
 
           const closeStream = () => {
             if (closed) return
@@ -1050,6 +1170,10 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
             if (keepaliveTimer) {
               clearInterval(keepaliveTimer)
               keepaliveTimer = null
+            }
+            if (expiryTimer) {
+              clearTimeout(expiryTimer)
+              expiryTimer = null
             }
             if (cleanupFn) {
               activeSseCleanups.delete(cleanupFn)
@@ -1229,6 +1353,23 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           }
 
           if (!closed) {
+            if (livePrincipal.expiresAt) {
+              const nowMs = (options.nowMs ?? (() => Date.now()))()
+              const remainingMs = Date.parse(livePrincipal.expiresAt) - nowMs
+              if (Number.isFinite(remainingMs)) {
+                expiryTimer = setTimeout(
+                  () => {
+                    if (closed) return
+                    const checked = revalidateLiveAuth()
+                    if (!checked.ok) {
+                      closeOnAuthRevoked(checked.code, checked.message)
+                    }
+                  },
+                  Math.max(1, Math.min(remainingMs + 5, 2_147_483_647)),
+                )
+                expiryTimer.unref?.()
+              }
+            }
             keepaliveTimer = setInterval(() => {
               if (closed) return
               const checked = revalidateLiveAuth()
@@ -1262,6 +1403,506 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       })
     } catch (err) {
       return respondError(c, err, "events.stream")
+    }
+  })
+
+  // --- Research Run Per-Run SSE Stream (MS-38 / RUN-01.a) ---
+
+  app.get("/v1/runs/:runId/events", (c) => {
+    const runId = c.req.param("runId")?.trim()
+    try {
+      const requestAuthHeaders = {
+        host: c.req.header("host"),
+        origin: c.req.header("origin"),
+        authorization: c.req.header("authorization"),
+        sessionToken: c.req.header("x-ms-session"),
+        cookie: c.req.header("cookie"),
+      }
+      const requestUrl = c.req.url
+      let livePrincipal = authManager.authenticateRequest(
+        requestAuthHeaders,
+        requestUrl,
+      )
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/runs/:runId/events.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+      if (!runId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Path parameter runId is required for GET /v1/runs/:runId/events.",
+          { details: { field: "runId" } },
+        )
+      }
+
+      assertWorkspacePermission(
+        livePrincipal,
+        workspaceId,
+        SERVICE_PERMISSIONS.EVENTS_READ,
+      )
+
+      const requestedProjectId = c.req.query("projectId")?.trim() || undefined
+      if (
+        requestedProjectId &&
+        !isProjectAllowed(livePrincipal, workspaceId, requestedProjectId)
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${livePrincipal.actorId}" is not authorized to stream events for project "${requestedProjectId}".`,
+          { details: { workspaceId, projectId: requestedProjectId } },
+        )
+      }
+
+      const rawCursor =
+        c.req.header("last-event-id")?.trim() ||
+        c.req.query("afterSeq")?.trim() ||
+        c.req.query("afterSequence")?.trim()
+      let requestedAfterSeq: number | undefined
+      if (rawCursor !== undefined && rawCursor !== "") {
+        const parsedSeq = Number(rawCursor)
+        if (!Number.isInteger(parsedSeq) || parsedSeq < 0) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Run event sequence cursor (Last-Event-ID / afterSeq) must be a non-negative integer.",
+            { details: { field: "afterSeq" } },
+          )
+        }
+        requestedAfterSeq = parsedSeq
+      }
+
+      const maxEventsRaw = c.req.query("maxEvents")?.trim()
+      let maxEvents: number | undefined
+      if (maxEventsRaw !== undefined && maxEventsRaw !== "") {
+        const parsedMax = Number(maxEventsRaw)
+        if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 10_000) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "maxEvents must be an integer between 1 and 10000.",
+            { details: { field: "maxEvents" } },
+          )
+        }
+        maxEvents = parsedMax
+      }
+
+      const retentionRaw = c.req.query("retentionLimit")?.trim()
+      let effectiveRetentionLimit = runEventRetentionLimit
+      if (retentionRaw !== undefined && retentionRaw !== "") {
+        const parsedRetention = Number(retentionRaw)
+        if (
+          !Number.isInteger(parsedRetention) ||
+          parsedRetention < 1 ||
+          parsedRetention > 10_000
+        ) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "retentionLimit must be an integer between 1 and 10000.",
+            { details: { field: "retentionLimit" } },
+          )
+        }
+        effectiveRetentionLimit = Math.min(
+          runEventRetentionLimit,
+          parsedRetention,
+        )
+      }
+
+      const follow = c.req.query("follow") !== "0"
+      const mounted = workspaceRegistry.getMountedWorkspace(workspaceId)
+      const initialRun = mounted.store.getResearchRun(runId)
+      if (!initialRun) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${runId}" does not exist.`,
+          { details: { reason: "RUN_NOT_FOUND", runId } },
+        )
+      }
+      if (requestedProjectId && initialRun.projectId !== requestedProjectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Research run "${runId}" does not belong to project "${requestedProjectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_RUN",
+              runId,
+              projectId: requestedProjectId,
+            },
+          },
+        )
+      }
+      if (!isProjectAllowed(livePrincipal, workspaceId, initialRun.projectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${livePrincipal.actorId}" is not authorized to stream events for research run "${runId}".`,
+          { details: { workspaceId, runId, projectId: initialRun.projectId } },
+        )
+      }
+      assertRunAuthorizedForPrincipal({
+        principal: livePrincipal,
+        store: mounted.store,
+        projectId: initialRun.projectId,
+        run: initialRun,
+        actionVerb: "stream events for",
+      })
+
+      const targetProjectId = initialRun.projectId
+
+      const revalidateLiveRunAuth = (
+        evt?: ResearchRunEventRecord,
+      ):
+        | { ok: true; principal: AuthPrincipal }
+        | {
+            ok: false
+            code: "UNAUTHORIZED" | "PERMISSION_DENIED"
+            message: string
+          } => {
+        try {
+          const fresh = authManager.authenticateRequest(
+            requestAuthHeaders,
+            requestUrl,
+          )
+          assertWorkspacePermission(
+            fresh,
+            workspaceId,
+            SERVICE_PERMISSIONS.EVENTS_READ,
+          )
+          if (!isProjectAllowed(fresh, workspaceId, targetProjectId)) {
+            return {
+              ok: false,
+              code: "PERMISSION_DENIED",
+              message: `Principal "${fresh.actorId}" is no longer authorized for project "${targetProjectId}".`,
+            }
+          }
+          const latestRun = mounted.store.getResearchRun(runId)
+          if (!latestRun) {
+            return {
+              ok: false,
+              code: "PERMISSION_DENIED",
+              message: `Research run "${runId}" is no longer accessible.`,
+            }
+          }
+          assertRunAuthorizedForPrincipal({
+            principal: fresh,
+            store: mounted.store,
+            projectId: targetProjectId,
+            run: latestRun,
+            actionVerb: "stream events for",
+          })
+          if (evt) {
+            assertRunEventAuthorizedForPrincipal({
+              principal: fresh,
+              store: mounted.store,
+              projectId: targetProjectId,
+              event: evt,
+              actionVerb: "stream events for",
+            })
+          }
+          livePrincipal = fresh
+          return { ok: true, principal: fresh }
+        } catch (authErr) {
+          if (authErr instanceof AuthError) {
+            return {
+              ok: false,
+              code: authErr.code,
+              message: authErr.message,
+            }
+          }
+          if (authErr instanceof CoreStoreError) {
+            return {
+              ok: false,
+              code:
+                authErr.code === "UNAUTHORIZED"
+                  ? "UNAUTHORIZED"
+                  : "PERMISSION_DENIED",
+              message: authErr.message,
+            }
+          }
+          return {
+            ok: false,
+            code: "UNAUTHORIZED",
+            message: "Run event stream authorization is no longer valid.",
+          }
+        }
+      }
+
+      const toRunSseEnvelope = (evt: ResearchRunEventRecord) =>
+        RunSseEventEnvelopeSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          runId: evt.runId,
+          workspaceId: evt.workspaceId,
+          projectId: evt.projectId,
+          seq: evt.seq,
+          workspaceEventSeq: evt.workspaceEventSeq,
+          event: evt,
+        })
+
+      const encoder = new TextEncoder()
+      let cleanupFn: (() => void) | null = null
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let closed = false
+          let emittedCount = 0
+          let lastSentSeq = 0
+          let unsubscribeRun: (() => void) | null = null
+          let unsubscribeWorkspace: (() => void) | null = null
+          let unsubscribeAuth: (() => void) | null = null
+          let keepaliveTimer: ReturnType<typeof setInterval> | null = null
+          let expiryTimer: ReturnType<typeof setTimeout> | null = null
+
+          const closeStream = () => {
+            if (closed) return
+            closed = true
+            if (unsubscribeRun) {
+              unsubscribeRun()
+              unsubscribeRun = null
+            }
+            if (unsubscribeWorkspace) {
+              unsubscribeWorkspace()
+              unsubscribeWorkspace = null
+            }
+            if (unsubscribeAuth) {
+              unsubscribeAuth()
+              unsubscribeAuth = null
+            }
+            if (keepaliveTimer) {
+              clearInterval(keepaliveTimer)
+              keepaliveTimer = null
+            }
+            if (expiryTimer) {
+              clearTimeout(expiryTimer)
+              expiryTimer = null
+            }
+            if (cleanupFn) {
+              activeSseCleanups.delete(cleanupFn)
+              cleanupFn = null
+            }
+            try {
+              controller.close()
+            } catch {
+              // stream already closed
+            }
+          }
+
+          cleanupFn = closeStream
+          activeSseCleanups.add(closeStream)
+          c.req.raw.signal.addEventListener("abort", closeStream, { once: true })
+
+          const pushFrame = (eventName: string, id: number, data: unknown) => {
+            if (closed) return
+            const frame = `id: ${id}\nevent: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`
+            controller.enqueue(encoder.encode(frame))
+            emittedCount += 1
+            if (maxEvents !== undefined && emittedCount >= maxEvents) {
+              closeStream()
+            }
+          }
+
+          const closeOnAuthRevoked = (
+            code: "UNAUTHORIZED" | "PERMISSION_DENIED",
+            message: string,
+          ) => {
+            if (closed) return
+            try {
+              const payload = {
+                schemaVersion: SCHEMA_VERSION,
+                code,
+                message: sanitizePublicMessage(
+                  message,
+                  "Run SSE stream closed due to authorization change.",
+                ),
+              }
+              controller.enqueue(
+                encoder.encode(
+                  `event: error\ndata: ${JSON.stringify(payload)}\n\n`,
+                ),
+              )
+            } catch {
+              // ignore enqueue error on closing stream
+            }
+            closeStream()
+          }
+
+          if (follow) {
+            unsubscribeAuth = authManager.subscribeAuthChanges(() => {
+              if (closed) return
+              const checked = revalidateLiveRunAuth()
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+              }
+            })
+            // Immediately close grant-scoped run SSE streams when the bound comment delivery/grant is cancelled!
+            unsubscribeWorkspace = mounted.store.subscribeEvents((wsEvt) => {
+              if (closed) return
+              if (wsEvt.eventType === "comment.delivery.cancelled") {
+                const checked = revalidateLiveRunAuth()
+                if (!checked.ok) {
+                  closeOnAuthRevoked(checked.code, checked.message)
+                }
+              }
+            })
+          }
+
+          const bufferedLive: ResearchRunEventRecord[] = []
+          let catchingUp = true
+          if (follow) {
+            unsubscribeRun = mounted.store.subscribeRunEvents(runId, (evt) => {
+              if (closed) return
+              const checked = revalidateLiveRunAuth(evt)
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+                return
+              }
+              if (catchingUp) {
+                bufferedLive.push(evt)
+                return
+              }
+              if (evt.seq <= lastSentSeq) return
+              lastSentSeq = evt.seq
+              pushFrame("run.event", evt.seq, toRunSseEnvelope(evt))
+            })
+          }
+
+          const windowInfo = mounted.store.getRunEventSequenceWindow(
+            runId,
+            effectiveRetentionLimit,
+          )
+          const hasSequenceGap =
+            requestedAfterSeq !== undefined &&
+            windowInfo.latestSeq > 0 &&
+            requestedAfterSeq < windowInfo.earliestRetainedSeq - 1
+          const isSequenceAhead =
+            requestedAfterSeq !== undefined &&
+            requestedAfterSeq > windowInfo.latestSeq
+
+          if (hasSequenceGap || isSequenceAhead) {
+            const snapshot = mounted.store.buildResearchRunSnapshot(runId, {
+              includeEvents: true,
+              afterSeq: 0,
+              retentionLimit: effectiveRetentionLimit,
+              limit: 10_000,
+            })
+            if (!snapshot) {
+              closeOnAuthRevoked(
+                "PERMISSION_DENIED",
+                `Research run "${runId}" is no longer available.`,
+              )
+              return
+            }
+            const resyncPayload = RunSseResyncSnapshotSchema.parse({
+              schemaVersion: SCHEMA_VERSION,
+              resyncRequired: true,
+              reason: hasSequenceGap ? "sequence_gap" : "sequence_ahead",
+              runId,
+              workspaceId,
+              projectId: targetProjectId,
+              requestedAfterSeq: requestedAfterSeq ?? 0,
+              earliestRetainedSeq: windowInfo.earliestRetainedSeq,
+              latestSeq: windowInfo.latestSeq,
+              snapshot,
+              generatedAt: new Date(
+                (options.nowMs ?? (() => Date.now()))(),
+              ).toISOString(),
+            })
+            lastSentSeq = windowInfo.latestSeq
+            pushFrame("resync_required", windowInfo.latestSeq, resyncPayload)
+          } else {
+            const startAfter =
+              requestedAfterSeq !== undefined
+                ? requestedAfterSeq
+                : Math.max(0, windowInfo.earliestRetainedSeq - 1)
+            const replayEvents = mounted.store.listResearchRunEvents(runId, {
+              afterSeq: startAfter,
+              minSeq: Math.max(1, windowInfo.earliestRetainedSeq),
+              limit: 10_000,
+            })
+
+            for (const evt of replayEvents) {
+              if (closed) break
+              const checked = revalidateLiveRunAuth(evt)
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+                break
+              }
+              if (evt.seq <= lastSentSeq) continue
+              lastSentSeq = evt.seq
+              pushFrame("run.event", evt.seq, toRunSseEnvelope(evt))
+            }
+          }
+
+          catchingUp = false
+          for (const evt of bufferedLive) {
+            if (closed) break
+            const checked = revalidateLiveRunAuth(evt)
+            if (!checked.ok) {
+              closeOnAuthRevoked(checked.code, checked.message)
+              break
+            }
+            if (evt.seq <= lastSentSeq) continue
+            lastSentSeq = evt.seq
+            pushFrame("run.event", evt.seq, toRunSseEnvelope(evt))
+          }
+
+          if (!follow) {
+            closeStream()
+            return
+          }
+
+          if (!closed) {
+            if (livePrincipal.expiresAt) {
+              const nowMs = (options.nowMs ?? (() => Date.now()))()
+              const remainingMs = Date.parse(livePrincipal.expiresAt) - nowMs
+              if (Number.isFinite(remainingMs)) {
+                expiryTimer = setTimeout(
+                  () => {
+                    if (closed) return
+                    const checked = revalidateLiveRunAuth()
+                    if (!checked.ok) {
+                      closeOnAuthRevoked(checked.code, checked.message)
+                    }
+                  },
+                  Math.max(1, Math.min(remainingMs + 5, 2_147_483_647)),
+                )
+                expiryTimer.unref?.()
+              }
+            }
+            keepaliveTimer = setInterval(() => {
+              if (closed) return
+              const checked = revalidateLiveRunAuth()
+              if (!checked.ok) {
+                closeOnAuthRevoked(checked.code, checked.message)
+                return
+              }
+              try {
+                controller.enqueue(encoder.encode(": keepalive\n\n"))
+              } catch {
+                closeStream()
+              }
+            }, sseKeepaliveMs)
+            keepaliveTimer.unref?.()
+          }
+        },
+        cancel() {
+          cleanupFn?.()
+        },
+      })
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          "X-MS-Protocol-Version": String(protocolVersion),
+        },
+      })
+    } catch (err) {
+      return respondError(c, err, "runs.events.stream")
     }
   })
 

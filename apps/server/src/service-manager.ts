@@ -51,6 +51,7 @@ export interface EnsureWorkspaceServiceOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
+  runEventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdown?: () => void
 }
@@ -108,6 +109,7 @@ export interface StartMultiWorkspaceServiceOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
+  runEventRetentionLimit?: number
   sseKeepaliveMs?: number
   onShutdown?: () => void
 }
@@ -253,7 +255,9 @@ export async function ensureWorkspaceService(
     void stopImpl()
   }
 
-  const authManager = new AuthManager()
+  const authManager = new AuthManager(
+    options.nowMs ? { nowMs: options.nowMs } : undefined,
+  )
   const issuedCredentials: IssuedCredential[] = []
   for (const cred of options.initialCredentials ?? []) {
     issuedCredentials.push(authManager.issueCredential(cred))
@@ -296,6 +300,7 @@ export async function ensureWorkspaceService(
     getFaultHooks: options.getFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
+    runEventRetentionLimit: options.runEventRetentionLimit,
     sseKeepaliveMs: options.sseKeepaliveMs,
     serviceId,
     serviceMode: mode,
@@ -379,7 +384,9 @@ export async function startMultiWorkspaceService(
     void stopImpl()
   }
 
-  const authManager = new AuthManager()
+  const authManager = new AuthManager(
+    options.nowMs ? { nowMs: options.nowMs } : undefined,
+  )
   const issuedCredentials: IssuedCredential[] = []
   for (const cred of options.initialCredentials ?? []) {
     issuedCredentials.push(authManager.issueCredential(cred))
@@ -421,6 +428,7 @@ export async function startMultiWorkspaceService(
     getFaultHooks: options.getFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
+    runEventRetentionLimit: options.runEventRetentionLimit,
     sseKeepaliveMs: options.sseKeepaliveMs,
     serviceId,
     serviceMode: mode,
