@@ -25,6 +25,8 @@ import {
   sanitizeDiagnosticText,
   type AssistantConnectionState,
 } from "@medical-spatial/agent-sdk-ui"
+import type { ArtifactRef } from "@medical-spatial/contracts"
+import type { MedicalSpatialClient } from "@medical-spatial/sdk"
 import { useOptionalTheme } from "@/components/theme-provider"
 import { Button } from "@/components/ui/button"
 import {
@@ -32,6 +34,16 @@ import {
   type StudioAssistantRuntimeHandle,
   type StudioAssistantScopeInput,
 } from "@/lib/studio-assistant-runtime"
+import {
+  StudioPiAgentOrchestrator,
+  type ScopeReverificationReport,
+  type SpatialCommentTaskInput,
+  type SpatialCommentTaskOutcome,
+} from "@/lib/studio-pi-orchestrator"
+import {
+  STUDIO_PI_STRICTLY_EXCLUDED_TOOLS,
+  type StudioLiveUiSessionAdapter,
+} from "@/ui-bridge"
 
 export interface StudioAssistantHostPanelProps {
   readonly workspaceId: string
@@ -44,6 +56,17 @@ export interface StudioAssistantHostPanelProps {
   readonly reducedMotion?: boolean
   readonly onDisableAssistant: () => void
   readonly onToggleReducedMotion?: () => void
+  /**
+   * Optional Core SDK client + pinned refs for MS-68 Studio Pi integration.
+   * Strictly lazy-used ONLY while this panel is mounted (Assistant ON).
+   */
+  readonly client?: MedicalSpatialClient
+  readonly volumeRef?: ArtifactRef
+  readonly segmentationRef?: ArtifactRef | null
+  readonly viewSessionId?: string | null
+  readonly liveUiAdapter?: StudioLiveUiSessionAdapter | null
+  readonly onAuthorizationEpochChange?: (nextEpoch: string) => void
+  readonly onWorkflowUpdated?: () => void | Promise<void>
   /**
    * Optional runtime factory override for deterministic error/recovery testing.
    */
@@ -75,6 +98,13 @@ export function StudioAssistantHostPanel({
   reducedMotion,
   onDisableAssistant,
   onToggleReducedMotion,
+  client,
+  volumeRef,
+  segmentationRef,
+  viewSessionId,
+  liveUiAdapter,
+  onAuthorizationEpochChange,
+  onWorkflowUpdated,
   runtimeFactory = createStudioAssistantRuntimeHandle,
 }: StudioAssistantHostPanelProps) {
   const studioTheme = useOptionalTheme()
@@ -109,6 +139,23 @@ export function StudioAssistantHostPanel({
     readonly string[]
   >([])
   const [isMutating, setIsMutating] = React.useState(false)
+  const [piOrchestrator, setPiOrchestrator] =
+    React.useState<StudioPiAgentOrchestrator | null>(null)
+  const [piToolNames, setPiToolNames] = React.useState<readonly string[]>([])
+  const [piScopeCheck, setPiScopeCheck] =
+    React.useState<ScopeReverificationReport | null>(null)
+  const [piLastOutcome, setPiLastOutcome] =
+    React.useState<SpatialCommentTaskOutcome | null>(null)
+  const [piStatusNote, setPiStatusNote] = React.useState<string | null>(null)
+
+  const liveUiAdapterRef = React.useRef(liveUiAdapter ?? null)
+  liveUiAdapterRef.current = liveUiAdapter ?? null
+  const onAuthorizationEpochChangeRef = React.useRef(onAuthorizationEpochChange)
+  onAuthorizationEpochChangeRef.current = onAuthorizationEpochChange
+  const onWorkflowUpdatedRef = React.useRef(onWorkflowUpdated)
+  onWorkflowUpdatedRef.current = onWorkflowUpdated
+  const segmentationRefLive = React.useRef(segmentationRef ?? null)
+  segmentationRefLive.current = segmentationRef ?? null
 
   // Live study revision ref — prevents session teardown on draft edits/approvals (B5)
   const liveScopeRef = React.useRef({
@@ -125,6 +172,7 @@ export function StudioAssistantHostPanel({
   const mountedRef = React.useRef(true)
   const sessionGenRef = React.useRef(0)
   const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
+  const inFlightMutationRef = React.useRef(false)
 
   React.useEffect(() => {
     mountedRef.current = true
@@ -138,6 +186,14 @@ export function StudioAssistantHostPanel({
     const gen = sessionGenRef.current + 1
     sessionGenRef.current = gen
     let cancelled = false
+    inFlightMutationRef.current = false
+    // B3: Clear prior study's session immediately so a failing Study B init can NEVER expose Study A's live session!
+    setHandle(null)
+    setSession(null)
+    setEvents([])
+    setCompactions([])
+    setLastSubmittedInfo(null)
+    setStopLifecycle("none")
     setActionError(null)
 
     void runtimeFactory({
@@ -179,6 +235,140 @@ export function StudioAssistantHostPanel({
     }
   }, [workspaceId, projectId, volumeRefLabel, runtimeFactory])
 
+  // MS-68 (PI-01): Lazily bind StudioPiAgentOrchestrator + StudioLiveUiBridge ONLY when mounted with client
+  React.useEffect(() => {
+    // Clear prior study's Pi orchestrator immediately on study/project switch
+    setPiOrchestrator(null)
+    setPiToolNames([])
+    setPiScopeCheck(null)
+    setPiLastOutcome(null)
+    setPiStatusNote(null)
+    onAuthorizationEpochChangeRef.current?.("studio-pi-epoch-1")
+    if (!client || !volumeRef) {
+      return
+    }
+    let cancelled = false
+    void StudioPiAgentOrchestrator.create({
+      client,
+      workspaceId,
+      projectId,
+      studyName: liveScopeRef.current.studyName,
+      pinnedVolumeRef: volumeRef,
+      pinnedSegmentationRef: segmentationRefLive.current,
+      liveUiSessionId: viewSessionId ?? null,
+      allowLiveUiActions: Boolean(viewSessionId && liveUiAdapterRef.current),
+      liveUiAdapter: liveUiAdapterRef.current,
+      taskIntent: "edit",
+      allowExplicitMock: false,
+      onEpochChanged: (nextEpoch) => {
+        onAuthorizationEpochChangeRef.current?.(nextEpoch)
+      },
+    })
+      .then(async (orch) => {
+        if (cancelled || !mountedRef.current) return
+        const names = await orch.listAuthorizedToolNames()
+        const check = await orch.reverifyScope("reconnect")
+        if (cancelled || !mountedRef.current) return
+        setPiOrchestrator(orch)
+        setPiToolNames(names)
+        setPiScopeCheck(check)
+        if (typeof window !== "undefined") {
+          ;(
+            window as unknown as {
+              __MS_STUDIO_PI_BRIDGE__?: {
+                orchestrator: StudioPiAgentOrchestrator
+                executeCommentTask: (
+                  input: SpatialCommentTaskInput,
+                ) => Promise<SpatialCommentTaskOutcome>
+                restartFromSnapshot: () => Promise<StudioPiAgentOrchestrator>
+                refreshWorkflow: () => Promise<void>
+              }
+            }
+          ).__MS_STUDIO_PI_BRIDGE__ = {
+            orchestrator: orch,
+            executeCommentTask: async (input) => {
+              const activeOrch =
+                (
+                  window as unknown as {
+                    __MS_STUDIO_PI_BRIDGE__?: {
+                      orchestrator: StudioPiAgentOrchestrator
+                    }
+                  }
+                ).__MS_STUDIO_PI_BRIDGE__?.orchestrator ?? orch
+              const out = await activeOrch.executeSpatialCommentTask(input)
+              if (mountedRef.current) {
+                setPiLastOutcome(out)
+                setPiStatusNote(
+                  out.reviewId
+                    ? `已完成独立观察并提交候选审核 (${out.reviewId})，人工裁决待执行`
+                    : `已完成空间评论协作 (${out.status})`,
+                )
+              }
+              await onWorkflowUpdatedRef.current?.()
+              return out
+            },
+            restartFromSnapshot: async () => {
+              const bridge = (
+                window as unknown as {
+                  __MS_STUDIO_PI_BRIDGE__?: {
+                    orchestrator: StudioPiAgentOrchestrator
+                  }
+                }
+              ).__MS_STUDIO_PI_BRIDGE__
+              const prevOrch = bridge?.orchestrator ?? orch
+              const snap = prevOrch.storage.exportSnapshot()
+              const restarted = await StudioPiAgentOrchestrator.restartFromSnapshot({
+                snapshot: snap,
+                sessionId: prevOrch.sessionId,
+                client,
+                workspaceId,
+                projectId,
+                studyName: liveScopeRef.current.studyName,
+                pinnedVolumeRef: volumeRef,
+                pinnedSegmentationRef: segmentationRefLive.current,
+                liveUiSessionId: viewSessionId ?? null,
+                allowLiveUiActions: Boolean(
+                  viewSessionId && liveUiAdapterRef.current,
+                ),
+                liveUiAdapter: liveUiAdapterRef.current,
+                taskIntent: "edit",
+                onEpochChanged: (nextEpoch) => {
+                  onAuthorizationEpochChangeRef.current?.(nextEpoch)
+                },
+              })
+              if (bridge) bridge.orchestrator = restarted
+              if (mountedRef.current) {
+                setPiOrchestrator(restarted)
+                setPiStatusNote(
+                  `已从独立会话快照冷重启 Pi 会话 (${restarted.sessionId})，准备先查 Core 回执续接`,
+                )
+              }
+              return restarted
+            },
+            refreshWorkflow: async () => {
+              await onWorkflowUpdatedRef.current?.()
+            },
+          }
+        }
+      })
+      .catch((err) => {
+        if (cancelled || !mountedRef.current) return
+        const msg = err instanceof Error ? err.message : String(err)
+        setPiStatusNote(
+          sanitizeDiagnosticText(`Pi Bridge 初始化提示：${msg || "未就绪"}`),
+        )
+      })
+
+    return () => {
+      cancelled = true
+      if (typeof window !== "undefined") {
+        delete (
+          window as unknown as { __MS_STUDIO_PI_BRIDGE__?: unknown }
+        ).__MS_STUDIO_PI_BRIDGE__
+      }
+    }
+  }, [client, workspaceId, projectId, volumeRef?.id, volumeRef?.revision, viewSessionId])
+
   const isCurrentGeneration = (gen: number) =>
     mountedRef.current && sessionGenRef.current === gen
 
@@ -205,10 +395,35 @@ export function StudioAssistantHostPanel({
     [],
   )
 
+  const handleReverifyPiScope = React.useCallback(async () => {
+    if (!piOrchestrator || inFlightMutationRef.current) return
+    const gen = sessionGenRef.current
+    inFlightMutationRef.current = true
+    setIsMutating(true)
+    setActionError(null)
+    try {
+      const check = await piOrchestrator.reverifyScope("epoch_rotation")
+      const names = await piOrchestrator.listAuthorizedToolNames()
+      if (isCurrentGeneration(gen)) {
+        setPiScopeCheck(check)
+        setPiToolNames(names)
+        setPiStatusNote(
+          `范围复核完成：project=${check.projectId} · epoch=${check.authorizationEpoch} · liveUI=${check.liveUiAvailable ? "已绑定" : "离线(headless可用)"}`,
+        )
+      }
+    } catch (err) {
+      reportSanitizedError("重新验证 Pi 范围失败", err, gen)
+    } finally {
+      inFlightMutationRef.current = false
+      if (isCurrentGeneration(gen)) setIsMutating(false)
+    }
+  }, [piOrchestrator, reportSanitizedError])
+
   const handleSelectModel = React.useCallback(
     async (model: ModelCatalogEntry) => {
-      if (!handle || !session) return
+      if (!handle || !session || inFlightMutationRef.current) return
       const gen = sessionGenRef.current
+      inFlightMutationRef.current = true
       setIsMutating(true)
       setActionError(null)
       try {
@@ -217,6 +432,19 @@ export function StudioAssistantHostPanel({
           modelId: model.modelId,
           requestedThinkingLevel: session.modelSelection.requestedThinkingLevel,
         })
+        if (piOrchestrator) {
+          const piRes = await piOrchestrator.selectModel({
+            providerId: model.providerId,
+            modelId: model.modelId,
+            requestedThinkingLevel:
+              session.modelSelection.requestedThinkingLevel,
+          })
+          const names = await piOrchestrator.listAuthorizedToolNames()
+          if (isCurrentGeneration(gen)) {
+            setPiScopeCheck(piRes.verification)
+            setPiToolNames(names)
+          }
+        }
         const next = await refreshHandleState(handle, gen)
         if (next && isCurrentGeneration(gen)) {
           setLastSubmittedInfo(
@@ -226,16 +454,18 @@ export function StudioAssistantHostPanel({
       } catch (err) {
         reportSanitizedError("切换模型失败", err, gen)
       } finally {
+        inFlightMutationRef.current = false
         if (isCurrentGeneration(gen)) setIsMutating(false)
       }
     },
-    [handle, session, refreshHandleState, reportSanitizedError],
+    [handle, session, piOrchestrator, refreshHandleState, reportSanitizedError],
   )
 
   const handleSelectThinking = React.useCallback(
     async (level: ThinkingLevel) => {
-      if (!handle || !session) return
+      if (!handle || !session || inFlightMutationRef.current) return
       const gen = sessionGenRef.current
+      inFlightMutationRef.current = true
       setIsMutating(true)
       setActionError(null)
       try {
@@ -244,6 +474,18 @@ export function StudioAssistantHostPanel({
           modelId: session.modelSelection.modelId,
           requestedThinkingLevel: level,
         })
+        if (piOrchestrator) {
+          const piRes = await piOrchestrator.selectModel({
+            providerId: session.modelSelection.providerId,
+            modelId: session.modelSelection.modelId,
+            requestedThinkingLevel: level,
+          })
+          const names = await piOrchestrator.listAuthorizedToolNames()
+          if (isCurrentGeneration(gen)) {
+            setPiScopeCheck(piRes.verification)
+            setPiToolNames(names)
+          }
+        }
         const next = await refreshHandleState(handle, gen)
         if (next && isCurrentGeneration(gen)) {
           setLastSubmittedInfo(
@@ -253,10 +495,11 @@ export function StudioAssistantHostPanel({
       } catch (err) {
         reportSanitizedError("切换思考档位失败", err, gen)
       } finally {
+        inFlightMutationRef.current = false
         if (isCurrentGeneration(gen)) setIsMutating(false)
       }
     },
-    [handle, session, refreshHandleState, reportSanitizedError],
+    [handle, session, piOrchestrator, refreshHandleState, reportSanitizedError],
   )
 
   const activeModel =
@@ -301,7 +544,7 @@ export function StudioAssistantHostPanel({
     session?.modelSelection.supportsTools === true
 
   const handleRequestToolApprovalDemo = React.useCallback(async () => {
-    if (!handle || !session) return
+    if (!handle || !session || inFlightMutationRef.current) return
     const gen = sessionGenRef.current
     if (!canTriggerToolApproval) {
       setActionError(
@@ -312,6 +555,7 @@ export function StudioAssistantHostPanel({
       )
       return
     }
+    inFlightMutationRef.current = true
     setIsMutating(true)
     setActionError(null)
     try {
@@ -356,6 +600,7 @@ export function StudioAssistantHostPanel({
       reportSanitizedError("发起工具许可请求失败", err, gen)
       await refreshHandleState(handle, gen).catch(() => {})
     } finally {
+      inFlightMutationRef.current = false
       if (isCurrentGeneration(gen)) setIsMutating(false)
     }
   }, [
@@ -370,8 +615,9 @@ export function StudioAssistantHostPanel({
   ])
 
   const handleCompactContext = React.useCallback(async () => {
-    if (!handle) return
+    if (!handle || inFlightMutationRef.current) return
     const gen = sessionGenRef.current
+    inFlightMutationRef.current = true
     setIsMutating(true)
     setActionError(null)
     try {
@@ -379,13 +625,22 @@ export function StudioAssistantHostPanel({
         trigger: "manual",
         keepRecentMessages: 1,
       })
+      if (piOrchestrator) {
+        const piCompact = await piOrchestrator.compactAndReverify(1)
+        const names = await piOrchestrator.listAuthorizedToolNames()
+        if (isCurrentGeneration(gen)) {
+          setPiScopeCheck(piCompact.verification)
+          setPiToolNames(names)
+        }
+      }
       await refreshHandleState(handle, gen)
     } catch (err) {
       reportSanitizedError("上下文压缩失败", err, gen)
     } finally {
+      inFlightMutationRef.current = false
       if (isCurrentGeneration(gen)) setIsMutating(false)
     }
-  }, [handle, refreshHandleState, reportSanitizedError])
+  }, [handle, piOrchestrator, refreshHandleState, reportSanitizedError])
 
   const resolveApprovalDecision = React.useCallback(
     async (approvalId: string, decision: "allow" | "deny") => {
@@ -425,12 +680,20 @@ export function StudioAssistantHostPanel({
   )
 
   const handleStop = React.useCallback(async () => {
-    if (!handle) return
+    if (!handle || inFlightMutationRef.current) return
     const gen = sessionGenRef.current
+    inFlightMutationRef.current = true
     setStopLifecycle("stopping")
     setActionError(null)
     try {
       await handle.runtime.stop(handle.sessionId, "studio_operator_stopped")
+      if (piOrchestrator) {
+        await piOrchestrator.stop("studio_operator_stopped").catch(() => {})
+        const check = await piOrchestrator.reverifyScope("reconnect").catch(() => null)
+        if (check && isCurrentGeneration(gen)) {
+          setPiScopeCheck(check)
+        }
+      }
       await refreshHandleState(handle, gen)
       if (isCurrentGeneration(gen)) {
         setStopLifecycle("stopped")
@@ -440,8 +703,10 @@ export function StudioAssistantHostPanel({
         setStopLifecycle("none")
       }
       reportSanitizedError("停止助手运行失败", err, gen)
+    } finally {
+      inFlightMutationRef.current = false
     }
-  }, [handle, refreshHandleState, reportSanitizedError])
+  }, [handle, piOrchestrator, refreshHandleState, reportSanitizedError])
 
   const handleResync = React.useCallback(async () => {
     if (!handle) return
@@ -670,7 +935,7 @@ export function StudioAssistantHostPanel({
           />
         ))}
 
-        {/* Studio-owned spatial boundary summary (kept strictly inside Studio!) */}
+        {/* Studio-owned spatial boundary & MS-68 Pi UI Bridge summary (kept strictly inside Studio!) */}
         <div
           data-testid="studio-local-imaging-boundary-note"
           className="rounded-lg border border-border/80 bg-muted/40 px-2 py-1.5 font-mono text-[10px] text-muted-foreground"
@@ -678,6 +943,67 @@ export function StudioAssistantHostPanel({
           Studio 本地影像上下文：层 z={activeSliceIndex + 1} · {volumeRefLabel}
           {segmentationRefLabel ? ` · ${segmentationRefLabel}` : ""}
           {approvedHeadLabel ? ` · 认可=${approvedHeadLabel}` : " · 认可=无"}
+        </div>
+
+        <div
+          data-testid="studio-pi-bridge-status"
+          data-pi-ready={piOrchestrator ? "true" : "false"}
+          data-review-approve-excluded={
+            STUDIO_PI_STRICTLY_EXCLUDED_TOOLS.includes("review.approve")
+              ? "true"
+              : "false"
+          }
+          data-storage-isolation={
+            piOrchestrator?.storage.storageIsolation ?? "separate_from_core_sqlite"
+          }
+          className="flex flex-col gap-1 rounded-lg border border-border/80 bg-background/70 px-2 py-1.5 text-[10px]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-foreground">
+              Pi UI Bridge · 独立会话存储
+            </span>
+            {piOrchestrator ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isMutating}
+                onClick={() => void handleReverifyPiScope()}
+                data-testid="studio-pi-reverify-scope-btn"
+              >
+                复验范围
+              </Button>
+            ) : null}
+          </div>
+          <div className="font-mono text-muted-foreground">
+            已授权工具：{piToolNames.length > 0 ? piToolNames.length : 0} ·
+            已排除：review.approve / review.reject / shell / fs / net
+          </div>
+          <div className="font-mono text-muted-foreground">
+            Live UI：{piScopeCheck?.liveUiAvailable ? "已绑定当前会话" : "未绑定（headless 可用）"}
+            {piScopeCheck ? ` · Epoch=${piScopeCheck.authorizationEpoch}` : ""}
+          </div>
+          {piStatusNote ? (
+            <div
+              data-testid="studio-pi-status-note"
+              className="text-foreground"
+            >
+              {piStatusNote}
+            </div>
+          ) : null}
+          {piLastOutcome ? (
+            <div
+              data-testid="studio-pi-last-outcome"
+              data-delivery-id={piLastOutcome.deliveryId}
+              data-review-id={piLastOutcome.reviewId ?? ""}
+              data-duplicate-core-writes={String(piLastOutcome.duplicateCoreWrites)}
+              className="font-mono text-muted-foreground"
+            >
+              最近协作：run={piLastOutcome.runId} · 观察层=
+              {piLastOutcome.observedSlices.join(",")}
+              {piLastOutcome.reviewId ? ` · 待审=${piLastOutcome.reviewId}` : ""}
+            </div>
+          ) : null}
         </div>
 
         <AssistantEventTimeline

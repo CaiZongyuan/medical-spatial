@@ -298,6 +298,7 @@ export function StudyWorkspaceView({
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(false)
   const [assistantEnabled, setAssistantEnabled] = React.useState<boolean>(false)
+  const piAuthorizationEpochRef = React.useRef<string>("studio-pi-epoch-1")
   const [busyApprovalIds, setBusyApprovalIds] = React.useState<readonly string[]>([])
   const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
   const presenceStoreRef = React.useRef<AgentPresenceStore | null>(null)
@@ -3670,7 +3671,7 @@ export function StudyWorkspaceView({
         className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
         data-testid="study-inspector"
       >
-        {/* MS-67 (SDK-01.b) Optional Shared Assistant Host Panel — strictly lazy-mounted ONLY when user enables assistant */}
+        {/* MS-67 (SDK-01.b) & MS-68 (PI-01) Optional Shared Assistant Host Panel — strictly lazy-mounted ONLY when user enables assistant */}
         {assistantEnabled ? (
           <StudioAssistantHostPanel
             workspaceId={workspaceId}
@@ -3687,6 +3688,74 @@ export function StudyWorkspaceView({
             }
             activeSliceIndex={crosshairVoxel[2]}
             reducedMotion={presenceState.reducedMotion}
+            client={client}
+            volumeRef={study.volumeRef}
+            segmentationRef={effectiveSegRef}
+            viewSessionId={viewSessionId}
+            onAuthorizationEpochChange={(nextEpoch) => {
+              piAuthorizationEpochRef.current = nextEpoch
+            }}
+            liveUiAdapter={{
+              getBinding: () => ({
+                connected: collabState.sessionConnected,
+                sessionId: viewSessionId,
+                workspaceId,
+                projectId: study.projectId,
+                authorizationEpoch: piAuthorizationEpochRef.current,
+                activeViewportId: "axial",
+                isUserDrawing: activeTool === "brush" || activeTool === "erase",
+              }),
+              getViewState: () => ({
+                sessionId: viewSessionId,
+                workspaceId,
+                projectId: study.projectId,
+                activeViewportId: "axial",
+                plane: "axial",
+                sliceIndex: crosshairVoxel[2],
+                windowWidth,
+                windowLevel,
+                crosshairVoxel,
+                viewportRevision: collabState.userView.viewportRevision,
+                followModeActive: collabState.mode === "following",
+              }),
+              captureViewerSnapshot: () => ({
+                sessionId: viewSessionId,
+                workspaceId,
+                projectId: study.projectId,
+                viewportId: "axial",
+                viewportRevision: collabState.userView.viewportRevision,
+                plane: "axial",
+                sliceIndex: crosshairVoxel[2],
+                windowWidth,
+                windowLevel,
+                pixelWidth: study.dimensionsXYZ[0],
+                pixelHeight: study.dimensionsXYZ[1],
+                imageDigestSha256: study.sourceSeriesDigestSha256 ?? "0".repeat(64),
+                excludesOverlays: true,
+              }),
+              focusAnchor: (req) => {
+                handleFocusObservedThumbnail({
+                  id: req.anchorId,
+                  observationId: req.anchorId,
+                  plane: req.plane,
+                  sliceIndex: req.sliceIndex,
+                  coveredSliceIndices: [req.sliceIndex],
+                  imageAssetId: null,
+                  label: req.label,
+                  worldAnchorLPS: req.worldLPS ?? null,
+                  isCurrent: true,
+                  capturedAt: new Date().toISOString(),
+                  sequence: 1,
+                })
+                return {
+                  focused: true,
+                  plane: req.plane,
+                  sliceIndex: req.sliceIndex,
+                  preservedUserReturnView: true,
+                }
+              },
+            }}
+            onWorkflowUpdated={handleRefreshCommentsAndReviews}
             onDisableAssistant={() => setAssistantEnabled(false)}
             onToggleReducedMotion={handleToggleReducedMotion}
           />
