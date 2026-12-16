@@ -16,6 +16,7 @@ import {
   CoreStoreError,
   type ObservationBundleFaultHooks,
   type ProjectExportFaultHooks,
+  type ProjectImportFaultHooks,
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
@@ -55,6 +56,7 @@ export interface EnsureWorkspaceServiceOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
+  getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -116,6 +118,7 @@ export interface StartMultiWorkspaceServiceOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
+  getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -310,6 +313,7 @@ export async function ensureWorkspaceService(
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
+    getProjectImportFaultHooks: options.getProjectImportFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
@@ -441,6 +445,7 @@ export async function startMultiWorkspaceService(
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
+    getProjectImportFaultHooks: options.getProjectImportFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,

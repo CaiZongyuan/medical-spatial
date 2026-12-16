@@ -3,6 +3,10 @@ import {
   type AuthPrincipal,
   type CommentGrantRecord,
   type ExecAuthorizationCard,
+  type ExecCancelInput,
+  ExecCancelInputSchema,
+  type ExecCancelOutput,
+  ExecCancelOutputSchema,
   type ExecDecideAuthorizationInput,
   ExecDecideAuthorizationInputSchema,
   type ExecDecideAuthorizationOutput,
@@ -11,6 +15,10 @@ import {
   type ExecExecutorStatus,
   ExecExecutorStatusSchema,
   type ExecExpectedOutputKind,
+  type ExecGetAvailabilityInput,
+  ExecGetAvailabilityInputSchema,
+  type ExecGetAvailabilityOutput,
+  ExecGetAvailabilityOutputSchema,
   type ExecInputScope,
   type ExecInputScopeInput,
   ExecInputScopeInputSchema,
@@ -46,8 +54,9 @@ import { CoreStoreError } from "./errors.js"
 import {
   type ExecExecutorAvailabilityResult,
   type ResearchExecutorAdapter,
-  resolveDefaultResearchExecutorAdapter,
 } from "./exec-adapter.js"
+import { buildExecDataStageBridge } from "./exec-data-bridge.js"
+import { resolveDefaultResearchExecutorAdapter } from "./exec-isolated-adapter.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import {
   assertRunAuthorizedForPrincipal,
@@ -136,6 +145,16 @@ function toExecExecutorStatus(
             "Isolated research Python executor is unavailable; only code draft inspection and export are permitted.",
           "Isolated research Python executor is unavailable.",
         ),
+    ...(probe.platform !== undefined ? { platform: probe.platform } : {}),
+    ...(probe.enforcedControls !== undefined
+      ? { enforcedControls: [...probe.enforcedControls] }
+      : {}),
+    ...(probe.unsupportedControls !== undefined
+      ? { unsupportedControls: [...probe.unsupportedControls] }
+      : {}),
+    ...(probe.environmentLock !== undefined
+      ? { environmentLock: probe.environmentLock }
+      : {}),
   })
 }
 
@@ -542,6 +561,33 @@ export function registerBuiltinExecOperations(
     (options?.now ? () => Date.parse(options.now!()) : () => Date.now())
   const nowIsoFn =
     options?.now ?? (() => new Date(nowMsFn()).toISOString())
+
+  interface ActiveExecEntry {
+    readonly executionId: string
+    readonly authorizationId: string
+    readonly workspaceId: string
+    readonly projectId: string
+    readonly runId: string
+    readonly requestedBy: string
+    readonly commentGrantId: string | null
+    readonly controller: AbortController
+  }
+
+  const activeExecutions = new Map<string, ActiveExecEntry>()
+
+  registry.addRunCancelListener((cancelledRunId) => {
+    for (const active of activeExecutions.values()) {
+      if (active.runId === cancelledRunId) {
+        active.controller.abort()
+      }
+    }
+  })
+
+  registry.addCloseHook(() => {
+    for (const active of activeExecutions.values()) {
+      active.controller.abort()
+    }
+  })
 
   // =========================================================================
   // 1. exec.requestAuthorization
@@ -1615,6 +1661,36 @@ export function registerBuiltinExecOperations(
       }
 
       // 8. Execute through pluggable ResearchExecutorAdapter (mock in MS-64, isolated Python in MS-65)
+      const execController = new AbortController()
+      const onParentAbort = () => execController.abort()
+      if (ctx.signal.aborted) {
+        execController.abort()
+      } else {
+        ctx.signal.addEventListener("abort", onParentAbort, { once: true })
+      }
+
+      activeExecutions.set(card.authorizationId, {
+        executionId,
+        authorizationId: card.authorizationId,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        runId: card.runId,
+        requestedBy: card.requestedBy,
+        commentGrantId: card.commentGrantId,
+        controller: execController,
+      })
+
+      const dataBridge = buildExecDataStageBridge({
+        registry,
+        store: ctx.store,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        executionId,
+        card,
+        effectivePrincipal: grantCtx.effectivePrincipal,
+        nowMs: nowMsFn,
+      })
+
       let adapterResult: Awaited<ReturnType<ResearchExecutorAdapter["execute"]>>
       try {
         adapterResult = await adapter.execute(
@@ -1634,7 +1710,10 @@ export function registerBuiltinExecOperations(
             resourceBudget: card.resourceBudget,
             expectedOutputs: card.expectedOutputs,
           },
-          { signal: ctx.signal },
+          {
+            signal: execController.signal,
+            dataBridge,
+          },
         )
       } catch (err) {
         const sanitizedMsg = sanitizePublicMessage(
@@ -1660,6 +1739,7 @@ export function registerBuiltinExecOperations(
             outputDigestSha256: null,
             outputByteLength: 0,
             summary: {
+              outcome: "failed",
               crashed: true,
               bindingDigestSha256: card.bindingDigestSha256,
             },
@@ -1683,9 +1763,19 @@ export function registerBuiltinExecOperations(
             executionId,
           },
         })
+      } finally {
+        activeExecutions.delete(card.authorizationId)
+        ctx.signal.removeEventListener("abort", onParentAbort)
       }
 
       // 9. Persist execution receipt & Research Run audit step (NEVER mutating approvedHead!)
+      const receiptSummary: Record<string, unknown> = {
+        ...adapterResult.summary,
+        ...(adapterResult.outcome !== undefined &&
+        adapterResult.summary.outcome === undefined
+          ? { outcome: adapterResult.outcome }
+          : {}),
+      }
       const persisted = ctx.store.recordExecExecutionReceipt({
         executionId,
         authorizationId: card.authorizationId,
@@ -1699,7 +1789,7 @@ export function registerBuiltinExecOperations(
         durationMs: adapterResult.durationMs,
         outputDigestSha256: adapterResult.outputDigestSha256,
         outputByteLength: adapterResult.outputByteLength,
-        summary: adapterResult.summary,
+        summary: receiptSummary,
         outputArtifacts: adapterResult.outputArtifacts ?? [],
         errorCode: adapterResult.errorCode ?? null,
         errorMessage: adapterResult.errorMessage
@@ -1722,6 +1812,176 @@ export function registerBuiltinExecOperations(
         receipt: persisted.receipt,
         runEventSeq: persisted.runEventSeq,
         approvedHeadMutated: false,
+      })
+    },
+  })
+
+  // =========================================================================
+  // 6. exec.getAvailability (Live Isolated Executor Capability Probe)
+  // =========================================================================
+  registry.register<ExecGetAvailabilityInput, ExecGetAvailabilityOutput>({
+    id: "exec.getAvailability",
+    version: "1.0.0",
+    description:
+      "Probe live isolated Python research executor availability, platform isolation controls, and locked uv environment digest.",
+    inputSchema: ExecGetAvailabilityInputSchema,
+    outputSchema: ExecGetAvailabilityOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+    idempotencyRequired: false,
+    projectScoped: false,
+    async execute(_input, ctx) {
+      const probe = await adapter.checkAvailability()
+      return ExecGetAvailabilityOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        executorStatus: toExecExecutorStatus(probe),
+      })
+    },
+  })
+
+  // =========================================================================
+  // 7. exec.cancel (Active Stop / Cancellation of Running Python Execution)
+  // =========================================================================
+  registry.register<ExecCancelInput, ExecCancelOutput>({
+    id: "exec.cancel",
+    version: "1.0.0",
+    description:
+      "Actively stop an in-flight isolated Python research execution, terminating its process tree and reclaiming all temporary outputs.",
+    inputSchema: ExecCancelInputSchema,
+    outputSchema: ExecCancelOutputSchema,
+    mode: "sync",
+    effect: "project-write",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_WRITE],
+    idempotencyRequired: false,
+    projectScoped: true,
+    assertAuthorized({ principal, workspaceId, projectId, rawInput, resolveStore }) {
+      if (!projectId) return
+      const store = resolveStore(workspaceId)
+      const raw =
+        rawInput && typeof rawInput === "object"
+          ? (rawInput as Record<string, unknown>)
+          : {}
+      if (
+        typeof raw.authorizationId === "string" &&
+        raw.authorizationId.trim().length > 0
+      ) {
+        const parsedId = SafeIdSchema.safeParse(raw.authorizationId.trim())
+        if (parsedId.success) {
+          const card = store.getExecAuthorization(parsedId.data, {
+            nowMs: nowMsFn(),
+          })
+          if (card) {
+            assertCardScopeAuthorizedForPrincipal({
+              card,
+              principal,
+              store,
+              projectId,
+              actionVerb: "cancel research execution for",
+            })
+            const isHumanOperator =
+              isHumanPrincipal(principal) && !principal.commentGrantId
+            const principalGrantId = principal.commentGrantId ?? null
+            const isRequester =
+              principal.actorId === card.requestedBy &&
+              principalGrantId === card.commentGrantId
+            if (!isHumanOperator && !isRequester) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Principal "${principal.actorId}" is not authorized to stop execution "${card.authorizationId}".`,
+                {
+                  details: {
+                    reason: "EXEC_ACTOR_MISMATCH",
+                    authorizationId: card.authorizationId,
+                  },
+                },
+              )
+            }
+          }
+        }
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "exec.cancel" requires projectId.',
+        )
+      }
+      const card = ctx.store.getExecAuthorization(input.authorizationId, {
+        nowMs: nowMsFn(),
+      })
+      if (!card) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Execution authorization "${input.authorizationId}" does not exist.`,
+          { details: { authorizationId: input.authorizationId } },
+        )
+      }
+      assertCardScopeAuthorizedForPrincipal({
+        card,
+        principal: ctx.principal,
+        store: ctx.store,
+        projectId: ctx.projectId,
+        actionVerb: "cancel research execution for",
+      })
+      const isHumanOperator =
+        isHumanPrincipal(ctx.principal) && !ctx.principal.commentGrantId
+      const principalGrantId = ctx.principal.commentGrantId ?? null
+      const isRequester =
+        ctx.principal.actorId === card.requestedBy &&
+        principalGrantId === card.commentGrantId
+      if (!isHumanOperator && !isRequester) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Principal "${ctx.principal.actorId}" is not authorized to stop execution "${card.authorizationId}".`,
+          {
+            details: {
+              reason: "EXEC_ACTOR_MISMATCH",
+              authorizationId: card.authorizationId,
+            },
+          },
+        )
+      }
+
+      const active = activeExecutions.get(card.authorizationId)
+      if (active) {
+        active.controller.abort()
+        return ExecCancelOutputSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId: ctx.projectId,
+          authorizationId: card.authorizationId,
+          executionId: active.executionId,
+          cancelled: true,
+          state: "cancelling",
+          reason: input.reason?.trim() || "Stopped by operator",
+        })
+      }
+
+      if (card.executionReceipt) {
+        return ExecCancelOutputSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: ctx.workspaceId,
+          projectId: ctx.projectId,
+          authorizationId: card.authorizationId,
+          executionId: card.executionReceipt.executionId,
+          cancelled: false,
+          state: "already_completed",
+          reason: input.reason?.trim() || null,
+        })
+      }
+
+      return ExecCancelOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        authorizationId: card.authorizationId,
+        executionId: null,
+        cancelled: false,
+        state: "not_running",
+        reason: input.reason?.trim() || null,
       })
     },
   })

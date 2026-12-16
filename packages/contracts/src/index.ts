@@ -594,22 +594,32 @@ import {
   ProjectExportBundleRecordSchema,
   ProjectExportInputSchema,
   ProjectExportOutputSchema,
+  ProjectImportInputSchema,
+  ProjectImportOutputSchema,
+  ProjectImportProvenanceRecordSchema,
   ProjectInspectExportInputSchema,
   ProjectInspectExportOutputSchema,
+  ProjectInspectImportProvenanceInputSchema,
+  ProjectInspectImportProvenanceOutputSchema,
   ProjectPackageManifestSchema,
 } from "./project-package.js"
 import {
   ExecAuthorizationCardSchema,
   ExecAuthorizationStatusSchema,
+  ExecCancelInputSchema,
+  ExecCancelOutputSchema,
   ExecDecideAuthorizationInputSchema,
   ExecDecideAuthorizationOutputSchema,
   ExecDecisionSchema,
   ExecEnvironmentLockSchema,
+  ExecExecutionOutcomeSchema,
   ExecExecutionReceiptSchema,
   ExecExecutorAvailabilitySchema,
   ExecExecutorStatusSchema,
   ExecExpectedOutputKindSchema,
   ExecExpectedOutputsSchema,
+  ExecGetAvailabilityInputSchema,
+  ExecGetAvailabilityOutputSchema,
   ExecInputScopeInputSchema,
   ExecInputScopeSchema,
   ExecInspectAuthorizationInputSchema,
@@ -678,6 +688,7 @@ export const ErrorCodeSchema = z.enum([
   "LIMIT_EXCEEDED",
   "MISSING_EXPORT_DEPENDENCY",
   "INSUFFICIENT_EXPORT_CAPACITY",
+  "DUPLICATE_IMPORT_SOURCE",
   "IDEMPOTENCY_CONFLICT",
   "SERVICE_PROTOCOL_INCOMPATIBLE",
   "SERVICE_UNREACHABLE",
@@ -1350,11 +1361,17 @@ export interface ContractJsonSchemas {
     ProjectInspectExportInput: Record<string, unknown>
     ProjectInspectExportOutput: Record<string, unknown>
     ProjectBundleVerifyReport: Record<string, unknown>
+    ProjectImportInput: Record<string, unknown>
+    ProjectImportOutput: Record<string, unknown>
+    ProjectImportProvenanceRecord: Record<string, unknown>
+    ProjectInspectImportProvenanceInput: Record<string, unknown>
+    ProjectInspectImportProvenanceOutput: Record<string, unknown>
     ExecAuthorizationStatus: Record<string, unknown>
     ExecDecision: Record<string, unknown>
     ExecWriteIntent: Record<string, unknown>
     ExecExpectedOutputKind: Record<string, unknown>
     ExecExecutorAvailability: Record<string, unknown>
+    ExecExecutionOutcome: Record<string, unknown>
     ExecEnvironmentLock: Record<string, unknown>
     ExecPinnedInputRevisionInput: Record<string, unknown>
     ExecPinnedInputRevision: Record<string, unknown>
@@ -1375,6 +1392,10 @@ export interface ContractJsonSchemas {
     ExecListAuthorizationsOutput: Record<string, unknown>
     ExecRunInput: Record<string, unknown>
     ExecRunOutput: Record<string, unknown>
+    ExecGetAvailabilityInput: Record<string, unknown>
+    ExecGetAvailabilityOutput: Record<string, unknown>
+    ExecCancelInput: Record<string, unknown>
+    ExecCancelOutput: Record<string, unknown>
     ObservationBundleBudget: Record<string, unknown>
     ObservationBundleItemInput: Record<string, unknown>
     ObservationBundleInput: Record<string, unknown>
@@ -3119,6 +3140,23 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ProjectBundleVerifyReport: z.toJSONSchema(
         ProjectBundleVerifyReportSchema,
       ) as Record<string, unknown>,
+      ProjectImportInput: z.toJSONSchema(ProjectImportInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectImportOutput: z.toJSONSchema(ProjectImportOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectImportProvenanceRecord: z.toJSONSchema(
+        ProjectImportProvenanceRecordSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectImportProvenanceInput: z.toJSONSchema(
+        ProjectInspectImportProvenanceInputSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectImportProvenanceOutput: z.toJSONSchema(
+        ProjectInspectImportProvenanceOutputSchema,
+      ) as Record<string, unknown>,
       ExecAuthorizationStatus: z.toJSONSchema(
         ExecAuthorizationStatusSchema,
       ) as Record<string, unknown>,
@@ -3135,6 +3173,9 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       ExecExecutorAvailability: z.toJSONSchema(
         ExecExecutorAvailabilitySchema,
+      ) as Record<string, unknown>,
+      ExecExecutionOutcome: z.toJSONSchema(
+        ExecExecutionOutcomeSchema,
       ) as Record<string, unknown>,
       ExecEnvironmentLock: z.toJSONSchema(ExecEnvironmentLockSchema) as Record<
         string,
@@ -3201,6 +3242,20 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         unknown
       >,
       ExecRunOutput: z.toJSONSchema(ExecRunOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecGetAvailabilityInput: z.toJSONSchema(
+        ExecGetAvailabilityInputSchema,
+      ) as Record<string, unknown>,
+      ExecGetAvailabilityOutput: z.toJSONSchema(
+        ExecGetAvailabilityOutputSchema,
+      ) as Record<string, unknown>,
+      ExecCancelInput: z.toJSONSchema(ExecCancelInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecCancelOutput: z.toJSONSchema(ExecCancelOutputSchema) as Record<
         string,
         unknown
       >,

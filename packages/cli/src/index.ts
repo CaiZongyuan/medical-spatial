@@ -94,6 +94,8 @@ import {
   SurfaceDistanceApproximationModeSchema,
   type Vec3,
   type ProjectBundleVerifyReport,
+  type ProjectImportDuplicateStrategy,
+  ProjectImportDuplicateStrategySchema,
   type StreamingSha256Hasher,
   sanitizePublicMessage,
   verifyProjectBundleStream,
@@ -120,6 +122,10 @@ Commands:
   project list                          List authorized projects in the workspace
   project use <projectId>               Select active project in caller-local CLI context file
   project inspect                       Inspect project metadata, entry scene, artifact catalog, and available operations
+  project export [projectId]            Export a self-contained portable .msproj.tar bundle
+  project import <bundlePath>           Offline-verify and import a .msproj.tar bundle into a fresh local project
+  project provenance [projectId]        Inspect durable import provenance lineage and local vs source approval status
+  project verify-bundle <bundlePath>    Verify a .msproj.tar bundle 100% offline (zero server required)
   study import                          Import a single-frame CT DICOM directory via study.import
   segmentation import                   Import a multi-frame DICOM BINARY SEG bound to a pinned CT volume
   segmentation inspect                  Inspect a pinned segmentation revision (segments, overlaps, approvedHead)
@@ -333,6 +339,7 @@ export function exitCodeForErrorCode(code: string): number {
     case "VERIFICATION_EVIDENCE_INCOMPLETE":
       return 4
     case "IDEMPOTENCY_CONFLICT":
+    case "DUPLICATE_IMPORT_SOURCE":
     case "REVISION_CONFLICT":
     case "STALE_OBSERVATION":
     case "VERIFICATION_EVIDENCE_STALE":
@@ -1250,6 +1257,10 @@ export async function runMedicalCli(
         "requested-by": { type: "string" },
         "code-sha256": { type: "string" },
         "lockfile-sha256": { type: "string" },
+        "project-name": { type: "string" },
+        "duplicate-strategy": { type: "string" },
+        "max-import-bytes": { type: "string" },
+        "max-import-entries": { type: "string" },
       },
     })
 
@@ -1679,9 +1690,161 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "import") {
+        const bundlePath = (positionals[2] ?? values.path)?.trim()
+        if (!bundlePath) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <bundlePath> for "medical project import <bundlePath>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        if (!existsSync(bundlePath)) {
+          throw new MedicalSpatialApiError({
+            code: "RESOURCE_NOT_FOUND",
+            message: "Project bundle file does not exist.",
+            httpStatus: 404,
+            retryable: false,
+          })
+        }
+
+        let duplicateStrategy: ProjectImportDuplicateStrategy | undefined
+        if (values["duplicate-strategy"]?.trim()) {
+          const parsedStrat = ProjectImportDuplicateStrategySchema.safeParse(
+            values["duplicate-strategy"].trim(),
+          )
+          if (!parsedStrat.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--duplicate-strategy" must be "prompt" or "create_new_copy".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          duplicateStrategy = parsedStrat.data
+        }
+
+        let maxImportBytes: number | undefined
+        if (values["max-import-bytes"]?.trim()) {
+          const n = Number(values["max-import-bytes"].trim())
+          if (!Number.isSafeInteger(n) || n <= 0) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--max-import-bytes" must be a positive integer.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          maxImportBytes = n
+        }
+
+        let maxImportEntries: number | undefined
+        if (values["max-import-entries"]?.trim()) {
+          const n = Number(values["max-import-entries"].trim())
+          if (!Number.isSafeInteger(n) || n <= 0) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--max-import-entries" must be a positive integer.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          maxImportEntries = n
+        }
+
+        const bundleBytes = new Uint8Array(readFileSync(bundlePath))
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-proj-import-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+        const projectNameOverride =
+          values["project-name"]?.trim() || values.name?.trim()
+        const imported = await client.importProject({
+          workspaceId: wsId,
+          bundleBytes,
+          ...(values["project-id"]?.trim()
+            ? { projectId: values["project-id"].trim() }
+            : {}),
+          ...(projectNameOverride ? { projectName: projectNameOverride } : {}),
+          ...(duplicateStrategy ? { duplicateStrategy } : {}),
+          ...(maxImportBytes !== undefined ? { maxImportBytes } : {}),
+          ...(maxImportEntries !== undefined ? { maxImportEntries } : {}),
+          idempotencyKey,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.import",
+                replayed: imported.replayed,
+                data: imported.data,
+                receipt: imported.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Imported project -> ${imported.data.projectId} ("${imported.data.projectName}")${imported.replayed ? " [replayed]" : ""}\n` +
+              `Source: ${imported.data.sourceWorkspaceId}/${imported.data.sourceProjectId} snapshot=${imported.data.sourceSnapshotId}\n` +
+              `Entry scene: ${imported.data.entrySceneRef ? `${imported.data.entrySceneRef.id}@${imported.data.entrySceneRef.revision}` : "(none)"}\n` +
+              `Counts: artifacts=${imported.data.counts.artifacts}, revisions=${imported.data.counts.revisions}, assets=${imported.data.counts.assets}, comments=${imported.data.counts.comments}, archivedRuns=${imported.data.counts.archivedResearchRuns}, sourceReviews=${imported.data.counts.sourceReviews}\n` +
+              `Scripts static only: ${imported.data.scriptStaticOnly} (scriptExecutions=${imported.data.scriptExecutions})\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "provenance") {
+        const targetProjectId = requireProjectId(
+          positionals[2]?.trim() || projectId,
+        )
+        const prov = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .inspectProvenance()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.inspectImportProvenance",
+                data: prov,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (!prov.imported || !prov.provenance) {
+          io.stdout(
+            `Project ${prov.projectId} is a locally created project (no import provenance).\n`,
+          )
+        } else {
+          const p = prov.provenance
+          io.stdout(
+            `Imported Project Provenance: ${p.projectId} ("${p.projectName}")\n` +
+              `Source: ${p.sourceWorkspaceId}/${p.sourceProjectId} snapshot=${p.sourceSnapshotId}\n` +
+              `Manifest digest: ${p.manifestDigestSha256}\n` +
+              `Provenance chain hops: ${p.sourceProvenanceChain.length}\n` +
+              `Source reference revisions: ${p.sourceReferenceRevisions.length}\n`,
+          )
+          for (const ref of p.sourceReferenceRevisions) {
+            io.stdout(
+              `  - ${ref.sourceArtifactId}@${ref.sourceRevision} -> ${ref.localArtifactId}@${ref.localRevision} [${ref.localApprovalStatus}] (${ref.statusBadge})\n`,
+            )
+          }
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", "inspect", "export", "inspect-export", or "verify-bundle".`,
+        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", "inspect", "export", "inspect-export", "import", "provenance", or "verify-bundle".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -9045,6 +9208,21 @@ export async function runMedicalCli(
         }
       }
 
+      if (sub === "availability") {
+        const avail = await projectClient.exec.getAvailability()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.getAvailability", data: avail }, null, 2)}\n`,
+          )
+        } else {
+          const st = avail.executorStatus
+          io.stdout(
+            `Research executor availability=${st.availability} sandbox=${st.sandboxKind} platform=${st.platform ?? "unknown"}\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "request") {
         const runId = (values["run-id"] ?? values.run ?? "").trim()
         if (!runId) {
@@ -9328,9 +9506,40 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "cancel") {
+        const authorizationId = (
+          positionals[2] ??
+          values["auth-id"] ??
+          ""
+        ).trim()
+        if (!authorizationId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing authorizationId (positional or "--auth-id") for "exec cancel".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const cancelled = await projectClient.exec.cancel({
+          authorizationId,
+          reason: values.reason?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.cancel", data: cancelled }, null, 2)}\n`,
+          )
+        } else {
+          io.stdout(
+            `Execution cancel ${cancelled.authorizationId}: state=${cancelled.state} cancelled=${cancelled.cancelled}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown exec subcommand "${sub ?? ""}". Expected "request", "decide", "inspect", "list", or "run".`,
+        message: `Unknown exec subcommand "${sub ?? ""}". Expected "availability", "request", "decide", "inspect", "list", "run", or "cancel".`,
         httpStatus: 400,
         retryable: false,
       })

@@ -42,6 +42,10 @@ import {
   ReviewSetPolicyInputSchema,
   type ReviewSetPolicyOutput,
   ReviewSetPolicyOutputSchema,
+  type ReviewSubmitAsIsInput,
+  ReviewSubmitAsIsInputSchema,
+  type ReviewSubmitAsIsOutput,
+  ReviewSubmitAsIsOutputSchema,
   type ReviewValidateCandidateInput,
   ReviewValidateCandidateInputSchema,
   type ReviewValidateCandidateOutput,
@@ -536,6 +540,463 @@ export function registerBuiltinReviewOperations(
 ): OperationRegistry {
   const nowFn = options?.now ?? (() => new Date().toISOString())
 
+  async function runAndPersistCandidateValidation(params: {
+    readonly store: WorkspaceStore
+    readonly workspaceId: string
+    readonly projectId: string
+    readonly candidate: ArtifactRef
+    readonly draftId?: string
+    readonly signal: AbortSignal
+  }) {
+    const { store, workspaceId, projectId, candidate, draftId, signal } = params
+    const loaded = loadPinnedSegmentationForProject(store, projectId, candidate)
+    const { segPayload } = loaded
+    const grid = segPayload.regularGrid
+    const [nx, ny, nz] = grid.dimensionsXYZ
+    const checks: ValidationCheckItem[] = []
+
+    // 1. spatial-grid check
+    let voxelVolumeMm3 = 0
+    let gridValid = true
+    let gridMessage = "RegularGrid and target volume spatial alignment verified."
+    const gridDetails: Record<string, unknown> = {
+      dimensionsXYZ: grid.dimensionsXYZ,
+      frameId: grid.spatial.frameId,
+      storageOrder: grid.storageOrder,
+    }
+    try {
+      validateRegularGrid(grid)
+      const det = computeAffineDeterminant(grid.voxelToWorld)
+      if (!Number.isFinite(det) || Math.abs(det) <= AFFINE_SINGULARITY_EPSILON) {
+        gridValid = false
+        gridMessage = "RegularGrid affine matrix is singular."
+        gridDetails.reason = "SINGULAR_AFFINE"
+      } else {
+        voxelVolumeMm3 = Math.abs(det)
+        gridDetails.voxelVolumeMm3 = Number(voxelVolumeMm3.toFixed(6))
+        const targetVolRev = store.getRevision(segPayload.targetVolume)
+        if (targetVolRev) {
+          if (targetVolRev.projectId !== projectId) {
+            gridValid = false
+            gridMessage = `Target volume ${segPayload.targetVolume.id}@${segPayload.targetVolume.revision} belongs to a different project.`
+            gridDetails.reason = "TARGET_VOLUME_PROJECT_MISMATCH"
+          } else {
+            const volGrid =
+              (
+                targetVolRev.payload as {
+                  regularGrid?: RegularGrid
+                  grid?: RegularGrid
+                }
+              ).regularGrid ??
+              (targetVolRev.payload as { grid?: RegularGrid }).grid
+            if (volGrid && !gridsMatchWithinTolerance(grid, volGrid)) {
+              gridValid = false
+              gridMessage =
+                "Segmentation RegularGrid does not match target volume RegularGrid."
+              gridDetails.reason = "TARGET_VOLUME_GRID_MISMATCH"
+            }
+          }
+        }
+      }
+    } catch (err) {
+      gridValid = false
+      gridMessage = sanitizePublicMessage(
+        err instanceof Error
+          ? err.message
+          : "RegularGrid failed spatial validation.",
+        "RegularGrid failed spatial validation.",
+      )
+      gridDetails.reason = "INVALID_REGULAR_GRID"
+    }
+    checks.push({
+      checkId: "chk-spatial-grid",
+      kind: "spatial-grid",
+      passed: gridValid,
+      message: gridMessage,
+      details: gridDetails,
+    })
+
+    // 2. asset-integrity check
+    const assetIssues: Array<Record<string, unknown>> = []
+    let verifiedAssetCount = 0
+    for (const seg of segPayload.segments) {
+      if (seg.checkpointIndex.empty) {
+        if (seg.voxelCount !== 0 || seg.bboxIjk !== null) {
+          assetIssues.push({
+            segmentId: seg.segmentId,
+            reason: "EMPTY_CHECKPOINT_WITH_NONZERO_METADATA",
+            voxelCount: seg.voxelCount,
+          })
+        }
+        continue
+      }
+      if (!seg.checkpointAssetId || !seg.checkpointAsset) {
+        assetIssues.push({
+          segmentId: seg.segmentId,
+          reason: "MISSING_CHECKPOINT_ASSET_REF",
+        })
+        continue
+      }
+      const diskInfo = store.getAssetDiskPath(seg.checkpointAssetId)
+      if (!diskInfo || !existsSync(diskInfo.diskPath)) {
+        assetIssues.push({
+          segmentId: seg.segmentId,
+          assetId: seg.checkpointAssetId,
+          reason: "MISSING_CAS_ASSET_FILE",
+        })
+        continue
+      }
+      try {
+        const hashed = hashFileStreamingSync(diskInfo.diskPath)
+        if (
+          hashed.sha256 !== seg.checkpointAsset.sha256 ||
+          hashed.byteLength !== seg.checkpointAsset.byteLength
+        ) {
+          assetIssues.push({
+            segmentId: seg.segmentId,
+            assetId: seg.checkpointAssetId,
+            reason: "CAS_CHECKSUM_MISMATCH",
+            expectedSha256: seg.checkpointAsset.sha256,
+            actualSha256: hashed.sha256,
+            expectedByteLength: seg.checkpointAsset.byteLength,
+            actualByteLength: hashed.byteLength,
+          })
+          continue
+        }
+        if (hashed.byteLength < seg.checkpointIndex.payloadByteLength) {
+          assetIssues.push({
+            segmentId: seg.segmentId,
+            assetId: seg.checkpointAssetId,
+            reason: "CAS_PAYLOAD_TRUNCATED",
+            expectedMinBytes: seg.checkpointIndex.payloadByteLength,
+            actualByteLength: hashed.byteLength,
+          })
+          continue
+        }
+        verifiedAssetCount += 1
+      } catch {
+        assetIssues.push({
+          segmentId: seg.segmentId,
+          assetId: seg.checkpointAssetId,
+          reason: "CAS_READ_FAILED",
+        })
+      }
+    }
+    const assetIntegrityPassed = assetIssues.length === 0
+    checks.push({
+      checkId: "chk-asset-integrity",
+      kind: "asset-integrity",
+      passed: assetIntegrityPassed,
+      message: assetIntegrityPassed
+        ? `All ${segPayload.segments.length} segment checkpoint assets verified (${verifiedAssetCount} non-empty CAS files hashed).`
+        : `Asset integrity check failed for ${assetIssues.length} segment(s).`,
+      details: {
+        segmentCount: segPayload.segments.length,
+        verifiedAssetCount,
+        ...(assetIssues.length > 0 ? { issues: assetIssues } : {}),
+      },
+    })
+
+    // 3. bounds check
+    const boundsIssues: Array<Record<string, unknown>> = []
+    for (const seg of segPayload.segments) {
+      if (seg.voxelCount === 0) {
+        if (seg.bboxIjk !== null) {
+          boundsIssues.push({
+            segmentId: seg.segmentId,
+            reason: "ZERO_VOXEL_WITH_BBOX",
+          })
+        }
+      } else {
+        if (seg.bboxIjk === null) {
+          boundsIssues.push({
+            segmentId: seg.segmentId,
+            reason: "NONZERO_VOXEL_MISSING_BBOX",
+            voxelCount: seg.voxelCount,
+          })
+        } else {
+          const [x0, x1, y0, y1, z0, z1] = seg.bboxIjk
+          if (
+            !(
+              0 <= x0 &&
+              x0 < x1 &&
+              x1 <= nx &&
+              0 <= y0 &&
+              y0 < y1 &&
+              y1 <= ny &&
+              0 <= z0 &&
+              z0 < z1 &&
+              z1 <= nz
+            )
+          ) {
+            boundsIssues.push({
+              segmentId: seg.segmentId,
+              reason: "BBOX_OUT_OF_GRID_BOUNDS",
+              bboxIjk: seg.bboxIjk,
+              dimensionsXYZ: grid.dimensionsXYZ,
+            })
+          } else {
+            const maxBoxVoxels = (x1 - x0) * (y1 - y0) * (z1 - z0)
+            if (seg.voxelCount > maxBoxVoxels) {
+              boundsIssues.push({
+                segmentId: seg.segmentId,
+                reason: "VOXEL_COUNT_EXCEEDS_BBOX",
+                voxelCount: seg.voxelCount,
+                maxBoxVoxels,
+              })
+            }
+          }
+        }
+      }
+      for (const z of seg.nonEmptySlices) {
+        if (z < 0 || z >= nz) {
+          boundsIssues.push({
+            segmentId: seg.segmentId,
+            reason: "SLICE_INDEX_OUT_OF_BOUNDS",
+            zIndex: z,
+            nz,
+          })
+          break
+        }
+      }
+      if (voxelVolumeMm3 > 0) {
+        const expectedMm3 = seg.voxelCount * voxelVolumeMm3
+        const tolMm3 = Math.max(1e-2, expectedMm3 * 1e-4)
+        if (Math.abs(seg.volumeMm3 - expectedMm3) > tolMm3) {
+          boundsIssues.push({
+            segmentId: seg.segmentId,
+            reason: "VOLUME_MM3_MISMATCH",
+            declaredVolumeMm3: seg.volumeMm3,
+            expectedVolumeMm3: Number(expectedMm3.toFixed(6)),
+          })
+        }
+      }
+    }
+    const boundsPassed = boundsIssues.length === 0
+    checks.push({
+      checkId: "chk-bounds",
+      kind: "bounds",
+      passed: boundsPassed,
+      message: boundsPassed
+        ? `All ${segPayload.segments.length} segment bounding boxes, slices, and voxel-to-volume ratios are within grid bounds.`
+        : `Bounds check failed with ${boundsIssues.length} issue(s).`,
+      details: {
+        segmentCount: segPayload.segments.length,
+        ...(boundsIssues.length > 0 ? { issues: boundsIssues } : {}),
+      },
+    })
+
+    // 4. overlap-consistency check
+    const segById = new Map(segPayload.segments.map((s) => [s.segmentId, s]))
+    const overlapIssues: Array<Record<string, unknown>> = []
+    for (const ov of segPayload.overlapSummary) {
+      const segA = segById.get(ov.segmentIds[0])
+      const segB = segById.get(ov.segmentIds[1])
+      if (!segA || !segB) {
+        overlapIssues.push({
+          segmentIds: ov.segmentIds,
+          reason: "UNKNOWN_OVERLAP_SEGMENT",
+        })
+        continue
+      }
+      const maxPossible = Math.min(segA.voxelCount, segB.voxelCount)
+      if (ov.overlapVoxelCount > maxPossible) {
+        overlapIssues.push({
+          segmentIds: ov.segmentIds,
+          reason: "OVERLAP_EXCEEDS_SEGMENT_VOXELS",
+          overlapVoxelCount: ov.overlapVoxelCount,
+          maxPossible,
+        })
+      }
+    }
+    const overlapPassed = overlapIssues.length === 0
+    checks.push({
+      checkId: "chk-overlap-consistency",
+      kind: "overlap-consistency",
+      passed: overlapPassed,
+      message: overlapPassed
+        ? `Overlap metadata consistent across ${segPayload.overlapSummary.length} recorded segment pair(s).`
+        : `Overlap consistency check failed with ${overlapIssues.length} issue(s).`,
+      details: {
+        overlapPairCount: segPayload.overlapSummary.length,
+        ...(overlapIssues.length > 0 ? { issues: overlapIssues } : {}),
+      },
+    })
+
+    // 5. mask-digest & independent recount check
+    const {
+      contentHash,
+      recomputedObjectDigests,
+      recomputedLogicalDigests,
+    } = computeSegmentationContentHash(segPayload)
+    const digestIssues: Array<Record<string, unknown>> = []
+    let independentWorkerRecountVerified = false
+
+    const allHaveFullSlices = segPayload.segments.every(
+      (s) => s.sliceDigestsSha256.length === nz,
+    )
+    for (const seg of segPayload.segments) {
+      const expectedLogical = recomputedLogicalDigests.get(seg.segmentId)
+      if (expectedLogical !== null && expectedLogical !== undefined) {
+        if (expectedLogical !== seg.logicalMaskSha256) {
+          digestIssues.push({
+            segmentId: seg.segmentId,
+            reason: "LOGICAL_DIGEST_METADATA_MISMATCH",
+            declared: seg.logicalMaskSha256,
+            recomputed: expectedLogical,
+          })
+        }
+        const expectedObj = recomputedObjectDigests.get(seg.segmentId)
+        if (expectedObj && expectedObj !== seg.objectDigestSha256) {
+          digestIssues.push({
+            segmentId: seg.segmentId,
+            reason: "OBJECT_DIGEST_METADATA_MISMATCH",
+            declared: seg.objectDigestSha256,
+            recomputed: expectedObj,
+          })
+        }
+      }
+    }
+    if (allHaveFullSlices && segPayload.contentDigestSha256 !== contentHash) {
+      digestIssues.push({
+        reason: "COLLECTION_CONTENT_DIGEST_MISMATCH",
+        declared: segPayload.contentDigestSha256,
+        recomputed: contentHash,
+      })
+    }
+
+    if (
+      options?.historyWorkerAdapter &&
+      gridValid &&
+      assetIntegrityPassed &&
+      digestIssues.length === 0
+    ) {
+      const workerSegs = segPayload.segments.map((seg) =>
+        buildReviewWorkerSegmentInput(store, seg),
+      )
+      const workerRes = await options.historyWorkerAdapter.executeHistoryDiff(
+        {
+          regularGrid: grid,
+          fromSegments: workerSegs,
+          toSegments: workerSegs,
+          emitPatches: false,
+          verifyMasks: true,
+          allowedInputRoot: store.paths.assetsRootDir,
+        },
+        { signal },
+      )
+      if (!workerRes.ok) {
+        digestIssues.push({
+          reason: "WORKER_RECOUNT_FAILED",
+          code: workerRes.error.code,
+          message: sanitizePublicMessage(
+            workerRes.error.message,
+            "Worker mask recount verification failed.",
+          ),
+        })
+      } else {
+        independentWorkerRecountVerified = true
+        const recountedById = new Map(
+          workerRes.result.segments.map((entry) => [entry.segmentId, entry]),
+        )
+        for (const seg of segPayload.segments) {
+          const recounted = recountedById.get(seg.segmentId)
+          if (!recounted) {
+            digestIssues.push({
+              segmentId: seg.segmentId,
+              reason: "RECOUNT_SEGMENT_MISSING",
+            })
+            continue
+          }
+          if (recounted.voxelCountAfter !== seg.voxelCount) {
+            digestIssues.push({
+              segmentId: seg.segmentId,
+              reason: "RECOUNT_VOXEL_MISMATCH",
+              declaredVoxelCount: seg.voxelCount,
+              recountedVoxelCount: recounted.voxelCountAfter,
+            })
+          }
+          if (recounted.afterDigestSha256 !== seg.logicalMaskSha256) {
+            digestIssues.push({
+              segmentId: seg.segmentId,
+              reason: "RECOUNT_LOGICAL_DIGEST_MISMATCH",
+              declaredDigest: seg.logicalMaskSha256,
+              recountedDigest: recounted.afterDigestSha256,
+            })
+          }
+          if (
+            recounted.afterObjectDigestSha256 !== seg.objectDigestSha256 &&
+            recounted.afterDigestSha256 !== seg.objectDigestSha256
+          ) {
+            digestIssues.push({
+              segmentId: seg.segmentId,
+              reason: "RECOUNT_OBJECT_DIGEST_MISMATCH",
+              declaredObjectDigest: seg.objectDigestSha256,
+              recountedObjectDigest: recounted.afterObjectDigestSha256,
+            })
+          }
+        }
+      }
+    }
+
+    const maskDigestPassed = digestIssues.length === 0
+    checks.push({
+      checkId: "chk-mask-digest",
+      kind: "mask-digest",
+      passed: maskDigestPassed,
+      message: maskDigestPassed
+        ? independentWorkerRecountVerified
+          ? `Whole-collection contentHash and independent worker voxel/digest recount verified across all ${segPayload.segments.length} segments.`
+          : `Whole-collection contentHash and per-object digest metadata verified across all ${segPayload.segments.length} segments.`
+        : `Mask digest / independent recount verification failed with ${digestIssues.length} issue(s).`,
+      details: {
+        contentHash,
+        segmentCount: segPayload.segments.length,
+        independentWorkerRecountVerified,
+        ...(digestIssues.length > 0 ? { issues: digestIssues } : {}),
+      },
+    })
+
+    // 6. pending-jobs check
+    const activeJobIds = draftId
+      ? store.listActiveJobIdsForDraft(projectId, draftId)
+      : store.listActiveJobIdsForArtifact(projectId, candidate.id)
+    const pendingJobsPassed = activeJobIds.length === 0
+    checks.push({
+      checkId: "chk-pending-jobs",
+      kind: "pending-jobs",
+      passed: pendingJobsPassed,
+      message: pendingJobsPassed
+        ? "Zero active or unconfirmed jobs pending for candidate."
+        : `Found ${activeJobIds.length} active unconfirmed job(s) that must finish before review freeze.`,
+      details: {
+        activeJobCount: activeJobIds.length,
+        ...(activeJobIds.length > 0 ? { activeJobIds } : {}),
+      },
+    })
+
+    const passed = checks.every((c) => c.passed)
+    const validationId = `val-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const verifiedAt = nowFn()
+
+    const report = store.saveValidationReport(
+      ValidationReportSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        validationId,
+        workspaceId,
+        projectId,
+        candidate,
+        contentHash,
+        passed,
+        checks,
+        verifiedAt,
+        engineVersion: CORE_ENGINE_VERSION,
+      }),
+    )
+
+    return { report, segPayload, contentHash, voxelVolumeMm3 }
+  }
+
   // --- 1. review.validateCandidate ---
   registry.register<
     ReviewValidateCandidateInput,
@@ -601,453 +1062,14 @@ export function registerBuiltinReviewOperations(
       }
 
       const projectId = ctx.projectId
-      const loaded = loadPinnedSegmentationForProject(
-        ctx.store,
+      const { report } = await runAndPersistCandidateValidation({
+        store: ctx.store,
+        workspaceId: ctx.workspaceId,
         projectId,
-        input.candidate,
-      )
-      const { segPayload } = loaded
-      const grid = segPayload.regularGrid
-      const [nx, ny, nz] = grid.dimensionsXYZ
-      const checks: ValidationCheckItem[] = []
-
-      // 1. spatial-grid check
-      let voxelVolumeMm3 = 0
-      let gridValid = true
-      let gridMessage = "RegularGrid and target volume spatial alignment verified."
-      const gridDetails: Record<string, unknown> = {
-        dimensionsXYZ: grid.dimensionsXYZ,
-        frameId: grid.spatial.frameId,
-        storageOrder: grid.storageOrder,
-      }
-      try {
-        validateRegularGrid(grid)
-        const det = computeAffineDeterminant(grid.voxelToWorld)
-        if (!Number.isFinite(det) || Math.abs(det) <= AFFINE_SINGULARITY_EPSILON) {
-          gridValid = false
-          gridMessage = "RegularGrid affine matrix is singular."
-          gridDetails.reason = "SINGULAR_AFFINE"
-        } else {
-          voxelVolumeMm3 = Math.abs(det)
-          gridDetails.voxelVolumeMm3 = Number(voxelVolumeMm3.toFixed(6))
-          const targetVolRev = ctx.store.getRevision(segPayload.targetVolume)
-          if (targetVolRev) {
-            if (targetVolRev.projectId !== projectId) {
-              gridValid = false
-              gridMessage = `Target volume ${segPayload.targetVolume.id}@${segPayload.targetVolume.revision} belongs to a different project.`
-              gridDetails.reason = "TARGET_VOLUME_PROJECT_MISMATCH"
-            } else {
-              const volGrid = (
-                targetVolRev.payload as {
-                  regularGrid?: RegularGrid
-                  grid?: RegularGrid
-                }
-              ).regularGrid ??
-                (targetVolRev.payload as { grid?: RegularGrid }).grid
-              if (volGrid && !gridsMatchWithinTolerance(grid, volGrid)) {
-                gridValid = false
-                gridMessage =
-                  "Segmentation RegularGrid does not match target volume RegularGrid."
-                gridDetails.reason = "TARGET_VOLUME_GRID_MISMATCH"
-              }
-            }
-          }
-        }
-      } catch (err) {
-        gridValid = false
-        gridMessage = sanitizePublicMessage(
-          err instanceof Error
-            ? err.message
-            : "RegularGrid failed spatial validation.",
-          "RegularGrid failed spatial validation.",
-        )
-        gridDetails.reason = "INVALID_REGULAR_GRID"
-      }
-      checks.push({
-        checkId: "chk-spatial-grid",
-        kind: "spatial-grid",
-        passed: gridValid,
-        message: gridMessage,
-        details: gridDetails,
+        candidate: input.candidate,
+        draftId: input.draftId,
+        signal: ctx.signal,
       })
-
-      // 2. asset-integrity check (verifying every segment's CAS checkpoint file on disk)
-      const assetIssues: Array<Record<string, unknown>> = []
-      let verifiedAssetCount = 0
-      for (const seg of segPayload.segments) {
-        if (seg.checkpointIndex.empty) {
-          if (seg.voxelCount !== 0 || seg.bboxIjk !== null) {
-            assetIssues.push({
-              segmentId: seg.segmentId,
-              reason: "EMPTY_CHECKPOINT_WITH_NONZERO_METADATA",
-              voxelCount: seg.voxelCount,
-            })
-          }
-          continue
-        }
-        if (!seg.checkpointAssetId || !seg.checkpointAsset) {
-          assetIssues.push({
-            segmentId: seg.segmentId,
-            reason: "MISSING_CHECKPOINT_ASSET_REF",
-          })
-          continue
-        }
-        const diskInfo = ctx.store.getAssetDiskPath(seg.checkpointAssetId)
-        if (!diskInfo || !existsSync(diskInfo.diskPath)) {
-          assetIssues.push({
-            segmentId: seg.segmentId,
-            assetId: seg.checkpointAssetId,
-            reason: "MISSING_CAS_ASSET_FILE",
-          })
-          continue
-        }
-        try {
-          const hashed = hashFileStreamingSync(diskInfo.diskPath)
-          if (
-            hashed.sha256 !== seg.checkpointAsset.sha256 ||
-            hashed.byteLength !== seg.checkpointAsset.byteLength
-          ) {
-            assetIssues.push({
-              segmentId: seg.segmentId,
-              assetId: seg.checkpointAssetId,
-              reason: "CAS_CHECKSUM_MISMATCH",
-              expectedSha256: seg.checkpointAsset.sha256,
-              actualSha256: hashed.sha256,
-              expectedByteLength: seg.checkpointAsset.byteLength,
-              actualByteLength: hashed.byteLength,
-            })
-            continue
-          }
-          if (hashed.byteLength < seg.checkpointIndex.payloadByteLength) {
-            assetIssues.push({
-              segmentId: seg.segmentId,
-              assetId: seg.checkpointAssetId,
-              reason: "CAS_PAYLOAD_TRUNCATED",
-              expectedMinBytes: seg.checkpointIndex.payloadByteLength,
-              actualByteLength: hashed.byteLength,
-            })
-            continue
-          }
-          verifiedAssetCount += 1
-        } catch {
-          assetIssues.push({
-            segmentId: seg.segmentId,
-            assetId: seg.checkpointAssetId,
-            reason: "CAS_READ_FAILED",
-          })
-        }
-      }
-      const assetIntegrityPassed = assetIssues.length === 0
-      checks.push({
-        checkId: "chk-asset-integrity",
-        kind: "asset-integrity",
-        passed: assetIntegrityPassed,
-        message: assetIntegrityPassed
-          ? `All ${segPayload.segments.length} segment checkpoint assets verified (${verifiedAssetCount} non-empty CAS files hashed).`
-          : `Asset integrity check failed for ${assetIssues.length} segment(s).`,
-        details: {
-          segmentCount: segPayload.segments.length,
-          verifiedAssetCount,
-          ...(assetIssues.length > 0 ? { issues: assetIssues } : {}),
-        },
-      })
-
-      // 3. bounds check
-      const boundsIssues: Array<Record<string, unknown>> = []
-      for (const seg of segPayload.segments) {
-        if (seg.voxelCount === 0) {
-          if (seg.bboxIjk !== null) {
-            boundsIssues.push({
-              segmentId: seg.segmentId,
-              reason: "ZERO_VOXEL_WITH_BBOX",
-            })
-          }
-        } else {
-          if (seg.bboxIjk === null) {
-            boundsIssues.push({
-              segmentId: seg.segmentId,
-              reason: "NONZERO_VOXEL_MISSING_BBOX",
-              voxelCount: seg.voxelCount,
-            })
-          } else {
-            const [x0, x1, y0, y1, z0, z1] = seg.bboxIjk
-            if (
-              !(
-                0 <= x0 &&
-                x0 < x1 &&
-                x1 <= nx &&
-                0 <= y0 &&
-                y0 < y1 &&
-                y1 <= ny &&
-                0 <= z0 &&
-                z0 < z1 &&
-                z1 <= nz
-              )
-            ) {
-              boundsIssues.push({
-                segmentId: seg.segmentId,
-                reason: "BBOX_OUT_OF_GRID_BOUNDS",
-                bboxIjk: seg.bboxIjk,
-                dimensionsXYZ: grid.dimensionsXYZ,
-              })
-            } else {
-              const maxBoxVoxels = (x1 - x0) * (y1 - y0) * (z1 - z0)
-              if (seg.voxelCount > maxBoxVoxels) {
-                boundsIssues.push({
-                  segmentId: seg.segmentId,
-                  reason: "VOXEL_COUNT_EXCEEDS_BBOX",
-                  voxelCount: seg.voxelCount,
-                  maxBoxVoxels,
-                })
-              }
-            }
-          }
-        }
-        for (const z of seg.nonEmptySlices) {
-          if (z < 0 || z >= nz) {
-            boundsIssues.push({
-              segmentId: seg.segmentId,
-              reason: "SLICE_INDEX_OUT_OF_BOUNDS",
-              zIndex: z,
-              nz,
-            })
-            break
-          }
-        }
-        if (voxelVolumeMm3 > 0) {
-          const expectedMm3 = seg.voxelCount * voxelVolumeMm3
-          const tolMm3 = Math.max(1e-2, expectedMm3 * 1e-4)
-          if (Math.abs(seg.volumeMm3 - expectedMm3) > tolMm3) {
-            boundsIssues.push({
-              segmentId: seg.segmentId,
-              reason: "VOLUME_MM3_MISMATCH",
-              declaredVolumeMm3: seg.volumeMm3,
-              expectedVolumeMm3: Number(expectedMm3.toFixed(6)),
-            })
-          }
-        }
-      }
-      const boundsPassed = boundsIssues.length === 0
-      checks.push({
-        checkId: "chk-bounds",
-        kind: "bounds",
-        passed: boundsPassed,
-        message: boundsPassed
-          ? `All ${segPayload.segments.length} segment bounding boxes, slices, and voxel-to-volume ratios are within grid bounds.`
-          : `Bounds check failed with ${boundsIssues.length} issue(s).`,
-        details: {
-          segmentCount: segPayload.segments.length,
-          ...(boundsIssues.length > 0 ? { issues: boundsIssues } : {}),
-        },
-      })
-
-      // 4. overlap-consistency check
-      const segById = new Map(segPayload.segments.map((s) => [s.segmentId, s]))
-      const overlapIssues: Array<Record<string, unknown>> = []
-      for (const ov of segPayload.overlapSummary) {
-        const segA = segById.get(ov.segmentIds[0])
-        const segB = segById.get(ov.segmentIds[1])
-        if (!segA || !segB) {
-          overlapIssues.push({
-            segmentIds: ov.segmentIds,
-            reason: "UNKNOWN_OVERLAP_SEGMENT",
-          })
-          continue
-        }
-        const maxPossible = Math.min(segA.voxelCount, segB.voxelCount)
-        if (ov.overlapVoxelCount > maxPossible) {
-          overlapIssues.push({
-            segmentIds: ov.segmentIds,
-            reason: "OVERLAP_EXCEEDS_SEGMENT_VOXELS",
-            overlapVoxelCount: ov.overlapVoxelCount,
-            maxPossible,
-          })
-        }
-      }
-      const overlapPassed = overlapIssues.length === 0
-      checks.push({
-        checkId: "chk-overlap-consistency",
-        kind: "overlap-consistency",
-        passed: overlapPassed,
-        message: overlapPassed
-          ? `Overlap metadata consistent across ${segPayload.overlapSummary.length} recorded segment pair(s).`
-          : `Overlap consistency check failed with ${overlapIssues.length} issue(s).`,
-        details: {
-          overlapPairCount: segPayload.overlapSummary.length,
-          ...(overlapIssues.length > 0 ? { issues: overlapIssues } : {}),
-        },
-      })
-
-      // 5. mask-digest & independent recount check
-      const {
-        contentHash,
-        recomputedObjectDigests,
-        recomputedLogicalDigests,
-      } = computeSegmentationContentHash(segPayload)
-      const digestIssues: Array<Record<string, unknown>> = []
-      let independentWorkerRecountVerified = false
-
-      const allHaveFullSlices = segPayload.segments.every(
-        (s) => s.sliceDigestsSha256.length === nz,
-      )
-      for (const seg of segPayload.segments) {
-        const expectedLogical = recomputedLogicalDigests.get(seg.segmentId)
-        if (expectedLogical !== null && expectedLogical !== undefined) {
-          if (expectedLogical !== seg.logicalMaskSha256) {
-            digestIssues.push({
-              segmentId: seg.segmentId,
-              reason: "LOGICAL_DIGEST_METADATA_MISMATCH",
-              declared: seg.logicalMaskSha256,
-              recomputed: expectedLogical,
-            })
-          }
-          const expectedObj = recomputedObjectDigests.get(seg.segmentId)
-          if (expectedObj && expectedObj !== seg.objectDigestSha256) {
-            digestIssues.push({
-              segmentId: seg.segmentId,
-              reason: "OBJECT_DIGEST_METADATA_MISMATCH",
-              declared: seg.objectDigestSha256,
-              recomputed: expectedObj,
-            })
-          }
-        }
-      }
-      if (allHaveFullSlices && segPayload.contentDigestSha256 !== contentHash) {
-        digestIssues.push({
-          reason: "COLLECTION_CONTENT_DIGEST_MISMATCH",
-          declared: segPayload.contentDigestSha256,
-          recomputed: contentHash,
-        })
-      }
-
-      if (
-        options?.historyWorkerAdapter &&
-        gridValid &&
-        assetIntegrityPassed &&
-        digestIssues.length === 0
-      ) {
-        const workerSegs = segPayload.segments.map((seg) =>
-          buildReviewWorkerSegmentInput(ctx.store, seg),
-        )
-        const workerRes = await options.historyWorkerAdapter.executeHistoryDiff(
-          {
-            regularGrid: grid,
-            fromSegments: workerSegs,
-            toSegments: workerSegs,
-            emitPatches: false,
-            verifyMasks: true,
-            allowedInputRoot: ctx.store.paths.assetsRootDir,
-          },
-          { signal: ctx.signal },
-        )
-        if (!workerRes.ok) {
-          digestIssues.push({
-            reason: "WORKER_RECOUNT_FAILED",
-            code: workerRes.error.code,
-            message: sanitizePublicMessage(
-              workerRes.error.message,
-              "Worker mask recount verification failed.",
-            ),
-          })
-        } else {
-          independentWorkerRecountVerified = true
-          const recountedById = new Map(
-            workerRes.result.segments.map((entry) => [entry.segmentId, entry]),
-          )
-          for (const seg of segPayload.segments) {
-            const recounted = recountedById.get(seg.segmentId)
-            if (!recounted) {
-              digestIssues.push({
-                segmentId: seg.segmentId,
-                reason: "RECOUNT_SEGMENT_MISSING",
-              })
-              continue
-            }
-            if (recounted.voxelCountAfter !== seg.voxelCount) {
-              digestIssues.push({
-                segmentId: seg.segmentId,
-                reason: "RECOUNT_VOXEL_MISMATCH",
-                declaredVoxelCount: seg.voxelCount,
-                recountedVoxelCount: recounted.voxelCountAfter,
-              })
-            }
-            if (recounted.afterDigestSha256 !== seg.logicalMaskSha256) {
-              digestIssues.push({
-                segmentId: seg.segmentId,
-                reason: "RECOUNT_LOGICAL_DIGEST_MISMATCH",
-                declaredDigest: seg.logicalMaskSha256,
-                recountedDigest: recounted.afterDigestSha256,
-              })
-            }
-            if (
-              recounted.afterObjectDigestSha256 !== seg.objectDigestSha256 &&
-              recounted.afterDigestSha256 !== seg.objectDigestSha256
-            ) {
-              digestIssues.push({
-                segmentId: seg.segmentId,
-                reason: "RECOUNT_OBJECT_DIGEST_MISMATCH",
-                declaredObjectDigest: seg.objectDigestSha256,
-                recountedObjectDigest: recounted.afterObjectDigestSha256,
-              })
-            }
-          }
-        }
-      }
-
-      const maskDigestPassed = digestIssues.length === 0
-      checks.push({
-        checkId: "chk-mask-digest",
-        kind: "mask-digest",
-        passed: maskDigestPassed,
-        message: maskDigestPassed
-          ? independentWorkerRecountVerified
-            ? `Whole-collection contentHash and independent worker voxel/digest recount verified across all ${segPayload.segments.length} segments.`
-            : `Whole-collection contentHash and per-object digest metadata verified across all ${segPayload.segments.length} segments.`
-          : `Mask digest / independent recount verification failed with ${digestIssues.length} issue(s).`,
-        details: {
-          contentHash,
-          segmentCount: segPayload.segments.length,
-          independentWorkerRecountVerified,
-          ...(digestIssues.length > 0 ? { issues: digestIssues } : {}),
-        },
-      })
-
-      // 6. pending-jobs check
-      const activeJobIds = input.draftId
-        ? ctx.store.listActiveJobIdsForDraft(projectId, input.draftId)
-        : ctx.store.listActiveJobIdsForArtifact(projectId, input.candidate.id)
-      const pendingJobsPassed = activeJobIds.length === 0
-      checks.push({
-        checkId: "chk-pending-jobs",
-        kind: "pending-jobs",
-        passed: pendingJobsPassed,
-        message: pendingJobsPassed
-          ? "Zero active or unconfirmed jobs pending for candidate."
-          : `Found ${activeJobIds.length} active unconfirmed job(s) that must finish before review freeze.`,
-        details: {
-          activeJobCount: activeJobIds.length,
-          ...(activeJobIds.length > 0 ? { activeJobIds } : {}),
-        },
-      })
-
-      const passed = checks.every((c) => c.passed)
-      const validationId = `val-${randomUUID().replaceAll("-", "").slice(0, 16)}`
-      const verifiedAt = nowFn()
-
-      const report = ctx.store.saveValidationReport(
-        ValidationReportSchema.parse({
-          schemaVersion: SCHEMA_VERSION,
-          validationId,
-          workspaceId: ctx.workspaceId,
-          projectId,
-          candidate: input.candidate,
-          contentHash,
-          passed,
-          checks,
-          verifiedAt,
-          engineVersion: CORE_ENGINE_VERSION,
-        }),
-      )
 
       return ReviewValidateCandidateOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
@@ -2587,6 +2609,13 @@ export function registerBuiltinReviewOperations(
         ctx.projectId,
         artifact.id,
       )
+      const importProvenance = ctx.store.getProjectImportProvenance(
+        ctx.projectId,
+      )
+      const sourceApprovedReference =
+        importProvenance?.sourceReferenceRevisions.find(
+          (ref) => ref.localArtifactId === artifact.id,
+        ) ?? null
 
       return ReviewGetApprovedHeadOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
@@ -2599,6 +2628,12 @@ export function registerBuiltinReviewOperations(
         latestRevision: artifact.latestRevision,
         policy,
         approvalHistory,
+        ...(sourceApprovedReference
+          ? {
+              localApprovalStatus: sourceApprovedReference.localApprovalStatus,
+              sourceApprovedReference,
+            }
+          : {}),
       })
     },
   })
@@ -2652,6 +2687,270 @@ export function registerBuiltinReviewOperations(
         receipt: updated.receipt,
         replayed: updated.replayed,
       }
+    },
+  })
+
+  // --- 10. review.submitAsIs (MS-55 / PROJ-02.b, Plan §5.5 & §5.6 #5) ---
+  registry.register<ReviewSubmitAsIsInput, ReviewSubmitAsIsOutput>({
+    id: "review.submitAsIs",
+    version: "1.0.0",
+    description:
+      "Validates and submits an unmodified local reference segmentation revision (e.g., an imported source-approved revision whose local approvedHead is null) for local review without requiring artificial edits.",
+    inputSchema: ReviewSubmitAsIsInputSchema,
+    outputSchema: ReviewSubmitAsIsOutputSchema,
+    mode: "sync",
+    effect: "submit-review",
+    permissions: [
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+    ],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (rawInput === null || typeof rawInput !== "object") return
+      const rawObj = rawInput as { candidate?: unknown }
+      assertRevisionOwnedByProject(
+        resolveStore,
+        workspaceId,
+        projectId,
+        rawObj.candidate,
+        "Candidate segmentation",
+      )
+      const parsedCandidate = ArtifactRefSchema.safeParse(rawObj.candidate)
+      if (parsedCandidate.success) {
+        assertCandidateSegmentsAuthorized(
+          principal,
+          resolveStore(workspaceId),
+          projectId,
+          parsedCandidate.data,
+        )
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.submitAsIs" requires a projectId.',
+        )
+      }
+      if (!ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.submitAsIs" requires an idempotencyKey.',
+        )
+      }
+
+      const projectId = ctx.projectId
+      const loadedCandidate = loadPinnedSegmentationForProject(
+        ctx.store,
+        projectId,
+        input.candidate,
+      )
+
+      // B1 Guard 1: Fail closed BEFORE creating any draft if segmentation is already locally approved
+      const currentApprovedHead = ctx.store.getApprovedHead(input.candidate.id)
+      if (currentApprovedHead !== null) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Segmentation "${input.candidate.id}" already has a local approved head (${currentApprovedHead.id}@${currentApprovedHead.revision}) and cannot be submitted as-is.`,
+          {
+            details: {
+              reason: "ALREADY_LOCALLY_APPROVED",
+              candidate: input.candidate,
+              currentApprovedHead,
+            },
+            suggestions: [
+              "Open a draft via draft.create and submit via draft.submitReview to propose changes against the current local approved head.",
+            ],
+          },
+        )
+      }
+
+      // B1 Guard 2: Fail closed BEFORE creating any draft if candidate is locally modified/derived
+      // rather than an unmodified imported reference (or unmodified root reference revision).
+      const importProv = ctx.store.getProjectImportProvenance(projectId)
+      const sourceRefEntry =
+        importProv?.sourceReferenceRevisions.find(
+          (r) => r.localArtifactId === input.candidate.id,
+        ) ?? null
+      if (sourceRefEntry !== null) {
+        if (sourceRefEntry.localRevision !== input.candidate.revision) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Candidate ${input.candidate.id}@${input.candidate.revision} does not match the unmodified imported reference revision (${sourceRefEntry.localArtifactId}@${sourceRefEntry.localRevision}) and cannot be submitted as-is.`,
+            {
+              details: {
+                reason: "CANDIDATE_NOT_IMPORTED_REFERENCE",
+                candidate: input.candidate,
+                expectedReferenceRevision: sourceRefEntry.localRevision,
+              },
+              suggestions: [
+                "Use draft.submitReview to submit locally edited or non-reference revisions with a full diff against the baseline.",
+              ],
+            },
+          )
+        }
+      } else if (
+        loadedCandidate.revision.parentRevision !== null ||
+        loadedCandidate.revision.restoredFrom !== null
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Candidate ${input.candidate.id}@${input.candidate.revision} is a locally modified or restored revision and cannot be submitted as-is.`,
+          {
+            details: {
+              reason: "CANDIDATE_IS_LOCALLY_MODIFIED",
+              candidate: input.candidate,
+              parentRevision: loadedCandidate.revision.parentRevision,
+              restoredFrom: loadedCandidate.revision.restoredFrom,
+            },
+            suggestions: [
+              "Use draft.submitReview to submit locally edited or restored revisions with a full diff against the baseline.",
+            ],
+          },
+        )
+      }
+
+      const { report, segPayload, contentHash, voxelVolumeMm3 } =
+        await runAndPersistCandidateValidation({
+          store: ctx.store,
+          workspaceId: ctx.workspaceId,
+          projectId,
+          candidate: input.candidate,
+          signal: ctx.signal,
+        })
+
+      if (!report.passed) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Candidate ${input.candidate.id}@${input.candidate.revision} failed validation and cannot be submitted as-is.`,
+          {
+            details: {
+              reason: "VALIDATION_FAILED",
+              validationId: report.validationId,
+              candidate: input.candidate,
+              failedChecks: report.checks
+                .filter((c) => !c.passed)
+                .map((c) => ({
+                  checkId: c.checkId,
+                  kind: c.kind,
+                  message: c.message,
+                })),
+            },
+          },
+        )
+      }
+
+      const comparisonBaseline: ArtifactRef = input.candidate
+      let perSegmentDiffs: ReviewSegmentDiffEntry[]
+      let summary: ReviewDiffSummary
+
+      if (
+        comparisonBaseline.id === input.candidate.id &&
+        comparisonBaseline.revision === input.candidate.revision
+      ) {
+        const empty = buildEmptySegmentDiffs(
+          segPayload.segments,
+          voxelVolumeMm3 > 0
+            ? voxelVolumeMm3
+            : Math.abs(computeAffineDeterminant(segPayload.regularGrid.voxelToWorld)),
+        )
+        perSegmentDiffs = empty.perSegmentDiffs
+        summary = empty.summary
+      } else {
+        if (!options?.historyWorkerAdapter) {
+          throw new CoreStoreError(
+            "WORKER_UNAVAILABLE",
+            "Spatial worker history adapter is not configured to compute review baseline diff.",
+            { retryable: true },
+          )
+        }
+        const baselineLoaded = loadPinnedSegmentationForProject(
+          ctx.store,
+          projectId,
+          comparisonBaseline,
+        )
+        const fromWorkerSegs = baselineLoaded.segPayload.segments.map((seg) =>
+          buildReviewWorkerSegmentInput(ctx.store, seg),
+        )
+        const toWorkerSegs = segPayload.segments.map((seg) =>
+          buildReviewWorkerSegmentInput(ctx.store, seg),
+        )
+        const workerRes =
+          await options.historyWorkerAdapter.executeHistoryDiff(
+            {
+              regularGrid: segPayload.regularGrid,
+              fromSegments: fromWorkerSegs,
+              toSegments: toWorkerSegs,
+              emitPatches: false,
+              verifyMasks: false,
+              allowedInputRoot: ctx.store.paths.assetsRootDir,
+            },
+            { signal: ctx.signal },
+          )
+        if (!workerRes.ok) {
+          throw new CoreStoreError(
+            workerRes.error.code,
+            workerRes.error.message,
+            {
+              retryable: workerRes.error.retryable,
+              details: workerRes.error.details,
+              suggestions: workerRes.error.suggestions,
+            },
+          )
+        }
+        perSegmentDiffs = workerRes.result.segments.map((entry) =>
+          ReviewSegmentDiffEntrySchema.parse({
+            ...entry,
+            perSliceDiffs: entry.perSliceDiffs ?? [],
+          }),
+        )
+        summary = summarizeSegmentDiffs(perSegmentDiffs)
+      }
+
+      // Single-transaction atomic draft creation + review submission (zero orphan open drafts on failure!)
+      const draftId =
+        input.draftId ?? `draft-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+      const submitted = ctx.store.submitReviewRequest({
+        projectId,
+        draftId,
+        expectedCandidate: input.candidate,
+        validationId: report.validationId,
+        contentHash,
+        comparisonBaseline,
+        summary,
+        perSegmentDiffs,
+        reviewId: input.reviewId,
+        note: input.note,
+        actorId: ctx.principal.actorId,
+        idempotencyKey: `asis-submit-${ctx.idempotencyKey}`,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+        createAsIsDraft: { base: input.candidate },
+      })
+
+      const submitOut = DraftSubmitReviewOutputSchema.parse(submitted.output)
+      return ReviewSubmitAsIsOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId,
+        draftId: submitOut.draftId,
+        reviewId: submitOut.reviewId,
+        validationId: report.validationId,
+        candidate: input.candidate,
+        comparisonBaseline,
+        draft: submitOut.draft,
+        review: submitOut.review,
+        currentApprovedHead: submitOut.currentApprovedHead,
+        isBaselineStale: submitOut.isBaselineStale,
+        events: submitOut.events,
+      })
     },
   })
 

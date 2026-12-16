@@ -104,6 +104,10 @@ import {
   type ProjectExportFaultHooks,
   registerBuiltinProjectExportOperations,
 } from "./project-export.js"
+import {
+  type ProjectImportFaultHooks,
+  registerBuiltinProjectImportOperations,
+} from "./project-import.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -769,6 +773,8 @@ export class OperationRegistry {
   private readonly syncInFlightByKey = new Map<string, Promise<unknown>>()
   private readonly activeJobControllers = new Map<string, AbortController>()
   private readonly activeJobPromises = new Map<string, Promise<void>>()
+  private readonly closeHooks = new Set<() => void | Promise<void>>()
+  private readonly runCancelListeners = new Set<(runId: string) => void>()
   private closed = false
 
   constructor(options: OperationRegistryOptions) {
@@ -1836,10 +1842,35 @@ export class OperationRegistry {
     await this.jobScheduler?.waitForAll()
   }
 
+  addCloseHook(hook: () => void | Promise<void>): void {
+    this.closeHooks.add(hook)
+  }
+
+  addRunCancelListener(listener: (runId: string) => void): void {
+    this.runCancelListeners.add(listener)
+  }
+
+  notifyRunCancelled(runId: string): void {
+    for (const listener of this.runCancelListeners) {
+      try {
+        listener(runId)
+      } catch {
+        // ignore listener errors during cancellation fan-out
+      }
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true
     for (const controller of this.activeJobControllers.values()) {
       controller.abort()
+    }
+    for (const hook of this.closeHooks) {
+      try {
+        await hook()
+      } catch {
+        // ignore close hook errors
+      }
     }
     await this.jobScheduler?.close()
     await this.waitForAllJobs()
@@ -2171,6 +2202,8 @@ export function registerBuiltinProjectOperations(
         )
       }
 
+      const importProvenance = ctx.store.getProjectImportProvenance(projectId)
+
       return ProjectInspectOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
         workspaceId: ctx.workspaceId,
@@ -2181,6 +2214,7 @@ export function registerBuiltinProjectOperations(
         totalArtifactCount: page.totalCount,
         nextCursor: page.nextCursor,
         availableOperationIds: ctx.listAuthorizedOperationIds(),
+        ...(importProvenance ? { importProvenance } : {}),
       })
     },
   })
@@ -2586,6 +2620,7 @@ export function registerDefaultCoreOperations(
     getFaultHooks?: () => StoreFaultHooks | undefined
     getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
     getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
+    getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
     checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
@@ -2804,6 +2839,11 @@ export function registerDefaultCoreOperations(
   })
   registerBuiltinProjectExportOperations(registry, {
     getFaultHooks: options?.getProjectExportFaultHooks,
+    now: options?.now,
+  })
+  registerBuiltinProjectImportOperations(registry, {
+    allowedImportRoots: options?.allowedImportRoots,
+    getFaultHooks: options?.getProjectImportFaultHooks,
     now: options?.now,
   })
   return registry

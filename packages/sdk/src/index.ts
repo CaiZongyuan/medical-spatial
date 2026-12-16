@@ -79,11 +79,15 @@ import {
   type DeclaredAlgorithmInputs,
   type DeclaredAlgorithmMetadata,
   type ExecAuthorizationStatus,
+  type ExecCancelOutput,
+  ExecCancelOutputSchema,
   type ExecDecideAuthorizationOutput,
   ExecDecideAuthorizationOutputSchema,
   type ExecDecision,
   type ExecEnvironmentLock,
   type ExecExpectedOutputs,
+  type ExecGetAvailabilityOutput,
+  ExecGetAvailabilityOutputSchema,
   type ExecInputScopeInput,
   type ExecInspectAuthorizationOutput,
   ExecInspectAuthorizationOutputSchema,
@@ -213,8 +217,14 @@ import {
   type ProjectExportBundleRecord,
   type ProjectExportOutput,
   ProjectExportOutputSchema,
+  type ProjectImportDuplicateStrategy,
+  type ProjectImportOutput,
+  ProjectImportOutputSchema,
+  type ProjectImportSource,
   type ProjectInspectExportOutput,
   ProjectInspectExportOutputSchema,
+  type ProjectInspectImportProvenanceOutput,
+  ProjectInspectImportProvenanceOutputSchema,
   type ProjectInspectOutput,
   ProjectInspectOutputSchema,
   type ProjectListOutput,
@@ -314,6 +324,9 @@ import {
   type ReviewSegmentDiffEntry,
   type ReviewSetPolicyOutput,
   ReviewSetPolicyOutputSchema,
+  type ReviewSubmitAsIsInput,
+  type ReviewSubmitAsIsOutput,
+  ReviewSubmitAsIsOutputSchema,
   type ReviewSliceDiffEntry,
   type ReviewStatus,
   type ReviewValidateCandidateOutput,
@@ -773,6 +786,36 @@ export interface ProjectExportSubmission {
   readonly waitForResult: (
     options?: ExportWaitOptions,
   ) => Promise<ProjectExportResult>
+}
+
+export interface ProjectImportOptions {
+  readonly workspaceId?: string
+  readonly bundleBytes?: Uint8Array | ArrayBuffer
+  readonly source?: ProjectImportSource
+  readonly projectId?: string
+  readonly projectName?: string
+  readonly duplicateStrategy?: ProjectImportDuplicateStrategy
+  readonly maxImportBytes?: number
+  readonly maxImportEntries?: number
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ProjectImportResult {
+  readonly data: ProjectImportOutput
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReviewSubmitAsIsOptions {
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewSubmitAsIsResult {
+  readonly data: ReviewSubmitAsIsOutput
+  readonly receipt: OperationReceipt | null
+  readonly replayed: boolean
 }
 
 export interface ListArtifactsOptions {
@@ -3123,6 +3166,9 @@ export class ProjectClient {
   }
 
   readonly exec: {
+    getAvailability: (options?: {
+      signal?: AbortSignal
+    }) => Promise<ExecGetAvailabilityOutput>
     requestAuthorization: (
       options: ExecRequestAuthorizationOptions,
     ) => Promise<ExecRequestAuthorizationResult>
@@ -3137,6 +3183,7 @@ export class ProjectClient {
       options?: ExecListAuthorizationsOptions,
     ) => Promise<ExecListAuthorizationsOutput>
     run: (options: ExecRunOptions) => Promise<ExecRunResult>
+    cancel: (options: ExecCancelOptions) => Promise<ExecCancelOutput>
   }
 
   constructor(
@@ -3453,6 +3500,10 @@ export class ProjectClient {
       listAuthorizations: (options?: ExecListAuthorizationsOptions) =>
         this.listExecAuthorizations(options),
       run: (options: ExecRunOptions) => this.runExecAuthorization(options),
+      getAvailability: (options?: { signal?: AbortSignal }) =>
+        this.getExecAvailability(options),
+      cancel: (options: ExecCancelOptions) =>
+        this.cancelExecAuthorization(options),
     })
 
     Object.freeze(this)
@@ -6123,6 +6174,38 @@ export class ProjectClient {
     }
   }
 
+  async getExecAvailability(options?: {
+    signal?: AbortSignal
+  }): Promise<ExecGetAvailabilityOutput> {
+    const res = await this.client.executeOperation<ExecGetAvailabilityOutput>(
+      "exec.getAvailability",
+      {},
+      {
+        workspaceId: this.workspaceId,
+        signal: options?.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "exec.getAvailability")
+    return ExecGetAvailabilityOutputSchema.parse(syncRes.data)
+  }
+
+  async cancelExecAuthorization(
+    options: ExecCancelOptions,
+  ): Promise<ExecCancelOutput> {
+    const res = await this.executeOperation<ExecCancelOutput>(
+      "exec.cancel",
+      {
+        authorizationId: options.authorizationId,
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+      },
+      {
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "exec.cancel")
+    return ExecCancelOutputSchema.parse(syncRes.data)
+  }
+
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
     const res = await this.executeOperation<ApplyStrokeOutput>(
       "annotation.applyStroke",
@@ -7904,6 +7987,41 @@ export class ProjectClient {
     return ProjectInspectExportOutputSchema.parse(syncRes.data)
   }
 
+  async inspectProvenance(options?: {
+    signal?: AbortSignal
+  }): Promise<ProjectInspectImportProvenanceOutput> {
+    const res = await this.executeOperation(
+      "project.inspectImportProvenance",
+      { schemaVersion: 1 },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "project.inspectImportProvenance",
+    )
+    return ProjectInspectImportProvenanceOutputSchema.parse(syncRes.data)
+  }
+
+  async submitReviewAsIs(
+    input: ReviewSubmitAsIsInput,
+    options?: ReviewSubmitAsIsOptions,
+  ): Promise<ReviewSubmitAsIsResult> {
+    const idempotencyKey =
+      options?.idempotencyKey?.trim() ||
+      `sdk-review-asis-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const res = await this.executeOperation(
+      "review.submitAsIs",
+      input,
+      { idempotencyKey, signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.submitAsIs")
+    return {
+      data: ReviewSubmitAsIsOutputSchema.parse(syncRes.data),
+      receipt: syncRes.receipt ? OperationReceiptSchema.parse(syncRes.receipt) : null,
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
   executeOperation<TData = unknown>(
     operationId: string,
     input: unknown,
@@ -7950,8 +8068,21 @@ export class MedicalSpatialClient {
 
   readonly projects: {
     create: (options: CreateProjectOptions) => Promise<CreateProjectResult>
+    import: (options: ProjectImportOptions) => Promise<ProjectImportResult>
     list: (options?: ListProjectsOptions) => Promise<ProjectListOutput>
     open: (projectId: string, options?: { workspaceId?: string }) => ProjectClient
+  }
+
+  readonly workspaces: {
+    open: (workspaceId: string) => {
+      readonly workspaceId: string
+      readonly inspect: (
+        options?: Omit<WorkspaceInspectOptions, "workspaceId">,
+      ) => Promise<WorkspaceInspectOutput>
+      readonly importProject: (
+        options: Omit<ProjectImportOptions, "workspaceId">,
+      ) => Promise<ProjectImportResult>
+    }
   }
 
   readonly artifacts: {
@@ -7997,9 +8128,21 @@ export class MedicalSpatialClient {
 
     this.projects = Object.freeze({
       create: (opts: CreateProjectOptions) => this.createProject(opts),
+      import: (opts: ProjectImportOptions) => this.importProject(opts),
       list: (opts?: ListProjectsOptions) => this.listProjects(opts),
       open: (projectId: string, opts?: { workspaceId?: string }) =>
         this.openProject(projectId, opts),
+    })
+
+    this.workspaces = Object.freeze({
+      open: (workspaceId: string) =>
+        Object.freeze({
+          workspaceId,
+          inspect: (opts?: Omit<WorkspaceInspectOptions, "workspaceId">) =>
+            this.workspaceInspect({ ...opts, workspaceId }),
+          importProject: (opts: Omit<ProjectImportOptions, "workspaceId">) =>
+            this.importProject({ ...opts, workspaceId }),
+        }),
     })
 
     this.artifacts = Object.freeze({
@@ -8217,6 +8360,126 @@ export class MedicalSpatialClient {
       projectId: parsedData.projectId,
       project: parsedData.project,
       receipt: parsedReceipt,
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async importProject(
+    options: ProjectImportOptions,
+  ): Promise<ProjectImportResult> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "project.import",
+    )
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-proj-import-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+
+    if (options.bundleBytes !== undefined) {
+      const qs = new URLSearchParams({ workspaceId })
+      if (options.projectId) qs.set("projectId", options.projectId)
+      if (options.projectName) qs.set("projectName", options.projectName)
+      if (options.duplicateStrategy) {
+        qs.set("duplicateStrategy", options.duplicateStrategy)
+      }
+      if (options.maxImportBytes !== undefined) {
+        qs.set("maxImportBytes", String(options.maxImportBytes))
+      }
+      if (options.maxImportEntries !== undefined) {
+        qs.set("maxImportEntries", String(options.maxImportEntries))
+      }
+
+      const rawBytes =
+        options.bundleBytes instanceof Uint8Array
+          ? new Uint8Array(options.bundleBytes)
+          : new Uint8Array(options.bundleBytes)
+
+      const res = await this.fetchImpl(
+        `${this.baseUrl}/v1/projects/import?${qs.toString()}`,
+        {
+          method: "POST",
+          headers: this.buildHeaders({
+            "Content-Type": PROJECT_PACKAGE_MEDIA_TYPE,
+            "Idempotency-Key": idempotencyKey,
+          }),
+          body: rawBytes,
+          signal: options.signal,
+        },
+      )
+      if (!res.ok) {
+        await this.throwForErrorResponse(res, "project.import")
+      }
+      const parsedBody = SyncOperationResponseSchema.parse(await res.json())
+      const parsedData = ProjectImportOutputSchema.parse(parsedBody.data)
+      if (!parsedBody.receipt) {
+        throw new MedicalSpatialApiError({
+          code: "INTERNAL_ERROR",
+          message: "Missing operation receipt from project.import.",
+          httpStatus: res.status,
+          retryable: false,
+          operationId: "project.import",
+        })
+      }
+      return {
+        data: parsedData,
+        receipt: OperationReceiptSchema.parse(parsedBody.receipt),
+        replayed: Boolean(parsedBody.replayed),
+      }
+    }
+
+    if (!options.source) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message:
+          'Either "bundleBytes" or "source" is required for importProject().',
+        httpStatus: 400,
+        retryable: false,
+        operationId: "project.import",
+      })
+    }
+
+    const res = await this.executeOperation<ProjectImportOutput>(
+      "project.import",
+      {
+        schemaVersion: 1,
+        source: options.source,
+        ...(options.projectId !== undefined
+          ? { projectId: options.projectId }
+          : {}),
+        ...(options.projectName !== undefined
+          ? { projectName: options.projectName }
+          : {}),
+        ...(options.duplicateStrategy !== undefined
+          ? { duplicateStrategy: options.duplicateStrategy }
+          : {}),
+        ...(options.maxImportBytes !== undefined
+          ? { maxImportBytes: options.maxImportBytes }
+          : {}),
+        ...(options.maxImportEntries !== undefined
+          ? { maxImportEntries: options.maxImportEntries }
+          : {}),
+      },
+      {
+        workspaceId,
+        projectId: undefined,
+        idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "project.import")
+    const parsedData = ProjectImportOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing operation receipt from project.import.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "project.import",
+      })
+    }
+    return {
+      data: parsedData,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
       replayed: Boolean(syncRes.replayed),
     }
   }
@@ -9133,4 +9396,10 @@ export interface ExecRunOptions {
 export interface ExecRunResult extends ExecRunOutput {
   readonly operationReceipt?: OperationReceipt
   readonly replayed: boolean
+}
+
+export interface ExecCancelOptions {
+  readonly authorizationId: string
+  readonly reason?: string
+  readonly signal?: AbortSignal
 }
