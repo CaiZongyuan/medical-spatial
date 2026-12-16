@@ -231,6 +231,9 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     expect(httpOps).toEqual(sdkOps)
     expect(cliOps).toEqual(sdkOps)
     expect(sdkOps.map((o) => o.id)).toEqual([
+      "algorithm.inspectResult",
+      "algorithm.readRoiInput",
+      "algorithm.submitResult",
       "annotation.applyContour",
       "annotation.applyStroke",
       "annotation.createPoint",
