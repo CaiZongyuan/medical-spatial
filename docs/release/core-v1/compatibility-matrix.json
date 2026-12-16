@@ -1,0 +1,324 @@
+{
+  "schemaVersion": 1,
+  "releaseName": "medical-spatial-core",
+  "releaseVersion": "0.1.0",
+  "releaseProfile": "standalone-core-v1",
+  "exclusions": {
+    "studioWeb": true,
+    "sharedAgentSdk": true,
+    "onlineLlmModels": true
+  },
+  "toolchain": {
+    "node": {
+      "supportedRange": ">=24.0.0 <25.0.0",
+      "verifiedVersion": "v24.18.0",
+      "sqliteDriver": "node:sqlite"
+    },
+    "pnpm": {
+      "supportedRange": ">=11.0.0",
+      "packageManager": "pnpm@11.22.0",
+      "verifiedVersion": "11.22.0"
+    },
+    "python": {
+      "workerSupportedRange": ">=3.12,<3.13",
+      "sdkSupportedRange": ">=3.12",
+      "verifiedVersion": "3.12.13"
+    },
+    "uv": {
+      "verifiedVersion": "0.11.28"
+    }
+  },
+  "protocolsAndSchemas": {
+    "httpApiPrefix": "/v1",
+    "serviceProtocolVersion": 1,
+    "workerProtocolVersion": 1,
+    "contractSchemaVersion": 1,
+    "sqliteSchemaVersion": 10,
+    "sqliteUpgradePath": "v1 -> v10",
+    "projectPackageFormat": {
+      "formatId": "msproj-pax-tar-v1",
+      "formatVersion": "1.0.0",
+      "mediaType": "application/x-msproj+tar"
+    },
+    "workspaceBackupFormat": {
+      "formatId": "msbackup-pax-tar-v1",
+      "formatVersion": "1.0.0",
+      "mediaType": "application/x-msbackup+tar",
+      "minCompatibleSqliteSchemaVersion": 10
+    },
+    "versionMismatchDiagnostics": {
+      "protocolHeader": "X-MS-Protocol-Version",
+      "protocolErrorCode": "SERVICE_PROTOCOL_INCOMPATIBLE",
+      "protocolHttpStatus": 426,
+      "schemaHeader": "X-MS-Schema-Version",
+      "schemaErrorCode": "UNSUPPORTED_SCHEMA_VERSION",
+      "schemaHttpStatus": 426,
+      "futureSqliteSchemaErrorCode": "UNSUPPORTED_SCHEMA_VERSION",
+      "missingWorkerErrorCode": "WORKER_UNAVAILABLE"
+    }
+  },
+  "deliverables": {
+    "nodePackages": [
+      {
+        "name": "@medical-spatial/contracts",
+        "version": "0.1.0",
+        "scope": "core-server-node",
+        "workspacePath": "packages/contracts"
+      },
+      {
+        "name": "@medical-spatial/spatial",
+        "version": "0.1.0",
+        "scope": "core-server-node",
+        "workspacePath": "packages/spatial"
+      },
+      {
+        "name": "@medical-spatial/core",
+        "version": "0.1.0",
+        "scope": "core-server-node",
+        "workspacePath": "packages/core",
+        "bins": [
+          "medical-core"
+        ]
+      },
+      {
+        "name": "@medical-spatial/sdk",
+        "version": "0.1.0",
+        "scope": "core-server-node",
+        "workspacePath": "packages/sdk"
+      },
+      {
+        "name": "@medical-spatial/cli",
+        "version": "0.1.0",
+        "scope": "core-server-node",
+        "workspacePath": "packages/cli",
+        "bins": [
+          "medical"
+        ]
+      },
+      {
+        "name": "@medical-spatial/server",
+        "version": "0.1.0",
+        "scope": "core-server-node",
+        "workspacePath": "apps/server"
+      },
+      {
+        "name": "@medical-spatial/imaging",
+        "version": "0.1.0",
+        "scope": "core-browser-embed-node",
+        "workspacePath": "packages/imaging"
+      }
+    ],
+    "pythonPackages": [
+      {
+        "name": "medical-spatial",
+        "version": "0.1.0",
+        "scope": "core-python-sdk",
+        "workspacePath": "packages/sdk-python",
+        "requiresPython": ">=3.12",
+        "extras": [
+          "numpy"
+        ],
+        "baseInstallHeavyDeps": [],
+        "numpyExtraHeavyDeps": [
+          "numpy"
+        ]
+      },
+      {
+        "name": "medical-spatial-engine",
+        "version": "0.1.0",
+        "scope": "core-python-worker",
+        "workspacePath": "engine/spatial",
+        "requiresPython": ">=3.12,<3.13",
+        "consoleScripts": [
+          "medical-spatial-worker"
+        ]
+      }
+    ],
+    "skillPack": {
+      "name": "medical-spatial",
+      "path": "skills/medical-spatial",
+      "files": [
+        "skills/medical-spatial/SKILL.md",
+        "skills/medical-spatial/references/commands.md",
+        "skills/medical-spatial/references/error-recovery.md"
+      ]
+    },
+    "caseTools": {
+      "toolScript": "scripts/default-case-pack.mjs",
+      "defaultCaseId": "CRLM-CT-1005",
+      "manifestPath": "fixtures/default-case-crlm-ct-1005/manifest.json",
+      "licenseNoticePath": "fixtures/default-case-crlm-ct-1005/LICENSE-NOTICE.md",
+      "aggregateInventorySha256": "e0dfe9b8e50b4513260d0a6ea15c6b8f785bb8247a6320ef43be6a2b3903f5f2"
+    },
+    "minimalHostExample": {
+      "path": "integrations/host-example",
+      "publicPackagesOnly": [
+        "@medical-spatial/contracts",
+        "@medical-spatial/spatial",
+        "@medical-spatial/sdk",
+        "@medical-spatial/imaging"
+      ]
+    }
+  },
+  "lockfiles": {
+    "engine/spatial/uv.lock": {
+      "byteLength": 42776,
+      "sha256": "ca5c85a4f60ba31074fdd6171214e3f0074f8172da0f53fae2e5ffde9401b054"
+    },
+    "packages/sdk-python/uv.lock": {
+      "byteLength": 30932,
+      "sha256": "7594c0b9fc42dd98bc650fda5ccef61e0e1a03c73a366d0d7e99450d28247e28"
+    },
+    "pnpm-lock.yaml": {
+      "byteLength": 163566,
+      "sha256": "605397a3740f8dedd8f6c7b5e97f85523c4db23dcc61e9ae6afd681d1254a070"
+    }
+  },
+  "releaseArtifacts": [
+    {
+      "kind": "case-tool",
+      "packageName": "default-case-crlm-ct-1005",
+      "relativePath": "case-tools/default-case-crlm-ct-1005-LICENSE-NOTICE.md",
+      "mediaType": "text/markdown",
+      "byteLength": 4327,
+      "sha256": "418a9686beac2fc492103573dffefa71633dc1fce8a391bac6fe3b329614bbbc"
+    },
+    {
+      "kind": "case-tool",
+      "packageName": "default-case-crlm-ct-1005",
+      "relativePath": "case-tools/default-case-crlm-ct-1005-manifest.json",
+      "mediaType": "application/json",
+      "byteLength": 79955,
+      "sha256": "18ddd69845c513fc8ae3fb281ad40257bec1cc28081c1c3d54827282095dc33f"
+    },
+    {
+      "kind": "case-tool",
+      "packageName": "default-case-crlm-ct-1005",
+      "relativePath": "case-tools/default-case-pack.mjs",
+      "mediaType": "text/javascript",
+      "byteLength": 33858,
+      "sha256": "b700b3f9b669da02f2dbd745c05c8709e4561452e0bb9d436d1e9494ff333608"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/cli",
+      "relativePath": "npm/medical-spatial-cli-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 95664,
+      "sha256": "0af928365f673cc98ddd7ea22795a77516d0404db514b3ed5c55e5a226989d56"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/contracts",
+      "relativePath": "npm/medical-spatial-contracts-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 389753,
+      "sha256": "3692af633a2e4f58dbf3153a94cd8aeadcff70902e90ab871b41af28869df330"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/core",
+      "relativePath": "npm/medical-spatial-core-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 871619,
+      "sha256": "6f1a1d61c30e3ab3721676e8bedfd40cedbead4555c59b43f520ae60210fa404"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/imaging",
+      "relativePath": "npm/medical-spatial-imaging-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 169856,
+      "sha256": "b1114d64417d264d7015cca9c0fd2b3b7f0a133b78c090cc356342e3b21bc1e2"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/sdk",
+      "relativePath": "npm/medical-spatial-sdk-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 74148,
+      "sha256": "93d010557a5dc67917397f08d3ec614ef5a2076b16d22c57bd39bc82a933fdad"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/server",
+      "relativePath": "npm/medical-spatial-server-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 95304,
+      "sha256": "9cf67eb3855e5a83f7db2c2ff679542f0032181df0f855cd7cb26e5fd7d78c3d"
+    },
+    {
+      "kind": "npm-tarball",
+      "packageName": "@medical-spatial/spatial",
+      "relativePath": "npm/medical-spatial-spatial-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 27227,
+      "sha256": "60eaac341de2ecb8c31b102583d6e95c5db7e7043ff7612867458ae92493e9b3"
+    },
+    {
+      "kind": "python-wheel",
+      "packageName": "medical-spatial",
+      "relativePath": "python/sdk/medical_spatial-0.1.0-py3-none-any.whl",
+      "mediaType": "application/zip",
+      "byteLength": 41740,
+      "sha256": "fcf7bf38b562b6c39572a2b06a74632a9ed84cac8153960d04a567349fc877f9"
+    },
+    {
+      "kind": "python-sdist",
+      "packageName": "medical-spatial",
+      "relativePath": "python/sdk/medical_spatial-0.1.0.tar.gz",
+      "mediaType": "application/gzip",
+      "byteLength": 69425,
+      "sha256": "8c155038b757ef51722f67cff2c2c1573988d5320973b7816d8641a86af991c8"
+    },
+    {
+      "kind": "python-wheel",
+      "packageName": "medical-spatial-engine",
+      "relativePath": "python/worker/medical_spatial_engine-0.1.0-py3-none-any.whl",
+      "mediaType": "application/zip",
+      "byteLength": 294674,
+      "sha256": "acde02f448673f980e545b1f8b1fe744c0196d8370a976b7d7dc167a3ede2b27"
+    },
+    {
+      "kind": "python-sdist",
+      "packageName": "medical-spatial-engine",
+      "relativePath": "python/worker/medical_spatial_engine-0.1.0.tar.gz",
+      "mediaType": "application/gzip",
+      "byteLength": 1115506,
+      "sha256": "16e1e8d04f3d77623140059248e303d49120fdbdfe304feb9b2c50aaa644105f"
+    },
+    {
+      "kind": "skill-file",
+      "packageName": "medical-spatial-skill",
+      "relativePath": "skill/medical-spatial/references/commands.md",
+      "mediaType": "text/markdown",
+      "byteLength": 10802,
+      "sha256": "f2e24ea6abe3d6a4fd7472912bc627718cdf87b519f603c9ed57ec66dd0b4d0c"
+    },
+    {
+      "kind": "skill-file",
+      "packageName": "medical-spatial-skill",
+      "relativePath": "skill/medical-spatial/references/error-recovery.md",
+      "mediaType": "text/markdown",
+      "byteLength": 6809,
+      "sha256": "662260ce3b06c87f14b6987db9f4f1e515e93efd5ee83edae51cf0fc76c1d31a"
+    },
+    {
+      "kind": "skill-file",
+      "packageName": "medical-spatial-skill",
+      "relativePath": "skill/medical-spatial/SKILL.md",
+      "mediaType": "text/markdown",
+      "byteLength": 10075,
+      "sha256": "d20dc5181e59b4bac5825044d7eaafad98038112068c1f476a2788f4484d539f"
+    }
+  ],
+  "verificationAndPerformanceReports": {
+    "m3PerfBaseline": "docs/evidence/M3/MS-30.md",
+    "m5ThreeTierPerfAndStress": "docs/evidence/M5/MS-60.md",
+    "m4HeadlessAgentE2E": "docs/evidence/M4/MS-42.md",
+    "m5WorkspaceBackupRestore": "docs/evidence/M5/MS-56.md",
+    "m5PythonSdkBase": "docs/evidence/M5/MS-58.md",
+    "m5PythonSdkNumpy": "docs/evidence/M5/MS-59.md",
+    "m5StandaloneCoreRelease": "docs/evidence/M5/MS-61.md"
+  }
+}

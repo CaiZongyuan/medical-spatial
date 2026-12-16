@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs"
 import { delimiter, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { serve } from "@hono/node-server"
@@ -79,10 +80,22 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdown("SIGTERM"))
 }
 
-const isDirectExecution =
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+function isServerDirectExecution(): boolean {
+  if (!process.argv[1]) return false
+  const normalizePath = (p: string): string => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  }
+  const entry = normalizePath(process.argv[1])
+  const self = normalizePath(fileURLToPath(import.meta.url))
+  return process.platform === "win32"
+    ? entry.toLowerCase() === self.toLowerCase()
+    : entry === self
+}
 
-if (isDirectExecution) {
+if (isServerDirectExecution()) {
   void main()
 }

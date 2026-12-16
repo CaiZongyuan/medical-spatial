@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
@@ -498,8 +498,15 @@ export function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): number 
 
 function isDirectExecution(): boolean {
   if (!process.argv[1]) return false
-  const entry = resolve(process.argv[1])
-  const self = fileURLToPath(import.meta.url)
+  const normalizePath = (p: string): string => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  }
+  const entry = normalizePath(process.argv[1])
+  const self = normalizePath(fileURLToPath(import.meta.url))
   if (process.platform === "win32") {
     return entry.toLowerCase() === self.toLowerCase()
   }
