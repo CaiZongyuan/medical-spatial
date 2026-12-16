@@ -50,6 +50,14 @@ import {
   type Provenance,
   ProvenanceSchema,
   type RegularGrid,
+  type ReviewDiffSummary,
+  type ReviewEventRecord,
+  ReviewEventRecordSchema,
+  type ReviewRequestRecord,
+  ReviewRequestRecordSchema,
+  type ReviewSegmentDiffEntry,
+  type ReviewStatus,
+  ReviewStatusSchema,
   type RevisionAssetBinding,
   type RevisionRecord,
   RevisionRecordSchema,
@@ -64,6 +72,8 @@ import {
   type StoreVerifyIssue,
   type StoreVerifyReport,
   StoreVerifyReportSchema,
+  type ValidationReport,
+  ValidationReportSchema,
   type VolumePayload,
   VolumePayloadSchema,
   WORKSPACE_SCOPE_SENTINEL,
@@ -507,6 +517,70 @@ export interface RecordDraftNoOpReceiptResult {
   readonly output: Record<string, unknown>
   readonly receipt: OperationReceipt
   readonly replayed: boolean
+}
+
+export interface SubmitReviewRequestInput {
+  readonly projectId: string
+  readonly draftId: string
+  readonly expectedCandidate: ArtifactRef
+  readonly validationId: string
+  readonly contentHash: string
+  readonly expectedContentHash?: string
+  readonly comparisonBaseline: ArtifactRef
+  readonly summary: ReviewDiffSummary
+  readonly perSegmentDiffs: readonly ReviewSegmentDiffEntry[]
+  readonly reviewId?: string
+  readonly note?: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+}
+
+export interface SubmitReviewRequestResult {
+  readonly draft: DraftRecord
+  readonly review: ReviewRequestRecord
+  readonly currentApprovedHead: ArtifactRef | null
+  readonly isBaselineStale: boolean
+  readonly events: ReviewEventRecord[]
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+interface RawReviewRequestRow {
+  review_id: string
+  workspace_id: string
+  project_id: string
+  draft_id: string
+  artifact_id: string
+  base_revision: number
+  base_approved_revision: number | null
+  candidate_revision: number
+  content_hash: string
+  validation_id: string
+  status: string
+  created_at: string
+  updated_at: string
+}
+
+interface RawReviewEventRow {
+  event_id: string
+  review_id: string
+  actor_id: string
+  decision: string
+  reason: string | null
+  validation_id: string | null
+  created_at: string
+}
+
+interface StoredReviewDetailBlob {
+  readonly comparisonBaseline: ArtifactRef
+  readonly validationReport: ValidationReport
+  readonly submittedBy: string
+  readonly summary: ReviewDiffSummary
+  readonly perSegmentDiffs: ReviewSegmentDiffEntry[]
+  readonly note?: string
 }
 
 interface RawDraftRow {
@@ -6963,7 +7037,7 @@ export class WorkspaceStore {
          FROM operations
          WHERE workspace_id = ?
            AND project_id = ?
-           AND operation_name IN ('draft.create', 'annotation.applyStroke')
+           AND operation_name IN ('draft.create', 'annotation.applyStroke', 'draft.submitReview')
          ORDER BY created_at ASC, operation_id ASC`,
       )
       .all(this.workspaceId, safeProject) as unknown as RawOperationRow[]
@@ -8114,6 +8188,802 @@ export class WorkspaceStore {
       }
     }
     return null
+  }
+
+  listActiveJobIdsForDraft(projectId: string, draftId: string): string[] {
+    this.assertOpen()
+    const safeProject = assertSafeSegment(projectId, "projectId")
+    const safeDraft = assertSafeSegment(draftId, "draftId")
+    const rows = this.db
+      .prepare(
+        `SELECT job_id, input_json
+         FROM jobs
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND status IN ('queued', 'running', 'validating', 'cancelling')
+         ORDER BY created_at ASC, job_id ASC`,
+      )
+      .all(this.workspaceId, safeProject) as Array<{
+      job_id: string
+      input_json: string | null
+    }>
+    const matched: string[] = []
+    for (const row of rows) {
+      if (!row.input_json) continue
+      try {
+        const parsed = JSON.parse(row.input_json) as {
+          draftId?: unknown
+          input?: { draftId?: unknown }
+        }
+        if (
+          parsed.draftId === safeDraft ||
+          parsed.input?.draftId === safeDraft
+        ) {
+          matched.push(row.job_id)
+        }
+      } catch {
+        // ignore malformed input_json
+      }
+    }
+    return matched
+  }
+
+  listActiveJobIdsForArtifact(projectId: string, artifactId: string): string[] {
+    this.assertOpen()
+    const safeProject = assertSafeSegment(projectId, "projectId")
+    const safeArtifact = assertSafeSegment(artifactId, "artifactId")
+    const draftIds = new Set(
+      this.listDrafts({ projectId: safeProject, artifactId: safeArtifact }).map(
+        (d) => d.draftId,
+      ),
+    )
+    const rows = this.db
+      .prepare(
+        `SELECT job_id, input_json
+         FROM jobs
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND status IN ('queued', 'running', 'validating', 'cancelling')
+         ORDER BY created_at ASC, job_id ASC`,
+      )
+      .all(this.workspaceId, safeProject) as Array<{
+      job_id: string
+      input_json: string | null
+    }>
+    const matched: string[] = []
+    for (const row of rows) {
+      if (!row.input_json) continue
+      try {
+        const parsed = JSON.parse(row.input_json) as {
+          draftId?: unknown
+          artifactId?: unknown
+          targetArtifactId?: unknown
+          segmentation?: { id?: unknown }
+          candidate?: { id?: unknown }
+          input?: {
+            draftId?: unknown
+            artifactId?: unknown
+            segmentation?: { id?: unknown }
+          }
+        }
+        const nestedDraftId =
+          typeof parsed.draftId === "string"
+            ? parsed.draftId
+            : typeof parsed.input?.draftId === "string"
+              ? parsed.input.draftId
+              : null
+        if (
+          (nestedDraftId !== null && draftIds.has(nestedDraftId)) ||
+          parsed.artifactId === safeArtifact ||
+          parsed.targetArtifactId === safeArtifact ||
+          parsed.segmentation?.id === safeArtifact ||
+          parsed.candidate?.id === safeArtifact ||
+          parsed.input?.artifactId === safeArtifact ||
+          parsed.input?.segmentation?.id === safeArtifact
+        ) {
+          matched.push(row.job_id)
+        }
+      } catch {
+        // ignore malformed input_json
+      }
+    }
+    return matched
+  }
+
+  // --- Validation Reports & Review Requests (MS-34 / REV-01.a, Plan §5.5) ---
+
+  private validationMetaKey(validationId: string): string {
+    return `review.validation.${validationId}`
+  }
+
+  private reviewDetailMetaKey(reviewId: string): string {
+    return `review.request_detail.${reviewId}`
+  }
+
+  saveValidationReport(report: ValidationReport): ValidationReport {
+    this.assertOpen()
+    const parsed = ValidationReportSchema.parse(report)
+    const safeId = assertSafeSegment(parsed.validationId, "validationId")
+    this.setWorkspaceMetaJson(this.validationMetaKey(safeId), parsed)
+    return parsed
+  }
+
+  getValidationReport(validationId: string): ValidationReport | null {
+    this.assertOpen()
+    const safeId = assertSafeSegment(validationId, "validationId")
+    const raw = this.getWorkspaceMetaJson<unknown>(
+      this.validationMetaKey(safeId),
+    )
+    if (raw === null) return null
+    const parsed = ValidationReportSchema.safeParse(raw)
+    return parsed.success ? parsed.data : null
+  }
+
+  private hydrateReviewEventRow(row: RawReviewEventRow): ReviewEventRecord {
+    return ReviewEventRecordSchema.parse({
+      eventId: row.event_id,
+      reviewId: row.review_id,
+      actorId: row.actor_id,
+      decision: row.decision,
+      reason: row.reason,
+      validationId: row.validation_id,
+      createdAt: row.created_at,
+    })
+  }
+
+  private hydrateReviewRequestRow(
+    row: RawReviewRequestRow,
+  ): ReviewRequestRecord {
+    const detail = this.getWorkspaceMetaJson<StoredReviewDetailBlob>(
+      this.reviewDetailMetaKey(row.review_id),
+    )
+    const base: ArtifactRef = { id: row.artifact_id, revision: row.base_revision }
+    const baseApproved: ArtifactRef | null =
+      row.base_approved_revision !== null
+        ? { id: row.artifact_id, revision: row.base_approved_revision }
+        : null
+    const candidate: ArtifactRef = {
+      id: row.artifact_id,
+      revision: row.candidate_revision,
+    }
+    const storedValidation =
+      detail?.validationReport ?? this.getValidationReport(row.validation_id)
+    if (!detail || !storedValidation) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        `Review request "${row.review_id}" is missing immutable validation or diff metadata.`,
+        { details: { reviewId: row.review_id, validationId: row.validation_id } },
+      )
+    }
+
+    return ReviewRequestRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      reviewId: row.review_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      draftId: row.draft_id,
+      artifactId: row.artifact_id,
+      base,
+      baseApproved,
+      candidate,
+      comparisonBaseline: detail.comparisonBaseline,
+      contentHash: row.content_hash,
+      validationId: row.validation_id,
+      validationReport: storedValidation,
+      status: ReviewStatusSchema.parse(row.status),
+      submittedBy: detail.submittedBy,
+      submittedAt: row.created_at,
+      updatedAt: row.updated_at,
+      summary: detail.summary,
+      perSegmentDiffs: detail.perSegmentDiffs,
+      ...(detail.note !== undefined ? { note: detail.note } : {}),
+    })
+  }
+
+  private selectReviewRequestRow(
+    reviewId: string,
+  ): RawReviewRequestRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT review_id, workspace_id, project_id, draft_id, artifact_id,
+                base_revision, base_approved_revision, candidate_revision,
+                content_hash, validation_id, status, created_at, updated_at
+         FROM review_requests
+         WHERE review_id = ? AND workspace_id = ?`,
+      )
+      .get(reviewId, this.workspaceId) as RawReviewRequestRow | undefined
+  }
+
+  getReviewRequest(reviewId: string): ReviewRequestRecord | null {
+    this.assertOpen()
+    const safeId = assertSafeSegment(reviewId, "reviewId")
+    const row = this.selectReviewRequestRow(safeId)
+    return row ? this.hydrateReviewRequestRow(row) : null
+  }
+
+  listReviewEvents(reviewId: string): ReviewEventRecord[] {
+    this.assertOpen()
+    const safeId = assertSafeSegment(reviewId, "reviewId")
+    const rows = this.db
+      .prepare(
+        `SELECT event_id, review_id, actor_id, decision, reason, validation_id, created_at
+         FROM review_events
+         WHERE review_id = ?
+         ORDER BY created_at ASC, event_id ASC`,
+      )
+      .all(safeId) as unknown as RawReviewEventRow[]
+    return rows.map((row) => this.hydrateReviewEventRow(row))
+  }
+
+  listReviewRequests(filter: {
+    projectId: string
+    status?: ReviewStatus
+    artifactId?: string
+    draftId?: string
+  }): ReviewRequestRecord[] {
+    this.assertOpen()
+    const safeProject = assertSafeSegment(filter.projectId, "projectId")
+    const clauses: string[] = ["workspace_id = ?", "project_id = ?"]
+    const params: Array<string | number> = [this.workspaceId, safeProject]
+    if (filter.status) {
+      clauses.push("status = ?")
+      params.push(ReviewStatusSchema.parse(filter.status))
+    }
+    if (filter.artifactId) {
+      clauses.push("artifact_id = ?")
+      params.push(assertSafeSegment(filter.artifactId, "artifactId"))
+    }
+    if (filter.draftId) {
+      clauses.push("draft_id = ?")
+      params.push(assertSafeSegment(filter.draftId, "draftId"))
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT review_id, workspace_id, project_id, draft_id, artifact_id,
+                base_revision, base_approved_revision, candidate_revision,
+                content_hash, validation_id, status, created_at, updated_at
+         FROM review_requests
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at ASC, review_id ASC`,
+      )
+      .all(...params) as unknown as RawReviewRequestRow[]
+    return rows.map((row) => this.hydrateReviewRequestRow(row))
+  }
+
+  submitReviewRequest(
+    input: SubmitReviewRequestInput,
+  ): SubmitReviewRequestResult {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const draftId = assertSafeSegment(input.draftId, "draftId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const validationId = assertSafeSegment(input.validationId, "validationId")
+    const expectedCandidate = ArtifactRefSchema.parse(input.expectedCandidate)
+    const comparisonBaseline = ArtifactRefSchema.parse(input.comparisonBaseline)
+    const contentHash = normalizeSha256(input.contentHash, "contentHash")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const requestedReviewId = input.reviewId
+      ? assertSafeSegment(input.reviewId, "reviewId")
+      : `revreq-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const eventId = `revevt-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "draft.submitReview",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "draft.submitReview" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "draft.submitReview",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const storedReviewId =
+          typeof storedOutput.reviewId === "string"
+            ? storedOutput.reviewId
+            : requestedReviewId
+        const review = this.getReviewRequest(storedReviewId)
+        const draftRow = this.selectDraftRow(draftId)
+        if (!review || !draftRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Review request "${storedReviewId}" or draft "${draftId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        const currentApprovedHead = this.getApprovedHead(review.artifactId)
+        const isBaselineStale =
+          (review.baseApproved === null && currentApprovedHead !== null) ||
+          (review.baseApproved !== null &&
+            (currentApprovedHead === null ||
+              currentApprovedHead.id !== review.baseApproved.id ||
+              currentApprovedHead.revision !== review.baseApproved.revision))
+        const events = this.listReviewEvents(review.reviewId)
+        return {
+          draft: this.hydrateDraftRow(draftRow),
+          review,
+          currentApprovedHead,
+          isBaselineStale,
+          events,
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const draftRow = this.selectDraftRow(draftId)
+      if (!draftRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Draft "${draftId}" does not exist.`,
+          { details: { draftId } },
+        )
+      }
+      if (draftRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Draft "${draftId}" does not belong to project "${projectId}".`,
+          { details: { draftId, projectId } },
+        )
+      }
+      if (draftRow.status !== "open") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" has status "${draftRow.status}" and cannot be submitted for review.`,
+          {
+            details: {
+              reason: "DRAFT_NOT_OPEN",
+              draftId,
+              status: draftRow.status,
+            },
+            suggestions: [
+              "Open a new draft via draft.create to make further edits or start a new review submission.",
+            ],
+          },
+        )
+      }
+      if (
+        draftRow.artifact_id !== expectedCandidate.id ||
+        draftRow.head_revision !== expectedCandidate.revision
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedCandidate.id}@${expectedCandidate.revision}.`,
+          {
+            details: {
+              reason: "STALE_DRAFT_HEAD",
+              draftId,
+              artifactId: draftRow.artifact_id,
+              expectedCandidate,
+              currentHead: {
+                id: draftRow.artifact_id,
+                revision: draftRow.head_revision,
+              },
+            },
+            suggestions: [
+              "Inspect the current draft head via draft.inspect, validate the latest head, and re-submit.",
+            ],
+          },
+        )
+      }
+
+      const activeJobIds = this.listActiveJobIdsForDraft(projectId, draftId)
+      if (activeJobIds.length > 0) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Draft "${draftId}" has ${activeJobIds.length} active unconfirmed job(s) and cannot be frozen for review yet.`,
+          {
+            retryable: true,
+            details: {
+              reason: "PENDING_OPERATIONS",
+              draftId,
+              activeJobIds,
+            },
+            suggestions: [
+              "Wait for active draft jobs (such as checkpoint compaction or async edits) to reach a terminal state before submitting for review.",
+            ],
+          },
+        )
+      }
+
+      if (input.expectedContentHash !== undefined) {
+        const expectedNorm = normalizeSha256(
+          input.expectedContentHash,
+          "expectedContentHash",
+        )
+        if (expectedNorm !== contentHash) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Expected contentHash "${expectedNorm}" does not match candidate ${expectedCandidate.id}@${expectedCandidate.revision} contentHash "${contentHash}".`,
+            {
+              details: {
+                reason: "DIGEST_MISMATCH",
+                draftId,
+                candidate: expectedCandidate,
+                expectedContentHash: expectedNorm,
+                actualContentHash: contentHash,
+              },
+              suggestions: [
+                "Re-run review.validateCandidate on the current candidate revision to obtain its authoritative contentHash.",
+              ],
+            },
+          )
+        }
+      }
+
+      const validationReport = this.getValidationReport(validationId)
+      if (!validationReport) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Validation report "${validationId}" does not exist.`,
+          {
+            details: {
+              reason: "VALIDATION_NOT_FOUND",
+              draftId,
+              validationId,
+            },
+            suggestions: [
+              `Run review.validateCandidate on ${expectedCandidate.id}@${expectedCandidate.revision} first.`,
+            ],
+          },
+        )
+      }
+      if (
+        validationReport.workspaceId !== this.workspaceId ||
+        validationReport.projectId !== projectId
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Validation report "${validationId}" does not belong to project "${projectId}".`,
+          { details: { validationId, projectId } },
+        )
+      }
+      if (!validationReport.passed) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Validation report "${validationId}" did not pass and cannot authorize review submission.`,
+          {
+            details: {
+              reason: "VALIDATION_FAILED",
+              draftId,
+              validationId,
+              failedChecks: validationReport.checks
+                .filter((c) => !c.passed)
+                .map((c) => ({ checkId: c.checkId, kind: c.kind, message: c.message })),
+            },
+            suggestions: [
+              "Resolve all failed validation checks and re-run review.validateCandidate before submitting.",
+            ],
+          },
+        )
+      }
+      if (
+        validationReport.candidate.id !== expectedCandidate.id ||
+        validationReport.candidate.revision !== expectedCandidate.revision ||
+        validationReport.contentHash !== contentHash
+      ) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Validation report "${validationId}" is bound to ${validationReport.candidate.id}@${validationReport.candidate.revision} (${validationReport.contentHash}), not ${expectedCandidate.id}@${expectedCandidate.revision} (${contentHash}).`,
+          {
+            details: {
+              reason: "VALIDATION_MISMATCH",
+              draftId,
+              validationId,
+              expectedCandidate,
+              reportCandidate: validationReport.candidate,
+              actualContentHash: contentHash,
+              reportContentHash: validationReport.contentHash,
+            },
+            suggestions: [
+              `Run review.validateCandidate on ${expectedCandidate.id}@${expectedCandidate.revision} to obtain a matching validationId.`,
+            ],
+          },
+        )
+      }
+
+      const existingReview = this.selectReviewRequestRow(requestedReviewId)
+      if (existingReview) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Review request "${requestedReviewId}" already exists.`,
+          { details: { reviewId: requestedReviewId } },
+        )
+      }
+
+      // Freeze draft status to 'submitted'
+      this.db
+        .prepare(
+          `UPDATE drafts
+           SET status = 'submitted', updated_at = ?
+           WHERE draft_id = ? AND workspace_id = ?`,
+        )
+        .run(now, draftId, this.workspaceId)
+
+      // Insert immutable review_requests row
+      this.db
+        .prepare(
+          `INSERT INTO review_requests (
+            review_id, workspace_id, project_id, draft_id, artifact_id,
+            base_revision, base_approved_revision, candidate_revision,
+            content_hash, validation_id, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        )
+        .run(
+          requestedReviewId,
+          this.workspaceId,
+          projectId,
+          draftId,
+          draftRow.artifact_id,
+          draftRow.base_revision,
+          draftRow.base_approved_revision,
+          expectedCandidate.revision,
+          contentHash,
+          validationId,
+          now,
+          now,
+        )
+
+      // Append submitted review_event
+      this.db
+        .prepare(
+          `INSERT INTO review_events (
+            event_id, review_id, actor_id, decision, reason, validation_id, created_at
+          ) VALUES (?, ?, ?, 'submitted', ?, ?, ?)`,
+        )
+        .run(
+          eventId,
+          requestedReviewId,
+          actorId,
+          input.note ?? null,
+          validationId,
+          now,
+        )
+
+      const detailBlob: StoredReviewDetailBlob = {
+        comparisonBaseline,
+        validationReport,
+        submittedBy: actorId,
+        summary: input.summary,
+        perSegmentDiffs: [...input.perSegmentDiffs],
+        ...(input.note !== undefined ? { note: input.note } : {}),
+      }
+      this.db
+        .prepare(
+          `INSERT INTO workspace_meta (key, value)
+           VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(
+          this.reviewDetailMetaKey(requestedReviewId),
+          JSON.stringify(detailBlob),
+        )
+
+      const baseRef: ArtifactRef = {
+        id: draftRow.artifact_id,
+        revision: draftRow.base_revision,
+      }
+      const baseApprovedRef: ArtifactRef | null =
+        draftRow.base_approved_revision !== null
+          ? {
+              id: draftRow.artifact_id,
+              revision: draftRow.base_approved_revision,
+            }
+          : null
+
+      const approvedRow = this.db
+        .prepare(
+          "SELECT approved_revision FROM approved_heads WHERE artifact_id = ?",
+        )
+        .get(draftRow.artifact_id) as { approved_revision: number } | undefined
+      const currentApprovedHead: ArtifactRef | null = approvedRow
+        ? { id: draftRow.artifact_id, revision: approvedRow.approved_revision }
+        : null
+      const isBaselineStale =
+        (baseApprovedRef === null && currentApprovedHead !== null) ||
+        (baseApprovedRef !== null &&
+          (currentApprovedHead === null ||
+            currentApprovedHead.id !== baseApprovedRef.id ||
+            currentApprovedHead.revision !== baseApprovedRef.revision))
+
+      const draft = DraftRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        draftId,
+        workspaceId: this.workspaceId,
+        projectId,
+        artifactId: draftRow.artifact_id,
+        base: baseRef,
+        baseApproved: baseApprovedRef,
+        head: expectedCandidate,
+        authorId: draftRow.author_id,
+        status: "submitted",
+        createdAt: draftRow.created_at,
+        updatedAt: now,
+      })
+
+      const review = ReviewRequestRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        reviewId: requestedReviewId,
+        workspaceId: this.workspaceId,
+        projectId,
+        draftId,
+        artifactId: draftRow.artifact_id,
+        base: baseRef,
+        baseApproved: baseApprovedRef,
+        candidate: expectedCandidate,
+        comparisonBaseline,
+        contentHash,
+        validationId,
+        validationReport,
+        status: "pending",
+        submittedBy: actorId,
+        submittedAt: now,
+        updatedAt: now,
+        summary: input.summary,
+        perSegmentDiffs: [...input.perSegmentDiffs],
+        ...(input.note !== undefined ? { note: input.note } : {}),
+      })
+
+      const events: ReviewEventRecord[] = [
+        ReviewEventRecordSchema.parse({
+          eventId,
+          reviewId: requestedReviewId,
+          actorId,
+          decision: "submitted",
+          reason: input.note ?? null,
+          validationId,
+          createdAt: now,
+        }),
+      ]
+
+      const output: Record<string, unknown> = {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: this.workspaceId,
+        projectId,
+        reviewId: requestedReviewId,
+        draftId,
+        draft,
+        review,
+        currentApprovedHead,
+        isBaselineStale,
+        events,
+      }
+
+      this.insertOperationRowInTx({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "draft.submitReview",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        artifactId: expectedCandidate.id,
+        artifactRevision: expectedCandidate.revision,
+        resultJson: JSON.stringify(output),
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventPayload = {
+        reviewId: requestedReviewId,
+        draftId,
+        base: baseRef,
+        baseApproved: baseApprovedRef,
+        candidate: expectedCandidate,
+        comparisonBaseline,
+        contentHash,
+        validationId,
+        status: "pending",
+        isEmptyDiff: input.summary.isEmptyDiff,
+        changedSegmentCount: input.summary.changedSegmentCount,
+      }
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "review.submitted",
+          operationId,
+          expectedCandidate.id,
+          expectedCandidate.revision,
+          actorId,
+          JSON.stringify(eventPayload),
+          now,
+        )
+
+      this.db.exec("COMMIT;")
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "review.submitted",
+        operationId,
+        artifactRef: expectedCandidate,
+        actorId,
+        payload: eventPayload,
+        createdAt: now,
+      })
+
+      const receipt = OperationReceiptSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        operationId,
+        operationName: "draft.submitReview",
+        operationVersion,
+        workspaceId: this.workspaceId,
+        projectId,
+        actorId,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: expectedCandidate,
+        result: output,
+        error: null,
+        replayed: false,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      if (emittedEvent) {
+        this.emitEventToListeners(emittedEvent)
+      }
+
+      return {
+        draft,
+        review,
+        currentApprovedHead,
+        isBaselineStale,
+        events,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to submit review request in SQLite transaction.",
+        { cause: err },
+      )
+    }
   }
 
   promoteVerifiedStagedAssetToCas(input: {

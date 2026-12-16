@@ -39,6 +39,8 @@ import {
   type DraftRedoOutput,
   DraftRedoOutputSchema,
   type DraftStatus,
+  type DraftSubmitReviewOutput,
+  DraftSubmitReviewOutputSchema,
   type DraftUndoOutput,
   DraftUndoOutputSchema,
   type ErrorCode,
@@ -84,6 +86,18 @@ import {
   ProjectListOutputSchema,
   type ProjectRecord,
   type RegularGrid,
+  type ReviewDiffSummary,
+  type ReviewEventRecord,
+  type ReviewInspectOutput,
+  ReviewInspectOutputSchema,
+  type ReviewListOutput,
+  ReviewListOutputSchema,
+  type ReviewRequestRecord,
+  type ReviewSegmentDiffEntry,
+  type ReviewSliceDiffEntry,
+  type ReviewStatus,
+  type ReviewValidateCandidateOutput,
+  ReviewValidateCandidateOutputSchema,
   type RgbColor,
   SERVICE_PROTOCOL_VERSION,
   type SegmentationBooleanOutput,
@@ -148,6 +162,8 @@ import {
   type UploadFileStageData,
   type UploadSession,
   UploadSessionResponseSchema,
+  type ValidationCheckItem,
+  type ValidationReport,
   type Vec2,
   type Vec3,
   type ViewerSnapshotOutput,
@@ -187,6 +203,18 @@ export {
   type MeshRole,
   type SpatialInspectMeshOutput,
   type SpatialReconstructOutput,
+  type ValidationCheckItem,
+  type ValidationReport,
+  type ReviewStatus,
+  type ReviewEventRecord,
+  type ReviewSliceDiffEntry,
+  type ReviewSegmentDiffEntry,
+  type ReviewDiffSummary,
+  type ReviewRequestRecord,
+  type ReviewValidateCandidateOutput,
+  type DraftSubmitReviewOutput,
+  type ReviewInspectOutput,
+  type ReviewListOutput,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -627,6 +655,40 @@ export interface DraftCreateResult extends DraftCreateOutput {
 export interface DraftListOptions {
   readonly artifactId?: string
   readonly status?: DraftStatus
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewValidateCandidateOptions {
+  readonly candidate: ArtifactRef
+  readonly draftId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftSubmitReviewOptions {
+  readonly draftId: string
+  readonly expectedCandidate: ArtifactRef
+  readonly validationId?: string
+  readonly expectedContentHash?: string
+  readonly reviewId?: string
+  readonly note?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface DraftSubmitReviewResult extends DraftSubmitReviewOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ReviewInspectOptions {
+  readonly includeSliceBreakdown?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface ReviewListOptions {
+  readonly status?: ReviewStatus
+  readonly artifactId?: string
+  readonly draftId?: string
   readonly signal?: AbortSignal
 }
 
@@ -1599,6 +1661,23 @@ export class ProjectClient {
     updateSegmentSemantics: (
       options: UpdateSegmentSemanticsOptions,
     ) => Promise<UpdateSegmentSemanticsResult>
+    submitReview: (
+      options: DraftSubmitReviewOptions,
+    ) => Promise<DraftSubmitReviewResult>
+  }
+
+  readonly reviews: {
+    validateCandidate: (
+      options: ReviewValidateCandidateOptions,
+    ) => Promise<ReviewValidateCandidateOutput>
+    submit: (
+      options: DraftSubmitReviewOptions,
+    ) => Promise<DraftSubmitReviewResult>
+    inspect: (
+      reviewId: string,
+      options?: ReviewInspectOptions,
+    ) => Promise<ReviewInspectOutput>
+    list: (options?: ReviewListOptions) => Promise<ReviewListOutput>
   }
 
   readonly history: {
@@ -1786,6 +1865,18 @@ export class ProjectClient {
       applyPatch: (options: ApplyPatchOptions) => this.applyPatch(options),
       updateSegmentSemantics: (options: UpdateSegmentSemanticsOptions) =>
         this.updateSegmentSemantics(options),
+      submitReview: (options: DraftSubmitReviewOptions) =>
+        this.submitDraftReview(options),
+    })
+
+    this.reviews = Object.freeze({
+      validateCandidate: (options: ReviewValidateCandidateOptions) =>
+        this.validateReviewCandidate(options),
+      submit: (options: DraftSubmitReviewOptions) =>
+        this.submitDraftReview(options),
+      inspect: (reviewId: string, options?: ReviewInspectOptions) =>
+        this.inspectReview(reviewId, options),
+      list: (options?: ReviewListOptions) => this.listReviews(options),
     })
 
     this.history = Object.freeze({
@@ -2610,6 +2701,97 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "draft.list")
     return DraftListOutputSchema.parse(syncRes.data)
+  }
+
+  async validateReviewCandidate(
+    options: ReviewValidateCandidateOptions,
+  ): Promise<ReviewValidateCandidateOutput> {
+    const res = await this.executeOperation<ReviewValidateCandidateOutput>(
+      "review.validateCandidate",
+      {
+        candidate: options.candidate,
+        ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.validateCandidate")
+    return ReviewValidateCandidateOutputSchema.parse(syncRes.data)
+  }
+
+  async submitDraftReview(
+    options: DraftSubmitReviewOptions,
+  ): Promise<DraftSubmitReviewResult> {
+    const res = await this.executeOperation<DraftSubmitReviewOutput>(
+      "draft.submitReview",
+      {
+        draftId: options.draftId,
+        expectedCandidate: options.expectedCandidate,
+        ...(options.validationId !== undefined
+          ? { validationId: options.validationId }
+          : {}),
+        ...(options.expectedContentHash !== undefined
+          ? { expectedContentHash: options.expectedContentHash }
+          : {}),
+        ...(options.reviewId !== undefined
+          ? { reviewId: options.reviewId }
+          : {}),
+        ...(options.note !== undefined ? { note: options.note } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "draft.submitReview")
+    const data = DraftSubmitReviewOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in draft.submitReview response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "draft.submitReview",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectReview(
+    reviewId: string,
+    options?: ReviewInspectOptions,
+  ): Promise<ReviewInspectOutput> {
+    const res = await this.executeOperation<ReviewInspectOutput>(
+      "review.inspect",
+      {
+        reviewId,
+        ...(options?.includeSliceBreakdown !== undefined
+          ? { includeSliceBreakdown: options.includeSliceBreakdown }
+          : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.inspect")
+    return ReviewInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async listReviews(options?: ReviewListOptions): Promise<ReviewListOutput> {
+    const res = await this.executeOperation<ReviewListOutput>(
+      "review.list",
+      {
+        ...(options?.status !== undefined ? { status: options.status } : {}),
+        ...(options?.artifactId !== undefined
+          ? { artifactId: options.artifactId }
+          : {}),
+        ...(options?.draftId !== undefined ? { draftId: options.draftId } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "review.list")
+    return ReviewListOutputSchema.parse(syncRes.data)
   }
 
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {

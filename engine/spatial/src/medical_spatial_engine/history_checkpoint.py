@@ -352,6 +352,7 @@ def decode_or_recover_segment_mask(
     allowed_root: str | pathlib.Path | None = None,
     allowed_input_root: str | pathlib.Path | None = None,
     emit_stderr: Callable[[str], None] | None = None,
+    force_recompute_digests: bool = False,
 ) -> tuple[np.ndarray, list[str], str, str, list[dict[str, Any]], float]:
     """Decode a segment's D05 checkpoint, falling back to an intact older checkpoint + XOR patch chain on CORRUPT_ASSET.
 
@@ -377,7 +378,7 @@ def decode_or_recover_segment_mask(
             allowed_input_root=allowed_input_root,
         )
         raw_slice_digests = list(segment_spec.get("sliceDigestsSha256") or [])
-        if len(raw_slice_digests) == nz:
+        if not force_recompute_digests and len(raw_slice_digests) == nz:
             slice_digests = [str(d) for d in raw_slice_digests]
             logical_sha = _logical_mask_sha256_from_slice_digests(nx, ny, nz, slice_digests)
             if logical_sha != expected_logical:
@@ -939,6 +940,7 @@ def run_history_diff_operation(
     to_segments = payload.get("toSegments")
     filter_segment_ids = payload.get("segmentIds")
     emit_patches = bool(payload.get("emitPatches", False))
+    verify_masks = bool(payload.get("verifyMasks", False))
     output_dir = payload.get("outputDir")
     allowed_root = payload.get("allowedRoot")
     allowed_input_root = payload.get("allowedInputRoot")
@@ -1009,7 +1011,7 @@ def run_history_diff_operation(
         from_logical_decl = str(from_seg["logicalMaskSha256"])
         to_logical_decl = str(to_seg["logicalMaskSha256"])
 
-        if from_logical_decl == to_logical_decl and not emit_patches:
+        if from_logical_decl == to_logical_decl and not emit_patches and not verify_masks:
             v_before = int(from_seg["voxelCount"])
             v_after = int(to_seg["voxelCount"])
             vol_before = v_before * voxel_volume_mm3
@@ -1035,6 +1037,47 @@ def run_history_diff_operation(
                     "afterDigestSha256": to_logical_decl,
                     "beforeObjectDigestSha256": str(from_seg["objectDigestSha256"]),
                     "afterObjectDigestSha256": str(to_seg["objectDigestSha256"]),
+                    "perSliceDiffs": [],
+                }
+            )
+            continue
+
+        if from_logical_decl == to_logical_decl and verify_masks and not emit_patches:
+            to_mask, _to_slices, to_logical, to_obj, to_diags, _ = (
+                decode_or_recover_segment_mask(
+                    regular_grid=canonical_grid,
+                    segment_spec=to_seg,
+                    allowed_root=allowed_root,
+                    allowed_input_root=allowed_input_root,
+                    emit_stderr=emit_stderr,
+                    force_recompute_digests=True,
+                )
+            )
+            diagnostics.extend(to_diags)
+            v_recounted = int(np.count_nonzero(to_mask))
+            vol_recounted = v_recounted * voxel_volume_mm3
+            segment_entries.append(
+                {
+                    "segmentId": seg_id,
+                    "segmentNumber": seg_num,
+                    "label": seg_label,
+                    "unchanged": True,
+                    "addedVoxels": 0,
+                    "removedVoxels": 0,
+                    "netDeltaVoxels": 0,
+                    "voxelCountBefore": v_recounted,
+                    "voxelCountAfter": v_recounted,
+                    "volumeBeforeMm3": _norm_zero(round(vol_recounted, 6)),
+                    "volumeAfterMm3": _norm_zero(round(vol_recounted, 6)),
+                    "volumeDeltaMm3": 0.0,
+                    "volumeDeltaMl": 0.0,
+                    "changedSlices": [],
+                    "changedBboxIjk": None,
+                    "beforeDigestSha256": to_logical,
+                    "afterDigestSha256": to_logical,
+                    "beforeObjectDigestSha256": to_obj,
+                    "afterObjectDigestSha256": to_obj,
+                    "perSliceDiffs": [],
                 }
             )
             continue
@@ -1046,6 +1089,7 @@ def run_history_diff_operation(
                 allowed_root=allowed_root,
                 allowed_input_root=allowed_input_root,
                 emit_stderr=emit_stderr,
+                force_recompute_digests=verify_masks,
             )
         )
         diagnostics.extend(from_diags)
@@ -1057,6 +1101,7 @@ def run_history_diff_operation(
                 allowed_root=allowed_root,
                 allowed_input_root=allowed_input_root,
                 emit_stderr=emit_stderr,
+                force_recompute_digests=verify_masks,
             )
         )
         diagnostics.extend(to_diags)
@@ -1076,6 +1121,34 @@ def run_history_diff_operation(
         ]
         changed_bbox = _tight_bbox_ijk(xor_mask)
         seg_unchanged = added_voxels == 0 and removed_voxels == 0
+
+        per_slice_diffs: list[dict[str, Any]] = []
+        for z in changed_slices:
+            fm_z = from_mask[z]
+            tm_z = to_mask[z]
+            xm_z = xor_mask[z]
+            s_added = int(np.count_nonzero((fm_z == 0) & (tm_z == 1)))
+            s_removed = int(np.count_nonzero((fm_z == 1) & (tm_z == 0)))
+            s_before = int(np.count_nonzero(fm_z))
+            s_after = int(np.count_nonzero(tm_z))
+            y_occ = np.flatnonzero(xm_z.any(axis=1))
+            x_occ = np.flatnonzero(xm_z.any(axis=0))
+            s_bbox2d = (
+                [int(x_occ[0]), int(x_occ[-1]) + 1, int(y_occ[0]), int(y_occ[-1]) + 1]
+                if x_occ.size > 0 and y_occ.size > 0
+                else None
+            )
+            per_slice_diffs.append(
+                {
+                    "zIndex": int(z),
+                    "addedVoxels": s_added,
+                    "removedVoxels": s_removed,
+                    "netDeltaVoxels": s_added - s_removed,
+                    "voxelCountBefore": s_before,
+                    "voxelCountAfter": s_after,
+                    "changedBbox2d": s_bbox2d,
+                }
+            )
 
         if not seg_unchanged:
             changed_seg_count += 1
@@ -1103,6 +1176,7 @@ def run_history_diff_operation(
                 "afterDigestSha256": to_logical,
                 "beforeObjectDigestSha256": from_obj,
                 "afterObjectDigestSha256": to_obj,
+                "perSliceDiffs": per_slice_diffs,
             }
         )
 
