@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
+import { gzipSync } from "node:zlib"
 import {
   CORE_PROTOCOL_VERSION,
   CORE_RELEASE_VERSION,
@@ -30,6 +31,7 @@ import {
   buildWebSbom,
   createDeterministicTarGz,
   extractTarGzSafe,
+  readNpmLicenseFromPnpmStore,
   validateWebSbomDocument,
 } from "./web-release-lib.mjs"
 
@@ -207,6 +209,202 @@ test("Studio offline bundle has zero external CDN/font URLs and deterministic ta
       // ignore transient cleanup delay
     }
   }
+})
+
+function buildCraftedTarGz(entries) {
+  const chunks = []
+  for (const entry of entries) {
+    const header = Buffer.alloc(512, 0)
+    const data = entry.data ? Buffer.from(entry.data) : Buffer.alloc(0)
+    const declaredSize = entry.declaredSize ?? data.byteLength
+    header.write(entry.name, 0, 100, "utf8")
+    header.write("0000644\0", 100, "ascii")
+    header.write("0000000\0", 108, "ascii")
+    header.write("0000000\0", 116, "ascii")
+    header.write(`${declaredSize.toString(8).padStart(11, "0")}\0`, 124, "ascii")
+    header.write("00000000000\0", 136, "ascii")
+    header.fill(0x20, 148, 156)
+    header[156] = entry.typeFlag ?? 0x30
+    header.write("ustar\0", 257, "ascii")
+    header.write("00", 263, "ascii")
+    let sum = 0
+    for (let i = 0; i < 512; i += 1) sum += header[i]
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii")
+    chunks.push(header)
+    if (data.byteLength > 0) {
+      chunks.push(data)
+      const rem = data.byteLength % 512
+      if (rem !== 0) chunks.push(Buffer.alloc(512 - rem, 0))
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0))
+  return gzipSync(Buffer.concat(chunks))
+}
+
+test("extractTarGzSafe rejects Windows drive escapes, symlinks, hardlinks, PAX, GNU LongName, collisions & duplicate paths fail-closed (B1)", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ms70-tar-sec-"))
+  try {
+    const cases = [
+      {
+        label: "windows-backslash-drive",
+        entries: [{ name: "C:\\evil.txt", data: "pwned" }],
+      },
+      {
+        label: "windows-relative-drive",
+        entries: [{ name: "Z:evil-rel.txt", data: "pwned" }],
+      },
+      {
+        label: "symlink-0x32",
+        entries: [{ name: "link.txt", typeFlag: 0x32, data: "" }],
+      },
+      {
+        label: "hardlink-0x31",
+        entries: [{ name: "hlink.txt", typeFlag: 0x31, data: "" }],
+      },
+      {
+        label: "pax-header-0x78",
+        entries: [{ name: "PaxHeader/foo", typeFlag: 0x78, data: "12 path=ok\n" }],
+      },
+      {
+        label: "gnu-longname-0x4c",
+        entries: [{ name: "././@LongLink", typeFlag: 0x4c, data: "longname.txt\0" }],
+      },
+      {
+        label: "duplicate-normalized-path",
+        entries: [
+          { name: "a/b.txt", data: "first" },
+          { name: "./a/b.txt", data: "second" },
+        ],
+      },
+      {
+        label: "duplicate-case-folded-path",
+        entries: [
+          { name: "a/b.txt", data: "first" },
+          { name: "a/B.txt", data: "second" },
+        ],
+      },
+      {
+        label: "file-vs-parent-dir-collision",
+        entries: [
+          { name: "a/b", data: "file" },
+          { name: "a/b/c.txt", data: "child" },
+        ],
+      },
+      {
+        label: "size-out-of-bounds",
+        entries: [{ name: "trunc.txt", data: "hi", declaredSize: 65536 }],
+      },
+    ]
+
+    for (const tc of cases) {
+      const tgzPath = join(tmp, `${tc.label}.tar.gz`)
+      const outDir = join(tmp, `out-${tc.label}`)
+      writeFileSync(tgzPath, buildCraftedTarGz(tc.entries))
+      assert.throws(
+        () => extractTarGzSafe(tgzPath, outDir),
+        `Expected extractTarGzSafe to reject adversarial archive "${tc.label}"`,
+      )
+      assert.equal(
+        existsSync(outDir),
+        false,
+        `Rejected archive "${tc.label}" must not leave partial extracted files on disk`,
+      )
+    }
+  } finally {
+    try {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    } catch {
+      // ignore transient cleanup delay
+    }
+  }
+})
+
+test("auditStudioOfflineBundle rejects external https, protocol-relative //, CSS url(), and CSS @import remote URLs (B2)", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ms70-offline-sec-"))
+  try {
+    function makeBundle(name, { html, css, js }) {
+      const dir = join(tmp, name)
+      mkdirSync(join(dir, "assets"), { recursive: true })
+      writeFileSync(join(dir, "index.html"), html, "utf8")
+      writeFileSync(join(dir, "assets", "app.css"), css, "utf8")
+      writeFileSync(join(dir, "assets", "app.js"), js, "utf8")
+      writeFileSync(join(dir, "assets", "geist.woff2"), Buffer.from("wOF2"))
+      return dir
+    }
+
+    const baseHtml = '<!doctype html><html><head><link rel="stylesheet" href="./assets/app.css"></head><body><script type="module" src="./assets/app.js"></script></body></html>'
+    const baseCss = '@font-face { font-family: Geist; src: url("./geist.woff2") format("woff2"); }'
+    const baseJs = 'console.log("strictly offline");'
+
+    // Clean baseline passes
+    const cleanAudit = auditStudioOfflineBundle(
+      makeBundle("clean", { html: baseHtml, css: baseCss, js: baseJs }),
+    )
+    assert.equal(cleanAudit.ok, true)
+
+    const adversarial = [
+      {
+        name: "html-google-fonts",
+        html: baseHtml.replace("</head>", '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter"></head>'),
+        css: baseCss,
+        js: baseJs,
+      },
+      {
+        name: "html-protocol-relative-script",
+        html: baseHtml.replace("</body>", '<script src="//cdn.example.com/app.js"></script></body>'),
+        css: baseCss,
+        js: baseJs,
+      },
+      {
+        name: "css-https-url",
+        html: baseHtml,
+        css: `${baseCss}\n.x { background: url(https://evil.test/font.woff2); }`,
+        js: baseJs,
+      },
+      {
+        name: "css-protocol-relative-url",
+        html: baseHtml,
+        css: `${baseCss}\n.x { background: url(//evil.test/font.woff2); }`,
+        js: baseJs,
+      },
+      {
+        name: "css-remote-import",
+        html: baseHtml,
+        css: `@import "https://evil.test/styles.css";\n${baseCss}`,
+        js: baseJs,
+      },
+      {
+        name: "js-protocol-relative-literal",
+        html: baseHtml,
+        css: baseCss,
+        js: 'const cdn = "//cdn.example.com/app.js"; console.log(cdn);',
+      },
+    ]
+
+    for (const tc of adversarial) {
+      const res = auditStudioOfflineBundle(makeBundle(tc.name, tc))
+      assert.equal(
+        res.ok,
+        false,
+        `Expected auditStudioOfflineBundle to reject "${tc.name}"`,
+      )
+      assert.ok(
+        res.externalCdnMatches.length >= 1,
+        `Expected externalCdnMatches >= 1 for "${tc.name}"`,
+      )
+    }
+  } finally {
+    try {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    } catch {
+      // ignore transient cleanup delay
+    }
+  }
+})
+
+test("readNpmLicenseFromPnpmStore reads hash-truncated pnpm store package licenses directly from disk", () => {
+  const lic = readNpmLicenseFromPnpmStore(REPO_ROOT, "@cornerstonejs/metadata", "5.29.5")
+  assert.equal(lic, "MIT")
 })
 
 test("live upgrade-failure rollback preserves workspaceId, projectId & approvedHead after v999 schema rejection", async () => {

@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
-import { dirname, join, relative, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { gunzipSync, gzipSync } from "node:zlib"
 import {
   CORE_CONTRACT_SCHEMA_VERSION,
@@ -295,23 +295,35 @@ export function readNpmLicenseFromPnpmStore(repoRoot, pkgName, version) {
     const escaped = pkgName.replace("/", "+")
     const prefix = `${escaped}@${version}`
     try {
-      for (const entry of readdirSync(pnpmDir)) {
-        if (entry === prefix || entry.startsWith(`${prefix}_`)) {
-          const pkgJsonPath = join(
-            pnpmDir,
-            entry,
-            "node_modules",
-            ...pkgName.split("/"),
-            "package.json",
-          )
-          if (existsSync(pkgJsonPath)) {
-            const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf8"))
-            if (parsed.license) {
-              return normalizeSpdxLicense(parsed.license, pkgName)
-            }
-            if (Array.isArray(parsed.licenses) && parsed.licenses[0]?.type) {
-              return normalizeSpdxLicense(parsed.licenses[0].type, pkgName)
-            }
+      const entries = readdirSync(pnpmDir)
+      // Prefer exact/peer-suffixed match first, then pnpm hash-truncated folders (`<escaped>@...`)
+      // verifying exact `parsed.version === version` so packages like `@cornerstonejs/metadata@5.29.5`
+      // read directly from disk instead of hitting fallbacks.
+      const candidates = [
+        ...entries.filter((e) => e === prefix || e.startsWith(`${prefix}_`)),
+        ...entries.filter(
+          (e) =>
+            e.startsWith(`${escaped}@`) &&
+            e !== prefix &&
+            !e.startsWith(`${prefix}_`),
+        ),
+      ]
+      for (const entry of candidates) {
+        const pkgJsonPath = join(
+          pnpmDir,
+          entry,
+          "node_modules",
+          ...pkgName.split("/"),
+          "package.json",
+        )
+        if (existsSync(pkgJsonPath)) {
+          const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf8"))
+          if (parsed.version && parsed.version !== version) continue
+          if (parsed.license) {
+            return normalizeSpdxLicense(parsed.license, pkgName)
+          }
+          if (Array.isArray(parsed.licenses) && parsed.licenses[0]?.type) {
+            return normalizeSpdxLicense(parsed.licenses[0].type, pkgName)
           }
         }
       }
@@ -956,9 +968,15 @@ export function auditStudioOfflineBundle(distDir) {
   }
 
   const indexHtml = readFileSync(indexPath, "utf8")
-  const externalTagRe = /(?:href|src)\s*=\s*["']https?:\/\//gi
-  if (externalTagRe.test(indexHtml)) {
-    issues.push("index.html contains external http(s) <script> or <link> URL.")
+  const htmlExternalTagRe = /(?:href|src)\s*=\s*["']\s*(?:https?:)?\/\//gi
+  const htmlExternalSrcsetRe = /srcset\s*=\s*["'][^"']*(?:https?:)?\/\/[^"']*["']/gi
+  const externalCdnMatches = []
+
+  if (htmlExternalTagRe.test(indexHtml) || htmlExternalSrcsetRe.test(indexHtml)) {
+    externalCdnMatches.push({ file: "index.html", match: "html-external-url" })
+    issues.push(
+      "index.html contains external http(s) or protocol-relative (//) <script>, <link>, or srcset URL.",
+    )
   }
 
   const FORBIDDEN_CDN_OR_LLM_HOSTS = [
@@ -987,7 +1005,6 @@ export function auditStudioOfflineBundle(distDir) {
     issues.push("Studio bundle is missing compiled JavaScript assets.")
   }
 
-  const externalCdnMatches = []
   for (const file of allFiles) {
     const lower = file.toLowerCase()
     if (
@@ -1001,11 +1018,44 @@ export function auditStudioOfflineBundle(distDir) {
     const content = readFileSync(file, "utf8")
     const rel = relative(distDir, file).replaceAll("\\", "/")
 
+    if (lower.endsWith(".html") && rel !== "index.html") {
+      if (
+        /(?:href|src)\s*=\s*["']\s*(?:https?:)?\/\//gi.test(content) ||
+        /srcset\s*=\s*["'][^"']*(?:https?:)?\/\/[^"']*["']/gi.test(content)
+      ) {
+        externalCdnMatches.push({ file: rel, match: "html-external-url" })
+        issues.push(
+          `HTML file ${rel} contains external http(s) or protocol-relative (//) URL.`,
+        )
+      }
+    }
+
     if (lower.endsWith(".css")) {
-      const cssRemoteUrlRe = /url\(\s*["']?https?:\/\//gi
+      const cssRemoteUrlRe = /url\(\s*["']?\s*(?:https?:)?\/\//gi
       if (cssRemoteUrlRe.test(content)) {
         externalCdnMatches.push({ file: rel, match: "css-remote-url" })
-        issues.push(`CSS file ${rel} contains remote http(s) url().`)
+        issues.push(
+          `CSS file ${rel} contains remote http(s) or protocol-relative (//) url().`,
+        )
+      }
+      const cssRemoteImportRe = /@import\s+(?:url\(\s*)?["']?\s*(?:https?:)?\/\//gi
+      if (cssRemoteImportRe.test(content)) {
+        externalCdnMatches.push({ file: rel, match: "css-remote-import" })
+        issues.push(
+          `CSS file ${rel} contains remote http(s) or protocol-relative (//) @import.`,
+        )
+      }
+    }
+
+    if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
+      const jsProtoRelRe =
+        /["'`]\s*\/\/[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}(?::\d+)?(?:\/[^"'`\s]*)?["'`]/g
+      const protoMatch = jsProtoRelRe.exec(content)
+      if (protoMatch) {
+        externalCdnMatches.push({ file: rel, match: protoMatch[0] })
+        issues.push(
+          `JS bundle ${rel} contains protocol-relative remote URL literal ${protoMatch[0]}.`,
+        )
       }
     }
 
@@ -1360,44 +1410,182 @@ export function createDeterministicTarGz(
   }
 }
 
+function validateAndNormalizeTarPath(rawEntryName, isDirectory) {
+  if (typeof rawEntryName !== "string" || rawEntryName.length === 0) {
+    throw new Error("Unsafe tar entry rejected: empty path.")
+  }
+  if (rawEntryName.includes("\0")) {
+    throw new Error("Unsafe tar entry rejected: embedded NUL byte.")
+  }
+  if (rawEntryName.includes("\\")) {
+    throw new Error(`Unsafe tar entry rejected (backslash): ${rawEntryName}`)
+  }
+  if (rawEntryName.startsWith("/")) {
+    throw new Error(`Unsafe tar entry rejected (absolute path): ${rawEntryName}`)
+  }
+  if (/^[A-Za-z]:/.test(rawEntryName) || rawEntryName.includes(":")) {
+    throw new Error(`Unsafe tar entry rejected (drive specifier/colon): ${rawEntryName}`)
+  }
+
+  const trimmed = isDirectory ? rawEntryName.replace(/\/+$/, "") : rawEntryName
+  if (trimmed.length === 0 || trimmed.endsWith("/")) {
+    throw new Error(`Unsafe tar entry rejected (empty or trailing slash): ${rawEntryName}`)
+  }
+
+  const rawSegments = trimmed.split("/")
+  const normalizedSegments = []
+  for (const seg of rawSegments) {
+    if (seg === "" || seg === ".") continue
+    if (seg === "..") {
+      throw new Error(`Unsafe tar entry rejected (parent traversal): ${rawEntryName}`)
+    }
+    normalizedSegments.push(seg)
+  }
+  if (normalizedSegments.length === 0) {
+    throw new Error(`Unsafe tar entry rejected (resolves to root): ${rawEntryName}`)
+  }
+
+  return normalizedSegments.join("/")
+}
+
 /**
- * Pure-JS safe `.tar.gz` extractor enforcing strict path-traversal & absolute-path rejection.
+ * Pure-JS safe `.tar.gz` extractor enforcing strict fail-closed validation:
+ * - Strict typeFlag allowlist: ONLY regular files (`'0'` / `0x00`) and directories (`'5'`)
+ *   (symlinks, hardlinks, PAX extended headers, GNU LongName/LongLink, and special nodes rejected)
+ * - Strict path confinement (rejects empty names, NUL, `\`, leading `/`, Windows drives/colons, `..`)
+ * - Rejects duplicate normalized paths (case-folded cross-OS) and file-vs-parent-directory collisions
+ * - Strict size bounds check (`Number.isInteger(size) && size >= 0 && dataEnd <= tarBuf.length`)
+ * - Two-pass validation so malformed/adversarial archives never leave partial writes on disk.
  */
 export function extractTarGzSafe(tgzPath, destDir) {
   const tarBuf = gunzipSync(readFileSync(tgzPath))
   const canonicalDest = resolve(destDir)
-  mkdirSync(canonicalDest, { recursive: true })
 
-  const extracted = []
+  const seenFiles = new Set()
+  const seenDirs = new Set()
+  const plannedWrites = []
   let offset = 0
+
   while (offset + 512 <= tarBuf.length) {
     const header = tarBuf.subarray(offset, offset + 512)
     if (header.every((b) => b === 0)) break
-    const nameRaw = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "")
-    const prefixRaw = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "")
-    const entryName = prefixRaw ? `${prefixRaw}/${nameRaw}` : nameRaw
-    const sizeOctal = header.subarray(124, 136).toString("utf8").replace(/\0.*$/, "").trim()
-    const size = sizeOctal ? parseInt(sizeOctal, 8) : 0
-    const typeFlag = header[156]
-    const dataStart = offset + 512
-    const dataEnd = dataStart + size
 
-    if (entryName.startsWith("/") || entryName.startsWith("\\") || entryName.includes("..")) {
-      throw new Error(`Unsafe tar entry rejected: ${entryName}`)
+    const nameField = header.subarray(0, 100)
+    const nameNullIdx = nameField.indexOf(0)
+    const nameRaw = nameField
+      .subarray(0, nameNullIdx >= 0 ? nameNullIdx : 100)
+      .toString("utf8")
+    const prefixField = header.subarray(345, 500)
+    const prefixNullIdx = prefixField.indexOf(0)
+    const prefixRaw = prefixField
+      .subarray(0, prefixNullIdx >= 0 ? prefixNullIdx : 155)
+      .toString("utf8")
+    const rawEntryName = prefixRaw ? `${prefixRaw}/${nameRaw}` : nameRaw
+
+    const typeFlag = header[156]
+    const isRegularFile = typeFlag === 0x30 || typeFlag === 0x00
+    const isDirectory = typeFlag === 0x35
+    if (!isRegularFile && !isDirectory) {
+      throw new Error(
+        `Unsupported or unsafe tar entry typeFlag 0x${typeFlag.toString(16).padStart(2, "0")} rejected for "${rawEntryName}".`,
+      )
     }
 
-    if (typeFlag === 48 || typeFlag === 0) {
-      const targetPath = resolve(canonicalDest, entryName)
-      const relCheck = relative(canonicalDest, targetPath)
-      if (relCheck.startsWith("..") || relCheck.includes("..")) {
-        throw new Error(`Tar entry escapes destination directory: ${entryName}`)
+    const sizeField = header.subarray(124, 136)
+    const sizeNullIdx = sizeField.indexOf(0)
+    const sizeOctal = sizeField
+      .subarray(0, sizeNullIdx >= 0 ? sizeNullIdx : 12)
+      .toString("ascii")
+      .trim()
+    if (sizeOctal.length > 0 && !/^[0-7]+$/.test(sizeOctal)) {
+      throw new Error(`Invalid tar octal size "${sizeOctal}" for "${rawEntryName}".`)
+    }
+    const size = sizeOctal.length > 0 ? parseInt(sizeOctal, 8) : 0
+    const dataStart = offset + 512
+    const dataEnd = dataStart + size
+    if (!Number.isInteger(size) || size < 0 || dataEnd > tarBuf.length) {
+      throw new Error(
+        `Invalid or out-of-bounds tar entry size (${size}) for "${rawEntryName}".`,
+      )
+    }
+    if (isDirectory && size !== 0) {
+      throw new Error(`Directory tar entry must have size 0: "${rawEntryName}".`)
+    }
+
+    const normalized = validateAndNormalizeTarPath(rawEntryName, isDirectory)
+    const targetPath = resolve(canonicalDest, normalized)
+    const relCheck = relative(canonicalDest, targetPath)
+    if (
+      relCheck.length === 0 ||
+      isAbsolute(relCheck) ||
+      relCheck === ".." ||
+      relCheck.startsWith(`..${sep}`) ||
+      relCheck.split(/[\\/]/).includes("..")
+    ) {
+      throw new Error(`Tar entry escapes destination directory: ${rawEntryName}`)
+    }
+
+    const foldKey = normalized.toLowerCase()
+    const segments = normalized.split("/")
+    if (isRegularFile) {
+      if (seenFiles.has(foldKey) || seenDirs.has(foldKey)) {
+        throw new Error(
+          `Duplicate or conflicting tar entry path rejected: ${normalized}`,
+        )
       }
-      mkdirSync(dirname(targetPath), { recursive: true })
-      writeFileSync(targetPath, tarBuf.subarray(dataStart, dataEnd))
-      extracted.push(entryName)
+      for (let i = 1; i < segments.length; i += 1) {
+        const ancestor = segments.slice(0, i).join("/").toLowerCase()
+        if (seenFiles.has(ancestor)) {
+          throw new Error(
+            `Tar file-vs-parent-directory collision rejected: ${normalized}`,
+          )
+        }
+        seenDirs.add(ancestor)
+      }
+      seenFiles.add(foldKey)
+      plannedWrites.push({
+        kind: "file",
+        normalized,
+        targetPath,
+        dataStart,
+        dataEnd,
+      })
+    } else {
+      if (seenFiles.has(foldKey) || seenDirs.has(foldKey)) {
+        throw new Error(
+          `Duplicate or conflicting tar directory path rejected: ${normalized}`,
+        )
+      }
+      for (let i = 1; i < segments.length; i += 1) {
+        const ancestor = segments.slice(0, i).join("/").toLowerCase()
+        if (seenFiles.has(ancestor)) {
+          throw new Error(
+            `Tar directory-vs-file collision rejected: ${normalized}`,
+          )
+        }
+        seenDirs.add(ancestor)
+      }
+      seenDirs.add(foldKey)
+      plannedWrites.push({
+        kind: "dir",
+        normalized,
+        targetPath,
+      })
     }
 
     offset = dataStart + Math.ceil(size / 512) * 512
+  }
+
+  mkdirSync(canonicalDest, { recursive: true })
+  const extracted = []
+  for (const op of plannedWrites) {
+    if (op.kind === "dir") {
+      mkdirSync(op.targetPath, { recursive: true })
+    } else {
+      mkdirSync(dirname(op.targetPath), { recursive: true })
+      writeFileSync(op.targetPath, tarBuf.subarray(op.dataStart, op.dataEnd))
+      extracted.push(op.normalized)
+    }
   }
 
   return extracted

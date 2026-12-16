@@ -1013,6 +1013,7 @@ async function main() {
       workerCommandEnv,
       researchUvProjectDir: cleanWorkerVenvDir,
     })
+    const primaryServeWebMode = primarySrv.readyJson.mode
 
     const rootHtmlRes = await fetch(`${PRIMARY_ORIGIN}/`)
     assert(rootHtmlRes.status === 200, `Expected HTTP 200 on ${PRIMARY_ORIGIN}/`)
@@ -2286,7 +2287,7 @@ console.log(JSON.stringify({
           externalCdnUrlCount: unpackedBundleAudit.externalCdnMatches.length,
         },
         cspFrameAncestors: rootCsp,
-        serveWebMode: primarySrv?.readyJson?.mode ?? "serve-web",
+        serveWebMode: primaryServeWebMode,
       },
       step3ColdCacheOffline: {
         externalNetworkRequestCount: externalRequests.length,
