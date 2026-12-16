@@ -6,7 +6,13 @@ import type {
   RegularGrid,
 } from "@medical-spatial/contracts"
 
-export type StudioView = "workbench" | "projects" | "library" | "project" | "study"
+export type StudioView =
+  | "workbench"
+  | "projects"
+  | "library"
+  | "reviews"
+  | "project"
+  | "study"
 
 export interface StudioConnectionConfig {
   readonly baseUrl: string

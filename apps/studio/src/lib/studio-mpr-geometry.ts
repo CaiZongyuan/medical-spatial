@@ -1,6 +1,7 @@
 import type {
   AnnotationPlane,
   ArtifactRef,
+  PhysicalBoundsLPS,
   RegularGrid,
   StrokeObservationMapping,
   Vec2,
@@ -22,6 +23,8 @@ export type StudioToolId =
   | "contour-fill"
   | "scissors-cut"
   | "scissors-keep"
+  | "comment-point"
+  | "comment-roi"
 
 export interface WindowLevelPreset {
   readonly id: string
@@ -110,6 +113,73 @@ export function isContourTool(tool: StudioToolId): boolean {
     tool === "scissors-cut" ||
     tool === "scissors-keep"
   )
+}
+
+export function isCommentAnchorTool(tool: StudioToolId): boolean {
+  return tool === "comment-point" || tool === "comment-roi"
+}
+
+export function computePhysicalBoundsFromPolygonLPS(
+  polygonLPS: readonly Vec3[],
+): PhysicalBoundsLPS | null {
+  if (polygonLPS.length < 3) return null
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let minZ = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  let maxZ = Number.NEGATIVE_INFINITY
+  for (const pt of polygonLPS) {
+    if (pt[0] < minX) minX = pt[0]
+    if (pt[1] < minY) minY = pt[1]
+    if (pt[2] < minZ) minZ = pt[2]
+    if (pt[0] > maxX) maxX = pt[0]
+    if (pt[1] > maxY) maxY = pt[1]
+    if (pt[2] > maxZ) maxZ = pt[2]
+  }
+  return {
+    minLPS: [roundCoord(minX), roundCoord(minY), roundCoord(minZ)],
+    maxLPS: [roundCoord(maxX), roundCoord(maxY), roundCoord(maxZ)],
+  }
+}
+
+export function computePointRoiBoundsLPS(
+  grid: RegularGrid,
+  voxel: readonly [number, number, number],
+  radiusVoxels = 2,
+): PhysicalBoundsLPS {
+  const [nx, ny, nz] = grid.dimensionsXYZ
+  const r = Math.max(0, Math.trunc(radiusVoxels))
+  const x0 = Math.max(0, Math.min(nx - 1, Math.round(voxel[0]) - r))
+  const x1 = Math.max(0, Math.min(nx - 1, Math.round(voxel[0]) + r))
+  const y0 = Math.max(0, Math.min(ny - 1, Math.round(voxel[1]) - r))
+  const y1 = Math.max(0, Math.min(ny - 1, Math.round(voxel[1]) + r))
+  const z0 = Math.max(0, Math.min(nz - 1, Math.round(voxel[2])))
+  const z1 = z0
+
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let minZ = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  let maxZ = Number.NEGATIVE_INFINITY
+  for (const vx of [x0, x1]) {
+    for (const vy of [y0, y1]) {
+      for (const vz of [z0, z1]) {
+        const lps = voxelToWorldLPS(grid, [vx, vy, vz])
+        if (lps[0] < minX) minX = lps[0]
+        if (lps[1] < minY) minY = lps[1]
+        if (lps[2] < minZ) minZ = lps[2]
+        if (lps[0] > maxX) maxX = lps[0]
+        if (lps[1] > maxY) maxY = lps[1]
+        if (lps[2] > maxZ) maxZ = lps[2]
+      }
+    }
+  }
+  return {
+    minLPS: [roundCoord(minX), roundCoord(minY), roundCoord(minZ)],
+    maxLPS: [roundCoord(maxX), roundCoord(maxY), roundCoord(maxZ)],
+  }
 }
 
 export function roundCoord(value: number): number {

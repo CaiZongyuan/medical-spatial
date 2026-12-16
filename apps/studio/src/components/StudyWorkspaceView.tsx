@@ -20,6 +20,8 @@ import {
   HandIcon,
   HistoryIcon,
   LayersIcon,
+  MapPinIcon,
+  MessageSquareIcon,
   MinusIcon,
   PentagonIcon,
   PlusIcon,
@@ -57,9 +59,13 @@ import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
 import {
   type ContourCommitPayload,
   MedicalMprViewport,
+  type ReviewDiffOverlaySpec,
   type StrokeCommitPayload,
   type ViewportSegmentLayer,
 } from "@/components/MedicalMprViewport"
+import { ReviewDiffBanner } from "@/components/ReviewDiffBanner"
+import { ReviewQueuePanel } from "@/components/ReviewQueuePanel"
+import { SpatialCommentPanel } from "@/components/SpatialCommentPanel"
 import { Surface3DPanel } from "@/components/Surface3DPanel"
 import { ViewCollaborationPanel } from "@/components/ViewCollaborationPanel"
 import {
@@ -74,6 +80,12 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
+import {
+  type SavedReturnViewportSnapshot,
+  type StagedSpatialAnchor,
+  StudioCommentReviewController,
+  type StudioCommentReviewState,
+} from "@/lib/studio-comment-review-controller"
 import {
   formatArtifactRef,
   formatSpacingMm,
@@ -91,6 +103,7 @@ import {
   type StudioToolId,
   type StudioViewMode,
   clampVoxel,
+  computePhysicalBoundsFromPolygonLPS,
   computePlaneObservationMapping,
   describePlaneGeometry,
   getSegmentColorRgb,
@@ -98,6 +111,7 @@ import {
   isContourTool,
   isEditingTool,
   planePixelToWorldLPS,
+  voxelToPlanePixel,
   withSliceIndexForPlane,
 } from "@/lib/studio-mpr-geometry"
 import {
@@ -151,6 +165,9 @@ export interface StudyWorkspaceViewProps {
   readonly onReturnToProject: () => void
   readonly onRefreshStudy: () => Promise<void>
   readonly onUnauthorized?: () => void
+  readonly initialReviewId?: string | null
+  readonly onPendingReviewCountChange?: (projectId: string, count: number) => void
+  readonly onUnreadReplyCountChange?: (projectId: string, count: number) => void
 }
 
 interface SegmentLayerPref {
@@ -216,6 +233,9 @@ export function StudyWorkspaceView({
   onReturnToProject,
   onRefreshStudy,
   onUnauthorized,
+  initialReviewId = null,
+  onPendingReviewCountChange,
+  onUnreadReplyCountChange,
 }: StudyWorkspaceViewProps) {
   const [nx, ny, nz] = study.dimensionsXYZ
   const initialClampedZ = Math.max(0, Math.min(Math.max(0, nz - 1), Math.trunc(sliceIndex)))
@@ -236,6 +256,13 @@ export function StudyWorkspaceView({
   const [showOverlay, setShowOverlay] = React.useState<boolean>(true)
   const [viewportRevision, setViewportRevision] = React.useState<number>(1)
   const [activeContourPoints, setActiveContourPoints] = React.useState<Vec2[]>([])
+  const [stagedCommentAnchor, setStagedCommentAnchor] =
+    React.useState<StagedSpatialAnchor | null>(null)
+  const [activeCommentRoiPoints, setActiveCommentRoiPoints] = React.useState<Vec2[]>([])
+  const [activeCommentRoiPlane, setActiveCommentRoiPlane] =
+    React.useState<MprPlane | null>(null)
+  const [activeCommentRoiSlice, setActiveCommentRoiSlice] =
+    React.useState<number | null>(null)
   const [liveAnnouncement, setLiveAnnouncement] = React.useState<string>("")
 
   const [isCreatingDraft, setIsCreatingDraft] = React.useState(false)
@@ -875,6 +902,98 @@ export function StudyWorkspaceView({
       }
     }
   }, [presenceStore])
+
+  // MS-45 (UI-02.a) Project-Scoped Spatial Comments, Delivery Lifecycle & Review Queue Controller
+  const commentReviewController = React.useMemo(
+    () =>
+      new StudioCommentReviewController({
+        client,
+        workspaceId,
+        projectId: study.projectId,
+        volumeRef: study.volumeRef,
+        grid: study.regularGrid,
+        onReviewsSynced: (items) => {
+          const pStore = presenceStoreRef.current
+          if (!pStore) return
+          for (const item of items) {
+            if (item.review.status === "pending") {
+              pStore.upsertMedicalReview(item.review, {
+                isBaselineStale: item.isBaselineStale,
+              })
+            } else {
+              pStore.resolveMedicalReviewLocally(
+                item.review.reviewId,
+                item.review.status,
+              )
+            }
+          }
+        },
+        onApprovedHeadAdvanced: () => {
+          void draftController.syncFromServer()
+          void onRefreshStudy()
+        },
+      }),
+    // Recreate cleanly on project / study / workspace switch for strict project isolation!
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [client, workspaceId, study.projectId, study.volumeRef.id, study.volumeRef.revision],
+  )
+
+  const commentReviewState: StudioCommentReviewState = React.useSyncExternalStore(
+    React.useCallback(
+      (onChange) => commentReviewController.subscribe(onChange),
+      [commentReviewController],
+    ),
+    React.useCallback(
+      () => commentReviewController.getState(),
+      [commentReviewController],
+    ),
+  )
+
+  React.useEffect(() => {
+    setStagedCommentAnchor(null)
+    setActiveCommentRoiPoints([])
+    setActiveCommentRoiPlane(null)
+    setActiveCommentRoiSlice(null)
+    void commentReviewController.refresh({ silent: true })
+    return () => {
+      commentReviewController.dispose()
+    }
+  }, [commentReviewController])
+
+  React.useEffect(() => {
+    onPendingReviewCountChange?.(
+      commentReviewState.projectId,
+      commentReviewState.pendingReviewCount,
+    )
+  }, [
+    onPendingReviewCountChange,
+    commentReviewState.projectId,
+    commentReviewState.pendingReviewCount,
+  ])
+
+  React.useEffect(() => {
+    onUnreadReplyCountChange?.(
+      commentReviewState.projectId,
+      commentReviewState.unreadReplyCount,
+    )
+  }, [
+    onUnreadReplyCountChange,
+    commentReviewState.projectId,
+    commentReviewState.unreadReplyCount,
+  ])
+
+  // Expose live Comment/Review controller bridge for Playwright E2E & downstream MS-46/MS-67
+  React.useEffect(() => {
+    const win = window as unknown as {
+      __MS_STUDIO_COMMENT_REVIEW__?: StudioCommentReviewController
+    }
+    win.__MS_STUDIO_COMMENT_REVIEW__ = commentReviewController
+    return () => {
+      if (win.__MS_STUDIO_COMMENT_REVIEW__ === commentReviewController) {
+        delete win.__MS_STUDIO_COMMENT_REVIEW__
+      }
+    }
+  }, [commentReviewController])
 
   const handleToggleReducedMotion = React.useCallback(() => {
     const next = presenceStore.toggleReducedMotion()
@@ -1807,6 +1926,295 @@ export function StudyWorkspaceView({
     STUDIO_WINDOW_PRESETS.find((p) => p.width === windowWidth && p.level === windowLevel)?.id ??
     "custom"
 
+  const captureCurrentViewSnapshot =
+    React.useCallback((): SavedReturnViewportSnapshot => {
+      const curSlice = getSliceIndexForPlane(crosshairVoxel, activePlane)
+      return {
+        plane: activePlane,
+        sliceIndex: curSlice,
+        crosshairVoxel: [crosshairVoxel[0], crosshairVoxel[1], crosshairVoxel[2]],
+        windowWidth,
+        windowLevel,
+        zoom,
+        pan: [pan[0], pan[1]],
+      }
+    }, [activePlane, crosshairVoxel, windowWidth, windowLevel, zoom, pan])
+
+  const restoreSavedViewportSnapshot = React.useCallback(
+    (saved: SavedReturnViewportSnapshot | null) => {
+      if (!saved) return
+      setActivePlane(saved.plane)
+      const nextVoxel = clampVoxel(study.regularGrid, saved.crosshairVoxel)
+      setCrosshairVoxel(nextVoxel)
+      setWindowWidth(saved.windowWidth)
+      setWindowLevel(saved.windowLevel)
+      setZoom(saved.zoom)
+      setPan([saved.pan[0], saved.pan[1]])
+      setViewportRevision((r) => r + 1)
+      onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+    },
+    [study.regularGrid, study.projectId, study.volumeRef.id, onSliceChange],
+  )
+
+  const finalizeCommentRoi = React.useCallback(
+    (plane: MprPlane, sliceIdx: number) => {
+      if (activeCommentRoiPoints.length < 3) return
+      const desc = describePlaneGeometry(study.regularGrid, plane)
+      const obs = computePlaneObservationMapping(
+        study.regularGrid,
+        plane,
+        sliceIdx,
+        viewportRevision,
+        displayedSegRef,
+      )
+      const polygonLPS = activeCommentRoiPoints.map((pt) =>
+        planePixelToWorldLPS(study.regularGrid, plane, sliceIdx, pt[0], pt[1]),
+      )
+      const derivedRoiBoundsLPS = computePhysicalBoundsFromPolygonLPS(polygonLPS)
+      if (!derivedRoiBoundsLPS) return
+      setStagedCommentAnchor({
+        kind: "sliceROI",
+        plane,
+        sliceIndex: sliceIdx,
+        polygonPixel: [...activeCommentRoiPoints],
+        polygonLPS,
+        normalLPS: desc.normalLPS,
+        planeOriginLPS: obs.originLPS,
+        observation: {
+          observationId: obs.observationId,
+          plane,
+          sliceIndex: sliceIdx,
+          widthPx: desc.width,
+          heightPx: desc.height,
+          pixelConvention: "zero-based pixel center",
+          originLPS: obs.originLPS,
+          stepULPS: obs.stepULPS,
+          stepVLPS: obs.stepVLPS,
+          frameId: obs.frameId,
+          sourceViewportRevision: viewportRevision,
+          windowWidth,
+          windowLevel,
+        },
+        derivedRoiBoundsLPS,
+      })
+      setActiveCommentRoiPoints([])
+      setActiveCommentRoiPlane(null)
+      setActiveCommentRoiSlice(null)
+      setActiveTool("crosshair")
+      setLiveAnnouncement(
+        `已完成 ${plane} 第 ${sliceIdx + 1} 层 (z=${sliceIdx}) 空间评论 ROI 选区。`,
+      )
+    },
+    [
+      activeCommentRoiPoints,
+      study.regularGrid,
+      viewportRevision,
+      displayedSegRef,
+      windowWidth,
+      windowLevel,
+    ],
+  )
+
+  const handleQuickStageCrosshairRoi = React.useCallback(() => {
+    const plane = activePlane
+    const sliceIdx = getSliceIndexForPlane(crosshairVoxel, plane)
+    const desc = describePlaneGeometry(study.regularGrid, plane)
+    const centerPx = voxelToPlanePixel(study.regularGrid, plane, crosshairVoxel)
+    const halfU = Math.max(2, Math.min(4, Math.floor(desc.width / 8)))
+    const halfV = Math.max(2, Math.min(4, Math.floor(desc.height / 8)))
+    const u0 = Math.max(0, Math.min(desc.width - 3, Math.round(centerPx[0]) - halfU))
+    const u1 = Math.max(u0 + 2, Math.min(desc.width - 1, Math.round(centerPx[0]) + halfU))
+    const v0 = Math.max(0, Math.min(desc.height - 3, Math.round(centerPx[1]) - halfV))
+    const v1 = Math.max(v0 + 2, Math.min(desc.height - 1, Math.round(centerPx[1]) + halfV))
+    const polygonPixel: Vec2[] = [
+      [u0, v0],
+      [u1, v0],
+      [u1, v1],
+      [u0, v1],
+    ]
+    const obs = computePlaneObservationMapping(
+      study.regularGrid,
+      plane,
+      sliceIdx,
+      viewportRevision,
+      displayedSegRef,
+    )
+    const polygonLPS = polygonPixel.map((pt) =>
+      planePixelToWorldLPS(study.regularGrid, plane, sliceIdx, pt[0], pt[1]),
+    )
+    const derivedRoiBoundsLPS = computePhysicalBoundsFromPolygonLPS(polygonLPS)
+    if (!derivedRoiBoundsLPS) return
+    setStagedCommentAnchor({
+      kind: "sliceROI",
+      plane,
+      sliceIndex: sliceIdx,
+      polygonPixel,
+      polygonLPS,
+      normalLPS: desc.normalLPS,
+      planeOriginLPS: obs.originLPS,
+      observation: {
+        observationId: obs.observationId,
+        plane,
+        sliceIndex: sliceIdx,
+        widthPx: desc.width,
+        heightPx: desc.height,
+        pixelConvention: "zero-based pixel center",
+        originLPS: obs.originLPS,
+        stepULPS: obs.stepULPS,
+        stepVLPS: obs.stepVLPS,
+        frameId: obs.frameId,
+        sourceViewportRevision: viewportRevision,
+        windowWidth,
+        windowLevel,
+      },
+      derivedRoiBoundsLPS,
+    })
+    setActiveCommentRoiPoints([])
+    setActiveCommentRoiPlane(null)
+    setActiveCommentRoiSlice(null)
+    setLiveAnnouncement(
+      `已框选 ${plane} 第 ${sliceIdx + 1} 层 (z=${sliceIdx}) 空间评论 ROI。`,
+    )
+  }, [
+    activePlane,
+    crosshairVoxel,
+    study.regularGrid,
+    viewportRevision,
+    displayedSegRef,
+    windowWidth,
+    windowLevel,
+  ])
+
+  const handleOpenReviewDiff = React.useCallback(
+    async (reviewId: string) => {
+      const opened = await commentReviewController.openReviewDiff({
+        reviewId,
+        currentViewSnapshot: captureCurrentViewSnapshot(),
+      })
+      if (!opened) return
+      const targetVoxel = clampVoxel(study.regularGrid, opened.targetVoxel)
+      setActivePlane("axial")
+      setCrosshairVoxel(targetVoxel)
+      setViewportRevision((r) => r + 1)
+      onSliceChange(study.projectId, study.volumeRef.id, targetVoxel[2])
+
+      // Preload baseline & candidate masks for crisp diff overlay
+      const segIds =
+        opened.item.targetSegments.length > 0
+          ? opened.item.targetSegments.map((s) => s.segmentId)
+          : activeSeg?.segments.map((s) => s.segmentId) ?? []
+      for (const segId of segIds) {
+        void volumeStore.ensureAxialMaskSlice(
+          opened.item.review.comparisonBaseline,
+          segId,
+          targetVoxel[2],
+        )
+        void volumeStore.ensureAxialMaskSlice(
+          opened.item.review.candidate,
+          segId,
+          targetVoxel[2],
+        )
+        void volumeStore.ensureFullSegmentMask(
+          opened.item.review.comparisonBaseline,
+          segId,
+        )
+        void volumeStore.ensureFullSegmentMask(opened.item.review.candidate, segId)
+      }
+      setLiveAnnouncement(
+        `已定位审核 ${reviewId} 首个变化层 z=${opened.firstChangedSlice ?? targetVoxel[2]}。`,
+      )
+    },
+    [
+      commentReviewController,
+      captureCurrentViewSnapshot,
+      study.regularGrid,
+      study.projectId,
+      study.volumeRef.id,
+      onSliceChange,
+      activeSeg,
+      volumeStore,
+    ],
+  )
+
+  // Auto-open review diff when navigated directly from top-level Review Queue
+  const openedInitialReviewRef = React.useRef<string | null>(null)
+  React.useEffect(() => {
+    if (!initialReviewId || openedInitialReviewRef.current === initialReviewId) return
+    openedInitialReviewRef.current = initialReviewId
+    void handleOpenReviewDiff(initialReviewId)
+  }, [initialReviewId, handleOpenReviewDiff])
+
+  const handleRelocateComment = React.useCallback(
+    async (commentId: string) => {
+      const curSlice = getSliceIndexForPlane(crosshairVoxel, activePlane)
+      const obs = computePlaneObservationMapping(
+        study.regularGrid,
+        activePlane,
+        curSlice,
+        viewportRevision,
+        displayedSegRef,
+      )
+      const desc = describePlaneGeometry(study.regularGrid, activePlane)
+      const relocated = await commentReviewController.relocateComment({
+        commentId,
+        observation: {
+          observationId: obs.observationId,
+          plane: activePlane,
+          sliceIndex: curSlice,
+          widthPx: desc.width,
+          heightPx: desc.height,
+          pixelConvention: "zero-based pixel center",
+          originLPS: obs.originLPS,
+          stepULPS: obs.stepULPS,
+          stepVLPS: obs.stepVLPS,
+          frameId: obs.frameId,
+          sourceViewportRevision: viewportRevision,
+          windowWidth,
+          windowLevel,
+        },
+        currentViewSnapshot: captureCurrentViewSnapshot(),
+      })
+      if (!relocated) return
+      const targetVoxel = clampVoxel(study.regularGrid, relocated.targetVoxel)
+      setActivePlane(relocated.targetPlane)
+      setCrosshairVoxel(targetVoxel)
+      setViewportRevision((r) => r + 1)
+      onSliceChange(study.projectId, study.volumeRef.id, targetVoxel[2])
+      setLiveAnnouncement(
+        `已定位空间评论 ${commentId} 到 ${relocated.targetPlane} z=${relocated.targetSlice}。`,
+      )
+    },
+    [
+      crosshairVoxel,
+      activePlane,
+      study.regularGrid,
+      study.projectId,
+      study.volumeRef.id,
+      viewportRevision,
+      displayedSegRef,
+      windowWidth,
+      windowLevel,
+      commentReviewController,
+      captureCurrentViewSnapshot,
+      onSliceChange,
+    ],
+  )
+
+  const reviewDiffOverlaySpec = React.useMemo<ReviewDiffOverlaySpec | null>(() => {
+    const activeDiff = commentReviewState.activeReviewDiff
+    if (!activeDiff) return null
+    const segIds =
+      activeDiff.item.targetSegments.length > 0
+        ? activeDiff.item.targetSegments.map((s) => s.segmentId)
+        : activeSeg?.segments.map((s) => s.segmentId) ?? []
+    return {
+      baselineRef: activeDiff.item.review.comparisonBaseline,
+      candidateRef: activeDiff.item.review.candidate,
+      segmentIds: segIds,
+      mode: activeDiff.overlayMode,
+    }
+  }, [commentReviewState.activeReviewDiff, activeSeg])
+
   const renderMprViewport = (plane: MprPlane, isPrimary = false) => (
     <MedicalMprViewport
       store={volumeStore}
@@ -1827,6 +2235,12 @@ export function StudyWorkspaceView({
       unconfirmedPreviews={draftState.unconfirmedPreviews}
       pendingContour={draftState.pendingContour}
       activeContourPoints={activePlane === plane ? activeContourPoints : []}
+      stagedCommentAnchor={stagedCommentAnchor}
+      activeCommentRoiPoints={
+        activeCommentRoiPlane === plane ? activeCommentRoiPoints : []
+      }
+      relocatedCommentAnchor={commentReviewState.relocatedAnchor}
+      reviewDiffOverlay={reviewDiffOverlaySpec}
       storeRevision={storeRevision}
       viewportRevision={viewportRevision}
       presenceEdgeHighlight={isPrimary ? presenceState.edgeHighlightPhase : "none"}
@@ -1864,6 +2278,24 @@ export function StudyWorkspaceView({
         setActiveContourPoints((prev) => [...prev, pt])
       }}
       onCommitContour={handleCommitContour}
+      onPlaceCommentPoint={(payload) => {
+        setStagedCommentAnchor(payload)
+        setActiveTool("crosshair")
+        setLiveAnnouncement(
+          `已放置空间点锚点 ${payload.plane} z=${payload.sliceIndex} 体素 [${payload.voxelIjk.join(", ")}]。`,
+        )
+      }}
+      onAddCommentRoiPoint={(p, sIdx, pt) => {
+        setActivePlane(p)
+        if (activeCommentRoiPlane !== p || activeCommentRoiSlice !== sIdx) {
+          setActiveCommentRoiPlane(p)
+          setActiveCommentRoiSlice(sIdx)
+          setActiveCommentRoiPoints([pt])
+        } else {
+          setActiveCommentRoiPoints((prev) => [...prev, pt])
+        }
+      }}
+      onFinalizeCommentRoi={finalizeCommentRoi}
       onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
     />
   )
@@ -2000,6 +2432,7 @@ export function StudyWorkspaceView({
                 try {
                   await onRefreshStudy()
                   await draftController.syncFromServer()
+                  await commentReviewController.refresh({ silent: true })
                 } finally {
                   setIsRefreshing(false)
                 }
@@ -2184,6 +2617,36 @@ export function StudyWorkspaceView({
             >
               <ScissorsIcon data-icon="inline-start" aria-hidden="true" />
               剪切保留 (K)
+            </Button>
+          </div>
+
+          <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
+
+          {/* Spatial Comment Anchor Tools (MS-45 AC1) */}
+          <div role="group" aria-label="空间评论锚点工具" className="flex items-center gap-1">
+            <Button
+              type="button"
+              variant={activeTool === "comment-point" ? "default" : "ghost"}
+              size="xs"
+              aria-pressed={activeTool === "comment-point"}
+              onClick={() => selectTool("comment-point")}
+              data-testid="tool-comment-point-btn"
+              title="在当前层放置空间点评论锚点"
+            >
+              <MapPinIcon data-icon="inline-start" aria-hidden="true" />
+              点评论
+            </Button>
+            <Button
+              type="button"
+              variant={activeTool === "comment-roi" ? "default" : "ghost"}
+              size="xs"
+              aria-pressed={activeTool === "comment-roi"}
+              onClick={() => selectTool("comment-roi")}
+              data-testid="tool-comment-roi-btn"
+              title="在当前层圈选共面 ROI 多边形并留言/询问/请求修改"
+            >
+              <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
+              圈选评论
             </Button>
           </div>
 
@@ -2431,6 +2894,48 @@ export function StudyWorkspaceView({
               返回当前修订
             </Button>
           </div>
+        ) : null}
+
+        {/* MS-45 Review Diff Banner (rendered cleanly outside medical canvas when viewing candidate diff!) */}
+        {commentReviewState.activeReviewDiff ? (
+          <ReviewDiffBanner
+            activeDiff={commentReviewState.activeReviewDiff}
+            busy={commentReviewState.busyActionKey !== null}
+            onChangeOverlayMode={(mode) =>
+              commentReviewController.setDiffOverlayMode(mode)
+            }
+            onJumpToSlice={(z) => {
+              const nextVoxel = withSliceIndexForPlane(
+                study.regularGrid,
+                crosshairVoxel,
+                "axial",
+                z,
+              )
+              setActivePlane("axial")
+              setCrosshairVoxel(nextVoxel)
+              commentReviewController.setActiveDiffSlice(z)
+              onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+            }}
+            onReturnToPreviousView={() => {
+              const saved = commentReviewController.closeReviewDiff()
+              restoreSavedViewportSnapshot(saved)
+            }}
+            onApprove={(reviewId) => {
+              void commentReviewController.approveReview(reviewId)
+            }}
+            onReject={(reviewId) => {
+              void commentReviewController.rejectReview(
+                reviewId,
+                "研究人员在差异审核栏拒绝候选修订",
+              )
+            }}
+            onRecompare={(reviewId) => {
+              void commentReviewController.recompareStaleReview(reviewId)
+            }}
+            onAdoptToDraft={(reviewId) => {
+              void commentReviewController.adoptReviewToDraft(reviewId)
+            }}
+          />
         ) : null}
 
         {/* Main Neutral Dark Medical Canvas Container (#0F1115) */}
@@ -2682,15 +3187,135 @@ export function StudyWorkspaceView({
           onFocusThumbnail={handleFocusObservedThumbnail}
           onDecideComputeAuth={handleDecideComputeAuth}
           onInspectReviewDiff={(item) => {
-            setLiveAnnouncement(
-              `正在查看审核 ${item.reviewId} 差异：${item.baselineRef.id}@${item.baselineRef.revision} → ${item.candidateRef.id}@${item.candidateRef.revision}`,
-            )
+            void handleOpenReviewDiff(item.reviewId)
           }}
           onApproveMedicalReview={handleApproveMedicalReview}
           onRejectMedicalReview={handleRejectMedicalReview}
           onRecompareMedicalReview={handleRecompareMedicalReview}
           onOpenRevertCompare={() => {
             setLiveAnnouncement("已打开恢复前后修订对照。")
+          }}
+        />
+
+        {/* MS-45 (UI-02.a) Spatial Comment Entry, 3 Explicit Actions & Delivery Lifecycle */}
+        <SpatialCommentPanel
+          state={commentReviewState}
+          activeTool={activeTool}
+          stagedAnchor={stagedCommentAnchor}
+          activeRoiVertexCount={activeCommentRoiPoints.length}
+          availableSegments={
+            activeSeg?.segments.map((s) => ({
+              segmentId: s.segmentId,
+              label: s.label,
+            })) ?? []
+          }
+          selectedSegmentId={selectedSegmentId}
+          activeSegmentationRef={effectiveSegRef}
+          onSelectAnchorTool={(tool) => {
+            setActiveCommentRoiPoints([])
+            selectTool(tool)
+          }}
+          onQuickStageCrosshairRoi={handleQuickStageCrosshairRoi}
+          onFinalizeRoi={() => {
+            const targetPlane = activeCommentRoiPlane ?? activePlane
+            const targetSlice =
+              activeCommentRoiSlice ??
+              getSliceIndexForPlane(crosshairVoxel, targetPlane)
+            finalizeCommentRoi(targetPlane, targetSlice)
+          }}
+          onClearAnchor={() => {
+            setStagedCommentAnchor(null)
+            setActiveCommentRoiPoints([])
+          }}
+          onSubmitComment={async ({ action, message, segmentId, targetSessionId }) => {
+            if (!stagedCommentAnchor) return
+            const result = await commentReviewController.submitSpatialComment({
+              action,
+              anchor: stagedCommentAnchor,
+              message,
+              targetSegmentation: effectiveSegRef,
+              segmentId,
+              targetSessionId,
+            })
+            if (result) {
+              setStagedCommentAnchor(null)
+              setLiveAnnouncement(
+                action === "note"
+                  ? `已保存空间留言 ${result.comment.commentId}（零运行）。`
+                  : action === "ask"
+                    ? `已发送只读询问 ${result.comment.commentId}。`
+                    : `已发送限定 ROI 修改请求 ${result.comment.commentId}。`,
+              )
+            }
+          }}
+          onRefresh={() => {
+            void commentReviewController.refresh()
+          }}
+          onSelectComment={(cid) => commentReviewController.setActiveCommentId(cid)}
+          onRelocateComment={(cid) => {
+            void handleRelocateComment(cid)
+          }}
+          onReturnFromRelocate={() => {
+            const saved = commentReviewController.clearRelocatedAnchor()
+            restoreSavedViewportSnapshot(saved)
+          }}
+          onRecoverDelivery={(cid, del, grant, origSess) => {
+            void commentReviewController.recoverOrRetryDelivery({
+              commentId: cid,
+              delivery: del,
+              grant,
+              originalSessionId: origSess,
+            })
+          }}
+          onReassignDelivery={(delId, nextSess, expectedSess) => {
+            void commentReviewController.reassignDelivery({
+              deliveryId: delId,
+              targetSessionId: nextSess,
+              expectedTargetSessionId: expectedSess,
+              reason: "研究人员在 Studio 改派投递会话",
+            })
+          }}
+          onCancelDelivery={(delId) => {
+            void commentReviewController.cancelDelivery({ deliveryId: delId })
+          }}
+          onReplyComment={async (cid, msg, noChange) => {
+            await commentReviewController.replyToComment({
+              commentId: cid,
+              message: msg,
+              noChangeNeeded: noChange,
+            })
+          }}
+          onResolveComment={(cid, status) => {
+            void commentReviewController.resolveComment({
+              commentId: cid,
+              status,
+            })
+          }}
+          onOpenReviewDiff={(reviewId) => {
+            void handleOpenReviewDiff(reviewId)
+          }}
+        />
+
+        {/* MS-45 (UI-02.a) Project-Scoped Review Queue & First-Diff Jump */}
+        <ReviewQueuePanel
+          state={commentReviewState}
+          onRefresh={() => {
+            void commentReviewController.refresh()
+          }}
+          onOpenReviewDiff={(reviewId) => {
+            void handleOpenReviewDiff(reviewId)
+          }}
+          onApproveReview={(reviewId) => {
+            void commentReviewController.approveReview(reviewId)
+          }}
+          onRejectReview={(reviewId) => {
+            void commentReviewController.rejectReview(
+              reviewId,
+              "研究人员在审核队列拒绝候选修订",
+            )
+          }}
+          onRecompareReview={(reviewId) => {
+            void commentReviewController.recompareStaleReview(reviewId)
           }}
         />
 
