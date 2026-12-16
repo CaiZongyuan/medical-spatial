@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -6681,10 +6682,6 @@ export class WorkspaceStore {
 
         // 2. Verify every staged file (exists, byte length, streaming SHA-256) BEFORE moving!
         const stagingRoot = stagingDirPath(this.paths.rootDir, input.stagingOpId)
-        const scopeHash12 = createHash("sha256")
-          .update(`${jobRow.project_id}:${safeExportId}`, "utf8")
-          .digest("hex")
-          .slice(0, 12)
 
         const verifiedFiles: Array<{
           readonly spec: StagedExportFileInput
@@ -6730,6 +6727,10 @@ export class WorkspaceStore {
               },
             )
           }
+          const scopeHash12 = createHash("sha256")
+            .update(`${jobRow.project_id}:${safeExportId}:${safeFileName}`, "utf8")
+            .digest("hex")
+            .slice(0, 12)
           const assetId = `exp-${scopeHash12}-${expectedSha}`
           const asset = AssetRefSchema.parse({
             assetId,
@@ -6797,8 +6798,7 @@ export class WorkspaceStore {
         mkdirSync(tmpBundleDir, { recursive: true })
         for (const vf of verifiedFiles) {
           const destPath = resolveContainedPath(tmpBundleDir, vf.fileEntry.fileName)
-          const rawBytes = readFileSync(vf.stagedPath)
-          writeFileSync(destPath, rawBytes)
+          copyFileSync(vf.stagedPath, destPath)
         }
         const recordPath = resolveContainedPath(tmpBundleDir, "bundle-record.json")
         writeFileSync(

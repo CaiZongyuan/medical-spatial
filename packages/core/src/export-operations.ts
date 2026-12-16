@@ -360,7 +360,11 @@ export function computeExportApprovalStatus(
     status = "candidate-pending-review"
   } else if (latestReview?.status === "rejected") {
     status = "rejected"
-  } else if (approvedHead !== null && approvedHead.revision !== segRef.revision) {
+  } else if (
+    approvedHead !== null &&
+    (segRef.revision < approvedHead.revision ||
+      latestReview?.status === "approved")
+  ) {
     status = "historical-superseded"
   } else {
     status = "unapproved-reference"

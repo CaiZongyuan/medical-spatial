@@ -33,6 +33,7 @@ import {
   OperationRegistry,
   type StoreFaultHooks,
   WorkspaceStore,
+  computeExportApprovalStatus,
   registerDefaultCoreOperations,
 } from "../src/index.js"
 
@@ -457,7 +458,12 @@ function createFakeExportWorker(counter: { calls: number }): ExportWorkerAdapter
       const manifestSegments = []
       for (const seg of req.segments) {
         const fileName = `seg-00${seg.segmentNumber}-${seg.segmentId}.nii.gz`
-        const raw = new TextEncoder().encode(`fake-nifti:${req.exportId}:${seg.segmentId}`)
+        // Reproduce NIfTI-1 80-byte descrip truncation for long exportIds on empty segments:
+        // two empty segments produce byte-identical NIfTI payloads and identical SHA-256!
+        const raw =
+          seg.voxelCount === 0 && req.exportId.length >= 70
+            ? new TextEncoder().encode(`fake-nifti:${req.exportId.slice(0, 74)}:empty`)
+            : new TextEncoder().encode(`fake-nifti:${req.exportId}:${seg.segmentId}`)
         writeFileSync(join(req.outputDir, fileName), raw)
         const sha = sha256Hex(raw)
         stagedFiles.push({
@@ -1196,5 +1202,148 @@ describe("MS-52 Export Operations — D03 Auth-Before-Idempotency, Memory Budget
       expect(env.store.getExportRecord(`exp-fault-${label}`)).toBeNull()
     }
     expect(env.store.getRevision(dicomSegs[0])!.contentSha256).toBe(beforeContentSha)
+  })
+
+  it("distinguishes historical-superseded vs approved vs newer unapproved draft and avoids assetId collision on byte-identical empty segments", async () => {
+    const env = setupTestEnv()
+    const { segRefs } = seedCtAndSegmentation(env.store, {
+      projectId: "proj-a",
+      volId: "vol-rev",
+      segId: "seg-rev",
+      sourceVolumeKind: "dicom-ct",
+      revisionCount: 3,
+    })
+    const [r1, r2, r3] = segRefs
+
+    // Create a draft pinned to r2 and approve r2 (r1 < r2 < r3) so approvedHead = r2 while r3 is an unsubmitted newer revision
+    const reviewPrincipal: AuthPrincipal = {
+      ...EXPORTER_PRINCIPAL,
+      actorId: "reviewer-ms52",
+      actorType: "human",
+      permissions: [
+        ...EXPORTER_PRINCIPAL.permissions,
+        SERVICE_PERMISSIONS.REVIEW_APPROVE,
+      ],
+    }
+    const draftRes = await env.registry.execute({
+      operationId: "draft.create",
+      principal: EXPORTER_PRINCIPAL,
+      workspaceId: "ws-ms52-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-draft-r2",
+      input: { base: r2, name: "Review r2" },
+    })
+    expect(draftRes.kind).toBe("sync")
+    const draftId = (
+      (draftRes.kind === "sync" ? draftRes.response.data : null) as {
+        draft: { draftId: string }
+      }
+    ).draft.draftId
+
+    const validationRes = await env.registry.execute({
+      operationId: "review.validateCandidate",
+      principal: EXPORTER_PRINCIPAL,
+      workspaceId: "ws-ms52-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-val-r2",
+      input: { candidate: r2, draftId },
+    })
+    expect(validationRes.kind).toBe("sync")
+    const valOutput = (validationRes.kind === "sync" ? validationRes.response.data : null) as {
+      validationId: string
+      contentHash: string
+    }
+
+    const submitRes = await env.registry.execute({
+      operationId: "draft.submitReview",
+      principal: EXPORTER_PRINCIPAL,
+      workspaceId: "ws-ms52-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-sub-r2",
+      input: {
+        draftId,
+        expectedCandidate: r2,
+        validationId: valOutput.validationId,
+        expectedContentHash: valOutput.contentHash,
+      },
+    })
+    expect(submitRes.kind).toBe("sync")
+    const reviewId = (
+      (submitRes.kind === "sync" ? submitRes.response.data : null) as {
+        review: { reviewId: string }
+      }
+    ).review.reviewId
+
+    const approveRes = await env.registry.execute({
+      operationId: "review.approve",
+      principal: reviewPrincipal,
+      workspaceId: "ws-ms52-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-app-r2",
+      input: {
+        reviewId,
+        expectedCandidate: r2,
+        expectedBaseApproved: null,
+        expectedContentHash: valOutput.contentHash,
+        validationId: valOutput.validationId,
+        reason: "Approve r2 as reference",
+      },
+    })
+    expect(approveRes.kind).toBe("sync")
+
+    // Blocker #2 regression: r1 -> historical-superseded, r2 -> approved, r3 (newer than r2, unsubmitted) -> unapproved-reference
+    const s1 = computeExportApprovalStatus(env.store, "proj-a", r1)
+    const s2 = computeExportApprovalStatus(env.store, "proj-a", r2)
+    const s3 = computeExportApprovalStatus(env.store, "proj-a", r3)
+
+    expect(s1.status).toBe("historical-superseded")
+    expect(s1.isPinnedRevisionApproved).toBe(false)
+    expect(s1.isHistorical).toBe(true)
+    expect(s1.approvedHead).toEqual(r2)
+
+    expect(s2.status).toBe("approved")
+    expect(s2.isPinnedRevisionApproved).toBe(true)
+    expect(s2.isHistorical).toBe(true)
+    expect(s2.approvedHead).toEqual(r2)
+
+    expect(s3.status).toBe("unapproved-reference")
+    expect(s3.isPinnedRevisionApproved).toBe(false)
+    expect(s3.isHistorical).toBe(false)
+    expect(s3.approvedHead).toEqual(r2)
+
+    // Blocker #3 regression: 74-char exportId with two byte-identical empty segments produces distinct assetIds & _index scopes
+    const longExportId = `exp-${"a".repeat(70)}` // 74 chars
+    expect(longExportId.length).toBe(74)
+    const expRes = await env.registry.execute({
+      operationId: "export.nifti",
+      principal: EXPORTER_PRINCIPAL,
+      workspaceId: "ws-ms52-store",
+      projectId: "proj-a",
+      idempotencyKey: "k-exp-identical-empty",
+      input: {
+        segmentation: r3,
+        exportId: longExportId,
+      },
+    })
+    expect(expRes.kind).toBe("job")
+    const job = await waitForJobTerminal(env.store, expRes.kind === "job" ? expRes.job.jobId : "")
+    expect(job.status).toBe("succeeded")
+
+    const bundle = env.store.getExportRecord(longExportId)
+    expect(bundle).not.toBeNull()
+    expect(bundle!.approvalStatus.status).toBe("unapproved-reference")
+    expect(bundle!.approvalStatus.approvedHead).toEqual(r2)
+
+    const liverFile = bundle!.files.find((f) => f.segmentId === "seg-1-liver")!
+    const tumorFile = bundle!.files.find((f) => f.segmentId === "seg-2-tumor")!
+    expect(liverFile).toBeDefined()
+    expect(tumorFile).toBeDefined()
+    // Byte-identical payloads (same SHA-256) MUST still have distinct assetIds and independent per-segment _index entries!
+    expect(liverFile.asset.sha256).toBe(tumorFile.asset.sha256)
+    expect(liverFile.asset.assetId).not.toBe(tumorFile.asset.assetId)
+    expect(env.store.getExportAssetScope(liverFile.asset.assetId)?.segmentIds).toEqual(["seg-1-liver"])
+    expect(env.store.getExportAssetScope(tumorFile.asset.assetId)?.segmentIds).toEqual(["seg-2-tumor"])
+    expect(env.store.readAsset(liverFile.asset.assetId).bytes.byteLength).toBe(liverFile.asset.byteLength)
+    expect(env.store.readAsset(tumorFile.asset.assetId).bytes.byteLength).toBe(tumorFile.asset.byteLength)
   })
 })

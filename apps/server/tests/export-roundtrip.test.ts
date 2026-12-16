@@ -356,6 +356,21 @@ describe("MS-52 E2E — Authorized Export (NIfTI, DICOM BINARY SEG, Formal VTP) 
               allowedSegments: ["seg-1-liver"],
             },
           },
+          {
+            principal: {
+              actorId: "proj-other-restricted-exporter",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-ms52-e2e"],
+              allowedProjects: ["proj-other"],
+              permissions: [
+                SERVICE_PERMISSIONS.WORKSPACE_READ,
+                SERVICE_PERMISSIONS.ARTIFACT_READ,
+                SERVICE_PERMISSIONS.ARTIFACT_EXPORT,
+                SERVICE_PERMISSIONS.ASSET_READ,
+              ],
+              allowedSegments: ["seg-other-only"],
+            },
+          },
         ],
       })
       if (!svc.isOwner) throw new Error("Expected owned test service.")
@@ -363,10 +378,12 @@ describe("MS-52 E2E — Authorized Export (NIfTI, DICOM BINARY SEG, Formal VTP) 
 
       const store = svc.workspaceRegistry.getMountedWorkspace("ws-ms52-e2e").store
       store.createProject({ projectId: "proj-export", name: "MS-52 Export Project" })
+      store.createProject({ projectId: "proj-other", name: "MS-52 Other Project" })
 
       const exporterToken = svc.issuedCredentials[0].token
       const noExportToken = svc.issuedCredentials[1].token
       const liverOnlyToken = svc.issuedCredentials[2].token
+      const otherProjectRestrictedToken = svc.issuedCredentials[3].token
 
       const sdk = createClient({
         baseUrl: svc.baseUrl,
@@ -782,12 +799,48 @@ describe("MS-52 E2E — Authorized Export (NIfTI, DICOM BINARY SEG, Formal VTP) 
       )
       expect(deniedAssetRes.status).toBe(403)
 
-      // Restricted allowedSegments principal receives 403 on multi-segment DICOM SEG asset download!
+      // Restricted allowedSegments principal receives 403 on multi-segment DICOM SEG asset download,
+      // 200 on its authorized seg-1-liver NIfTI file, and 403 on seg-2-tumor NIfTI file!
       const restrictedAssetRes = await fetch(
         `${svc.baseUrl}/v1/assets/${encodeURIComponent(dicomAssetId)}?workspaceId=ws-ms52-e2e&projectId=proj-export`,
         { headers: { Authorization: `Bearer ${liverOnlyToken}` } },
       )
       expect(restrictedAssetRes.status).toBe(403)
+
+      const liverNiftiAssetId = currNiftiOut.files.find((f) => f.segmentId === "seg-1-liver")!.asset.assetId
+      const tumorNiftiAssetId = currNiftiOut.files.find((f) => f.segmentId === "seg-2-tumor")!.asset.assetId
+      const liverAllowedRes = await fetch(
+        `${svc.baseUrl}/v1/assets/${encodeURIComponent(liverNiftiAssetId)}?workspaceId=ws-ms52-e2e&projectId=proj-export`,
+        { headers: { Authorization: `Bearer ${liverOnlyToken}` } },
+      )
+      expect(liverAllowedRes.status).toBe(200)
+      const tumorDeniedRes = await fetch(
+        `${svc.baseUrl}/v1/assets/${encodeURIComponent(tumorNiftiAssetId)}?workspaceId=ws-ms52-e2e&projectId=proj-export`,
+        { headers: { Authorization: `Bearer ${liverOnlyToken}` } },
+      )
+      expect(tumorDeniedRes.status).toBe(403)
+
+      // Blocker #4 regression: restricted Project B caller probing Project A's exp-* assets
+      // MUST fail with 403 PERMISSION_DENIED and ZERO details.segmentId metadata leak!
+      for (const probeUrl of [
+        `${svc.baseUrl}/v1/assets/${encodeURIComponent(dicomAssetId)}?workspaceId=ws-ms52-e2e`,
+        `${svc.baseUrl}/v1/assets/${encodeURIComponent(dicomAssetId)}?workspaceId=ws-ms52-e2e&projectId=proj-other`,
+        `${svc.baseUrl}/v1/assets/${encodeURIComponent(liverNiftiAssetId)}?workspaceId=ws-ms52-e2e`,
+      ]) {
+        const crossProjRes = await fetch(probeUrl, {
+          headers: { Authorization: `Bearer ${otherProjectRestrictedToken}` },
+        })
+        expect(crossProjRes.status).toBe(403)
+        const errBody = (await crossProjRes.json()) as {
+          error?: { code?: string; message?: string; details?: Record<string, unknown> }
+        }
+        expect(errBody.error?.code).toBe("PERMISSION_DENIED")
+        expect(errBody.error?.details?.segmentId).toBeUndefined()
+        const serialized = JSON.stringify(errBody)
+        expect(serialized).not.toContain("seg-1-liver")
+        expect(serialized).not.toContain("seg-2-tumor")
+        expect(serialized).not.toContain("seg-3-empty")
+      }
 
       // Verify downloaded label-manifest.json has zero path leaks!
       const downloadedManifest = JSON.parse(

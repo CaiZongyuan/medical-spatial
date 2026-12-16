@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import {
@@ -5766,6 +5766,17 @@ export async function runMedicalCli(
         mkdirSync(outDir, { recursive: true })
         const written: Array<{ fileName: string; sha256: string; byteLength: number }> = []
         for (const f of files) {
+          const destPath = resolve(outDir, f.fileName)
+          const rel = relative(outDir, destPath)
+          if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Refusing to write export file "${f.fileName}" outside the requested output directory.`,
+              httpStatus: 400,
+              retryable: false,
+              operationId: `export.${sub ?? "unknown"}`,
+            })
+          }
           const readRes = await projectClient.assets.read(f.asset.assetId)
           const actualSha = createHash("sha256").update(readRes.bytes).digest("hex")
           if (actualSha !== f.asset.sha256 || readRes.bytes.byteLength !== f.asset.byteLength) {
@@ -5777,7 +5788,6 @@ export async function runMedicalCli(
               operationId: `export.${sub ?? "unknown"}`,
             })
           }
-          const destPath = join(outDir, f.fileName)
           writeFileSync(destPath, readRes.bytes)
           written.push({
             fileName: f.fileName,

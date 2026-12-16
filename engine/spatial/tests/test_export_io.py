@@ -324,15 +324,13 @@ def test_export_nifti_overlapping_sparse_empty_boundary_and_sitk_roundtrip(
     assert liver_entry["nonEmptySlices"] == [0, 2, 5, 7]
 
 
-def test_export_nifti_sheared_affine_omits_qform_cleanly_and_nifti2_works(
+def test_export_nifti_sheared_affine_omits_qform_cleanly_for_nifti1_and_nifti2(
     tmp_path: pathlib.Path,
 ) -> None:
     sheared_grid = _make_grid((10, 10, 4), shear_xy=0.25)
     nx, ny, nz = sheared_grid["dimensionsXYZ"]
     ckpt_dir = tmp_path / "ckpts"
     ckpt_dir.mkdir()
-    out_dir = tmp_path / "out-sheared"
-    out_dir.mkdir()
 
     mask = np.zeros((nz, ny, nx), dtype=np.uint8)
     mask[1:3, 2:7, 3:8] = 1
@@ -340,31 +338,41 @@ def test_export_nifti_sheared_affine_omits_qform_cleanly_and_nifti2_works(
         mask_zyx=mask, grid=sheared_grid, segment_id="seg-1-oblique", segment_number=1, label="Oblique", ckpt_dir=ckpt_dir
     )
     meta = _base_metadata()
-    res = export_nifti_segmentation(
-        {
-            "schemaVersion": 1,
-            "exportId": "exp-nifti2-sheared",
-            "grid": sheared_grid,
-            "compression": "none",
-            "niftiVersion": "nifti-2",
-            **meta,
-            "segments": [seg_in],
-            "overlapSummary": [],
-            "outputDir": str(out_dir),
-            "allowedInputRoot": str(tmp_path),
-            "allowedOutputRoot": str(out_dir),
-        }
-    )
-    assert res["spatial"]["hasShear"] is True
-    assert res["spatial"]["qformCode"] == 0
-    assert res["spatial"]["sformCode"] == 1
-    assert res["spatial"]["qformOmittedDueToShear"] is True
-    nii_file = out_dir / res["manifest"]["segments"][0]["fileName"]
-    assert nii_file.name.endswith(".nii")
-    hdr = inspect_nifti_header(nii_file, reference_grid=sheared_grid, allowed_input_root=str(out_dir))
-    assert hdr["valid"] is True
-    assert hdr["calibration"]["formatVersion"] == "nifti-2"
-    assert hdr["calibration"]["selectedTransform"] == "sform"
+
+    for version, compression, expected_ext in (
+        ("nifti-1", "gzip", ".nii.gz"),
+        ("nifti-2", "none", ".nii"),
+    ):
+        out_dir = tmp_path / f"out-sheared-{version}"
+        out_dir.mkdir()
+        res = export_nifti_segmentation(
+            {
+                "schemaVersion": 1,
+                "exportId": f"exp-{version}-sheared",
+                "grid": sheared_grid,
+                "compression": compression,
+                "niftiVersion": version,
+                **meta,
+                "segments": [seg_in],
+                "overlapSummary": [],
+                "outputDir": str(out_dir),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(out_dir),
+            }
+        )
+        _assert_no_local_paths(res)
+        assert res["spatial"]["hasShear"] is True
+        assert res["spatial"]["qformCode"] == 0
+        assert res["spatial"]["sformCode"] == 1
+        assert res["spatial"]["qformOmittedDueToShear"] is True
+        assert res["manifest"]["segments"][0]["verifiedXorVoxels"] == 0
+        nii_file = out_dir / res["manifest"]["segments"][0]["fileName"]
+        assert nii_file.name.endswith(expected_ext)
+        hdr = inspect_nifti_header(nii_file, reference_grid=sheared_grid, allowed_input_root=str(out_dir))
+        assert hdr["valid"] is True
+        assert hdr["calibration"]["formatVersion"] == version
+        assert hdr["calibration"]["selectedTransform"] == "sform"
+        assert hdr["gridAlignmentMaxCornerDeltaMm"] < 1e-3
 
 
 def test_export_dicom_seg_overlapping_sparse_empty_and_roundtrip_reimport(

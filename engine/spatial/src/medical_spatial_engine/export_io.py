@@ -598,8 +598,10 @@ def _verify_staged_nifti_file(
             details={"reason": "NIFTI_RAW_XOR_NON_ZERO", "xorVoxels": raw_xor},
         )
 
-    # Independent SimpleITK readback verification for NIfTI-1 (ITK NiftiImageIO supports NIfTI-1)
-    if nifti_version == "nifti-1":
+    # Independent SimpleITK readback verification for orthogonal NIfTI-1
+    # (ITK NiftiImageIO supports NIfTI-1 and requires orthonormal direction cosines;
+    # sheared NIfTI-1 and NIfTI-2 are verified above via inspect_nifti_header + exact XOR == 0).
+    if nifti_version == "nifti-1" and not has_shear:
         import SimpleITK as sitk
 
         sitk_img = sitk.ReadImage(str(file_path))
@@ -617,29 +619,28 @@ def _verify_staged_nifti_file(
                 f"SimpleITK readback XOR mismatch ({xor_voxels} voxels differ).",
                 details={"reason": "SITK_XOR_NON_ZERO", "xorVoxels": xor_voxels},
             )
-        if not has_shear:
-            # SimpleITK exposes LPS origin, spacing, and 3x3 direction directly.
-            v2w = np.array(expected_grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
-            sitk_origin = np.array(sitk_img.GetOrigin(), dtype=np.float64)
-            sitk_spacing = np.array(sitk_img.GetSpacing(), dtype=np.float64)
-            sitk_dir = np.array(sitk_img.GetDirection(), dtype=np.float64).reshape((3, 3))
-            sitk_v2w = np.eye(4, dtype=np.float64)
-            sitk_v2w[:3, :3] = sitk_dir @ np.diag(sitk_spacing)
-            sitk_v2w[:3, 3] = sitk_origin
-            max_sitk_corner = 0.0
-            for cx in (0, max(1, nx - 1)):
-                for cy in (0, max(1, ny - 1)):
-                    for cz in (0, max(1, nz - 1)):
-                        p1 = np.array(apply_affine_4x4(v2w, [float(cx), float(cy), float(cz)]))
-                        p2 = np.array(apply_affine_4x4(sitk_v2w, [float(cx), float(cy), float(cz)]))
-                        max_sitk_corner = max(max_sitk_corner, float(np.linalg.norm(p1 - p2)))
-            if max_sitk_corner > QFORM_SFORM_CORNER_TOLERANCE_MM:
-                raise ExportIoError(
-                    "SPATIAL_MISMATCH",
-                    f"SimpleITK readback LPS affine corner delta {max_sitk_corner:.6f} mm exceeds tolerance.",
-                    details={"reason": "SITK_AFFINE_MISMATCH", "cornerDeltaMm": max_sitk_corner},
-                )
-            corner_delta = max(corner_delta, max_sitk_corner)
+        # SimpleITK exposes LPS origin, spacing, and 3x3 direction directly.
+        v2w = np.array(expected_grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
+        sitk_origin = np.array(sitk_img.GetOrigin(), dtype=np.float64)
+        sitk_spacing = np.array(sitk_img.GetSpacing(), dtype=np.float64)
+        sitk_dir = np.array(sitk_img.GetDirection(), dtype=np.float64).reshape((3, 3))
+        sitk_v2w = np.eye(4, dtype=np.float64)
+        sitk_v2w[:3, :3] = sitk_dir @ np.diag(sitk_spacing)
+        sitk_v2w[:3, 3] = sitk_origin
+        max_sitk_corner = 0.0
+        for cx in (0, max(1, nx - 1)):
+            for cy in (0, max(1, ny - 1)):
+                for cz in (0, max(1, nz - 1)):
+                    p1 = np.array(apply_affine_4x4(v2w, [float(cx), float(cy), float(cz)]))
+                    p2 = np.array(apply_affine_4x4(sitk_v2w, [float(cx), float(cy), float(cz)]))
+                    max_sitk_corner = max(max_sitk_corner, float(np.linalg.norm(p1 - p2)))
+        if max_sitk_corner > QFORM_SFORM_CORNER_TOLERANCE_MM:
+            raise ExportIoError(
+                "SPATIAL_MISMATCH",
+                f"SimpleITK readback LPS affine corner delta {max_sitk_corner:.6f} mm exceeds tolerance.",
+                details={"reason": "SITK_AFFINE_MISMATCH", "cornerDeltaMm": max_sitk_corner},
+            )
+        corner_delta = max(corner_delta, max_sitk_corner)
 
     return _norm_zero(round(corner_delta, 8))
 
