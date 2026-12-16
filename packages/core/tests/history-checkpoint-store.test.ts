@@ -36,6 +36,7 @@ import {
   computeCheckpointPatchBytesThreshold,
   registerDefaultCoreOperations,
 } from "../src/index.js"
+import { extractRevisionPatches } from "../src/history-operations.js"
 
 const tempDirs: string[] = []
 const openStores: WorkspaceStore[] = []
@@ -2173,5 +2174,109 @@ describe("MS-21 Core History, Auditable Undo/Redo, Restore & Checkpoint Compacti
       },
     })
     expect(s3.kind).toBe("sync")
+  })
+
+  it("extractRevisionPatches normalizes reversible payload.segmentPatches from contour/scissors revisions", () => {
+    const patchSha = sha256Hex("contour-xor-patch")
+    const beforeSha = sha256Hex("before-mask")
+    const afterSha = sha256Hex("after-mask")
+    const beforeObjSha = sha256Hex("before-obj")
+    const afterObjSha = sha256Hex("after-obj")
+    const rev = {
+      id: "seg-contour-1",
+      revision: 2,
+      kind: "segmentation",
+      parentRevision: 1,
+      payload: {
+        segmentPatches: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            commandId: "cmd-contour-1",
+            draftId: "draft-contour",
+            segmentId: "seg-5-tumor-1",
+            segmentNumber: 5,
+            label: "Tumor_1",
+            role: "primary",
+            operation: "contour_fill",
+            plane: "axial",
+            sliceIndex: 87,
+            sourceRevision: { id: "seg-contour-1", revision: 1 },
+            resultingRevision: { id: "seg-contour-1", revision: 2 },
+            bboxIjk: [10, 20, 10, 20, 87, 88],
+            beforeDigestSha256: beforeSha,
+            afterDigestSha256: afterSha,
+            beforeRegionDigestSha256: null,
+            afterRegionDigestSha256: null,
+            beforeObjectDigestSha256: beforeObjSha,
+            afterObjectDigestSha256: afterObjSha,
+            changedSlices: [87],
+            recomputedSlices: [87],
+            encoding: "rle-xor",
+            patchByteLength: 64,
+            rleXorByteLength: 64,
+            bitmapXorByteLength: 128,
+            patchAssetRef: {
+              assetId: `asset-${patchSha}`,
+              sha256: patchSha,
+              byteLength: 64,
+              mediaType: "application/vnd.medical-spatial.xor-patch+bin",
+            },
+            addedVoxels: 42,
+            removedVoxels: 0,
+            netDeltaVoxels: 42,
+            voxelCountBefore: 100,
+            voxelCountAfter: 142,
+            noChange: false,
+            roiIjk: [10, 20, 10, 20, 87, 88],
+            actorId: "researcher-alice",
+            createdAt: new Date().toISOString(),
+          },
+          {
+            schemaVersion: SCHEMA_VERSION,
+            commandId: "cmd-scissors-noop",
+            draftId: "draft-contour",
+            segmentId: "seg-1-liver",
+            segmentNumber: 1,
+            label: "Liver",
+            role: "primary",
+            operation: "scissors_cut_inside",
+            plane: "axial",
+            sliceIndex: 87,
+            sourceRevision: { id: "seg-contour-1", revision: 1 },
+            resultingRevision: { id: "seg-contour-1", revision: 2 },
+            bboxIjk: null,
+            beforeDigestSha256: beforeSha,
+            afterDigestSha256: beforeSha,
+            beforeRegionDigestSha256: null,
+            afterRegionDigestSha256: null,
+            beforeObjectDigestSha256: beforeObjSha,
+            afterObjectDigestSha256: beforeObjSha,
+            changedSlices: [],
+            recomputedSlices: [],
+            encoding: "rle-xor",
+            patchByteLength: 0,
+            rleXorByteLength: 0,
+            bitmapXorByteLength: 0,
+            patchAssetRef: null,
+            addedVoxels: 0,
+            removedVoxels: 0,
+            netDeltaVoxels: 0,
+            voxelCountBefore: 500,
+            voxelCountAfter: 500,
+            noChange: true,
+            roiIjk: null,
+            actorId: "researcher-alice",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    }
+
+    const extracted = extractRevisionPatches(rev as unknown as Parameters<typeof extractRevisionPatches>[0])
+    expect(extracted).toHaveLength(1)
+    expect(extracted[0]?.segmentId).toBe("seg-5-tumor-1")
+    expect(extracted[0]?.operation).toBe("paint")
+    expect(extracted[0]?.addedVoxels).toBe(42)
+    expect(extracted[0]?.patchAssetRef?.sha256).toBe(patchSha)
   })
 })
