@@ -76,6 +76,10 @@ import {
   type SpatialBooleanWorkerAdapter,
   registerBuiltinSpatialBooleanOperations,
 } from "./boolean-operations.js"
+import {
+  type SpatialDistanceWorkerAdapter,
+  registerBuiltinDistanceOperations,
+} from "./distance-operations.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -349,6 +353,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialReconstructWorkerAdapter>,
     Partial<SpatialBooleanWorkerAdapter>,
     Partial<SpatialSplitWorkerAdapter>,
+    Partial<SpatialDistanceWorkerAdapter>,
     Partial<SpatialTransformWorkerAdapter> {}
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
@@ -2377,6 +2382,16 @@ export function registerDefaultCoreOperations(
       typeof options.workerAdapter.executeSpatialTransformPoint === "function" &&
       typeof options.workerAdapter.executeSpatialResample === "function"
         ? (options.workerAdapter as SpatialTransformWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinDistanceOperations(registry, {
+    spatialDistanceWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialDistancePoint === "function" &&
+      typeof options.workerAdapter.executeSpatialDistanceSurface === "function"
+        ? (options.workerAdapter as SpatialDistanceWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,

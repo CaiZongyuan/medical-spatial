@@ -1,6 +1,7 @@
 export * from "./annotation-operations.js"
 export * from "./boolean-operations.js"
 export * from "./canonical.js"
+export * from "./distance-operations.js"
 export * from "./errors.js"
 export * from "./history-operations.js"
 export * from "./migrations.js"

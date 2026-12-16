@@ -16,10 +16,13 @@ import {
   ConnectivityRuleSchema,
   type ContourAction,
   ContourActionSchema,
+  DistanceDefinitionSchema,
+  type DistancePointOperand,
   type DraftStatus,
   DraftStatusSchema,
   type ErrorCode,
   type JobRecord,
+  LocalCoordinateSystemSchema,
   type NiftiImportSource,
   type NiftiMaskSegmentInput,
   type ObservationPlane,
@@ -33,6 +36,7 @@ import {
   SCHEMA_VERSION,
   type StrokeOperation,
   StrokeOperationSchema,
+  SurfaceDistanceApproximationModeSchema,
   type Vec3,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -90,6 +94,9 @@ Commands:
   spatial transform-point               Explicitly transform 3D LPS mm points with declared direction, order, and inverse check
   spatial resample                      Resample a pinned volume or binary segmentation onto a target grid as a new revision
   spatial split-by-plane                Split a pinned binary mask along an LPS plane into complementary halves and recompute volumes
+  spatial distance                      Measure Euclidean point-to-point or continuous triangle-mesh minimum surface distance (mm)
+  spatial inspect-distance              Inspect a pinned spatial.distance measurement artifact and live staleness diagnostics
+  annotation create-point               Save a named patient-LPS 3D point landmark annotation for reproducible measurements
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -976,6 +983,17 @@ export async function runMedicalCli(
         "positive-segment-id": { type: "string" },
         "negative-segment-id": { type: "string" },
         "measurement-id": { type: "string" },
+        definition: { type: "string" },
+        "point-a": { type: "string" },
+        "point-b": { type: "string" },
+        "mesh-a": { type: "string" },
+        "mesh-b": { type: "string" },
+        "approximation-mode": { type: "string" },
+        "reject-stale": { type: "boolean" },
+        measurement: { type: "string" },
+        reference: { type: "string" },
+        "local-point": { type: "string" },
+        "local-cs": { type: "string" },
       },
     })
 
@@ -3631,9 +3649,361 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "distance") {
+        const defRaw = values.definition?.trim()
+        const parsedDef = DistanceDefinitionSchema.safeParse(defRaw)
+        if (!parsedDef.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--definition" is required for "medical spatial distance" and must be "point-to-point" or "surface-to-surface".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-dist-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+
+        const parsePointOperand = (
+          raw: string | undefined,
+          flagName: string,
+        ): DistancePointOperand => {
+          const trimmed = raw?.trim()
+          if (!trimmed) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--${flagName}" is required when --definition is "point-to-point".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          if (trimmed.includes("@")) {
+            return { kind: "landmark", annotation: parsePinnedArtifactRef(trimmed) }
+          }
+          const rawParts = trimmed.split(",").map((s) => s.trim())
+          const parts = rawParts.map((s) => Number(s))
+          if (
+            rawParts.length !== 3 ||
+            rawParts.some((s) => s.length === 0) ||
+            !parts.every((n) => Number.isFinite(n))
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--${flagName}" must be "<annId>@<rev>" or 3 finite LPS coordinates "x,y,z".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const frameId = values["frame-id"]?.trim()
+          if (!frameId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Flag "--frame-id" is required when passing inline coordinates to "--${flagName}".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          return {
+            kind: "inline",
+            pointLPS: [parts[0], parts[1], parts[2]],
+            frameId,
+          }
+        }
+
+        const payload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          definition: parsedDef.data,
+          ...(values["reject-stale"] ? { rejectStaleSources: true } : {}),
+          ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          ...(values["artifact-id"]?.trim()
+            ? { measurementArtifactId: values["artifact-id"].trim() }
+            : {}),
+        }
+
+        if (parsedDef.data === "point-to-point") {
+          payload.pointA = parsePointOperand(values["point-a"], "point-a")
+          payload.pointB = parsePointOperand(values["point-b"], "point-b")
+        } else {
+          const meshARaw = values["mesh-a"]?.trim()
+          const meshBRaw = values["mesh-b"]?.trim()
+          if (!meshARaw || !meshBRaw) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flags "--mesh-a <id>@<rev>" and "--mesh-b <id>@<rev>" are required when --definition is "surface-to-surface".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          payload.meshA = parsePinnedArtifactRef(meshARaw)
+          payload.meshB = parsePinnedArtifactRef(meshBRaw)
+          if (values["approximation-mode"]?.trim()) {
+            const parsedMode = SurfaceDistanceApproximationModeSchema.safeParse(
+              values["approximation-mode"].trim(),
+            )
+            if (!parsedMode.success) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--approximation-mode" must be "exact-continuous-triangle" or "vertex-sampled-approx".',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            payload.approximationMode = parsedMode.data
+          }
+        }
+
+        const projectClient = client.projects.open(projId, { workspaceId: wsId })
+        const submitRes = await projectClient.executeOperation(
+          "spatial.distance",
+          payload,
+          { idempotencyKey, expectedLatestRevision },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.distance job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  measurement?: { id: string; revision: number }
+                  distanceMm?: number
+                  pointA?: Vec3
+                  pointB?: Vec3
+                  definition?: string
+                  isHistorical?: boolean
+                }
+              | null
+            if (resObj?.measurement && typeof resObj.distanceMm === "number") {
+              io.stdout(
+                `Distance (${resObj.definition}): ${resObj.distanceMm.toFixed(6)} mm | A=[${resObj.pointA?.join(", ")}] | B=[${resObj.pointB?.join(", ")}] | measurement=${resObj.measurement.id}@${resObj.measurement.revision}${resObj.isHistorical ? " [HISTORICAL]" : ""}\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.distance job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.distance\n`)
+        }
+        return 0
+      }
+
+      if (sub === "inspect-distance") {
+        const measRaw = values.measurement?.trim() ?? positionals[2]?.trim()
+        if (!measRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--measurement <measId>@<rev>" is required for "medical spatial inspect-distance".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const measRef = parsePinnedArtifactRef(measRaw)
+        const projectClient = client.projects.open(projId, { workspaceId: wsId })
+        const inspected = await projectClient.spatial.inspectDistance(measRef)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "spatial.inspectDistance",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Measurement ${inspected.measurement.id}@${inspected.measurement.revision} (${inspected.definition}): ${inspected.distanceMm.toFixed(6)} mm | A=[${inspected.pointA.join(", ")}] | B=[${inspected.pointB.join(", ")}] | algo=${inspected.algorithmId}@${inspected.algorithmVersion} | historical=${inspected.isHistorical}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", or "split-by-plane".`,
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "split-by-plane", "distance", or "inspect-distance".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "annotation") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      if (sub === "create-point") {
+        const label = values.label?.trim()
+        const ptRaw = values["point-lps"]?.[0]?.trim()
+        if (!label || !ptRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--label <name>" and "--point-lps <x,y,z>" are required for "medical annotation create-point".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const rawPtParts = ptRaw.split(",").map((s) => s.trim())
+        const ptParts = rawPtParts.map((s) => Number(s))
+        if (
+          rawPtParts.length !== 3 ||
+          rawPtParts.some((s) => s.length === 0) ||
+          !ptParts.every((n) => Number.isFinite(n))
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--point-lps" must be 3 finite coordinates "x,y,z".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        let localPoint: Vec3 | undefined
+        if (values["local-point"]?.trim()) {
+          const rawLpParts = values["local-point"]
+            .trim()
+            .split(",")
+            .map((s) => s.trim())
+          const lpParts = rawLpParts.map((s) => Number(s))
+          if (
+            rawLpParts.length !== 3 ||
+            rawLpParts.some((s) => s.length === 0) ||
+            !lpParts.every((n) => Number.isFinite(n))
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--local-point" must be 3 finite coordinates "x,y,z".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          localPoint = [lpParts[0], lpParts[1], lpParts[2]]
+        }
+        let localCoordinateSystem: "LPS" | "RAS" | undefined
+        if (values["local-cs"]?.trim()) {
+          const parsedCs = LocalCoordinateSystemSchema.safeParse(
+            values["local-cs"].trim().toUpperCase(),
+          )
+          if (!parsedCs.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--local-cs" must be "LPS" or "RAS".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          localCoordinateSystem = parsedCs.data
+        }
+        const referenceArtifact = values.reference?.trim()
+          ? parsePinnedArtifactRef(values.reference.trim())
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-ann-pt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.annotations.createPoint({
+          label,
+          pointLPS: [ptParts[0], ptParts[1], ptParts[2]],
+          ...(values["frame-id"]?.trim()
+            ? { frameId: values["frame-id"].trim() }
+            : {}),
+          ...(referenceArtifact ? { referenceArtifact } : {}),
+          ...(values.segment?.[0]?.trim()
+            ? { segmentId: values.segment[0].trim() }
+            : {}),
+          ...(values.description?.trim()
+            ? { description: values.description.trim() }
+            : {}),
+          ...(localPoint ? { localPoint } : {}),
+          ...(localCoordinateSystem ? { localCoordinateSystem } : {}),
+          ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          ...(values["artifact-id"]?.trim()
+            ? { annotationArtifactId: values["artifact-id"].trim() }
+            : {}),
+          idempotencyKey,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "annotation.createPoint",
+                replayed: result.replayed,
+                data: result.output,
+                receipt: result.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Landmark ${result.output.annotation.id}@${result.output.annotation.revision} "${result.output.label}" pointLPS=[${result.output.pointLPS.join(", ")}] frame=${result.output.frameId}${result.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown annotation subcommand "${sub ?? ""}". Expected "create-point".`,
         httpStatus: 400,
         retryable: false,
       })

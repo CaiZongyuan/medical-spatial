@@ -345,6 +345,32 @@ import {
   WorkerSpatialSplitByPlaneRequestSchema,
   WorkerSpatialSplitByPlaneResponseSchema,
 } from "./spatial-split.js"
+import {
+  AnnotationCreatePointInputSchema,
+  AnnotationCreatePointOutputSchema,
+  DistanceDefinitionSchema,
+  DistanceDiagnosticSchema,
+  DistanceEndpointRecordSchema,
+  DistanceMeasurementPayloadSchema,
+  DistancePointOperandSchema,
+  DistanceSimplificationSummarySchema,
+  DistanceSourceProvenanceSchema,
+  DistanceStaleSourceSchema,
+  PointLandmarkAnnotationPayloadSchema,
+  SpatialDistanceInputSchema,
+  SpatialDistanceOutputSchema,
+  SpatialInspectDistanceInputSchema,
+  SpatialInspectDistanceOutputSchema,
+  SurfaceDistanceApproximationModeSchema,
+  WorkerSpatialDistancePointDataSchema,
+  WorkerSpatialDistancePointPayloadSchema,
+  WorkerSpatialDistancePointRequestSchema,
+  WorkerSpatialDistancePointResponseSchema,
+  WorkerSpatialDistanceSurfaceDataSchema,
+  WorkerSpatialDistanceSurfacePayloadSchema,
+  WorkerSpatialDistanceSurfaceRequestSchema,
+  WorkerSpatialDistanceSurfaceResponseSchema,
+} from "./spatial-distance.js"
 
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
@@ -363,6 +389,7 @@ export * from "./segment-ops.js"
 export * from "./service.js"
 export * from "./spatial-boolean.js"
 export * from "./spatial-compute.js"
+export * from "./spatial-distance.js"
 export * from "./spatial-split.js"
 export * from "./spatial-transform.js"
 export * from "./spatial.js"
@@ -829,6 +856,30 @@ export interface ContractJsonSchemas {
     WorkerSpatialSplitByPlaneData: Record<string, unknown>
     WorkerSpatialSplitByPlaneRequest: Record<string, unknown>
     WorkerSpatialSplitByPlaneResponse: Record<string, unknown>
+    DistanceDefinition: Record<string, unknown>
+    SurfaceDistanceApproximationMode: Record<string, unknown>
+    AnnotationCreatePointInput: Record<string, unknown>
+    PointLandmarkAnnotationPayload: Record<string, unknown>
+    AnnotationCreatePointOutput: Record<string, unknown>
+    DistancePointOperand: Record<string, unknown>
+    SpatialDistanceInput: Record<string, unknown>
+    DistanceStaleSource: Record<string, unknown>
+    DistanceDiagnostic: Record<string, unknown>
+    DistanceEndpointRecord: Record<string, unknown>
+    DistanceSimplificationSummary: Record<string, unknown>
+    DistanceSourceProvenance: Record<string, unknown>
+    DistanceMeasurementPayload: Record<string, unknown>
+    SpatialDistanceOutput: Record<string, unknown>
+    SpatialInspectDistanceInput: Record<string, unknown>
+    SpatialInspectDistanceOutput: Record<string, unknown>
+    WorkerSpatialDistancePointPayload: Record<string, unknown>
+    WorkerSpatialDistancePointData: Record<string, unknown>
+    WorkerSpatialDistancePointRequest: Record<string, unknown>
+    WorkerSpatialDistancePointResponse: Record<string, unknown>
+    WorkerSpatialDistanceSurfacePayload: Record<string, unknown>
+    WorkerSpatialDistanceSurfaceData: Record<string, unknown>
+    WorkerSpatialDistanceSurfaceRequest: Record<string, unknown>
+    WorkerSpatialDistanceSurfaceResponse: Record<string, unknown>
   }
 }
 
@@ -1810,6 +1861,81 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSpatialSplitByPlaneResponse: z.toJSONSchema(
         WorkerSpatialSplitByPlaneResponseSchema,
+      ) as Record<string, unknown>,
+      DistanceDefinition: z.toJSONSchema(DistanceDefinitionSchema) as Record<
+        string,
+        unknown
+      >,
+      SurfaceDistanceApproximationMode: z.toJSONSchema(
+        SurfaceDistanceApproximationModeSchema,
+      ) as Record<string, unknown>,
+      AnnotationCreatePointInput: z.toJSONSchema(
+        AnnotationCreatePointInputSchema,
+      ) as Record<string, unknown>,
+      PointLandmarkAnnotationPayload: z.toJSONSchema(
+        PointLandmarkAnnotationPayloadSchema,
+      ) as Record<string, unknown>,
+      AnnotationCreatePointOutput: z.toJSONSchema(
+        AnnotationCreatePointOutputSchema,
+      ) as Record<string, unknown>,
+      DistancePointOperand: z.toJSONSchema(
+        DistancePointOperandSchema,
+      ) as Record<string, unknown>,
+      SpatialDistanceInput: z.toJSONSchema(
+        SpatialDistanceInputSchema,
+      ) as Record<string, unknown>,
+      DistanceStaleSource: z.toJSONSchema(DistanceStaleSourceSchema) as Record<
+        string,
+        unknown
+      >,
+      DistanceDiagnostic: z.toJSONSchema(DistanceDiagnosticSchema) as Record<
+        string,
+        unknown
+      >,
+      DistanceEndpointRecord: z.toJSONSchema(
+        DistanceEndpointRecordSchema,
+      ) as Record<string, unknown>,
+      DistanceSimplificationSummary: z.toJSONSchema(
+        DistanceSimplificationSummarySchema,
+      ) as Record<string, unknown>,
+      DistanceSourceProvenance: z.toJSONSchema(
+        DistanceSourceProvenanceSchema,
+      ) as Record<string, unknown>,
+      DistanceMeasurementPayload: z.toJSONSchema(
+        DistanceMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      SpatialDistanceOutput: z.toJSONSchema(
+        SpatialDistanceOutputSchema,
+      ) as Record<string, unknown>,
+      SpatialInspectDistanceInput: z.toJSONSchema(
+        SpatialInspectDistanceInputSchema,
+      ) as Record<string, unknown>,
+      SpatialInspectDistanceOutput: z.toJSONSchema(
+        SpatialInspectDistanceOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistancePointPayload: z.toJSONSchema(
+        WorkerSpatialDistancePointPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistancePointData: z.toJSONSchema(
+        WorkerSpatialDistancePointDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistancePointRequest: z.toJSONSchema(
+        WorkerSpatialDistancePointRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistancePointResponse: z.toJSONSchema(
+        WorkerSpatialDistancePointResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistanceSurfacePayload: z.toJSONSchema(
+        WorkerSpatialDistanceSurfacePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistanceSurfaceData: z.toJSONSchema(
+        WorkerSpatialDistanceSurfaceDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistanceSurfaceRequest: z.toJSONSchema(
+        WorkerSpatialDistanceSurfaceRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialDistanceSurfaceResponse: z.toJSONSchema(
+        WorkerSpatialDistanceSurfaceResponseSchema,
       ) as Record<string, unknown>,
     },
   }
