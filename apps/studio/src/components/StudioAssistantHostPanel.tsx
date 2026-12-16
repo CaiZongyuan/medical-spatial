@@ -65,6 +65,7 @@ export interface StudioAssistantHostPanelProps {
   readonly segmentationRef?: ArtifactRef | null
   readonly viewSessionId?: string | null
   readonly liveUiAdapter?: StudioLiveUiSessionAdapter | null
+  readonly onAuthorizationEpochChange?: (nextEpoch: string) => void
   readonly onWorkflowUpdated?: () => void | Promise<void>
   /**
    * Optional runtime factory override for deterministic error/recovery testing.
@@ -102,6 +103,7 @@ export function StudioAssistantHostPanel({
   segmentationRef,
   viewSessionId,
   liveUiAdapter,
+  onAuthorizationEpochChange,
   onWorkflowUpdated,
   runtimeFactory = createStudioAssistantRuntimeHandle,
 }: StudioAssistantHostPanelProps) {
@@ -148,6 +150,8 @@ export function StudioAssistantHostPanel({
 
   const liveUiAdapterRef = React.useRef(liveUiAdapter ?? null)
   liveUiAdapterRef.current = liveUiAdapter ?? null
+  const onAuthorizationEpochChangeRef = React.useRef(onAuthorizationEpochChange)
+  onAuthorizationEpochChangeRef.current = onAuthorizationEpochChange
   const onWorkflowUpdatedRef = React.useRef(onWorkflowUpdated)
   onWorkflowUpdatedRef.current = onWorkflowUpdated
   const segmentationRefLive = React.useRef(segmentationRef ?? null)
@@ -168,6 +172,7 @@ export function StudioAssistantHostPanel({
   const mountedRef = React.useRef(true)
   const sessionGenRef = React.useRef(0)
   const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
+  const inFlightMutationRef = React.useRef(false)
 
   React.useEffect(() => {
     mountedRef.current = true
@@ -181,6 +186,14 @@ export function StudioAssistantHostPanel({
     const gen = sessionGenRef.current + 1
     sessionGenRef.current = gen
     let cancelled = false
+    inFlightMutationRef.current = false
+    // B3: Clear prior study's session immediately so a failing Study B init can NEVER expose Study A's live session!
+    setHandle(null)
+    setSession(null)
+    setEvents([])
+    setCompactions([])
+    setLastSubmittedInfo(null)
+    setStopLifecycle("none")
     setActionError(null)
 
     void runtimeFactory({
@@ -224,10 +237,13 @@ export function StudioAssistantHostPanel({
 
   // MS-68 (PI-01): Lazily bind StudioPiAgentOrchestrator + StudioLiveUiBridge ONLY when mounted with client
   React.useEffect(() => {
+    // Clear prior study's Pi orchestrator immediately on study/project switch
+    setPiOrchestrator(null)
+    setPiToolNames([])
+    setPiScopeCheck(null)
+    setPiLastOutcome(null)
+    setPiStatusNote(null)
     if (!client || !volumeRef) {
-      setPiOrchestrator(null)
-      setPiToolNames([])
-      setPiScopeCheck(null)
       return
     }
     let cancelled = false
@@ -243,6 +259,9 @@ export function StudioAssistantHostPanel({
       liveUiAdapter: liveUiAdapterRef.current,
       taskIntent: "edit",
       allowExplicitMock: false,
+      onEpochChanged: (nextEpoch) => {
+        onAuthorizationEpochChangeRef.current?.(nextEpoch)
+      },
     })
       .then(async (orch) => {
         if (cancelled || !mountedRef.current) return
@@ -312,6 +331,9 @@ export function StudioAssistantHostPanel({
                 ),
                 liveUiAdapter: liveUiAdapterRef.current,
                 taskIntent: "edit",
+                onEpochChanged: (nextEpoch) => {
+                  onAuthorizationEpochChangeRef.current?.(nextEpoch)
+                },
               })
               if (bridge) bridge.orchestrator = restarted
               if (mountedRef.current) {
@@ -373,13 +395,15 @@ export function StudioAssistantHostPanel({
   )
 
   const handleReverifyPiScope = React.useCallback(async () => {
-    if (!piOrchestrator) return
+    if (!piOrchestrator || inFlightMutationRef.current) return
+    const gen = sessionGenRef.current
+    inFlightMutationRef.current = true
     setIsMutating(true)
     setActionError(null)
     try {
       const check = await piOrchestrator.reverifyScope("epoch_rotation")
       const names = await piOrchestrator.listAuthorizedToolNames()
-      if (mountedRef.current) {
+      if (isCurrentGeneration(gen)) {
         setPiScopeCheck(check)
         setPiToolNames(names)
         setPiStatusNote(
@@ -387,16 +411,18 @@ export function StudioAssistantHostPanel({
         )
       }
     } catch (err) {
-      reportSanitizedError("重新验证 Pi 范围失败", err, sessionGenRef.current)
+      reportSanitizedError("重新验证 Pi 范围失败", err, gen)
     } finally {
-      if (mountedRef.current) setIsMutating(false)
+      inFlightMutationRef.current = false
+      if (isCurrentGeneration(gen)) setIsMutating(false)
     }
   }, [piOrchestrator, reportSanitizedError])
 
   const handleSelectModel = React.useCallback(
     async (model: ModelCatalogEntry) => {
-      if (!handle || !session) return
+      if (!handle || !session || inFlightMutationRef.current) return
       const gen = sessionGenRef.current
+      inFlightMutationRef.current = true
       setIsMutating(true)
       setActionError(null)
       try {
@@ -405,6 +431,19 @@ export function StudioAssistantHostPanel({
           modelId: model.modelId,
           requestedThinkingLevel: session.modelSelection.requestedThinkingLevel,
         })
+        if (piOrchestrator) {
+          const piRes = await piOrchestrator.selectModel({
+            providerId: model.providerId,
+            modelId: model.modelId,
+            requestedThinkingLevel:
+              session.modelSelection.requestedThinkingLevel,
+          })
+          const names = await piOrchestrator.listAuthorizedToolNames()
+          if (isCurrentGeneration(gen)) {
+            setPiScopeCheck(piRes.verification)
+            setPiToolNames(names)
+          }
+        }
         const next = await refreshHandleState(handle, gen)
         if (next && isCurrentGeneration(gen)) {
           setLastSubmittedInfo(
@@ -414,16 +453,18 @@ export function StudioAssistantHostPanel({
       } catch (err) {
         reportSanitizedError("切换模型失败", err, gen)
       } finally {
+        inFlightMutationRef.current = false
         if (isCurrentGeneration(gen)) setIsMutating(false)
       }
     },
-    [handle, session, refreshHandleState, reportSanitizedError],
+    [handle, session, piOrchestrator, refreshHandleState, reportSanitizedError],
   )
 
   const handleSelectThinking = React.useCallback(
     async (level: ThinkingLevel) => {
-      if (!handle || !session) return
+      if (!handle || !session || inFlightMutationRef.current) return
       const gen = sessionGenRef.current
+      inFlightMutationRef.current = true
       setIsMutating(true)
       setActionError(null)
       try {
@@ -432,6 +473,18 @@ export function StudioAssistantHostPanel({
           modelId: session.modelSelection.modelId,
           requestedThinkingLevel: level,
         })
+        if (piOrchestrator) {
+          const piRes = await piOrchestrator.selectModel({
+            providerId: session.modelSelection.providerId,
+            modelId: session.modelSelection.modelId,
+            requestedThinkingLevel: level,
+          })
+          const names = await piOrchestrator.listAuthorizedToolNames()
+          if (isCurrentGeneration(gen)) {
+            setPiScopeCheck(piRes.verification)
+            setPiToolNames(names)
+          }
+        }
         const next = await refreshHandleState(handle, gen)
         if (next && isCurrentGeneration(gen)) {
           setLastSubmittedInfo(
@@ -441,10 +494,11 @@ export function StudioAssistantHostPanel({
       } catch (err) {
         reportSanitizedError("切换思考档位失败", err, gen)
       } finally {
+        inFlightMutationRef.current = false
         if (isCurrentGeneration(gen)) setIsMutating(false)
       }
     },
-    [handle, session, refreshHandleState, reportSanitizedError],
+    [handle, session, piOrchestrator, refreshHandleState, reportSanitizedError],
   )
 
   const activeModel =
@@ -489,7 +543,7 @@ export function StudioAssistantHostPanel({
     session?.modelSelection.supportsTools === true
 
   const handleRequestToolApprovalDemo = React.useCallback(async () => {
-    if (!handle || !session) return
+    if (!handle || !session || inFlightMutationRef.current) return
     const gen = sessionGenRef.current
     if (!canTriggerToolApproval) {
       setActionError(
@@ -500,6 +554,7 @@ export function StudioAssistantHostPanel({
       )
       return
     }
+    inFlightMutationRef.current = true
     setIsMutating(true)
     setActionError(null)
     try {
@@ -544,6 +599,7 @@ export function StudioAssistantHostPanel({
       reportSanitizedError("发起工具许可请求失败", err, gen)
       await refreshHandleState(handle, gen).catch(() => {})
     } finally {
+      inFlightMutationRef.current = false
       if (isCurrentGeneration(gen)) setIsMutating(false)
     }
   }, [
@@ -558,8 +614,9 @@ export function StudioAssistantHostPanel({
   ])
 
   const handleCompactContext = React.useCallback(async () => {
-    if (!handle) return
+    if (!handle || inFlightMutationRef.current) return
     const gen = sessionGenRef.current
+    inFlightMutationRef.current = true
     setIsMutating(true)
     setActionError(null)
     try {
@@ -567,13 +624,22 @@ export function StudioAssistantHostPanel({
         trigger: "manual",
         keepRecentMessages: 1,
       })
+      if (piOrchestrator) {
+        const piCompact = await piOrchestrator.compactAndReverify(1)
+        const names = await piOrchestrator.listAuthorizedToolNames()
+        if (isCurrentGeneration(gen)) {
+          setPiScopeCheck(piCompact.verification)
+          setPiToolNames(names)
+        }
+      }
       await refreshHandleState(handle, gen)
     } catch (err) {
       reportSanitizedError("上下文压缩失败", err, gen)
     } finally {
+      inFlightMutationRef.current = false
       if (isCurrentGeneration(gen)) setIsMutating(false)
     }
-  }, [handle, refreshHandleState, reportSanitizedError])
+  }, [handle, piOrchestrator, refreshHandleState, reportSanitizedError])
 
   const resolveApprovalDecision = React.useCallback(
     async (approvalId: string, decision: "allow" | "deny") => {
@@ -613,12 +679,20 @@ export function StudioAssistantHostPanel({
   )
 
   const handleStop = React.useCallback(async () => {
-    if (!handle) return
+    if (!handle || inFlightMutationRef.current) return
     const gen = sessionGenRef.current
+    inFlightMutationRef.current = true
     setStopLifecycle("stopping")
     setActionError(null)
     try {
       await handle.runtime.stop(handle.sessionId, "studio_operator_stopped")
+      if (piOrchestrator) {
+        await piOrchestrator.stop("studio_operator_stopped").catch(() => {})
+        const check = await piOrchestrator.reverifyScope("reconnect").catch(() => null)
+        if (check && isCurrentGeneration(gen)) {
+          setPiScopeCheck(check)
+        }
+      }
       await refreshHandleState(handle, gen)
       if (isCurrentGeneration(gen)) {
         setStopLifecycle("stopped")
@@ -628,8 +702,10 @@ export function StudioAssistantHostPanel({
         setStopLifecycle("none")
       }
       reportSanitizedError("停止助手运行失败", err, gen)
+    } finally {
+      inFlightMutationRef.current = false
     }
-  }, [handle, refreshHandleState, reportSanitizedError])
+  }, [handle, piOrchestrator, refreshHandleState, reportSanitizedError])
 
   const handleResync = React.useCallback(async () => {
     if (!handle) return

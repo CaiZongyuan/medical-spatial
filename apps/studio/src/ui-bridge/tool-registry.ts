@@ -78,6 +78,7 @@ export interface StudioPiToolRegistryHandle {
   readonly checkCoreReceiptForIdempotencyKey: (
     toolName: string,
     idempotencyKey: string,
+    contextArgs?: Record<string, unknown>,
   ) => Promise<StudioCoreReceiptPrecheckRecord>
 }
 
@@ -128,6 +129,52 @@ function assertScopeMatchesHostSession(
   }
 }
 
+function isExplicitNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const rec = err as {
+    httpStatus?: unknown
+    status?: unknown
+    code?: unknown
+  }
+  if (rec.httpStatus === 404 || rec.status === 404) return true
+  if (
+    rec.code === "RUN_NOT_FOUND" ||
+    rec.code === "RESOURCE_NOT_FOUND" ||
+    rec.code === "NOT_FOUND" ||
+    rec.code === "DRAFT_NOT_FOUND" ||
+    rec.code === "COMMENT_NOT_FOUND"
+  ) {
+    return true
+  }
+  return false
+}
+
+function throwPrecheckUnavailable(
+  toolName: string,
+  idempotencyKey: string,
+  source: string,
+  err: unknown,
+): never {
+  const errObj =
+    err && typeof err === "object"
+      ? (err as { code?: unknown; httpStatus?: unknown; message?: unknown })
+      : null
+  throw new StudioUiBridgeError(
+    "RECEIPT_PRECHECK_UNAVAILABLE",
+    `Receipt-first Core pre-check (${source}) failed for "${toolName}"; refusing to re-execute mutating write fail-open.`,
+    {
+      toolName,
+      idempotencyKey,
+      source,
+      causeCode: typeof errObj?.code === "string" ? errObj.code : "UNKNOWN",
+      causeHttpStatus:
+        typeof errObj?.httpStatus === "number" ? errObj.httpStatus : null,
+      causeMessage:
+        typeof errObj?.message === "string" ? errObj.message : String(err),
+    },
+  )
+}
+
 function extractReceiptStepOutput(
   params: Record<string, unknown> | undefined,
   idempotencyKey: string,
@@ -170,10 +217,14 @@ export function createStudioPiToolRegistry(
    * Receipt-first Core pre-check: queries Core run events & domain state BEFORE
    * executing a write tool so crash-restart never duplicates an already-succeeded
    * Core mutation even when Pi's local receipt store lost the final write.
+   *
+   * Fails CLOSED (`RECEIPT_PRECHECK_UNAVAILABLE`) on unexpected transport/5xx/auth
+   * errors rather than falling open to re-execute mutating writes.
    */
   async function checkCoreReceiptForIdempotencyKey(
     toolName: string,
     idempotencyKey: string,
+    contextArgs?: Record<string, unknown>,
   ): Promise<StudioCoreReceiptPrecheckRecord> {
     const scope = options.getTaskScope()
     const pc = projectClient(scope)
@@ -220,12 +271,63 @@ export function createStudioPiToolRegistry(
           options.onReceiptPrecheck?.(rec)
           return rec
         }
-      } catch {
-        // Run may not exist yet; fall through to resource-specific checks
+      } catch (err) {
+        if (!isExplicitNotFoundError(err)) {
+          throwPrecheckUnavailable(toolName, idempotencyKey, "runs.inspect", err)
+        }
       }
     }
 
-    // 2. Resource-specific fallback checks on Core (reviews / drafts / comments / exec)
+    // 2. Resource-specific fallback checks on Core (covers crash BEFORE runs.recordStep!)
+    if (
+      (toolName === "draft.applyPatch" || toolName === "draft.applyStroke") &&
+      typeof contextArgs?.draftId === "string" &&
+      contextArgs.draftId.length > 0
+    ) {
+      const targetDraftId = contextArgs.draftId
+      try {
+        const inspectedDraft = await pc.drafts.inspect(targetDraftId)
+        const expectedHead =
+          contextArgs.expectedHead &&
+          typeof contextArgs.expectedHead === "object"
+            ? (contextArgs.expectedHead as ArtifactRef)
+            : null
+        const draftBase = inspectedDraft.draft.base
+        const draftHead = inspectedDraft.draft.head
+        const targetsOriginalBase =
+          expectedHead !== null &&
+          expectedHead.id === draftBase.id &&
+          expectedHead.revision === draftBase.revision
+        if (targetsOriginalBase && draftHead.revision > draftBase.revision) {
+          const rec: StudioCoreReceiptPrecheckRecord = {
+            toolName,
+            idempotencyKey,
+            foundInCore: true,
+            externalReceiptId: `${draftHead.id}@${draftHead.revision}`,
+            output: {
+              replayedFromCoreReceipt: true,
+              draftId: targetDraftId,
+              head: draftHead,
+              base: draftBase,
+              reason: "draft_head_already_advanced_beyond_expected_base",
+            },
+          }
+          metrics.coreReceiptPrecheckHits += 1
+          options.onReceiptPrecheck?.(rec)
+          return rec
+        }
+      } catch (err) {
+        if (!isExplicitNotFoundError(err)) {
+          throwPrecheckUnavailable(
+            toolName,
+            idempotencyKey,
+            "drafts.inspect",
+            err,
+          )
+        }
+      }
+    }
+
     if (toolName === "draft.submitReview") {
       try {
         const reviews = await pc.reviews.list()
@@ -253,8 +355,10 @@ export function createStudioPiToolRegistry(
           options.onReceiptPrecheck?.(rec)
           return rec
         }
-      } catch {
-        // Ignore and fall through
+      } catch (err) {
+        if (!isExplicitNotFoundError(err)) {
+          throwPrecheckUnavailable(toolName, idempotencyKey, "reviews.list", err)
+        }
       }
     }
 
@@ -279,8 +383,10 @@ export function createStudioPiToolRegistry(
           options.onReceiptPrecheck?.(rec)
           return rec
         }
-      } catch {
-        // Ignore and fall through
+      } catch (err) {
+        if (!isExplicitNotFoundError(err)) {
+          throwPrecheckUnavailable(toolName, idempotencyKey, "drafts.list", err)
+        }
       }
     }
 
@@ -307,8 +413,15 @@ export function createStudioPiToolRegistry(
           options.onReceiptPrecheck?.(rec)
           return rec
         }
-      } catch {
-        // Ignore and fall through
+      } catch (err) {
+        if (!isExplicitNotFoundError(err)) {
+          throwPrecheckUnavailable(
+            toolName,
+            idempotencyKey,
+            "comments.inspect",
+            err,
+          )
+        }
       }
     }
 
@@ -335,8 +448,15 @@ export function createStudioPiToolRegistry(
           options.onReceiptPrecheck?.(rec)
           return rec
         }
-      } catch {
-        // Ignore and fall through
+      } catch (err) {
+        if (!isExplicitNotFoundError(err)) {
+          throwPrecheckUnavailable(
+            toolName,
+            idempotencyKey,
+            "exec.listAuthorizations",
+            err,
+          )
+        }
       }
     }
 
@@ -648,6 +768,13 @@ export function createStudioPiToolRegistry(
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent === "readonly_replay") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `comment.reply is forbidden when taskIntent="readonly_replay".`,
+              { toolName: "comment.reply", taskIntent: scope.taskIntent },
+            )
+          }
           const commentId =
             typeof args.commentId === "string"
               ? args.commentId
@@ -680,6 +807,13 @@ export function createStudioPiToolRegistry(
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent === "readonly_replay") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `comment.reply is forbidden when taskIntent="readonly_replay".`,
+              { toolName: "comment.reply", taskIntent: scope.taskIntent },
+            )
+          }
           const commentId =
             typeof args.commentId === "string"
               ? args.commentId
@@ -882,6 +1016,7 @@ export function createStudioPiToolRegistry(
           const precheck = await checkCoreReceiptForIdempotencyKey(
             "draft.applyPatch",
             ctx.idempotencyKey,
+            args,
           )
           if (precheck.foundInCore) {
             return {
@@ -1005,6 +1140,7 @@ export function createStudioPiToolRegistry(
           const precheck = await checkCoreReceiptForIdempotencyKey(
             "draft.applyStroke",
             ctx.idempotencyKey,
+            args,
           )
           if (precheck.foundInCore) {
             return {
@@ -1244,6 +1380,13 @@ export function createStudioPiToolRegistry(
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent !== "edit") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `exec.run requires taskIntent="edit" (current: "${scope.taskIntent}").`,
+              { toolName: "exec.run", taskIntent: scope.taskIntent },
+            )
+          }
           if (options.isReplayOrRestoreMode?.()) {
             throw new StudioUiBridgeError(
               "EXEC_AUTHORIZATION_REQUIRED",
@@ -1383,7 +1526,13 @@ export function createStudioPiToolRegistry(
     const taskScope = options.getTaskScope()
     assertScopeMatchesHostSession(taskScope, hostScope)
 
-    const tools: HostToolDefinition[] = [...buildReadTools()]
+    const tools: HostToolDefinition[] = buildReadTools().filter(
+      (tool) =>
+        !(
+          taskScope.taskIntent === "readonly_replay" &&
+          tool.name === "comment.reply"
+        ),
+    )
     if (taskScope.taskIntent === "edit") {
       tools.push(...buildEditTools())
     }

@@ -12,6 +12,7 @@ import type {
 } from "@medical-spatial/contracts"
 import type { MedicalSpatialClient } from "@medical-spatial/sdk"
 import { StudioAssistantHostPanel } from "../src/components/StudioAssistantHostPanel.js"
+import { createStudioAssistantRuntimeHandle } from "../src/lib/studio-assistant-runtime.js"
 import {
   SimulatedPiProcessCrashError,
   StudioAgentSessionStorage,
@@ -1139,5 +1140,475 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
     expect(bridgeCard?.textContent).toContain("已绑定当前会话")
     // Zero extra image fetches at mount time!
     expect(core.counts.montageCalls).toBe(0)
+  })
+
+  it("B1 regression: fails CLOSED on runs.inspect 503 during crash recovery AND replays safely via draft.base fallback when crash occurs before runs.recordStep", async () => {
+    const core = createStatefulCoreMock()
+    const storage = new StudioAgentSessionStorage()
+
+    // Inject failure on runs.recordStep for draft.applyPatch so no run step is persisted on Core before crash!
+    const origRecordStep = core.projectClient.runs.recordStep
+    core.projectClient.runs.recordStep = async (opts) => {
+      if (opts.operationId === "draft.applyPatch") {
+        throw new Error("Simulated pre-recordStep crash/failure")
+      }
+      return origRecordStep(opts)
+    }
+
+    const orch1 = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+      storage,
+    })
+
+    const taskInput = {
+      commentId: "cmt-b1",
+      deliveryId: "del-b1-crash",
+      commentGrantId: "grant-b1",
+      intent: "edit" as const,
+      targetSegmentId: "seg-2-tumor",
+      patchInstruction: {
+        segmentId: "seg-2-tumor",
+        bboxIjk: [15, 18, 15, 18, 14, 15] as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ],
+        patchEncoding: "bitmap-xor" as const,
+        payloadBase64: "AQ==",
+      },
+    }
+
+    // 1. Crash after draft.applyPatch committed on Core, with NO runs.recordStep persisted for draft.applyPatch!
+    await expect(
+      orch1.executeSpatialCommentTask({
+        ...taskInput,
+        simulateCrashAfterTool: "draft.applyPatch",
+      }),
+    ).rejects.toBeInstanceOf(SimulatedPiProcessCrashError)
+
+    const draftId = `draft-${taskInput.deliveryId}-draft-create`
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.getDraftHead(draftId)).toEqual({ id: "seg-tumor", revision: 2 })
+
+    // 2. Simulate Core runs.inspect returning HTTP 503 during crash recovery -> MUST FAIL CLOSED (0 duplicate writes!)
+    const origInspectRun = core.projectClient.runs.inspect
+    core.projectClient.runs.inspect = async () => {
+      const err = new Error("Service temporarily unavailable") as Error & {
+        httpStatus: number
+        code: string
+      }
+      err.httpStatus = 503
+      err.code = "SERVICE_UNAVAILABLE"
+      throw err
+    }
+
+    const orchDuring503 = await StudioPiAgentOrchestrator.restartFromSnapshot({
+      snapshot: storage.exportSnapshot(),
+      sessionId: orch1.sessionId,
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      taskIntent: "edit",
+    })
+
+    await expect(
+      orchDuring503.executeSpatialCommentTask(taskInput),
+    ).rejects.toMatchObject({ code: "RECEIPT_PRECHECK_UNAVAILABLE" })
+    expect(core.counts.draftCreateCalls).toBe(1)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.getDraftHead(draftId)).toEqual({ id: "seg-tumor", revision: 2 })
+
+    // 3. Restore runs.inspect (still missing draft.applyPatch run step!) -> resource-level draft.base fallback
+    //    detects draft.head.revision > draft.base.revision and replays cleanly with ZERO duplicate writes!
+    core.projectClient.runs.inspect = origInspectRun
+    core.projectClient.runs.recordStep = origRecordStep
+
+    const orchRecovered = await StudioPiAgentOrchestrator.restartFromSnapshot({
+      snapshot: storage.exportSnapshot(),
+      sessionId: orch1.sessionId,
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      taskIntent: "edit",
+    })
+
+    const recovered = await orchRecovered.executeSpatialCommentTask(taskInput)
+    expect(recovered.status).toBe("completed")
+    expect(recovered.duplicateCoreWrites).toBe(0)
+    expect(recovered.replayedFromCoreReceiptCount).toBeGreaterThanOrEqual(1)
+    expect(core.counts.draftCreateCalls).toBe(1)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.getDraftHead(draftId)).toEqual({ id: "seg-tumor", revision: 2 })
+    expect(core.counts.submitReviewCalls).toBe(1)
+    expect(core.counts.replyCalls).toBe(1)
+  })
+
+  it("B2 & B4 regressions: blocks exec.run after scope downgrade, excludes/blocks comment.reply under readonly_replay, and rejects bare dangerous tool names", async () => {
+    const core = createStatefulCoreMock()
+    const orch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+    })
+
+    // B4: Bare dangerous tool names MUST be rejected and increment excludedToolRejections
+    const session = (await orch.readState()).session
+    const bareDangerous = ["bash", "shell", "cmd", "powershell", "BASH", "PowerShell"]
+    for (const name of bareDangerous) {
+      expect(isStrictlyExcludedAgentTool(name)).toBe(true)
+      expect(() => assertAgentToolNotExcluded(name)).toThrow(StudioUiBridgeError)
+      const lookedUp = await orch.toolRegistry.port.getTool(name, session.scope)
+      expect(lookedUp).toBeNull()
+    }
+    expect(orch.toolRegistry.getMetrics().excludedToolRejections).toBe(
+      bareDangerous.length,
+    )
+
+    // B2: Grab exec.run and comment.reply tool handles while taskIntent="edit"
+    const execRunHandle = await orch.toolRegistry.port.getTool(
+      "exec.run",
+      session.scope,
+    )
+    const commentReplyHandle = await orch.toolRegistry.port.getTool(
+      "comment.reply",
+      session.scope,
+    )
+    expect(execRunHandle).not.toBeNull()
+    expect(commentReplyHandle).not.toBeNull()
+
+    // Downgrade scope to "ask" -> previously grabbed exec.run handle MUST throw TASK_INTENT_DENIED
+    orch.updateTaskScope({ taskIntent: "ask" })
+    await expect(
+      execRunHandle!.execute(
+        { authorizationId: "auth-any" },
+        {
+          sessionId: orch.sessionId,
+          turnId: "t-downgrade-ask",
+          toolCallId: "c-downgrade-ask",
+          idempotencyKey: "downgrade-ask-1",
+          scope: session.scope,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "TASK_INTENT_DENIED" })
+    expect(core.counts.execRunCalls).toBe(0)
+
+    // Downgrade scope to "readonly_replay" -> comment.reply excluded from tool list AND grabbed handle throws TASK_INTENT_DENIED
+    orch.updateTaskScope({
+      taskIntent: "readonly_replay",
+      commentId: "cmt-readonly",
+    })
+    const replayTools = await orch.listAuthorizedToolNames()
+    expect(replayTools).not.toContain("comment.reply")
+    expect(replayTools).not.toContain("exec.run")
+    expect(
+      await orch.toolRegistry.port.getTool("comment.reply", session.scope),
+    ).toBeNull()
+
+    await expect(
+      commentReplyHandle!.execute(
+        { commentId: "cmt-readonly", message: "Should be blocked" },
+        {
+          sessionId: orch.sessionId,
+          turnId: "t-readonly-reply",
+          toolCallId: "c-readonly-reply",
+          idempotencyKey: "readonly-reply-1",
+          scope: session.scope,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "TASK_INTENT_DENIED" })
+    expect(core.counts.replyCalls).toBe(0)
+
+    await expect(
+      execRunHandle!.execute(
+        { authorizationId: "auth-any" },
+        {
+          sessionId: orch.sessionId,
+          turnId: "t-readonly-exec",
+          toolCallId: "c-readonly-exec",
+          idempotencyKey: "readonly-exec-1",
+          scope: session.scope,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "TASK_INTENT_DENIED" })
+    expect(core.counts.execRunCalls).toBe(0)
+  })
+
+  it("B3 regression: clears stale Study A session on Study B init failure, blocks same-tick double-click, and syncs panel actions with piOrchestrator", async () => {
+    const core = createStatefulCoreMock()
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-b3-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: "studio-pi-epoch-1",
+      sliceIndex: 14,
+    })
+
+    let capturedHandle: Awaited<
+      ReturnType<typeof createStudioAssistantRuntimeHandle>
+    > | null = null
+    let failStudyB = false
+
+    const runtimeFactory: typeof createStudioAssistantRuntimeHandle = async (
+      scopeInput,
+    ) => {
+      if (failStudyB && scopeInput.volumeRefLabel === "vol-b@1") {
+        throw new Error("Study B init rejected by policy")
+      }
+      const created = await createStudioAssistantRuntimeHandle(scopeInput)
+      capturedHandle = created
+      return created
+    }
+
+    // 1. Mount Study A with live client + Pi orchestrator
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          workspaceId="ws-pi-test"
+          projectId="proj-pi-a"
+          studyName="Study A"
+          volumeRefLabel="vol-a@1"
+          segmentationRefLabel="seg-tumor@1"
+          approvedHeadLabel={null}
+          activeSliceIndex={14}
+          client={core.client}
+          volumeRef={{ id: "vol-a", revision: 1 }}
+          segmentationRef={{ id: "seg-tumor", revision: 1 }}
+          viewSessionId="view-b3-1"
+          liveUiAdapter={liveUi.adapter}
+          runtimeFactory={runtimeFactory}
+          onDisableAssistant={() => {}}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 40))
+    })
+
+    expect(
+      container.querySelector('[data-testid="studio-assistant-host-panel"]'),
+    ).not.toBeNull()
+    expect(capturedHandle).not.toBeNull()
+
+    const piBridge = (
+      window as unknown as {
+        __MS_STUDIO_PI_BRIDGE__?: { orchestrator: StudioPiAgentOrchestrator }
+      }
+    ).__MS_STUDIO_PI_BRIDGE__
+    expect(piBridge).toBeDefined()
+
+    // 2. Same-tick double-click on trigger tool approval button MUST execute only once (0 orphaned driver responses!)
+    const triggerBtn = container.querySelector(
+      '[data-testid="studio-shared-trigger-tool-approval-btn"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      triggerBtn.click()
+      triggerBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(capturedHandle!.driver.callCount).toBe(1)
+    const snapAfterDoubleClick = await capturedHandle!.readState()
+    expect(snapAfterDoubleClick.session.pendingApprovals.length).toBe(1)
+
+    // 3. Panel model switch + thinking switch + compaction + stop synchronize directly with piOrchestrator!
+    const modelSelect = container.querySelector(
+      '[data-testid="studio-shared-model-select"]',
+    ) as HTMLSelectElement
+    await act(async () => {
+      modelSelect.value = "studio-vpc-gateway::hospital-vpc-low-reasoner"
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    const piAfterModel = await piBridge!.orchestrator.readState()
+    expect(piAfterModel.session.modelSelection.modelId).toBe(
+      "hospital-vpc-low-reasoner",
+    )
+    expect(piAfterModel.session.modelSelection.submittedThinkingLevel).toBe(
+      "low",
+    )
+
+    const compactBtn = container.querySelector(
+      '[data-testid="studio-shared-compact-btn"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      compactBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect((await piBridge!.orchestrator.readState()).session.compactionCount).toBe(
+      1,
+    )
+
+    const stopBtn = container.querySelector(
+      '[data-testid="studio-shared-status-stop-btn"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      stopBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect((await piBridge!.orchestrator.readState()).session.status).toBe(
+      "stopped",
+    )
+
+    // 4. Switch to Study B whose runtimeFactory rejects -> Study A's panel MUST NOT remain mounted!
+    failStudyB = true
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          workspaceId="ws-pi-test"
+          projectId="proj-pi-b"
+          studyName="Study B"
+          volumeRefLabel="vol-b@1"
+          segmentationRefLabel={null}
+          approvedHeadLabel={null}
+          activeSliceIndex={0}
+          runtimeFactory={runtimeFactory}
+          onDisableAssistant={() => {}}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 40))
+    })
+
+    expect(
+      container.querySelector('[data-testid="studio-assistant-host-panel"]'),
+    ).toBeNull()
+    const loadingFallback = container.querySelector(
+      '[data-testid="studio-assistant-host-loading"]',
+    )
+    expect(loadingFallback).not.toBeNull()
+    expect(loadingFallback?.textContent).toContain("Study B init rejected")
+  })
+
+  it("P1, P2 & P3 regressions: serializes concurrent delivery execution, propagates rotated epochs to live UI, and exits uniformly on mid-run stop", async () => {
+    const core = createStatefulCoreMock()
+    let liveEpoch = "epoch-1"
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-p-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: liveEpoch,
+      sliceIndex: 22,
+    })
+
+    const orch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: liveEpoch,
+      taskIntent: "edit",
+      liveUiSessionId: "view-p-1",
+      allowLiveUiActions: true,
+      liveUiAdapter: liveUi.adapter,
+      onEpochChanged: (nextEpoch) => {
+        liveEpoch = nextEpoch
+        liveUi.state.authorizationEpoch = nextEpoch
+      },
+    })
+
+    // P1: Concurrent executeSpatialCommentTask with same deliveryId serializes cleanly with ZERO duplicate writes!
+    const concurrentInput = {
+      commentId: "cmt-p1",
+      deliveryId: "del-p1-race",
+      commentGrantId: "grant-p1",
+      intent: "edit" as const,
+      targetSegmentId: "seg-2-tumor",
+      patchInstruction: {
+        segmentId: "seg-2-tumor",
+        bboxIjk: [15, 18, 15, 18, 14, 15] as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ],
+        patchEncoding: "bitmap-xor" as const,
+        payloadBase64: "AQ==",
+      },
+    }
+    const [r1, r2] = await Promise.all([
+      orch.executeSpatialCommentTask(concurrentInput),
+      orch.executeSpatialCommentTask(concurrentInput),
+    ])
+    expect([r1.status, r2.status].sort()).toEqual(["completed", "deduplicated"])
+    expect(core.counts.draftCreateCalls).toBe(1)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.counts.submitReviewCalls).toBe(1)
+    expect(core.counts.replyCalls).toBe(1)
+
+    // P2: Rebinding epoch propagates to live UI adapter so live UI calls keep working on rotated epoch!
+    await orch.expireAuthorization("rotate_for_p2")
+    await orch.rebindAuthorization({
+      grantToken: "fresh-p2-token-epoch-2",
+      authorizationEpoch: "epoch-2",
+      actorId: orch.principalId,
+      liveUiSessionId: "view-p-1",
+    })
+    expect(liveEpoch).toBe("epoch-2")
+    const viewAfterRebind = (await orch.invokeLiveUiTool("ui.getViewState")) as {
+      sliceIndex: number
+    }
+    expect(viewAfterRebind.sliceIndex).toBe(22)
+
+    // P3: Triggering stop() mid-run right after draft.create exits uniformly with status="stopped"
+    const stopOrch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-2",
+      taskIntent: "edit",
+    })
+    const origDraftCreate = core.projectClient.drafts.create
+    let stopPromise: Promise<void> | null = null
+    core.projectClient.drafts.create = async (opts) => {
+      const res = await origDraftCreate(opts)
+      // Simulate operator clicking Stop asynchronously while draft.create tool is in-flight
+      stopPromise = stopOrch.stop("mid_run_stop_p3")
+      return res
+    }
+    const stoppedOut = await stopOrch.executeSpatialCommentTask({
+      commentId: "cmt-p3",
+      deliveryId: "del-p3-stop",
+      commentGrantId: "grant-p3",
+      intent: "edit",
+      targetSegmentId: "seg-2-tumor",
+      patchInstruction: {
+        segmentId: "seg-2-tumor",
+        bboxIjk: [15, 18, 15, 18, 14, 15],
+        patchEncoding: "bitmap-xor",
+        payloadBase64: "AQ==",
+      },
+    })
+    core.projectClient.drafts.create = origDraftCreate
+    await stopPromise
+    expect(stoppedOut.status).toBe("stopped")
+    expect((await stopOrch.readState()).session.status).toBe("stopped")
+    // applyPatch was NEVER executed after mid-run stop!
+    expect(core.counts.applyPatchCalls).toBe(1)
   })
 })

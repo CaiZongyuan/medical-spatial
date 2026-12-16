@@ -298,6 +298,7 @@ export function StudyWorkspaceView({
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(false)
   const [assistantEnabled, setAssistantEnabled] = React.useState<boolean>(false)
+  const piAuthorizationEpochRef = React.useRef<string>("studio-pi-epoch-1")
   const [busyApprovalIds, setBusyApprovalIds] = React.useState<readonly string[]>([])
   const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
   const presenceStoreRef = React.useRef<AgentPresenceStore | null>(null)
@@ -3691,13 +3692,16 @@ export function StudyWorkspaceView({
             volumeRef={study.volumeRef}
             segmentationRef={effectiveSegRef}
             viewSessionId={viewSessionId}
+            onAuthorizationEpochChange={(nextEpoch) => {
+              piAuthorizationEpochRef.current = nextEpoch
+            }}
             liveUiAdapter={{
               getBinding: () => ({
                 connected: collabState.sessionConnected,
                 sessionId: viewSessionId,
                 workspaceId,
                 projectId: study.projectId,
-                authorizationEpoch: "studio-pi-epoch-1",
+                authorizationEpoch: piAuthorizationEpochRef.current,
                 activeViewportId: "axial",
                 isUserDrawing: activeTool === "brush" || activeTool === "erase",
               }),

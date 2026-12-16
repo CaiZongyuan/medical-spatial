@@ -317,6 +317,7 @@ export interface StudioPiOrchestratorOptions {
   readonly existingSessionId?: string
   readonly allowExplicitMock?: boolean
   readonly egressPolicy?: EgressAuthorizationPolicy
+  readonly onEpochChanged?: (newEpoch: string) => void
 }
 
 export interface SpatialCommentPatchInstruction {
@@ -548,6 +549,8 @@ export class StudioPiAgentOrchestrator {
   private precheckLog: StudioCoreReceiptPrecheckRecord[] = []
   private stoppedMidRun = false
   private activeRunCompleted = false
+  private executionLock: Promise<void> = Promise.resolve()
+  private readonly onEpochChanged?: (newEpoch: string) => void
 
   private constructor(params: {
     readonly client: MedicalSpatialClient
@@ -563,6 +566,7 @@ export class StudioPiAgentOrchestrator {
     readonly operatorId: string
     readonly sessionId: string
     readonly taskScope: StudioTaskAuthorizationScope
+    readonly onEpochChanged?: (newEpoch: string) => void
   }) {
     this.client = params.client
     this.storage = params.storage
@@ -577,6 +581,7 @@ export class StudioPiAgentOrchestrator {
     this.operatorId = params.operatorId
     this.sessionId = params.sessionId
     this.taskScope = params.taskScope
+    this.onEpochChanged = params.onEpochChanged
   }
 
   static async create(
@@ -778,6 +783,7 @@ export class StudioPiAgentOrchestrator {
       operatorId,
       sessionId,
       taskScope: boundScope,
+      onEpochChanged: options.onEpochChanged,
     })
 
     return orchestratorRef
@@ -802,6 +808,7 @@ export class StudioPiAgentOrchestrator {
     readonly allowLiveUiActions?: boolean
     readonly liveUiAdapter?: StudioLiveUiSessionAdapter | null
     readonly allowExplicitMock?: boolean
+    readonly onEpochChanged?: (nextEpoch: string) => void
   }): Promise<StudioPiAgentOrchestrator> {
     const restoredStorage = StudioAgentSessionStorage.fromSnapshot(
       params.snapshot,
@@ -825,6 +832,7 @@ export class StudioPiAgentOrchestrator {
       storage: restoredStorage,
       existingSessionId: params.sessionId,
       allowExplicitMock: params.allowExplicitMock ?? false,
+      onEpochChanged: params.onEpochChanged,
     })
   }
 
@@ -850,6 +858,21 @@ export class StudioPiAgentOrchestrator {
     this.taskScope = {
       ...this.taskScope,
       authorizationEpoch: nextEpoch,
+    }
+    this.onEpochChanged?.(nextEpoch)
+  }
+
+  private async withExecutionLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.executionLock
+    let release!: () => void
+    this.executionLock = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await previous
+    try {
+      return await fn()
+    } finally {
+      release()
     }
   }
 
@@ -963,6 +986,7 @@ export class StudioPiAgentOrchestrator {
       // Explicitly drop old live UI session binding across project switch
       liveUiSessionId: null,
     }
+    this.onEpochChanged?.(params.newAuthorizationEpoch)
     return this.reverifyScope("project_switch")
   }
 
@@ -1148,7 +1172,16 @@ export class StudioPiAgentOrchestrator {
   async executeSpatialCommentTask(
     input: SpatialCommentTaskInput,
   ): Promise<SpatialCommentTaskOutcome> {
+    return this.withExecutionLock(() =>
+      this.executeSpatialCommentTaskUnlocked(input),
+    )
+  }
+
+  private async executeSpatialCommentTaskUnlocked(
+    input: SpatialCommentTaskInput,
+  ): Promise<SpatialCommentTaskOutcome> {
     this.stoppedMidRun = false
+    this.activeRunCompleted = false
     this.precheckLog = []
     const dupWritesBefore =
       this.toolRegistry.getMetrics().coreDuplicateWriteCalls
@@ -1347,6 +1380,32 @@ export class StudioPiAgentOrchestrator {
     let authorizationId: string | null = null
     let verificationEvidence: VerificationEvidenceBundle | null = null
 
+    const buildStoppedOutcome = (): SpatialCommentTaskOutcome => {
+      const m = this.toolRegistry.getMetrics()
+      return {
+        status: "stopped",
+        deliveryId: input.deliveryId,
+        commentId: input.commentId,
+        runId,
+        intent: input.intent,
+        observedSlices: observeSlices,
+        observationIds,
+        observationPixelsTotal: m.observationPixelsTotal,
+        draftId,
+        candidateRef,
+        reviewId,
+        review: reviewRecord,
+        replyId,
+        authorizationId,
+        verificationEvidence,
+        coreReceiptPrechecks: [...this.precheckLog],
+        replayedFromCoreReceiptCount:
+          m.coreReceiptPrecheckHits - prechecksBefore,
+        duplicateCoreWrites: m.coreDuplicateWriteCalls - dupWritesBefore,
+        metrics: m,
+      }
+    }
+
     try {
       // 2. Step A: Independent Observation (montage + segmentation.inspect)
       const montageKey = `${input.deliveryId}-obs-montage`
@@ -1400,30 +1459,7 @@ export class StudioPiAgentOrchestrator {
       }
 
       if (this.stoppedMidRun) {
-        return {
-          status: "stopped",
-          deliveryId: input.deliveryId,
-          commentId: input.commentId,
-          runId,
-          intent: input.intent,
-          observedSlices: observeSlices,
-          observationIds,
-          observationPixelsTotal:
-            this.toolRegistry.getMetrics().observationPixelsTotal,
-          draftId,
-          candidateRef,
-          reviewId,
-          review: null,
-          replyId,
-          authorizationId,
-          verificationEvidence,
-          coreReceiptPrechecks: [...this.precheckLog],
-          replayedFromCoreReceiptCount:
-            this.toolRegistry.getMetrics().coreReceiptPrecheckHits -
-            prechecksBefore,
-          duplicateCoreWrites: 0,
-          metrics: this.toolRegistry.getMetrics(),
-        }
+        return buildStoppedOutcome()
       }
 
       // 3. Optional Python compute authorization request (strictly independent of medical approval!)
@@ -1465,6 +1501,9 @@ export class StudioPiAgentOrchestrator {
           | undefined
         authorizationId =
           authOut?.authorization?.authorizationId ?? `auth-${execAuthKey}`
+        if (this.stoppedMidRun) {
+          return buildStoppedOutcome()
+        }
       }
 
       // 4. Bounded candidate draft edit + 4-pillar verification + submitReview
@@ -1500,10 +1539,14 @@ export class StudioPiAgentOrchestrator {
           requireTools: true,
         })
         draftId = stableDraftId
+        if (this.stoppedMidRun) {
+          return buildStoppedOutcome()
+        }
 
-        // Read latest draft head directly from Core so crash-recovery always sees authoritative head
+        // Preserve stable original draft.base head so crash recovery BEFORE runs.recordStep
+        // triggers resource-level precheck & preserves Core's exact original idempotency inputHash!
         const draftInspected = await pc.drafts.inspect(draftId)
-        const expectedHead = draftInspected.draft.head
+        const expectedHead = draftInspected.draft.base
 
         // Apply bounded ROI patch
         const draftPatchKey = `${input.deliveryId}-draft-patch`
@@ -1573,6 +1616,9 @@ export class StudioPiAgentOrchestrator {
         // Refresh authoritative candidate head from Core
         const afterPatchDraft = await pc.drafts.inspect(draftId)
         candidateRef = afterPatchDraft.draft.head
+        if (this.stoppedMidRun) {
+          return buildStoppedOutcome()
+        }
 
         // 4-Pillar Verification via observation.bundle(mode="verification") + reviews.validateCandidate
         const verifyKey = `${input.deliveryId}-verify-bundle`
@@ -1635,6 +1681,9 @@ export class StudioPiAgentOrchestrator {
           candidate: candidateRef,
           draftId,
         })
+        if (this.stoppedMidRun) {
+          return buildStoppedOutcome()
+        }
 
         // Submit review (human verdict remains strictly human-only!)
         const submitReviewKey = `${input.deliveryId}-draft-submit-review`
@@ -1670,6 +1719,9 @@ export class StudioPiAgentOrchestrator {
         const reviewsList = await pc.reviews.list({ draftId })
         reviewRecord = reviewsList.items[0] ?? null
         reviewId = reviewRecord?.reviewId ?? null
+        if (this.stoppedMidRun) {
+          return buildStoppedOutcome()
+        }
       }
 
       // 5. Post comment.reply linking observation, candidate, and reviewId

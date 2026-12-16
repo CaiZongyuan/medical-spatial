@@ -12,6 +12,7 @@ export type StudioUiBridgeErrorCode =
   | "SCOPE_VERIFICATION_FAILED"
   | "EXEC_AUTHORIZATION_REQUIRED"
   | "LIVE_UI_DRAWING_DEFERRED"
+  | "RECEIPT_PRECHECK_UNAVAILABLE"
 
 export class StudioUiBridgeError extends Error {
   readonly code: StudioUiBridgeErrorCode
@@ -75,7 +76,7 @@ export const STUDIO_PI_STRICTLY_EXCLUDED_TOOLS = [
 
 const EXCLUDED_TOOL_SET = new Set<string>(STUDIO_PI_STRICTLY_EXCLUDED_TOOLS)
 const FORBIDDEN_TOOL_PATTERN =
-  /^(review\.(approve|reject)|exec\.decide|shell\.|bash\.|cmd\.|powershell\.|fs\.|file\.|disk\.|net\.|http\.|os\.|workspace\.(backup|restore))/i
+  /^(review\.(approve|reject)|exec\.decide|(?:shell|bash|cmd|powershell)(?:\.|$)|fs\.|file\.|disk\.|net\.|http\.|os\.|workspace\.(backup|restore))/i
 
 export function isStrictlyExcludedAgentTool(toolName: string): boolean {
   const normalized = toolName.trim()
