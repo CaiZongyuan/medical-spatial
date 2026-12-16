@@ -1006,4 +1006,333 @@ describe("MS-65 IsolatedPythonResearchExecutorAdapter (real Python subprocesses)
     expect(replayOut.sideEffects.scriptExecutions).toBe(0)
     expect(replayOut.sideEffects.jobsCreated).toBe(0)
   })
+
+  it("B1-B3 regressions: blocks sqlite3 escape, sys._getframe & traceback frame walking, and output/_tmp quota bypass", async () => {
+    const adapter = new IsolatedPythonResearchExecutorAdapter({
+      monitorIntervalMs: 25,
+    })
+    const envLock = (await adapter.checkAvailability()).environmentLock!
+    const { store, registry, human } = createHarness(adapter)
+    await createRun(registry, human, "run-sec-b1-b3")
+
+    // B1: sqlite3.connect escape attempt (both read and write against ../../../core.sqlite)
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b1-b3",
+      authId: "auth-b1-sqlite",
+      codeSource: [
+        "import sqlite3",
+        "conn = sqlite3.connect('../../../core.sqlite')",
+        "conn.execute('CREATE TABLE pwned_by_sandbox (x INT)')",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b1Res = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b1-sqlite" },
+    })
+    if (b1Res.kind !== "sync") throw new Error("Expected sync")
+    const b1Out = ExecRunOutputSchema.parse(b1Res.response.data)
+    expect(b1Out.receipt.status).toBe("failed")
+    expect(b1Out.receipt.exitCode).toBe(126)
+    expect(b1Out.receipt.errorCode).toBe("PERMISSION_DENIED")
+    expect(b1Out.receipt.summary.reason).toBe("SANDBOX_POLICY_DENIED")
+    expect(store.verifyWorkspace().ok).toBe(true)
+    expect(listExecTempDirs(store)).toHaveLength(0)
+
+    // B2a: sys._getframe(1) direct frame introspection blocked
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b1-b3",
+      authId: "auth-b2-getframe",
+      codeSource: [
+        "import sys",
+        "f = sys._getframe(1)",
+        "def run(ctx): return {'locals': list(f.f_locals.keys())}",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b2aRes = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b2-getframe" },
+    })
+    if (b2aRes.kind !== "sync") throw new Error("Expected sync")
+    const b2aOut = ExecRunOutputSchema.parse(b2aRes.response.data)
+    expect(b2aOut.receipt.status).toBe("failed")
+    expect(b2aOut.receipt.exitCode).toBe(126)
+    expect(b2aOut.receipt.errorCode).toBe("PERMISSION_DENIED")
+    expect(b2aOut.receipt.summary.reason).toBe("SANDBOX_POLICY_DENIED")
+    expect(listExecTempDirs(store)).toHaveLength(0)
+
+    // B2b: traceback frame walking cannot find mutable policy sets, ctypes, _k32, or _JOB_HANDLE, and cannot read host files
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b1-b3",
+      authId: "auth-b2-tbwalk",
+      codeSource: [
+        "import sys",
+        "leaked = []",
+        "try:",
+        "    1 / 0",
+        "except ZeroDivisionError as exc:",
+        "    frame = exc.__traceback__.tb_frame",
+        "    while frame is not None:",
+        "        for name in ('allowed_read_prefixes', 'blocked_events', 'blocked_modules', '_k32', '_JOB_HANDLE', 'stop_watchdog', '_install_sandbox'):",
+        "            if name in frame.f_locals or name in frame.f_globals:",
+        "                leaked.append(name)",
+        "        frame = frame.f_back",
+        "if 'ctypes' in sys.modules or '_ctypes' in sys.modules:",
+        "    leaked.append('sys.modules.ctypes')",
+        "# Attempt reading workspace core.sqlite directly — must still raise PermissionError",
+        "escape_blocked = False",
+        "try:",
+        "    with open('../../../core.sqlite', 'rb') as fh:",
+        "        fh.read(16)",
+        "except PermissionError:",
+        "    escape_blocked = True",
+        "def run(ctx):",
+        "    return {'leakedCount': len(leaked), 'escapeBlocked': escape_blocked}",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b2bRes = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b2-tbwalk" },
+    })
+    if (b2bRes.kind !== "sync") throw new Error("Expected sync")
+    const b2bOut = ExecRunOutputSchema.parse(b2bRes.response.data)
+    expect(b2bOut.receipt.status).toBe("succeeded")
+    expect(b2bOut.receipt.summary.leakedCount).toBe(0)
+    expect(b2bOut.receipt.summary.escapeBlocked).toBe(true)
+    expect(listExecTempDirs(store)).toHaveLength(0)
+
+    // B3: writing > maxOutputBytes into output/_tmp/ (including via tempfile.NamedTemporaryFile) MUST be caught as limit_exceeded
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b1-b3",
+      authId: "auth-b3-tmp-quota",
+      codeSource: [
+        "import os, tempfile",
+        "with tempfile.NamedTemporaryFile(delete=False) as tf:",
+        "    tf.write(b'X' * 65536)",
+        "def run(ctx): return {'ok': True}",
+      ].join("\n"),
+      environmentLock: envLock,
+      resourceBudget: { maxOutputBytes: 4096, maxDurationMs: 10_000 },
+    })
+    const b3Res = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b3-tmp-quota" },
+    })
+    if (b3Res.kind !== "sync") throw new Error("Expected sync")
+    const b3Out = ExecRunOutputSchema.parse(b3Res.response.data)
+    expect(b3Out.receipt).toMatchObject({
+      status: "failed",
+      outcome: "limit_exceeded",
+      errorCode: "LIMIT_EXCEEDED",
+    })
+    expect(b3Out.receipt.summary.reason).toBe("OUTPUT_LIMIT_EXCEEDED")
+    expect(listExecTempDirs(store)).toHaveLength(0)
+  }, 30_000)
+
+  it("B4-B7 regressions: enforces roiBoundsLPS-only ROI, atomic multi-output rejection, safe summary schema, and EFBIG/RLIMIT_FSIZE mapping", async () => {
+    const adapter = new IsolatedPythonResearchExecutorAdapter()
+    const envLock = (await adapter.checkAvailability()).environmentLock!
+    const { store, registry, human } = createHarness(adapter)
+    await createRun(registry, human, "run-sec-b4-b7")
+
+    // B4: roiBoundsLPS-only card (roiBoundsIjk omitted) MUST enforce OUT_OF_ROI_BOUNDS!
+    // Grid origin is (-4, -4, -4), spacing (1, 1, 2): LPS [-2..0, -2..0, -2..0] => IJK [2..5, 2..5, 1..3]
+    const reqB4 = await registry.execute({
+      operationId: "exec.requestAuthorization",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      idempotencyKey: "req-b4-lps-only",
+      input: {
+        authorizationId: "auth-b4-lps-only",
+        runId: "run-sec-b4-b7",
+        purpose: "Verify roiBoundsLPS-only ROI containment",
+        expectedOutputs: {
+          kind: "draft-candidate",
+          description: "Candidate constrained by LPS ROI",
+        },
+        codeSource: [
+          "with open('lps_oob.bin', 'wb') as f:",
+          "    f.write(bytes([1] + [0] * (8 * 8 * 4 - 1)))", // sets voxel (0,0,0) which is at LPS (-4,-4,-4) OUTSIDE [-2..0]!
+          "def run(ctx):",
+          "    return {",
+          "        'summary': {'lpsTest': True},",
+          "        'maskCandidate': {",
+          "            'targetSegmentId': 'seg-liver',",
+          "            'maskFile': 'lps_oob.bin',",
+          "            'dimensionsXYZ': [8, 8, 4],",
+          "            'offsetIjk': [0, 0, 0],",
+          "        },",
+          "    }",
+        ].join("\n"),
+        environmentLock: envLock,
+        inputScope: {
+          inputRevisions: [{ id: "vol-ct", revision: 1 }],
+          allowedSegments: [],
+          roiBoundsIjk: null,
+          roiBoundsLPS: {
+            minLPS: [-2, -2, -2],
+            maxLPS: [0, 0, 0],
+          },
+          readOnlyInputs: true,
+          writeIntent: "draft_candidate",
+        },
+      },
+    })
+    if (reqB4.kind !== "sync") throw new Error("Expected sync")
+    const cardB4 = (
+      reqB4.response.data as { authorization: { bindingDigestSha256: string } }
+    ).authorization
+    await registry.execute({
+      operationId: "exec.decideAuthorization",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      idempotencyKey: "dec-b4-lps-only",
+      input: {
+        authorizationId: "auth-b4-lps-only",
+        decision: "approve",
+        expectedBindingDigestSha256: cardB4.bindingDigestSha256,
+      },
+    })
+    const b4Res = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b4-lps-only" },
+    })
+    if (b4Res.kind !== "sync") throw new Error("Expected sync")
+    const b4Out = ExecRunOutputSchema.parse(b4Res.response.data)
+    expect(b4Out.receipt.status).toBe("failed")
+    expect(b4Out.receipt.outcome).toBe("validation_rejected")
+    expect(b4Out.receipt.errorCode).toBe("PERMISSION_DENIED")
+    expect(b4Out.receipt.summary.reason).toBe("OUT_OF_ROI_BOUNDS")
+    expect(b4Out.receipt.outputArtifacts).toHaveLength(0)
+
+    // B5: Atomic rejection — emitting valid measurement + invalid out-of-ROI maskCandidate leaves ZERO committed artifacts!
+    const artifactsBeforeB5 = store.listArtifacts({ projectId: "proj-ms65" }).length
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b4-b7",
+      authId: "auth-b5-atomic",
+      roiBoundsIjk: [2, 5, 2, 5, 1, 3],
+      writeIntent: "draft_candidate",
+      expectedOutputKind: "draft-candidate",
+      codeSource: [
+        "with open('oob_b5.bin', 'wb') as f:",
+        "    f.write(bytes([1] * (4 * 4 * 2)))",
+        "def run(ctx):",
+        "    return {",
+        "        'summary': {'combined': True},",
+        "        'measurement': {",
+        "            'measurementKind': 'should-not-leak',",
+        "            'unit': 'HU',",
+        "            'data': {'meanHu': 123.4},",
+        "        },",
+        "        'maskCandidate': {",
+        "            'targetSegmentId': 'seg-liver',",
+        "            'maskFile': 'oob_b5.bin',",
+        "            'dimensionsXYZ': [4, 4, 2],",
+        "            'offsetIjk': [2, 2, 1],",
+        "        },",
+        "    }",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b5Res = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b5-atomic" },
+    })
+    if (b5Res.kind !== "sync") throw new Error("Expected sync")
+    const b5Out = ExecRunOutputSchema.parse(b5Res.response.data)
+    expect(b5Out.receipt.status).toBe("failed")
+    expect(b5Out.receipt.outcome).toBe("validation_rejected")
+    expect(b5Out.receipt.summary.reason).toBe("OUT_OF_ROI_BOUNDS")
+    expect(b5Out.receipt.outputArtifacts).toHaveLength(0)
+    expect(store.listArtifacts({ projectId: "proj-ms65" }).length).toBe(artifactsBeforeB5)
+
+    // B6: Forbidden secret-like keys in summary return clean validation_rejected receipt (NEVER 500 INTERNAL_ERROR!)
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b4-b7",
+      authId: "auth-b6-bad-summary",
+      codeSource:
+        "def run(ctx): return {'summary': {'tokenCount': 42, 'hasSecret': False}}\n",
+      environmentLock: envLock,
+    })
+    const b6Res = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b6-bad-summary" },
+    })
+    if (b6Res.kind !== "sync") throw new Error("Expected sync")
+    const b6Out = ExecRunOutputSchema.parse(b6Res.response.data)
+    expect(b6Out.receipt.status).toBe("failed")
+    expect(b6Out.receipt.outcome).toBe("validation_rejected")
+    expect(b6Out.receipt.errorCode).toBe("INVALID_ARGUMENT")
+    expect(b6Out.receipt.summary.reason).toBe("INVALID_SUMMARY_SCHEMA")
+    expect(b6Out.authorization.executionReceipt).not.toBeNull()
+
+    // B7: Linux EFBIG (errno 27 / File too large) maps cleanly to outcome="limit_exceeded", errorCode="LIMIT_EXCEEDED"
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b4-b7",
+      authId: "auth-b7-efbig",
+      codeSource: "raise OSError(27, 'File too large')\n",
+      environmentLock: envLock,
+    })
+    const b7Res = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b7-efbig" },
+    })
+    if (b7Res.kind !== "sync") throw new Error("Expected sync")
+    const b7Out = ExecRunOutputSchema.parse(b7Res.response.data)
+    expect(b7Out.receipt.status).toBe("failed")
+    expect(b7Out.receipt.outcome).toBe("limit_exceeded")
+    expect(b7Out.receipt.errorCode).toBe("LIMIT_EXCEEDED")
+    expect(b7Out.receipt.summary.limitKind).toBe("output")
+    expect(b7Out.receipt.summary.reason).toBe("OUTPUT_LIMIT_EXCEEDED")
+    expect(listExecTempDirs(store)).toHaveLength(0)
+  }, 30_000)
 })

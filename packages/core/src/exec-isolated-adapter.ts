@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url"
 import {
   type ExecEnvironmentLock,
   type ExecExecutionOutcome,
+  SafeRunParamsSchema,
   containsLocalFilesystemPath,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -250,7 +251,6 @@ function measureDirectoryBytesNoSymlinks(rootDir: string): {
       return
     }
     for (const entry of entries) {
-      if (entry === "_tmp") continue
       const full = join(dir, entry)
       let st
       try {
@@ -388,14 +388,15 @@ function buildScrubbedChildEnv(params: {
  *   - ALL writes outside `outputDir` and ALL reads/directory listings outside `inputsDir`/`outputDir`/venv
  */
 function buildPythonSandboxRunnerSource(): string {
-  return `import json
+  return `import errno
+import json
 import math
 import os
 import pathlib
 import sys
+import tempfile as _preloaded_tempfile  # noqa: F401
 import threading
 import time
-import traceback
 
 try:
     import numpy as _preloaded_np  # noqa: F401
@@ -405,131 +406,6 @@ except Exception:
 _LIMIT_MARKER = ${JSON.stringify(LIMIT_MARKER_PREFIX)}
 _DENIED_MARKER = ${JSON.stringify(SANDBOX_DENIED_PREFIX)}
 _IS_WIN = sys.platform == "win32"
-
-_JOB_HANDLE = None
-_MEM_QUERY_FN = None
-
-if _IS_WIN:
-    import ctypes
-    import ctypes.wintypes as _wt
-
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _k32.GetCurrentProcess.restype = _wt.HANDLE
-    _k32.CreateJobObjectW.argtypes = [_wt.LPVOID, _wt.LPCWSTR]
-    _k32.CreateJobObjectW.restype = _wt.HANDLE
-    _k32.SetInformationJobObject.argtypes = [_wt.HANDLE, _wt.INT, _wt.LPVOID, _wt.DWORD]
-    _k32.SetInformationJobObject.restype = _wt.BOOL
-    _k32.AssignProcessToJobObject.argtypes = [_wt.HANDLE, _wt.HANDLE]
-    _k32.AssignProcessToJobObject.restype = _wt.BOOL
-    _k32.K32GetProcessMemoryInfo.argtypes = [_wt.HANDLE, _wt.LPVOID, _wt.DWORD]
-    _k32.K32GetProcessMemoryInfo.restype = _wt.BOOL
-
-    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", _wt.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", _wt.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", _wt.DWORD),
-            ("SchedulingClass", _wt.DWORD),
-        ]
-
-    class _IO_COUNTERS(ctypes.Structure):
-        _fields_ = [
-            ("ReadOperationCount", ctypes.c_uint64),
-            ("WriteOperationCount", ctypes.c_uint64),
-            ("OtherOperationCount", ctypes.c_uint64),
-            ("ReadTransferCount", ctypes.c_uint64),
-            ("WriteTransferCount", ctypes.c_uint64),
-            ("OtherTransferCount", ctypes.c_uint64),
-        ]
-
-    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-            ("IoInfo", _IO_COUNTERS),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    class _PMC_EX(ctypes.Structure):
-        _fields_ = [
-            ("cb", _wt.DWORD),
-            ("PageFaultCount", _wt.DWORD),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-            ("PrivateUsage", ctypes.c_size_t),
-        ]
-
-    _CURRENT_PROC = _k32.GetCurrentProcess()
-
-    def _apply_windows_job_limits(max_memory_bytes):
-        global _JOB_HANDLE
-        try:
-            hjob = _k32.CreateJobObjectW(None, None)
-            if not hjob:
-                return False
-            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            # PROCESS_MEMORY (0x100) | ACTIVE_PROCESS (0x08) | KILL_ON_JOB_CLOSE (0x2000)
-            info.BasicLimitInformation.LimitFlags = 0x00000100 | 0x00000008 | 0x00002000
-            info.BasicLimitInformation.ActiveProcessLimit = 1
-            info.ProcessMemoryLimit = int(max_memory_bytes)
-            ok_set = _k32.SetInformationJobObject(hjob, 9, ctypes.byref(info), ctypes.sizeof(info))
-            ok_assign = _k32.AssignProcessToJobObject(hjob, _CURRENT_PROC) if ok_set else 0
-            if ok_set and ok_assign:
-                _JOB_HANDLE = hjob
-                return True
-        except Exception:
-            pass
-        return False
-
-    def _query_win_memory_bytes():
-        pmc = _PMC_EX()
-        pmc.cb = ctypes.sizeof(_PMC_EX)
-        if _k32.K32GetProcessMemoryInfo(_CURRENT_PROC, ctypes.byref(pmc), pmc.cb):
-            return max(int(pmc.WorkingSetSize), int(pmc.PrivateUsage))
-        return 0
-
-    _MEM_QUERY_FN = _query_win_memory_bytes
-else:
-    import resource as _resource
-
-    def _apply_posix_rlimits(max_duration_ms, max_cpu_cores, max_output_bytes):
-        try:
-            cpu_secs = max(1, int(math.ceil((max_duration_ms / 1000.0) * max(1.0, float(max_cpu_cores)))))
-            _resource.setrlimit(_resource.RLIMIT_CPU, (cpu_secs, cpu_secs))
-        except Exception:
-            pass
-        try:
-            fsize = int(max_output_bytes) + 4096
-            _resource.setrlimit(_resource.RLIMIT_FSIZE, (fsize, fsize))
-        except Exception:
-            pass
-
-    def _query_posix_memory_bytes():
-        try:
-            with open("/proc/self/status", "r", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("VmRSS:"):
-                        parts = line.split()
-                        if len(parts) >= 2:
-                            return int(parts[1]) * 1024
-        except Exception:
-            pass
-        return 0
-
-    _MEM_QUERY_FN = _query_posix_memory_bytes
 
 
 def _norm_path(p):
@@ -552,69 +428,167 @@ def _sanitize_text(text, redactions):
     return out
 
 
-def _start_memory_watchdog(max_memory_bytes, stop_event):
-    if _MEM_QUERY_FN is None:
-        return
+def _install_sandbox(inputs_dir, output_dir, script_path, max_memory_bytes, max_duration_ms, max_cpu_cores, max_output_bytes):
+    """
+    Applies kernel/OS limits, starts the memory watchdog, and installs the permanent
+    CPython audit hook inside an isolated setup frame that is popped BEFORE user code
+    executes. All policy collections captured by the audit hook are strictly immutable
+    (tuple / frozenset), and zero privileged handles or mutable policy containers leak
+    into module globals or ancestor frames.
+    """
+    mem_query_fn = None
+    kept_job_handle = None
 
-    def _loop():
-        while not stop_event.is_set():
+    if _IS_WIN:
+        import ctypes as _ct
+        import ctypes.wintypes as _wt
+
+        _k32 = _ct.WinDLL("kernel32", use_last_error=True)
+        _k32.GetCurrentProcess.restype = _wt.HANDLE
+        _k32.CreateJobObjectW.argtypes = [_wt.LPVOID, _wt.LPCWSTR]
+        _k32.CreateJobObjectW.restype = _wt.HANDLE
+        _k32.SetInformationJobObject.argtypes = [_wt.HANDLE, _wt.INT, _wt.LPVOID, _wt.DWORD]
+        _k32.SetInformationJobObject.restype = _wt.BOOL
+        _k32.AssignProcessToJobObject.argtypes = [_wt.HANDLE, _wt.HANDLE]
+        _k32.AssignProcessToJobObject.restype = _wt.BOOL
+        _k32.K32GetProcessMemoryInfo.argtypes = [_wt.HANDLE, _wt.LPVOID, _wt.DWORD]
+        _k32.K32GetProcessMemoryInfo.restype = _wt.BOOL
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(_ct.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", _ct.c_int64),
+                ("PerJobUserTimeLimit", _ct.c_int64),
+                ("LimitFlags", _wt.DWORD),
+                ("MinimumWorkingSetSize", _ct.c_size_t),
+                ("MaximumWorkingSetSize", _ct.c_size_t),
+                ("ActiveProcessLimit", _wt.DWORD),
+                ("Affinity", _ct.c_size_t),
+                ("PriorityClass", _wt.DWORD),
+                ("SchedulingClass", _wt.DWORD),
+            ]
+
+        class _IO_COUNTERS(_ct.Structure):
+            _fields_ = [
+                ("ReadOperationCount", _ct.c_uint64),
+                ("WriteOperationCount", _ct.c_uint64),
+                ("OtherOperationCount", _ct.c_uint64),
+                ("ReadTransferCount", _ct.c_uint64),
+                ("WriteTransferCount", _ct.c_uint64),
+                ("OtherTransferCount", _ct.c_uint64),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(_ct.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", _ct.c_size_t),
+                ("JobMemoryLimit", _ct.c_size_t),
+                ("PeakProcessMemoryUsed", _ct.c_size_t),
+                ("PeakJobMemoryUsed", _ct.c_size_t),
+            ]
+
+        class _PMC_EX(_ct.Structure):
+            _fields_ = [
+                ("cb", _wt.DWORD),
+                ("PageFaultCount", _wt.DWORD),
+                ("PeakWorkingSetSize", _ct.c_size_t),
+                ("WorkingSetSize", _ct.c_size_t),
+                ("QuotaPeakPagedPoolUsage", _ct.c_size_t),
+                ("QuotaPagedPoolUsage", _ct.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", _ct.c_size_t),
+                ("QuotaNonPagedPoolUsage", _ct.c_size_t),
+                ("PagefileUsage", _ct.c_size_t),
+                ("PeakPagefileUsage", _ct.c_size_t),
+                ("PrivateUsage", _ct.c_size_t),
+            ]
+
+        _current_proc = _k32.GetCurrentProcess()
+        try:
+            _hjob = _k32.CreateJobObjectW(None, None)
+            if _hjob:
+                _info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                # PROCESS_MEMORY (0x100) | ACTIVE_PROCESS (0x08) | KILL_ON_JOB_CLOSE (0x2000)
+                _info.BasicLimitInformation.LimitFlags = 0x00000100 | 0x00000008 | 0x00002000
+                _info.BasicLimitInformation.ActiveProcessLimit = 1
+                _info.ProcessMemoryLimit = int(max_memory_bytes)
+                _ok_set = _k32.SetInformationJobObject(_hjob, 9, _ct.byref(_info), _ct.sizeof(_info))
+                _ok_ass = _k32.AssignProcessToJobObject(_hjob, _current_proc) if _ok_set else 0
+                if _ok_set and _ok_ass:
+                    kept_job_handle = _hjob
+        except Exception:
+            pass
+
+        _byref = _ct.byref
+        _sizeof_pmc = _ct.sizeof(_PMC_EX)
+        _k32_mem = _k32.K32GetProcessMemoryInfo
+
+        def _query_win_memory_bytes():
+            pmc = _PMC_EX()
+            pmc.cb = _sizeof_pmc
+            if _k32_mem(_current_proc, _byref(pmc), _sizeof_pmc):
+                return max(int(pmc.WorkingSetSize), int(pmc.PrivateUsage))
+            return 0
+
+        mem_query_fn = _query_win_memory_bytes
+    else:
+        import resource as _resource
+        import signal as _signal
+
+        try:
+            cpu_secs = max(1, int(math.ceil((max_duration_ms / 1000.0) * max(1.0, float(max_cpu_cores)))))
+            _resource.setrlimit(_resource.RLIMIT_CPU, (cpu_secs, cpu_secs))
+        except Exception:
+            pass
+        try:
+            fsize = int(max_output_bytes) + 4096
+            _resource.setrlimit(_resource.RLIMIT_FSIZE, (fsize, fsize))
+        except Exception:
+            pass
+        # Ignore SIGXFSZ so oversized write() raises OSError(errno.EFBIG) cleanly for deterministic limit_exceeded mapping
+        try:
+            if hasattr(_signal, "SIGXFSZ"):
+                _signal.signal(_signal.SIGXFSZ, _signal.SIG_IGN)
+        except Exception:
+            pass
+
+        def _query_posix_memory_bytes():
             try:
-                used = _MEM_QUERY_FN()
-                if used > max_memory_bytes:
-                    try:
-                        sys.stderr.write(
-                            f"{_LIMIT_MARKER}MEMORY_LIMIT_EXCEEDED used={used} limit={max_memory_bytes}\\n"
-                        )
-                        sys.stderr.flush()
-                    except Exception:
-                        pass
-                    os._exit(137)
+                with open("/proc/self/status", "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("VmRSS:"):
+                            parts = line.split()
+                            if len(parts) >= 2:
+                                return int(parts[1]) * 1024
             except Exception:
                 pass
-            time.sleep(0.025)
+            return 0
 
-    t = threading.Thread(target=_loop, daemon=True)
-    t.start()
+        mem_query_fn = _query_posix_memory_bytes
 
+    if mem_query_fn is not None:
+        def _watchdog_loop(_query=mem_query_fn, _limit=max_memory_bytes, _keep=kept_job_handle):
+            # Reference _keep so the Windows Job Object handle stays open for the lifetime of the process
+            _ = _keep
+            while True:
+                try:
+                    used = _query()
+                    if used > _limit:
+                        try:
+                            sys.stderr.write(
+                                f"{_LIMIT_MARKER}MEMORY_LIMIT_EXCEEDED used={used} limit={_limit}\\n"
+                            )
+                            sys.stderr.flush()
+                        except Exception:
+                            pass
+                        os._exit(137)
+                except Exception:
+                    pass
+                time.sleep(0.025)
 
-def main():
-    if len(sys.argv) < 2:
-        sys.stderr.write("Sandbox runner requires config path.\\n")
-        return 2
+        threading.Thread(target=_watchdog_loop, daemon=True).start()
 
-    config_path = sys.argv[1]
-    with open(config_path, "r", encoding="utf-8") as fh:
-        cfg = json.load(fh)
-
-    inputs_dir = _norm_path(cfg["inputsDir"])
-    output_dir = _norm_path(cfg["outputDir"])
-    script_path = _norm_path(cfg["scriptPath"])
-    max_memory_bytes = int(cfg["maxMemoryBytes"])
-    max_duration_ms = int(cfg["maxDurationMs"])
-    max_cpu_cores = float(cfg.get("maxCpuCores", 1))
-    max_output_bytes = int(cfg["maxOutputBytes"])
-
-    redactions = [
-        (cfg["inputsDir"], "<input_dir>"),
-        (cfg["outputDir"], "<output_dir>"),
-        (cfg["scriptPath"], "<script>"),
-        (inputs_dir, "<input_dir>"),
-        (output_dir, "<output_dir>"),
-        (script_path, "<script>"),
-        (sys.prefix, "<venv>"),
-        (sys.base_prefix, "<python_base>"),
-    ]
-
-    with open(script_path, "r", encoding="utf-8") as sfh:
-        user_code = sfh.read()
-
-    manifest_path = os.path.join(inputs_dir, "manifest.json")
-    manifest_data = {}
-    if os.path.exists(manifest_path):
-        with open(manifest_path, "r", encoding="utf-8") as mfh:
-            manifest_data = json.load(mfh)
-
-    allowed_read_prefixes = [
+    # Build strictly IMMUTABLE policy sets/tuples before installing audit hook
+    read_prefixes_list = [
         inputs_dir,
         output_dir,
         script_path,
@@ -627,29 +601,25 @@ def main():
     for p in sys.path:
         if p:
             try:
-                allowed_read_prefixes.append(_norm_path(p))
+                read_prefixes_list.append(_norm_path(p))
             except Exception:
                 pass
     if not _IS_WIN:
-        allowed_read_prefixes.append("/dev/null")
-        allowed_read_prefixes.append("/proc/self/status")
+        read_prefixes_list.append("/dev/null")
+        read_prefixes_list.append("/proc/self/status")
 
-    # Apply kernel resource limits BEFORE installing audit hook / executing user code
-    if _IS_WIN:
-        _apply_windows_job_limits(max_memory_bytes)
-    else:
-        _apply_posix_rlimits(max_duration_ms, max_cpu_cores, max_output_bytes)
+    allowed_read_prefixes = tuple(dict.fromkeys(read_prefixes_list))
 
-    stop_watchdog = threading.Event()
-    _start_memory_watchdog(max_memory_bytes, stop_watchdog)
-
-    blocked_modules = (
+    blocked_modules = frozenset((
         "pip",
         "ensurepip",
         "uv",
         "subprocess",
+        "_posixsubprocess",
         "socket",
+        "_socket",
         "ssl",
+        "_ssl",
         "http",
         "urllib",
         "httpx",
@@ -664,10 +634,22 @@ def main():
         "telnetlib",
         "multiprocessing",
         "ctypes",
+        "_ctypes",
         "cffi",
         "webbrowser",
         "winreg",
-    )
+        "_winapi",
+        "msvcrt",
+        "sqlite3",
+        "_sqlite3",
+        "dbm",
+        "_dbm",
+        "_gdbm",
+        "shelve",
+        "pty",
+        "fcntl",
+        "termios",
+    ))
 
     blocked_event_prefixes = (
         "socket.",
@@ -682,9 +664,11 @@ def main():
         "ssl.",
         "webbrowser.",
         "winreg.",
+        "sqlite3.",
+        "ctypes.",
     )
 
-    blocked_events = {
+    blocked_events = frozenset((
         "subprocess.Popen",
         "os.system",
         "os.posix_spawn",
@@ -692,15 +676,17 @@ def main():
         "os.fork",
         "os.forkpty",
         "os.exec",
+        "os.startfile",
         "os.symlink",
         "os.link",
-        "ctypes.dlopen",
-        "ctypes.dlsym",
-        "ctypes.call_function",
-        "ctypes.call_proc",
         "sys.setprofile",
+        "sys._getframe",
+        "sys._current_frames",
+        "gc.get_objects",
+        "gc.get_referents",
+        "gc.get_referrers",
         "pty.fork",
-    }
+    ))
 
     write_flags = (
         getattr(os, "O_WRONLY", 1)
@@ -710,16 +696,19 @@ def main():
         | getattr(os, "O_APPEND", 1024)
     )
 
+    norm_fn = _norm_path
+    within_fn = _is_within
+    out_dir_norm = output_dir
+
     def _is_allowed_read(path_str):
-        norm = _norm_path(path_str)
+        norm = norm_fn(path_str)
         for prefix in allowed_read_prefixes:
-            if _is_within(norm, prefix):
+            if within_fn(norm, prefix):
                 return True
         return False
 
     def _is_allowed_write(path_str):
-        norm = _norm_path(path_str)
-        return _is_within(norm, output_dir)
+        return within_fn(norm_fn(path_str), out_dir_norm)
 
     def _coerce_path(raw):
         if raw is None or isinstance(raw, int):
@@ -738,9 +727,11 @@ def main():
         if event in blocked_events or event.startswith(blocked_event_prefixes):
             if event in ("os.symlink", "os.link"):
                 raise PermissionError("Symlinks and hard links are prohibited in the isolated research executor.")
-            if event.startswith(blocked_event_prefixes):
+            if event.startswith("sqlite3."):
+                raise PermissionError("Direct SQLite database access is strictly disabled in the isolated research executor.")
+            if event.startswith(("socket.", "http.", "urllib.", "ftplib.", "smtplib.", "poplib.", "imaplib.", "nntplib.", "telnetlib.", "ssl.", "webbrowser.")):
                 raise PermissionError("Network access is strictly disabled in the isolated research executor.")
-            raise PermissionError("Subprocess execution and dynamic native calls are strictly disabled in the isolated research executor.")
+            raise PermissionError("Subprocess execution, frame introspection, and dynamic native calls are strictly disabled in the isolated research executor.")
 
         if event == "import":
             mod = args[0] if args else ""
@@ -748,7 +739,7 @@ def main():
                 root_mod = mod.split(".", 1)[0]
                 if root_mod in blocked_modules:
                     raise PermissionError(
-                        f"Module '{root_mod}' is disabled in the isolated research executor (network, subprocess, and dynamic installs are prohibited)."
+                        f"Module '{root_mod}' is disabled in the isolated research executor (network, subprocess, direct DB, and dynamic installs are prohibited)."
                     )
             return
 
@@ -782,8 +773,8 @@ def main():
         if event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.truncate"):
             path_str = _coerce_path(args[0] if len(args) > 0 else None)
             if path_str is not None:
-                norm = _norm_path(path_str)
-                if not _is_within(norm, output_dir) or (event in ("os.rmdir", "os.remove", "os.unlink") and norm == output_dir):
+                norm = norm_fn(path_str)
+                if not within_fn(norm, out_dir_norm) or (event in ("os.rmdir", "os.remove", "os.unlink") and norm == out_dir_norm):
                     raise PermissionError("Filesystem mutation outside the isolated output directory is prohibited.")
             return
 
@@ -798,16 +789,24 @@ def main():
         if event == "shutil.rmtree":
             path_str = _coerce_path(args[0] if len(args) > 0 else None)
             if path_str is not None:
-                norm = _norm_path(path_str)
-                if not _is_within(norm, output_dir) or norm == output_dir:
+                norm = norm_fn(path_str)
+                if not within_fn(norm, out_dir_norm) or norm == out_dir_norm:
                     raise PermissionError("Recursive delete outside the isolated output directory is prohibited.")
             return
 
     os.chdir(output_dir)
-
-    # Install permanent CPython audit hook before executing any user code
+    # Purge privileged setup modules & any cached native handles from sys.modules before installing the audit hook
+    _shutil_mod = sys.modules.get("shutil")
+    if _shutil_mod is not None and hasattr(_shutil_mod, "_winapi"):
+        setattr(_shutil_mod, "_winapi", None)
+    for _mod_name in list(sys.modules.keys()):
+        _root = _mod_name.split(".", 1)[0]
+        if _root in ("ctypes", "_ctypes", "_winapi", "msvcrt", "resource", "signal"):
+            sys.modules.pop(_mod_name, None)
     sys.addaudithook(_audit_hook)
 
+
+def _exec_user_script(user_code, inputs_dir, output_dir, manifest_data, redactions):
     def load_roi_volume():
         vol_info = manifest_data.get("volumeFile")
         if not vol_info:
@@ -874,6 +873,15 @@ def main():
         sys.stderr.write(f"{_DENIED_MARKER}{msg}\\n")
         sys.stderr.flush()
         return 126
+    except OSError as exc:
+        if getattr(exc, "errno", None) == getattr(errno, "EFBIG", 27) or "file too large" in str(exc).lower():
+            sys.stderr.write(f"{_LIMIT_MARKER}OUTPUT_LIMIT_EXCEEDED\\n")
+            sys.stderr.flush()
+            return 153
+        msg = _sanitize_text(f"{type(exc).__name__}: {exc}", redactions)
+        sys.stderr.write(msg + "\\n")
+        sys.stderr.flush()
+        return 1
     except SystemExit as exc:
         code = exc.code
         if code is None:
@@ -887,8 +895,59 @@ def main():
         sys.stderr.write(msg + "\\n")
         sys.stderr.flush()
         return 1
-    finally:
-        stop_watchdog.set()
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write("Sandbox runner requires config path.\\n")
+        return 2
+
+    config_path = sys.argv[1]
+    with open(config_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    inputs_dir = _norm_path(cfg["inputsDir"])
+    output_dir = _norm_path(cfg["outputDir"])
+    script_path = _norm_path(cfg["scriptPath"])
+    max_memory_bytes = int(cfg["maxMemoryBytes"])
+    max_duration_ms = int(cfg["maxDurationMs"])
+    max_cpu_cores = float(cfg.get("maxCpuCores", 1))
+    max_output_bytes = int(cfg["maxOutputBytes"])
+
+    redactions = (
+        (cfg["inputsDir"], "<input_dir>"),
+        (cfg["outputDir"], "<output_dir>"),
+        (cfg["scriptPath"], "<script>"),
+        (inputs_dir, "<input_dir>"),
+        (output_dir, "<output_dir>"),
+        (script_path, "<script>"),
+        (sys.prefix, "<venv>"),
+        (sys.base_prefix, "<python_base>"),
+    )
+
+    with open(script_path, "r", encoding="utf-8") as sfh:
+        user_code = sfh.read()
+
+    manifest_path = os.path.join(inputs_dir, "manifest.json")
+    manifest_data = {}
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as mfh:
+            manifest_data = json.load(mfh)
+
+    # Install sandbox in a dedicated frame that returns BEFORE user code executes
+    _install_sandbox(
+        inputs_dir,
+        output_dir,
+        script_path,
+        max_memory_bytes,
+        max_duration_ms,
+        max_cpu_cores,
+        max_output_bytes,
+    )
+    # Remove setup helper from module globals before running user code
+    globals().pop("_install_sandbox", None)
+
+    return _exec_user_script(user_code, inputs_dir, output_dir, manifest_data, redactions)
 
 
 if __name__ == "__main__":
@@ -1298,10 +1357,25 @@ function parseCollectedOutputFromDir(params: {
     cleanSummary[k] = v
   }
 
+  // Validate summary strictly against SafeRunParamsSchema BEFORE returning ok: true
+  // so forbidden secret-like keys or invalid structures never crash receipt persistence (B6)
+  const safeSummaryParsed = SafeRunParamsSchema.safeParse(cleanSummary)
+  if (!safeSummaryParsed.success) {
+    return {
+      ok: false,
+      outcome: "validation_rejected",
+      errorCode: "INVALID_ARGUMENT",
+      errorMessage:
+        "Research script output summary failed safe parameter schema validation (forbidden secret-like key or unsupported value).",
+      reason: "INVALID_SUMMARY_SCHEMA",
+      measuredOutputBytes: stats.totalBytes,
+    }
+  }
+
   return {
     ok: true,
     collected: {
-      summary: cleanSummary,
+      summary: safeSummaryParsed.data,
       measurement,
       maskCandidate,
       rawResultBytes,
@@ -1981,19 +2055,34 @@ export class IsolatedPythonResearchExecutorAdapter
         }
       }
 
-      if (
-        limitExceededKind !== null ||
-        stderrCaptured.includes(LIMIT_MARKER_PREFIX) ||
+      const isOutputLimitTermination =
+        limitExceededKind === "output" ||
         exitResult.signal === "SIGXFSZ" ||
-        exitResult.signal === "SIGXCPU"
+        exitResult.code === 153 ||
+        stderrCaptured.includes(`${LIMIT_MARKER_PREFIX}OUTPUT_LIMIT_EXCEEDED`) ||
+        stderrCaptured.toLowerCase().includes("file too large") ||
+        /\berrno\s+27\b/i.test(stderrCaptured)
+      const isCpuLimitTermination =
+        exitResult.signal === "SIGXCPU" ||
+        exitResult.code === 152 ||
+        stderrCaptured.includes(`${LIMIT_MARKER_PREFIX}CPU_LIMIT_EXCEEDED`)
+      const isMemoryLimitTermination =
+        limitExceededKind === "memory" ||
+        exitResult.code === 137 ||
+        (exitResult.signal === "SIGKILL" && !aborted && !timedOut) ||
+        stderrCaptured.includes(`${LIMIT_MARKER_PREFIX}MEMORY_LIMIT_EXCEEDED`)
+
+      if (
+        isOutputLimitTermination ||
+        isCpuLimitTermination ||
+        isMemoryLimitTermination ||
+        stderrCaptured.includes(LIMIT_MARKER_PREFIX)
       ) {
-        const kind =
-          limitExceededKind ??
-          (exitResult.signal === "SIGXFSZ"
-            ? "output"
-            : exitResult.signal === "SIGXCPU"
-              ? "cpu"
-              : "memory")
+        const kind = isOutputLimitTermination
+          ? "output"
+          : isCpuLimitTermination
+            ? "cpu"
+            : "memory"
         const reason =
           kind === "output"
             ? "OUTPUT_LIMIT_EXCEEDED"
@@ -2011,7 +2100,9 @@ export class IsolatedPythonResearchExecutorAdapter
           ok: false,
           outcome: "limit_exceeded",
           sandboxKind: probe.sandboxKind,
-          exitCode: exitResult.code ?? 137,
+          exitCode:
+            exitResult.code ??
+            (kind === "output" ? 153 : kind === "cpu" ? 152 : 137),
           durationMs,
           outputDigestSha256: null,
           outputByteLength: 0,

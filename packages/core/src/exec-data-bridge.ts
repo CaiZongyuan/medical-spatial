@@ -790,12 +790,18 @@ export function buildExecDataStageBridge(params: {
       )
     }
 
+    // B4: Enforce effective ROI bounds whether the card specified roiBoundsIjk OR roiBoundsLPS!
+    const effectiveRoiIjk =
+      card.inputScope.roiBoundsIjk ??
+      (card.inputScope.roiBoundsLPS ? inputs.roiIjk : null)
+
     const publishedArtifacts: ArtifactRef[] = []
     const validationReport: Record<string, unknown> = {
       validated: true,
       pipeline: ALGORITHM_SUBMIT_OP_ID,
       writeIntent: card.inputScope.writeIntent,
       approvedHeadMutated: false,
+      ...(effectiveRoiIjk ? { authorizedRoiIjk: effectiveRoiIjk } : {}),
     }
 
     const declaredAlgorithmBase = {
@@ -813,113 +819,136 @@ export function buildExecDataStageBridge(params: {
       description: card.purpose,
     }
 
-    // 3. Submit derived JSON measurement through Core's unified algorithm.submitResult
+    // B5: Pre-validate ALL outputs BEFORE committing ANY artifact (no orphaned partial publishes!)
+    let measJsonBytes: Uint8Array | null = null
     if (collected.measurement) {
-      const m = collected.measurement
-      const measJsonBytes = new Uint8Array(
-        Buffer.from(JSON.stringify(m.data), "utf8"),
+      measJsonBytes = new Uint8Array(
+        Buffer.from(JSON.stringify(collected.measurement.data), "utf8"),
       )
-      const submitted = await submitViaAlgorithmGateway({
-        fileName: "research-measurement.json",
-        mediaType: "application/json",
-        fileBytes: measJsonBytes,
-        idempotencySuffix: "measurement",
-        submitInput: {
-          resultType: "derived-measurement",
-          name: m.name ?? `Research measurement (${m.measurementKind})`,
-          targetGrid: inputs.sourceGrid,
-          ...(card.inputScope.roiBoundsIjk
-            ? { authorizedRoiIjk: card.inputScope.roiBoundsIjk }
-            : {}),
-          declaredAlgorithm: declaredAlgorithmBase,
-          declaredInputs: {
-            sourceVolume: inputs.sourceVolume,
-            sourceVolumeDigestSha256: inputs.sourceVolumeDigestSha256,
-            ...(inputs.sourceSegmentation
-              ? {
-                  sourceSegmentation: inputs.sourceSegmentation,
-                  ...(inputs.sourceSegmentationContentDigestSha256
-                    ? {
-                        sourceSegmentationContentDigestSha256:
-                          inputs.sourceSegmentationContentDigestSha256,
-                      }
-                    : {}),
-                }
-              : {}),
-            verifiedInputDigestSha256: inputs.verifiedInputDigestSha256,
-          },
-          measurementPayload: {
-            measurementKind: m.measurementKind,
-            ...(m.unit ? { unit: m.unit } : {}),
-            ...(m.segmentId ? { segmentId: m.segmentId } : {}),
-          },
-        },
-      })
-
-      publishedArtifacts.push(submitted.publishedArtifact)
-      validationReport.measurementArtifact = submitted.publishedArtifact
-      validationReport.measurementDataDigestSha256 =
-        submitted.measurementSummary?.dataDigestSha256 ?? null
     }
 
-    // 4. Submit bounded ROI mask candidate through Core's unified algorithm.submitResult
     if (collected.maskCandidate) {
       const mc = collected.maskCandidate
+      const [nx, ny, nz] = inputs.sourceGrid.dimensionsXYZ
+      const [rx, ry, rz] = mc.dimensionsXYZ
+      const [ox, oy, oz] = mc.offsetIjk
+      if (ox + rx > nx || oy + ry > ny || oz + rz > nz) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `Submitted mask ROI [${ox}..${ox + rx}, ${oy}..${oy + ry}, ${oz}..${oz + rz}] exceeds targetGrid dimensions [${nx}, ${ny}, ${nz}].`,
+          {
+            details: {
+              reason: "OUT_OF_GRID_BOUNDS",
+              submittedRoiIjk: [ox, ox + rx, oy, oy + ry, oz, oz + rz],
+              dimensionsXYZ: [nx, ny, nz],
+            },
+          },
+        )
+      }
 
-      // Defense-in-depth ROI & binary value validation BEFORE invoking worker
-      // (so even if worker isn't configured in a pure-core test, OUT_OF_ROI_BOUNDS is still caught!)
-      if (card.inputScope.roiBoundsIjk && mc.format === "raw-u8") {
-        const [rx, ry, rz] = mc.dimensionsXYZ
-        const [ox, oy, oz] = mc.offsetIjk
-        const [ax0, ax1, ay0, ay1, az0, az1] = card.inputScope.roiBoundsIjk
-        if (mc.maskBytes.byteLength === rx * ry * rz) {
-          let outOfRoiVoxels = 0
-          for (let z = 0; z < rz; z += 1) {
-            const gz = oz + z
-            for (let y = 0; y < ry; y += 1) {
-              const gy = oy + y
-              const rowBase = (z * ry + y) * rx
-              for (let x = 0; x < rx; x += 1) {
-                const v = mc.maskBytes[rowBase + x]!
-                if (v !== 0 && v !== 1) {
-                  throw new CoreStoreError(
-                    "INVALID_ARGUMENT",
-                    `Mask candidate contains non-binary value ${v}; binary masks require values strictly in {0, 1}.`,
-                    { details: { reason: "NON_BINARY_MASK_VALUE" } },
-                  )
-                }
-                if (v === 1) {
-                  const gx = ox + x
-                  if (
-                    gx < ax0 ||
-                    gx >= ax1 ||
-                    gy < ay0 ||
-                    gy >= ay1 ||
-                    gz < az0 ||
-                    gz >= az1
-                  ) {
-                    outOfRoiVoxels += 1
-                  }
+      const expectedMaskBytes =
+        mc.format === "raw-u8" ? rx * ry * rz : rz * ry * Math.ceil(rx / 8)
+      if (mc.maskBytes.byteLength !== expectedMaskBytes) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `Mask candidate byte length (${mc.maskBytes.byteLength}) does not match declared dimensionsXYZ [${rx}, ${ry}, ${rz}] (expected ${expectedMaskBytes} bytes).`,
+          { details: { reason: "MASK_BYTE_LENGTH_MISMATCH" } },
+        )
+      }
+
+      // Defense-in-depth ROI & binary value validation BEFORE committing ANY artifact (B4 + B5)
+      if (effectiveRoiIjk && mc.format === "raw-u8") {
+        const [ax0, ax1, ay0, ay1, az0, az1] = effectiveRoiIjk
+        let outOfRoiVoxels = 0
+        for (let z = 0; z < rz; z += 1) {
+          const gz = oz + z
+          for (let y = 0; y < ry; y += 1) {
+            const gy = oy + y
+            const rowBase = (z * ry + y) * rx
+            for (let x = 0; x < rx; x += 1) {
+              const v = mc.maskBytes[rowBase + x]!
+              if (v !== 0 && v !== 1) {
+                throw new CoreStoreError(
+                  "INVALID_ARGUMENT",
+                  `Mask candidate contains non-binary value ${v}; binary masks require values strictly in {0, 1}.`,
+                  { details: { reason: "NON_BINARY_MASK_VALUE" } },
+                )
+              }
+              if (v === 1) {
+                const gx = ox + x
+                if (
+                  gx < ax0 ||
+                  gx >= ax1 ||
+                  gy < ay0 ||
+                  gy >= ay1 ||
+                  gz < az0 ||
+                  gz >= az1
+                ) {
+                  outOfRoiVoxels += 1
                 }
               }
             }
           }
-          if (outOfRoiVoxels > 0) {
-            throw new CoreStoreError(
-              "PERMISSION_DENIED",
-              `Research script mask candidate sets ${outOfRoiVoxels} foreground voxel(s) outside authorized ROI [${card.inputScope.roiBoundsIjk.join(", ")}]; entire submission rejected.`,
-              {
-                details: {
-                  reason: "OUT_OF_ROI_BOUNDS",
-                  outOfRoiChangedVoxelCount: outOfRoiVoxels,
-                  authorizedRoiIjk: card.inputScope.roiBoundsIjk,
-                },
+        }
+        if (outOfRoiVoxels > 0) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Research script mask candidate sets ${outOfRoiVoxels} foreground voxel(s) outside authorized ROI [${effectiveRoiIjk.join(", ")}]; entire submission rejected.`,
+            {
+              details: {
+                reason: "OUT_OF_ROI_BOUNDS",
+                outOfRoiChangedVoxelCount: outOfRoiVoxels,
+                authorizedRoiIjk: effectiveRoiIjk,
               },
-            )
+            },
+          )
+        }
+      } else if (effectiveRoiIjk && mc.format === "bitpacked") {
+        const [ax0, ax1, ay0, ay1, az0, az1] = effectiveRoiIjk
+        const rowStride = Math.ceil(rx / 8)
+        let outOfRoiVoxels = 0
+        for (let z = 0; z < rz; z += 1) {
+          const gz = oz + z
+          for (let y = 0; y < ry; y += 1) {
+            const gy = oy + y
+            const rowBase = (z * ry + y) * rowStride
+            for (let x = 0; x < rx; x += 1) {
+              const bit = (mc.maskBytes[rowBase + (x >> 3)]! >> (x & 7)) & 1
+              if (bit === 1) {
+                const gx = ox + x
+                if (
+                  gx < ax0 ||
+                  gx >= ax1 ||
+                  gy < ay0 ||
+                  gy >= ay1 ||
+                  gz < az0 ||
+                  gz >= az1
+                ) {
+                  outOfRoiVoxels += 1
+                }
+              }
+            }
           }
         }
+        if (outOfRoiVoxels > 0) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Research script bitpacked mask candidate sets ${outOfRoiVoxels} foreground voxel(s) outside authorized ROI [${effectiveRoiIjk.join(", ")}]; entire submission rejected.`,
+            {
+              details: {
+                reason: "OUT_OF_ROI_BOUNDS",
+                outOfRoiChangedVoxelCount: outOfRoiVoxels,
+                authorizedRoiIjk: effectiveRoiIjk,
+              },
+            },
+          )
+        }
       }
+    }
 
+    // B5: Submit fallible maskCandidate FIRST (worker ROI/draft/CAS validation) BEFORE committing measurement!
+    if (collected.maskCandidate) {
+      const mc = collected.maskCandidate
       const resultType = mc.draftId ? "local-mask-draft" : "derived-segmentation"
       const segInput = inputs.segments.find(
         (s) => s.segmentId === mc.targetSegmentId,
@@ -935,9 +964,7 @@ export function buildExecDataStageBridge(params: {
           resultType,
           name: mc.name ?? `Research candidate (${mc.targetSegmentId})`,
           targetGrid: inputs.sourceGrid,
-          ...(card.inputScope.roiBoundsIjk
-            ? { authorizedRoiIjk: card.inputScope.roiBoundsIjk }
-            : {}),
+          ...(effectiveRoiIjk ? { authorizedRoiIjk: effectiveRoiIjk } : {}),
           declaredAlgorithm: declaredAlgorithmBase,
           declaredInputs: {
             sourceVolume: inputs.sourceVolume,
@@ -983,6 +1010,50 @@ export function buildExecDataStageBridge(params: {
       validationReport.maskArtifact = submitted.publishedArtifact
       validationReport.maskResultType = submitted.resultType
       validationReport.maskDelta = submitted.maskDelta
+    }
+
+    // Submit derived JSON measurement only after maskCandidate (if any) has passed full Core + Worker validation
+    if (collected.measurement && measJsonBytes) {
+      const m = collected.measurement
+      const submitted = await submitViaAlgorithmGateway({
+        fileName: "research-measurement.json",
+        mediaType: "application/json",
+        fileBytes: measJsonBytes,
+        idempotencySuffix: "measurement",
+        submitInput: {
+          resultType: "derived-measurement",
+          name: m.name ?? `Research measurement (${m.measurementKind})`,
+          targetGrid: inputs.sourceGrid,
+          ...(effectiveRoiIjk ? { authorizedRoiIjk: effectiveRoiIjk } : {}),
+          declaredAlgorithm: declaredAlgorithmBase,
+          declaredInputs: {
+            sourceVolume: inputs.sourceVolume,
+            sourceVolumeDigestSha256: inputs.sourceVolumeDigestSha256,
+            ...(inputs.sourceSegmentation
+              ? {
+                  sourceSegmentation: inputs.sourceSegmentation,
+                  ...(inputs.sourceSegmentationContentDigestSha256
+                    ? {
+                        sourceSegmentationContentDigestSha256:
+                          inputs.sourceSegmentationContentDigestSha256,
+                      }
+                    : {}),
+                }
+              : {}),
+            verifiedInputDigestSha256: inputs.verifiedInputDigestSha256,
+          },
+          measurementPayload: {
+            measurementKind: m.measurementKind,
+            ...(m.unit ? { unit: m.unit } : {}),
+            ...(m.segmentId ? { segmentId: m.segmentId } : {}),
+          },
+        },
+      })
+
+      publishedArtifacts.push(submitted.publishedArtifact)
+      validationReport.measurementArtifact = submitted.publishedArtifact
+      validationReport.measurementDataDigestSha256 =
+        submitted.measurementSummary?.dataDigestSha256 ?? null
     }
 
     validationReport.artifactsPublished = publishedArtifacts.length
