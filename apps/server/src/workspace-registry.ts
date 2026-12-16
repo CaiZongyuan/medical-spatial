@@ -330,9 +330,25 @@ export class WorkspaceRegistry {
     )
 
     const mounted = this.getMountedWorkspace(workspaceId)
+    const exportScope = mounted.store.getExportAssetScope(assetId)
+    if (exportScope && !hasPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_EXPORT)) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" lacks required permission "${SERVICE_PERMISSIONS.ARTIFACT_EXPORT}" to download export asset "${assetId}".`,
+        {
+          details: {
+            workspaceId,
+            assetId,
+            requiredPermission: SERVICE_PERMISSIONS.ARTIFACT_EXPORT,
+          },
+        },
+      )
+    }
+
     const ownerProjectIds = mounted.store.getAssetProjectIds(assetId)
 
-    // 2. Verify project-level ownership & scope BEFORE touching cache
+    // 2. Verify project-level ownership & scope BEFORE touching cache or segment metadata
     if (requestedProjectId) {
       if (!isProjectAllowed(principal, workspaceId, requestedProjectId)) {
         throw new AuthError(
@@ -377,6 +393,35 @@ export class WorkspaceRegistry {
           `Asset "${assetId}" is not accessible in workspace "${workspaceId}".`,
           { details: { workspaceId, assetId } },
         )
+      }
+    }
+
+    // 3. After project ownership is verified, enforce segment-level restrictions for export assets
+    if (exportScope) {
+      const allowedRaw = (principal as { allowedSegments?: unknown }).allowedSegments
+      if (Array.isArray(allowedRaw)) {
+        const allowed = new Set(
+          allowedRaw.filter(
+            (s): s is string => typeof s === "string" && s.trim().length > 0,
+          ),
+        )
+        for (const segId of exportScope.segmentIds) {
+          if (!allowed.has(segId)) {
+            throw new AuthError(
+              403,
+              "PERMISSION_DENIED",
+              `Principal "${principal.actorId}" is not authorized to download export asset "${assetId}" covering segment "${segId}".`,
+              {
+                details: {
+                  workspaceId,
+                  assetId,
+                  reason: "SEGMENT_NOT_AUTHORIZED",
+                  segmentId: segId,
+                },
+              },
+            )
+          }
+        }
       }
     }
 
