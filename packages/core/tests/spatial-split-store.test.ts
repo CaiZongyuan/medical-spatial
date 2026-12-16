@@ -1018,4 +1018,236 @@ describe("MS-51 Core Store Governance, D03 Auth-Before-Idempotency, Budgets & At
     const verify = store.verifyWorkspace()
     expect(verify.ok).toBe(true)
   })
+
+  it("enforces D03 auth-before-idempotency for principal.allowedSegments when positiveSegmentId/negativeSegmentId are omitted (replay, conflict, and fresh keys in derived & draft modes)", async () => {
+    const { store, registry, adapter } = setupHarness()
+    const { segRef } = seedSegmentationRevision(store, {
+      artifactId: "seg-b1-omitted",
+      projectId: "proj-a",
+    })
+    const draft = store.createDraft({
+      projectId: "proj-a",
+      base: segRef,
+      actorId: "scoped-agent-b1",
+      idempotencyKey: "draft-b1-omitted",
+      inputHash: sha256Hex("draft-b1-omitted"),
+    })
+
+    const countJobsInDb = (): number => {
+      const db = new DatabaseSync(store.paths.dbPath)
+      try {
+        const row = db
+          .prepare("SELECT COUNT(*) AS cnt FROM jobs")
+          .get() as { cnt: number }
+        return row.cnt
+      } finally {
+        db.close()
+      }
+    }
+
+    // 1. Authorized scoped principal commits a derived split with OMITTED output IDs
+    // Deterministic auto IDs for "Liver" in derived-segmentation mode:
+    //   positive = "seg-1-liver-positive", negative = "seg-2-liver-negative"
+    const fullScopedPrincipal = {
+      ...WRITER_PRINCIPAL,
+      actorId: "scoped-agent-b1",
+      allowedSegments: [
+        "seg-1-liver",
+        "seg-1-liver-positive",
+        "seg-2-liver-negative",
+      ],
+    } as AuthPrincipal
+
+    const committedExec = await registry.execute({
+      operationId: "spatial.splitByPlane",
+      principal: fullScopedPrincipal,
+      workspaceId: "ws-ms51-store",
+      projectId: "proj-a",
+      idempotencyKey: "b1-committed-derived-key",
+      input: {
+        segmentation: segRef,
+        segmentId: "seg-1-liver",
+        planeOriginLPS: [0, 12, 4],
+        planeNormalLPS: [1, 0, 0],
+      },
+    })
+    expect(committedExec.kind).toBe("job")
+    await registry.waitForAllJobs()
+    const jobsAfterCommit = countJobsInDb()
+    const callsAfterCommit = adapter.calls.length
+    expect(jobsAfterCommit).toBe(1)
+    expect(callsAfterCommit).toBe(1)
+
+    // 2. Narrow principal's allowedSegments (omit "seg-2-liver-negative")
+    const narrowedPrincipal = {
+      ...WRITER_PRINCIPAL,
+      actorId: "scoped-agent-b1",
+      allowedSegments: ["seg-1-liver", "seg-1-liver-positive"],
+    } as AuthPrincipal
+
+    // 2a. Committed-key REPLAY attempt with omitted output IDs -> 403 PERMISSION_DENIED (NOT 202 replayed!)
+    await expect(
+      registry.execute({
+        operationId: "spatial.splitByPlane",
+        principal: narrowedPrincipal,
+        workspaceId: "ws-ms51-store",
+        projectId: "proj-a",
+        idempotencyKey: "b1-committed-derived-key",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-1-liver",
+          planeOriginLPS: [0, 12, 4],
+          planeNormalLPS: [1, 0, 0],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({
+        reason: "SEGMENT_NOT_AUTHORIZED",
+        segmentId: "seg-2-liver-negative",
+      }),
+    })
+
+    // 2b. Committed-key CONFLICT attempt (different plane, same key, omitted output IDs) -> 403 PERMISSION_DENIED (NOT 409 IDEMPOTENCY_CONFLICT!)
+    await expect(
+      registry.execute({
+        operationId: "spatial.splitByPlane",
+        principal: narrowedPrincipal,
+        workspaceId: "ws-ms51-store",
+        projectId: "proj-a",
+        idempotencyKey: "b1-committed-derived-key",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-1-liver",
+          planeOriginLPS: [2, 12, 4],
+          planeNormalLPS: [0, 1, 0],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({
+        reason: "SEGMENT_NOT_AUTHORIZED",
+        segmentId: "seg-2-liver-negative",
+      }),
+    })
+
+    // 2c. Fresh-key request in derived-segmentation mode with omitted output IDs -> 403 PERMISSION_DENIED (0 jobs enqueued!)
+    await expect(
+      registry.execute({
+        operationId: "spatial.splitByPlane",
+        principal: narrowedPrincipal,
+        workspaceId: "ws-ms51-store",
+        projectId: "proj-a",
+        idempotencyKey: "b1-fresh-derived-key",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-1-liver",
+          planeOriginLPS: [0, 12, 4],
+          planeNormalLPS: [1, 0, 0],
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({
+        reason: "SEGMENT_NOT_AUTHORIZED",
+        segmentId: "seg-2-liver-negative",
+      }),
+    })
+
+    // 2d. Fresh-key request in draft-segment mode with omitted output IDs -> 403 PERMISSION_DENIED (0 jobs enqueued!)
+    // Existing draft has segmentNumbers 1 & 2 -> auto IDs are "seg-3-liver-positive" & "seg-4-liver-negative"
+    await expect(
+      registry.execute({
+        operationId: "spatial.splitByPlane",
+        principal: {
+          ...WRITER_PRINCIPAL,
+          actorId: "scoped-agent-b1",
+          allowedSegments: ["seg-1-liver", "seg-3-liver-positive"], // omits seg-4-liver-negative!
+        } as AuthPrincipal,
+        workspaceId: "ws-ms51-store",
+        projectId: "proj-a",
+        idempotencyKey: "b1-fresh-draft-key",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-1-liver",
+          planeOriginLPS: [0, 12, 4],
+          planeNormalLPS: [1, 0, 0],
+          outputMode: "draft-segment",
+          draftId: draft.draft.draftId,
+          expectedHead: draft.draft.head,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({
+        reason: "SEGMENT_NOT_AUTHORIZED",
+        segmentId: "seg-4-liver-negative",
+      }),
+    })
+
+    // 2e. Draft-segment mode with stale/nonexistent expectedHead still checks draft.head auto IDs BEFORE idempotency!
+    await expect(
+      registry.execute({
+        operationId: "spatial.splitByPlane",
+        principal: {
+          ...WRITER_PRINCIPAL,
+          actorId: "scoped-agent-b1",
+          allowedSegments: ["seg-1-liver", "seg-3-liver-positive"],
+        } as AuthPrincipal,
+        workspaceId: "ws-ms51-store",
+        projectId: "proj-a",
+        idempotencyKey: "b1-stale-draft-key",
+        input: {
+          segmentation: segRef,
+          segmentId: "seg-1-liver",
+          planeOriginLPS: [0, 12, 4],
+          planeNormalLPS: [1, 0, 0],
+          outputMode: "draft-segment",
+          draftId: draft.draft.draftId,
+          expectedHead: { id: segRef.id, revision: 99 },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({
+        reason: "SEGMENT_NOT_AUTHORIZED",
+        segmentId: "seg-4-liver-negative",
+      }),
+    })
+
+    // Zero additional jobs were enqueued and zero worker calls were made by any of the 5 rejected attempts!
+    expect(countJobsInDb()).toBe(jobsAfterCommit)
+    expect(adapter.calls.length).toBe(callsAfterCommit)
+
+    // 3. Positive control: granting both auto draft IDs succeeds cleanly!
+    const draftOk = await registry.execute({
+      operationId: "spatial.splitByPlane",
+      principal: {
+        ...WRITER_PRINCIPAL,
+        actorId: "scoped-agent-b1",
+        allowedSegments: [
+          "seg-1-liver",
+          "seg-3-liver-positive",
+          "seg-4-liver-negative",
+        ],
+      } as AuthPrincipal,
+      workspaceId: "ws-ms51-store",
+      projectId: "proj-a",
+      idempotencyKey: "b1-draft-allowed-ok",
+      input: {
+        segmentation: segRef,
+        segmentId: "seg-1-liver",
+        planeOriginLPS: [0, 12, 4],
+        planeNormalLPS: [1, 0, 0],
+        outputMode: "draft-segment",
+        draftId: draft.draft.draftId,
+        expectedHead: draft.draft.head,
+      },
+    })
+    expect(draftOk.kind).toBe("job")
+    await registry.waitForAllJobs()
+    if (draftOk.kind === "job") {
+      expect(store.getJob(draftOk.job.jobId)?.status).toBe("succeeded")
+    }
+  })
 })

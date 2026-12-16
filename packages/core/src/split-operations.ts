@@ -488,6 +488,130 @@ function makeUniqueSegmentId(baseId: string, usedIds: Set<string>): string {
   return unique
 }
 
+interface SplitOutputSegmentResolution {
+  readonly positiveSegmentId: string
+  readonly positiveSegmentNumber: number
+  readonly negativeSegmentId: string
+  readonly negativeSegmentNumber: number
+}
+
+function resolveSplitOutputSegments(params: {
+  readonly outputMode: "derived-segmentation" | "draft-segment"
+  readonly sourceLabel: string
+  readonly explicitPositiveSegmentId?: string
+  readonly explicitNegativeSegmentId?: string
+  readonly existingDraftSegments?: readonly Pick<
+    SegmentationSegmentRecord,
+    "segmentId" | "segmentNumber"
+  >[]
+}): SplitOutputSegmentResolution {
+  const posExplicit = params.explicitPositiveSegmentId?.trim() || undefined
+  const negExplicit = params.explicitNegativeSegmentId?.trim() || undefined
+
+  if (params.outputMode === "draft-segment") {
+    const existingSegs = params.existingDraftSegments ?? []
+    const usedIds = new Set(existingSegs.map((s) => s.segmentId))
+    let nextNum =
+      existingSegs.reduce((acc, s) => Math.max(acc, s.segmentNumber), 0) + 1
+
+    const posMatch = posExplicit
+      ? existingSegs.find((s) => s.segmentId === posExplicit)
+      : undefined
+    let positiveSegmentId: string
+    let positiveSegmentNumber: number
+    if (posMatch) {
+      positiveSegmentId = posMatch.segmentId
+      positiveSegmentNumber = posMatch.segmentNumber
+    } else {
+      positiveSegmentNumber = nextNum
+      nextNum += 1
+      positiveSegmentId = posExplicit
+        ? posExplicit
+        : makeUniqueSegmentId(
+            `seg-${positiveSegmentNumber}-${makeSlug(params.sourceLabel)}-positive`,
+            usedIds,
+          )
+      usedIds.add(positiveSegmentId)
+    }
+
+    const negMatch = negExplicit
+      ? existingSegs.find((s) => s.segmentId === negExplicit)
+      : undefined
+    let negativeSegmentId: string
+    let negativeSegmentNumber: number
+    if (negMatch) {
+      negativeSegmentId = negMatch.segmentId
+      negativeSegmentNumber = negMatch.segmentNumber
+    } else {
+      negativeSegmentNumber = nextNum
+      nextNum += 1
+      negativeSegmentId = negExplicit
+        ? negExplicit
+        : makeUniqueSegmentId(
+            `seg-${negativeSegmentNumber}-${makeSlug(params.sourceLabel)}-negative`,
+            usedIds,
+          )
+      usedIds.add(negativeSegmentId)
+    }
+
+    return {
+      positiveSegmentId,
+      positiveSegmentNumber,
+      negativeSegmentId,
+      negativeSegmentNumber,
+    }
+  }
+
+  const usedIds = new Set<string>()
+  const positiveSegmentNumber = 1
+  const negativeSegmentNumber = 2
+  const positiveSegmentId = posExplicit
+    ? posExplicit
+    : `seg-1-${makeSlug(params.sourceLabel)}-positive`
+  usedIds.add(positiveSegmentId)
+  const negativeSegmentId = negExplicit
+    ? negExplicit
+    : makeUniqueSegmentId(
+        `seg-2-${makeSlug(params.sourceLabel)}-negative`,
+        usedIds,
+      )
+
+  return {
+    positiveSegmentId,
+    positiveSegmentNumber,
+    negativeSegmentId,
+    negativeSegmentNumber,
+  }
+}
+
+function tryParseArtifactRef(rawRef: unknown): ArtifactRef | null {
+  if (rawRef === null || typeof rawRef !== "object") return null
+  const refObj = rawRef as { id?: unknown; revision?: unknown }
+  if (
+    typeof refObj.id !== "string" ||
+    refObj.id.trim().length === 0 ||
+    typeof refObj.revision !== "number" ||
+    !Number.isInteger(refObj.revision) ||
+    refObj.revision < 1
+  ) {
+    return null
+  }
+  return { id: refObj.id.trim(), revision: refObj.revision }
+}
+
+function tryLoadProjectSegmentationForAuth(
+  store: WorkspaceStore,
+  projectId: string,
+  ref: ArtifactRef | null,
+): NormalizedSegmentationPayload | null {
+  if (!ref) return null
+  try {
+    return loadPinnedSegmentationForProject(store, projectId, ref).segPayload
+  } catch {
+    return null
+  }
+}
+
 function dedupArtifactRefs(refs: readonly ArtifactRef[]): ArtifactRef[] {
   const seen = new Set<string>()
   const out: ArtifactRef[] = []
@@ -695,6 +819,7 @@ export function registerBuiltinSplitOperations(
       const body = rawInput as {
         segmentation?: unknown
         segmentId?: unknown
+        outputMode?: unknown
         positiveSegmentId?: unknown
         negativeSegmentId?: unknown
         segmentationArtifactId?: unknown
@@ -733,15 +858,115 @@ export function registerBuiltinSplitOperations(
         rawDraftId: body.draftId,
       })
 
+      const explicitSourceSegId =
+        typeof body.segmentId === "string" && body.segmentId.trim().length > 0
+          ? body.segmentId.trim()
+          : undefined
+      const explicitPosSegId =
+        typeof body.positiveSegmentId === "string" &&
+        body.positiveSegmentId.trim().length > 0
+          ? body.positiveSegmentId.trim()
+          : undefined
+      const explicitNegSegId =
+        typeof body.negativeSegmentId === "string" &&
+        body.negativeSegmentId.trim().length > 0
+          ? body.negativeSegmentId.trim()
+          : undefined
+
       assertPrincipalSegmentsAllowed(principal, [
-        typeof body.segmentId === "string" ? body.segmentId : undefined,
-        typeof body.positiveSegmentId === "string"
-          ? body.positiveSegmentId
-          : undefined,
-        typeof body.negativeSegmentId === "string"
-          ? body.negativeSegmentId
-          : undefined,
+        explicitSourceSegId,
+        explicitPosSegId,
+        explicitNegSegId,
       ])
+
+      // When principal.allowedSegments is restricted and output segment IDs are omitted,
+      // deterministically resolve the exact default output segment IDs BEFORE Step 2 idempotency!
+      const allowedSegmentsRaw = (principal as { allowedSegments?: unknown })
+        .allowedSegments
+      if (
+        Array.isArray(allowedSegmentsRaw) &&
+        (!explicitPosSegId || !explicitNegSegId) &&
+        explicitSourceSegId
+      ) {
+        const srcPayload = tryLoadProjectSegmentationForAuth(
+          store,
+          projectId,
+          tryParseArtifactRef(body.segmentation),
+        )
+        const sourceSeg = srcPayload?.segments.find(
+          (s) => s.segmentId === explicitSourceSegId,
+        )
+        if (sourceSeg) {
+          const outputMode =
+            body.outputMode === "draft-segment"
+              ? "draft-segment"
+              : "derived-segmentation"
+
+          if (outputMode === "draft-segment") {
+            const expectedRef = tryParseArtifactRef(body.expectedHead)
+            const expectedPayload = tryLoadProjectSegmentationForAuth(
+              store,
+              projectId,
+              expectedRef,
+            )
+            if (expectedPayload) {
+              const resolved = resolveSplitOutputSegments({
+                outputMode: "draft-segment",
+                sourceLabel: sourceSeg.label,
+                explicitPositiveSegmentId: explicitPosSegId,
+                explicitNegativeSegmentId: explicitNegSegId,
+                existingDraftSegments: expectedPayload.segments,
+              })
+              assertPrincipalSegmentsAllowed(principal, [
+                resolved.positiveSegmentId,
+                resolved.negativeSegmentId,
+              ])
+            }
+
+            const parsedDraftId = SafeIdSchema.safeParse(body.draftId)
+            const draft = parsedDraftId.success
+              ? store.getDraft(parsedDraftId.data)
+              : null
+            if (draft && draft.projectId === projectId) {
+              const differsFromExpected =
+                !expectedRef ||
+                draft.head.id !== expectedRef.id ||
+                draft.head.revision !== expectedRef.revision
+              if (!expectedPayload || differsFromExpected) {
+                const headPayload = tryLoadProjectSegmentationForAuth(
+                  store,
+                  projectId,
+                  draft.head,
+                )
+                if (headPayload) {
+                  const resolved = resolveSplitOutputSegments({
+                    outputMode: "draft-segment",
+                    sourceLabel: sourceSeg.label,
+                    explicitPositiveSegmentId: explicitPosSegId,
+                    explicitNegativeSegmentId: explicitNegSegId,
+                    existingDraftSegments: headPayload.segments,
+                  })
+                  assertPrincipalSegmentsAllowed(principal, [
+                    resolved.positiveSegmentId,
+                    resolved.negativeSegmentId,
+                  ])
+                }
+              }
+            }
+          } else {
+            const resolved = resolveSplitOutputSegments({
+              outputMode: "derived-segmentation",
+              sourceLabel: sourceSeg.label,
+              explicitPositiveSegmentId: explicitPosSegId,
+              explicitNegativeSegmentId: explicitNegSegId,
+            })
+            assertPrincipalSegmentsAllowed(principal, [
+              resolved.positiveSegmentId,
+              resolved.negativeSegmentId,
+            ])
+          }
+        }
+      }
     },
     validateBeforeEnqueue: (input, ctx) => {
       // Validate plane geometry before inspecting storage so zero/non-unit normals fail fast
@@ -832,11 +1057,6 @@ export function registerBuiltinSplitOperations(
       let existingDraftWorkerSegs:
         | WorkerBooleanExistingSegmentInput[]
         | undefined
-      let positiveSegmentId: string
-      let positiveSegmentNumber: number
-      let negativeSegmentId: string
-      let negativeSegmentNumber: number
-
       if (input.outputMode === "draft-segment") {
         draftInfo = validateOpenDraftForWrite({
           store: ctx.store,
@@ -846,68 +1066,27 @@ export function registerBuiltinSplitOperations(
           requiredGrid: srcPayload.regularGrid,
           contextLabel: `${SPLIT_BY_PLANE_OP_ID} target draft`,
         })
-        const existingSegs = draftInfo.draftPayload.segments
-        const usedIds = new Set(existingSegs.map((s) => s.segmentId))
-        let nextNum =
-          existingSegs.reduce((acc, s) => Math.max(acc, s.segmentNumber), 0) + 1
-
-        const posMatch = input.positiveSegmentId
-          ? existingSegs.find((s) => s.segmentId === input.positiveSegmentId)
-          : undefined
-        if (posMatch) {
-          positiveSegmentId = posMatch.segmentId
-          positiveSegmentNumber = posMatch.segmentNumber
-        } else {
-          positiveSegmentNumber = nextNum
-          nextNum += 1
-          positiveSegmentId = input.positiveSegmentId?.trim()
-            ? input.positiveSegmentId.trim()
-            : makeUniqueSegmentId(
-                `seg-${positiveSegmentNumber}-${makeSlug(sourceSeg.label)}-positive`,
-                usedIds,
-              )
-          usedIds.add(positiveSegmentId)
-        }
-
-        const negMatch = input.negativeSegmentId
-          ? existingSegs.find((s) => s.segmentId === input.negativeSegmentId)
-          : undefined
-        if (negMatch) {
-          negativeSegmentId = negMatch.segmentId
-          negativeSegmentNumber = negMatch.segmentNumber
-        } else {
-          negativeSegmentNumber = nextNum
-          nextNum += 1
-          negativeSegmentId = input.negativeSegmentId?.trim()
-            ? input.negativeSegmentId.trim()
-            : makeUniqueSegmentId(
-                `seg-${negativeSegmentNumber}-${makeSlug(sourceSeg.label)}-negative`,
-                usedIds,
-              )
-          usedIds.add(negativeSegmentId)
-        }
-
         existingDraftWorkerSegs = resolveExistingDraftWorkerSegments(
           ctx.store,
           input.expectedHead!,
           draftInfo.draftPayload,
           pinnedAssetIds,
         )
-      } else {
-        const usedIds = new Set<string>()
-        positiveSegmentNumber = 1
-        negativeSegmentNumber = 2
-        positiveSegmentId = input.positiveSegmentId?.trim()
-          ? input.positiveSegmentId.trim()
-          : `seg-1-${makeSlug(sourceSeg.label)}-positive`
-        usedIds.add(positiveSegmentId)
-        negativeSegmentId = input.negativeSegmentId?.trim()
-          ? input.negativeSegmentId.trim()
-          : makeUniqueSegmentId(
-              `seg-2-${makeSlug(sourceSeg.label)}-negative`,
-              usedIds,
-            )
       }
+
+      const resolvedOutputs = resolveSplitOutputSegments({
+        outputMode: input.outputMode,
+        sourceLabel: sourceSeg.label,
+        explicitPositiveSegmentId: input.positiveSegmentId,
+        explicitNegativeSegmentId: input.negativeSegmentId,
+        existingDraftSegments: draftInfo?.draftPayload.segments,
+      })
+      const {
+        positiveSegmentId,
+        positiveSegmentNumber,
+        negativeSegmentId,
+        negativeSegmentNumber,
+      } = resolvedOutputs
 
       if (positiveSegmentId === negativeSegmentId) {
         throw new CoreStoreError(
