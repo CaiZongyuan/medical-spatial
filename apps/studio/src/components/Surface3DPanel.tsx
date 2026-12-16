@@ -213,6 +213,11 @@ export function Surface3DPanel({
       data-mesh-source-ref={
         displayedMesh ? formatArtifactRef(displayedMesh.sourceSegmentation) : ""
       }
+      data-mesh-role={displayedMesh ? displayedMesh.meshRole : ""}
+      data-mesh-triangles={displayedMesh ? String(displayedMesh.triangleCount) : ""}
+      data-mesh-source-mask-volume-mm3={
+        displayedMesh ? String(displayedMesh.sourceMaskVolumeMm3) : ""
+      }
       data-mesh-historical={meshIsHistorical ? "true" : "false"}
       data-camera-azimuth={cameraOrbit.azimuthRad.toFixed(3)}
       data-camera-elevation={cameraOrbit.elevationRad.toFixed(3)}
