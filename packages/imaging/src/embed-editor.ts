@@ -302,6 +302,13 @@ export interface OpenEmbedStudyOptions {
   readonly adapter?: EmbedEditorAdapter
 }
 
+interface PixelBbox {
+  minU: number
+  minV: number
+  maxU: number
+  maxV: number
+}
+
 interface ActiveStrokeCapture {
   readonly draftId: string
   readonly pinnedDraftHead: ArtifactRef
@@ -315,6 +322,8 @@ interface ActiveStrokeCapture {
   readonly pointsPixel: Vec2[]
   readonly pointsLPS: Vec3[]
   readonly previewMask: Uint8Array
+  previewPixelCount: number
+  bbox: PixelBbox | null
   readonly width: number
   readonly height: number
   readonly startedAtMs: number
@@ -330,6 +339,8 @@ interface UnconfirmedPreviewItem {
   readonly width: number
   readonly height: number
   readonly mask: Uint8Array
+  readonly pixelCount: number
+  readonly bbox: PixelBbox | null
   readonly pointsPixel: readonly Vec2[]
 }
 
@@ -442,7 +453,7 @@ function rasterizeSegmentPreviewMm(
   p0: Vec2,
   p1: Vec2,
   radiusMm: number,
-): void {
+): { readonly addedCount: number; readonly bbox: PixelBbox | null } {
   const spacingU = Math.max(1e-6, vec3Norm(obs.stepULPS))
   const spacingV = Math.max(1e-6, vec3Norm(obs.stepVLPS))
   const padU = Math.ceil(radiusMm / spacingU) + 1
@@ -460,6 +471,12 @@ function rasterizeSegmentPreviewMm(
   const abz = b[2] - a[2]
   const abLenSq = abx * abx + aby * aby + abz * abz
   const rSq = radiusMm * radiusMm
+
+  let addedCount = 0
+  let hitMinU = width
+  let hitMinV = height
+  let hitMaxU = -1
+  let hitMaxV = -1
 
   for (let v = minV; v <= maxV; v += 1) {
     const rowOff = v * width
@@ -480,17 +497,33 @@ function rasterizeSegmentPreviewMm(
       const dz = wz - (a[2] + t * abz)
       if (dx * dx + dy * dy + dz * dz <= rSq) {
         mask[rowOff + u] = 1
+        addedCount += 1
+        if (u < hitMinU) hitMinU = u
+        if (u > hitMaxU) hitMaxU = u
+        if (v < hitMinV) hitMinV = v
+        if (v > hitMaxV) hitMaxV = v
       }
     }
   }
+
+  return {
+    addedCount,
+    bbox:
+      addedCount > 0
+        ? { minU: hitMinU, minV: hitMinV, maxU: hitMaxU, maxV: hitMaxV }
+        : null,
+  }
 }
 
-function countNonZero(arr: Uint8Array): number {
-  let count = 0
-  for (let i = 0; i < arr.length; i += 1) {
-    if (arr[i] > 0) count += 1
+function mergeBbox(a: PixelBbox | null, b: PixelBbox | null): PixelBbox | null {
+  if (!a) return b ? { ...b } : null
+  if (!b) return { ...a }
+  return {
+    minU: Math.min(a.minU, b.minU),
+    minV: Math.min(a.minV, b.minV),
+    maxU: Math.max(a.maxU, b.maxU),
+    maxV: Math.max(a.maxV, b.maxV),
   }
-  return count
 }
 
 function blendRgba(
@@ -579,6 +612,17 @@ export class EmbedAnnotationEditor {
   private activeStroke: ActiveStrokeCapture | null = null
   private httpCommitCallsDuringDrag = 0
   private lastUndoRedoError: CommitErrorInfo | null = null
+  private overlayImgData: ImageData | null = null
+  private overlayRgba32: Uint32Array | null = null
+  private lastOverlayDirtyRect: PixelBbox | null = null
+  private pendingOverlayRafId: number | null = null
+  private baseCanvasImgData: ImageData | null = null
+  private baseWindowedRgba: Uint8ClampedArray | null = null
+  private baseWindowedKey: {
+    readonly slice: ViewerAxialSliceData
+    readonly windowWidth: number
+    readonly windowLevel: number
+  } | null = null
 
   private readonly onHostAbort = () => {
     this.hostAbortAttached = false
@@ -719,6 +763,7 @@ export class EmbedAnnotationEditor {
     this.activeStroke = null
     this.activePointerId = null
     this.lastUndoRedoError = null
+    this.clearCachedRenderBuffers()
 
     this.volumeRef = { ...options.volume }
     this.segmentationRef = { ...options.segmentation }
@@ -983,7 +1028,7 @@ export class EmbedAnnotationEditor {
     const ptPx: Vec2 = [roundCoord(u), roundCoord(v)]
     const ptLps = pixelToLpsWithObservation(pinnedObs, ptPx[0], ptPx[1])
 
-    rasterizeSegmentPreviewMm(
+    const initialHit = rasterizeSegmentPreviewMm(
       previewMask,
       width,
       height,
@@ -1006,6 +1051,8 @@ export class EmbedAnnotationEditor {
       pointsPixel: [ptPx],
       pointsLPS: [ptLps],
       previewMask,
+      previewPixelCount: initialHit.addedCount,
+      bbox: initialHit.bbox,
       width,
       height,
       startedAtMs: nowMs(),
@@ -1013,7 +1060,7 @@ export class EmbedAnnotationEditor {
     }
 
     this.renderOverlayOnly()
-    const previewPixels = countNonZero(previewMask)
+    const previewPixels = this.activeStroke.previewPixelCount
     this.emitEvent({
       type: "pointerdown",
       timestampMs: nowMs(),
@@ -1040,7 +1087,10 @@ export class EmbedAnnotationEditor {
    * Extends the active stroke (pointermove).
    * Updates ONLY local preview overlay — strictly ZERO HTTP calls!
    */
-  moveStroke(pixelXY: readonly [number, number]): boolean {
+  moveStroke(
+    pixelXY: readonly [number, number],
+    options?: { readonly coalesceRender?: boolean },
+  ): boolean {
     if (this.disposed || !this.activeStroke) return false
     const stroke = this.activeStroke
     if (stroke.pointsPixel.length >= MAX_STROKE_POINTS) return false
@@ -1057,7 +1107,7 @@ export class EmbedAnnotationEditor {
     stroke.pointsPixel.push(ptPx)
     stroke.pointsLPS.push(ptLps)
 
-    rasterizeSegmentPreviewMm(
+    const hit = rasterizeSegmentPreviewMm(
       stroke.previewMask,
       stroke.width,
       stroke.height,
@@ -1066,15 +1116,23 @@ export class EmbedAnnotationEditor {
       ptPx,
       stroke.radiusMm,
     )
+    if (hit.addedCount > 0) {
+      stroke.previewPixelCount += hit.addedCount
+      stroke.bbox = mergeBbox(stroke.bbox, hit.bbox)
+    }
 
-    this.renderOverlayOnly()
+    if (options?.coalesceRender) {
+      this.scheduleOverlayRender()
+    } else {
+      this.renderOverlayOnly()
+    }
     this.emitEvent({
       type: "previewUpdated",
       timestampMs: nowMs(),
       studySessionId: stroke.studySessionId,
       draftId: stroke.draftId,
       pointCount: stroke.pointsPixel.length,
-      previewPixelCount: countNonZero(stroke.previewMask),
+      previewPixelCount: stroke.previewPixelCount,
     })
     this.emitState()
     return true
@@ -1140,6 +1198,8 @@ export class EmbedAnnotationEditor {
         width: stroke.width,
         height: stroke.height,
         mask: stroke.previewMask,
+        pixelCount: stroke.previewPixelCount,
+        bbox: stroke.bbox ? { ...stroke.bbox } : null,
         pointsPixel: stroke.pointsPixel,
       })
     } else {
@@ -1382,11 +1442,11 @@ export class EmbedAnnotationEditor {
 
     let previewPixelCount = 0
     if (this.activeStroke) {
-      previewPixelCount += countNonZero(this.activeStroke.previewMask)
+      previewPixelCount += this.activeStroke.previewPixelCount
     }
     for (const p of activePreviews) {
       if (p.sliceIndex === this.sliceIndex) {
-        previewPixelCount += countNonZero(p.mask)
+        previewPixelCount += p.pixelCount
       }
     }
 
@@ -1583,6 +1643,7 @@ export class EmbedAnnotationEditor {
     this.officialMasksBySegmentId.clear()
     this.unconfirmedPreviewsByDraft.clear()
     this.draftAdaptersById.clear()
+    this.clearCachedRenderBuffers()
 
     this.emitEvent({
       type: "disposed",
@@ -1932,7 +1993,7 @@ export class EmbedAnnotationEditor {
         }
         const px = eventToPixel(e)
         if (!px) return
-        this.moveStroke(px)
+        this.moveStroke(px, { coalesceRender: true })
       },
       { signal },
     )
@@ -1967,6 +2028,40 @@ export class EmbedAnnotationEditor {
     this.domListenersAttached = 4
   }
 
+  private cancelPendingOverlayRaf(): void {
+    if (
+      this.pendingOverlayRafId !== null &&
+      typeof cancelAnimationFrame === "function"
+    ) {
+      cancelAnimationFrame(this.pendingOverlayRafId)
+    }
+    this.pendingOverlayRafId = null
+  }
+
+  private clearCachedRenderBuffers(): void {
+    this.cancelPendingOverlayRaf()
+    this.overlayImgData = null
+    this.overlayRgba32 = null
+    this.lastOverlayDirtyRect = null
+    this.baseCanvasImgData = null
+    this.baseWindowedRgba = null
+    this.baseWindowedKey = null
+  }
+
+  private scheduleOverlayRender(): void {
+    if (typeof requestAnimationFrame !== "function") {
+      this.renderOverlayOnly()
+      return
+    }
+    if (this.pendingOverlayRafId !== null) return
+    this.pendingOverlayRafId = requestAnimationFrame(() => {
+      this.pendingOverlayRafId = null
+      if (!this.disposed) {
+        this.renderOverlayOnly()
+      }
+    })
+  }
+
   private renderCanvases(): void {
     if (this.disposed || !this.currentSliceData) return
     const ctx = this.canvasEl.getContext("2d")
@@ -1974,23 +2069,48 @@ export class EmbedAnnotationEditor {
 
     const slice = this.currentSliceData
     const { width, height, rawValues, rescaleSlope, rescaleIntercept } = slice
-    const imgData = ctx.createImageData(width, height)
-    const rgba = imgData.data
-    const low = this.windowLevel - this.windowWidth / 2
-    const invW = 255 / Math.max(1, this.windowWidth)
     const pixelCount = width * height
 
-    for (let i = 0; i < pixelCount; i += 1) {
-      const hu = rawValues[i] * rescaleSlope + rescaleIntercept
-      let g = Math.round((hu - low) * invW)
-      if (g < 0) g = 0
-      else if (g > 255) g = 255
-      const p = i * 4
-      rgba[p] = g
-      rgba[p + 1] = g
-      rgba[p + 2] = g
-      rgba[p + 3] = 255
+    if (
+      !this.baseCanvasImgData ||
+      this.baseCanvasImgData.width !== width ||
+      this.baseCanvasImgData.height !== height
+    ) {
+      this.baseCanvasImgData = ctx.createImageData(width, height)
+      this.baseWindowedRgba = new Uint8ClampedArray(pixelCount * 4)
+      this.baseWindowedKey = null
     }
+
+    if (
+      !this.baseWindowedKey ||
+      this.baseWindowedKey.slice !== slice ||
+      this.baseWindowedKey.windowWidth !== this.windowWidth ||
+      this.baseWindowedKey.windowLevel !== this.windowLevel
+    ) {
+      const baseRgba = this.baseWindowedRgba!
+      const low = this.windowLevel - this.windowWidth / 2
+      const invW = 255 / Math.max(1, this.windowWidth)
+      for (let i = 0; i < pixelCount; i += 1) {
+        const hu = rawValues[i] * rescaleSlope + rescaleIntercept
+        let g = Math.round((hu - low) * invW)
+        if (g < 0) g = 0
+        else if (g > 255) g = 255
+        const p = i * 4
+        baseRgba[p] = g
+        baseRgba[p + 1] = g
+        baseRgba[p + 2] = g
+        baseRgba[p + 3] = 255
+      }
+      this.baseWindowedKey = {
+        slice,
+        windowWidth: this.windowWidth,
+        windowLevel: this.windowLevel,
+      }
+    }
+
+    const imgData = this.baseCanvasImgData
+    const rgba = imgData.data
+    rgba.set(this.baseWindowedRgba!)
 
     // Blend authoritative committed segment masks
     for (const seg of this.segments) {
@@ -2011,12 +2131,12 @@ export class EmbedAnnotationEditor {
   }
 
   private renderOverlayOnly(): void {
+    this.cancelPendingOverlayRaf()
     if (this.disposed || !this.grid) return
     const ctx = this.overlayEl.getContext("2d")
     if (!ctx) return
 
     const [width, height] = this.grid.dimensionsXYZ
-    ctx.clearRect(0, 0, width, height)
 
     const unconfirmedList = this.activeDraftId
       ? (this.unconfirmedPreviewsByDraft.get(this.activeDraftId) ?? [])
@@ -2030,35 +2150,82 @@ export class EmbedAnnotationEditor {
       readonly mask: Uint8Array
       readonly operation: StrokeOperation
       readonly isActive: boolean
+      readonly bbox: PixelBbox
     }> = []
 
+    const fullBox: PixelBbox = {
+      minU: 0,
+      minV: 0,
+      maxU: Math.max(0, width - 1),
+      maxV: Math.max(0, height - 1),
+    }
+
+    let nextDirtyRect: PixelBbox | null = null
     for (const item of unconfirmedList) {
       if (
         item.sliceIndex === this.sliceIndex &&
-        item.mask.length === width * height
+        item.mask.length === width * height &&
+        item.pixelCount > 0
       ) {
+        const box = item.bbox ?? fullBox
         itemsToDraw.push({
           mask: item.mask,
           operation: item.operation,
           isActive: false,
+          bbox: box,
         })
+        nextDirtyRect = mergeBbox(nextDirtyRect, box)
       }
     }
     if (
       this.activeStroke &&
-      this.activeStroke.previewMask.length === width * height
+      this.activeStroke.previewMask.length === width * height &&
+      this.activeStroke.previewPixelCount > 0
     ) {
+      const box = this.activeStroke.bbox ?? fullBox
       itemsToDraw.push({
         mask: this.activeStroke.previewMask,
         operation: this.activeStroke.operation,
         isActive: true,
+        bbox: box,
       })
+      nextDirtyRect = mergeBbox(nextDirtyRect, box)
     }
 
-    if (itemsToDraw.length === 0) return
+    const updateRect = mergeBbox(this.lastOverlayDirtyRect, nextDirtyRect)
+    if (!updateRect) {
+      return
+    }
 
-    const imgData = ctx.createImageData(width, height)
+    if (
+      !this.overlayImgData ||
+      !this.overlayRgba32 ||
+      this.overlayImgData.width !== width ||
+      this.overlayImgData.height !== height
+    ) {
+      this.overlayImgData = ctx.createImageData(width, height)
+      this.overlayRgba32 = new Uint32Array(
+        this.overlayImgData.data.buffer,
+        this.overlayImgData.data.byteOffset,
+        width * height,
+      )
+      ctx.clearRect(0, 0, width, height)
+    }
+
+    const imgData = this.overlayImgData
     const rgba = imgData.data
+    const rgba32 = this.overlayRgba32
+
+    // Clear ONLY the dirty bounding-box union (previous + current) instead of all 512x512 pixels
+    const clearMinU = Math.max(0, updateRect.minU)
+    const clearMaxU = Math.min(width - 1, updateRect.maxU)
+    const clearMinV = Math.max(0, updateRect.minV)
+    const clearMaxV = Math.min(height - 1, updateRect.maxV)
+    for (let v = clearMinV; v <= clearMaxV; v += 1) {
+      const rowStart = v * width + clearMinU
+      rgba32.fill(0, rowStart, v * width + clearMaxU + 1)
+    }
+
     for (const item of itemsToDraw) {
       // Visual distinction:
       // - Active/queued paint preview: bright cyan (0, 229, 255)
@@ -2072,17 +2239,28 @@ export class EmbedAnnotationEditor {
             ? [0, 232, 255, 180]
             : [64, 210, 255, 150]
       const mask = item.mask
-      for (let i = 0; i < mask.length; i += 1) {
-        if (mask[i] > 0) {
-          const p = i * 4
-          rgba[p] = r
-          rgba[p + 1] = g
-          rgba[p + 2] = b
-          rgba[p + 3] = a
+      const bMinU = Math.max(0, item.bbox.minU)
+      const bMaxU = Math.min(width - 1, item.bbox.maxU)
+      const bMinV = Math.max(0, item.bbox.minV)
+      const bMaxV = Math.min(height - 1, item.bbox.maxV)
+      for (let v = bMinV; v <= bMaxV; v += 1) {
+        const rowOff = v * width
+        for (let u = bMinU; u <= bMaxU; u += 1) {
+          if (mask[rowOff + u] > 0) {
+            const p = (rowOff + u) * 4
+            rgba[p] = r
+            rgba[p + 1] = g
+            rgba[p + 2] = b
+            rgba[p + 3] = a
+          }
         }
       }
     }
-    ctx.putImageData(imgData, 0, 0)
+
+    const dirtyW = clearMaxU - clearMinU + 1
+    const dirtyH = clearMaxV - clearMinV + 1
+    ctx.putImageData(imgData, 0, 0, clearMinU, clearMinV, dirtyW, dirtyH)
+    this.lastOverlayDirtyRect = nextDirtyRect
   }
 
   private emitState(): void {

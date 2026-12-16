@@ -87,6 +87,7 @@ const MIN_ZOOM = 0.25
 const MAX_ZOOM = 16
 const BATCH_SLICE_CHUNK_SIZE = 16
 const MAX_CONCURRENT_SLICE_FETCHES = 4
+const MAX_CONCURRENT_MASK_LOADS = 4
 const MAX_ISOLATED_LATE_EVENT_HISTORY = 50
 
 type TypedVolumeArray = Int16Array | Uint16Array | Uint8Array | Float32Array
@@ -167,6 +168,14 @@ interface PlaneBinding {
   pan: [number, number]
   baseParallelScale: number | null
   listenerAbort: AbortController
+  maskCanvas: HTMLCanvasElement | null
+  maskCtx: CanvasRenderingContext2D | null
+  maskImgData: ImageData | null
+  maskRgba32: Uint32Array | null
+  maskCacheKey: string | null
+  stageOffCanvas: HTMLCanvasElement | null
+  stageOffCtx: CanvasRenderingContext2D | null
+  stageImgData: ImageData | null
 }
 
 let nextViewerInstanceId = 1
@@ -261,8 +270,16 @@ function blendRgbaPixel(
   alpha: number,
 ): void {
   const p = pixelIndex * 4
+  const prevA255 = rgba[p + 3]
+  if (prevA255 === 0) {
+    rgba[p] = r
+    rgba[p + 1] = g
+    rgba[p + 2] = b
+    rgba[p + 3] = Math.round(alpha * 255)
+    return
+  }
   const invA = 1 - alpha
-  const prevA = rgba[p + 3] / 255
+  const prevA = prevA255 / 255
   const outA = alpha + prevA * invA
   if (outA <= 0) return
   rgba[p] = Math.round((r * alpha + rgba[p] * prevA * invA) / outA)
@@ -540,6 +557,8 @@ export class ViewerController {
 
   private segments: InternalSegment[] = []
   private selectedSegmentId: string | null = null
+  private overlayRevision = 0
+  private orientationLabelsSyncedForVolume = false
 
   private crosshairVoxel: [number, number, number] | null = null
   private windowPresetId = "soft-tissue"
@@ -854,6 +873,14 @@ export class ViewerController {
       pan: [0, 0],
       baseParallelScale: null,
       listenerAbort: new AbortController(),
+      maskCanvas: null,
+      maskCtx: null,
+      maskImgData: null,
+      maskRgba32: null,
+      maskCacheKey: null,
+      stageOffCanvas: null,
+      stageOffCtx: null,
+      stageImgData: null,
     }
     this.bindPlanePointerEvents(binding)
     stageCanvas.addEventListener(
@@ -1067,6 +1094,7 @@ export class ViewerController {
       existing.stageCanvas.height = 0
       existing.overlayCanvas.width = 0
       existing.overlayCanvas.height = 0
+      this.releasePlanePool(existing)
     }
     const nextBinding = this.createPlaneBinding(config.plane, config.element)
     if (existing) {
@@ -2671,6 +2699,7 @@ export class ViewerController {
         )
       }
       if (this.isStaleOrAborted(gen, signal)) return
+      this.overlayRevision += 1
       this.evaluateResourceBudget()
       this.capturePinnedRecoverySnapshot()
       this.renderAllPlanes()
@@ -2715,38 +2744,56 @@ export class ViewerController {
     this.initSegmentsFromDescriptor(segDesc)
 
     if (dataSource.readSegmentMaskVolume) {
-      await Promise.all(
-        this.segments.map(async (seg) => {
-          const volMask = await this.trackSessionCall(
-            session,
-            "segmentation",
-            `readSegmentMaskVolume(${seg.segmentId})`,
-            () =>
-              dataSource.readSegmentMaskVolume!(segRef, seg.segmentId, {
-                signal,
-              }),
-          )
-          if (this.isStaleOrAborted(gen, signal)) return
-          seg.volumeMask = volMask
-        }),
+      // Load visible segments first with bounded concurrency so 100+ object stress studies
+      // hydrate cleanly without flooding Core/worker connections.
+      const ordered = [...this.segments].sort(
+        (a, b) => Number(b.visible) - Number(a.visible),
       )
+      for (let i = 0; i < ordered.length; i += MAX_CONCURRENT_MASK_LOADS) {
+        if (this.isStaleOrAborted(gen, signal)) return
+        const batch = ordered.slice(i, i + MAX_CONCURRENT_MASK_LOADS)
+        await Promise.all(
+          batch.map(async (seg) => {
+            const volMask = await this.trackSessionCall(
+              session,
+              "segmentation",
+              `readSegmentMaskVolume(${seg.segmentId})`,
+              () =>
+                dataSource.readSegmentMaskVolume!(segRef, seg.segmentId, {
+                  signal,
+                }),
+            )
+            if (this.isStaleOrAborted(gen, signal)) return
+            seg.volumeMask = volMask
+          }),
+        )
+      }
+      this.overlayRevision += 1
     } else if (dataSource.readSegmentMaskSlice && this.crosshairVoxel) {
       const z = this.crosshairVoxel[2]
-      await Promise.all(
-        this.segments.map(async (seg) => {
-          const sliceMask = await this.trackSessionCall(
-            session,
-            "segmentation",
-            `readSegmentMaskSlice(${seg.segmentId}, z=${z})`,
-            () =>
-              dataSource.readSegmentMaskSlice!(segRef, seg.segmentId, z, {
-                signal,
-              }),
-          )
-          if (this.isStaleOrAborted(gen, signal)) return
-          seg.axialSliceMasks.set(z, sliceMask.maskU8)
-        }),
+      const ordered = [...this.segments].sort(
+        (a, b) => Number(b.visible) - Number(a.visible),
       )
+      for (let i = 0; i < ordered.length; i += MAX_CONCURRENT_MASK_LOADS) {
+        if (this.isStaleOrAborted(gen, signal)) return
+        const batch = ordered.slice(i, i + MAX_CONCURRENT_MASK_LOADS)
+        await Promise.all(
+          batch.map(async (seg) => {
+            const sliceMask = await this.trackSessionCall(
+              session,
+              "segmentation",
+              `readSegmentMaskSlice(${seg.segmentId}, z=${z})`,
+              () =>
+                dataSource.readSegmentMaskSlice!(segRef, seg.segmentId, z, {
+                  signal,
+                }),
+            )
+            if (this.isStaleOrAborted(gen, signal)) return
+            seg.axialSliceMasks.set(z, sliceMask.maskU8)
+          }),
+        )
+      }
+      this.overlayRevision += 1
     }
 
     if (this.isStaleOrAborted(gen, signal)) return
@@ -2788,6 +2835,7 @@ export class ViewerController {
         axialSliceMasks: prev?.axialSliceMasks ?? new Map(),
       }
     })
+    this.overlayRevision += 1
   }
 
   private commitAxialSliceIntoSharedVolume(slice: ViewerAxialSliceData): void {
@@ -3170,6 +3218,7 @@ export class ViewerController {
               )
               if (gen === this.openGeneration && !this.disposed) {
                 seg.axialSliceMasks.set(targetZ, maskSlice.maskU8)
+                this.overlayRevision += 1
               }
             } catch {
               // Non-fatal if mask slice read is aborted by a newer jump
@@ -3285,6 +3334,7 @@ export class ViewerController {
     const seg = this.findSegment(segmentId)
     if (!seg || seg.visible === visible) return
     seg.visible = visible
+    this.overlayRevision += 1
     this.capturePinnedRecoverySnapshot()
     this.budgetManager.syncPassiveUsage(this.measureResourceUsage())
     this.renderOverlays()
@@ -3303,6 +3353,7 @@ export class ViewerController {
       clampInt(rgb[1], 0, 255),
       clampInt(rgb[2], 0, 255),
     ]
+    this.overlayRevision += 1
     this.capturePinnedRecoverySnapshot()
     this.renderOverlays()
     this.emit()
@@ -3313,6 +3364,7 @@ export class ViewerController {
     const seg = this.findSegment(segmentId)
     if (!seg) return
     seg.opacity = clampFloat(opacity, 0, 1)
+    this.overlayRevision += 1
     this.capturePinnedRecoverySnapshot()
     this.renderOverlays()
     this.emit()
@@ -3323,6 +3375,7 @@ export class ViewerController {
     if (segmentId === null) {
       if (this.selectedSegmentId === null) return
       this.selectedSegmentId = null
+      this.overlayRevision += 1
       this.capturePinnedRecoverySnapshot()
       this.renderOverlays()
       this.emit()
@@ -3332,6 +3385,7 @@ export class ViewerController {
     if (!seg) return
     if (this.selectedSegmentId === seg.segmentId) return
     this.selectedSegmentId = seg.segmentId
+    this.overlayRevision += 1
     this.capturePinnedRecoverySnapshot()
     this.renderOverlays()
     this.emit()
@@ -3403,7 +3457,10 @@ export class ViewerController {
       if (viewportIds.length > 0) {
         this.renderingEngine.renderViewports(viewportIds)
       }
-      this.updateOrientationLabelsFromCornerstone()
+      if (!this.orientationLabelsSyncedForVolume) {
+        this.updateOrientationLabelsFromCornerstone()
+        this.orientationLabelsSyncedForVolume = true
+      }
     }
 
     this.renderAllPlanes()
@@ -3635,16 +3692,24 @@ export class ViewerController {
       ctx.fillStyle = "#06090f"
       ctx.fillRect(0, 0, dispW, dispH)
 
-      const off = document.createElement("canvas")
-      off.width = sliceW
-      off.height = sliceH
-      const offCtx = off.getContext("2d")
-      if (offCtx && typeof ImageData !== "undefined") {
-        const imgData = new ImageData(
-          new Uint8ClampedArray(rgba),
-          sliceW,
-          sliceH,
-        )
+      if (
+        !binding.stageOffCanvas ||
+        binding.stageOffCanvas.width !== sliceW ||
+        binding.stageOffCanvas.height !== sliceH
+      ) {
+        const off = binding.stageOffCanvas ?? document.createElement("canvas")
+        off.width = sliceW
+        off.height = sliceH
+        binding.stageOffCanvas = off
+        binding.stageOffCtx = off.getContext("2d")
+        binding.stageImgData = binding.stageOffCtx
+          ? binding.stageOffCtx.createImageData(sliceW, sliceH)
+          : null
+      }
+      const offCtx = binding.stageOffCtx
+      const imgData = binding.stageImgData
+      if (offCtx && imgData) {
+        imgData.data.set(rgba)
         offCtx.putImageData(imgData, 0, 0)
         ctx.save()
         ctx.imageSmoothingEnabled = false
@@ -3653,11 +3718,9 @@ export class ViewerController {
           dispH / 2 + binding.pan[1],
         )
         ctx.scale(binding.zoom, binding.zoom)
-        ctx.drawImage(off, -dispW / 2, -dispH / 2, dispW, dispH)
+        ctx.drawImage(binding.stageOffCanvas, -dispW / 2, -dispH / 2, dispW, dispH)
         ctx.restore()
       }
-      off.width = 0
-      off.height = 0
     }
     return true
   }
@@ -3789,82 +3852,227 @@ export class ViewerController {
       })
 
     if (visibleSegments.length > 0 && typeof document !== "undefined") {
-      const maskCanvas = document.createElement("canvas")
-      maskCanvas.width = sliceW
-      maskCanvas.height = sliceH
-      const mCtx = maskCanvas.getContext("2d")
-      if (mCtx) {
-        const imgData = mCtx.createImageData(sliceW, sliceH)
-        const rgba = imgData.data
+      const planeSliceIdx =
+        plane === "axial" ? vz : plane === "coronal" ? vy : vx
+      const maskCacheKey = `${this.overlayRevision}:${plane}:${planeSliceIdx}:${sliceW}x${sliceH}`
 
-        for (const seg of visibleSegments) {
-          const [r, g, b] = seg.colorRgb
-          const a = clampFloat(seg.opacity, 0, 1)
-          const isSelected = seg.segmentId === this.selectedSegmentId
+      if (
+        !binding.maskCanvas ||
+        binding.maskCanvas.width !== sliceW ||
+        binding.maskCanvas.height !== sliceH
+      ) {
+        const maskCanvas = binding.maskCanvas ?? document.createElement("canvas")
+        maskCanvas.width = sliceW
+        maskCanvas.height = sliceH
+        binding.maskCanvas = maskCanvas
+        binding.maskCtx = maskCanvas.getContext("2d")
+        binding.maskImgData = binding.maskCtx
+          ? binding.maskCtx.createImageData(sliceW, sliceH)
+          : null
+        binding.maskRgba32 = binding.maskImgData
+          ? new Uint32Array(
+              binding.maskImgData.data.buffer,
+              binding.maskImgData.data.byteOffset,
+              sliceW * sliceH,
+            )
+          : null
+        binding.maskCacheKey = null
+      }
 
-          if (plane === "axial") {
-            for (let y = 0; y < ny; y += 1) {
-              const pxRow = y * nx
-              for (let x = 0; x < nx; x += 1) {
-                if (sampleSegmentAtVoxel(seg, nx, x, y, vz)) {
-                  const isEdge =
-                    isSelected &&
-                    (!sampleSegmentAtVoxel(seg, nx, x - 1, y, vz) ||
-                      !sampleSegmentAtVoxel(seg, nx, x + 1, y, vz) ||
-                      !sampleSegmentAtVoxel(seg, nx, x, y - 1, vz) ||
-                      !sampleSegmentAtVoxel(seg, nx, x, y + 1, vz))
-                  if (isEdge) {
-                    blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
-                  } else {
-                    blendRgbaPixel(rgba, pxRow + x, r, g, b, a)
+      const mCtx = binding.maskCtx
+      const imgData = binding.maskImgData
+      const rgba32 = binding.maskRgba32
+      if (mCtx && imgData && rgba32) {
+        if (binding.maskCacheKey !== maskCacheKey) {
+          rgba32.fill(0)
+          const rgba = imgData.data
+
+          for (const seg of visibleSegments) {
+            const [r, g, b] = seg.colorRgb
+            const a = clampFloat(seg.opacity, 0, 1)
+            const isSelected = seg.segmentId === this.selectedSegmentId
+            const vm = seg.volumeMask
+
+            if (vm) {
+              const [ox, oy, oz] = vm.originIjk
+              const [dx, dy, dz] = vm.dimensionsXYZ
+              if (dx <= 0 || dy <= 0 || dz <= 0) continue
+              const maskData = vm.maskData
+              const strideZ = dx * dy
+
+              if (plane === "axial") {
+                if (vz < oz || vz >= oz + dz) continue
+                const zOff = (vz - oz) * strideZ
+                const yStart = Math.max(0, oy)
+                const yEnd = Math.min(ny, oy + dy)
+                const xStart = Math.max(0, ox)
+                const xEnd = Math.min(nx, ox + dx)
+                for (let y = yStart; y < yEnd; y += 1) {
+                  const ly = y - oy
+                  const mRow = zOff + ly * dx
+                  const pxRow = y * nx
+                  for (let x = xStart; x < xEnd; x += 1) {
+                    const lx = x - ox
+                    if (maskData[mRow + lx] > 0) {
+                      const isEdge =
+                        isSelected &&
+                        (lx === 0 ||
+                          lx === dx - 1 ||
+                          ly === 0 ||
+                          ly === dy - 1 ||
+                          maskData[mRow + lx - 1] === 0 ||
+                          maskData[mRow + lx + 1] === 0 ||
+                          maskData[mRow - dx + lx] === 0 ||
+                          maskData[mRow + dx + lx] === 0)
+                      if (isEdge) {
+                        blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
+                      } else {
+                        blendRgbaPixel(rgba, pxRow + x, r, g, b, a)
+                      }
+                    }
+                  }
+                }
+              } else if (plane === "coronal") {
+                if (vy < oy || vy >= oy + dy) continue
+                const yOff = (vy - oy) * dx
+                const zStart = Math.max(0, oz)
+                const zEnd = Math.min(nz, oz + dz)
+                const xStart = Math.max(0, ox)
+                const xEnd = Math.min(nx, ox + dx)
+                for (let z = zStart; z < zEnd; z += 1) {
+                  const lz = z - oz
+                  const mRow = lz * strideZ + yOff
+                  const pxRow = (nz - 1 - z) * nx
+                  for (let x = xStart; x < xEnd; x += 1) {
+                    const lx = x - ox
+                    if (maskData[mRow + lx] > 0) {
+                      const isEdge =
+                        isSelected &&
+                        (lx === 0 ||
+                          lx === dx - 1 ||
+                          lz === 0 ||
+                          lz === dz - 1 ||
+                          maskData[mRow + lx - 1] === 0 ||
+                          maskData[mRow + lx + 1] === 0 ||
+                          maskData[mRow - strideZ + lx] === 0 ||
+                          maskData[mRow + strideZ + lx] === 0)
+                      if (isEdge) {
+                        blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
+                      } else {
+                        blendRgbaPixel(rgba, pxRow + x, r, g, b, a)
+                      }
+                    }
+                  }
+                }
+              } else {
+                if (vx < ox || vx >= ox + dx) continue
+                const lx = vx - ox
+                const zStart = Math.max(0, oz)
+                const zEnd = Math.min(nz, oz + dz)
+                const yStart = Math.max(0, oy)
+                const yEnd = Math.min(ny, oy + dy)
+                for (let z = zStart; z < zEnd; z += 1) {
+                  const lz = z - oz
+                  const zOff = lz * strideZ + lx
+                  const pxRow = (nz - 1 - z) * ny
+                  for (let y = yStart; y < yEnd; y += 1) {
+                    const ly = y - oy
+                    const idx = zOff + ly * dx
+                    if (maskData[idx] > 0) {
+                      const isEdge =
+                        isSelected &&
+                        (ly === 0 ||
+                          ly === dy - 1 ||
+                          lz === 0 ||
+                          lz === dz - 1 ||
+                          maskData[idx - dx] === 0 ||
+                          maskData[idx + dx] === 0 ||
+                          maskData[idx - strideZ] === 0 ||
+                          maskData[idx + strideZ] === 0)
+                      if (isEdge) {
+                        blendRgbaPixel(rgba, pxRow + y, 255, 255, 255, 0.95)
+                      } else {
+                        blendRgbaPixel(rgba, pxRow + y, r, g, b, a)
+                      }
+                    }
                   }
                 }
               }
-            }
-          } else if (plane === "coronal") {
-            for (let v = 0; v < nz; v += 1) {
-              const z = nz - 1 - v
-              const pxRow = v * nx
-              for (let x = 0; x < nx; x += 1) {
-                if (sampleSegmentAtVoxel(seg, nx, x, vy, z)) {
-                  const isEdge =
-                    isSelected &&
-                    (!sampleSegmentAtVoxel(seg, nx, x - 1, vy, z) ||
-                      !sampleSegmentAtVoxel(seg, nx, x + 1, vy, z) ||
-                      !sampleSegmentAtVoxel(seg, nx, x, vy, z - 1) ||
-                      !sampleSegmentAtVoxel(seg, nx, x, vy, z + 1))
-                  if (isEdge) {
-                    blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
-                  } else {
-                    blendRgbaPixel(rgba, pxRow + x, r, g, b, a)
+            } else if (seg.axialSliceMasks.size > 0) {
+              if (plane === "axial") {
+                const sliceMask = seg.axialSliceMasks.get(vz)
+                if (!sliceMask) continue
+                for (let y = 0; y < ny; y += 1) {
+                  const pxRow = y * nx
+                  for (let x = 0; x < nx; x += 1) {
+                    if (sliceMask[pxRow + x] > 0) {
+                      const isEdge =
+                        isSelected &&
+                        (x === 0 ||
+                          x === nx - 1 ||
+                          y === 0 ||
+                          y === ny - 1 ||
+                          sliceMask[pxRow + x - 1] === 0 ||
+                          sliceMask[pxRow + x + 1] === 0 ||
+                          sliceMask[pxRow - nx + x] === 0 ||
+                          sliceMask[pxRow + nx + x] === 0)
+                      if (isEdge) {
+                        blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
+                      } else {
+                        blendRgbaPixel(rgba, pxRow + x, r, g, b, a)
+                      }
+                    }
                   }
                 }
-              }
-            }
-          } else {
-            for (let v = 0; v < nz; v += 1) {
-              const z = nz - 1 - v
-              const pxRow = v * ny
-              for (let y = 0; y < ny; y += 1) {
-                if (sampleSegmentAtVoxel(seg, nx, vx, y, z)) {
-                  const isEdge =
-                    isSelected &&
-                    (!sampleSegmentAtVoxel(seg, nx, vx, y - 1, z) ||
-                      !sampleSegmentAtVoxel(seg, nx, vx, y + 1, z) ||
-                      !sampleSegmentAtVoxel(seg, nx, vx, y, z - 1) ||
-                      !sampleSegmentAtVoxel(seg, nx, vx, y, z + 1))
-                  if (isEdge) {
-                    blendRgbaPixel(rgba, pxRow + y, 255, 255, 255, 0.95)
-                  } else {
-                    blendRgbaPixel(rgba, pxRow + y, r, g, b, a)
+              } else if (plane === "coronal") {
+                for (const [z, sliceMask] of seg.axialSliceMasks.entries()) {
+                  if (z < 0 || z >= nz) continue
+                  const sRow = vy * nx
+                  const pxRow = (nz - 1 - z) * nx
+                  for (let x = 0; x < nx; x += 1) {
+                    if (sliceMask[sRow + x] > 0) {
+                      const isEdge =
+                        isSelected &&
+                        (!sampleSegmentAtVoxel(seg, nx, x - 1, vy, z) ||
+                          !sampleSegmentAtVoxel(seg, nx, x + 1, vy, z) ||
+                          !sampleSegmentAtVoxel(seg, nx, x, vy, z - 1) ||
+                          !sampleSegmentAtVoxel(seg, nx, x, vy, z + 1))
+                      if (isEdge) {
+                        blendRgbaPixel(rgba, pxRow + x, 255, 255, 255, 0.95)
+                      } else {
+                        blendRgbaPixel(rgba, pxRow + x, r, g, b, a)
+                      }
+                    }
+                  }
+                }
+              } else {
+                for (const [z, sliceMask] of seg.axialSliceMasks.entries()) {
+                  if (z < 0 || z >= nz) continue
+                  const pxRow = (nz - 1 - z) * ny
+                  for (let y = 0; y < ny; y += 1) {
+                    if (sliceMask[y * nx + vx] > 0) {
+                      const isEdge =
+                        isSelected &&
+                        (!sampleSegmentAtVoxel(seg, nx, vx, y - 1, z) ||
+                          !sampleSegmentAtVoxel(seg, nx, vx, y + 1, z) ||
+                          !sampleSegmentAtVoxel(seg, nx, vx, y, z - 1) ||
+                          !sampleSegmentAtVoxel(seg, nx, vx, y, z + 1))
+                      if (isEdge) {
+                        blendRgbaPixel(rgba, pxRow + y, 255, 255, 255, 0.95)
+                      } else {
+                        blendRgbaPixel(rgba, pxRow + y, r, g, b, a)
+                      }
+                    }
                   }
                 }
               }
             }
           }
+
+          mCtx.putImageData(imgData, 0, 0)
+          binding.maskCacheKey = maskCacheKey
         }
 
-        mCtx.putImageData(imgData, 0, 0)
         ctx.save()
         ctx.imageSmoothingEnabled = false
         ctx.setTransform(
@@ -3875,11 +4083,9 @@ export class ViewerController {
           p00[0],
           p00[1],
         )
-        ctx.drawImage(maskCanvas, 0, 0)
+        ctx.drawImage(binding.maskCanvas, 0, 0)
         ctx.restore()
       }
-      maskCanvas.width = 0
-      maskCanvas.height = 0
     }
 
     // Draw linked crosshair
@@ -4383,6 +4589,7 @@ export class ViewerController {
   }
 
   private releaseCornerstoneResources(): void {
+    this.orientationLabelsSyncedForVolume = false
     this.detachWebglContextListeners()
     if (this.renderingEngine) {
       try {
@@ -4414,6 +4621,25 @@ export class ViewerController {
     this.activeVolumeImageIds = []
   }
 
+  private releasePlanePool(binding: PlaneBinding): void {
+    if (binding.maskCanvas) {
+      binding.maskCanvas.width = 0
+      binding.maskCanvas.height = 0
+      binding.maskCanvas = null
+    }
+    binding.maskCtx = null
+    binding.maskImgData = null
+    binding.maskRgba32 = null
+    binding.maskCacheKey = null
+    if (binding.stageOffCanvas) {
+      binding.stageOffCanvas.width = 0
+      binding.stageOffCanvas.height = 0
+      binding.stageOffCanvas = null
+    }
+    binding.stageOffCtx = null
+    binding.stageImgData = null
+  }
+
   private releaseActiveVolumeResources(): void {
     this.releaseCornerstoneResources()
     this.grid = null
@@ -4425,11 +4651,16 @@ export class ViewerController {
     this.sliceRescale = []
     this.segments = []
     this.selectedSegmentId = null
+    this.overlayRevision += 1
+    this.orientationLabelsSyncedForVolume = false
     this.crosshairVoxel = null
     this.renderMode = "empty"
     this.lastRenderedStageRgba.axial = null
     this.lastRenderedStageRgba.coronal = null
     this.lastRenderedStageRgba.sagittal = null
+    for (const binding of this.planeBindings.values()) {
+      this.releasePlanePool(binding)
+    }
   }
 
   dispose(): void {

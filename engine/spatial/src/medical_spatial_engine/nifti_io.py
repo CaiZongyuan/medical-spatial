@@ -60,6 +60,7 @@ from .mask_codec import (
     DEFAULT_MASK_COMPRESSION_LEVEL,
     MaskCodecError,
     encode_mask_checkpoint,
+    encode_mask_checkpoint_from_crop,
 )
 
 # Tolerance justification (documented in docs/evidence/M1/MS-14.md):
@@ -1312,11 +1313,15 @@ def _compute_segment_landmarks(
     segment_id: str,
     segment_number: int,
     label: str,
+    origin_zyx: tuple[int, int, int] = (0, 0, 0),
 ) -> list[dict[str, Any]]:
     """Compute deterministic landmark checks (first, centroid-nearest, last foreground voxel)."""
     coords_zyx = np.argwhere(mask_zyx != 0)
     if coords_zyx.shape[0] == 0:
         return []
+    oz, oy, ox = origin_zyx
+    if oz != 0 or oy != 0 or ox != 0:
+        coords_zyx = coords_zyx + np.array([oz, oy, ox], dtype=coords_zyx.dtype)
 
     first_zyx = coords_zyx[0]
     last_zyx = coords_zyx[-1]
@@ -1351,16 +1356,82 @@ def _compute_segment_landmarks(
     return out
 
 
+def _index_multilabel_bboxes(
+    raw_arr: np.ndarray,
+    calibration: dict[str, Any],
+) -> dict[int, tuple[int, int, int, int, int, int]] | None:
+    """Single-pass per-label bounding box index for integer multi-label volumes (scale=1, inter=0)."""
+    if bool(calibration.get("scalingApplied")):
+        slope = float(calibration["sclSlope"])
+        inter = float(calibration["sclIntercept"])
+        if abs(slope - 1.0) > 1e-9 or abs(inter) > 1e-9:
+            return None
+    if not np.issubdtype(raw_arr.dtype, np.integer):
+        return None
+
+    nz, ny, nx = raw_arr.shape
+    bboxes: dict[int, list[int]] = {}
+    for z in range(nz):
+        sl = raw_arr[z]
+        nz_mask = sl != 0
+        if not np.any(nz_mask):
+            continue
+        labels_on_slice = np.unique(sl[nz_mask])
+        for lv_np in labels_on_slice:
+            lv = int(lv_np)
+            hit = sl == lv
+            ys = np.flatnonzero(hit.any(axis=1))
+            xs = np.flatnonzero(hit.any(axis=0))
+            y0, y1 = int(ys[0]), int(ys[-1]) + 1
+            x0, x1 = int(xs[0]), int(xs[-1]) + 1
+            cur = bboxes.get(lv)
+            if cur is None:
+                bboxes[lv] = [x0, x1, y0, y1, z, z + 1]
+            else:
+                if x0 < cur[0]:
+                    cur[0] = x0
+                if x1 > cur[1]:
+                    cur[1] = x1
+                if y0 < cur[2]:
+                    cur[2] = y0
+                if y1 > cur[3]:
+                    cur[3] = y1
+                cur[5] = z + 1
+
+    return {lv: (b[0], b[1], b[2], b[3], b[4], b[5]) for lv, b in bboxes.items()}
+
+
 def _compute_pairwise_overlaps(
-    segment_entries: list[tuple[int, str, np.ndarray, int]],
+    segment_entries: list[
+        tuple[int, str, tuple[int, int, int, int, int, int] | None, np.ndarray | None, int]
+    ],
     voxel_volume_mm3: float,
 ) -> list[dict[str, Any]]:
     overlaps: list[dict[str, Any]] = []
     for i in range(len(segment_entries)):
-        num_a, label_a, mask_a, count_a = segment_entries[i]
+        num_a, label_a, bbox_a, crop_a, count_a = segment_entries[i]
         for j in range(i + 1, len(segment_entries)):
-            num_b, label_b, mask_b, count_b = segment_entries[j]
-            overlap_count = int(np.count_nonzero(np.logical_and(mask_a != 0, mask_b != 0)))
+            num_b, label_b, bbox_b, crop_b, count_b = segment_entries[j]
+            overlap_count = 0
+            if bbox_a is not None and bbox_b is not None and crop_a is not None and crop_b is not None:
+                ix0 = max(bbox_a[0], bbox_b[0])
+                ix1 = min(bbox_a[1], bbox_b[1])
+                iy0 = max(bbox_a[2], bbox_b[2])
+                iy1 = min(bbox_a[3], bbox_b[3])
+                iz0 = max(bbox_a[4], bbox_b[4])
+                iz1 = min(bbox_a[5], bbox_b[5])
+                if ix0 < ix1 and iy0 < iy1 and iz0 < iz1:
+                    sub_a = crop_a[
+                        iz0 - bbox_a[4] : iz1 - bbox_a[4],
+                        iy0 - bbox_a[2] : iy1 - bbox_a[2],
+                        ix0 - bbox_a[0] : ix1 - bbox_a[0],
+                    ]
+                    sub_b = crop_b[
+                        iz0 - bbox_b[4] : iz1 - bbox_b[4],
+                        iy0 - bbox_b[2] : iy1 - bbox_b[2],
+                        ix0 - bbox_b[0] : ix1 - bbox_b[0],
+                    ]
+                    overlap_count = int(np.count_nonzero((sub_a != 0) & (sub_b != 0)))
             overlap_mm3 = overlap_count * voxel_volume_mm3
             if overlap_count == 0:
                 relation = "disjoint"
@@ -1658,10 +1729,15 @@ def decode_nifti_mask_set(
     _log(f"[spatial-worker] nifti.decodeMaskSet start segments={len(segments)}")
     _progress(5, "initializing", f"Validating {len(segments)} NIfTI reference label mask(s).")
 
-    # Cache parsed files in case multiple segments reference different labelValues from the same multi-label file
-    file_cache: dict[pathlib.Path, tuple[dict[str, Any], dict[str, Any], np.ndarray, float]] = {}
+    # Cache parsed files + single-pass per-label bbox index for multi-label NIfTI files
+    file_cache: dict[
+        pathlib.Path,
+        tuple[dict[str, Any], dict[str, Any], np.ndarray, float, dict[int, tuple[int, int, int, int, int, int]] | None],
+    ] = {}
     decoded_segments_out: list[dict[str, Any]] = []
-    overlap_inputs: list[tuple[int, str, np.ndarray, int]] = []
+    overlap_inputs: list[
+        tuple[int, str, tuple[int, int, int, int, int, int] | None, np.ndarray | None, int]
+    ] = []
     seen_segment_ids: set[str] = set()
     seen_segment_numbers: set[int] = set()
 
@@ -1734,7 +1810,7 @@ def decode_nifti_mask_set(
             )
 
         if resolved_seg_path in file_cache:
-            calibration, _internal, raw_arr, align_delta_mm = file_cache[resolved_seg_path]
+            calibration, _internal, raw_arr, align_delta_mm, label_bbox_index = file_cache[resolved_seg_path]
         else:
             _, raw_sha, raw_len, decompressed, compressed = _read_nifti_file_bytes(
                 resolved_seg_path
@@ -1751,34 +1827,88 @@ def decode_nifti_mask_set(
                 calibration, internal["selectedLps"], ref_valid
             )
             raw_arr = _extract_raw_array_zyx(decompressed, internal, source_file_name)
-            file_cache[resolved_seg_path] = (calibration, internal, raw_arr, align_delta_mm)
-
-        binary_mask = _extract_binary_mask_zyx(
-            raw_arr,
-            calibration,
-            label_value=label_value,
-            source_file_name=source_file_name,
-        )
-
-        # Encode to production D05 8-slice Zstd level 1 checkpoint
-        try:
-            manifest, payload_bytes = encode_mask_checkpoint(
-                binary_mask,
-                reference_grid=ref_valid,
-                segment_number=seg_num,
-                segment_label=safe_label,
-                codec=DEFAULT_MASK_CODEC,
-                compression_level=DEFAULT_MASK_COMPRESSION_LEVEL,
-                chunk_depth_z=DEFAULT_MASK_CHUNK_DEPTH_Z,
+            label_bbox_index = (
+                _index_multilabel_bboxes(raw_arr, calibration)
+                if len(segments) > 1
+                else None
             )
-        except MaskCodecError as exc:
-            raise NiftiIoError(
-                exc.code,
-                exc.message,
-                details=exc.details,
-                retryable=exc.retryable,
-                suggestions=exc.suggestions,
-            ) from exc
+            file_cache[resolved_seg_path] = (
+                calibration,
+                internal,
+                raw_arr,
+                align_delta_mm,
+                label_bbox_index,
+            )
+
+        crop_copy: np.ndarray | None = None
+        if label_value is not None and label_bbox_index is not None:
+            # Fast O(bbox) path for multi-label volumes: extract only the tight cropped label box!
+            cand_bbox = label_bbox_index.get(label_value)
+            if cand_bbox is not None:
+                cx0, cx1, cy0, cy1, cz0, cz1 = cand_bbox
+                crop_sub = np.ascontiguousarray(
+                    (raw_arr[cz0:cz1, cy0:cy1, cx0:cx1] == label_value).astype(np.uint8)
+                )
+            else:
+                crop_sub = None
+            try:
+                manifest, payload_bytes = encode_mask_checkpoint_from_crop(
+                    crop_sub,
+                    cand_bbox,
+                    reference_grid=ref_valid,
+                    segment_number=seg_num,
+                    segment_label=safe_label,
+                    codec=DEFAULT_MASK_CODEC,
+                    compression_level=DEFAULT_MASK_COMPRESSION_LEVEL,
+                    chunk_depth_z=DEFAULT_MASK_CHUNK_DEPTH_Z,
+                )
+            except MaskCodecError as exc:
+                raise NiftiIoError(
+                    exc.code,
+                    exc.message,
+                    details=exc.details,
+                    retryable=exc.retryable,
+                    suggestions=exc.suggestions,
+                ) from exc
+            bbox_raw = manifest["bboxXYZ"]
+            if bbox_raw is not None and crop_sub is not None and cand_bbox is not None:
+                bx0, bx1, by0, by1, bz0, bz1 = (int(v) for v in bbox_raw)
+                crop_copy = np.ascontiguousarray(
+                    crop_sub[
+                        bz0 - cand_bbox[4] : bz1 - cand_bbox[4],
+                        by0 - cand_bbox[2] : by1 - cand_bbox[2],
+                        bx0 - cand_bbox[0] : bx1 - cand_bbox[0],
+                    ]
+                )
+        else:
+            binary_mask = _extract_binary_mask_zyx(
+                raw_arr,
+                calibration,
+                label_value=label_value,
+                source_file_name=source_file_name,
+            )
+            try:
+                manifest, payload_bytes = encode_mask_checkpoint(
+                    binary_mask,
+                    reference_grid=ref_valid,
+                    segment_number=seg_num,
+                    segment_label=safe_label,
+                    codec=DEFAULT_MASK_CODEC,
+                    compression_level=DEFAULT_MASK_COMPRESSION_LEVEL,
+                    chunk_depth_z=DEFAULT_MASK_CHUNK_DEPTH_Z,
+                )
+            except MaskCodecError as exc:
+                raise NiftiIoError(
+                    exc.code,
+                    exc.message,
+                    details=exc.details,
+                    retryable=exc.retryable,
+                    suggestions=exc.suggestions,
+                ) from exc
+            bbox_raw = manifest["bboxXYZ"]
+            if bbox_raw is not None:
+                bx0, bx1, by0, by1, bz0, bz1 = (int(v) for v in bbox_raw)
+                crop_copy = np.ascontiguousarray(binary_mask[bz0:bz1, by0:by1, bx0:bx1])
 
         manifest_file_name = f"segment_{seg_num}_{segment_id}.d05.manifest.json"
         manifest_bytes = (
@@ -1797,8 +1927,11 @@ def decode_nifti_mask_set(
 
         voxel_count = int(manifest["voxelCount"])
         vol_mm3 = voxel_count * voxel_vol_mm3
-        non_empty_slices = int(np.count_nonzero(binary_mask.any(axis=(1, 2))))
-        bbox_raw = manifest["bboxXYZ"]
+        non_empty_slices = (
+            int(np.count_nonzero(crop_copy.any(axis=(1, 2))))
+            if crop_copy is not None
+            else 0
+        )
         bbox_half_open = (
             {
                 "minXYZ": [bbox_raw[0], bbox_raw[2], bbox_raw[4]],
@@ -1807,12 +1940,17 @@ def decode_nifti_mask_set(
             if bbox_raw is not None
             else None
         )
-        landmarks = _compute_segment_landmarks(
-            binary_mask,
-            ref_lps,
-            segment_id=segment_id,
-            segment_number=seg_num,
-            label=safe_label,
+        landmarks = (
+            _compute_segment_landmarks(
+                crop_copy,
+                ref_lps,
+                segment_id=segment_id,
+                segment_number=seg_num,
+                label=safe_label,
+                origin_zyx=(int(bbox_raw[4]), int(bbox_raw[2]), int(bbox_raw[0])),
+            )
+            if crop_copy is not None and bbox_raw is not None
+            else []
         )
 
         seg_record: dict[str, Any] = {
@@ -1847,7 +1985,13 @@ def decode_nifti_mask_set(
             seg_record["propertyTypeCodeMeaning"] = seg_spec["propertyTypeCodeMeaning"].strip()
 
         decoded_segments_out.append(seg_record)
-        overlap_inputs.append((seg_num, safe_label, binary_mask, voxel_count))
+        if bbox_raw is not None and crop_copy is not None:
+            bx0, bx1, by0, by1, bz0, bz1 = (int(v) for v in bbox_raw)
+            overlap_inputs.append(
+                (seg_num, safe_label, (bx0, bx1, by0, by1, bz0, bz1), crop_copy, voxel_count)
+            )
+        else:
+            overlap_inputs.append((seg_num, safe_label, None, None, voxel_count))
 
         pct = 15 + int(70 * (idx + 1) / len(segments))
         _progress(pct, "encoding", f"Encoded segment {segment_id} ({voxel_count} voxels).")
@@ -1882,7 +2026,12 @@ def decode_nifti_mask_set(
                     f"Sample voxel [{vx}, {vy}, {vz}] is out of bounds for grid [{nx}, {ny}, {nz}].",
                 )
             world = apply_affine_4x4(ref_lps, [float(vx), float(vy), float(vz)])
-            for seg_rec, (_, _, mask_zyx, _) in zip(decoded_segments_out, overlap_inputs):
+            for seg_rec, (_, _, bbox, crop_zyx, _) in zip(decoded_segments_out, overlap_inputs):
+                inside = False
+                if bbox is not None and crop_zyx is not None:
+                    bx0, bx1, by0, by1, bz0, bz1 = bbox
+                    if bx0 <= vx < bx1 and by0 <= vy < by1 and bz0 <= vz < bz1:
+                        inside = bool(crop_zyx[vz - bz0, vy - by0, vx - bx0] != 0)
                 sample_checks.append(
                     {
                         "id": sv_id,
@@ -1891,7 +2040,7 @@ def decode_nifti_mask_set(
                         "label": seg_rec["label"],
                         "voxelXYZ": [vx, vy, vz],
                         "worldLPS": [_round_val(v, 6) for v in world],
-                        "insideMask": bool(mask_zyx[vz, vy, vx] != 0),
+                        "insideMask": inside,
                     }
                 )
 
