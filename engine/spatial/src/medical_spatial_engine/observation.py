@@ -52,6 +52,8 @@ DEFAULT_MAX_OBSERVATION_PIXELS = 4_194_304  # 2048 x 2048
 DEFAULT_MAX_OBSERVATION_SCALE_FACTOR = 8.0
 DEFAULT_MAX_SAMPLE_POINTS = 4_096
 DEFAULT_MAX_SAMPLE_ROI_VOXELS = 2_000_000
+DEFAULT_MAX_MONTAGE_TILES = 64
+DEFAULT_OVERVIEW_MAX_EDGE_PX = 256
 
 DEFAULT_SEGMENT_PALETTE: tuple[tuple[int, int, int], ...] = (
     (46, 204, 113),   # emerald (e.g. Liver)
@@ -207,6 +209,100 @@ def world_lps_to_pixel(
         "inBounds": in_bounds,
         "planeDistanceMm": _norm_zero(dist),
         "projectedLPS": projected,
+    }
+
+
+def apply_provider_downsample_mapping(
+    origin_lps: list[float] | np.ndarray,
+    step_u_lps: list[float] | np.ndarray,
+    step_v_lps: list[float] | np.ndarray,
+    width_px: int,
+    height_px: int,
+    delivered_width_px: int,
+    delivered_height_px: int,
+) -> dict[str, Any]:
+    """Exact subpixel-center affine update when a provider/adapter resizes an observation."""
+    if delivered_width_px < 1 or delivered_height_px < 1:
+        raise ObservationError(
+            "INVALID_ARGUMENT",
+            "deliveredWidthPx and deliveredHeightPx must be positive integers.",
+        )
+    o = np.asarray(origin_lps, dtype=np.float64)
+    su = np.asarray(step_u_lps, dtype=np.float64)
+    sv = np.asarray(step_v_lps, dtype=np.float64)
+    s_u = float(delivered_width_px) / float(width_px)
+    s_v = float(delivered_height_px) / float(height_px)
+    o_d = o + (0.5 / s_u - 0.5) * su + (0.5 / s_v - 0.5) * sv
+    su_d = su / s_u
+    sv_d = sv / s_v
+    return {
+        "widthPx": int(delivered_width_px),
+        "heightPx": int(delivered_height_px),
+        "renderedWidthPx": int(width_px),
+        "renderedHeightPx": int(height_px),
+        "deliveredWidthPx": int(delivered_width_px),
+        "deliveredHeightPx": int(delivered_height_px),
+        "providerDownsampleRatioU": _norm_zero(s_u),
+        "providerDownsampleRatioV": _norm_zero(s_v),
+        "providerDownsampleRatio": _norm_zero(min(s_u, s_v)),
+        "originLPS": _vec3_out(o_d),
+        "stepULPS": _vec3_out(su_d),
+        "stepVLPS": _vec3_out(sv_d),
+    }
+
+
+def montage_pixel_to_world_lps(
+    tiles: list[dict[str, Any]],
+    u: float,
+    v: float,
+) -> dict[str, Any]:
+    """Map composite montage pixel (u, v) to patient LPS via tile pixelRect & affine."""
+    if not (_is_finite_num(u) and _is_finite_num(v)):
+        return {
+            "ok": False,
+            "reason": "OUT_OF_TILE_BOUNDS",
+            "message": "Montage pixel coordinates (u, v) must be finite numbers.",
+        }
+    uf = float(u)
+    vf = float(v)
+    for tile in tiles:
+        rect = tile["pixelRect"]
+        local_u = uf - float(rect["x"])
+        local_v = vf - float(rect["y"])
+        if (
+            -0.5 <= local_u <= float(rect["width"]) - 0.5
+            and -0.5 <= local_v <= float(rect["height"]) - 0.5
+        ):
+            if tile.get("missingFrame"):
+                return {
+                    "ok": False,
+                    "reason": "MISSING_FRAME",
+                    "message": f"Montage tile {tile['tileIndex']} (sliceIndex={tile['sliceIndex']}) is missing.",
+                    "tileIndex": int(tile["tileIndex"]),
+                    "sliceIndex": int(tile["sliceIndex"]),
+                }
+            return {
+                "ok": True,
+                "tileIndex": int(tile["tileIndex"]),
+                "row": int(tile["row"]),
+                "col": int(tile["col"]),
+                "plane": str(tile["plane"]),
+                "sliceIndex": int(tile["sliceIndex"]),
+                "localU": _norm_zero(local_u),
+                "localV": _norm_zero(local_v),
+                "worldLPS": pixel_to_world_lps(
+                    tile["originLPS"],
+                    tile["stepULPS"],
+                    tile["stepVLPS"],
+                    local_u,
+                    local_v,
+                ),
+                "suitableForPreciseWrite": bool(tile.get("suitableForPreciseWrite", False)),
+            }
+    return {
+        "ok": False,
+        "reason": "OUT_OF_TILE_BOUNDS",
+        "message": f"Montage pixel ({uf}, {vf}) falls outside all tile bounds.",
     }
 
 
@@ -801,6 +897,162 @@ def _apply_display_transforms(
     return img, origin, step_u, step_v
 
 
+def _apply_provider_downsample(
+    image: np.ndarray,
+    origin: np.ndarray,
+    step_u: np.ndarray,
+    step_v: np.ndarray,
+    provider_scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, float]:
+    """Simulate model-adapter/provider downsampling while preserving exact pixel-center LPS."""
+    if not _is_finite_num(provider_scale) or float(provider_scale) <= 0.0 or float(provider_scale) > 1.0:
+        raise ObservationError(
+            "INVALID_ARGUMENT",
+            "providerDownsampleScale must be a finite number in (0, 1].",
+            details={"field": "providerDownsampleScale"},
+        )
+    ps = float(provider_scale)
+    h_ren = int(image.shape[0])
+    w_ren = int(image.shape[1])
+    if abs(ps - 1.0) <= 1e-9:
+        return image, origin, step_u, step_v, w_ren, h_ren, 1.0
+
+    w_deliv = max(1, int(round(w_ren * ps)))
+    h_deliv = max(1, int(round(h_ren * ps)))
+    s_u = float(w_deliv) / float(w_ren)
+    s_v = float(h_deliv) / float(h_ren)
+    u_idx = np.clip(
+        np.floor((np.arange(w_deliv, dtype=np.float64) + 0.5) / s_u).astype(np.int64),
+        0,
+        w_ren - 1,
+    )
+    v_idx = np.clip(
+        np.floor((np.arange(h_deliv, dtype=np.float64) + 0.5) / s_v).astype(np.int64),
+        0,
+        h_ren - 1,
+    )
+    deliv_img = np.ascontiguousarray(image[v_idx[:, None], u_idx[None, :]])
+    origin_d = origin + (0.5 / s_u - 0.5) * step_u + (0.5 / s_v - 0.5) * step_v
+    step_u_d = step_u / s_u
+    step_v_d = step_v / s_v
+    return deliv_img, origin_d, step_u_d, step_v_d, w_deliv, h_deliv, _norm_zero(min(s_u, s_v))
+
+
+def _compute_volume_orientation_and_coverage(vol: dict[str, Any]) -> dict[str, Any]:
+    nx, ny, nz = vol["dims"]
+    v2w: np.ndarray = vol["v2w"]
+    ex = v2w[:3, 0]
+    ey = v2w[:3, 1]
+    ez = v2w[:3, 2]
+    sx = float(np.linalg.norm(ex))
+    sy = float(np.linalg.norm(ey))
+    sz = float(np.linalg.norm(ez))
+    dirs = [ex / sx, ey / sy, ez / sz]
+    pos_codes = ("L", "P", "S")
+    neg_codes = ("R", "A", "I")
+    code_chars: list[str] = []
+    oblique = False
+    for d in dirs:
+        abs_d = np.abs(d)
+        dom = int(np.argmax(abs_d))
+        if float(abs_d[dom]) < 1.0 - 1e-3:
+            oblique = True
+        code_chars.append(pos_codes[dom] if float(d[dom]) >= 0.0 else neg_codes[dom])
+
+    corners_ijk = np.array(
+        [
+            [ix, iy, iz, 1.0]
+            for ix in (0, nx - 1)
+            for iy in (0, ny - 1)
+            for iz in (0, nz - 1)
+        ],
+        dtype=np.float64,
+    )
+    corners_lps = (corners_ijk @ v2w.T)[:, :3]
+    min_lps = np.min(corners_lps, axis=0)
+    max_lps = np.max(corners_lps, axis=0)
+    extent_mm = max_lps - min_lps
+    return {
+        "dimensionsXYZ": [int(nx), int(ny), int(nz)],
+        "spacingMm": [_norm_zero(sx), _norm_zero(sy), _norm_zero(sz)],
+        "orientation": {
+            "axisDirectionsLPS": [_vec3_out(dirs[0]), _vec3_out(dirs[1]), _vec3_out(dirs[2])],
+            "anatomicalOrientationCode": "".join(code_chars),
+            "oblique": oblique,
+        },
+        "physicalCoverageMinLPS": _vec3_out(min_lps),
+        "physicalCoverageMaxLPS": _vec3_out(max_lps),
+        "physicalExtentMm": _vec3_out(extent_mm),
+    }
+
+
+def _compute_segment_bounding_boxes(
+    vol: dict[str, Any],
+    raw_segments: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    v2w: np.ndarray = vol["v2w"]
+    out: list[dict[str, Any]] = []
+    for idx, seg in enumerate(raw_segments):
+        if not isinstance(seg, dict):
+            raise ObservationError("INVALID_ARGUMENT", f"segments[{idx}] must be an object.")
+        seg_id = str(seg.get("segmentId") or "").strip()
+        seg_num = int(seg.get("segmentNumber", idx + 1))
+        seg_label = str(seg.get("label") or seg_id)
+        try:
+            info = validate_mask_checkpoint_manifest(seg["checkpointManifest"])
+        except MaskCodecError as exc:
+            raise ObservationError(exc.code, exc.message, details=exc.details) from exc
+
+        voxel_count = int(seg["checkpointManifest"].get("voxelCount", 0))
+        bbox = info.get("bbox")
+        if info["empty"] or bbox is None:
+            out.append(
+                {
+                    "segmentId": seg_id,
+                    "segmentNumber": seg_num,
+                    "label": seg_label,
+                    "voxelCount": voxel_count,
+                    "bboxIjk": None,
+                    "physicalMinLPS": None,
+                    "physicalMaxLPS": None,
+                    "centroidLPS": None,
+                }
+            )
+            continue
+
+        x0, x1, y0, y1, z0, z1 = [int(v) for v in bbox]
+        corners_ijk = np.array(
+            [
+                [ix, iy, iz, 1.0]
+                for ix in (x0, max(x0, x1 - 1))
+                for iy in (y0, max(y0, y1 - 1))
+                for iz in (z0, max(z0, z1 - 1))
+            ],
+            dtype=np.float64,
+        )
+        corners_lps = (corners_ijk @ v2w.T)[:, :3]
+        min_lps = np.min(corners_lps, axis=0)
+        max_lps = np.max(corners_lps, axis=0)
+        center_ijk = np.array(
+            [(x0 + x1 - 1) * 0.5, (y0 + y1 - 1) * 0.5, (z0 + z1 - 1) * 0.5, 1.0],
+            dtype=np.float64,
+        )
+        centroid_lps = (v2w @ center_ijk)[:3]
+        out.append(
+            {
+                "segmentId": seg_id,
+                "segmentNumber": seg_num,
+                "label": seg_label,
+                "voxelCount": voxel_count,
+                "bboxIjk": [x0, x1, y0, y1, z0, z1],
+                "physicalMinLPS": _vec3_out(min_lps),
+                "physicalMaxLPS": _vec3_out(max_lps),
+                "centroidLPS": _vec3_out(centroid_lps),
+            }
+        )
+    return out
+
+
 def _stage_png_result(
     png_bytes: bytes,
     output_dir: pathlib.Path,
@@ -810,37 +1062,98 @@ def _stage_png_result(
     wl: float,
     frame_id: str,
     prefix: str,
+    rendered_w: int | None = None,
+    rendered_h: int | None = None,
+    delivered_w: int | None = None,
+    delivered_h: int | None = None,
+    downsample_factor: int = 1,
+    provider_scale: float = 1.0,
+    provider_ratio: float = 1.0,
+    user_scale_factor: float | None = None,
 ) -> dict[str, Any]:
     sha256_hex = hashlib.sha256(png_bytes).hexdigest()
     file_name = f"{prefix}-{sha256_hex[:16]}.png"
     output_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write_bytes(output_dir / file_name, png_bytes)
-    return {
+    rw = int(rendered_w if rendered_w is not None else plan["wOut"])
+    rh = int(rendered_h if rendered_h is not None else plan["hOut"])
+    dw = int(delivered_w if delivered_w is not None else rw)
+    dh = int(delivered_h if delivered_h is not None else rh)
+    raw_user_scale = float(user_scale_factor if user_scale_factor is not None else plan["scaleFactor"])
+    effective_scale = float(plan["scaleFactor"])
+    missing = bool(plan["missingFrameFlag"])
+    is_downsampled = (
+        downsample_factor > 1
+        or effective_scale < 1.0 - 1e-9
+        or provider_scale < 1.0 - 1e-9
+        or provider_ratio < 1.0 - 1e-9
+    )
+    is_native = (
+        not missing
+        and downsample_factor == 1
+        and abs(effective_scale - 1.0) <= 1e-9
+        and abs(provider_scale - 1.0) <= 1e-9
+        and dw == rw
+        and dh == rh
+    )
+    suitable_write = (not missing) and (not is_downsampled)
+    avb = plan["actualVoxelBounds"]
+    x0, x1 = int(avb["xRange"][0]), int(avb["xRange"][1])
+    y0, y1 = int(avb["yRange"][0]), int(avb["yRange"][1])
+    z0, z1 = int(avb["zRange"][0]), int(avb["zRange"][1])
+    crop_bounds_ijk = (
+        [x0, x1, y0, y1, z0, z1]
+        if (not missing and x1 > x0 and y1 > y0 and z1 > z0 and x0 >= 0 and y0 >= 0 and z0 >= 0)
+        else None
+    )
+    out_dict: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "status": "ok",
         "stagedPngFileName": file_name,
         "pngSha256": sha256_hex,
         "pngByteLength": len(png_bytes),
         "mediaType": "image/png",
-        "widthPx": int(plan["wOut"]),
-        "heightPx": int(plan["hOut"]),
+        "widthPx": dw,
+        "heightPx": dh,
+        "renderedWidthPx": rw,
+        "renderedHeightPx": rh,
+        "deliveredWidthPx": dw,
+        "deliveredHeightPx": dh,
+        "providerDownsampleRatio": _norm_zero(provider_ratio),
+        "providerDownsampleScale": _norm_zero(provider_scale),
+        "downsampleFactor": int(downsample_factor),
+        "isNativeResolution": is_native,
+        "suitableForPreciseWrite": suitable_write,
+        "cropBoundsPx": {
+            "uRange": [int(plan["cropU0"]), int(plan["cropU1"])],
+            "vRange": [int(plan["cropV0"]), int(plan["cropV1"])],
+        },
         "pixelConvention": "zero-based pixel center",
         "plane": plan["plane"],
         "sliceIndex": int(plan["sliceIndex"]),
         "actualVoxelBounds": plan["actualVoxelBounds"],
         "requestedVoxelBounds": plan["requestedVoxelBounds"],
         "clipped": bool(plan["clipped"]),
-        "missingFrameFlag": bool(plan["missingFrameFlag"]),
+        "missingFrameFlag": missing,
         "transformsApplied": {
             "rotateDeg": int(plan["rotateDeg"]),
             "flipHorizontal": bool(plan["flipHorizontal"]),
             "flipVertical": bool(plan["flipVertical"]),
-            "scaleFactor": float(plan["scaleFactor"]),
+            "flipX": bool(plan["flipHorizontal"]),
+            "flipY": bool(plan["flipVertical"]),
+            "scaleFactor": effective_scale,
+            "zoom": raw_user_scale,
+            "downsampleFactor": int(downsample_factor),
+            "cropOriginPx": [int(plan["cropU0"]), int(plan["cropV0"])],
+            "providerDownsampleScale": _norm_zero(provider_scale),
         },
         "windowWidth": float(ww),
         "windowLevel": float(wl),
         "frameId": frame_id,
     }
+    if crop_bounds_ijk is not None:
+        out_dict["cropBoundsIjk"] = crop_bounds_ijk
+    return out_dict
 
 
 def _extract_segment_mask_plane_crop(
@@ -1054,6 +1367,13 @@ def _run_slice_or_crop(
 
     max_pixels = int(raw_payload.get("maxPixels") or DEFAULT_MAX_OBSERVATION_PIXELS)
     max_scale = float(raw_payload.get("maxScaleFactor") or DEFAULT_MAX_OBSERVATION_SCALE_FACTOR)
+    raw_downsample = raw_payload.get("downsampleFactor", 1)
+    if not _is_strict_int(raw_downsample) or int(raw_downsample) < 1 or int(raw_downsample) > 16:
+        raise ObservationError("INVALID_ARGUMENT", "downsampleFactor must be an integer between 1 and 16.")
+    downsample_factor = int(raw_downsample)
+    raw_scale = float(raw_payload.get("scaleFactor", 1.0))
+    effective_scale = raw_scale / float(downsample_factor)
+    provider_scale = float(raw_payload.get("providerDownsampleScale", 1.0))
 
     plan = _plan_plane_geometry_and_crop(
         vol,
@@ -1066,7 +1386,7 @@ def _run_slice_or_crop(
         rotate_deg=int(raw_payload.get("rotateDeg", 0)),
         flip_h=bool(raw_payload.get("flipHorizontal", False)),
         flip_v=bool(raw_payload.get("flipVertical", False)),
-        scale_factor=float(raw_payload.get("scaleFactor", 1.0)),
+        scale_factor=effective_scale,
         allow_missing_frame=bool(raw_payload.get("allowMissingFrame", False)),
         max_pixels=max_pixels,
         max_scale_factor=max_scale,
@@ -1101,7 +1421,17 @@ def _run_slice_or_crop(
         gray_crop = _apply_window_u8(calibrated, ww, wl)
 
     rendered, origin_out, step_u_out, step_v_out = _apply_display_transforms(gray_crop, plan)
-    png_bytes = encode_png_gray_u8(rendered)
+    rendered_w, rendered_h = int(rendered.shape[1]), int(rendered.shape[0])
+    delivered, origin_out, step_u_out, step_v_out, deliv_w, deliv_h, provider_ratio = (
+        _apply_provider_downsample(
+            rendered,
+            origin_out,
+            step_u_out,
+            step_v_out,
+            provider_scale,
+        )
+    )
+    png_bytes = encode_png_gray_u8(delivered)
 
     result = _stage_png_result(
         png_bytes,
@@ -1111,6 +1441,14 @@ def _run_slice_or_crop(
         wl=wl,
         frame_id=vol["frameId"],
         prefix="crop" if op_name == "image.crop" else "slice",
+        rendered_w=rendered_w,
+        rendered_h=rendered_h,
+        delivered_w=deliv_w,
+        delivered_h=deliv_h,
+        downsample_factor=downsample_factor,
+        provider_scale=provider_scale,
+        provider_ratio=provider_ratio,
+        user_scale_factor=raw_scale,
     )
     result["originLPS"] = _vec3_out(origin_out)
     result["stepULPS"] = _vec3_out(step_u_out)
@@ -1119,7 +1457,7 @@ def _run_slice_or_crop(
     if emit_stderr is not None:
         emit_stderr(
             f"[spatial-worker] {op_name} plane={plan['plane']} index={plan['sliceIndex']} "
-            f"size={plan['wOut']}x{plan['hOut']} clipped={plan['clipped']} missing={plan['missingFrameFlag']}"
+            f"size={deliv_w}x{deliv_h} clipped={plan['clipped']} missing={plan['missingFrameFlag']}"
         )
     return result
 
@@ -1385,6 +1723,13 @@ def run_segmentation_overlay_operation(
 
     max_pixels = int(raw_payload.get("maxPixels") or DEFAULT_MAX_OBSERVATION_PIXELS)
     max_scale = float(raw_payload.get("maxScaleFactor") or DEFAULT_MAX_OBSERVATION_SCALE_FACTOR)
+    raw_downsample = raw_payload.get("downsampleFactor", 1)
+    if not _is_strict_int(raw_downsample) or int(raw_downsample) < 1 or int(raw_downsample) > 16:
+        raise ObservationError("INVALID_ARGUMENT", "downsampleFactor must be an integer between 1 and 16.")
+    downsample_factor = int(raw_downsample)
+    raw_scale = float(raw_payload.get("scaleFactor", 1.0))
+    effective_scale = raw_scale / float(downsample_factor)
+    provider_scale = float(raw_payload.get("providerDownsampleScale", 1.0))
 
     plan = _plan_plane_geometry_and_crop(
         vol,
@@ -1397,7 +1742,7 @@ def run_segmentation_overlay_operation(
         rotate_deg=int(raw_payload.get("rotateDeg", 0)),
         flip_h=bool(raw_payload.get("flipHorizontal", False)),
         flip_v=bool(raw_payload.get("flipVertical", False)),
-        scale_factor=float(raw_payload.get("scaleFactor", 1.0)),
+        scale_factor=effective_scale,
         allow_missing_frame=bool(raw_payload.get("allowMissingFrame", False)),
         max_pixels=max_pixels,
         max_scale_factor=max_scale,
@@ -1493,7 +1838,17 @@ def run_segmentation_overlay_operation(
     overlap_pixel_count = int(np.count_nonzero(active_count >= 2))
     rgb_u8 = np.clip(np.rint(rgb_f), 0.0, 255.0).astype(np.uint8)
     rendered_rgb, origin_out, step_u_out, step_v_out = _apply_display_transforms(rgb_u8, plan)
-    png_bytes = encode_png_rgb_u8(rendered_rgb)
+    rendered_w, rendered_h = int(rendered_rgb.shape[1]), int(rendered_rgb.shape[0])
+    delivered_rgb, origin_out, step_u_out, step_v_out, deliv_w, deliv_h, provider_ratio = (
+        _apply_provider_downsample(
+            rendered_rgb,
+            origin_out,
+            step_u_out,
+            step_v_out,
+            provider_scale,
+        )
+    )
+    png_bytes = encode_png_rgb_u8(delivered_rgb)
 
     result = _stage_png_result(
         png_bytes,
@@ -1503,6 +1858,14 @@ def run_segmentation_overlay_operation(
         wl=wl,
         frame_id=vol["frameId"],
         prefix="overlay",
+        rendered_w=rendered_w,
+        rendered_h=rendered_h,
+        delivered_w=deliv_w,
+        delivered_h=deliv_h,
+        downsample_factor=downsample_factor,
+        provider_scale=provider_scale,
+        provider_ratio=provider_ratio,
+        user_scale_factor=raw_scale,
     )
     result["originLPS"] = _vec3_out(origin_out)
     result["stepULPS"] = _vec3_out(step_u_out)
@@ -1517,3 +1880,696 @@ def run_segmentation_overlay_operation(
             f"segments={len(visible_segments)} overlapPixels={overlap_pixel_count}"
         )
     return result
+
+
+def run_image_overview_operation(
+    raw_payload: Any,
+    *,
+    emit_stderr: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Produce deterministic multi-scale overview metadata and downsampled thumbnail (MS-40)."""
+    try:
+        check_schema_version(raw_payload, SCHEMA_VERSION)
+    except GeometryValidationError as exc:
+        raise ObservationError(exc.code, exc.message, details=exc.details) from exc
+
+    allowed_in = raw_payload.get("allowedInputRoot")
+    allowed_out = raw_payload.get("allowedOutputRoot")
+    vol = _validate_volume_spec(raw_payload.get("volume"), allowed_input_root=allowed_in)
+    output_dir = _resolve_output_dir(raw_payload.get("outputDir"), allowed_output_root=allowed_out)
+
+    plane = str(raw_payload.get("plane", "axial"))
+    if plane not in ("axial", "coronal", "sagittal"):
+        raise ObservationError("INVALID_ARGUMENT", f"Unsupported plane '{plane}'.")
+
+    raw_segments = raw_payload.get("segments")
+    seg_grid_raw = raw_payload.get("segmentationGrid")
+    segment_bboxes: list[dict[str, Any]] = []
+    if seg_grid_raw is not None:
+        try:
+            seg_grid = validate_regular_grid(seg_grid_raw)
+        except GeometryValidationError as exc:
+            raise ObservationError(exc.code, exc.message, details=exc.details) from exc
+        _assert_volume_segmentation_grid_match(vol["grid"], seg_grid)
+        if isinstance(raw_segments, list):
+            segment_bboxes = _compute_segment_bounding_boxes(vol, raw_segments)
+
+    nx, ny, nz = vol["dims"]
+    if plane == "axial":
+        w0, h0, axis_dim, axis_idx = nx, ny, nz, 2
+    elif plane == "coronal":
+        w0, h0, axis_dim, axis_idx = nx, nz, ny, 1
+    else:
+        w0, h0, axis_dim, axis_idx = ny, nz, nx, 0
+
+    raw_ds = raw_payload.get("downsampleFactor")
+    if raw_ds is not None:
+        if not _is_strict_int(raw_ds) or int(raw_ds) < 1 or int(raw_ds) > 16:
+            raise ObservationError("INVALID_ARGUMENT", "downsampleFactor must be an integer in 1..16.")
+        downsample_factor = int(raw_ds)
+    else:
+        max_edge = max(w0, h0)
+        if max_edge > DEFAULT_OVERVIEW_MAX_EDGE_PX:
+            downsample_factor = min(16, int(math.ceil(float(max_edge) / float(DEFAULT_OVERVIEW_MAX_EDGE_PX))))
+        else:
+            downsample_factor = 2 if min(w0, h0) >= 4 else 1
+
+    raw_stride = raw_payload.get("sliceStride")
+    if raw_stride is not None:
+        if not _is_strict_int(raw_stride) or int(raw_stride) < 1:
+            raise ObservationError("INVALID_ARGUMENT", "sliceStride must be a positive integer.")
+        slice_stride = int(raw_stride)
+    else:
+        slice_stride = max(1, axis_dim // 8)
+
+    covered_slices = list(range(0, axis_dim, slice_stride))
+
+    raw_rep_slice = raw_payload.get("representativeSliceIndex")
+    if raw_rep_slice is not None:
+        if not _is_strict_int(raw_rep_slice):
+            raise ObservationError("INVALID_ARGUMENT", "representativeSliceIndex must be an integer.")
+        rep_slice = int(raw_rep_slice)
+        if not (0 <= rep_slice < axis_dim):
+            raise ObservationError(
+                "INVALID_ARGUMENT",
+                f"representativeSliceIndex {rep_slice} is out of bounds for {plane} plane (0..{axis_dim - 1}).",
+            )
+    else:
+        non_empty_ranges = [
+            (b["bboxIjk"][axis_idx * 2], b["bboxIjk"][axis_idx * 2 + 1])
+            for b in segment_bboxes
+            if b["bboxIjk"] is not None
+        ]
+        if non_empty_ranges:
+            lo = min(r[0] for r in non_empty_ranges)
+            hi = max(r[1] for r in non_empty_ranges)
+            rep_slice = max(0, min(axis_dim - 1, (lo + hi - 1) // 2))
+        else:
+            rep_slice = axis_dim // 2
+
+    max_pixels = int(raw_payload.get("maxPixels") or DEFAULT_MAX_OBSERVATION_PIXELS)
+    provider_scale = float(raw_payload.get("providerDownsampleScale", 1.0))
+    opacity = float(raw_payload.get("opacity", 0.45))
+    if not math.isfinite(opacity) or opacity < 0.0 or opacity > 1.0:
+        raise ObservationError("INVALID_ARGUMENT", "opacity must be in [0, 1].")
+
+    effective_scale = 1.0 / float(downsample_factor)
+    plan = _plan_plane_geometry_and_crop(
+        vol,
+        plane=plane,
+        raw_slice_index=rep_slice,
+        raw_crop=None,
+        raw_center_lps=None,
+        raw_size_px=None,
+        raw_extent_mm=None,
+        rotate_deg=int(raw_payload.get("rotateDeg", 0)),
+        flip_h=bool(raw_payload.get("flipHorizontal", False)),
+        flip_v=bool(raw_payload.get("flipVertical", False)),
+        scale_factor=effective_scale,
+        allow_missing_frame=False,
+        max_pixels=max_pixels,
+        max_scale_factor=DEFAULT_MAX_OBSERVATION_SCALE_FACTOR,
+    )
+
+    with _open_volume_view(vol) as vol_zyx:
+        calibrated = _extract_calibrated_plane_crop(
+            vol_zyx,
+            vol,
+            plane,
+            rep_slice,
+            plan["cropU0"],
+            plan["cropU1"],
+            plan["cropV0"],
+            plan["cropV1"],
+        )
+    ww, wl = _resolve_window_level(
+        calibrated,
+        vol["unit"],
+        raw_payload.get("windowWidth"),
+        raw_payload.get("windowLevel"),
+    )
+    gray_u8 = _apply_window_u8(calibrated, ww, wl)
+
+    if isinstance(raw_segments, list) and len(raw_segments) > 0:
+        rgb_f = np.stack([gray_u8, gray_u8, gray_u8], axis=-1).astype(np.float64)
+        for idx, seg in enumerate(raw_segments):
+            seg_num = int(seg.get("segmentNumber", idx + 1))
+            raw_color = seg.get("colorRgb")
+            if (
+                isinstance(raw_color, (list, tuple))
+                and len(raw_color) == 3
+                and all(_is_strict_int(c) and 0 <= c <= 255 for c in raw_color)
+            ):
+                color_rgb = [int(raw_color[0]), int(raw_color[1]), int(raw_color[2])]
+            else:
+                pal = DEFAULT_SEGMENT_PALETTE[(seg_num - 1) % len(DEFAULT_SEGMENT_PALETTE)]
+                color_rgb = [pal[0], pal[1], pal[2]]
+            mask_2d = _extract_segment_mask_plane_crop(
+                checkpoint_manifest=seg["checkpointManifest"],
+                checkpoint_payload_path=seg.get("checkpointPayloadPath"),
+                allowed_input_root=allowed_in,
+                plane=plane,
+                slice_index=rep_slice,
+                crop_u0=plan["cropU0"],
+                crop_u1=plan["cropU1"],
+                crop_v0=plan["cropV0"],
+                crop_v1=plan["cropV1"],
+            )
+            mask_bool = mask_2d > 0
+            if np.any(mask_bool):
+                color_arr = np.asarray(color_rgb, dtype=np.float64)
+                rgb_f[mask_bool] = (1.0 - opacity) * rgb_f[mask_bool] + opacity * color_arr
+        base_img = np.clip(np.rint(rgb_f), 0.0, 255.0).astype(np.uint8)
+        is_rgb = True
+    else:
+        base_img = gray_u8
+        is_rgb = False
+
+    rendered, origin_out, step_u_out, step_v_out = _apply_display_transforms(base_img, plan)
+    rendered_w, rendered_h = int(rendered.shape[1]), int(rendered.shape[0])
+    delivered, origin_out, step_u_out, step_v_out, deliv_w, deliv_h, provider_ratio = (
+        _apply_provider_downsample(
+            rendered,
+            origin_out,
+            step_u_out,
+            step_v_out,
+            provider_scale,
+        )
+    )
+    png_bytes = encode_png_rgb_u8(delivered) if is_rgb else encode_png_gray_u8(delivered)
+    sha256_hex = hashlib.sha256(png_bytes).hexdigest()
+    file_name = f"overview-{sha256_hex[:16]}.png"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(output_dir / file_name, png_bytes)
+
+    geom_meta = _compute_volume_orientation_and_coverage(vol)
+    is_native = (
+        downsample_factor == 1
+        and abs(provider_scale - 1.0) <= 1e-9
+        and deliv_w == rendered_w
+        and deliv_h == rendered_h
+    )
+
+    if emit_stderr is not None:
+        emit_stderr(
+            f"[spatial-worker] image.overview plane={plane} repSlice={rep_slice} "
+            f"downsample={downsample_factor} stride={slice_stride} size={deliv_w}x{deliv_h}"
+        )
+
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "status": "ok",
+        "stagedPngFileName": file_name,
+        "pngSha256": sha256_hex,
+        "pngByteLength": len(png_bytes),
+        "mediaType": "image/png",
+        "frameId": vol["frameId"],
+        "dimensionsXYZ": geom_meta["dimensionsXYZ"],
+        "spacingMm": geom_meta["spacingMm"],
+        "orientation": geom_meta["orientation"],
+        "physicalCoverageMinLPS": geom_meta["physicalCoverageMinLPS"],
+        "physicalCoverageMaxLPS": geom_meta["physicalCoverageMaxLPS"],
+        "physicalExtentMm": geom_meta["physicalExtentMm"],
+        "plane": plane,
+        "representativeSliceIndex": rep_slice,
+        "downsampleFactor": downsample_factor,
+        "sliceStride": slice_stride,
+        "coveredSliceIndices": covered_slices,
+        "totalSlicesAlongPlane": int(axis_dim),
+        "segmentBoundingBoxes": segment_bboxes,
+        "renderedWidthPx": rendered_w,
+        "renderedHeightPx": rendered_h,
+        "widthPx": deliv_w,
+        "heightPx": deliv_h,
+        "deliveredWidthPx": deliv_w,
+        "deliveredHeightPx": deliv_h,
+        "providerDownsampleRatio": _norm_zero(provider_ratio),
+        "providerDownsampleScale": _norm_zero(provider_scale),
+        "pixelConvention": "zero-based pixel center",
+        "originLPS": _vec3_out(origin_out),
+        "stepULPS": _vec3_out(step_u_out),
+        "stepVLPS": _vec3_out(step_v_out),
+        "transformsApplied": {
+            "rotateDeg": int(plan["rotateDeg"]),
+            "flipHorizontal": bool(plan["flipHorizontal"]),
+            "flipVertical": bool(plan["flipVertical"]),
+            "flipX": bool(plan["flipHorizontal"]),
+            "flipY": bool(plan["flipVertical"]),
+            "scaleFactor": effective_scale,
+            "zoom": effective_scale,
+            "downsampleFactor": downsample_factor,
+            "cropOriginPx": [0, 0],
+            "providerDownsampleScale": _norm_zero(provider_scale),
+        },
+        "windowWidth": float(ww),
+        "windowLevel": float(wl),
+        "isNativeResolution": is_native,
+        "suitableForPreciseWrite": False,
+    }
+
+
+def run_image_montage_operation(
+    raw_payload: Any,
+    *,
+    emit_stderr: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Render an ordered multi-slice montage PNG with exact per-tile LPS mapping (MS-40)."""
+    try:
+        check_schema_version(raw_payload, SCHEMA_VERSION)
+    except GeometryValidationError as exc:
+        raise ObservationError(exc.code, exc.message, details=exc.details) from exc
+
+    allowed_in = raw_payload.get("allowedInputRoot")
+    allowed_out = raw_payload.get("allowedOutputRoot")
+    vol = _validate_volume_spec(raw_payload.get("volume"), allowed_input_root=allowed_in)
+    output_dir = _resolve_output_dir(raw_payload.get("outputDir"), allowed_output_root=allowed_out)
+
+    plane = str(raw_payload.get("plane", "axial"))
+    if plane not in ("axial", "coronal", "sagittal"):
+        raise ObservationError("INVALID_ARGUMENT", f"Unsupported plane '{plane}'.")
+
+    raw_slice_indices = raw_payload.get("sliceIndices")
+    if (
+        not isinstance(raw_slice_indices, list)
+        or len(raw_slice_indices) == 0
+        or len(raw_slice_indices) > DEFAULT_MAX_MONTAGE_TILES
+        or not all(_is_strict_int(v) for v in raw_slice_indices)
+    ):
+        raise ObservationError(
+            "INVALID_ARGUMENT",
+            f"sliceIndices must be a non-empty list of integers (max {DEFAULT_MAX_MONTAGE_TILES}).",
+        )
+    slice_indices = [int(v) for v in raw_slice_indices]
+    tile_count = len(slice_indices)
+
+    raw_stride = raw_payload.get("stride")
+    stride_out: int | None = int(raw_stride) if _is_strict_int(raw_stride) and int(raw_stride) >= 1 else None
+
+    raw_cols = raw_payload.get("columns")
+    raw_rows = raw_payload.get("rows")
+    if raw_cols is not None:
+        if not _is_strict_int(raw_cols) or int(raw_cols) < 1:
+            raise ObservationError("INVALID_ARGUMENT", "columns must be a positive integer.")
+        columns = int(raw_cols)
+    else:
+        columns = int(math.ceil(math.sqrt(tile_count)))
+
+    if raw_rows is not None:
+        if not _is_strict_int(raw_rows) or int(raw_rows) < 1:
+            raise ObservationError("INVALID_ARGUMENT", "rows must be a positive integer.")
+        rows = int(raw_rows)
+    else:
+        rows = int(math.ceil(float(tile_count) / float(columns)))
+
+    if columns * rows < tile_count:
+        raise ObservationError(
+            "INVALID_ARGUMENT",
+            f"Montage grid {columns}x{rows} cannot hold {tile_count} tiles.",
+        )
+
+    gutter_px = int(raw_payload.get("gutterPx", 0))
+    if gutter_px < 0 or gutter_px > 32:
+        raise ObservationError("INVALID_ARGUMENT", "gutterPx must be in 0..32.")
+
+    raw_segments = raw_payload.get("segments")
+    seg_grid_raw = raw_payload.get("segmentationGrid")
+    has_seg = False
+    if seg_grid_raw is not None:
+        try:
+            seg_grid = validate_regular_grid(seg_grid_raw)
+        except GeometryValidationError as exc:
+            raise ObservationError(exc.code, exc.message, details=exc.details) from exc
+        _assert_volume_segmentation_grid_match(vol["grid"], seg_grid)
+        if not isinstance(raw_segments, list):
+            raise ObservationError("INVALID_ARGUMENT", "segments must be an array when segmentationGrid is supplied.")
+        has_seg = True
+
+    opacity = float(raw_payload.get("opacity", 0.45))
+    if not math.isfinite(opacity) or opacity < 0.0 or opacity > 1.0:
+        raise ObservationError("INVALID_ARGUMENT", "opacity must be in [0, 1].")
+
+    raw_downsample = raw_payload.get("downsampleFactor", 1)
+    if not _is_strict_int(raw_downsample) or int(raw_downsample) < 1 or int(raw_downsample) > 16:
+        raise ObservationError("INVALID_ARGUMENT", "downsampleFactor must be an integer in 1..16.")
+    downsample_factor = int(raw_downsample)
+    raw_scale = float(raw_payload.get("scaleFactor", 1.0))
+    effective_scale = raw_scale / float(downsample_factor)
+    provider_scale = float(raw_payload.get("providerDownsampleScale", 1.0))
+    allow_missing_frames = bool(raw_payload.get("allowMissingFrames", True))
+    rotate_deg = int(raw_payload.get("rotateDeg", 0))
+    flip_h = bool(raw_payload.get("flipHorizontal", False))
+    flip_v = bool(raw_payload.get("flipVertical", False))
+    max_pixels = int(raw_payload.get("maxPixels") or DEFAULT_MAX_OBSERVATION_PIXELS)
+    max_scale = float(raw_payload.get("maxScaleFactor") or DEFAULT_MAX_OBSERVATION_SCALE_FACTOR)
+
+    tile_plans: list[dict[str, Any]] = []
+    for s_idx in slice_indices:
+        tile_plans.append(
+            _plan_plane_geometry_and_crop(
+                vol,
+                plane=plane,
+                raw_slice_index=s_idx,
+                raw_crop=raw_payload.get("crop"),
+                raw_center_lps=raw_payload.get("centerLPS"),
+                raw_size_px=raw_payload.get("sizePx"),
+                raw_extent_mm=raw_payload.get("extentMm"),
+                rotate_deg=rotate_deg,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                scale_factor=effective_scale,
+                allow_missing_frame=allow_missing_frames,
+                max_pixels=max_pixels,
+                max_scale_factor=max_scale,
+            )
+        )
+
+    tile_w = int(tile_plans[0]["wOut"])
+    tile_h = int(tile_plans[0]["hOut"])
+    w_ren = columns * tile_w + (columns - 1) * gutter_px
+    h_ren = rows * tile_h + (rows - 1) * gutter_px
+    total_ren_pixels = w_ren * h_ren
+    if total_ren_pixels > max_pixels:
+        raise ObservationError(
+            "LIMIT_EXCEEDED",
+            f"Requested montage ({w_ren}x{h_ren} = {total_ren_pixels} pixels) exceeds maximum budget ({max_pixels} pixels).",
+            details={
+                "widthPx": w_ren,
+                "heightPx": h_ren,
+                "requestedPixels": total_ren_pixels,
+                "maxPixels": max_pixels,
+            },
+            suggestions=[
+                "Reduce tile count, increase downsampleFactor, or narrow crop bounds so montage stays within pixel budget."
+            ],
+        )
+
+    first_valid_plan = next((p for p in tile_plans if not p["missingFrameFlag"]), None)
+    if (
+        _is_finite_num(raw_payload.get("windowWidth"))
+        and _is_finite_num(raw_payload.get("windowLevel"))
+    ):
+        ww, wl = _resolve_window_level(
+            None,
+            vol["unit"],
+            raw_payload.get("windowWidth"),
+            raw_payload.get("windowLevel"),
+        )
+    elif first_valid_plan is not None:
+        with _open_volume_view(vol) as vol_zyx:
+            sample_cal = _extract_calibrated_plane_crop(
+                vol_zyx,
+                vol,
+                plane,
+                first_valid_plan["sliceIndex"],
+                first_valid_plan["cropU0"],
+                first_valid_plan["cropU1"],
+                first_valid_plan["cropV0"],
+                first_valid_plan["cropV1"],
+            )
+        ww, wl = _resolve_window_level(
+            sample_cal,
+            vol["unit"],
+            raw_payload.get("windowWidth"),
+            raw_payload.get("windowLevel"),
+        )
+    else:
+        ww, wl = _resolve_window_level(
+            None,
+            vol["unit"],
+            raw_payload.get("windowWidth"),
+            raw_payload.get("windowLevel"),
+        )
+
+    if has_seg:
+        canvas = np.zeros((h_ren, w_ren, 3), dtype=np.uint8)
+    else:
+        canvas = np.zeros((h_ren, w_ren), dtype=np.uint8)
+
+    seg_specs: list[dict[str, Any]] = []
+    if has_seg and isinstance(raw_segments, list):
+        for idx, seg in enumerate(raw_segments):
+            seg_id = str(seg.get("segmentId") or "").strip()
+            seg_num = int(seg.get("segmentNumber", idx + 1))
+            seg_label = str(seg.get("label") or seg_id)
+            raw_color = seg.get("colorRgb")
+            if (
+                isinstance(raw_color, (list, tuple))
+                and len(raw_color) == 3
+                and all(_is_strict_int(c) and 0 <= c <= 255 for c in raw_color)
+            ):
+                color_rgb = [int(raw_color[0]), int(raw_color[1]), int(raw_color[2])]
+            else:
+                pal = DEFAULT_SEGMENT_PALETTE[(seg_num - 1) % len(DEFAULT_SEGMENT_PALETTE)]
+                color_rgb = [pal[0], pal[1], pal[2]]
+            seg_specs.append(
+                {
+                    "segmentId": seg_id,
+                    "segmentNumber": seg_num,
+                    "label": seg_label,
+                    "colorRgb": color_rgb,
+                    "checkpointManifest": seg["checkpointManifest"],
+                    "checkpointPayloadPath": seg.get("checkpointPayloadPath"),
+                    "hitTotal": 0,
+                }
+            )
+
+    rendered_tiles_meta: list[dict[str, Any]] = []
+    valid_count = 0
+    missing_count = 0
+
+    with _open_volume_view(vol) as vol_zyx:
+        for tile_idx, plan in enumerate(tile_plans):
+            row = tile_idx // columns
+            col = tile_idx % columns
+            x_ren = col * (tile_w + gutter_px)
+            y_ren = row * (tile_h + gutter_px)
+            missing = bool(plan["missingFrameFlag"])
+
+            if missing:
+                missing_count += 1
+                blank_shape = (plan["hCrop"], plan["wCrop"], 3) if has_seg else (plan["hCrop"], plan["wCrop"])
+                blank = np.zeros(blank_shape, dtype=np.uint8)
+                rendered_tile, origin_t, step_u_t, step_v_t = _apply_display_transforms(blank, plan)
+                canvas[y_ren : y_ren + tile_h, x_ren : x_ren + tile_w] = 0
+            else:
+                valid_count += 1
+                calibrated = _extract_calibrated_plane_crop(
+                    vol_zyx,
+                    vol,
+                    plane,
+                    plan["sliceIndex"],
+                    plan["cropU0"],
+                    plan["cropU1"],
+                    plan["cropV0"],
+                    plan["cropV1"],
+                )
+                gray_u8 = _apply_window_u8(calibrated, ww, wl)
+                if has_seg:
+                    rgb_f = np.stack([gray_u8, gray_u8, gray_u8], axis=-1).astype(np.float64)
+                    for sp in seg_specs:
+                        mask_2d = _extract_segment_mask_plane_crop(
+                            checkpoint_manifest=sp["checkpointManifest"],
+                            checkpoint_payload_path=sp["checkpointPayloadPath"],
+                            allowed_input_root=allowed_in,
+                            plane=plane,
+                            slice_index=plan["sliceIndex"],
+                            crop_u0=plan["cropU0"],
+                            crop_u1=plan["cropU1"],
+                            crop_v0=plan["cropV0"],
+                            crop_v1=plan["cropV1"],
+                        )
+                        mask_bool = mask_2d > 0
+                        hits = int(np.count_nonzero(mask_bool))
+                        if hits > 0:
+                            sp["hitTotal"] += hits
+                            color_arr = np.asarray(sp["colorRgb"], dtype=np.float64)
+                            rgb_f[mask_bool] = (1.0 - opacity) * rgb_f[mask_bool] + opacity * color_arr
+                    tile_img = np.clip(np.rint(rgb_f), 0.0, 255.0).astype(np.uint8)
+                else:
+                    tile_img = gray_u8
+
+                rendered_tile, origin_t, step_u_t, step_v_t = _apply_display_transforms(tile_img, plan)
+                canvas[y_ren : y_ren + tile_h, x_ren : x_ren + tile_w] = rendered_tile
+
+            rendered_tiles_meta.append(
+                {
+                    "tileIndex": tile_idx,
+                    "row": row,
+                    "col": col,
+                    "xRen": x_ren,
+                    "yRen": y_ren,
+                    "wRen": tile_w,
+                    "hRen": tile_h,
+                    "plan": plan,
+                    "missing": missing,
+                    "originRen": origin_t,
+                    "stepURen": step_u_t,
+                    "stepVRen": step_v_t,
+                }
+            )
+
+    if not _is_finite_num(provider_scale) or provider_scale <= 0.0 or provider_scale > 1.0:
+        raise ObservationError(
+            "INVALID_ARGUMENT",
+            "providerDownsampleScale must be in (0, 1].",
+            details={"field": "providerDownsampleScale"},
+        )
+
+    if abs(provider_scale - 1.0) > 1e-9:
+        w_deliv = max(1, int(round(w_ren * provider_scale)))
+        h_deliv = max(1, int(round(h_ren * provider_scale)))
+        s_u = float(w_deliv) / float(w_ren)
+        s_v = float(h_deliv) / float(h_ren)
+        u_idx = np.clip(
+            np.floor((np.arange(w_deliv, dtype=np.float64) + 0.5) / s_u).astype(np.int64),
+            0,
+            w_ren - 1,
+        )
+        v_idx = np.clip(
+            np.floor((np.arange(h_deliv, dtype=np.float64) + 0.5) / s_v).astype(np.int64),
+            0,
+            h_ren - 1,
+        )
+        delivered_canvas = np.ascontiguousarray(canvas[v_idx[:, None], u_idx[None, :]])
+        provider_ratio = _norm_zero(min(s_u, s_v))
+    else:
+        w_deliv, h_deliv = w_ren, h_ren
+        s_u, s_v = 1.0, 1.0
+        delivered_canvas = np.ascontiguousarray(canvas)
+        provider_ratio = 1.0
+
+    is_downsampled_global = (
+        downsample_factor > 1
+        or effective_scale < 1.0 - 1e-9
+        or provider_scale < 1.0 - 1e-9
+        or provider_ratio < 1.0 - 1e-9
+    )
+    is_native_global = (
+        missing_count == 0
+        and downsample_factor == 1
+        and abs(effective_scale - 1.0) <= 1e-9
+        and abs(provider_scale - 1.0) <= 1e-9
+    )
+
+    tiles_out: list[dict[str, Any]] = []
+    for tm in rendered_tiles_meta:
+        x_ren = int(tm["xRen"])
+        y_ren = int(tm["yRen"])
+        tw_ren = int(tm["wRen"])
+        th_ren = int(tm["hRen"])
+        if abs(provider_scale - 1.0) > 1e-9:
+            x_d = int(round(x_ren * s_u))
+            y_d = int(round(y_ren * s_v))
+            w_d = max(1, int(round((x_ren + tw_ren) * s_u)) - x_d)
+            h_d = max(1, int(round((y_ren + th_ren) * s_v)) - y_d)
+            offset_u = (x_d + 0.5) / s_u - 0.5 - x_ren
+            offset_v = (y_d + 0.5) / s_v - 0.5 - y_ren
+            origin_d = tm["originRen"] + offset_u * tm["stepURen"] + offset_v * tm["stepVRen"]
+            step_u_d = tm["stepURen"] / s_u
+            step_v_d = tm["stepVRen"] / s_v
+        else:
+            x_d, y_d, w_d, h_d = x_ren, y_ren, tw_ren, th_ren
+            origin_d = tm["originRen"]
+            step_u_d = tm["stepURen"]
+            step_v_d = tm["stepVRen"]
+
+        plan = tm["plan"]
+        missing = bool(tm["missing"])
+        tile_native = (
+            not missing
+            and downsample_factor == 1
+            and abs(effective_scale - 1.0) <= 1e-9
+            and abs(provider_scale - 1.0) <= 1e-9
+        )
+        tile_suitable_write = (not missing) and (not is_downsampled_global)
+        tiles_out.append(
+            {
+                "tileIndex": int(tm["tileIndex"]),
+                "row": int(tm["row"]),
+                "col": int(tm["col"]),
+                "pixelRect": {"x": x_d, "y": y_d, "width": w_d, "height": h_d},
+                "renderedPixelRect": {"x": x_ren, "y": y_ren, "width": tw_ren, "height": th_ren},
+                "plane": plane,
+                "sliceIndex": int(plan["sliceIndex"]),
+                "missingFrame": missing,
+                "clipped": bool(plan["clipped"]),
+                "actualVoxelBounds": plan["actualVoxelBounds"],
+                "requestedVoxelBounds": plan["requestedVoxelBounds"],
+                "pixelConvention": "zero-based pixel center",
+                "originLPS": _vec3_out(origin_d),
+                "stepULPS": _vec3_out(step_u_d),
+                "stepVLPS": _vec3_out(step_v_d),
+                "transformApplied": {
+                    "flipHorizontal": flip_h,
+                    "flipVertical": flip_v,
+                    "flipX": flip_h,
+                    "flipY": flip_v,
+                    "rotateDeg": rotate_deg,
+                    "zoom": raw_scale,
+                    "scaleFactor": effective_scale,
+                    "downsampleFactor": downsample_factor,
+                    "cropOriginPx": [int(plan["cropU0"]), int(plan["cropV0"])],
+                    "providerDownsampleScale": _norm_zero(provider_scale),
+                },
+                "suitableForPreciseWrite": tile_suitable_write,
+                "isNativeResolution": tile_native,
+            }
+        )
+
+    png_bytes = encode_png_rgb_u8(delivered_canvas) if has_seg else encode_png_gray_u8(delivered_canvas)
+    sha256_hex = hashlib.sha256(png_bytes).hexdigest()
+    file_name = f"montage-{sha256_hex[:16]}.png"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(output_dir / file_name, png_bytes)
+
+    out: dict[str, Any] = {
+        "schemaVersion": SCHEMA_VERSION,
+        "status": "ok",
+        "stagedPngFileName": file_name,
+        "pngSha256": sha256_hex,
+        "pngByteLength": len(png_bytes),
+        "mediaType": "image/png",
+        "plane": plane,
+        "columns": columns,
+        "rows": rows,
+        "gutterPx": gutter_px,
+        "tileCount": tile_count,
+        "validTileCount": valid_count,
+        "missingFrameCount": missing_count,
+        "sliceIndices": slice_indices,
+        "stride": stride_out,
+        "renderedWidthPx": w_ren,
+        "renderedHeightPx": h_ren,
+        "widthPx": w_deliv,
+        "heightPx": h_deliv,
+        "deliveredWidthPx": w_deliv,
+        "deliveredHeightPx": h_deliv,
+        "providerDownsampleRatio": _norm_zero(provider_ratio),
+        "providerDownsampleScale": _norm_zero(provider_scale),
+        "downsampleFactor": downsample_factor,
+        "windowWidth": float(ww),
+        "windowLevel": float(wl),
+        "frameId": vol["frameId"],
+        "suitableForPreciseWrite": (missing_count == 0) and (not is_downsampled_global),
+        "isNativeResolution": is_native_global,
+        "tiles": tiles_out,
+    }
+    if has_seg:
+        out["visibleSegments"] = [
+            {
+                "segmentId": sp["segmentId"],
+                "segmentNumber": sp["segmentNumber"],
+                "label": sp["label"],
+                "colorRgb": sp["colorRgb"],
+                "opacity": opacity,
+                "hitPixelCount": int(sp["hitTotal"]),
+            }
+            for sp in seg_specs
+        ]
+
+    if emit_stderr is not None:
+        emit_stderr(
+            f"[spatial-worker] image.montage plane={plane} tiles={tile_count} "
+            f"missing={missing_count} size={w_deliv}x{h_deliv}"
+        )
+    return out
