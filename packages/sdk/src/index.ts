@@ -223,6 +223,30 @@ import {
   scanPaxTarStream,
   verifyProjectBundleManifest,
   verifyProjectBundleStream,
+  WORKSPACE_BACKUP_FILE_EXTENSION,
+  WORKSPACE_BACKUP_FORMAT_ID,
+  WORKSPACE_BACKUP_FORMAT_VERSION,
+  WORKSPACE_BACKUP_MANIFEST_PATH,
+  WORKSPACE_BACKUP_MEDIA_TYPE,
+  WORKSPACE_BACKUP_SQLITE_PATH,
+  type WorkspaceBackupAssetEntry,
+  type WorkspaceBackupExcludedTransientState,
+  type WorkspaceBackupInput,
+  type WorkspaceBackupInventorySummary,
+  type WorkspaceBackupManifest,
+  type WorkspaceBackupOutput,
+  WorkspaceBackupOutputSchema,
+  type WorkspaceBackupRecord,
+  type WorkspaceBackupVerifyIssue,
+  type WorkspaceBackupVerifyReport,
+  type WorkspaceInspectBackupOutput,
+  WorkspaceInspectBackupOutputSchema,
+  type WorkspaceRestoreInput,
+  type WorkspaceRestoreOutput,
+  WorkspaceRestoreOutputSchema,
+  type WorkspaceRestoreSource,
+  verifyWorkspaceBackupManifest,
+  verifyWorkspaceBackupStream,
   type RegularGrid,
   type RecomputeComparisonStatus,
   type ReplayMissingEvidenceReason,
@@ -574,6 +598,27 @@ export {
   scanPaxTarStream,
   verifyProjectBundleManifest,
   verifyProjectBundleStream,
+  WORKSPACE_BACKUP_FILE_EXTENSION,
+  WORKSPACE_BACKUP_FORMAT_ID,
+  WORKSPACE_BACKUP_FORMAT_VERSION,
+  WORKSPACE_BACKUP_MANIFEST_PATH,
+  WORKSPACE_BACKUP_MEDIA_TYPE,
+  WORKSPACE_BACKUP_SQLITE_PATH,
+  type WorkspaceBackupAssetEntry,
+  type WorkspaceBackupExcludedTransientState,
+  type WorkspaceBackupInput,
+  type WorkspaceBackupInventorySummary,
+  type WorkspaceBackupManifest,
+  type WorkspaceBackupOutput,
+  type WorkspaceBackupRecord,
+  type WorkspaceBackupVerifyIssue,
+  type WorkspaceBackupVerifyReport,
+  type WorkspaceInspectBackupOutput,
+  type WorkspaceRestoreInput,
+  type WorkspaceRestoreOutput,
+  type WorkspaceRestoreSource,
+  verifyWorkspaceBackupManifest,
+  verifyWorkspaceBackupStream,
   type SceneLayoutMode,
   type ScenePlane,
   type SceneCamera3D,
@@ -774,6 +819,37 @@ export interface ProjectImportResult {
   readonly data: ProjectImportOutput
   readonly receipt: OperationReceipt
   readonly replayed: boolean
+}
+
+export interface WorkspaceBackupOptions {
+  readonly workspaceId?: string
+  readonly backupId?: string
+  readonly maxOutputBytes?: number
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface WorkspaceBackupResult {
+  readonly data: WorkspaceBackupOutput
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface WorkspaceInspectBackupOptions {
+  readonly workspaceId?: string
+  readonly signal?: AbortSignal
+}
+
+export interface WorkspaceRestoreOptions {
+  readonly backupBytes?: Uint8Array | ArrayBuffer
+  readonly backupPath?: string
+  readonly source?: WorkspaceRestoreSource
+  readonly targetWorkspaceDir: string
+  readonly sourceWorkspaceDir?: string
+  readonly sourceQuiesced?: boolean
+  readonly maxRestoreBytes?: number
+  readonly maxRestoreEntries?: number
+  readonly signal?: AbortSignal
 }
 
 export interface ReviewSubmitAsIsOptions {
@@ -7959,7 +8035,15 @@ export class MedicalSpatialClient {
       readonly importProject: (
         options: Omit<ProjectImportOptions, "workspaceId">,
       ) => Promise<ProjectImportResult>
+      readonly backup: (
+        options?: Omit<WorkspaceBackupOptions, "workspaceId">,
+      ) => Promise<WorkspaceBackupResult>
+      readonly inspectBackup: (
+        backupId: string,
+        options?: Omit<WorkspaceInspectBackupOptions, "workspaceId">,
+      ) => Promise<WorkspaceInspectBackupOutput>
     }
+    restore: (options: WorkspaceRestoreOptions) => Promise<WorkspaceRestoreOutput>
   }
 
   readonly artifacts: {
@@ -8019,7 +8103,14 @@ export class MedicalSpatialClient {
             this.workspaceInspect({ ...opts, workspaceId }),
           importProject: (opts: Omit<ProjectImportOptions, "workspaceId">) =>
             this.importProject({ ...opts, workspaceId }),
+          backup: (opts?: Omit<WorkspaceBackupOptions, "workspaceId">) =>
+            this.backupWorkspace({ ...opts, workspaceId }),
+          inspectBackup: (
+            backupId: string,
+            opts?: Omit<WorkspaceInspectBackupOptions, "workspaceId">,
+          ) => this.inspectWorkspaceBackup(backupId, { ...opts, workspaceId }),
         }),
+      restore: (opts: WorkspaceRestoreOptions) => this.restoreWorkspace(opts),
     })
 
     this.artifacts = Object.freeze({
@@ -8239,6 +8330,161 @@ export class MedicalSpatialClient {
       receipt: parsedReceipt,
       replayed: Boolean(syncRes.replayed),
     }
+  }
+
+  async backupWorkspace(
+    options: WorkspaceBackupOptions = {},
+  ): Promise<WorkspaceBackupResult> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "workspace.backup",
+    )
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-ws-backup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/v1/workspaces/${encodeURIComponent(workspaceId)}/backup`,
+      {
+        method: "POST",
+        headers: this.buildHeaders({
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        }),
+        body: JSON.stringify({
+          ...(options.backupId ? { backupId: options.backupId } : {}),
+          ...(options.maxOutputBytes !== undefined
+            ? { maxOutputBytes: options.maxOutputBytes }
+            : {}),
+        }),
+        signal: options.signal,
+      },
+    )
+    if (!res.ok) {
+      await this.throwForErrorResponse(res, "workspace.backup")
+    }
+    const parsedBody = SyncOperationResponseSchema.parse(await res.json())
+    const parsedData = WorkspaceBackupOutputSchema.parse(parsedBody.data)
+    if (!parsedBody.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing operation receipt from workspace.backup.",
+        httpStatus: res.status,
+        retryable: false,
+        operationId: "workspace.backup",
+      })
+    }
+    return {
+      data: parsedData,
+      receipt: OperationReceiptSchema.parse(parsedBody.receipt),
+      replayed: Boolean(parsedBody.replayed),
+    }
+  }
+
+  async inspectWorkspaceBackup(
+    backupId: string,
+    options: WorkspaceInspectBackupOptions = {},
+  ): Promise<WorkspaceInspectBackupOutput> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "workspace.inspectBackup",
+    )
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/v1/workspaces/${encodeURIComponent(workspaceId)}/backups/${encodeURIComponent(backupId)}`,
+      {
+        method: "GET",
+        headers: this.buildHeaders(),
+        signal: options.signal,
+      },
+    )
+    if (!res.ok) {
+      await this.throwForErrorResponse(res, "workspace.inspectBackup")
+    }
+    const parsedBody = SyncOperationResponseSchema.parse(await res.json())
+    return WorkspaceInspectBackupOutputSchema.parse(parsedBody.data)
+  }
+
+  async restoreWorkspace(
+    options: WorkspaceRestoreOptions,
+  ): Promise<WorkspaceRestoreOutput> {
+    if (options.backupBytes !== undefined) {
+      const qs = new URLSearchParams({
+        targetWorkspaceDir: options.targetWorkspaceDir,
+      })
+      if (options.sourceWorkspaceDir) {
+        qs.set("sourceWorkspaceDir", options.sourceWorkspaceDir)
+      }
+      if (options.sourceQuiesced !== undefined) {
+        qs.set("sourceQuiesced", String(options.sourceQuiesced))
+      }
+      if (options.maxRestoreBytes !== undefined) {
+        qs.set("maxRestoreBytes", String(options.maxRestoreBytes))
+      }
+      if (options.maxRestoreEntries !== undefined) {
+        qs.set("maxRestoreEntries", String(options.maxRestoreEntries))
+      }
+
+      const rawBytes = new Uint8Array(options.backupBytes)
+      const res = await this.fetchImpl(
+        `${this.baseUrl}/v1/workspaces/restore?${qs.toString()}`,
+        {
+          method: "POST",
+          headers: this.buildHeaders({
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          }),
+          body: rawBytes,
+          signal: options.signal,
+        },
+      )
+      if (!res.ok) {
+        await this.throwForErrorResponse(res, "workspace.restore")
+      }
+      const parsedBody = SyncOperationResponseSchema.parse(await res.json())
+      return WorkspaceRestoreOutputSchema.parse(parsedBody.data)
+    }
+
+    const backupPath =
+      options.backupPath?.trim() ||
+      (options.source?.kind === "backupPath"
+        ? options.source.backupPath.trim()
+        : "")
+    if (!backupPath) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message:
+          'Either "backupBytes" or "backupPath" is required for restoreWorkspace().',
+        httpStatus: 400,
+        retryable: false,
+        operationId: "workspace.restore",
+      })
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/workspaces/restore`, {
+      method: "POST",
+      headers: this.buildHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        backupPath,
+        targetWorkspaceDir: options.targetWorkspaceDir,
+        ...(options.sourceWorkspaceDir
+          ? { sourceWorkspaceDir: options.sourceWorkspaceDir }
+          : {}),
+        ...(options.sourceQuiesced !== undefined
+          ? { sourceQuiesced: options.sourceQuiesced }
+          : {}),
+        ...(options.maxRestoreBytes !== undefined
+          ? { maxRestoreBytes: options.maxRestoreBytes }
+          : {}),
+        ...(options.maxRestoreEntries !== undefined
+          ? { maxRestoreEntries: options.maxRestoreEntries }
+          : {}),
+      }),
+      signal: options.signal,
+    })
+    if (!res.ok) {
+      await this.throwForErrorResponse(res, "workspace.restore")
+    }
+    const parsedBody = SyncOperationResponseSchema.parse(await res.json())
+    return WorkspaceRestoreOutputSchema.parse(parsedBody.data)
   }
 
   async importProject(

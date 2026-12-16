@@ -19,6 +19,8 @@ import {
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  type WorkspaceBackupFaultHooks,
+  type WorkspaceRestoreFaultHooks,
   acquireOrDiscoverWorkspaceLock,
   formatLoopbackBaseUrl,
 } from "@medical-spatial/core"
@@ -55,6 +57,8 @@ export interface EnsureWorkspaceServiceOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
+  getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
+  getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -116,6 +120,8 @@ export interface StartMultiWorkspaceServiceOptions {
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
+  getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
+  getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -310,6 +316,8 @@ export async function ensureWorkspaceService(
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
+    getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
+    getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
@@ -441,6 +449,8 @@ export async function startMultiWorkspaceService(
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
+    getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
+    getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
