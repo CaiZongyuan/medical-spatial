@@ -1,0 +1,1250 @@
+{
+  "schemaVersion": 1,
+  "manifestVersion": "1.0.0",
+  "fixtureId": "idc-nsclc-lung1-215",
+  "role": "second-organ-generalization-public-case",
+  "source": {
+    "collection": "NSCLC-Radiomics",
+    "repository": "NCI Imaging Data Commons (IDC) / The Cancer Imaging Archive (TCIA)",
+    "doi": "10.7937/K9/TCIA.2015.PF0M9REI",
+    "doiUrl": "https://doi.org/10.7937/K9/TCIA.2015.PF0M9REI",
+    "collectionUrl": "https://www.cancerimagingarchive.net/collection/nsclc-radiomics/",
+    "idcIndexRelease": "25.1.1",
+    "license": "CC BY 3.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by/3.0/",
+    "accessMethod": "Public unauthenticated AWS S3 HTTPS (s3://idc-open-data-cr/<crdc_series_uuid>/*)",
+    "ctAwsPrefix": "https://idc-open-data-cr.s3.amazonaws.com/ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/",
+    "segAwsPrefix": "https://idc-open-data-cr.s3.amazonaws.com/d2803e70-e215-49e7-ba9d-1f8dbc92eb73/",
+    "acquiredDate": "2026-12-16",
+    "citation": "Aerts, H. J. W. L., Wee, L., Rios Velazquez, E., Leijenaar, R. T. H., Parmar, C., Grossmann, P., Carvalho, S., Bussink, J., Monshouwer, R., Haibe-Kains, B., Rietveld, D., Hoebers, F., Rietbergen, M. M., Leemans, C. R., Dekker, A., Quackenbush, J., Gillies, R. J., & Lambin, P. (2019). Data From NSCLC-Radiomics (Version 4) [Data set]. The Cancer Imaging Archive. https://doi.org/10.7937/K9/TCIA.2015.PF0M9REI"
+  },
+  "case": {
+    "patientId": "LUNG1-215",
+    "organSystem": "Thorax / Lung (non-liver)",
+    "studyInstanceUID": "1.3.6.1.4.1.32722.99.99.146682891754577559204249962339438170193",
+    "frameOfReferenceUID": "1.3.6.1.4.1.32722.99.99.143640047076026901680293040350381740234",
+    "patientPosition": "HFS",
+    "manufacturer": "SIEMENS",
+    "manufacturerModelName": "Biograph 40",
+    "selectionRationale": "Legally licensed (CC BY 3.0) non-liver thoracic CT with regular 3.0 mm physical z-spacing (0.0 mm deviation), 75 slices (distinct from CRLM-CT-1005 141 slices), HFS position (vs FFS), Explicit VR Little Endian transfer syntax (1.2.840.10008.1.2.1), and a compliant QIICR multi-frame BINARY DICOM SEG containing 5 non-liver thoracic structures (Esophagus, Neoplasm Primary GTV-1, Lung-Left, Lung-Right, Spinal cord) including real partial overlaps (GTV-1 n Lung-Right = 388 vox, Esophagus n Lung-Right = 74 vox), separated surfaces (GTV-1 <-> Spinal cord = 65.755 mm), and duplicate SegmentLabel ('Lung' x2 with distinct SegmentNumber/SegmentDescription)."
+  },
+  "inventorySummary": {
+    "totalFiles": 76,
+    "ctFileCount": 75,
+    "ctTotalBytes": 39466428,
+    "segFileCount": 1,
+    "segTotalBytes": 12516716,
+    "aggregateInventorySha256": "30344ec2d0349e1620b23ae5582dce790ce4e57245675e963f3849d64cd51c57"
+  },
+  "series": {
+    "ct": {
+      "seriesInstanceUID": "1.3.6.1.4.1.32722.99.99.90225801217339158667729182127418845443",
+      "crdcSeriesUuid": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c",
+      "modality": "CT",
+      "transferSyntaxUID": "1.2.840.10008.1.2.1",
+      "dimensionsXYZ": [
+        512,
+        512,
+        75
+      ],
+      "spacingXYZMm": [
+        0.9765625,
+        0.9765625,
+        3.0
+      ],
+      "originLPS": [
+        -249.51171875,
+        -463.51171875,
+        -558.0
+      ],
+      "imageOrientationPatient": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ],
+      "rescaleSlope": 1.0,
+      "rescaleIntercept": -1024.0,
+      "instances": [
+        {
+          "zIndex": 0,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.111879276772343426224706486503118735393.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/04d32c7c-2fa7-409e-8ebe-49b5a9fd0987.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.111879276772343426224706486503118735393",
+          "instanceNumber": 75,
+          "byteLength": 526220,
+          "sha256": "41877f4871cbd9c6a0c306f4719725f2324f4548bc2ea561798394edc2f0a2fd",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -558.0
+          ]
+        },
+        {
+          "zIndex": 1,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.214460565388749162849484334039291517562.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/c8d6e7f8-8a10-4809-92c9-3f0a77e04d2a.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.214460565388749162849484334039291517562",
+          "instanceNumber": 74,
+          "byteLength": 526220,
+          "sha256": "6cc22c4d0dfeab32334dbe217c2d074c16d7e3f1cbe887f532a48eac97ff3d2c",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -555.0
+          ]
+        },
+        {
+          "zIndex": 2,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.128549475387545551800858001927857613669.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/20809cfb-9068-4a95-980b-2330886c6e9f.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.128549475387545551800858001927857613669",
+          "instanceNumber": 73,
+          "byteLength": 526220,
+          "sha256": "c37b177bf003a3cb1a21240ffab751be1fe8e50ff22071fd7822d6f68ab23d88",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -552.0
+          ]
+        },
+        {
+          "zIndex": 3,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.265304891190229861607237391093245195511.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/6457867a-0e5c-48ee-b13e-1851d6381026.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.265304891190229861607237391093245195511",
+          "instanceNumber": 72,
+          "byteLength": 526220,
+          "sha256": "cd9e9600407d83fe8badbf874c03b6674241df80b34e3337fbac43ce46f823cd",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -549.0
+          ]
+        },
+        {
+          "zIndex": 4,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.281772154551790711226330399287549979338.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/72aab79c-c504-41ff-9828-6fcf089569d8.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.281772154551790711226330399287549979338",
+          "instanceNumber": 71,
+          "byteLength": 526220,
+          "sha256": "7703690bfe70ec04ac4da2d49dd15e1c509d5ff55482f727610302d6edaf590b",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -546.0
+          ]
+        },
+        {
+          "zIndex": 5,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.11223807695794972445940509017776957556.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/ae9a9d28-ae9b-41ab-bf72-c8477992faaa.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.11223807695794972445940509017776957556",
+          "instanceNumber": 70,
+          "byteLength": 526216,
+          "sha256": "8feeffa2c9bd430694d9e31996fc47da7fb67a041f1513902e9d0c3103e28aa5",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -543.0
+          ]
+        },
+        {
+          "zIndex": 6,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.110718139104369278442988116615777449099.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/e718f88c-0a84-43af-863c-c024ffe6e4e4.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.110718139104369278442988116615777449099",
+          "instanceNumber": 69,
+          "byteLength": 526220,
+          "sha256": "32dcb2bbee18d8214e925d0b5dcf426b88231675e9238df873cb1e24a37faab8",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -540.0
+          ]
+        },
+        {
+          "zIndex": 7,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.159535737429462798689725724909340971569.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/d4cc0098-038d-43e9-8204-dad5acb95902.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.159535737429462798689725724909340971569",
+          "instanceNumber": 68,
+          "byteLength": 526220,
+          "sha256": "a85a1fa8dac4301e88c44e2683cd1e250cc27668d42a57fc6e2b3bf211c5a515",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -537.0
+          ]
+        },
+        {
+          "zIndex": 8,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.603353404788698052936711902471130924.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/93c3ee47-2567-43dd-ab19-dae6a1731209.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.603353404788698052936711902471130924",
+          "instanceNumber": 67,
+          "byteLength": 526212,
+          "sha256": "f539d840b90aaede579bd31b29126ec339e004184c8b0f2b7b35eb234494c5a8",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -534.0
+          ]
+        },
+        {
+          "zIndex": 9,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.107658119693094031906396114545080279789.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/b4a2460b-6c5d-4090-b76f-73ded900d330.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.107658119693094031906396114545080279789",
+          "instanceNumber": 66,
+          "byteLength": 526220,
+          "sha256": "2e48363ab93515f1de2e78186757e6413a7c2418a2d7681e80803c8d2dd1e799",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -531.0
+          ]
+        },
+        {
+          "zIndex": 10,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.335548383435866283074648222557826917147.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/1784169e-3ea0-4758-97c7-ba3d6334efa3.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.335548383435866283074648222557826917147",
+          "instanceNumber": 65,
+          "byteLength": 526220,
+          "sha256": "80c4aa467edfdf8754f31e3a81fa5d6509e66d3bae5f1e99ee506a74ebec5f44",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -528.0
+          ]
+        },
+        {
+          "zIndex": 11,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.178578278446384432256395779700790670683.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/86dcdd2f-2e0d-486d-b7ea-83013060e1e0.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.178578278446384432256395779700790670683",
+          "instanceNumber": 64,
+          "byteLength": 526220,
+          "sha256": "48812f129a3468dffbcfcd07f1e2df7f5e2721ab6ca9518a3a78f0d8ff834399",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -525.0
+          ]
+        },
+        {
+          "zIndex": 12,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.139893911860021647910384309740229606370.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/d9f69d80-13ef-499f-9db7-3c6fbc1916f3.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.139893911860021647910384309740229606370",
+          "instanceNumber": 63,
+          "byteLength": 526220,
+          "sha256": "6f0741bd7aaf845350d5bd46b94a194dea967b535d6052d78aef2c50927cba20",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -522.0
+          ]
+        },
+        {
+          "zIndex": 13,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.75315830328149161990622087038526310718.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/540b69ca-6baa-4ad2-b9c6-5d8ca669dffd.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.75315830328149161990622087038526310718",
+          "instanceNumber": 62,
+          "byteLength": 526216,
+          "sha256": "5675884f68d3cc61f576a85f82e851c31df8320b1c9b48cbe67c724bda8f99ae",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -519.0
+          ]
+        },
+        {
+          "zIndex": 14,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.117185691428386449539818200524635179055.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/f297cc43-3056-4beb-ae55-12b66f8bdc5a.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.117185691428386449539818200524635179055",
+          "instanceNumber": 61,
+          "byteLength": 526220,
+          "sha256": "e8653aa71a153a0c0dc7469dbe9ffeda51b8805e6d76df8abb01956d662838b9",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -516.0
+          ]
+        },
+        {
+          "zIndex": 15,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.206411287351979931190344807118245259735.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/e74dfe54-e1df-4713-a3c9-5951bf63a811.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.206411287351979931190344807118245259735",
+          "instanceNumber": 60,
+          "byteLength": 526220,
+          "sha256": "4d62bd93d3a82a1890f09d799640900c9c15481d8a065e85a09282e90fda76ac",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -513.0
+          ]
+        },
+        {
+          "zIndex": 16,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.162616460749074689736980596287498979163.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/04666422-4dc9-49e2-a1e4-d5733160926d.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.162616460749074689736980596287498979163",
+          "instanceNumber": 59,
+          "byteLength": 526220,
+          "sha256": "29d7d08183254ecfd0cd18e7819a84f294993370100a85d157c98f8c05f09d51",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -510.0
+          ]
+        },
+        {
+          "zIndex": 17,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.331980438049872383362421187516827810424.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/c3e1f9e9-1d0d-4dbe-b800-77cd82ef587f.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.331980438049872383362421187516827810424",
+          "instanceNumber": 58,
+          "byteLength": 526220,
+          "sha256": "88e50b2c27ef59ff789b8100bfd238cd0c296f7eb0e2aadbe44a0db72b0c409b",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -507.0
+          ]
+        },
+        {
+          "zIndex": 18,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.331338732162340431806211858723760349405.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/e8c22553-40af-4857-8097-da7b12ae751e.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.331338732162340431806211858723760349405",
+          "instanceNumber": 57,
+          "byteLength": 526220,
+          "sha256": "badb0421ce7c093dc5137bb6036a7e85542c8851b8d1972ed57bae4ad0233114",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -504.0
+          ]
+        },
+        {
+          "zIndex": 19,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.78891915325374489261285937983377461637.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/18f70b18-c664-4e70-9142-751818f2e246.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.78891915325374489261285937983377461637",
+          "instanceNumber": 56,
+          "byteLength": 526216,
+          "sha256": "0c936b45bcafe1876ddb3f023a95960a1aa1028374a76094138dbf657e66ee05",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -501.0
+          ]
+        },
+        {
+          "zIndex": 20,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.52223788964863284664756668148200891913.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/a7315421-5fc9-4fd3-bced-f7f47072e4a2.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.52223788964863284664756668148200891913",
+          "instanceNumber": 55,
+          "byteLength": 526216,
+          "sha256": "118e7fdbbbf3de8681d529fd81d63cf7774857e23a9e9a2cf4d1dafb6fae57d3",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -498.0
+          ]
+        },
+        {
+          "zIndex": 21,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.148983279754184243127211452716167143391.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/b7dfd46a-9ac1-482b-823d-6a3cdb4ee885.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.148983279754184243127211452716167143391",
+          "instanceNumber": 54,
+          "byteLength": 526220,
+          "sha256": "f9db03e9b355e2ee73d9c9a6e3f6433f0ce259440d744dd4339b6a01947d640d",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -495.0
+          ]
+        },
+        {
+          "zIndex": 22,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.216501323964744312340445668306380370440.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/2afaef91-cea3-4c05-8ef2-a219aac360f6.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.216501323964744312340445668306380370440",
+          "instanceNumber": 53,
+          "byteLength": 526220,
+          "sha256": "3f2cf0a15430d02c9df98a1efb457a8c1c3ad5875c0cbbec9e5b1b56cca9fad1",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -492.0
+          ]
+        },
+        {
+          "zIndex": 23,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.264503715833038231236486838699799844796.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/bf1cba8b-9511-4520-bdc6-addb87c57c91.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.264503715833038231236486838699799844796",
+          "instanceNumber": 52,
+          "byteLength": 526220,
+          "sha256": "1e8b52a74f108353f506d5597fea499c60d10496f4722b010ddc3a68122f515d",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -489.0
+          ]
+        },
+        {
+          "zIndex": 24,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.270339363640559829839531215315665124485.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/92ab819c-17a3-4938-bad2-41408f6dd11e.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.270339363640559829839531215315665124485",
+          "instanceNumber": 51,
+          "byteLength": 526220,
+          "sha256": "0da8b496940c1a0ca1317aef7625dc56055e1bd676925189add612f305ac8696",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -486.0
+          ]
+        },
+        {
+          "zIndex": 25,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.279817736792956413620596349380768672367.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/ace959f7-c93b-40cd-8041-59def3a76a27.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.279817736792956413620596349380768672367",
+          "instanceNumber": 50,
+          "byteLength": 526220,
+          "sha256": "3da688f482c8fea69472eb230e330b133307cf2a840b68837b920ee55aa26bc1",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -483.0
+          ]
+        },
+        {
+          "zIndex": 26,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.114397797949184278507347133949136831439.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/463b9cb1-9ebe-473f-b3e7-0ffac3e7b3be.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.114397797949184278507347133949136831439",
+          "instanceNumber": 49,
+          "byteLength": 526220,
+          "sha256": "9f1a97b289935c895cf70d3d3ce99d6b90614b4a110f1c6a1fee782b5fac7ad0",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -480.0
+          ]
+        },
+        {
+          "zIndex": 27,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.100489628822438583439943371160032926481.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/48769736-ef89-43b4-8c0b-d18eb6ce7626.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.100489628822438583439943371160032926481",
+          "instanceNumber": 48,
+          "byteLength": 526220,
+          "sha256": "64664753b41eae5c0258251e3a41b4a90e00e4e92011674f9064818e6ed289c2",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -477.0
+          ]
+        },
+        {
+          "zIndex": 28,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.18638019278681203246772643027850446819.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/eeba4d2a-21bb-492d-a605-bf50b2477f85.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.18638019278681203246772643027850446819",
+          "instanceNumber": 47,
+          "byteLength": 526216,
+          "sha256": "bad2849fecbcf786e91c430878377107fc55c43d1565660f45286d457ed09859",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -474.0
+          ]
+        },
+        {
+          "zIndex": 29,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.218658518616180368867087532012004800366.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/94ebb01a-c1fd-45d4-85c3-16d86cdf47c3.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.218658518616180368867087532012004800366",
+          "instanceNumber": 46,
+          "byteLength": 526220,
+          "sha256": "9c74a754df34f02b905a1a29fca8eeceea1b363d39cd76e0ddf2ca34fa642efb",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -471.0
+          ]
+        },
+        {
+          "zIndex": 30,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.251803142931342941313839163478609999606.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/dfb14ccc-677e-45e3-a58e-0a3ad8dc83eb.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.251803142931342941313839163478609999606",
+          "instanceNumber": 45,
+          "byteLength": 526220,
+          "sha256": "fd0b02fc099ebd50748b5c4548083780a9b5b6151c2b1759ea0e28530411b4b1",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -468.0
+          ]
+        },
+        {
+          "zIndex": 31,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.133205950924382229214115340519207438061.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/ab56b612-44c1-4cf9-a0a7-a8afa7e166ea.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.133205950924382229214115340519207438061",
+          "instanceNumber": 44,
+          "byteLength": 526220,
+          "sha256": "9246d146b4079cd737e3ffc3b1e6042af8943b0b886b30591a786124af959eef",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -465.0
+          ]
+        },
+        {
+          "zIndex": 32,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.148930565892076807024256763940247598904.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/39c86e70-9e68-491b-9c2b-7a694c2471f2.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.148930565892076807024256763940247598904",
+          "instanceNumber": 43,
+          "byteLength": 526220,
+          "sha256": "dbc1578067e14dc8821943938ccb64346f520ca8fbb64baf94374b040dd84c65",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -462.0
+          ]
+        },
+        {
+          "zIndex": 33,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.168992436866227709504229135625204267494.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/77152288-6e89-4768-a083-1f9e08d18cb2.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.168992436866227709504229135625204267494",
+          "instanceNumber": 42,
+          "byteLength": 526220,
+          "sha256": "b89cadde6f910214a1ed34993ba58fb718de08ab3dc360bcad627171d7ca68a9",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -459.0
+          ]
+        },
+        {
+          "zIndex": 34,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.247865847028440572165901139902702591637.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/49749eba-1920-4f9c-bd54-920db0e53ac0.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.247865847028440572165901139902702591637",
+          "instanceNumber": 41,
+          "byteLength": 526220,
+          "sha256": "503cc878bbbfcb0a8764942a535a9759dcbf21e039a729b72299bfa4d1bc7741",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -456.0
+          ]
+        },
+        {
+          "zIndex": 35,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.30744142463483946049571657693584874134.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/6ae80163-2364-4bce-b1fb-0914c11405ab.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.30744142463483946049571657693584874134",
+          "instanceNumber": 40,
+          "byteLength": 526216,
+          "sha256": "b003950f6906ea56428fab99bcc6cec3968d49dd55e83d58a1069af577459a1a",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -453.0
+          ]
+        },
+        {
+          "zIndex": 36,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.163171291149282902028274019417702420179.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/d4b23966-f101-4ec8-b8c6-0aca33a3acf5.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.163171291149282902028274019417702420179",
+          "instanceNumber": 39,
+          "byteLength": 526220,
+          "sha256": "57d32517879dec4a3cfc0f95729c3b5f28d0d396804cf7523cfd04551ae89ff6",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -450.0
+          ]
+        },
+        {
+          "zIndex": 37,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.296512717748857276799001594901534427022.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/89dbbcf8-f91b-47b5-b213-2c1304ae640e.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.296512717748857276799001594901534427022",
+          "instanceNumber": 38,
+          "byteLength": 526220,
+          "sha256": "42a21fe7cb183de64e2e3f8b6ef3b86485ed775cae2f0a13d93a449f7bc5ba8d",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -447.0
+          ]
+        },
+        {
+          "zIndex": 38,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.274208442941853260552026290815610201920.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/230c3bc9-b9a4-4624-98c9-1a60e6d0775c.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.274208442941853260552026290815610201920",
+          "instanceNumber": 37,
+          "byteLength": 526220,
+          "sha256": "910a07b3b546ef0789821661de8ab7a404b77c5841fe2fb6f78652694b1324ae",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -444.0
+          ]
+        },
+        {
+          "zIndex": 39,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.167653971788459141428753595318208775431.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/bc4cbc8b-b606-4880-b566-503692d88f4f.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.167653971788459141428753595318208775431",
+          "instanceNumber": 36,
+          "byteLength": 526220,
+          "sha256": "fed210463023dba00a36dd15d85f2908a9c09933d8a29b4a203e79522a8f15b8",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -441.0
+          ]
+        },
+        {
+          "zIndex": 40,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.70798724880524649882960721556283294337.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/4c8374a9-e732-469e-9396-840acf8fb369.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.70798724880524649882960721556283294337",
+          "instanceNumber": 35,
+          "byteLength": 526216,
+          "sha256": "0c559a542d2ab50699a01f10d5bf9a898d3b87123cb19fcad4b974c387e04d26",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -438.0
+          ]
+        },
+        {
+          "zIndex": 41,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.87429684914575613824848621740167141571.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/9e03c7ca-c12f-4ed4-9701-1c061e599a0d.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.87429684914575613824848621740167141571",
+          "instanceNumber": 34,
+          "byteLength": 526216,
+          "sha256": "663a539f5752195fb872e529f4e4e39e93a95e94181d930b6465611ec2782513",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -435.0
+          ]
+        },
+        {
+          "zIndex": 42,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.232154856691104412492981930152225153521.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/0c1463da-3b2c-4cf2-90a0-1e8c5b2a85ee.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.232154856691104412492981930152225153521",
+          "instanceNumber": 33,
+          "byteLength": 526220,
+          "sha256": "c94d68125b3c01bf245cc215f89c01d06dc00e11fa278708176d9dd642ea91a3",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -432.0
+          ]
+        },
+        {
+          "zIndex": 43,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.95076129914602457726189014654429256779.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/9e5010bc-3df8-4739-8425-bc3f7e45fe60.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.95076129914602457726189014654429256779",
+          "instanceNumber": 32,
+          "byteLength": 526216,
+          "sha256": "092a8c10c76436946dd2978b2cdde5d34c5432120d53d2556036720932a1de6c",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -429.0
+          ]
+        },
+        {
+          "zIndex": 44,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.105760697287927079997282454669479786436.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/9ab00779-77bb-424e-9044-15cd44e92dd0.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.105760697287927079997282454669479786436",
+          "instanceNumber": 31,
+          "byteLength": 526220,
+          "sha256": "16d14f9137d435523761cf50a42fa30d6fed3fc0458dc1253c35aa1bbc8949a8",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -426.0
+          ]
+        },
+        {
+          "zIndex": 45,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.307602573745321666089290119814557707130.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/20dca9c5-6a90-49b9-a9d8-df96f9d72015.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.307602573745321666089290119814557707130",
+          "instanceNumber": 30,
+          "byteLength": 526220,
+          "sha256": "c997f523c9d432f062d92cd535f37d5cfaa27db22ff361bbc48ce4b1b5b8fbde",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -423.0
+          ]
+        },
+        {
+          "zIndex": 46,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.40859205776782901843358068627680650684.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/fbff6786-044f-4a73-84fc-0c028b73be61.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.40859205776782901843358068627680650684",
+          "instanceNumber": 29,
+          "byteLength": 526216,
+          "sha256": "a990e65980bc924c929a61d4a35b83464c4b5265d0a7e23d564b03cc30d37054",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -420.0
+          ]
+        },
+        {
+          "zIndex": 47,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.194244978461176158065576211058785536229.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/ca73f116-c63b-45e5-b547-af6aab49ea8e.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.194244978461176158065576211058785536229",
+          "instanceNumber": 28,
+          "byteLength": 526220,
+          "sha256": "a59642de204a2da9d10a6f28d83866f877b89929d3788b1783cecffb82bb5dfb",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -417.0
+          ]
+        },
+        {
+          "zIndex": 48,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.325442854519123098938259637515542638454.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/81335fac-596f-43be-8e05-ba76947f23b1.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.325442854519123098938259637515542638454",
+          "instanceNumber": 27,
+          "byteLength": 526220,
+          "sha256": "82f1688e23c80fc90191be14e3d36b51ea68832eba2382eccef91fea65d8bc11",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -414.0
+          ]
+        },
+        {
+          "zIndex": 49,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.132959547689844908083547846482517362347.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/3b33d64b-d42b-4e4b-adea-0ed76de5d441.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.132959547689844908083547846482517362347",
+          "instanceNumber": 26,
+          "byteLength": 526220,
+          "sha256": "4ee981422142b34e438397943ed496ab8ac89ef3318b7a68f22bfbdf6134b70a",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -411.0
+          ]
+        },
+        {
+          "zIndex": 50,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.8894945582498647074228485414334268801.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/afcfa213-85cc-4bfb-b491-b2216999ead7.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.8894945582498647074228485414334268801",
+          "instanceNumber": 25,
+          "byteLength": 526216,
+          "sha256": "26923716005bb1032e09214dd84f483964a731c75ca54889ee290fdbe7f94527",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -408.0
+          ]
+        },
+        {
+          "zIndex": 51,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.239340298173188260992917337783140901419.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/26c8864c-022d-45aa-94ba-edc7a1f6f318.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.239340298173188260992917337783140901419",
+          "instanceNumber": 24,
+          "byteLength": 526220,
+          "sha256": "0d3262454f9fbfcef097c3435c53e8dffa19136400ff6302cc127f160f47195b",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -405.0
+          ]
+        },
+        {
+          "zIndex": 52,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.318003870524066031577437851589302305259.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/a036b37a-1416-488e-8a62-1c740b69147b.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.318003870524066031577437851589302305259",
+          "instanceNumber": 23,
+          "byteLength": 526220,
+          "sha256": "b8c504c740be1a62140d848a8223d95994a5d445abdd6e665b6eb848636b4898",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -402.0
+          ]
+        },
+        {
+          "zIndex": 53,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.93382120229645236716107453433768032414.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/12ffa64f-fbf9-4278-93a5-6efb842c3929.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.93382120229645236716107453433768032414",
+          "instanceNumber": 22,
+          "byteLength": 526216,
+          "sha256": "bc71d8f2018538c487173a44ee2c56e6d04e681781ad2637f2ff944176685183",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -399.0
+          ]
+        },
+        {
+          "zIndex": 54,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.294151160871454856351115850666933406488.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/db69415e-99dc-4f50-9c72-0eba6b104343.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.294151160871454856351115850666933406488",
+          "instanceNumber": 21,
+          "byteLength": 526220,
+          "sha256": "8b4fb56abbbc085762792568b16c98c5c34e6d6b95312772e14f09586b17bcad",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -396.0
+          ]
+        },
+        {
+          "zIndex": 55,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.288336732595595932835603397105609137040.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/2e1cf2af-8d6c-4f0c-b787-0a90f535fdaf.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.288336732595595932835603397105609137040",
+          "instanceNumber": 20,
+          "byteLength": 526220,
+          "sha256": "9f7e96b10cee81836c475a550068f5fd53facc3c81124394748b33ca6e8a3cfa",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -393.0
+          ]
+        },
+        {
+          "zIndex": 56,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.337155019262027096531347491373244637730.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/d057aa42-ee93-4c4b-9585-8993bb24524b.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.337155019262027096531347491373244637730",
+          "instanceNumber": 19,
+          "byteLength": 526220,
+          "sha256": "36dbf3b80c267d115065f0829cc097aace5446ddc546a9a354ca4cda38c51e5e",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -390.0
+          ]
+        },
+        {
+          "zIndex": 57,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.270654881957512973651013396280831575350.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/eb2732cb-fba3-4a38-ba63-efe5272e0f77.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.270654881957512973651013396280831575350",
+          "instanceNumber": 18,
+          "byteLength": 526220,
+          "sha256": "b488df8906908024dac3fa2b8972a8940402682b1623e210bd22254eace63ac8",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -387.0
+          ]
+        },
+        {
+          "zIndex": 58,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.224342691352581634697776037513011685712.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/22fda188-6df3-4765-993a-8d4683486cf3.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.224342691352581634697776037513011685712",
+          "instanceNumber": 17,
+          "byteLength": 526220,
+          "sha256": "7138711f176a057baa324a5cbbc194daf5d88ee516de475b8f9df6289ad2f8ec",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -384.0
+          ]
+        },
+        {
+          "zIndex": 59,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.15858799972182007102785227678448202437.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/c89030df-4efa-40e9-a01f-4914c7736520.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.15858799972182007102785227678448202437",
+          "instanceNumber": 16,
+          "byteLength": 526216,
+          "sha256": "eb31b8a582ce5f4dcda31d654e471259054b1ac4ad9e79590012d716d948d130",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -381.0
+          ]
+        },
+        {
+          "zIndex": 60,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.263319744281197374420203843215766108924.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/596c8626-2c63-4972-bcbf-d4cd84b87459.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.263319744281197374420203843215766108924",
+          "instanceNumber": 15,
+          "byteLength": 526220,
+          "sha256": "b786a839a22b0acb5a290a37e4026e2fd6386bff5f9a1de511437b31e541bfbc",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -378.0
+          ]
+        },
+        {
+          "zIndex": 61,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.295474742559567903823385283120001207575.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/3f756f04-8728-40e5-ac47-e3f7ca0a38af.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.295474742559567903823385283120001207575",
+          "instanceNumber": 14,
+          "byteLength": 526220,
+          "sha256": "23c2a0d3d58fa29bee7ec0b2441c76f7a9e75cd249cdc044b4c8b899aaf89fd3",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -375.0
+          ]
+        },
+        {
+          "zIndex": 62,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.176954618407221449598179925690350426897.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/439caed3-d528-4a3f-b67a-073b9c33c8a4.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.176954618407221449598179925690350426897",
+          "instanceNumber": 13,
+          "byteLength": 526220,
+          "sha256": "b54453f7695149064670aff7b8c9737cc210b69aa5984ca6ea9c39fbc11fc158",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -372.0
+          ]
+        },
+        {
+          "zIndex": 63,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.70944267291059982388158973561362477770.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/f5f14c11-66cc-4454-acc8-5a499ad5bfaf.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.70944267291059982388158973561362477770",
+          "instanceNumber": 12,
+          "byteLength": 526216,
+          "sha256": "043059e39ef8369deef5861f5c799f983373f9fffa98e7fbf255defc6ee2cdee",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -369.0
+          ]
+        },
+        {
+          "zIndex": 64,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.177059258938564447791989571641483047952.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/f457868e-7870-4eeb-85b0-d04d22b5b39b.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.177059258938564447791989571641483047952",
+          "instanceNumber": 11,
+          "byteLength": 526220,
+          "sha256": "85cfc76241cf7bea9eaf39caf1d8690a71ced3c527a971aa4ee9782209767882",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -366.0
+          ]
+        },
+        {
+          "zIndex": 65,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.333658840650861827837119573852811695565.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/05faabba-3738-44f1-9e9b-24981e4683de.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.333658840650861827837119573852811695565",
+          "instanceNumber": 10,
+          "byteLength": 526220,
+          "sha256": "104626762c844f8231b4f5c3a81d5e905d85fba8e08fd8e48bb521e11c2098b1",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -363.0
+          ]
+        },
+        {
+          "zIndex": 66,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.73536065249259335994078622440058942875.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/1d8f2089-9f92-4b4a-b6de-77a5d6920ad9.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.73536065249259335994078622440058942875",
+          "instanceNumber": 9,
+          "byteLength": 526216,
+          "sha256": "5600a8a56bc6b0cce90a8afdea5b9c0c7d590f3d3448a08ad176bb3377967910",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -360.0
+          ]
+        },
+        {
+          "zIndex": 67,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.279100556366261143215632767720361235963.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/e790219c-8bbf-4ab6-a9c3-a47e99cf1b56.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.279100556366261143215632767720361235963",
+          "instanceNumber": 8,
+          "byteLength": 526220,
+          "sha256": "9c10bb1c2ef2415e0d71fe34456073b36da83bec8fff191cec380065e035ca5e",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -357.0
+          ]
+        },
+        {
+          "zIndex": 68,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.93365749598258427038020904121690449019.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/a356bce1-55a6-4c31-891c-578b4de05c27.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.93365749598258427038020904121690449019",
+          "instanceNumber": 7,
+          "byteLength": 526216,
+          "sha256": "be78fffb407f6f3a6092d13c6c9ae7b4868093041b59a35e09dac5b2003dbb7d",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -354.0
+          ]
+        },
+        {
+          "zIndex": 69,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.316795974251747566902459393394260056952.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/294322cc-4819-4ea5-8cff-61180db57cb6.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.316795974251747566902459393394260056952",
+          "instanceNumber": 6,
+          "byteLength": 526220,
+          "sha256": "68b780dfbd1e885e65a8b94aaa808e804c427bf03abc4e4ff909a64f1cd510ba",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -351.0
+          ]
+        },
+        {
+          "zIndex": 70,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.296879833131447438437270610502748146350.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/658c42f2-1ee6-4abc-839b-c6f733e85fba.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.296879833131447438437270610502748146350",
+          "instanceNumber": 5,
+          "byteLength": 526220,
+          "sha256": "2a2264aad2fe859ecbe3c3a9d5547734f322c125a976ef3fe0a831d4a601c34f",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -348.0
+          ]
+        },
+        {
+          "zIndex": 71,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.307357124815195689438428788793889223146.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/516ab86c-26a9-480a-ab87-0712e142ffdb.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.307357124815195689438428788793889223146",
+          "instanceNumber": 4,
+          "byteLength": 526220,
+          "sha256": "59a1f491bc64f73f87835bf9bf30c2ee8721fd47a62379e8c76759c4367ace8d",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -345.0
+          ]
+        },
+        {
+          "zIndex": 72,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.119489997767783174860121772114852957047.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/063ccc34-c55d-4e35-988c-c180385d00a3.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.119489997767783174860121772114852957047",
+          "instanceNumber": 3,
+          "byteLength": 526220,
+          "sha256": "41a5c9dcbb0dc90c8d2ac50835d047cd4d81db6ee2a68917545cb729cd36f8f2",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -342.0
+          ]
+        },
+        {
+          "zIndex": 73,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.320424905720777931618540743985111553467.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/d75e0ed3-4f49-4060-8c45-3b7f4010fab6.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.320424905720777931618540743985111553467",
+          "instanceNumber": 2,
+          "byteLength": 526220,
+          "sha256": "c1cad8436d349e297c12684082ff006c7a7269c268f38453e07d817891da72c9",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -339.0
+          ]
+        },
+        {
+          "zIndex": 74,
+          "relativePath": "ct/1.3.6.1.4.1.32722.99.99.261634554582910900942254486312673597715.dcm",
+          "s3Key": "ba08f662-3e5b-4e1a-ac4c-9c0168c5e87c/d80921a1-9641-43f8-9431-8540bf42d2aa.dcm",
+          "sopInstanceUID": "1.3.6.1.4.1.32722.99.99.261634554582910900942254486312673597715",
+          "instanceNumber": 1,
+          "byteLength": 526220,
+          "sha256": "71b0a0155fc8315814fd2c00cac20d925df23c5129532a99bcae878abdda4666",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1",
+          "imagePositionPatient": [
+            -249.51171875,
+            -463.51171875,
+            -336.0
+          ]
+        }
+      ]
+    },
+    "seg": {
+      "seriesInstanceUID": "1.2.276.0.7230010.3.1.3.2323910823.24496.1597258641.860",
+      "crdcSeriesUuid": "d2803e70-e215-49e7-ba9d-1f8dbc92eb73",
+      "modality": "SEG",
+      "segmentationType": "BINARY",
+      "numberOfFrames": 375,
+      "transferSyntaxUID": "1.2.840.10008.1.2.1",
+      "creator": "QIICR 3efde87",
+      "segments": [
+        {
+          "segmentNumber": 1,
+          "label": "Esophagus",
+          "description": "Esophagus",
+          "algorithmType": "MANUAL"
+        },
+        {
+          "segmentNumber": 2,
+          "label": "Neoplasm, Primary",
+          "description": "GTV-1",
+          "algorithmType": "MANUAL"
+        },
+        {
+          "segmentNumber": 3,
+          "label": "Lung",
+          "description": "Lung-Left",
+          "algorithmType": "SEMIAUTOMATIC"
+        },
+        {
+          "segmentNumber": 4,
+          "label": "Lung",
+          "description": "Lung-Right",
+          "algorithmType": "SEMIAUTOMATIC"
+        },
+        {
+          "segmentNumber": 5,
+          "label": "Spinal cord",
+          "description": "Spinal-Cord",
+          "algorithmType": "MANUAL"
+        }
+      ],
+      "instances": [
+        {
+          "relativePath": "seg/1.2.276.0.7230010.3.1.4.2323910823.24496.1597258641.861.dcm",
+          "s3Key": "d2803e70-e215-49e7-ba9d-1f8dbc92eb73/c3486160-9b51-41ed-933c-172ff97775e8.dcm",
+          "sopInstanceUID": "1.2.276.0.7230010.3.1.4.2323910823.24496.1597258641.861",
+          "byteLength": 12516716,
+          "sha256": "619a0166e6a62bba07ef742519a63095f4330fbf4b0f4cc9ee0c6e4f2b430620",
+          "transferSyntaxUID": "1.2.840.10008.1.2.1"
+        }
+      ]
+    }
+  }
+}

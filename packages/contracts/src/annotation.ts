@@ -43,6 +43,24 @@ export type PatchEncoding = z.infer<typeof PatchEncodingSchema>
 export const Vec2Schema = z.tuple([z.number().finite(), z.number().finite()])
 export type Vec2 = z.infer<typeof Vec2Schema>
 
+export const RoiPolygonConstraintSchema = z.looseObject({
+  plane: AnnotationPlaneSchema,
+  sliceRange: z
+    .tuple([z.number().int().nonnegative(), z.number().int().min(1)])
+    .superRefine(([start, end], ctx) => {
+      if (end <= start) {
+        ctx.addIssue({
+          code: "custom",
+          message: "sliceRange must satisfy start < end.",
+        })
+      }
+    }),
+  planeOriginLPS: Vec3Schema,
+  normalLPS: Vec3Schema,
+  polygonLPS: z.array(Vec3Schema).min(3).max(4096),
+})
+export type RoiPolygonConstraint = z.infer<typeof RoiPolygonConstraintSchema>
+
 // --- Draft Record ---
 
 export const DraftRecordSchema = z.looseObject({
@@ -62,6 +80,8 @@ export const DraftRecordSchema = z.looseObject({
   adoptedFromCandidate: ArtifactRefSchema.optional(),
   adoptedSegmentIds: z.array(SafeIdSchema).optional(),
   adoptionNote: SafePublicStringSchema.optional(),
+  commentGrantId: SafeIdSchema.optional(),
+  commentId: SafeIdSchema.optional(),
 })
 
 export type DraftRecord = z.infer<typeof DraftRecordSchema>
@@ -166,6 +186,9 @@ export const DraftCreateInputSchema = z.looseObject({
     ),
   adoptionNote: SafePublicStringSchema.optional().describe(
     "Optional human-readable note explaining partial adoption provenance.",
+  ),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment edit grant identifier scoping this draft.",
   ),
 })
 
@@ -329,6 +352,9 @@ export const EditStrokeInputSchema = z
       .describe(
         "Optional authorized segment allow-list verified before mutation.",
       ),
+    commentGrantId: SafeIdSchema.optional().describe(
+      "Optional active spatial comment grant identifier; enforces intent, allowedSegments, per-voxel ROI, and baseline staleness.",
+    ),
     clientPatch: ClientPatchInputSchema.optional().describe(
       "Optional client preview patch submitted alongside geometry command; Worker rasterization is authoritative and applied strictly once.",
     ),
@@ -438,6 +464,7 @@ export const WorkerAnnotationApplyStrokePayloadSchema = z.looseObject({
     pointsLPS: z.array(Vec3Schema).min(1).max(4096),
     radiusMm: z.number().finite().positive(),
     roiIjk: MaskBboxXYZHalfOpenSchema.optional(),
+    roiPolygon: RoiPolygonConstraintSchema.optional(),
     clientPatchSuperseded: z.boolean(),
   }),
   outputDir: z.string().min(1),

@@ -385,7 +385,68 @@ import {
   WorkerSpatialDistanceSurfaceRequestSchema,
   WorkerSpatialDistanceSurfaceResponseSchema,
 } from "./spatial-distance.js"
+import {
+  CommentCreateInputSchema,
+  CommentCreateOutputSchema,
+  CommentDeliveryStatusSchema,
+  CommentDispatchIntentSchema,
+  CommentEditRoiInputSchema,
+  CommentGrantRecordSchema,
+  CommentGrantStatusSchema,
+  CommentInspectInputSchema,
+  CommentInspectOutputSchema,
+  CommentIntentSchema,
+  CommentListInputSchema,
+  CommentListItemSchema,
+  CommentListOutputSchema,
+  CommentObservationRefSchema,
+  CommentRelocateInputSchema,
+  CommentRelocateOutputSchema,
+  CommentRelocateViewProjectionSchema,
+  CommentReplyInputSchema,
+  CommentReplyOutputSchema,
+  CommentReplyRecordSchema,
+  CommentResolveInputSchema,
+  CommentResolveOutputSchema,
+  CommentRoiPolygonConstraintSchema,
+  CommentSendInputSchema,
+  CommentSendOutputSchema,
+  CommentSideEffectSummarySchema,
+  CommentStatusSchema,
+  CommentTargetBaselineStatusSchema,
+  SpatialAnchorInputSchema,
+  SpatialAnchorSchema,
+  SpatialCommentRecordSchema,
+} from "./comments.js"
 
+import {
+  AlgorithmInspectResultInputSchema,
+  AlgorithmInspectResultOutputSchema,
+  AlgorithmMaskDeltaSummarySchema,
+  AlgorithmMaskFormatSchema,
+  AlgorithmMeasurementPayloadSchema,
+  AlgorithmReadRoiInputOutputSchema,
+  AlgorithmReadRoiInputSchema,
+  AlgorithmResultTypeSchema,
+  AlgorithmSubmitMaskPayloadSchema,
+  AlgorithmSubmitMeasurementPayloadSchema,
+  AlgorithmSubmitResultInputSchema,
+  AlgorithmSubmitResultOutputSchema,
+  AlgorithmSubmitUploadRefSchema,
+  CallerDeclaredAlgorithmProvenanceSchema,
+  CoreMeasuredAlgorithmProvenanceSchema,
+  DeclaredAlgorithmInputsSchema,
+  DeclaredAlgorithmMetadataSchema,
+  ExternalAlgorithmProvenanceSchema,
+  WorkerAlgorithmApplyMaskDataSchema,
+  WorkerAlgorithmApplyMaskPayloadSchema,
+  WorkerAlgorithmApplyMaskRequestSchema,
+  WorkerAlgorithmApplyMaskResponseSchema,
+  WorkerAlgorithmReadRoiDataSchema,
+  WorkerAlgorithmReadRoiPayloadSchema,
+  WorkerAlgorithmReadRoiRequestSchema,
+  WorkerAlgorithmReadRoiResponseSchema,
+} from "./algorithm-gateway.js"
 import {
   DicomSegExportManifestSchema,
   ExportApprovalStatusSchema,
@@ -433,7 +494,9 @@ import {
   SceneViewportStateSchema,
 } from "./scene.js"
 
+export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
+export * from "./comments.js"
 export * from "./dicom-decode.js"
 export * from "./export.js"
 export * from "./history.js"
@@ -957,6 +1020,63 @@ export interface ContractJsonSchemas {
     WorkerSpatialDistanceSurfaceData: Record<string, unknown>
     WorkerSpatialDistanceSurfaceRequest: Record<string, unknown>
     WorkerSpatialDistanceSurfaceResponse: Record<string, unknown>
+    CommentIntent: Record<string, unknown>
+    CommentDispatchIntent: Record<string, unknown>
+    CommentStatus: Record<string, unknown>
+    CommentGrantStatus: Record<string, unknown>
+    CommentDeliveryStatus: Record<string, unknown>
+    CommentObservationRef: Record<string, unknown>
+    SpatialAnchorInput: Record<string, unknown>
+    SpatialAnchor: Record<string, unknown>
+    CommentRoiPolygonConstraint: Record<string, unknown>
+    CommentEditRoiInput: Record<string, unknown>
+    CommentSideEffectSummary: Record<string, unknown>
+    CommentGrantRecord: Record<string, unknown>
+    CommentReplyRecord: Record<string, unknown>
+    SpatialCommentRecord: Record<string, unknown>
+    CommentTargetBaselineStatus: Record<string, unknown>
+    CommentCreateInput: Record<string, unknown>
+    CommentCreateOutput: Record<string, unknown>
+    CommentSendInput: Record<string, unknown>
+    CommentSendOutput: Record<string, unknown>
+    CommentInspectInput: Record<string, unknown>
+    CommentInspectOutput: Record<string, unknown>
+    CommentListInput: Record<string, unknown>
+    CommentListItem: Record<string, unknown>
+    CommentListOutput: Record<string, unknown>
+    CommentRelocateInput: Record<string, unknown>
+    CommentRelocateViewProjection: Record<string, unknown>
+    CommentRelocateOutput: Record<string, unknown>
+    CommentReplyInput: Record<string, unknown>
+    CommentReplyOutput: Record<string, unknown>
+    CommentResolveInput: Record<string, unknown>
+    CommentResolveOutput: Record<string, unknown>
+    AlgorithmResultType: Record<string, unknown>
+    AlgorithmMaskFormat: Record<string, unknown>
+    DeclaredAlgorithmMetadata: Record<string, unknown>
+    DeclaredAlgorithmInputs: Record<string, unknown>
+    CallerDeclaredAlgorithmProvenance: Record<string, unknown>
+    CoreMeasuredAlgorithmProvenance: Record<string, unknown>
+    ExternalAlgorithmProvenance: Record<string, unknown>
+    AlgorithmReadRoiInput: Record<string, unknown>
+    AlgorithmReadRoiInputOutput: Record<string, unknown>
+    AlgorithmSubmitUploadRef: Record<string, unknown>
+    AlgorithmSubmitMaskPayload: Record<string, unknown>
+    AlgorithmSubmitMeasurementPayload: Record<string, unknown>
+    AlgorithmSubmitResultInput: Record<string, unknown>
+    AlgorithmMaskDeltaSummary: Record<string, unknown>
+    AlgorithmMeasurementPayload: Record<string, unknown>
+    AlgorithmSubmitResultOutput: Record<string, unknown>
+    AlgorithmInspectResultInput: Record<string, unknown>
+    AlgorithmInspectResultOutput: Record<string, unknown>
+    WorkerAlgorithmReadRoiPayload: Record<string, unknown>
+    WorkerAlgorithmReadRoiData: Record<string, unknown>
+    WorkerAlgorithmReadRoiRequest: Record<string, unknown>
+    WorkerAlgorithmReadRoiResponse: Record<string, unknown>
+    WorkerAlgorithmApplyMaskPayload: Record<string, unknown>
+    WorkerAlgorithmApplyMaskData: Record<string, unknown>
+    WorkerAlgorithmApplyMaskRequest: Record<string, unknown>
+    WorkerAlgorithmApplyMaskResponse: Record<string, unknown>
     ExportFormat: Record<string, unknown>
     ExportApprovalStatus: Record<string, unknown>
     ExportFileEntry: Record<string, unknown>
@@ -2101,6 +2221,193 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSpatialDistanceSurfaceResponse: z.toJSONSchema(
         WorkerSpatialDistanceSurfaceResponseSchema,
+      ) as Record<string, unknown>,
+      CommentIntent: z.toJSONSchema(CommentIntentSchema) as Record<string, unknown>,
+      CommentDispatchIntent: z.toJSONSchema(
+        CommentDispatchIntentSchema,
+      ) as Record<string, unknown>,
+      CommentStatus: z.toJSONSchema(CommentStatusSchema) as Record<string, unknown>,
+      CommentGrantStatus: z.toJSONSchema(CommentGrantStatusSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentDeliveryStatus: z.toJSONSchema(
+        CommentDeliveryStatusSchema,
+      ) as Record<string, unknown>,
+      CommentObservationRef: z.toJSONSchema(
+        CommentObservationRefSchema,
+      ) as Record<string, unknown>,
+      SpatialAnchorInput: z.toJSONSchema(SpatialAnchorInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialAnchor: z.toJSONSchema(SpatialAnchorSchema) as Record<string, unknown>,
+      CommentRoiPolygonConstraint: z.toJSONSchema(
+        CommentRoiPolygonConstraintSchema,
+      ) as Record<string, unknown>,
+      CommentEditRoiInput: z.toJSONSchema(CommentEditRoiInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentSideEffectSummary: z.toJSONSchema(
+        CommentSideEffectSummarySchema,
+      ) as Record<string, unknown>,
+      CommentGrantRecord: z.toJSONSchema(CommentGrantRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentReplyRecord: z.toJSONSchema(CommentReplyRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialCommentRecord: z.toJSONSchema(SpatialCommentRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentTargetBaselineStatus: z.toJSONSchema(
+        CommentTargetBaselineStatusSchema,
+      ) as Record<string, unknown>,
+      CommentCreateInput: z.toJSONSchema(CommentCreateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentCreateOutput: z.toJSONSchema(CommentCreateOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentSendInput: z.toJSONSchema(CommentSendInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentSendOutput: z.toJSONSchema(CommentSendOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentInspectInput: z.toJSONSchema(CommentInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentInspectOutput: z.toJSONSchema(CommentInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentListInput: z.toJSONSchema(CommentListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentListItem: z.toJSONSchema(CommentListItemSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentListOutput: z.toJSONSchema(CommentListOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentRelocateInput: z.toJSONSchema(CommentRelocateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentRelocateViewProjection: z.toJSONSchema(
+        CommentRelocateViewProjectionSchema,
+      ) as Record<string, unknown>,
+      CommentRelocateOutput: z.toJSONSchema(
+        CommentRelocateOutputSchema,
+      ) as Record<string, unknown>,
+      CommentReplyInput: z.toJSONSchema(CommentReplyInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentReplyOutput: z.toJSONSchema(CommentReplyOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentResolveInput: z.toJSONSchema(CommentResolveInputSchema) as Record<
+        string,
+        unknown
+      >,
+      CommentResolveOutput: z.toJSONSchema(CommentResolveOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      AlgorithmResultType: z.toJSONSchema(AlgorithmResultTypeSchema) as Record<
+        string,
+        unknown
+      >,
+      AlgorithmMaskFormat: z.toJSONSchema(AlgorithmMaskFormatSchema) as Record<
+        string,
+        unknown
+      >,
+      DeclaredAlgorithmMetadata: z.toJSONSchema(
+        DeclaredAlgorithmMetadataSchema,
+      ) as Record<string, unknown>,
+      DeclaredAlgorithmInputs: z.toJSONSchema(
+        DeclaredAlgorithmInputsSchema,
+      ) as Record<string, unknown>,
+      CallerDeclaredAlgorithmProvenance: z.toJSONSchema(
+        CallerDeclaredAlgorithmProvenanceSchema,
+      ) as Record<string, unknown>,
+      CoreMeasuredAlgorithmProvenance: z.toJSONSchema(
+        CoreMeasuredAlgorithmProvenanceSchema,
+      ) as Record<string, unknown>,
+      ExternalAlgorithmProvenance: z.toJSONSchema(
+        ExternalAlgorithmProvenanceSchema,
+      ) as Record<string, unknown>,
+      AlgorithmReadRoiInput: z.toJSONSchema(
+        AlgorithmReadRoiInputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmReadRoiInputOutput: z.toJSONSchema(
+        AlgorithmReadRoiInputOutputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitUploadRef: z.toJSONSchema(
+        AlgorithmSubmitUploadRefSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitMaskPayload: z.toJSONSchema(
+        AlgorithmSubmitMaskPayloadSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitMeasurementPayload: z.toJSONSchema(
+        AlgorithmSubmitMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitResultInput: z.toJSONSchema(
+        AlgorithmSubmitResultInputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmMaskDeltaSummary: z.toJSONSchema(
+        AlgorithmMaskDeltaSummarySchema,
+      ) as Record<string, unknown>,
+      AlgorithmMeasurementPayload: z.toJSONSchema(
+        AlgorithmMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitResultOutput: z.toJSONSchema(
+        AlgorithmSubmitResultOutputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmInspectResultInput: z.toJSONSchema(
+        AlgorithmInspectResultInputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmInspectResultOutput: z.toJSONSchema(
+        AlgorithmInspectResultOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiPayload: z.toJSONSchema(
+        WorkerAlgorithmReadRoiPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiData: z.toJSONSchema(
+        WorkerAlgorithmReadRoiDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiRequest: z.toJSONSchema(
+        WorkerAlgorithmReadRoiRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiResponse: z.toJSONSchema(
+        WorkerAlgorithmReadRoiResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskPayload: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskData: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskRequest: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskResponse: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskResponseSchema,
       ) as Record<string, unknown>,
       ExportFormat: z.toJSONSchema(ExportFormatSchema) as Record<string, unknown>,
       ExportApprovalStatus: z.toJSONSchema(ExportApprovalStatusSchema) as Record<

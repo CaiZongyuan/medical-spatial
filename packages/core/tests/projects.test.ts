@@ -98,7 +98,7 @@ describe("MS-11 Core Projects, Scoping, Pagination & v4 Migration", () => {
     expect(v4.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(
       CURRENT_STORE_SCHEMA_VERSION,
     )
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(4)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(5)
 
     // Prior receipt still replays identically after v4 migration
     const replayed = v4.putArtifact({

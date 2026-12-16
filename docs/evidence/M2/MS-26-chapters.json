@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "ticket": "MS-26",
+  "issue": "#28",
+  "planTask": "SHIP-2",
+  "integratedCommit": "a02595ee2348d7e0322138ea0dfcac9170846910",
+  "voiceModel": "sambert-zhichu-v1 (voice 16)",
+  "totalDurationSec": 699.0,
+  "srtCueCount": 113,
+  "chapters": [
+    {
+      "id": "ch01",
+      "ms": "MS-17..MS-25 总览",
+      "tickets": [
+        "MS-17",
+        "MS-18",
+        "MS-19",
+        "MS-20",
+        "MS-21",
+        "MS-22",
+        "MS-23",
+        "MS-24",
+        "MS-25",
+        "MS-26"
+      ],
+      "issue": "#28 (#19..#27)",
+      "mode": "INTEGRATION BASELINE",
+      "title": "阶段基线、固定提交 a02595e、环境与数据来源",
+      "startSec": 0.0,
+      "speechEndSec": 87.07,
+      "endSec": 87.87,
+      "audioDurationSec": 87.07,
+      "slotDurationSec": 87.87,
+      "timeRangeMMSS": "00:00 - 01:28"
+    },
+    {
+      "id": "ch02",
+      "ms": "MS-24",
+      "tickets": [
+        "MS-24"
+      ],
+      "issue": "#26",
+      "mode": "LIVE CHROMIUM · STUDIO",
+      "title": "Studio 工作台、多项目隔离与 Ctrl+K 受权搜索",
+      "startSec": 87.87,
+      "speechEndSec": 172.394,
+      "endSec": 173.195,
+      "audioDurationSec": 84.525,
+      "slotDurationSec": 85.325,
+      "timeRangeMMSS": "01:28 - 02:53"
+    },
+    {
+      "id": "ch03",
+      "ms": "MS-17, MS-18, MS-23, MS-25",
+      "tickets": [
+        "MS-17",
+        "MS-18",
+        "MS-23",
+        "MS-25"
+      ],
+      "issue": "#19, #20, #25, #27",
+      "mode": "LIVE CHROMIUM · STUDIO + MINIMAL HOST",
+      "title": "三正交 MPR、自动单层精修与最小宿主挂载释放",
+      "startSec": 173.195,
+      "speechEndSec": 267.044,
+      "endSec": 267.844,
+      "audioDurationSec": 93.85,
+      "slotDurationSec": 94.65,
+      "timeRangeMMSS": "02:53 - 04:28"
+    },
+    {
+      "id": "ch04",
+      "ms": "MS-20, MS-21, MS-22, MS-25",
+      "tickets": [
+        "MS-20",
+        "MS-21",
+        "MS-22",
+        "MS-25"
+      ],
+      "issue": "#22, #23, #24, #27",
+      "mode": "LIVE CHROMIUM + CLI + SDK",
+      "title": "重叠对象编辑：画笔、轮廓、剪切、撤销重做、局部补丁与双草稿",
+      "startSec": 267.844,
+      "speechEndSec": 392.429,
+      "endSec": 393.229,
+      "audioDurationSec": 124.585,
+      "slotDurationSec": 125.385,
+      "timeRangeMMSS": "04:28 - 06:33"
+    },
+    {
+      "id": "ch05",
+      "ms": "MS-21, MS-23, MS-25",
+      "tickets": [
+        "MS-21",
+        "MS-23",
+        "MS-25"
+      ],
+      "issue": "#23, #25, #27",
+      "mode": "CONTROLLED FAULT DRILL · LIVE CORE",
+      "title": "慢确认预览时差、断网同键重试、409 双端冲突与重启恢复",
+      "startSec": 393.229,
+      "speechEndSec": 491.904,
+      "endSec": 492.704,
+      "audioDurationSec": 98.675,
+      "slotDurationSec": 99.475,
+      "timeRangeMMSS": "06:33 - 08:13"
+    },
+    {
+      "id": "ch06",
+      "ms": "MS-19",
+      "tickets": [
+        "MS-19"
+      ],
+      "issue": "#21",
+      "mode": "LIVE HEADLESS CORE + CLI",
+      "title": "无界面观察（slice/crop/overlay/sample）像素反投影回已知标志点",
+      "startSec": 492.704,
+      "speechEndSec": 588.496,
+      "endSec": 589.296,
+      "audioDurationSec": 95.792,
+      "slotDurationSec": 96.592,
+      "timeRangeMMSS": "08:13 - 09:49"
+    },
+    {
+      "id": "ch07",
+      "ms": "MS-23, MS-25, MS-26",
+      "tickets": [
+        "MS-23",
+        "MS-25",
+        "MS-26"
+      ],
+      "issue": "#25, #27, #28",
+      "mode": "LIVE PARITY + BOUNDARIES",
+      "title": "三入口同输入体素位级一致（XOR == 0）与 M2 残余限制",
+      "startSec": 589.296,
+      "speechEndSec": 697.985,
+      "endSec": 698.985,
+      "audioDurationSec": 108.69,
+      "slotDurationSec": 109.69,
+      "timeRangeMMSS": "09:49 - 11:39"
+    }
+  ]
+}

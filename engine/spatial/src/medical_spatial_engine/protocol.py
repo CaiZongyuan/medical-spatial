@@ -1589,6 +1589,115 @@ def handle_message(
                 False,
             )
 
+        if operation == "algorithm.readRoi":
+            from .algorithm_gateway import (
+                AlgorithmGatewayError,
+                run_algorithm_read_roi_operation,
+            )
+
+            try:
+                result = run_algorithm_read_roi_operation(
+                    payload.get("payload"),
+                    emit_stderr=emit_stderr,
+                )
+            except AlgorithmGatewayError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing algorithm.readRoi.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "algorithm.readRoi",
+                    "result": result,
+                },
+                False,
+            )
+
+        if operation == "algorithm.applyMask":
+            from .algorithm_gateway import (
+                AlgorithmGatewayError,
+                run_algorithm_apply_mask_operation,
+            )
+
+            def _emit_alg_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_algorithm_apply_mask_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_alg_progress,
+                    emit_stderr=emit_stderr,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
+                )
+            except AlgorithmGatewayError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing algorithm.applyMask.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "algorithm.applyMask",
+                    "result": result,
+                },
+                False,
+            )
+
         if operation in ("export.nifti", "export.seg", "export.mesh"):
             from .export_io import (
                 ExportIoError,

@@ -6,14 +6,30 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import {
+  type AlgorithmMaskFormat,
+  AlgorithmMaskFormatSchema,
+  type AlgorithmResultType,
+  AlgorithmResultTypeSchema,
   type AnnotationPlane,
   AnnotationPlaneSchema,
   ArtifactKindSchema,
   type BooleanOperationKind,
   type BooleanOutputMode,
   BooleanOutputModeSchema,
+  type CommentDispatchIntent,
+  CommentDispatchIntentSchema,
+  type CommentEditRoiInput,
+  CommentEditRoiInputSchema,
+  type CommentIntent,
+  CommentIntentSchema,
+  type CommentObservationRef,
+  CommentObservationRefSchema,
+  type CommentStatus,
+  CommentStatusSchema,
   type ConnectivityRule,
   ConnectivityRuleSchema,
+  type SpatialAnchorInput,
+  SpatialAnchorInputSchema,
   type ContourAction,
   ContourActionSchema,
   DistanceDefinitionSchema,
@@ -95,6 +111,13 @@ Commands:
   review adopt-to-draft                 Open a new draft from current approvedHead recording adoptedFromReviewId provenance
   review approved-head                  Query live approvedHead, project review policy, and historical approval audit trail
   review set-policy                     Configure project review policy ('multi-reviewer' or 'solo-research', human admin only)
+  comment create                        Create a spatial comment ('note', zero dispatch/model/mask side effects)
+  comment send                          Explicitly dispatch a spatial comment with intent 'ask' or 'edit' (bounded ROI + segments)
+  comment inspect                       Inspect a spatial comment, grants, replies, side effects, and live baseline staleness
+  comment list                          List spatial comments in a project (filterable by volume, target, segment, intent, status)
+  comment relocate                      Re-locate a spatial comment on its pinned volume and optionally project onto a view
+  comment reply                         Post an auditable reply to a spatial comment (candidate/review forbidden under 'ask')
+  comment resolve                       Mark a spatial comment resolved or open (separate from medical review approval)
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
@@ -108,6 +131,9 @@ Commands:
   spatial distance                      Measure Euclidean point-to-point or continuous triangle-mesh minimum surface distance (mm)
   spatial inspect-distance              Inspect a pinned spatial.distance measurement artifact and live staleness diagnostics
   annotation create-point               Save a named patient-LPS 3D point landmark annotation for reproducible measurements
+  algorithm read-roi                    Read an authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests
+  algorithm submit-result               Validate and atomically publish an externally computed uploaded mask or JSON measurement
+  algorithm inspect-result              Inspect a published external algorithm result and its declared vs Core-measured provenance
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -1023,6 +1049,41 @@ export async function runMedicalCli(
         reference: { type: "string" },
         "local-point": { type: "string" },
         "local-cs": { type: "string" },
+        comment: { type: "string" },
+        "comment-id": { type: "string" },
+        "comment-grant": { type: "string" },
+        "grant-id": { type: "string" },
+        "delivery-id": { type: "string" },
+        "reply-id": { type: "string" },
+        intent: { type: "string" },
+        message: { type: "string" },
+        "plane-origin-lps": { type: "string" },
+        "anchor-json": { type: "string" },
+        "observation-json": { type: "string" },
+        "roi-json": { type: "string" },
+        "use-anchor-roi": { type: "boolean" },
+        "roi-margin-mm": { type: "string" },
+        "edit-base": { type: "string" },
+        observations: { type: "string" },
+        "no-change-needed": { type: "boolean" },
+        "no-volume-data": { type: "boolean" },
+        "result-type": { type: "string" },
+        "algorithm-name": { type: "string" },
+        "algorithm-version": { type: "string" },
+        environment: { type: "string" },
+        params: { type: "string" },
+        "source-volume": { type: "string" },
+        "source-volume-digest": { type: "string" },
+        "source-segmentation": { type: "string" },
+        "source-segmentation-digest": { type: "string" },
+        "authorized-roi": { type: "string" },
+        offset: { type: "string" },
+        dimensions: { type: "string" },
+        dtype: { type: "string" },
+        format: { type: "string" },
+        "measurement-kind": { type: "string" },
+        unit: { type: "string" },
+        "expected-sha256": { type: "string" },
         "out-dir": { type: "string" },
         compression: { type: "string" },
         "nifti-version": { type: "string" },
@@ -4333,6 +4394,7 @@ export async function runMedicalCli(
           adoptedFromReviewId: values["adopted-from-review"]?.trim() || undefined,
           adoptedSegmentIds,
           adoptionNote: values.note?.trim() || undefined,
+          commentGrantId: values["comment-grant"]?.trim() || undefined,
           idempotencyKey,
         })
         if (jsonMode) {
@@ -4563,6 +4625,9 @@ export async function runMedicalCli(
           ...(roiIjk ? { roiIjk } : {}),
           ...(values["expected-frame-id"]?.trim()
             ? { expectedFrameId: values["expected-frame-id"].trim() }
+            : {}),
+          ...(values["comment-grant"]?.trim()
+            ? { commentGrantId: values["comment-grant"].trim() }
             : {}),
           idempotencyKey,
         })
@@ -4916,6 +4981,9 @@ export async function runMedicalCli(
           ...(values["expected-frame-id"]?.trim()
             ? { expectedFrameId: values["expected-frame-id"].trim() }
             : {}),
+          ...(values["comment-grant"]?.trim()
+            ? { commentGrantId: values["comment-grant"].trim() }
+            : {}),
           idempotencyKey,
         })
 
@@ -5198,6 +5266,7 @@ export async function runMedicalCli(
           expectedContentHash: values["content-hash"]?.trim() || undefined,
           reviewId: values["review-id"]?.trim() || undefined,
           note: values.note?.trim() || undefined,
+          commentGrantId: values["comment-grant"]?.trim() || undefined,
           idempotencyKey,
         })
         const { receipt, replayed, ...data } = result
@@ -5750,6 +5819,874 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown history subcommand "${sub ?? ""}". Expected "diff" or "restore".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "comment") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      const parseTripleVec3 = (raw: string, flagName: string): Vec3 => {
+        const parts = raw.split(",").map((s) => Number(s.trim()))
+        if (parts.length !== 3 || !parts.every((n) => Number.isFinite(n))) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Flag "--${flagName}" must be 3 finite numbers "x,y,z".`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        return [parts[0], parts[1], parts[2]]
+      }
+
+      if (sub === "create") {
+        const volumeRaw = values.volume?.trim()
+        const frameId = values["frame-id"]?.trim()
+        const message = values.message?.trim()
+        if (!volumeRaw || !frameId || !message) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--volume <id@rev>", "--frame-id <frameId>", and "--message <text>" are required for "medical comment create".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const volume = parsePinnedArtifactRef(volumeRaw)
+        const target = values.target?.trim()
+          ? parsePinnedArtifactRef(values.target.trim())
+          : undefined
+        const segList: string[] = []
+        for (const s of values.segment ?? []) {
+          if (s.trim()) segList.push(s.trim())
+        }
+        if (values.segments?.trim()) {
+          for (const s of values.segments.split(",")) {
+            if (s.trim()) segList.push(s.trim())
+          }
+        }
+        const segmentIds = segList.length > 0 ? [...new Set(segList)] : undefined
+
+        let observation: CommentObservationRef | undefined
+        if (values["observation-json"]?.trim()) {
+          try {
+            observation = CommentObservationRefSchema.parse(
+              JSON.parse(values["observation-json"].trim()),
+            )
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--observation-json" must be a valid CommentObservationRef JSON object.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        }
+
+        let anchor: SpatialAnchorInput
+        if (values["anchor-json"]?.trim()) {
+          try {
+            anchor = SpatialAnchorInputSchema.parse(
+              JSON.parse(values["anchor-json"].trim()),
+            )
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--anchor-json" must be a valid SpatialAnchorInput JSON object.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        } else if (values["point-lps"] && values["point-lps"].length > 0) {
+          anchor = {
+            kind: "point",
+            pointLPS: parseTripleVec3(values["point-lps"][0], "point-lps"),
+          }
+        } else if (values.polygon?.trim()) {
+          const polygonLPS: Vec3[] = values.polygon
+            .split(";")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((triple) => parseTripleVec3(triple, "polygon"))
+          const normalLPS = values.normal?.trim()
+            ? parseTripleVec3(values.normal.trim(), "normal")
+            : undefined
+          const planeOriginLPS = values["plane-origin-lps"]?.trim()
+            ? parseTripleVec3(values["plane-origin-lps"].trim(), "plane-origin-lps")
+            : undefined
+          anchor = {
+            kind: "sliceROI",
+            polygonLPS,
+            ...(normalLPS ? { normalLPS } : {}),
+            ...(planeOriginLPS ? { planeOriginLPS } : {}),
+          }
+        } else {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Provide "--point-lps x,y,z", "--polygon x,y,z;... --normal nx,ny,nz", or "--anchor-json <json>" for "medical comment create".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-create-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.create({
+          commentId: values["comment-id"]?.trim() || undefined,
+          volume,
+          target,
+          segmentIds,
+          frameId,
+          anchor,
+          observation,
+          message,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.create",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Comment ${data.comment.commentId} intent=${data.comment.intent} anchor=${data.comment.anchor.kind} voxels=${data.comment.anchor.matchedVoxelCount} author=${data.comment.authorId}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "send") {
+        const commentId = values.comment?.trim() || positionals[2]?.trim()
+        const intentRaw = values.intent?.trim()
+        if (!commentId || !intentRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--comment <commentId>" and "--intent <ask|edit>" are required for "medical comment send".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const parsedIntent = CommentDispatchIntentSchema.safeParse(intentRaw)
+        if (!parsedIntent.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--intent" must be "ask" or "edit".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const allowedSegments = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+
+        let roi: CommentEditRoiInput | undefined
+        if (values["roi-json"]?.trim()) {
+          try {
+            roi = CommentEditRoiInputSchema.parse(
+              JSON.parse(values["roi-json"].trim()),
+            )
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--roi-json" must be a valid CommentEditRoiInput JSON object.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        } else if (
+          values.roi?.trim() ||
+          values["use-anchor-roi"] ||
+          values["roi-margin-mm"]?.trim()
+        ) {
+          let roiIjk: [number, number, number, number, number, number] | undefined
+          if (values.roi?.trim()) {
+            const parts = values.roi
+              .trim()
+              .split(",")
+              .map((s) => Number(s.trim()))
+            if (
+              parts.length !== 6 ||
+              !parts.every((n) => Number.isInteger(n) && n >= 0)
+            ) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--roi" must be 6 non-negative integers "x0,x1,y0,y1,z0,z1".',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            roiIjk = [parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]]
+          }
+          const marginMm = values["roi-margin-mm"]?.trim()
+            ? Number(values["roi-margin-mm"].trim())
+            : undefined
+          roi = {
+            ...(roiIjk ? { roiIjk } : {}),
+            ...(values["use-anchor-roi"] ? { useAnchorRoi: true } : {}),
+            ...(marginMm !== undefined ? { roiMarginMm: marginMm } : {}),
+          }
+        }
+
+        const editBase = values["edit-base"]?.trim()
+          ? parsePinnedArtifactRef(values["edit-base"].trim())
+          : undefined
+        let expectedApprovedHead: { id: string; revision: number } | null | undefined
+        if (values["base-approved"] !== undefined) {
+          const trimmed = values["base-approved"].trim()
+          expectedApprovedHead =
+            trimmed.toLowerCase() === "null"
+              ? null
+              : parsePinnedArtifactRef(trimmed)
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-send-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.send({
+          commentId,
+          intent: parsedIntent.data as CommentDispatchIntent,
+          grantId: values["grant-id"]?.trim() || undefined,
+          deliveryId: values["delivery-id"]?.trim() || undefined,
+          targetSessionId: values.session?.trim() || undefined,
+          allowedSegments,
+          roi,
+          editBase,
+          expectedApprovedHead,
+          note: values.note?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.send",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `CommentGrant ${data.grant.grantId} comment=${data.comment.commentId} intent=${data.grant.intent} allowMaskWrite=${data.grant.allowMaskWrite} segments=[${data.grant.allowedSegments.join(",")}]${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const commentId = values.comment?.trim() || positionals[2]?.trim()
+        if (!commentId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--comment <commentId>" is required for "medical comment inspect".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const inspected = await projectClient.comments.inspect(commentId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "comment.inspect", data: inspected },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Comment ${inspected.comment.commentId} intent=${inspected.comment.intent} status=${inspected.comment.status} stale=${inspected.baselineStatus.isTargetStale} grants=${inspected.grants.length} replies=${inspected.replies.length}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "list") {
+        const intentFilter = values.intent?.trim()
+          ? (CommentIntentSchema.parse(values.intent.trim()) as CommentIntent)
+          : undefined
+        const statusFilter = values.status?.trim()
+          ? (CommentStatusSchema.parse(values.status.trim()) as CommentStatus)
+          : undefined
+        const listed = await projectClient.comments.list({
+          volumeId: values.volume?.trim() || undefined,
+          targetId: values.target?.trim() || undefined,
+          segmentId: values.segment?.[0]?.trim() || undefined,
+          intent: intentFilter,
+          status: statusFilter,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "comment.list", data: listed },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(`Comments (${listed.totalCount}):\n`)
+          for (const item of listed.items) {
+            io.stdout(
+              `  ${item.comment.commentId} intent=${item.comment.intent} status=${item.comment.status} anchor=${item.comment.anchor.kind} stale=${item.baselineStatus.isTargetStale}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "relocate") {
+        const commentId = values.comment?.trim() || positionals[2]?.trim()
+        if (!commentId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--comment <commentId>" is required for "medical comment relocate".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        let observation: CommentObservationRef | undefined
+        if (values["observation-json"]?.trim()) {
+          try {
+            observation = CommentObservationRefSchema.parse(
+              JSON.parse(values["observation-json"].trim()),
+            )
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--observation-json" must be a valid CommentObservationRef JSON object.',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+        }
+        const relocated = await projectClient.comments.relocate({
+          commentId,
+          observation,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "comment.relocate", data: relocated },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Relocate ${relocated.commentId} parity=${relocated.voxelParityVerified} hash=${relocated.recomputedVoxelSetSha256.slice(0, 12)} stale=${relocated.baselineStatus.isTargetStale}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "reply") {
+        const commentId = values.comment?.trim() || positionals[2]?.trim()
+        const message = values.message?.trim()
+        if (!commentId || !message) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--comment <commentId>" and "--message <text>" are required for "medical comment reply".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const observationIds = values.observations?.trim()
+          ? values.observations
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const candidate = values.candidate?.trim()
+          ? parsePinnedArtifactRef(values.candidate.trim())
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-reply-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.reply({
+          commentId,
+          replyId: values["reply-id"]?.trim() || undefined,
+          commentGrantId: values["comment-grant"]?.trim() || undefined,
+          message,
+          observationIds,
+          candidate,
+          reviewId: values.review?.trim() || undefined,
+          noChangeNeeded: Boolean(values["no-change-needed"]),
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.reply",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Reply ${data.reply.replyId} comment=${data.commentId} author=${data.reply.authorId}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "resolve") {
+        const commentId = values.comment?.trim() || positionals[2]?.trim()
+        if (!commentId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--comment <commentId>" is required for "medical comment resolve".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const status = values.status?.trim()
+          ? (CommentStatusSchema.parse(values.status.trim()) as CommentStatus)
+          : "resolved"
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-comment-resolve-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const result = await projectClient.comments.resolve({
+          commentId,
+          status,
+          resolutionNote: values.note?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = result
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.resolve",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Comment ${data.comment.commentId} status=${data.comment.status}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", or "resolve".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "algorithm") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      const parseIntTuple = (
+        raw: string,
+        expectedLen: number,
+        flagName: string,
+      ): number[] => {
+        const parts = raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0)
+        if (parts.length !== expectedLen) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Flag "--${flagName}" must have exactly ${expectedLen} comma-separated integers.`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        return parts.map((p) => parseIntArg(p, flagName))
+      }
+
+      if (sub === "read-roi") {
+        const volRaw = (values.volume ?? values["source-volume"])?.trim()
+        const roiRaw = values.roi?.trim()
+        if (!volRaw || !roiRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--volume <volId>@<rev>" and "--roi <x0,x1,y0,y1,z0,z1>" are required for "medical algorithm read-roi".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sourceVolume = parsePinnedArtifactRef(volRaw)
+        const roiIjk = parseIntTuple(roiRaw, 6, "roi") as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ]
+        const segRaw = (
+          values.segmentation ?? values["source-segmentation"]
+        )?.trim()
+        const sourceSegmentation = segRaw
+          ? parsePinnedArtifactRef(segRaw)
+          : undefined
+        const segmentId = values.segment?.[0]?.trim() || undefined
+        const encodingRaw = values.encoding?.trim()
+        const maskEncoding =
+          encodingRaw === "packed-lsb" || encodingRaw === "u8-base64"
+            ? encodingRaw
+            : undefined
+
+        const out = await projectClient.algorithm.readRoiInput({
+          sourceVolume,
+          ...(sourceSegmentation ? { sourceSegmentation } : {}),
+          ...(segmentId ? { segmentId } : {}),
+          roiIjk,
+          includeVolumeData: !values["no-volume-data"],
+          ...(maskEncoding ? { maskEncoding } : {}),
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "algorithm.readRoiInput",
+                data: out,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Algorithm ROI ${out.sourceVolume.id}@${out.sourceVolume.revision} roi=[${out.roiIjk.join(",")}] offset=[${out.roiOffsetIjk.join(",")}] dims=[${out.roiDimensionsXYZ.join(",")}] digest=${out.verifiedInputDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-result") {
+        const artRaw = (values.artifact ?? positionals[2])?.trim()
+        if (!artRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--artifact <artifactId>@<rev>" is required for "medical algorithm inspect-result".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const artifact = parsePinnedArtifactRef(artRaw)
+        const inspected = await projectClient.algorithm.inspectResult(artifact)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "algorithm.inspectResult",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          const decl = inspected.externalAlgorithmProvenance.callerDeclared
+          const meas = inspected.externalAlgorithmProvenance.coreMeasured
+          io.stdout(
+            `Algorithm Result ${inspected.artifact.id}@${inspected.artifact.revision} (${inspected.resultType}, ${inspected.artifactKind}) alg=${decl.algorithmName}@${decl.algorithmVersion} actor=${meas.actorId} (${meas.actorType}) approved=${inspected.isApproved}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "submit-result") {
+        let submitPayload: Record<string, unknown>
+        if (values.input?.trim()) {
+          const rawInputStr = values.input.trim()
+          const jsonText = rawInputStr.startsWith("@")
+            ? readFileSync(rawInputStr.slice(1), "utf8")
+            : rawInputStr
+          const parsedObj = JSON.parse(jsonText) as unknown
+          if (
+            parsedObj === null ||
+            typeof parsedObj !== "object" ||
+            Array.isArray(parsedObj)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: "--input must be a JSON object for algorithm submit-result.",
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          submitPayload = parsedObj as Record<string, unknown>
+        } else {
+          const uploadSessionId = values.upload?.trim()
+          const fileName = values["file-name"]?.trim()
+          const resultTypeRaw = values["result-type"]?.trim()
+          const algName = values["algorithm-name"]?.trim()
+          const algVersion = values["algorithm-version"]?.trim()
+          const environment = values.environment?.trim()
+          const srcVolRaw = (values["source-volume"] ?? values.volume)?.trim()
+          const srcVolDigest = values["source-volume-digest"]?.trim()
+          if (
+            !uploadSessionId ||
+            !fileName ||
+            !resultTypeRaw ||
+            !algName ||
+            !algVersion ||
+            !environment ||
+            !srcVolRaw ||
+            !srcVolDigest
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flags "--upload", "--file-name", "--result-type", "--algorithm-name", "--algorithm-version", "--environment", "--source-volume", and "--source-volume-digest" (or "--input <json|@file>") are required for "medical algorithm submit-result".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const parsedRt = AlgorithmResultTypeSchema.safeParse(resultTypeRaw)
+          if (!parsedRt.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Invalid --result-type "${resultTypeRaw}". Expected local-mask-draft, derived-segmentation, or derived-measurement.`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const resultType: AlgorithmResultType = parsedRt.data
+          const sourceVolume = parsePinnedArtifactRef(srcVolRaw)
+          const srcSegRaw = (
+            values["source-segmentation"] ?? values.segmentation
+          )?.trim()
+          const sourceSegmentation = srcSegRaw
+            ? parsePinnedArtifactRef(srcSegRaw)
+            : undefined
+          let targetGrid: unknown
+          if (values["target-grid-json"]?.trim()) {
+            targetGrid = JSON.parse(values["target-grid-json"].trim()) as unknown
+          } else {
+            const volDetail = await projectClient.artifacts.getRevision(
+              sourceVolume.id,
+              sourceVolume.revision,
+            )
+            targetGrid =
+              volDetail.revision.payload.regularGrid ??
+              volDetail.revision.payload.grid
+          }
+          const parameters = values.params?.trim()
+            ? (JSON.parse(values.params.trim()) as Record<string, unknown>)
+            : {}
+          const authorizedRoiIjk = values["authorized-roi"]?.trim()
+            ? parseIntTuple(values["authorized-roi"].trim(), 6, "authorized-roi")
+            : undefined
+
+          submitPayload = {
+            upload: {
+              uploadSessionId,
+              fileName,
+              ...(values["expected-sha256"]?.trim()
+                ? { expectedSha256: values["expected-sha256"].trim() }
+                : {}),
+            },
+            resultType,
+            declaredAlgorithm: {
+              algorithmName: algName,
+              algorithmVersion: algVersion,
+              environment,
+              parameters,
+            },
+            declaredInputs: {
+              sourceVolume,
+              sourceVolumeDigestSha256: srcVolDigest,
+              ...(sourceSegmentation ? { sourceSegmentation } : {}),
+              ...(values["source-segmentation-digest"]?.trim()
+                ? {
+                    sourceSegmentationContentDigestSha256:
+                      values["source-segmentation-digest"].trim(),
+                  }
+                : {}),
+            },
+            targetGrid,
+            ...(authorizedRoiIjk ? { authorizedRoiIjk } : {}),
+            ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          }
+
+          if (resultType === "derived-measurement") {
+            const measurementKind = values["measurement-kind"]?.trim()
+            if (!measurementKind) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--measurement-kind" is required when --result-type is "derived-measurement".',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            submitPayload.measurementPayload = {
+              format: "json",
+              measurementKind,
+              ...(values.unit?.trim() ? { unit: values.unit.trim() } : {}),
+              ...(values.segment?.[0]?.trim()
+                ? { segmentId: values.segment[0].trim() }
+                : {}),
+              ...(values["artifact-id"]?.trim()
+                ? { measurementArtifactId: values["artifact-id"].trim() }
+                : {}),
+            }
+          } else {
+            const dimsRaw = values.dimensions?.trim()
+            const segId = values.segment?.[0]?.trim()
+            if (!dimsRaw || !segId) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flags "--dimensions <nx,ny,nz>" and "--segment <segmentId>" are required for mask submissions.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            const dimensionsXYZ = parseIntTuple(dimsRaw, 3, "dimensions")
+            const offsetIjk = values.offset?.trim()
+              ? parseIntTuple(values.offset.trim(), 3, "offset")
+              : [0, 0, 0]
+            const fmtRaw = values.format?.trim() || "raw-u8"
+            const parsedFmt = AlgorithmMaskFormatSchema.safeParse(fmtRaw)
+            if (!parsedFmt.success) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: `Invalid --format "${fmtRaw}". Expected raw-u8 or packed-lsb.`,
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            const maskFormat: AlgorithmMaskFormat = parsedFmt.data
+            submitPayload.maskPayload = {
+              format: maskFormat,
+              dtype: values.dtype?.trim() || "uint8",
+              dimensionsXYZ,
+              offsetIjk,
+              storageOrder: "x-fastest",
+              targetSegmentId: segId,
+              ...(values.label?.trim()
+                ? { targetSegmentLabel: values.label.trim() }
+                : {}),
+              ...(values.draft?.trim() ? { draftId: values.draft.trim() } : {}),
+              ...(values["expected-head"]?.trim()
+                ? {
+                    expectedHead: parsePinnedArtifactRef(
+                      values["expected-head"].trim(),
+                    ),
+                  }
+                : {}),
+              ...(values["artifact-id"]?.trim()
+                ? { segmentationArtifactId: values["artifact-id"].trim() }
+                : {}),
+            }
+          }
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-alg-submit-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const handle = await projectClient.algorithm.submitResult({
+          ...(submitPayload as unknown as Parameters<
+            typeof projectClient.algorithm.submitResult
+          >[0]),
+          idempotencyKey,
+        })
+
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "algorithm.submitResult",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Submitted algorithm.submitResult job=${handle.jobId} status=${handle.status}${handle.replayed ? " [replayed]" : ""}\n`,
+            )
+          }
+          return 0
+        }
+
+        const completed = await handle.waitForResult()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "algorithm.submitResult",
+                jobId: handle.jobId,
+                replayed: completed.replayed,
+                data: completed.data,
+                receipt: completed.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Published ${completed.data.resultType} ${completed.data.publishedArtifact.id}@${completed.data.publishedArtifact.revision} (${completed.data.publishedArtifactKind})${completed.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown algorithm subcommand "${sub ?? ""}". Expected "read-roi", "submit-result", or "inspect-result".`,
         httpStatus: 400,
         retryable: false,
       })

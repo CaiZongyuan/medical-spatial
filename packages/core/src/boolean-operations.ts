@@ -390,6 +390,19 @@ function assertDraftIdProjectOwnedInAuthHook(params: {
       },
     )
   }
+  if (draft && draft.commentGrantId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Draft "${parsed.data}" is scoped to comment grant "${draft.commentGrantId}"; boolean and component draft-segment writes cannot mutate a grant-scoped draft outside per-voxel ROI enforcement.`,
+      {
+        details: {
+          reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+          draftId: parsed.data,
+          commentGrantId: draft.commentGrantId,
+        },
+      },
+    )
+  }
 }
 
 function assertPrincipalSegmentsAllowed(
@@ -648,6 +661,19 @@ function validateOpenDraftForWrite(params: {
       "PERMISSION_DENIED",
       `Draft "${params.draftId}" does not belong to project "${params.projectId}".`,
       { details: { draftId: params.draftId, projectId: params.projectId } },
+    )
+  }
+  if (draft.commentGrantId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Draft "${draft.draftId}" is scoped to comment grant "${draft.commentGrantId}"; boolean and component draft-segment writes cannot mutate a grant-scoped draft outside per-voxel ROI enforcement.`,
+      {
+        details: {
+          reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+          draftId: draft.draftId,
+          commentGrantId: draft.commentGrantId,
+        },
+      },
     )
   }
   if (draft.status !== "open") {

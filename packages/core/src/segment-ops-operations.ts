@@ -22,6 +22,7 @@ import {
   type PartitionMode,
   type PartitionPolicy,
   type RegularGrid,
+  type RoiPolygonConstraint,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
@@ -49,6 +50,10 @@ import {
   sha256Bytes,
   sha256CanonicalJson,
 } from "./canonical.js"
+import {
+  assertCommentGrantAuthorizedInAuthHook,
+  resolveAndEnforceEditGrantScope,
+} from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
@@ -140,6 +145,7 @@ export interface SegmentOpsApplyContourWorkerRequest {
     readonly polygonLPS: readonly Vec3[]
     readonly normalLPS: Vec3
     readonly roiIjk?: [number, number, number, number, number, number]
+    readonly roiPolygon?: RoiPolygonConstraint
     readonly partitionMode: PartitionMode
     readonly mutexSegmentIds: readonly string[]
     readonly authorizedSegmentIds?: readonly string[]
@@ -164,6 +170,7 @@ export interface SegmentOpsApplyPatchWorkerRequest {
     readonly commandId: string
     readonly patches: readonly WorkerPatchItemInput[]
     readonly roiIjk?: [number, number, number, number, number, number]
+    readonly roiPolygon?: RoiPolygonConstraint
     readonly partitionMode: PartitionMode
     readonly mutexSegmentIds: readonly string[]
     readonly authorizedSegmentIds?: readonly string[]
@@ -880,6 +887,7 @@ export function registerBuiltinSegmentOpsOperations(
         expectedHead?: unknown
         partitionPolicy?: unknown
         displayState?: { intensitySourceRef?: unknown }
+        commentGrantId?: unknown
       }
       assertDraftProjectOwnedInAuthHook({
         workspaceId,
@@ -917,6 +925,17 @@ export function registerBuiltinSegmentOpsOperations(
           inputAllowedSegmentIds: allowedList,
         })
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "annotation.applyContour",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+        targetSegmentIds: [...primaryIds, ...neighborIds],
+      })
     },
     async execute(input, ctx) {
       if (!ctx.projectId) {
@@ -1069,10 +1088,23 @@ export function registerBuiltinSegmentOpsOperations(
         .filter((s) => !loadedSet.has(s.segmentId))
         .map((s) => toWorkerOtherSegment(ctx.store, s))
 
-      const effectiveAuth = getEffectiveAuthorizedSegments(
-        ctx.principal,
-        input.allowedSegmentIds,
-      )
+      const grantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "annotation.applyContour",
+        inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: draft.commentGrantId,
+        targetArtifactId: draft.artifactId,
+        inputAllowedSegmentIds: input.allowedSegmentIds,
+        inputRoiIjk: input.roiIjk,
+        targetSegmentIds: [targetSegment.segmentId, ...mutexSegmentIds],
+      })
+      const effectiveRoiIjk = grantScope ? grantScope.effectiveRoiIjk : input.roiIjk
+      const effectiveRoiPolygon = grantScope?.effectiveRoiPolygon ?? null
+      const effectiveAuth = grantScope
+        ? new Set(grantScope.effectiveAllowedSegments)
+        : getEffectiveAuthorizedSegments(ctx.principal, input.allowedSegmentIds)
 
       let workerRes: SegmentOpsApplyContourWorkerResult
       try {
@@ -1093,7 +1125,10 @@ export function registerBuiltinSegmentOpsOperations(
                 sliceIndex: input.sliceIndex,
                 polygonLPS: input.polygonLPS,
                 normalLPS: input.normalLPS,
-                ...(input.roiIjk ? { roiIjk: input.roiIjk } : {}),
+                ...(effectiveRoiIjk ? { roiIjk: effectiveRoiIjk } : {}),
+                ...(effectiveRoiPolygon
+                  ? { roiPolygon: effectiveRoiPolygon }
+                  : {}),
                 partitionMode: partitionPolicy.mode,
                 mutexSegmentIds,
                 ...(effectiveAuth
@@ -1594,6 +1629,7 @@ export function registerBuiltinSegmentOpsOperations(
         expectedHead?: unknown
         partitionPolicy?: unknown
         displayState?: { intensitySourceRef?: unknown }
+        commentGrantId?: unknown
       }
       assertDraftProjectOwnedInAuthHook({
         workspaceId,
@@ -1680,6 +1716,17 @@ export function registerBuiltinSegmentOpsOperations(
           inputAllowedSegmentIds: allowedList,
         })
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "segmentation.applyPatch",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+        targetSegmentIds: [...primaryIds, ...neighborIds],
+      })
     },
     async execute(input, ctx) {
       if (!ctx.projectId) {
@@ -1881,10 +1928,23 @@ export function registerBuiltinSegmentOpsOperations(
         .filter((s) => !loadedSet.has(s.segmentId))
         .map((s) => toWorkerOtherSegment(ctx.store, s))
 
-      const effectiveAuth = getEffectiveAuthorizedSegments(
-        ctx.principal,
-        input.allowedSegmentIds,
-      )
+      const grantScope = resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "segmentation.applyPatch",
+        inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: draft.commentGrantId,
+        targetArtifactId: draft.artifactId,
+        inputAllowedSegmentIds: input.allowedSegmentIds,
+        inputRoiIjk: input.roiIjk,
+        targetSegmentIds: [...primarySegIds, ...mutexSegmentIds],
+      })
+      const effectiveRoiIjk = grantScope ? grantScope.effectiveRoiIjk : input.roiIjk
+      const effectiveRoiPolygon = grantScope?.effectiveRoiPolygon ?? null
+      const effectiveAuth = grantScope
+        ? new Set(grantScope.effectiveAllowedSegments)
+        : getEffectiveAuthorizedSegments(ctx.principal, input.allowedSegmentIds)
 
       let workerRes: SegmentOpsApplyPatchWorkerResult
       try {
@@ -1903,7 +1963,10 @@ export function registerBuiltinSegmentOpsOperations(
               patchRequest: {
                 commandId,
                 patches: workerPatches,
-                ...(input.roiIjk ? { roiIjk: input.roiIjk } : {}),
+                ...(effectiveRoiIjk ? { roiIjk: effectiveRoiIjk } : {}),
+                ...(effectiveRoiPolygon
+                  ? { roiPolygon: effectiveRoiPolygon }
+                  : {}),
                 partitionMode: isInverse ? "allow-overlap" : partitionPolicy.mode,
                 mutexSegmentIds,
                 ...(effectiveAuth
@@ -2303,6 +2366,7 @@ export function registerBuiltinSegmentOpsOperations(
         draftId?: unknown
         intensitySourceRef?: unknown
         displayState?: { intensitySourceRef?: unknown }
+        commentGrantId?: unknown
       }
       assertDraftProjectOwnedInAuthHook({
         workspaceId,
@@ -2334,6 +2398,17 @@ export function registerBuiltinSegmentOpsOperations(
           inputAllowedSegmentIds: allowedList,
         })
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "segmentation.updateSegmentSemantics",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+        targetSegmentIds: primaryIds,
+      })
     },
     async execute(input, ctx) {
       if (!ctx.projectId) {
@@ -2371,6 +2446,17 @@ export function registerBuiltinSegmentOpsOperations(
         input.draftId,
         input.expectedHead,
       )
+      resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "segmentation.updateSegmentSemantics",
+        inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: draft.commentGrantId,
+        targetArtifactId: draft.artifactId,
+        inputAllowedSegmentIds: input.allowedSegmentIds,
+        targetSegmentIds: [input.segmentId],
+      })
       const { revision: headRev, segPayload } =
         loadPinnedSegmentationForProject(ctx.store, projectId, input.expectedHead)
       const grid = segPayload.regularGrid

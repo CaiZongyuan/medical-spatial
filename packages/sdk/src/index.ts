@@ -1,4 +1,17 @@
 import {
+  type AlgorithmInspectResultOutput,
+  AlgorithmInspectResultOutputSchema,
+  type AlgorithmMaskDeltaSummary,
+  type AlgorithmMaskFormat,
+  type AlgorithmMeasurementPayload,
+  type AlgorithmReadRoiInputOutput,
+  AlgorithmReadRoiInputOutputSchema,
+  type AlgorithmResultType,
+  type AlgorithmSubmitMaskPayload,
+  type AlgorithmSubmitMeasurementPayload,
+  type AlgorithmSubmitResultOutput,
+  AlgorithmSubmitResultOutputSchema,
+  type AlgorithmSubmitUploadRef,
   type AnnotationCreatePointOutput,
   AnnotationCreatePointOutputSchema,
   type AnnotationPlane,
@@ -20,15 +33,39 @@ import {
   AsyncOperationResponseSchema,
   type BooleanOperationKind,
   type BooleanOutputMode,
+  type CallerDeclaredAlgorithmProvenance,
   type CheckpointCompactOutput,
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
   type ClientPatchInput,
+  type CommentCreateOutput,
+  CommentCreateOutputSchema,
+  type CommentDispatchIntent,
+  type CommentEditRoiInput,
+  type CommentInspectOutput,
+  CommentInspectOutputSchema,
+  type CommentIntent,
+  type CommentListOutput,
+  CommentListOutputSchema,
+  type CommentObservationRef,
+  type CommentRelocateOutput,
+  CommentRelocateOutputSchema,
+  type CommentReplyOutput,
+  CommentReplyOutputSchema,
+  type CommentResolveOutput,
+  CommentResolveOutputSchema,
+  type CommentSendOutput,
+  CommentSendOutputSchema,
+  type CommentStatus,
   type ConnectedComponentRecord,
+  type SpatialAnchorInput,
   type ConnectivityRule,
   type ContourAction,
+  type CoreMeasuredAlgorithmProvenance,
   type CtSliceRescaleEntry,
   CtVolumePayloadSchema,
+  type DeclaredAlgorithmInputs,
+  type DeclaredAlgorithmMetadata,
   type DicomCodedEntry,
   type DisplayLayerState,
   type DraftCreateOutput,
@@ -48,6 +85,7 @@ import {
   type DicomSegExportManifest,
   type ErrorCode,
   ErrorCodeSchema,
+  type ExternalAlgorithmProvenance,
   type ExportApprovalStatus,
   type ExportBundleRecord,
   type ExportFileEntry,
@@ -316,6 +354,21 @@ export {
   type ReviewAdoptToDraftOutput,
   type ReviewGetApprovedHeadOutput,
   type ReviewSetPolicyOutput,
+  type AlgorithmResultType,
+  type AlgorithmMaskFormat,
+  type DeclaredAlgorithmMetadata,
+  type DeclaredAlgorithmInputs,
+  type CallerDeclaredAlgorithmProvenance,
+  type CoreMeasuredAlgorithmProvenance,
+  type ExternalAlgorithmProvenance,
+  type AlgorithmReadRoiInputOutput,
+  type AlgorithmSubmitUploadRef,
+  type AlgorithmSubmitMaskPayload,
+  type AlgorithmSubmitMeasurementPayload,
+  type AlgorithmMaskDeltaSummary,
+  type AlgorithmMeasurementPayload,
+  type AlgorithmSubmitResultOutput,
+  type AlgorithmInspectResultOutput,
   type ExportFormat,
   type ExportApprovalStatus,
   type ExportFileEntry,
@@ -771,6 +824,7 @@ export interface DraftCreateOptions {
   readonly adoptedFromReviewId?: string
   readonly adoptedSegmentIds?: readonly string[]
   readonly adoptionNote?: string
+  readonly commentGrantId?: string
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
 }
@@ -800,6 +854,7 @@ export interface DraftSubmitReviewOptions {
   readonly expectedContentHash?: string
   readonly reviewId?: string
   readonly note?: string
+  readonly commentGrantId?: string
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
 }
@@ -896,6 +951,7 @@ export interface ApplyStrokeOptions {
   readonly expectedGridDigestSha256?: string
   readonly roiIjk?: [number, number, number, number, number, number]
   readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
   readonly clientPatch?: ClientPatchInput
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
@@ -988,6 +1044,7 @@ export interface ApplyContourOptions {
   readonly expectedGridDigestSha256?: string
   readonly roiIjk?: [number, number, number, number, number, number]
   readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
   readonly partitionPolicy?: PartitionPolicy
   readonly displayState?: DisplayLayerState
   readonly preserveVectorAnnotation?: boolean
@@ -1021,10 +1078,102 @@ export interface ApplyPatchOptions {
   readonly expectedGridDigestSha256?: string
   readonly roiIjk?: [number, number, number, number, number, number]
   readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
   readonly partitionPolicy?: PartitionPolicy
   readonly displayState?: DisplayLayerState
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
+}
+
+export interface CommentCreateOptions {
+  readonly commentId?: string
+  readonly volume: ArtifactRef
+  readonly target?: ArtifactRef
+  readonly segmentId?: string
+  readonly segmentIds?: readonly string[]
+  readonly frameId: string
+  readonly anchor: SpatialAnchorInput
+  readonly observation?: CommentObservationRef
+  readonly message: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentCreateResult extends CommentCreateOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommentSendOptions {
+  readonly commentId: string
+  readonly intent: CommentDispatchIntent
+  readonly grantId?: string
+  readonly deliveryId?: string
+  readonly targetSessionId?: string
+  readonly allowedSegments?: readonly string[]
+  readonly roi?: CommentEditRoiInput
+  readonly editBase?: ArtifactRef
+  readonly expectedApprovedHead?: ArtifactRef | null
+  readonly note?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentSendResult extends CommentSendOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommentInspectOptions {
+  readonly includeReplies?: boolean
+  readonly includeGrants?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface CommentListOptions {
+  readonly volumeId?: string
+  readonly targetId?: string
+  readonly segmentId?: string
+  readonly intent?: CommentIntent
+  readonly status?: CommentStatus
+  readonly signal?: AbortSignal
+}
+
+export interface CommentRelocateOptions {
+  readonly commentId: string
+  readonly observation?: CommentObservationRef
+  readonly signal?: AbortSignal
+}
+
+export interface CommentReplyOptions {
+  readonly commentId: string
+  readonly replyId?: string
+  readonly commentGrantId?: string
+  readonly message: string
+  readonly observationIds?: readonly string[]
+  readonly candidate?: ArtifactRef
+  readonly reviewId?: string
+  readonly noChangeNeeded?: boolean
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentReplyResult extends CommentReplyOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CommentResolveOptions {
+  readonly commentId: string
+  readonly status?: CommentStatus
+  readonly resolutionNote?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface CommentResolveResult extends CommentResolveOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 export interface ApplyPatchResult extends ApplyPatchOutput {
@@ -1596,6 +1745,49 @@ export interface SpatialDistanceJobHandle {
   ) => Promise<SpatialDistanceResult>
 }
 
+export interface AlgorithmReadRoiInputOptions {
+  readonly sourceVolume: ArtifactRef
+  readonly sourceSegmentation?: ArtifactRef
+  readonly segmentId?: string
+  readonly roiIjk: [number, number, number, number, number, number]
+  readonly includeVolumeData?: boolean
+  readonly maskEncoding?: MaskReadEncoding
+  readonly signal?: AbortSignal
+}
+
+export interface AlgorithmSubmitResultOptions {
+  readonly upload: AlgorithmSubmitUploadRef
+  readonly resultType: AlgorithmResultType
+  readonly declaredAlgorithm: DeclaredAlgorithmMetadata
+  readonly declaredInputs: DeclaredAlgorithmInputs
+  readonly targetGrid: RegularGrid
+  readonly authorizedRoiIjk?: [number, number, number, number, number, number]
+  readonly maskPayload?: AlgorithmSubmitMaskPayload
+  readonly measurementPayload?: AlgorithmSubmitMeasurementPayload
+  readonly name?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface AlgorithmSubmitResultCompleted {
+  readonly job: JobRecord
+  readonly data: AlgorithmSubmitResultOutput
+  readonly receipt: OperationReceipt | null
+  readonly replayed: boolean
+}
+
+export interface AlgorithmSubmitResultJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialVolumeWaitOptions,
+  ) => Promise<AlgorithmSubmitResultCompleted>
+}
+
 export interface DecodedSurfaceBinaryGeometry {
   readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
   readonly vertexCount: number
@@ -2133,6 +2325,19 @@ export class ProjectClient {
     ) => Promise<ReviewSetPolicyResult>
   }
 
+  readonly comments: {
+    create: (options: CommentCreateOptions) => Promise<CommentCreateResult>
+    send: (options: CommentSendOptions) => Promise<CommentSendResult>
+    inspect: (
+      commentId: string,
+      options?: CommentInspectOptions,
+    ) => Promise<CommentInspectOutput>
+    list: (options?: CommentListOptions) => Promise<CommentListOutput>
+    relocate: (options: CommentRelocateOptions) => Promise<CommentRelocateOutput>
+    reply: (options: CommentReplyOptions) => Promise<CommentReplyResult>
+    resolve: (options: CommentResolveOptions) => Promise<CommentResolveResult>
+  }
+
   readonly history: {
     diff: (options: HistoryDiffOptions) => Promise<HistoryDiffOutput>
     restore: (options: HistoryRestoreOptions) => Promise<HistoryRestoreResult>
@@ -2184,6 +2389,19 @@ export class ProjectClient {
       measurement: ArtifactRef,
       options?: { signal?: AbortSignal },
     ) => Promise<SpatialInspectDistanceOutput>
+  }
+
+  readonly algorithm: {
+    readRoiInput: (
+      options: AlgorithmReadRoiInputOptions,
+    ) => Promise<AlgorithmReadRoiInputOutput>
+    submitResult: (
+      options: AlgorithmSubmitResultOptions,
+    ) => Promise<AlgorithmSubmitResultJobHandle>
+    inspectResult: (
+      artifact: ArtifactRef,
+      options?: { signal?: AbortSignal },
+    ) => Promise<AlgorithmInspectResultOutput>
   }
 
   readonly exports: {
@@ -2377,6 +2595,18 @@ export class ProjectClient {
         this.setReviewPolicy(options),
     })
 
+    this.comments = Object.freeze({
+      create: (options: CommentCreateOptions) => this.createComment(options),
+      send: (options: CommentSendOptions) => this.sendComment(options),
+      inspect: (commentId: string, options?: CommentInspectOptions) =>
+        this.inspectComment(commentId, options),
+      list: (options?: CommentListOptions) => this.listComments(options),
+      relocate: (options: CommentRelocateOptions) =>
+        this.relocateComment(options),
+      reply: (options: CommentReplyOptions) => this.replyToComment(options),
+      resolve: (options: CommentResolveOptions) => this.resolveComment(options),
+    })
+
     this.history = Object.freeze({
       diff: (options: HistoryDiffOptions) => this.diffHistory(options),
       restore: (options: HistoryRestoreOptions) => this.restoreHistory(options),
@@ -2418,6 +2648,17 @@ export class ProjectClient {
         measurement: ArtifactRef,
         options?: { signal?: AbortSignal },
       ) => this.inspectDistance(measurement, options),
+    })
+
+    this.algorithm = Object.freeze({
+      readRoiInput: (options: AlgorithmReadRoiInputOptions) =>
+        this.readAlgorithmRoiInput(options),
+      submitResult: (options: AlgorithmSubmitResultOptions) =>
+        this.submitAlgorithmResult(options),
+      inspectResult: (
+        artifact: ArtifactRef,
+        options?: { signal?: AbortSignal },
+      ) => this.inspectAlgorithmResult(artifact, options),
     })
 
     this.exports = Object.freeze({
@@ -3854,6 +4095,9 @@ export class ProjectClient {
         ...(options.adoptionNote !== undefined
           ? { adoptionNote: options.adoptionNote }
           : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
+          : {}),
       },
       {
         idempotencyKey: options.idempotencyKey,
@@ -3939,6 +4183,9 @@ export class ProjectClient {
           ? { reviewId: options.reviewId }
           : {}),
         ...(options.note !== undefined ? { note: options.note } : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
+          : {}),
       },
       {
         idempotencyKey: options.idempotencyKey,
@@ -4153,6 +4400,244 @@ export class ProjectClient {
     }
   }
 
+  async createComment(
+    options: CommentCreateOptions,
+  ): Promise<CommentCreateResult> {
+    const res = await this.executeOperation<CommentCreateOutput>(
+      "comment.create",
+      {
+        ...(options.commentId !== undefined
+          ? { commentId: options.commentId }
+          : {}),
+        volume: options.volume,
+        ...(options.target !== undefined ? { target: options.target } : {}),
+        ...(options.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        ...(options.segmentIds !== undefined
+          ? { segmentIds: [...options.segmentIds] }
+          : {}),
+        frameId: options.frameId,
+        anchor: options.anchor,
+        ...(options.observation !== undefined
+          ? { observation: options.observation }
+          : {}),
+        message: options.message,
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.create")
+    const data = CommentCreateOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.create response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.create",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async sendComment(options: CommentSendOptions): Promise<CommentSendResult> {
+    const res = await this.executeOperation<CommentSendOutput>(
+      "comment.send",
+      {
+        commentId: options.commentId,
+        intent: options.intent,
+        ...(options.grantId !== undefined ? { grantId: options.grantId } : {}),
+        ...(options.deliveryId !== undefined
+          ? { deliveryId: options.deliveryId }
+          : {}),
+        ...(options.targetSessionId !== undefined
+          ? { targetSessionId: options.targetSessionId }
+          : {}),
+        ...(options.allowedSegments !== undefined
+          ? { allowedSegments: [...options.allowedSegments] }
+          : {}),
+        ...(options.roi !== undefined ? { roi: options.roi } : {}),
+        ...(options.editBase !== undefined ? { editBase: options.editBase } : {}),
+        ...(options.expectedApprovedHead !== undefined
+          ? { expectedApprovedHead: options.expectedApprovedHead }
+          : {}),
+        ...(options.note !== undefined ? { note: options.note } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.send")
+    const data = CommentSendOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.send response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.send",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectComment(
+    commentId: string,
+    options?: CommentInspectOptions,
+  ): Promise<CommentInspectOutput> {
+    const res = await this.executeOperation<CommentInspectOutput>(
+      "comment.inspect",
+      {
+        commentId,
+        ...(options?.includeReplies !== undefined
+          ? { includeReplies: options.includeReplies }
+          : {}),
+        ...(options?.includeGrants !== undefined
+          ? { includeGrants: options.includeGrants }
+          : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.inspect")
+    return CommentInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async listComments(
+    options?: CommentListOptions,
+  ): Promise<CommentListOutput> {
+    const res = await this.executeOperation<CommentListOutput>(
+      "comment.list",
+      {
+        ...(options?.volumeId !== undefined
+          ? { volumeId: options.volumeId }
+          : {}),
+        ...(options?.targetId !== undefined
+          ? { targetId: options.targetId }
+          : {}),
+        ...(options?.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        ...(options?.intent !== undefined ? { intent: options.intent } : {}),
+        ...(options?.status !== undefined ? { status: options.status } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.list")
+    return CommentListOutputSchema.parse(syncRes.data)
+  }
+
+  async relocateComment(
+    options: CommentRelocateOptions,
+  ): Promise<CommentRelocateOutput> {
+    const res = await this.executeOperation<CommentRelocateOutput>(
+      "comment.relocate",
+      {
+        commentId: options.commentId,
+        ...(options.observation !== undefined
+          ? { observation: options.observation }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.relocate")
+    return CommentRelocateOutputSchema.parse(syncRes.data)
+  }
+
+  async replyToComment(
+    options: CommentReplyOptions,
+  ): Promise<CommentReplyResult> {
+    const res = await this.executeOperation<CommentReplyOutput>(
+      "comment.reply",
+      {
+        commentId: options.commentId,
+        ...(options.replyId !== undefined ? { replyId: options.replyId } : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
+          : {}),
+        message: options.message,
+        ...(options.observationIds !== undefined
+          ? { observationIds: [...options.observationIds] }
+          : {}),
+        ...(options.candidate !== undefined
+          ? { candidate: options.candidate }
+          : {}),
+        ...(options.reviewId !== undefined
+          ? { reviewId: options.reviewId }
+          : {}),
+        ...(options.noChangeNeeded !== undefined
+          ? { noChangeNeeded: options.noChangeNeeded }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.reply")
+    const data = CommentReplyOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.reply response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.reply",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async resolveComment(
+    options: CommentResolveOptions,
+  ): Promise<CommentResolveResult> {
+    const res = await this.executeOperation<CommentResolveOutput>(
+      "comment.resolve",
+      {
+        commentId: options.commentId,
+        ...(options.status !== undefined ? { status: options.status } : {}),
+        ...(options.resolutionNote !== undefined
+          ? { resolutionNote: options.resolutionNote }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "comment.resolve")
+    const data = CommentResolveOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in comment.resolve response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "comment.resolve",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
     const res = await this.executeOperation<ApplyStrokeOutput>(
       "annotation.applyStroke",
@@ -4189,6 +4674,9 @@ export class ProjectClient {
         ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
         ...(options.allowedSegmentIds !== undefined
           ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
           : {}),
         ...(options.clientPatch !== undefined
           ? { clientPatch: options.clientPatch }
@@ -4425,6 +4913,9 @@ export class ProjectClient {
         ...(options.allowedSegmentIds !== undefined
           ? { allowedSegmentIds: [...options.allowedSegmentIds] }
           : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
+          : {}),
         ...(options.partitionPolicy !== undefined
           ? { partitionPolicy: options.partitionPolicy }
           : {}),
@@ -4510,6 +5001,9 @@ export class ProjectClient {
         ...(options.roiIjk !== undefined ? { roiIjk: [...options.roiIjk] } : {}),
         ...(options.allowedSegmentIds !== undefined
           ? { allowedSegmentIds: [...options.allowedSegmentIds] }
+          : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
           : {}),
         ...(options.partitionPolicy !== undefined
           ? { partitionPolicy: options.partitionPolicy }
@@ -5407,6 +5901,148 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "viewer.snapshot")
     return ViewerSnapshotOutputSchema.parse(syncRes.data)
+  }
+
+  async readAlgorithmRoiInput(
+    options: AlgorithmReadRoiInputOptions,
+  ): Promise<AlgorithmReadRoiInputOutput> {
+    const res = await this.executeOperation<AlgorithmReadRoiInputOutput>(
+      "algorithm.readRoiInput",
+      {
+        sourceVolume: options.sourceVolume,
+        ...(options.sourceSegmentation !== undefined
+          ? { sourceSegmentation: options.sourceSegmentation }
+          : {}),
+        ...(options.segmentId !== undefined
+          ? { segmentId: options.segmentId }
+          : {}),
+        roiIjk: options.roiIjk,
+        ...(options.includeVolumeData !== undefined
+          ? { includeVolumeData: options.includeVolumeData }
+          : {}),
+        ...(options.maskEncoding !== undefined
+          ? { maskEncoding: options.maskEncoding }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "algorithm.readRoiInput")
+    return AlgorithmReadRoiInputOutputSchema.parse(syncRes.data)
+  }
+
+  async submitAlgorithmResult(
+    options: AlgorithmSubmitResultOptions,
+  ): Promise<AlgorithmSubmitResultJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-alg-submit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      upload: options.upload,
+      resultType: options.resultType,
+      declaredAlgorithm: options.declaredAlgorithm,
+      declaredInputs: options.declaredInputs,
+      targetGrid: options.targetGrid,
+      ...(options.authorizedRoiIjk !== undefined
+        ? { authorizedRoiIjk: options.authorizedRoiIjk }
+        : {}),
+      ...(options.maskPayload !== undefined
+        ? { maskPayload: options.maskPayload }
+        : {}),
+      ...(options.measurementPayload !== undefined
+        ? { measurementPayload: options.measurementPayload }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+    }
+
+    const res = await this.executeOperation("algorithm.submitResult", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected asynchronous job response from algorithm.submitResult.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "algorithm.submitResult",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialVolumeWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 120_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `algorithm.submitResult job "${jobId}" ended with status "${job.status}".`,
+            httpStatus:
+              job.error?.code === "PERMISSION_DENIED"
+                ? 403
+                : job.error?.code === "REVISION_CONFLICT"
+                  ? 409
+                  : job.error?.code === "INVALID_ARGUMENT"
+                    ? 400
+                    : job.error?.code === "SPATIAL_MISMATCH" ||
+                        job.error?.code === "LIMIT_EXCEEDED" ||
+                        job.error?.code === "UNSUPPORTED_FORMAT"
+                      ? 422
+                      : job.status === "cancelled"
+                        ? 409
+                        : 502,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "algorithm.submitResult",
+          })
+        }
+        return {
+          job,
+          data: AlgorithmSubmitResultOutputSchema.parse(job.result),
+          receipt: job.receipt,
+          replayed,
+        }
+      },
+    }
+  }
+
+  async inspectAlgorithmResult(
+    artifact: ArtifactRef,
+    options?: { signal?: AbortSignal },
+  ): Promise<AlgorithmInspectResultOutput> {
+    const res = await this.executeOperation<AlgorithmInspectResultOutput>(
+      "algorithm.inspectResult",
+      { artifact },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "algorithm.inspectResult")
+    return AlgorithmInspectResultOutputSchema.parse(syncRes.data)
   }
 
   async inspect(
