@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "ticket": "MS-71",
+  "issue": "#73",
+  "planTask": "SHIP-5",
+  "integratedCommit": "138fd20e65de1c454e521da88f91d1009894f5b0",
+  "voiceModel": "sambert-zhichu-v1 (voice 16)",
+  "totalDurationSec": 1009.439,
+  "audioDurationSec": 1009.439,
+  "avDeltaMs": 0.4,
+  "srtCueCount": 150,
+  "mp4Bytes": 9325031,
+  "mp4MiB": 8.89,
+  "mp4Sha256": "0f5dacdd0a34d7f8b27de9c8b463ee7fc9850fa19d54d377bee19b05ad476ce2",
+  "videoCrf": 33,
+  "audioBitrate": "24k",
+  "chapters": [
+    {
+      "id": "ch01",
+      "ms": "MS-48..MS-53, MS-57..MS-61",
+      "tickets": [
+        "MS-48",
+        "MS-49",
+        "MS-50",
+        "MS-51",
+        "MS-52",
+        "MS-53",
+        "MS-57",
+        "MS-58",
+        "MS-59",
+        "MS-60",
+        "MS-61"
+      ],
+      "issue": "#50..#55, #59..#63",
+      "mode": "LIVE CLEAN-DIR CORE + SECOND HARNESS + STRESS 1000x104",
+      "title": "干净目录独立启动 Core v1.0、六入口同一修订一致、第二器官、正式算子、导出回读、外部算法与三档性能",
+      "startSec": 0,
+      "speechEndSec": 223.159,
+      "endSec": 223.959,
+      "audioDurationSec": 223.159,
+      "slotDurationSec": 223.959,
+      "timeRangeMMSS": "00:00 - 03:44"
+    },
+    {
+      "id": "ch02",
+      "ms": "MS-54, MS-55, MS-56, MS-62",
+      "tickets": [
+        "MS-54",
+        "MS-55",
+        "MS-56",
+        "MS-62"
+      ],
+      "issue": "#56, #57, #58, #64",
+      "mode": "LIVE OFFLINE MIGRATION + BACKUP/RESTORE + CORRUPT/RETRY DRILL",
+      "title": "同一已审项目并排对照：便携项目包导入 vs 整工作空间备份恢复、放大校验与损坏重试",
+      "startSec": 223.959,
+      "speechEndSec": 427.153,
+      "endSec": 427.953,
+      "audioDurationSec": 203.194,
+      "slotDurationSec": 203.994,
+      "timeRangeMMSS": "03:44 - 07:08"
+    },
+    {
+      "id": "ch03",
+      "ms": "MS-62..MS-68, MS-70",
+      "tickets": [
+        "MS-62",
+        "MS-63",
+        "MS-64",
+        "MS-65",
+        "MS-66",
+        "MS-67",
+        "MS-68",
+        "MS-70"
+      ],
+      "issue": "#64..#70, #72",
+      "mode": "LIVE COLD-CACHE OFFLINE STUDIO + IFRAME + DUAL-HOST + PI ASSISTANT (3-RECORD HONESTY)",
+      "title": "冷浏览器断网 Web Studio v1.0、第二站点 iframe、双宿主共享 UI 与内置 Pi 助手（三条运行记录区分）",
+      "startSec": 427.953,
+      "speechEndSec": 682.57,
+      "endSec": 683.37,
+      "audioDurationSec": 254.617,
+      "slotDurationSec": 255.417,
+      "timeRangeMMSS": "07:08 - 11:23"
+    },
+    {
+      "id": "ch04",
+      "ms": "MS-69, MS-70, MS-71 (M0–M5 总索引)",
+      "tickets": [
+        "MS-69",
+        "MS-70",
+        "MS-71"
+      ],
+      "issue": "#71, #72, #73",
+      "mode": "BLIND EVAL + SEPARATE GOVERNANCE + ROLLBACK + M0–M5 MASTER INDEX",
+      "title": "四种 Agent 盲测与复合取证、分离性能、v999 升级回滚、独立治理清单、残余限制与 M0–M5 六期总索引",
+      "startSec": 683.37,
+      "speechEndSec": 1008.439,
+      "endSec": 1009.439,
+      "audioDurationSec": 325.069,
+      "slotDurationSec": 326.069,
+      "timeRangeMMSS": "11:23 - 16:49"
+    }
+  ]
+}
