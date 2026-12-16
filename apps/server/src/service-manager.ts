@@ -14,6 +14,8 @@ import {
   type CheckpointPolicyOptions,
   type CoreResourceBudget,
   CoreStoreError,
+  type ProjectExportFaultHooks,
+  type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
   acquireOrDiscoverWorkspaceLock,
@@ -45,10 +47,12 @@ export interface EnsureWorkspaceServiceOptions {
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
   resourceBudget?: Partial<CoreResourceBudget>
+  researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -103,10 +107,12 @@ export interface StartMultiWorkspaceServiceOptions {
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
   resourceBudget?: Partial<CoreResourceBudget>
+  researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -294,10 +300,12 @@ export async function ensureWorkspaceService(
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
     resourceBudget: options.resourceBudget,
+    researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
+    getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
@@ -422,10 +430,12 @@ export async function startMultiWorkspaceService(
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
     resourceBudget: options.resourceBudget,
+    researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
+    getProjectExportFaultHooks: options.getProjectExportFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,

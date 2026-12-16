@@ -155,6 +155,7 @@ export function exitCodeForErrorCode(code: ErrorCode): number {
     case "RESOURCE_NOT_FOUND":
       return 3
     case "CORRUPT_ASSET":
+    case "MISSING_EXPORT_DEPENDENCY":
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "REVISION_CONFLICT":
@@ -162,6 +163,7 @@ export function exitCodeForErrorCode(code: ErrorCode): number {
     case "UNSUPPORTED_SCHEMA_VERSION":
       return 6
     case "LIMIT_EXCEEDED":
+    case "INSUFFICIENT_EXPORT_CAPACITY":
       return 7
     default:
       return 10

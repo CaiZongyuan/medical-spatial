@@ -37,6 +37,7 @@ import {
   ProjectCreateInputSchema,
   type ProjectCreateOutput,
   ProjectCreateOutputSchema,
+  type ProjectExportBundleRecord,
   type ProjectInspectInput,
   ProjectInspectInputSchema,
   type ProjectInspectOutput,
@@ -45,6 +46,9 @@ import {
   ProjectListInputSchema,
   type ProjectListOutput,
   ProjectListOutputSchema,
+  type ProjectPackageManifest,
+  type ProjectPackageRedactionSummary,
+  type ProjectPackageSnapshotBoundary,
   type RevisionRecord,
   type RuntimeOperationSchema,
   SCHEMA_VERSION,
@@ -94,6 +98,12 @@ import {
   type ExportWorkerAdapter,
   registerBuiltinExportOperations,
 } from "./export-operations.js"
+import type { ResearchExecutorAdapter } from "./exec-adapter.js"
+import { registerBuiltinExecOperations } from "./exec-operations.js"
+import {
+  type ProjectExportFaultHooks,
+  registerBuiltinProjectExportOperations,
+} from "./project-export.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -244,6 +254,36 @@ export interface StagedExportCommitSpec<
   }) => TOutput
 }
 
+export interface StagedProjectExportCommitSpec<
+  TOutput extends Record<string, unknown>,
+> {
+  readonly kind: "staged-project-export"
+  readonly exportId: string
+  readonly exportSnapshotId: string
+  readonly formatVersion: string
+  readonly nonClinicalNotice: string
+  readonly entrySceneRef: ArtifactRef | null
+  readonly entryScenePkgRef: string | null
+  readonly packageFileName: string
+  readonly packageExpectedSha256: string
+  readonly packageExpectedByteLength: number
+  readonly packageMediaType: string
+  readonly manifestFileName: string
+  readonly manifestExpectedSha256: string
+  readonly manifestExpectedByteLength: number
+  readonly manifestDigestSha256: string
+  readonly snapshotBoundary: ProjectPackageSnapshotBoundary
+  readonly redactionSummary: ProjectPackageRedactionSummary
+  readonly manifest: ProjectPackageManifest
+  readonly faults?: StoreFaultHooks
+  readonly buildOutput: (published: {
+    readonly exportRecord: ProjectExportBundleRecord
+    readonly packageAsset: AssetRef
+    readonly manifestAsset: AssetRef
+    readonly exportedAt: string
+  }) => TOutput
+}
+
 export interface OperationDefinition<
   TInput = unknown,
   TOutput = unknown,
@@ -289,6 +329,7 @@ export interface OperationDefinition<
     | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
     | StagedMultiArtifactCommitSpec<TOutput & Record<string, unknown>>
     | StagedExportCommitSpec<TOutput & Record<string, unknown>>
+    | StagedProjectExportCommitSpec<TOutput & Record<string, unknown>>
   >
 }
 
@@ -645,6 +686,16 @@ function isStagedExportCommitSpec(
     value !== null &&
     typeof value === "object" &&
     (value as { kind?: unknown }).kind === "staged-export"
+  )
+}
+
+function isStagedProjectExportCommitSpec(
+  value: unknown,
+): value is StagedProjectExportCommitSpec<Record<string, unknown>> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "staged-project-export"
   )
 }
 
@@ -1504,6 +1555,38 @@ export class OperationRegistry {
             nonClinicalNotice: outcome.nonClinicalNotice,
             manifest: outcome.manifest,
             files: outcome.files,
+            assertPublishAuthorized,
+            faults: outcome.faults,
+            buildResult: (published) => {
+              const built = outcome.buildOutput(published)
+              return definition.outputSchema.parse(built) as Record<
+                string,
+                unknown
+              >
+            },
+          })
+        } else if (isStagedProjectExportCommitSpec(outcome)) {
+          store.completeJobWithStagedProjectExport({
+            jobId: job.jobId,
+            actorId: principal.actorId,
+            stagingOpId,
+            exportId: outcome.exportId,
+            exportSnapshotId: outcome.exportSnapshotId,
+            formatVersion: outcome.formatVersion,
+            nonClinicalNotice: outcome.nonClinicalNotice,
+            entrySceneRef: outcome.entrySceneRef,
+            entryScenePkgRef: outcome.entryScenePkgRef,
+            packageFileName: outcome.packageFileName,
+            packageExpectedSha256: outcome.packageExpectedSha256,
+            packageExpectedByteLength: outcome.packageExpectedByteLength,
+            packageMediaType: outcome.packageMediaType,
+            manifestFileName: outcome.manifestFileName,
+            manifestExpectedSha256: outcome.manifestExpectedSha256,
+            manifestExpectedByteLength: outcome.manifestExpectedByteLength,
+            manifestDigestSha256: outcome.manifestDigestSha256,
+            snapshotBoundary: outcome.snapshotBoundary,
+            redactionSummary: outcome.redactionSummary,
+            manifest: outcome.manifest,
             assertPublishAuthorized,
             faults: outcome.faults,
             buildResult: (published) => {
@@ -2497,9 +2580,11 @@ export function registerDefaultCoreOperations(
     now?: () => string
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
+    getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
     checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
+    researchExecutorAdapter?: ResearchExecutorAdapter
     hasLiveUiSession?: (ctx: {
       readonly workspaceId: string
       readonly projectId: string
@@ -2584,6 +2669,11 @@ export function registerDefaultCoreOperations(
   })
   registerBuiltinCommentOperations(registry)
   registerBuiltinRunOperations(registry)
+  registerBuiltinExecOperations(registry, {
+    researchExecutorAdapter: options?.researchExecutorAdapter,
+    nowMs: options?.nowMs,
+    now: options?.now,
+  })
   registerBuiltinSegmentOpsOperations(registry, {
     segmentOpsWorkerAdapter:
       options?.workerAdapter &&
@@ -2692,6 +2782,10 @@ export function registerDefaultCoreOperations(
   })
   registerBuiltinSceneOperations(registry, {
     getFaultHooks: options?.getFaultHooks,
+  })
+  registerBuiltinProjectExportOperations(registry, {
+    getFaultHooks: options?.getProjectExportFaultHooks,
+    now: options?.now,
   })
   return registry
 }

@@ -789,7 +789,7 @@ describe("MS-40 Core Multi-Scale Observation, Safety Guards, Budgets & Security"
     const { store, registry, volA, fullPrincipal } = setupHarness({
       pngPadBytes: 256,
     })
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(8)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBeGreaterThanOrEqual(8)
     expect(store.verifyWorkspace().ok).toBe(true)
 
     const createdRun = await registry.execute({

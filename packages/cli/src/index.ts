@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -41,6 +47,16 @@ import {
   type DraftStatus,
   DraftStatusSchema,
   type ErrorCode,
+  type ExecAuthorizationStatus,
+  ExecAuthorizationStatusSchema,
+  type ExecDecision,
+  ExecDecisionSchema,
+  ExecEnvironmentLockSchema,
+  ExecExpectedOutputsSchema,
+  ExecInputScopeInputSchema,
+  ExecResourceBudgetSchema,
+  type ExecWriteIntent,
+  ExecWriteIntentSchema,
   type JobRecord,
   LocalCoordinateSystemSchema,
   type NiftiExportCompression,
@@ -74,7 +90,10 @@ import {
   StrokeOperationSchema,
   SurfaceDistanceApproximationModeSchema,
   type Vec3,
+  type ProjectBundleVerifyReport,
+  type StreamingSha256Hasher,
   sanitizePublicMessage,
+  verifyProjectBundleStream,
 } from "@medical-spatial/contracts"
 import {
   MedicalSpatialApiError,
@@ -183,6 +202,11 @@ Commands:
   run list                              List Research Runs in the authorized project
   run events                            Stream or list monotonic Research Run events with Last-Event-ID resume & gap resync
   run <operationId>                     Execute a synchronous or asynchronous operation
+  exec request                          Request a cryptographically bound one-shot Python Execution Authorization Card
+  exec decide                           Human-only decision on an Execution Authorization Card (approve/reject/save_draft_only/revoke)
+  exec inspect <authorizationId>        Inspect a persisted Execution Authorization Card, code draft, decision & receipt
+  exec list                             List Execution Authorization Cards in the project (filterable by --run/--status)
+  exec run <authorizationId>            Consume an approved one-shot Execution Authorization Card and run via executor adapter
   jobs status <jobId>                   Query persistent job status, progress, and committed result
   jobs cancel <jobId>                   Request cancellation of an active job
   events tail                           Stream workspace SSE events (with cursor replay & resync)
@@ -301,6 +325,7 @@ export function exitCodeForErrorCode(code: string): number {
       return 3
     case "RESOURCE_NOT_FOUND":
     case "CORRUPT_ASSET":
+    case "MISSING_EXPORT_DEPENDENCY":
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "REVISION_CONFLICT":
@@ -313,6 +338,7 @@ export function exitCodeForErrorCode(code: string): number {
     case "SPATIAL_MISMATCH":
       return 6
     case "LIMIT_EXCEEDED":
+    case "INSUFFICIENT_EXPORT_CAPACITY":
     case "WORKER_FAILED":
     case "WORKER_UNAVAILABLE":
     case "WORKER_PROTOCOL_MISMATCH":
@@ -1149,6 +1175,7 @@ export async function runMedicalCli(
         unit: { type: "string" },
         "expected-sha256": { type: "string" },
         "out-dir": { type: "string" },
+        "max-output-bytes": { type: "string" },
         compression: { type: "string" },
         "nifti-version": { type: "string" },
         "omit-empty-frames": { type: "boolean" },
@@ -1191,6 +1218,21 @@ export async function runMedicalCli(
         step: { type: "string", multiple: true },
         tolerance: { type: "string" },
         "env-version": { type: "string" },
+        "auth-id": { type: "string" },
+        decision: { type: "string" },
+        purpose: { type: "string" },
+        code: { type: "string" },
+        "code-file": { type: "string" },
+        "env-lock-json": { type: "string" },
+        "input-scope-json": { type: "string" },
+        "expected-outputs-json": { type: "string" },
+        "ttl-ms": { type: "string" },
+        "save-draft-only": { type: "boolean" },
+        "binding-digest": { type: "string" },
+        "write-intent": { type: "string" },
+        "requested-by": { type: "string" },
+        "code-sha256": { type: "string" },
+        "lockfile-sha256": { type: "string" },
       },
     })
 
@@ -1207,6 +1249,75 @@ export async function runMedicalCli(
         io.stdout(USAGE_TEXT)
       }
       return 0
+    }
+
+    // Offline project bundle verifier (MS-54 / PROJ-02.a) — requires ZERO running Core server or token!
+    if (cmd === "project" && positionals[1] === "verify-bundle") {
+      const bundlePath = (positionals[2] ?? values.path)?.trim()
+      if (!bundlePath) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message:
+            'Missing <bundlePath> for "medical project verify-bundle <path>".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      if (!existsSync(bundlePath)) {
+        throw new MedicalSpatialApiError({
+          code: "RESOURCE_NOT_FOUND",
+          message: "Project bundle file does not exist.",
+          httpStatus: 404,
+          retryable: false,
+        })
+      }
+      const createNodeSha256 = (): StreamingSha256Hasher => {
+        const hash = createHash("sha256")
+        return {
+          update(chunk: Uint8Array): void {
+            hash.update(chunk)
+          },
+          digestHex(): string {
+            return hash.digest("hex")
+          },
+        }
+      }
+      const verified = await verifyProjectBundleStream(
+        createReadStream(bundlePath, { highWaterMark: 1024 * 1024 }),
+        { createSha256: createNodeSha256 },
+      )
+      const report: ProjectBundleVerifyReport = verified.report
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: report.ok,
+              operationId: "project.verifyBundle",
+              data: report,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Bundle verification: ${report.ok ? "OK" : "FAILED"} (${report.format}${report.formatVersion ? ` v${report.formatVersion}` : ""})\n` +
+            `Snapshot: ${report.exportSnapshotId ?? "(unknown)"} | Project: ${report.sourceProjectId ?? "(unknown)"}${report.projectName ? ` (${report.projectName})` : ""}\n` +
+            `Entry scene: ${report.entrySceneRef ? `${report.entrySceneRef.id}@${report.entrySceneRef.revision}` : "(none)"}\n` +
+            `Archive: ${report.archiveByteLength} bytes | sha256=${report.archiveSha256}\n` +
+            `Manifest digest: ${report.manifestDigestSha256 ?? "(invalid)"}\n` +
+            `Counts: tarEntries=${report.counts.tarEntries}, artifacts=${report.counts.artifacts}, revisions=${report.counts.revisions}, assets=${report.counts.assets} (${report.counts.totalAssetBytes} bytes), drafts=${report.counts.drafts}, reviews=${report.counts.sourceReviews}, comments=${report.counts.comments}, archivedRuns=${report.counts.archivedResearchRuns}\n`,
+        )
+        if (report.issues.length > 0) {
+          io.stdout(`Issues (${report.issues.length}):\n`)
+          for (const issue of report.issues) {
+            io.stdout(
+              `  - [${issue.severity.toUpperCase()} ${issue.code}] ${issue.message}\n`,
+            )
+          }
+        }
+      }
+      return report.ok ? 0 : 4
     }
 
     const baseUrl = requireUrl(values.url, env)
@@ -1447,9 +1558,113 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "export") {
+        const targetProjectId = requireProjectId(
+          positionals[2]?.trim() || projectId,
+        )
+        const maxOutputBytes =
+          values["max-output-bytes"] !== undefined
+            ? parseIntArg(values["max-output-bytes"], "max-output-bytes")
+            : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-proj-export-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const exported = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .export({
+            exportId: values["export-id"]?.trim() || undefined,
+            maxOutputBytes,
+            idempotencyKey,
+          })
+
+        let downloaded = false
+        const outPath = values.out?.trim()
+        if (outPath) {
+          const downloadedAsset = await client.assets.read(
+            exported.output.packageAsset.assetId,
+            { workspaceId: wsId, projectId: targetProjectId },
+          )
+          const actualSha = createHash("sha256")
+            .update(downloadedAsset.bytes)
+            .digest("hex")
+          if (actualSha !== exported.output.packageAsset.sha256) {
+            throw new MedicalSpatialApiError({
+              code: "CORRUPT_ASSET",
+              message:
+                "Downloaded project bundle SHA-256 did not match packageAsset digest.",
+              httpStatus: 422,
+              retryable: true,
+              operationId: "project.export",
+            })
+          }
+          mkdirSync(dirname(resolve(outPath)), { recursive: true })
+          writeFileSync(resolve(outPath), downloadedAsset.bytes)
+          downloaded = true
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.export",
+                jobId: exported.jobId,
+                replayed: exported.replayed,
+                downloaded,
+                data: exported.output,
+                receipt: exported.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Exported project ${exported.output.projectId} -> ${exported.output.exportId} (${exported.output.format})\n` +
+              `Snapshot: ${exported.output.exportSnapshotId} | Package: ${exported.output.packageFileName} (${exported.output.packageAsset.byteLength} bytes, sha256=${exported.output.packageAsset.sha256.slice(0, 12)}...)\n` +
+              `Manifest digest: ${exported.output.manifestDigestSha256}\n` +
+              `Boundary: artifacts=${exported.output.snapshotBoundary.artifactCount}, revisions=${exported.output.snapshotBoundary.revisionCount}, assets=${exported.output.snapshotBoundary.assetCount}, comments=${exported.output.snapshotBoundary.commentCount}, reviews=${exported.output.snapshotBoundary.reviewCount}, archivedRuns=${exported.output.snapshotBoundary.archivedRunCount}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-export") {
+        const targetExportId = (positionals[2] ?? values["export-id"] ?? values.export)?.trim()
+        if (!targetExportId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <exportId> for "medical project inspect-export <exportId>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const targetProjectId = requireProjectId(projectId)
+        const record = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .inspectProjectExport(targetExportId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "project.inspectExport", data: record },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Project export: ${record.exportId} (${record.format} v${record.formatVersion}) project=${record.projectId}\n` +
+              `Package asset: ${record.packageAsset.assetId} (${record.packageAsset.byteLength} bytes)\n` +
+              `Manifest digest: ${record.manifestDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", or "inspect".`,
+        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", "inspect", "export", "inspect-export", or "verify-bundle".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -8609,6 +8824,329 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown scene subcommand "${sub ?? ""}". Expected "save", "inspect", or "list".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "exec") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, {
+        workspaceId: wsId,
+      })
+
+      const parseJsonFlag = (
+        flagName: string,
+        rawVal: string | undefined,
+      ): unknown => {
+        if (!rawVal || rawVal.trim().length === 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Option --${flagName} is required.`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        try {
+          return JSON.parse(rawVal)
+        } catch {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Option --${flagName} must be valid JSON.`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+      }
+
+      if (sub === "request") {
+        const runId = (values["run-id"] ?? values.run ?? "").trim()
+        if (!runId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Missing required "--run <runId>" for "exec request".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const purpose = (values.purpose ?? "").trim()
+        if (!purpose) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Missing required "--purpose <text>" for "exec request".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        let codeSource = values.code
+        if (!codeSource && values["code-file"]) {
+          codeSource = readFileSync(values["code-file"], "utf8")
+        }
+        if (!codeSource || codeSource.trim().length === 0) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Either "--code <python>" or "--code-file <path>" is required for "exec request".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const environmentLock = ExecEnvironmentLockSchema.parse(
+          parseJsonFlag("env-lock-json", values["env-lock-json"]),
+        )
+        const inputScope = ExecInputScopeInputSchema.parse(
+          parseJsonFlag("input-scope-json", values["input-scope-json"]),
+        )
+        const expectedOutputs = ExecExpectedOutputsSchema.parse(
+          parseJsonFlag(
+            "expected-outputs-json",
+            values["expected-outputs-json"],
+          ),
+        )
+        const resourceBudget = values["budget-json"]
+          ? ExecResourceBudgetSchema.parse(
+              parseJsonFlag("budget-json", values["budget-json"]),
+            )
+          : undefined
+        const ttlMs = values["ttl-ms"] ? Number(values["ttl-ms"]) : undefined
+        if (ttlMs !== undefined && (!Number.isInteger(ttlMs) || ttlMs < 1000)) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: '"--ttl-ms" must be an integer >= 1000.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const created = await projectClient.exec.requestAuthorization({
+          authorizationId: values["auth-id"]?.trim() || undefined,
+          runId,
+          commentGrantId:
+            (values["comment-grant"] ?? values["grant-id"])?.trim() ||
+            undefined,
+          purpose,
+          expectedOutputs,
+          codeSource,
+          environmentLock,
+          inputScope,
+          resourceBudget,
+          ttlMs,
+          saveDraftOnly: Boolean(values["save-draft-only"]),
+          idempotencyKey:
+            values["idempotency-key"]?.trim() || `cli-exec-req-${randomUUID()}`,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.requestAuthorization", data: created }, null, 2)}\n`,
+          )
+        } else {
+          io.stdout(
+            `Execution authorization ${created.authorization.authorizationId} [${created.authorization.status}] binding=${created.authorization.bindingDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "decide") {
+        const authorizationId = (
+          positionals[2] ??
+          values["auth-id"] ??
+          ""
+        ).trim()
+        if (!authorizationId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing authorizationId (positional or "--auth-id") for "exec decide".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const decisionParsed = ExecDecisionSchema.safeParse(
+          values.decision?.trim(),
+        )
+        if (!decisionParsed.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              '"--decision" must be one of: approve, reject, save_draft_only, revoke.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const decided = await projectClient.exec.decideAuthorization({
+          authorizationId,
+          decision: decisionParsed.data as ExecDecision,
+          reason: values.reason?.trim() || undefined,
+          expectedBindingDigestSha256:
+            values["binding-digest"]?.trim() || undefined,
+          idempotencyKey:
+            values["idempotency-key"]?.trim() || `cli-exec-dec-${randomUUID()}`,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.decideAuthorization", data: decided }, null, 2)}\n`,
+          )
+        } else {
+          io.stdout(
+            `Execution authorization ${decided.authorization.authorizationId} -> ${decided.authorization.status} (approvedHeadMutated=false)\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const authorizationId = (
+          positionals[2] ??
+          values["auth-id"] ??
+          ""
+        ).trim()
+        if (!authorizationId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing authorizationId (positional or "--auth-id") for "exec inspect".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const inspected =
+          await projectClient.exec.inspectAuthorization(authorizationId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.inspectAuthorization", data: inspected }, null, 2)}\n`,
+          )
+        } else {
+          const card = inspected.authorization
+          io.stdout(
+            `${card.authorizationId} status=${card.status} run=${card.runId} executor=${card.executorAvailability} binding=${card.bindingDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "list") {
+        let statusFilter: ExecAuthorizationStatus | undefined
+        if (values.status?.trim()) {
+          const parsedStatus = ExecAuthorizationStatusSchema.safeParse(
+            values.status.trim(),
+          )
+          if (!parsedStatus.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Invalid --status "${values.status.trim()}" for "exec list".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          statusFilter = parsedStatus.data
+        }
+        const limit = values.limit ? Number(values.limit) : undefined
+        const listed = await projectClient.exec.listAuthorizations({
+          runId: (values["run-id"] ?? values.run)?.trim() || undefined,
+          status: statusFilter,
+          requestedBy: values["requested-by"]?.trim() || undefined,
+          limit,
+          cursor: values.cursor?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.listAuthorizations", data: listed }, null, 2)}\n`,
+          )
+        } else {
+          io.stdout(`Total execution authorizations: ${listed.totalCount}\n`)
+          for (const card of listed.items) {
+            io.stdout(
+              `  ${card.authorizationId} [${card.status}] run=${card.runId} by=${card.requestedBy}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "run") {
+        const authorizationId = (
+          positionals[2] ??
+          values["auth-id"] ??
+          ""
+        ).trim()
+        if (!authorizationId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing authorizationId (positional or "--auth-id") for "exec run".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        let codeSource = values.code
+        if (!codeSource && values["code-file"]) {
+          codeSource = readFileSync(values["code-file"], "utf8")
+        }
+        let writeIntent: ExecWriteIntent | undefined
+        if (values["write-intent"]?.trim()) {
+          const parsedWi = ExecWriteIntentSchema.safeParse(
+            values["write-intent"].trim(),
+          )
+          if (!parsedWi.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                '"--write-intent" must be "read_only_stats" or "draft_candidate".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          writeIntent = parsedWi.data
+        }
+
+        const executed = await projectClient.exec.run({
+          authorizationId,
+          expectedBindingDigestSha256:
+            values["binding-digest"]?.trim() || undefined,
+          codeSource,
+          codeSha256: values["code-sha256"]?.trim() || undefined,
+          environmentLock: values["env-lock-json"]
+            ? ExecEnvironmentLockSchema.parse(
+                parseJsonFlag("env-lock-json", values["env-lock-json"]),
+              )
+            : undefined,
+          lockfileSha256: values["lockfile-sha256"]?.trim() || undefined,
+          inputScope: values["input-scope-json"]
+            ? ExecInputScopeInputSchema.parse(
+                parseJsonFlag("input-scope-json", values["input-scope-json"]),
+              )
+            : undefined,
+          resourceBudget: values["budget-json"]
+            ? ExecResourceBudgetSchema.parse(
+                parseJsonFlag("budget-json", values["budget-json"]),
+              )
+            : undefined,
+          writeIntent,
+          idempotencyKey: values["idempotency-key"]?.trim() || undefined,
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.run", data: executed }, null, 2)}\n`,
+          )
+        } else {
+          io.stdout(
+            `Executed ${executed.authorization.authorizationId} -> ${executed.receipt.status} (executionId=${executed.receipt.executionId}, exitCode=${executed.receipt.exitCode})\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown exec subcommand "${sub ?? ""}". Expected "request", "decide", "inspect", "list", or "run".`,
         httpStatus: 400,
         retryable: false,
       })

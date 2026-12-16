@@ -78,6 +78,23 @@ import {
   CtVolumePayloadSchema,
   type DeclaredAlgorithmInputs,
   type DeclaredAlgorithmMetadata,
+  type ExecAuthorizationStatus,
+  type ExecDecideAuthorizationOutput,
+  ExecDecideAuthorizationOutputSchema,
+  type ExecDecision,
+  type ExecEnvironmentLock,
+  type ExecExpectedOutputs,
+  type ExecInputScopeInput,
+  type ExecInspectAuthorizationOutput,
+  ExecInspectAuthorizationOutputSchema,
+  type ExecListAuthorizationsOutput,
+  ExecListAuthorizationsOutputSchema,
+  type ExecRequestAuthorizationOutput,
+  ExecRequestAuthorizationOutputSchema,
+  type ExecResourceBudget,
+  type ExecRunOutput,
+  ExecRunOutputSchema,
+  type ExecWriteIntent,
   type DicomCodedEntry,
   type DisplayLayerState,
   type DraftCreateOutput,
@@ -129,6 +146,7 @@ import {
   type ImageSliceOutput,
   ImageSliceOutputSchema,
   type JobRecord,
+  type JobStatus,
   JobRecordSchema,
   type LocalBinaryPatchSpec,
   type NiftiImportMaskOutput,
@@ -175,11 +193,26 @@ import {
   type PatchEncoding,
   type ProjectCreateOutput,
   ProjectCreateOutputSchema,
+  type ProjectBundleVerifyReport,
+  type ProjectExportBundleRecord,
+  type ProjectExportOutput,
+  ProjectExportOutputSchema,
+  type ProjectInspectExportOutput,
+  ProjectInspectExportOutputSchema,
   type ProjectInspectOutput,
   ProjectInspectOutputSchema,
   type ProjectListOutput,
   ProjectListOutputSchema,
+  type ProjectPackageManifest,
+  PROJECT_PACKAGE_FILE_EXTENSION,
+  PROJECT_PACKAGE_FORMAT_ID,
+  PROJECT_PACKAGE_FORMAT_VERSION,
+  PROJECT_PACKAGE_MANIFEST_PATH,
+  PROJECT_PACKAGE_MEDIA_TYPE,
   type ProjectRecord,
+  scanPaxTarStream,
+  verifyProjectBundleManifest,
+  verifyProjectBundleStream,
   type RegularGrid,
   type RecomputeComparisonStatus,
   type ReplayMissingEvidenceReason,
@@ -515,6 +548,19 @@ export {
   type FormalSurfaceExportManifest,
   type ExportMeshOutput,
   type ExportInspectOutput,
+  type ProjectPackageManifest,
+  type ProjectExportOutput,
+  type ProjectExportBundleRecord,
+  type ProjectInspectExportOutput,
+  type ProjectBundleVerifyReport,
+  PROJECT_PACKAGE_FORMAT_ID,
+  PROJECT_PACKAGE_FORMAT_VERSION,
+  PROJECT_PACKAGE_MEDIA_TYPE,
+  PROJECT_PACKAGE_FILE_EXTENSION,
+  PROJECT_PACKAGE_MANIFEST_PATH,
+  scanPaxTarStream,
+  verifyProjectBundleManifest,
+  verifyProjectBundleStream,
   type SceneLayoutMode,
   type ScenePlane,
   type SceneCamera3D,
@@ -669,6 +715,33 @@ export interface ProjectInspectOptions {
   readonly limit?: number
   readonly cursor?: string
   readonly signal?: AbortSignal
+}
+
+export interface ProjectExportOptions {
+  readonly exportId?: string
+  readonly maxOutputBytes?: number
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ProjectExportResult {
+  readonly jobId: string
+  readonly status: JobStatus
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: ProjectExportOutput
+}
+
+export interface ProjectExportSubmission {
+  readonly jobId: string
+  readonly status: JobStatus
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: ExportWaitOptions,
+  ) => Promise<ProjectExportResult>
 }
 
 export interface ListArtifactsOptions {
@@ -2990,6 +3063,23 @@ export class ProjectClient {
     list: (options?: SceneListOptions) => Promise<SceneListOutput>
   }
 
+  readonly exec: {
+    requestAuthorization: (
+      options: ExecRequestAuthorizationOptions,
+    ) => Promise<ExecRequestAuthorizationResult>
+    decideAuthorization: (
+      options: ExecDecideAuthorizationOptions,
+    ) => Promise<ExecDecideAuthorizationResult>
+    inspectAuthorization: (
+      authorizationId: string,
+      options?: { signal?: AbortSignal },
+    ) => Promise<ExecInspectAuthorizationOutput>
+    listAuthorizations: (
+      options?: ExecListAuthorizationsOptions,
+    ) => Promise<ExecListAuthorizationsOutput>
+    run: (options: ExecRunOptions) => Promise<ExecRunResult>
+  }
+
   constructor(
     client: MedicalSpatialClient,
     workspaceId: string,
@@ -3288,6 +3378,20 @@ export class ProjectClient {
       inspect: (scene: ArtifactRef, options?: { signal?: AbortSignal }) =>
         this.inspectScene(scene, options),
       list: (options?: SceneListOptions) => this.listScenes(options),
+    })
+
+    this.exec = Object.freeze({
+      requestAuthorization: (options: ExecRequestAuthorizationOptions) =>
+        this.requestExecAuthorization(options),
+      decideAuthorization: (options: ExecDecideAuthorizationOptions) =>
+        this.decideExecAuthorization(options),
+      inspectAuthorization: (
+        authorizationId: string,
+        options?: { signal?: AbortSignal },
+      ) => this.inspectExecAuthorization(authorizationId, options),
+      listAuthorizations: (options?: ExecListAuthorizationsOptions) =>
+        this.listExecAuthorizations(options),
+      run: (options: ExecRunOptions) => this.runExecAuthorization(options),
     })
 
     Object.freeze(this)
@@ -5768,6 +5872,185 @@ export class ProjectClient {
     }
   }
 
+  async requestExecAuthorization(
+    options: ExecRequestAuthorizationOptions,
+  ): Promise<ExecRequestAuthorizationResult> {
+    const res = await this.executeOperation<ExecRequestAuthorizationOutput>(
+      "exec.requestAuthorization",
+      {
+        ...(options.authorizationId !== undefined
+          ? { authorizationId: options.authorizationId }
+          : {}),
+        runId: options.runId,
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
+          : {}),
+        purpose: options.purpose,
+        expectedOutputs: options.expectedOutputs,
+        codeSource: options.codeSource,
+        environmentLock: options.environmentLock,
+        inputScope: options.inputScope,
+        ...(options.resourceBudget !== undefined
+          ? { resourceBudget: options.resourceBudget }
+          : {}),
+        ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+        ...(options.saveDraftOnly !== undefined
+          ? { saveDraftOnly: options.saveDraftOnly }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "exec.requestAuthorization",
+    )
+    const data = ExecRequestAuthorizationOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in exec.requestAuthorization response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "exec.requestAuthorization",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async decideExecAuthorization(
+    options: ExecDecideAuthorizationOptions,
+  ): Promise<ExecDecideAuthorizationResult> {
+    const res = await this.executeOperation<ExecDecideAuthorizationOutput>(
+      "exec.decideAuthorization",
+      {
+        authorizationId: options.authorizationId,
+        decision: options.decision,
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options.expectedBindingDigestSha256 !== undefined
+          ? {
+              expectedBindingDigestSha256:
+                options.expectedBindingDigestSha256,
+            }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "exec.decideAuthorization",
+    )
+    const data = ExecDecideAuthorizationOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in exec.decideAuthorization response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "exec.decideAuthorization",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectExecAuthorization(
+    authorizationId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ExecInspectAuthorizationOutput> {
+    const res = await this.executeOperation<ExecInspectAuthorizationOutput>(
+      "exec.inspectAuthorization",
+      { authorizationId },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "exec.inspectAuthorization",
+    )
+    return ExecInspectAuthorizationOutputSchema.parse(syncRes.data)
+  }
+
+  async listExecAuthorizations(
+    options?: ExecListAuthorizationsOptions,
+  ): Promise<ExecListAuthorizationsOutput> {
+    const res = await this.executeOperation<ExecListAuthorizationsOutput>(
+      "exec.listAuthorizations",
+      {
+        ...(options?.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options?.status !== undefined ? { status: options.status } : {}),
+        ...(options?.requestedBy !== undefined
+          ? { requestedBy: options.requestedBy }
+          : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "exec.listAuthorizations")
+    return ExecListAuthorizationsOutputSchema.parse(syncRes.data)
+  }
+
+  async runExecAuthorization(options: ExecRunOptions): Promise<ExecRunResult> {
+    const res = await this.executeOperation<ExecRunOutput>(
+      "exec.run",
+      {
+        authorizationId: options.authorizationId,
+        ...(options.expectedBindingDigestSha256 !== undefined
+          ? {
+              expectedBindingDigestSha256:
+                options.expectedBindingDigestSha256,
+            }
+          : {}),
+        ...(options.codeSource !== undefined
+          ? { codeSource: options.codeSource }
+          : {}),
+        ...(options.codeSha256 !== undefined
+          ? { codeSha256: options.codeSha256 }
+          : {}),
+        ...(options.environmentLock !== undefined
+          ? { environmentLock: options.environmentLock }
+          : {}),
+        ...(options.lockfileSha256 !== undefined
+          ? { lockfileSha256: options.lockfileSha256 }
+          : {}),
+        ...(options.inputScope !== undefined
+          ? { inputScope: options.inputScope }
+          : {}),
+        ...(options.resourceBudget !== undefined
+          ? { resourceBudget: options.resourceBudget }
+          : {}),
+        ...(options.writeIntent !== undefined
+          ? { writeIntent: options.writeIntent }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "exec.run")
+    const data = ExecRunOutputSchema.parse(syncRes.data)
+    return {
+      ...data,
+      ...(syncRes.receipt
+        ? { operationReceipt: OperationReceiptSchema.parse(syncRes.receipt) }
+        : {}),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
     const res = await this.executeOperation<ApplyStrokeOutput>(
       "annotation.applyStroke",
@@ -7392,6 +7675,112 @@ export class ProjectClient {
     return ProjectInspectOutputSchema.parse(syncRes.data)
   }
 
+  async submitProjectExport(
+    options?: ProjectExportOptions,
+  ): Promise<ProjectExportSubmission> {
+    const idempotencyKey =
+      options?.idempotencyKey?.trim() ||
+      `sdk-proj-export-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const res = await this.executeOperation(
+      "project.export",
+      {
+        schemaVersion: 1,
+        ...(options?.exportId !== undefined ? { exportId: options.exportId } : {}),
+        ...(options?.maxOutputBytes !== undefined
+          ? { maxOutputBytes: options.maxOutputBytes }
+          : {}),
+      },
+      {
+        idempotencyKey,
+        signal: options?.signal,
+      },
+    )
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected async job response from project.export.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "project.export",
+      })
+    }
+    const jobId = res.jobId
+    const replayed = res.replayed ?? false
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: ExportWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `project.export job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus:
+              parsedErrCode.success &&
+              parsedErrCode.data === "INSUFFICIENT_EXPORT_CAPACITY"
+                ? 507
+                : 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "project.export",
+          })
+        }
+        const output = ProjectExportOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+        }
+      },
+    }
+  }
+
+  async export(
+    options?: ProjectExportOptions & ExportWaitOptions,
+  ): Promise<ProjectExportResult> {
+    const submission = await this.submitProjectExport(options)
+    return submission.waitForResult(options)
+  }
+
+  async inspectProjectExport(
+    exportId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ProjectInspectExportOutput> {
+    const res = await this.executeOperation(
+      "project.inspectExport",
+      { schemaVersion: 1, exportId },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "project.inspectExport")
+    return ProjectInspectExportOutputSchema.parse(syncRes.data)
+  }
+
   executeOperation<TData = unknown>(
     operationId: string,
     input: unknown,
@@ -8556,4 +8945,69 @@ export function createClient(
   options: MedicalSpatialClientOptions,
 ): MedicalSpatialClient {
   return new MedicalSpatialClient(options)
+}
+
+export interface ExecRequestAuthorizationOptions {
+  readonly authorizationId?: string
+  readonly runId: string
+  readonly commentGrantId?: string
+  readonly purpose: string
+  readonly expectedOutputs: ExecExpectedOutputs
+  readonly codeSource: string
+  readonly environmentLock: ExecEnvironmentLock
+  readonly inputScope: ExecInputScopeInput
+  readonly resourceBudget?: Partial<ExecResourceBudget>
+  readonly ttlMs?: number
+  readonly saveDraftOnly?: boolean
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ExecRequestAuthorizationResult
+  extends ExecRequestAuthorizationOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ExecDecideAuthorizationOptions {
+  readonly authorizationId: string
+  readonly decision: ExecDecision
+  readonly reason?: string
+  readonly expectedBindingDigestSha256?: string
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ExecDecideAuthorizationResult
+  extends ExecDecideAuthorizationOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ExecListAuthorizationsOptions {
+  readonly runId?: string
+  readonly status?: ExecAuthorizationStatus
+  readonly requestedBy?: string
+  readonly limit?: number
+  readonly cursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ExecRunOptions {
+  readonly authorizationId: string
+  readonly expectedBindingDigestSha256?: string
+  readonly codeSource?: string
+  readonly codeSha256?: string
+  readonly environmentLock?: ExecEnvironmentLock
+  readonly lockfileSha256?: string
+  readonly inputScope?: ExecInputScopeInput
+  readonly resourceBudget?: Partial<ExecResourceBudget>
+  readonly writeIntent?: ExecWriteIntent
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ExecRunResult extends ExecRunOutput {
+  readonly operationReceipt?: OperationReceipt
+  readonly replayed: boolean
 }
