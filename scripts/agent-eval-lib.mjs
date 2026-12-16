@@ -12,8 +12,8 @@
  *   - Public-repo path / username / credential leak scanning
  */
 import { execFile } from "node:child_process"
-import { existsSync } from "node:fs"
-import { dirname, isAbsolute, normalize, relative, resolve } from "node:path"
+import { existsSync, realpathSync } from "node:fs"
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { containsLocalFilesystemPath } from "../packages/contracts/dist/index.js"
@@ -108,17 +108,62 @@ export const METHOD_DEFINITIONS = Object.freeze({
   }),
 })
 
+function resolveRealPathBestEffort(targetPath) {
+  const abs = resolve(targetPath)
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs)
+    } catch {
+      return abs
+    }
+  }
+  // Walk up to the nearest existing ancestor so symlinked parent directories are resolved even if leaf doesn't exist yet
+  const trailingSegments = []
+  let cur = abs
+  while (true) {
+    const parent = dirname(cur)
+    if (parent === cur) {
+      return abs
+    }
+    const base = cur.slice(parent.length).replace(/^[/\\]+/, "")
+    trailingSegments.unshift(base)
+    cur = parent
+    if (existsSync(cur)) {
+      try {
+        return join(realpathSync(cur), ...trailingSegments)
+      } catch {
+        return abs
+      }
+    }
+  }
+}
+
+function isPathInsideOrEqual(candidatePath, rootDir) {
+  const normCand = normalize(candidatePath).toLowerCase()
+  const normRoot = normalize(rootDir).toLowerCase()
+  const rel = relative(normRoot, normCand)
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  )
+}
+
 export function assertGroundTruthPathIsolated(referencePath, agentWorkspaceRoots = []) {
   if (!referencePath || typeof referencePath !== "string") {
     throw new Error("referencePath must be a non-empty string.")
   }
-  const normRef = normalize(resolve(referencePath)).toLowerCase()
+  const lexRef = resolve(referencePath)
+  const realRef = resolveRealPathBestEffort(referencePath)
   for (const root of agentWorkspaceRoots) {
     if (!root) continue
-    const normRoot = normalize(resolve(root)).toLowerCase()
-    const rel = relative(normRoot, normRef)
-    const inside = rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
-    if (inside) {
+    const lexRoot = resolve(root)
+    const realRoot = resolveRealPathBestEffort(root)
+    if (
+      isPathInsideOrEqual(lexRef, lexRoot) ||
+      isPathInsideOrEqual(realRef, realRoot) ||
+      isPathInsideOrEqual(lexRef, realRoot) ||
+      isPathInsideOrEqual(realRef, lexRoot)
+    ) {
       const err = new Error(
         "GROUND_TRUTH_ISOLATION_VIOLATION: reference mask lies inside an agent-accessible directory.",
       )
@@ -129,6 +174,7 @@ export function assertGroundTruthPathIsolated(referencePath, agentWorkspaceRoots
   return {
     isolated: true,
     checkedAgentRootCount: agentWorkspaceRoots.filter(Boolean).length,
+    checkedModes: ["lexical_resolve", "realpath_ancestor"],
   }
 }
 
@@ -347,9 +393,11 @@ export function summarizeAtomicVsCompositeComparison({
       totalDurationReductionPct: totalReductionPct,
       digestParity: allDigestsMatch && itemChecks.length > 0,
       mappingMaxErrorMm: Number(maxMappingErrorMm.toFixed(6)),
-      duplicatePixelsEliminated:
-        (atomicRun.duplicatePixels ?? 0) - (compositeRun.duplicatePixels ?? 0) +
-        (compositeRun.duplicatePixelsSaved ?? 0),
+      duplicatePixelsEliminated: Math.max(
+        (atomicRun.duplicatePixels ?? 0) - (compositeRun.duplicatePixels ?? 0),
+        compositeRun.duplicatePixelsSaved ?? 0,
+        0,
+      ),
       itemChecks,
     },
   }

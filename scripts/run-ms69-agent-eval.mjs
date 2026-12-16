@@ -2347,7 +2347,10 @@ async function renderShipEvidenceVisuals(browser, summary) {
   const rowsHtml = summary.results
     .map((r) => {
       const dice = r.metrics.dice3d ? `${r.metrics.dice3d.baseline.toFixed(4)} → ${r.metrics.dice3d.candidate.toFixed(4)} (${r.metrics.dice3d.delta >= 0 ? "+" : ""}${r.metrics.dice3d.delta.toFixed(4)})` : "N/A (no GT)"
-      const hd95 = r.metrics.hd95Mm?.candidate != null ? `${r.metrics.hd95Mm.baseline.toFixed(2)} → ${r.metrics.hd95Mm.candidate.toFixed(2)} mm` : "N/A"
+      const hd95 =
+        r.metrics.hd95Mm?.baseline != null && r.metrics.hd95Mm?.candidate != null
+          ? `${r.metrics.hd95Mm.baseline.toFixed(2)} → ${r.metrics.hd95Mm.candidate.toFixed(2)} mm`
+          : "N/A"
       const cld = r.metrics.clDice ? `${r.metrics.clDice.baseline.toFixed(4)} → ${r.metrics.clDice.candidate.toFixed(4)}` : "N/A"
       const rep = r.metrics.localRepairRate != null ? `${(r.metrics.localRepairRate * 100).toFixed(1)}%` : "N/A"
       const oob = r.metrics.roiAudit?.outOfRoiModifiedVoxels ?? 0

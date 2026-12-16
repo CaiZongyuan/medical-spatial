@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 import { promisify } from "node:util"
 import {
   FROZEN_BENCHMARK_PROTOCOL,
+  ISOLATED_EVAL_SCRIPT,
   METHOD_DEFINITIONS,
   assertGroundTruthPathIsolated,
   buildM5ShipEvidenceSelection,
@@ -208,16 +209,126 @@ print("OK")
     }
   })
 
-  it("enforces ground-truth isolation guard in BOTH JS and Python subprocess", async () => {
-    const sharedDir = mkdtempSync(join(tmpdir(), "ms69-leak-probe-"))
+  it("computes exact 1-voxel anisotropic Z-shift (2.0 mm) and handles full-volume & border-touching masks in HD95", async () => {
+    const evalDir = mkdtempSync(join(tmpdir(), "ms69-hd95-edge-"))
+    const agentDir = mkdtempSync(join(tmpdir(), "ms69-hd95-agent-"))
     try {
-      const leakedRef = join(sharedDir, "sub", "gt-ref.nii.gz")
+      await writeTestNiftiMasks(
+        evalDir,
+        `
+import os, sys, numpy as np, SimpleITK as sitk
+out = sys.argv[1]
+spacing = (0.5, 1.0, 2.0)
+
+def save(arr, name):
+    img = sitk.GetImageFromArray(arr.astype(np.uint8))
+    img.SetSpacing(spacing)
+    sitk.WriteImage(img, os.path.join(out, name))
+
+# 1. Exact 1-voxel Z-shift on a slab spanning full X/Y border -> exact 2.0 mm HD95!
+ref_z = np.zeros((10, 8, 8), dtype=np.uint8)
+ref_z[3:6, :, :] = 1
+cand_z = np.zeros((10, 8, 8), dtype=np.uint8)
+cand_z[4:7, :, :] = 1
+save(ref_z, "ref_z.nii.gz")
+save(ref_z, "base_z.nii.gz")
+save(cand_z, "cand_z.nii.gz")
+
+# 2. Full-volume all-ones mask (no interior background without ConstantPad!)
+full_ones = np.ones((6, 6, 6), dtype=np.uint8)
+almost_full = np.ones((6, 6, 6), dtype=np.uint8)
+almost_full[0, :, :] = 0 # shaved 1 Z-slice (2.0 mm) off the volume border
+save(full_ones, "full_ref.nii.gz")
+save(full_ones, "full_base.nii.gz")
+save(almost_full, "full_cand.nii.gz")
+print("OK")
+`,
+      )
+
+      const zShiftRes = await runIsolatedPythonEvaluator({
+        caseId: "unit-hd95-zshift",
+        tier: "phantom",
+        targetKind: "solid_lesion",
+        hasGroundTruth: true,
+        authorizedRoiIjk: [0, 8, 0, 8, 0, 10],
+        agentWorkspaceRoots: [agentDir],
+        evaluatorOnlyPaths: {
+          referenceMaskPath: join(evalDir, "ref_z.nii.gz"),
+          baselineMaskPath: join(evalDir, "base_z.nii.gz"),
+          candidateMaskPath: join(evalDir, "cand_z.nii.gz"),
+        },
+      })
+      assert.equal(zShiftRes.hd95Mm.baseline, 0.0)
+      assert.equal(zShiftRes.hd95Mm.candidate, 2.0)
+
+      const fullVolRes = await runIsolatedPythonEvaluator({
+        caseId: "unit-hd95-full-volume",
+        tier: "phantom",
+        targetKind: "solid_lesion",
+        hasGroundTruth: true,
+        authorizedRoiIjk: [0, 6, 0, 6, 0, 6],
+        agentWorkspaceRoots: [agentDir],
+        evaluatorOnlyPaths: {
+          referenceMaskPath: join(evalDir, "full_ref.nii.gz"),
+          baselineMaskPath: join(evalDir, "full_base.nii.gz"),
+          candidateMaskPath: join(evalDir, "full_cand.nii.gz"),
+        },
+      })
+      assert.equal(fullVolRes.hd95Mm.baseline, 0.0)
+      assert.equal(fullVolRes.hd95Mm.candidate, 2.0)
+    } finally {
+      rmSync(evalDir, { recursive: true, force: true })
+      rmSync(agentDir, { recursive: true, force: true })
+    }
+  })
+
+  it("enforces ground-truth isolation guard against direct, ..-prefixed, ../ traversal, and symlink/junction bypasses in BOTH JS and Python", async () => {
+    const sharedDir = mkdtempSync(join(tmpdir(), "ms69-leak-probe-"))
+    const evalDir = mkdtempSync(join(tmpdir(), "ms69-eval-junc-"))
+    const outsideDir = mkdtempSync(join(tmpdir(), "ms69-outside-junc-"))
+    try {
+      const subDir = join(sharedDir, "sub")
+      mkdirSync(subDir, { recursive: true })
+      const leakedRef = join(subDir, "gt-ref.nii.gz")
+      const dotDotPrefixed = join(sharedDir, "..gt.nii.gz")
+      const traversalRef = join(outsideDir, "..", sharedDir.split(/[/\\]/).pop(), "gt-ref.nii.gz")
+
+      // 1. Direct subpath, ..-prefixed filename inside agent dir, and ../ traversal
       assert.throws(
         () => assertGroundTruthPathIsolated(leakedRef, [sharedDir]),
         /GROUND_TRUTH_ISOLATION_VIOLATION/,
       )
+      assert.throws(
+        () => assertGroundTruthPathIsolated(dotDotPrefixed, [sharedDir]),
+        /GROUND_TRUTH_ISOLATION_VIOLATION/,
+      )
+      assert.throws(
+        () => assertGroundTruthPathIsolated(traversalRef, [sharedDir]),
+        /GROUND_TRUTH_ISOLATION_VIOLATION/,
+      )
 
-      // Also verify Python evaluator directly refuses when called with GT inside agent root
+      // 2. Symlink / junction bypasses (forward junction outside->agent AND reverse junction agent->eval)
+      const realEvalFile = join(evalDir, "ref.nii.gz")
+      writeFileSync(realEvalFile, "placeholder")
+      const forwardLink = join(outsideDir, "link-to-agent")
+      const reverseLink = join(sharedDir, "link-to-eval")
+      const linkType = process.platform === "win32" ? "junction" : "dir"
+      symlinkSync(sharedDir, forwardLink, linkType)
+      symlinkSync(evalDir, reverseLink, linkType)
+
+      const forwardBypassRef = join(forwardLink, "sub", "gt-ref.nii.gz")
+      const reverseBypassRef = join(reverseLink, "ref.nii.gz")
+
+      assert.throws(
+        () => assertGroundTruthPathIsolated(forwardBypassRef, [sharedDir]),
+        /GROUND_TRUTH_ISOLATION_VIOLATION/,
+      )
+      assert.throws(
+        () => assertGroundTruthPathIsolated(reverseBypassRef, [sharedDir]),
+        /GROUND_TRUTH_ISOLATION_VIOLATION/,
+      )
+
+      // 3. Verify Python evaluator subprocess directly rejects BOTH forward & reverse junctions with exit 2!
       const { command, prefixArgs } = resolveSpatialPythonCommand()
       const cleanEnv = { ...process.env }
       delete cleanEnv.HTTP_PROXY
@@ -225,36 +336,44 @@ print("OK")
       delete cleanEnv.http_proxy
       delete cleanEnv.https_proxy
       const { execFile: execFileRaw } = await import("node:child_process")
-      const { exitCode, parsed } = await new Promise((resolvePromise) => {
-        const child = execFileRaw(
-          command,
-          [...prefixArgs, "scripts/eval-metrics-isolated.py"],
-          { env: cleanEnv },
-          (err, stdout) => {
-            resolvePromise({
-              exitCode: err ? err.code : 0,
-              parsed: JSON.parse(stdout || "{}"),
-            })
-          },
-        )
-        child.stdin.write(
-          JSON.stringify({
-            caseId: "leak-test",
-            hasGroundTruth: true,
-            agentWorkspaceRoots: [sharedDir],
-            evaluatorOnlyPaths: {
-              referenceMaskPath: leakedRef,
-              baselineMaskPath: join(sharedDir, "base.nii.gz"),
-              candidateMaskPath: join(sharedDir, "cand.nii.gz"),
+
+      const runPyProbe = (refPath) =>
+        new Promise((resolvePromise) => {
+          const child = execFileRaw(
+            command,
+            [...prefixArgs, ISOLATED_EVAL_SCRIPT],
+            { env: cleanEnv },
+            (err, stdout) => {
+              resolvePromise({
+                exitCode: err ? err.code : 0,
+                parsed: JSON.parse(stdout || "{}"),
+              })
             },
-          }),
-        )
-        child.stdin.end()
-      })
-      assert.equal(exitCode, 2)
-      assert.equal(parsed.error, "GROUND_TRUTH_ISOLATION_VIOLATION")
+          )
+          child.stdin.write(
+            JSON.stringify({
+              caseId: "leak-test",
+              hasGroundTruth: true,
+              agentWorkspaceRoots: [sharedDir],
+              evaluatorOnlyPaths: {
+                referenceMaskPath: refPath,
+                baselineMaskPath: join(outsideDir, "base.nii.gz"),
+                candidateMaskPath: join(outsideDir, "cand.nii.gz"),
+              },
+            }),
+          )
+          child.stdin.end()
+        })
+
+      for (const badRef of [leakedRef, dotDotPrefixed, forwardBypassRef, reverseBypassRef]) {
+        const probe = await runPyProbe(badRef)
+        assert.equal(probe.exitCode, 2, `Python evaluator must reject ${badRef} with exit 2`)
+        assert.equal(probe.parsed.error, "GROUND_TRUTH_ISOLATION_VIOLATION")
+      }
     } finally {
       rmSync(sharedDir, { recursive: true, force: true })
+      rmSync(evalDir, { recursive: true, force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
     }
   })
 
@@ -274,9 +393,11 @@ print("OK")
     assert.equal(res.falsePositiveCount, null)
     assert.equal(res.clDice, null)
     assert.equal(res.localRepairRate, null)
+    assert.equal(res.netRoiErrorReductionRate, null)
     assert.equal(res.notApplicableReasons.dice3d, "no_ground_truth_unreferenced_task")
     assert.equal(res.notApplicableReasons.hd95Mm, "no_ground_truth_unreferenced_task")
     assert.equal(res.notApplicableReasons.clDice, "no_ground_truth_unreferenced_task")
+    assert.equal(res.notApplicableReasons.netRoiErrorReductionRate, "no_ground_truth_unreferenced_task")
   })
 })
 
@@ -360,7 +481,7 @@ describe("MS-69 benchmark protocol, atomic-vs-composite summary, ship selection,
     assert.equal(cmp.comparison.digestParity, true)
     assert.equal(cmp.comparison.mappingMaxErrorMm, 0)
     assert.equal(cmp.composite.fillInRetryCostMs, 38.5)
-    assert.equal(cmp.comparison.duplicatePixelsEliminated, 5000)
+    assert.equal(cmp.comparison.duplicatePixelsEliminated, 2500)
   })
 
   it("selects 1 Success and 1 Failure/Degradation case for M5 Ship with 3-stage percentages", () => {

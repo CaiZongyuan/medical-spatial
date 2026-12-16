@@ -313,9 +313,9 @@
           "delta": -0.299113
         },
         "hd95Mm": {
-          "baseline": 9.041695,
-          "candidate": 4.858631,
-          "delta": -4.183064
+          "baseline": 9.041694,
+          "candidate": 4.858632,
+          "delta": -4.183062
         },
         "lesionRecall": {
           "baseline": 0.5,
@@ -348,16 +348,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 2721.5,
-        "computeMs": 908.7,
-        "humanWaitMs": 4.28,
-        "totalMs": 3655.59
+        "observeMs": 2776.52,
+        "computeMs": 902.52,
+        "humanWaitMs": 7.52,
+        "totalMs": 3733.99
       },
-      "humanReviewDurationMs": 4.28,
+      "humanReviewDurationMs": 7.52,
       "budgetAudit": {
         "turnsUsed": 3,
         "turnBudget": 8,
@@ -365,7 +369,7 @@
         "deliveredPixels": 1024000,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 65.1,
-        "totalDurationMs": 3655.59,
+        "totalDurationMs": 3733.99,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -386,7 +390,7 @@
       "methodId": "cli_basic_image",
       "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
       "runId": "run-ms69-phantom-sphere-lesion-b",
-      "reviewId": "revreq-135691fd562b45",
+      "reviewId": "revreq-c96f6710f75c46",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -423,9 +427,9 @@
           "delta": 0.08363
         },
         "hd95Mm": {
-          "baseline": 9.041695,
+          "baseline": 9.041694,
           "candidate": 8.303621,
-          "delta": -0.738074
+          "delta": -0.738073
         },
         "lesionRecall": {
           "baseline": 0.5,
@@ -458,16 +462,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 1686.78,
-        "computeMs": 2597.53,
-        "humanWaitMs": 12.79,
-        "totalMs": 4319.19
+        "observeMs": 1546.09,
+        "computeMs": 2458.02,
+        "humanWaitMs": 12.77,
+        "totalMs": 4034.17
       },
-      "humanReviewDurationMs": 12.79,
+      "humanReviewDurationMs": 12.77,
       "budgetAudit": {
         "turnsUsed": 4,
         "turnBudget": 8,
@@ -475,7 +483,7 @@
         "deliveredPixels": 1024,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 0.07,
-        "totalDurationMs": 4319.19,
+        "totalDurationMs": 4034.17,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -496,7 +504,7 @@
       "methodId": "ui_sdk_cli",
       "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
       "runId": "run-ms69-phantom-sphere-lesion-c",
-      "reviewId": "revreq-af6999413ac843",
+      "reviewId": "revreq-65f105b483644d",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -534,9 +542,9 @@
           "delta": 0.234481
         },
         "hd95Mm": {
-          "baseline": 9.041695,
+          "baseline": 9.041694,
           "candidate": 2,
-          "delta": -7.041695
+          "delta": -7.041694
         },
         "lesionRecall": {
           "baseline": 0.5,
@@ -569,16 +577,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 4891.05,
-        "computeMs": 2573.35,
-        "humanWaitMs": 7.38,
-        "totalMs": 7494.86
+        "observeMs": 4874.86,
+        "computeMs": 2541.33,
+        "humanWaitMs": 7.46,
+        "totalMs": 7444.7
       },
-      "humanReviewDurationMs": 7.38,
+      "humanReviewDurationMs": 7.46,
       "budgetAudit": {
         "turnsUsed": 5,
         "turnBudget": 8,
@@ -586,7 +598,7 @@
         "deliveredPixels": 264192,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 16.8,
-        "totalDurationMs": 7494.86,
+        "totalDurationMs": 7444.7,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -607,7 +619,7 @@
       "methodId": "full_medical_tools",
       "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
       "runId": "run-ms69-phantom-sphere-lesion-d",
-      "reviewId": "revreq-b4e9aac796ec4c",
+      "reviewId": "revreq-ea540b37aa7c4e",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": true,
@@ -647,9 +659,9 @@
           "delta": 0.353293
         },
         "hd95Mm": {
-          "baseline": 9.041695,
+          "baseline": 9.041694,
           "candidate": 0,
-          "delta": -9.041695
+          "delta": -9.041694
         },
         "lesionRecall": {
           "baseline": 0.5,
@@ -682,16 +694,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 986.37,
-        "computeMs": 3581.2,
-        "humanWaitMs": 17.15,
-        "totalMs": 5555.4
+        "observeMs": 981.98,
+        "computeMs": 3341.25,
+        "humanWaitMs": 10.72,
+        "totalMs": 5209.7
       },
-      "humanReviewDurationMs": 17.15,
+      "humanReviewDurationMs": 10.72,
       "budgetAudit": {
         "turnsUsed": 6,
         "turnBudget": 8,
@@ -699,7 +715,7 @@
         "deliveredPixels": 5120,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 0.33,
-        "totalDurationMs": 5555.4,
+        "totalDurationMs": 5209.7,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -758,8 +774,8 @@
         },
         "hd95Mm": {
           "baseline": 1.5,
-          "candidate": 7.068239,
-          "delta": 5.568239
+          "candidate": 7.068238,
+          "delta": 5.568238
         },
         "lesionRecall": {
           "baseline": 1,
@@ -801,16 +817,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 2683.1,
-        "computeMs": 804.14,
-        "humanWaitMs": 5.52,
-        "totalMs": 3534.22
+        "observeMs": 2642.11,
+        "computeMs": 807.28,
+        "humanWaitMs": 8.08,
+        "totalMs": 3487.76
       },
-      "humanReviewDurationMs": 5.52,
+      "humanReviewDurationMs": 8.08,
       "budgetAudit": {
         "turnsUsed": 3,
         "turnBudget": 8,
@@ -818,7 +838,7 @@
         "deliveredPixels": 1024000,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 65.1,
-        "totalDurationMs": 3534.22,
+        "totalDurationMs": 3487.76,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -839,7 +859,7 @@
       "methodId": "cli_basic_image",
       "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
       "runId": "run-ms69-phantom-vascular-tree-b",
-      "reviewId": "revreq-f470647a2c6f4d",
+      "reviewId": "revreq-610b6070aa934c",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -920,16 +940,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 1704.53,
-        "computeMs": 2561.52,
-        "humanWaitMs": 15.15,
-        "totalMs": 4304.63
+        "observeMs": 1716.72,
+        "computeMs": 2511.47,
+        "humanWaitMs": 4.49,
+        "totalMs": 4252.91
       },
-      "humanReviewDurationMs": 15.15,
+      "humanReviewDurationMs": 4.49,
       "budgetAudit": {
         "turnsUsed": 4,
         "turnBudget": 8,
@@ -937,7 +961,7 @@
         "deliveredPixels": 1024,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 0.07,
-        "totalDurationMs": 4304.63,
+        "totalDurationMs": 4252.91,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -958,7 +982,7 @@
       "methodId": "ui_sdk_cli",
       "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
       "runId": "run-ms69-phantom-vascular-tree-c",
-      "reviewId": "revreq-075a6679773b46",
+      "reviewId": "revreq-fb95af82da5746",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -1040,16 +1064,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 4814.91,
-        "computeMs": 2556.83,
-        "humanWaitMs": 7.7,
-        "totalMs": 7399.9
+        "observeMs": 4718.45,
+        "computeMs": 2562.19,
+        "humanWaitMs": 17.71,
+        "totalMs": 7320.61
       },
-      "humanReviewDurationMs": 7.7,
+      "humanReviewDurationMs": 17.71,
       "budgetAudit": {
         "turnsUsed": 5,
         "turnBudget": 8,
@@ -1057,7 +1085,7 @@
         "deliveredPixels": 264192,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 16.8,
-        "totalDurationMs": 7399.9,
+        "totalDurationMs": 7320.61,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1078,7 +1106,7 @@
       "methodId": "full_medical_tools",
       "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
       "runId": "run-ms69-phantom-vascular-tree-d",
-      "reviewId": "revreq-934c44b7674e48",
+      "reviewId": "revreq-cd9dd00bda0741",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": true,
@@ -1161,16 +1189,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 945.03,
-        "computeMs": 3366.4,
-        "humanWaitMs": 14.87,
-        "totalMs": 5286.83
+        "observeMs": 986.61,
+        "computeMs": 3545.84,
+        "humanWaitMs": 13.76,
+        "totalMs": 5429.41
       },
-      "humanReviewDurationMs": 14.87,
+      "humanReviewDurationMs": 13.76,
       "budgetAudit": {
         "turnsUsed": 6,
         "turnBudget": 8,
@@ -1178,7 +1210,7 @@
         "deliveredPixels": 4096,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 0.26,
-        "totalDurationMs": 5286.83,
+        "totalDurationMs": 5429.41,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1271,16 +1303,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 4449.34,
-        "computeMs": 30950.28,
-        "humanWaitMs": 7.93,
-        "totalMs": 35457.57
+        "observeMs": 4464.16,
+        "computeMs": 30995.68,
+        "humanWaitMs": 12.55,
+        "totalMs": 35493.23
       },
-      "humanReviewDurationMs": 7.93,
+      "humanReviewDurationMs": 12.55,
       "budgetAudit": {
         "turnsUsed": 3,
         "turnBudget": 8,
@@ -1288,7 +1324,7 @@
         "deliveredPixels": 1024000,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 65.1,
-        "totalDurationMs": 35457.57,
+        "totalDurationMs": 35493.23,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1309,7 +1345,7 @@
       "methodId": "cli_basic_image",
       "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
       "runId": "run-ms69-crlm-ct-1005-perturbed-b",
-      "reviewId": "revreq-dba9fe1b7e2c42",
+      "reviewId": "revreq-71e0f1833b7f4a",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -1381,16 +1417,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 1735.02,
-        "computeMs": 19854.19,
-        "humanWaitMs": 5.82,
-        "totalMs": 21615.73
+        "observeMs": 1699.58,
+        "computeMs": 20524.71,
+        "humanWaitMs": 7.72,
+        "totalMs": 22252.11
       },
-      "humanReviewDurationMs": 5.82,
+      "humanReviewDurationMs": 7.72,
       "budgetAudit": {
         "turnsUsed": 4,
         "turnBudget": 8,
@@ -1398,7 +1438,7 @@
         "deliveredPixels": 262144,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 16.67,
-        "totalDurationMs": 21615.73,
+        "totalDurationMs": 22252.11,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1419,7 +1459,7 @@
       "methodId": "ui_sdk_cli",
       "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
       "runId": "run-ms69-crlm-ct-1005-perturbed-c",
-      "reviewId": "revreq-4c47816a166345",
+      "reviewId": "revreq-7d7f1962223d45",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -1492,16 +1532,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 6780.38,
-        "computeMs": 34206.82,
-        "humanWaitMs": 11.75,
-        "totalMs": 41021.36
+        "observeMs": 6880.32,
+        "computeMs": 35373.41,
+        "humanWaitMs": 11.98,
+        "totalMs": 42288
       },
-      "humanReviewDurationMs": 11.75,
+      "humanReviewDurationMs": 11.98,
       "budgetAudit": {
         "turnsUsed": 5,
         "turnBudget": 8,
@@ -1509,7 +1553,7 @@
         "deliveredPixels": 786432,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 50,
-        "totalDurationMs": 41021.36,
+        "totalDurationMs": 42288,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1530,7 +1574,7 @@
       "methodId": "full_medical_tools",
       "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
       "runId": "run-ms69-crlm-ct-1005-perturbed-d",
-      "reviewId": "revreq-0a47323815b541",
+      "reviewId": "revreq-2627974af8de48",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": true,
@@ -1604,16 +1648,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 1295.95,
-        "computeMs": 45141.26,
-        "humanWaitMs": 15.69,
-        "totalMs": 47335.39
+        "observeMs": 1312.43,
+        "computeMs": 45891.87,
+        "humanWaitMs": 3.29,
+        "totalMs": 48125.46
       },
-      "humanReviewDurationMs": 15.69,
+      "humanReviewDurationMs": 3.29,
       "budgetAudit": {
         "turnsUsed": 6,
         "turnBudget": 8,
@@ -1621,7 +1669,7 @@
         "deliveredPixels": 858880,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 54.61,
-        "totalDurationMs": 47335.39,
+        "totalDurationMs": 48125.46,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1714,16 +1762,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 3733.25,
-        "computeMs": 412.98,
-        "humanWaitMs": 11.55,
-        "totalMs": 4190.69
+        "observeMs": 3776.39,
+        "computeMs": 421.06,
+        "humanWaitMs": 11.38,
+        "totalMs": 4238.47
       },
-      "humanReviewDurationMs": 11.55,
+      "humanReviewDurationMs": 11.38,
       "budgetAudit": {
         "turnsUsed": 3,
         "turnBudget": 8,
@@ -1731,7 +1783,7 @@
         "deliveredPixels": 1024000,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 65.1,
-        "totalDurationMs": 4190.69,
+        "totalDurationMs": 4238.47,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1752,7 +1804,7 @@
       "methodId": "cli_basic_image",
       "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
       "runId": "run-ms69-lung1-215-hard-offslice-b",
-      "reviewId": "revreq-f3fd1bab4d6048",
+      "reviewId": "revreq-dfc814303c0049",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -1824,16 +1876,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 1701.19,
-        "computeMs": 3637.97,
-        "humanWaitMs": 8.51,
-        "totalMs": 5367.33
+        "observeMs": 1731.54,
+        "computeMs": 3405.57,
+        "humanWaitMs": 13.26,
+        "totalMs": 5169.91
       },
-      "humanReviewDurationMs": 8.51,
+      "humanReviewDurationMs": 13.26,
       "budgetAudit": {
         "turnsUsed": 4,
         "turnBudget": 8,
@@ -1841,7 +1897,7 @@
         "deliveredPixels": 262144,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 16.67,
-        "totalDurationMs": 5367.33,
+        "totalDurationMs": 5169.91,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1862,7 +1918,7 @@
       "methodId": "ui_sdk_cli",
       "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
       "runId": "run-ms69-lung1-215-hard-offslice-c",
-      "reviewId": "revreq-b2f4b62273e447",
+      "reviewId": "revreq-f7500a2263fa4d",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": false,
@@ -1935,16 +1991,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 5716.86,
-        "computeMs": 5574.74,
-        "humanWaitMs": 7.39,
-        "totalMs": 11320.04
+        "observeMs": 5748.42,
+        "computeMs": 5798.58,
+        "humanWaitMs": 10.27,
+        "totalMs": 11578.34
       },
-      "humanReviewDurationMs": 7.39,
+      "humanReviewDurationMs": 10.27,
       "budgetAudit": {
         "turnsUsed": 5,
         "turnBudget": 8,
@@ -1952,7 +2012,7 @@
         "deliveredPixels": 786432,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 50,
-        "totalDurationMs": 11320.04,
+        "totalDurationMs": 11578.34,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -1973,7 +2033,7 @@
       "methodId": "full_medical_tools",
       "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
       "runId": "run-ms69-lung1-215-hard-offslice-d",
-      "reviewId": "revreq-3bd2d492904c43",
+      "reviewId": "revreq-f77bb2faa43049",
       "approvedHeadAfterRun": null,
       "operationSucceeded": true,
       "verificationComplete": true,
@@ -2048,16 +2108,20 @@
         "gtIsolation": {
           "isolated": true,
           "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
           "processBoundary": "separate_evaluator_subprocess"
         }
       },
       "stageTimingMs": {
-        "observeMs": 1163.12,
-        "computeMs": 9102.42,
-        "humanWaitMs": 3.94,
-        "totalMs": 11174.68
+        "observeMs": 1175.19,
+        "computeMs": 9073.71,
+        "humanWaitMs": 2.81,
+        "totalMs": 11216.66
       },
-      "humanReviewDurationMs": 3.94,
+      "humanReviewDurationMs": 2.81,
       "budgetAudit": {
         "turnsUsed": 6,
         "turnBudget": 8,
@@ -2065,7 +2129,7 @@
         "deliveredPixels": 1120064,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 71.21,
-        "totalDurationMs": 11174.68,
+        "totalDurationMs": 11216.66,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -2139,7 +2203,8 @@
           "lesionRecall": "no_ground_truth_unreferenced_task",
           "falsePositiveCount": "no_ground_truth_unreferenced_task",
           "clDice": "no_ground_truth_unreferenced_task",
-          "localRepairRate": "no_ground_truth_unreferenced_task"
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
         },
         "gtIsolation": {
           "isolated": true,
@@ -2149,12 +2214,12 @@
         }
       },
       "stageTimingMs": {
-        "observeMs": 4513.59,
-        "computeMs": 407.61,
-        "humanWaitMs": 10.51,
-        "totalMs": 4963.3
+        "observeMs": 4386.38,
+        "computeMs": 462.16,
+        "humanWaitMs": 10.22,
+        "totalMs": 4889.11
       },
-      "humanReviewDurationMs": 10.51,
+      "humanReviewDurationMs": 10.22,
       "budgetAudit": {
         "turnsUsed": 3,
         "turnBudget": 8,
@@ -2162,7 +2227,7 @@
         "deliveredPixels": 1024000,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 65.1,
-        "totalDurationMs": 4963.3,
+        "totalDurationMs": 4889.11,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -2236,7 +2301,8 @@
           "lesionRecall": "no_ground_truth_unreferenced_task",
           "falsePositiveCount": "no_ground_truth_unreferenced_task",
           "clDice": "no_ground_truth_unreferenced_task",
-          "localRepairRate": "no_ground_truth_unreferenced_task"
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
         },
         "gtIsolation": {
           "isolated": true,
@@ -2246,12 +2312,12 @@
         }
       },
       "stageTimingMs": {
-        "observeMs": 1650.51,
-        "computeMs": 0.03,
-        "humanWaitMs": 9.77,
-        "totalMs": 1680.05
+        "observeMs": 1653.74,
+        "computeMs": 0.06,
+        "humanWaitMs": 9.05,
+        "totalMs": 1680.8
       },
-      "humanReviewDurationMs": 9.77,
+      "humanReviewDurationMs": 9.05,
       "budgetAudit": {
         "turnsUsed": 4,
         "turnBudget": 8,
@@ -2259,7 +2325,7 @@
         "deliveredPixels": 262144,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 16.67,
-        "totalDurationMs": 1680.05,
+        "totalDurationMs": 1680.8,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -2334,7 +2400,8 @@
           "lesionRecall": "no_ground_truth_unreferenced_task",
           "falsePositiveCount": "no_ground_truth_unreferenced_task",
           "clDice": "no_ground_truth_unreferenced_task",
-          "localRepairRate": "no_ground_truth_unreferenced_task"
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
         },
         "gtIsolation": {
           "isolated": true,
@@ -2344,12 +2411,12 @@
         }
       },
       "stageTimingMs": {
-        "observeMs": 6639.87,
-        "computeMs": 0.01,
-        "humanWaitMs": 4.02,
-        "totalMs": 6653.6
+        "observeMs": 6565.27,
+        "computeMs": 0.02,
+        "humanWaitMs": 3.92,
+        "totalMs": 6578.18
       },
-      "humanReviewDurationMs": 4.02,
+      "humanReviewDurationMs": 3.92,
       "budgetAudit": {
         "turnsUsed": 5,
         "turnBudget": 8,
@@ -2357,7 +2424,7 @@
         "deliveredPixels": 786432,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 50,
-        "totalDurationMs": 6653.6,
+        "totalDurationMs": 6578.18,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -2433,7 +2500,8 @@
           "lesionRecall": "no_ground_truth_unreferenced_task",
           "falsePositiveCount": "no_ground_truth_unreferenced_task",
           "clDice": "no_ground_truth_unreferenced_task",
-          "localRepairRate": "no_ground_truth_unreferenced_task"
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
         },
         "gtIsolation": {
           "isolated": true,
@@ -2443,12 +2511,12 @@
         }
       },
       "stageTimingMs": {
-        "observeMs": 1244.8,
-        "computeMs": 821.29,
-        "humanWaitMs": 19.99,
-        "totalMs": 3054.14
+        "observeMs": 1278.19,
+        "computeMs": 829.55,
+        "humanWaitMs": 10.51,
+        "totalMs": 2971.31
       },
-      "humanReviewDurationMs": 19.99,
+      "humanReviewDurationMs": 10.51,
       "budgetAudit": {
         "turnsUsed": 6,
         "turnBudget": 8,
@@ -2456,7 +2524,7 @@
         "deliveredPixels": 858880,
         "pixelBudget": 1572864,
         "pixelBudgetUtilizationPct": 54.61,
-        "totalDurationMs": 3054.14,
+        "totalDurationMs": 2971.31,
         "timeBudgetMs": 60000,
         "actualCostUsd": 0,
         "costBudgetUsd": 0.25,
@@ -2495,16 +2563,16 @@
     "atomic": {
       "runId": "run-ms69-atomic-crlm",
       "roundTrips": 8,
-      "timeToFirstUsableEvidenceMs": 14.51,
-      "totalDurationMs": 996.89,
+      "timeToFirstUsableEvidenceMs": 9.97,
+      "totalDurationMs": 952.54,
       "requestedPixels": 1593344,
       "deliveredPixels": 1593344,
       "duplicatePixels": 4096,
       "missingVerificationPillars": [],
       "fillInRetryCostMs": 0,
       "stageTimingMs": {
-        "observeMs": 619.47,
-        "computeMs": 377.42,
+        "observeMs": 613.65,
+        "computeMs": 338.89,
         "humanWaitMs": 0
       }
     },
@@ -2512,44 +2580,44 @@
       "runId": "run-ms69-composite-crlm",
       "roundTrips": 1,
       "timeToFirstUsableEvidenceMs": 6,
-      "totalDurationMs": 898.21,
+      "totalDurationMs": 889.9,
       "requestedPixels": 1593344,
       "deliveredPixels": 1589248,
       "duplicatePixels": 0,
       "duplicatePixelsSaved": 4096,
       "missingVerificationPillars": [],
-      "fillInRetryCostMs": 20.02,
+      "fillInRetryCostMs": 21.53,
       "stageTimingMs": {
-        "observeMs": 515,
+        "observeMs": 507,
         "computeMs": 353,
         "humanWaitMs": 0
       }
     },
     "partialFailureAndFillIn": {
-      "observationPartialBundleId": "bnd-e20b717bbc344c7a",
+      "observationPartialBundleId": "bnd-daf14514e5c54a03",
       "observationInitialStatus": "partial",
       "observationMissingItemIds": [
         "pf-crop-sag"
       ],
-      "observationInitialMs": 42.39,
-      "fillInRetryCostMs": 20.02,
+      "observationInitialMs": 33.41,
+      "fillInRetryCostMs": 21.53,
       "fillInStatus": "ok",
       "verificationPartialMissingPillars": [
         "spatialMapping",
         "boundaryCheck"
       ],
-      "verificationFillInCostMs": 23.48,
+      "verificationFillInCostMs": 30.32,
       "verificationFillInStatus": "ok"
     },
     "comparison": {
       "roundTripDelta": -7,
       "roundTripReductionPct": 87.5,
-      "ttfeDeltaMs": -8.51,
-      "totalDurationDeltaMs": -98.69,
-      "totalDurationReductionPct": 9.9,
+      "ttfeDeltaMs": -3.97,
+      "totalDurationDeltaMs": -62.64,
+      "totalDurationReductionPct": 6.58,
       "digestParity": true,
       "mappingMaxErrorMm": 0,
-      "duplicatePixelsEliminated": 8192,
+      "duplicatePixelsEliminated": 4096,
       "itemChecks": [
         {
           "itemKey": "segmentation.inspect",
@@ -2620,10 +2688,10 @@
       "localRepairRate": 0.900394,
       "outOfRoiModifiedVoxels": 0,
       "stageTimingMs": {
-        "observeMs": 1295.95,
-        "computeMs": 45141.26,
-        "humanWaitMs": 15.69,
-        "totalMs": 46452.9,
+        "observeMs": 1312.43,
+        "computeMs": 45891.87,
+        "humanWaitMs": 3.29,
+        "totalMs": 47207.59,
         "observePct": 2.8,
         "computePct": 97.2,
         "humanWaitPct": 0
@@ -2646,10 +2714,10 @@
       "localRepairRate": 0,
       "outOfRoiModifiedVoxels": 0,
       "stageTimingMs": {
-        "observeMs": 4449.34,
-        "computeMs": 30950.28,
-        "humanWaitMs": 7.93,
-        "totalMs": 35407.55,
+        "observeMs": 4464.16,
+        "computeMs": 30995.68,
+        "humanWaitMs": 12.55,
+        "totalMs": 35472.39,
         "observePct": 12.6,
         "computePct": 87.4,
         "humanWaitPct": 0

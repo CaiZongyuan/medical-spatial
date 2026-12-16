@@ -38,19 +38,21 @@ import SimpleITK as sitk
 # Ground-truth path isolation guard
 # ---------------------------------------------------------------------------
 
-def _normalize_path(path_str: str) -> str:
+def _normalize_lexical_path(path_str: str) -> str:
+    return os.path.normcase(os.path.abspath(path_str))
+
+
+def _normalize_real_path(path_str: str) -> str:
     real = os.path.realpath(os.path.abspath(path_str))
     return os.path.normcase(real)
 
 
-def _is_subpath(child_path: str, parent_dir: str) -> bool:
-    child = _normalize_path(child_path)
-    parent = _normalize_path(parent_dir)
+def _is_subpath_pair(child_norm: str, parent_norm: str) -> bool:
     try:
-        common = os.path.commonpath([child, parent])
+        common = os.path.commonpath([child_norm, parent_norm])
     except ValueError:
         return False
-    return common == parent
+    return common == parent_norm
 
 
 def verify_ground_truth_isolation(
@@ -59,23 +61,42 @@ def verify_ground_truth_isolation(
     baseline_path: str | None,
     agent_workspace_roots: list[str],
 ) -> dict[str, Any]:
-    ref_norm = _normalize_path(reference_path)
+    ref_lex = _normalize_lexical_path(reference_path)
+    ref_real = _normalize_real_path(reference_path)
     for root in agent_workspace_roots:
-        if root and _is_subpath(ref_norm, root):
+        if not root:
+            continue
+        root_lex = _normalize_lexical_path(root)
+        root_real = _normalize_real_path(root)
+        # Enforce containment on BOTH lexical (abspath) AND resolved (realpath) paths
+        # to catch both forward symlinks and reverse directory junctions.
+        if (
+            _is_subpath_pair(ref_lex, root_lex)
+            or _is_subpath_pair(ref_real, root_real)
+            or _is_subpath_pair(ref_lex, root_real)
+            or _is_subpath_pair(ref_real, root_lex)
+        ):
             raise PermissionError(
                 "GROUND_TRUTH_ISOLATION_VIOLATION: reference mask lies inside an agent-accessible directory."
             )
-    if candidate_path and _normalize_path(candidate_path) == ref_norm:
+    if candidate_path and (
+        _normalize_real_path(candidate_path) == ref_real
+        or _normalize_lexical_path(candidate_path) == ref_lex
+    ):
         raise PermissionError(
             "GROUND_TRUTH_ISOLATION_VIOLATION: candidateMaskPath equals referenceMaskPath."
         )
-    if baseline_path and _normalize_path(baseline_path) == ref_norm:
+    if baseline_path and (
+        _normalize_real_path(baseline_path) == ref_real
+        or _normalize_lexical_path(baseline_path) == ref_lex
+    ):
         raise PermissionError(
             "GROUND_TRUTH_ISOLATION_VIOLATION: baselineMaskPath equals referenceMaskPath."
         )
     return {
         "isolated": True,
-        "checkedAgentRootCount": len(agent_workspace_roots),
+        "checkedAgentRootCount": len([r for r in agent_workspace_roots if r]),
+        "checkedModes": ["lexical_abspath", "resolved_realpath"],
         "processBoundary": "separate_evaluator_subprocess",
     }
 
@@ -133,9 +154,21 @@ def compute_hd95_mm(mask_img: sitk.Image, ref_img: sitk.Image) -> tuple[float | 
     if r_count == 0:
         return None, "empty_reference_mask_undefined_hd95"
 
+    # Pad BOTH masks by 1 zero voxel on all 6 faces BEFORE BinaryContour so
+    # border-touching and full-volume masks retain true exterior boundary faces!
+    pad_lower = [1, 1, 1]
+    pad_upper = [1, 1, 1]
+    mask_pad = sitk.ConstantPad(mask_img, pad_lower, pad_upper, 0)
+    ref_pad = sitk.ConstantPad(ref_img, pad_lower, pad_upper, 0)
+
     # Extract 3D surface boundary voxels (6-connected interior boundary)
-    mask_surf_img = sitk.BinaryContour(mask_img, fullyConnected=False, backgroundValue=0, foregroundValue=1)
-    ref_surf_img = sitk.BinaryContour(ref_img, fullyConnected=False, backgroundValue=0, foregroundValue=1)
+    mask_surf_img = sitk.BinaryContour(mask_pad, fullyConnected=False, backgroundValue=0, foregroundValue=1)
+    ref_surf_img = sitk.BinaryContour(ref_pad, fullyConnected=False, backgroundValue=0, foregroundValue=1)
+
+    mask_surf = sitk.GetArrayViewFromImage(mask_surf_img) > 0
+    ref_surf = sitk.GetArrayViewFromImage(ref_surf_img) > 0
+    if not np.any(mask_surf) or not np.any(ref_surf):
+        return None, "degenerate_empty_surface_undefined_hd95"
 
     # Signed Maurer distance in physical mm (useImageSpacing=True)
     dist_to_ref = sitk.Abs(
@@ -155,11 +188,11 @@ def compute_hd95_mm(mask_img: sitk.Image, ref_img: sitk.Image) -> tuple[float | 
         )
     )
 
-    mask_surf = sitk.GetArrayViewFromImage(mask_surf_img) > 0
-    ref_surf = sitk.GetArrayViewFromImage(ref_surf_img) > 0
     d_m2r = sitk.GetArrayViewFromImage(dist_to_ref)[mask_surf]
     d_r2m = sitk.GetArrayViewFromImage(dist_to_mask)[ref_surf]
     symmetric = np.concatenate([d_m2r, d_r2m])
+    if symmetric.size == 0:
+        return None, "degenerate_empty_surface_undefined_hd95"
     return round(float(np.percentile(symmetric, 95)), 6), None
 
 
@@ -438,6 +471,7 @@ def evaluate_request(req: dict[str, Any]) -> dict[str, Any]:
             "falsePositiveCount",
             "clDice",
             "localRepairRate",
+            "netRoiErrorReductionRate",
         ):
             not_applicable[k] = reason
 
@@ -479,6 +513,7 @@ def evaluate_request(req: dict[str, Any]) -> dict[str, Any]:
             "falsePositiveCount": None,
             "clDice": None,
             "localRepairRate": None,
+            "netRoiErrorReductionRate": None,
             "roiAudit": {
                 "inRoiModifiedVoxels": in_roi_mod,
                 "outOfRoiModifiedVoxels": out_roi_mod,
