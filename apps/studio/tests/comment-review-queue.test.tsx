@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type {
   CommentDeliveryRecord,
   CommentGrantRecord,
@@ -12,13 +12,22 @@ import type {
   SpatialCommentRecord,
 } from "@medical-spatial/contracts"
 import { createClient } from "@medical-spatial/sdk"
+import { App } from "../src/App.js"
+import { MedicalMprViewport } from "../src/components/MedicalMprViewport.js"
+import { SpatialCommentPanel } from "../src/components/SpatialCommentPanel.js"
 import { StudyWorkspaceView } from "../src/components/StudyWorkspaceView.js"
 import {
   StudioCommentReviewController,
+  type StagedSliceRoiSpatialAnchor,
   extractChangedSlicesAndFirstSlice,
   extractReviewValidationSummary,
 } from "../src/lib/studio-comment-review-controller.js"
+import {
+  validateSliceRoiPolygonLPS,
+  validateSliceRoiPolygonPixels,
+} from "../src/lib/studio-mpr-geometry.js"
 import type { StudioStudyItem } from "../src/lib/studio-types.js"
+import type { StudioVolumeStore } from "../src/lib/studio-volume-store.js"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true
@@ -936,6 +945,45 @@ function createCommentReviewMock(options?: {
       })
     }
 
+    if (op === "review.approve") {
+      const reviewId = String(opInput.reviewId)
+      const review = store.reviews.find((r) => r.reviewId === reviewId)!
+      const updated = {
+        ...review,
+        status: "approved" as const,
+        decidedBy: "clinician-1",
+        decidedAt: MOCK_TIME,
+        updatedAt: MOCK_TIME,
+      }
+      store.reviews = store.reviews.map((r) => (r.reviewId === reviewId ? updated : r))
+      store.approvedHead = updated.candidate
+      return jsonRes({
+        ok: true,
+        operationId: op,
+        data: {
+          schemaVersion: 1,
+          workspaceId: "ws-ms45",
+          projectId,
+          review: updated,
+          approvedHead: updated.candidate,
+          previousApprovedHead: review.baseApproved,
+          decisionEvent: {
+            schemaVersion: 1,
+            eventId: `rev-ev-${reviewId}`,
+            reviewId,
+            workspaceId: "ws-ms45",
+            projectId,
+            eventKind: "approved",
+            actorId: "clinician-1",
+            reason: null,
+            payload: {},
+            createdAt: MOCK_TIME,
+          },
+          alreadyDecided: false,
+        },
+      })
+    }
+
     if (op === "history.diff") {
       const from = opInput.from as { id: string; revision: number }
       const to = opInput.to as { id: string; revision: number }
@@ -1776,6 +1824,1164 @@ describe("MS-45 (UI-02.a) Spatial Comments, Delivery Lifecycle, Review Queue & F
     expect(
       container.querySelector('[data-testid="review-diff-live-recompare-result"]')?.textContent,
     ).toContain("+11 / -4")
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B1 regression: stepping slices in StudyWorkspaceView emits zero React setState-in-render warnings", async () => {
+    const mock = createCommentReviewMock()
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:45153",
+      workspaceId: "ws-ms45",
+      token: "tok-clinician",
+      fetch: mock.fetchImpl,
+    })
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          <StudyWorkspaceView
+            client={client}
+            workspaceId="ws-ms45"
+            study={makeStudy("proj-a", "项目 A")}
+            sliceIndex={14}
+            activeDraftId={null}
+            onSliceChange={() => {}}
+            onSelectDraft={() => {}}
+            onCreateDraft={async () => {
+              throw new Error("unused")
+            }}
+            onOpenImportSeg={() => {}}
+            onReturnToProject={() => {}}
+            onRefreshStudy={async () => {}}
+          />,
+        )
+      })
+      await flush(6)
+
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+        )
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+        )
+      })
+      await flush(4)
+
+      const renderWarnings = errorSpy.mock.calls
+        .map((args) => args.map(String).join(" "))
+        .filter((msg) => msg.includes("Cannot update a component"))
+      expect(renderWarnings).toEqual([])
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      errorSpy.mockRestore()
+    }
+  })
+
+  it("B2 regression: reviewDiffOverlay composites onto a separate display canvas so offscreenRef / viewer.snapshot stays bit-exact identical", async () => {
+    const grid = makeGrid(10)
+    const width = 32
+    const height = 32
+    const hu = new Float32Array(width * height).fill(40)
+    const baseMask = new Uint8Array(width * height)
+    const candMask = new Uint8Array(width * height)
+    baseMask[10 * width + 10] = 1
+    candMask[10 * width + 10] = 1
+    candMask[12 * width + 14] = 1 // added voxel in candidate!
+
+    const fakeStore = {
+      grid,
+      isVolumeReady: () => true,
+      sampleHuAtVoxel: () => 40,
+      ensureAxialSlice: async () => {},
+      ensureAxialMaskSlice: async () => {},
+      ensureFullSegmentMask: async () => {},
+      extractPlaneHu: () => hu,
+      extractPlaneMask: (ref: { id: string; revision: number }) =>
+        ref.revision === 2 ? candMask : baseMask,
+    } as unknown as StudioVolumeStore
+
+    const canvasImageDataMap = new WeakMap<HTMLCanvasElement, Uint8ClampedArray>()
+    const drawnSources: HTMLCanvasElement[] = []
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL
+
+    HTMLCanvasElement.prototype.getContext = function mockGetContext() {
+      const canvasEl = this as HTMLCanvasElement
+      return {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        font: "",
+        imageSmoothingEnabled: false,
+        fillRect: () => {},
+        strokeRect: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        closePath: () => {},
+        arc: () => {},
+        stroke: () => {},
+        fill: () => {},
+        save: () => {},
+        restore: () => {},
+        setLineDash: () => {},
+        fillText: () => {},
+        createImageData: (w: number, h: number) => ({
+          width: w,
+          height: h,
+          data: new Uint8ClampedArray(w * h * 4),
+        }),
+        putImageData: (img: { data: Uint8ClampedArray }) => {
+          canvasImageDataMap.set(canvasEl, new Uint8ClampedArray(img.data))
+        },
+        drawImage: (src: HTMLCanvasElement) => {
+          drawnSources.push(src)
+        },
+      } as unknown as CanvasRenderingContext2D
+    } as typeof HTMLCanvasElement.prototype.getContext
+
+    HTMLCanvasElement.prototype.toDataURL = function mockToDataURL() {
+      const bytes = canvasImageDataMap.get(this as HTMLCanvasElement)
+      const encoded = bytes ? Buffer.from(bytes).toString("base64") : ""
+      return `data:image/png;base64,${encoded}`
+    }
+
+    let capturedGetter:
+      | (() => {
+          readonly imagePngBase64?: string
+          readonly widthPx: number
+          readonly heightPx: number
+          readonly renderLayerOnly: true
+        } | null)
+      | null = null
+
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+
+    const baseProps = {
+      store: fakeStore,
+      plane: "axial" as const,
+      isPrimary: true,
+      activeTool: "crosshair" as const,
+      crosshairVoxel: [16, 16, 5] as const,
+      zoom: 1,
+      pan: [0, 0] as const,
+      windowWidth: 400,
+      windowLevel: 40,
+      brushRadiusMm: 4,
+      segmentationRef: { id: "seg-liver-30", revision: 1 },
+      selectedSegmentId: "seg-1-liver",
+      segmentLayers: [
+        {
+          segmentId: "seg-1-liver",
+          label: "Liver",
+          visible: true,
+          opacity: 0.45,
+          colorRgb: [224, 108, 72] as const,
+        },
+      ],
+      showOverlay: true,
+      canEdit: true,
+      unconfirmedPreviews: [],
+      pendingContour: null,
+      activeContourPoints: [],
+      storeRevision: 1,
+      viewportRevision: 1,
+      onActivatePlane: () => {},
+      onCrosshairChange: () => {},
+      onSliceStep: () => {},
+      onZoomChange: () => {},
+      onPanChange: () => {},
+      onWindowLevelChange: () => {},
+      onActiveStrokeChange: () => {},
+      onCommitStroke: () => {},
+      onAddContourPoint: () => {},
+      onCommitContour: () => {},
+      onRegisterRenderLayerCapture: (
+        _plane: "axial" | "coronal" | "sagittal",
+        fn: typeof capturedGetter,
+      ) => {
+        capturedGetter = fn
+      },
+    }
+
+    try {
+      await act(async () => {
+        root.render(<MedicalMprViewport {...baseProps} reviewDiffOverlay={null} />)
+      })
+      const snapWithoutDiff = capturedGetter?.()
+      expect(snapWithoutDiff?.imagePngBase64).toBeTruthy()
+
+      drawnSources.length = 0
+      await act(async () => {
+        root.render(
+          <MedicalMprViewport
+            {...baseProps}
+            reviewDiffOverlay={{
+              baselineRef: { id: "seg-liver-30", revision: 1 },
+              candidateRef: { id: "seg-liver-30", revision: 2 },
+              segmentIds: ["seg-1-liver"],
+              mode: "diff",
+            }}
+          />,
+        )
+      })
+      const snapWithDiff = capturedGetter?.()
+      expect(snapWithDiff?.imagePngBase64).toBeTruthy()
+      // Bit-exact render-layer parity: offscreenRef MUST be identical with reviewDiffOverlay open vs closed!
+      expect(snapWithDiff!.imagePngBase64).toBe(snapWithoutDiff!.imagePngBase64)
+
+      // Meanwhile canvasRef composited the separate diffOffscreenRef canvas with cyan added pixels!
+      expect(drawnSources.length).toBeGreaterThanOrEqual(1)
+      const diffCanvasBytes = canvasImageDataMap.get(drawnSources[drawnSources.length - 1])
+      expect(diffCanvasBytes).toBeDefined()
+      const addedIdx = (12 * width + 14) * 4
+      const offscreenBytes = Buffer.from(snapWithoutDiff!.imagePngBase64!, "base64")
+      expect(diffCanvasBytes![addedIdx]).not.toBe(offscreenBytes[addedIdx])
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      HTMLCanvasElement.prototype.getContext = origGetContext
+      HTMLCanvasElement.prototype.toDataURL = origToDataURL
+    }
+  })
+
+  it("B3 regression: clicking '重新比较' on AgentPresencePanel runs real history.diff via commentReviewController and synchronizes ReviewDiffBanner & ReviewQueuePanel", async () => {
+    const staleRev = makeReview({
+      projectId: "proj-a",
+      reviewId: "rev-b3-sync",
+      candRev: 2,
+      baseApproved: { id: "seg-liver-30", revision: 1 },
+      changedSlices: [14],
+    })
+    const mock = createCommentReviewMock({
+      projects: {
+        "proj-a": {
+          comments: [],
+          grants: [],
+          deliveries: [],
+          replies: [],
+          reviews: [staleRev],
+          runs: [],
+          approvedHead: { id: "seg-liver-30", revision: 3 },
+        },
+      },
+    })
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:45154",
+      workspaceId: "ws-ms45",
+      token: "tok-clinician",
+      fetch: mock.fetchImpl,
+    })
+
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={client}
+          workspaceId="ws-ms45"
+          study={makeStudy("proj-a", "项目 A")}
+          sliceIndex={22}
+          activeDraftId={null}
+          onSliceChange={() => {}}
+          onSelectDraft={() => {}}
+          onCreateDraft={async () => {
+            throw new Error("unused")
+          }}
+          onOpenImportSeg={() => {}}
+          onReturnToProject={() => {}}
+          onRefreshStudy={async () => {}}
+        />,
+      )
+    })
+    await flush(10)
+
+    // Open ReviewDiffBanner first
+    await act(async () => {
+      ;(
+        container!.querySelector(
+          '[data-testid="review-queue-open-diff-rev-b3-sync"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    await flush(8)
+    expect(container.querySelector('[data-testid="review-diff-live-recompare-result"]')).toBeNull()
+
+    // Click "重新比较" on AgentPresencePanel (NOT ReviewDiffBanner!)
+    const presenceRecompareBtn = container.querySelector(
+      '[data-testid="review-recompare-btn-rev-b3-sync"]',
+    ) as HTMLButtonElement
+    expect(presenceRecompareBtn).not.toBeNull()
+    await act(async () => {
+      presenceRecompareBtn.click()
+    })
+    await flush(8)
+
+    // Real history.diff MUST have been called and ReviewDiffBanner MUST reflect live recompare delta!
+    const diffCalls = mock.calls.filter((c) => c.op === "history.diff")
+    expect(diffCalls.length).toBeGreaterThanOrEqual(1)
+    expect(
+      container.querySelector('[data-testid="review-diff-live-recompare-result"]')?.textContent,
+    ).toContain("+11 / -4")
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B4 & Polish 1-3 regression: surfaces history.diff & top review queue errors, preserves user input on failure, preserves return slice across relocate->openReviewDiff, validates collinear ROI, and keeps 409 conflict error", async () => {
+    // 1) Polish #2: Collinear 3-point sliceROI rejected client-side with zero Core calls
+    const collinearPixels = [
+      [2, 2],
+      [4, 4],
+      [6, 6],
+    ] as const
+    expect(validateSliceRoiPolygonPixels(collinearPixels).ok).toBe(false)
+    const collinearLps = [
+      [-14, -14, -2],
+      [-12, -12, -2],
+      [-10, -10, -2],
+    ] as const
+    expect(validateSliceRoiPolygonLPS(collinearLps).ok).toBe(false)
+
+    // 2) Controller tests for B4 (history.diff 500 error), Polish #1 (relocate -> openReviewDiff -> close restores 22),
+    //    Polish #2 (collinear sliceROI blocked), Polish #3 (409 conflict preserved across auto-recompare)
+    let failHistoryDiff = false
+    let conflictOnApprove = false
+    const rev = makeReview({
+      projectId: "proj-a",
+      reviewId: "rev-b4-1",
+      candRev: 2,
+      baseApproved: { id: "seg-liver-30", revision: 1 },
+      changedSlices: [14],
+    })
+    const cmt: SpatialCommentRecord = {
+      schemaVersion: 1,
+      commentId: "cmt-p1-14",
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      volume: { id: "vol-liver-30", revision: 1 },
+      target: { id: "seg-liver-30", revision: 1 },
+      segmentId: "seg-2-tumor",
+      segmentIds: ["seg-2-tumor"],
+      frameId: "frame-ms45-ct",
+      anchor: {
+        kind: "point",
+        pointLPS: [0, 0, -2],
+        voxelIjk: [16, 16, 14],
+        continuousVoxelIjk: [16, 16, 14],
+        matchedVoxelCount: 1,
+        voxelSetSha256: MOCK_SHA,
+      },
+      observation: null,
+      authorId: "clinician-1",
+      intent: "edit",
+      message: "定位后查看差异测试",
+      status: "open",
+      resolutionNote: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      createdAt: MOCK_TIME,
+      updatedAt: MOCK_TIME,
+    }
+    const baseMock = createCommentReviewMock({
+      projects: {
+        "proj-a": {
+          comments: [cmt],
+          grants: [],
+          deliveries: [],
+          replies: [],
+          reviews: [rev],
+          runs: [],
+          approvedHead: { id: "seg-liver-30", revision: 1 },
+        },
+      },
+    })
+
+    const wrappedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      const opMatch = /\/v1\/operations\/([^/?]+)/.exec(url)
+      const op = opMatch ? opMatch[1] : ""
+      if (op === "history.diff" && failHistoryDiff) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "history.diff worker crashed",
+              retryable: true,
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        )
+      }
+      if (op === "review.approve" && conflictOnApprove) {
+        baseMock.projects["proj-a"].approvedHead = { id: "seg-liver-30", revision: 3 }
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "REVISION_CONFLICT",
+              message: "approvedHead advanced from @1 to @3",
+              retryable: false,
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        )
+      }
+      return baseMock.fetchImpl(input, init)
+    }
+
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:45155",
+      workspaceId: "ws-ms45",
+      token: "tok-clinician",
+      fetch: wrappedFetch,
+    })
+    const ctrl = new StudioCommentReviewController({
+      client,
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      volumeRef: { id: "vol-liver-30", revision: 1 },
+      grid: makeGrid(30),
+    })
+    await ctrl.refresh()
+
+    // Polish #2: controller rejects collinear sliceROI with 0 comment.create calls
+    const badAnchor: StagedSliceRoiSpatialAnchor = {
+      kind: "sliceROI",
+      plane: "axial",
+      sliceIndex: 14,
+      polygonPixel: collinearPixels,
+      polygonLPS: collinearLps,
+      normalLPS: [0, 0, 1],
+      planeOriginLPS: [-16, -16, -2],
+      observation: {
+        observationId: "obs-bad",
+        plane: "axial",
+        sliceIndex: 14,
+        widthPx: 32,
+        heightPx: 32,
+        pixelConvention: "zero-based pixel center",
+        originLPS: [-16, -16, -2],
+        stepULPS: [1, 0, 0],
+        stepVLPS: [0, 1, 0],
+        frameId: "frame-ms45-ct",
+        sourceViewportRevision: 1,
+        windowWidth: 400,
+        windowLevel: 40,
+      },
+      derivedRoiBoundsLPS: { minLPS: [-14, -14, -2], maxLPS: [-10, -10, -2] },
+    }
+    const rejectedCollinear = await ctrl.submitSpatialComment({
+      action: "edit",
+      anchor: badAnchor,
+      message: "退化多边形测试",
+      targetSegmentation: { id: "seg-liver-30", revision: 1 },
+      segmentId: "seg-2-tumor",
+    })
+    expect(rejectedCollinear).toBeNull()
+    expect(ctrl.getState().error?.code).toBe("INVALID_ARGUMENT")
+    expect(baseMock.calls.filter((c) => c.op === "comment.create")).toHaveLength(0)
+
+    // Polish #1: Slice 22 -> relocateComment(14) -> openReviewDiff(14) -> closeReviewDiff() restores 22!
+    const snap22 = {
+      plane: "axial" as const,
+      sliceIndex: 22,
+      crosshairVoxel: [16, 16, 22] as const,
+      windowWidth: 400,
+      windowLevel: 40,
+      zoom: 1,
+      pan: [0, 0] as const,
+    }
+    await ctrl.relocateComment({
+      commentId: "cmt-p1-14",
+      currentViewSnapshot: snap22,
+    })
+    await ctrl.openReviewDiff({
+      reviewId: "rev-b4-1",
+      currentViewSnapshot: { ...snap22, sliceIndex: 14, crosshairVoxel: [16, 16, 14] },
+    })
+    const restoredAfterClose = ctrl.closeReviewDiff()
+    expect(restoredAfterClose?.sliceIndex).toBe(22)
+
+    // B4: history.diff failure MUST surface in state.error and NOT emit false success feedback!
+    failHistoryDiff = true
+    const failedRecompare = await ctrl.recompareStaleReview("rev-b4-1")
+    expect(failedRecompare).toBeNull()
+    expect(ctrl.getState().error?.code).toBe("INTERNAL_ERROR")
+    expect(ctrl.getState().feedbackMessage).toBeNull()
+    failHistoryDiff = false
+
+    // Polish #3: 409 REVISION_CONFLICT on approveReview preserves conflict diagnostic after auto-recompare
+    conflictOnApprove = true
+    const approved = await ctrl.approveReview("rev-b4-1")
+    expect(approved).toBe(false)
+    expect(ctrl.getState().error?.code).toBe("REVISION_CONFLICT")
+    expect(ctrl.getState().reviews[0]?.isBaselineStale).toBe(true)
+    ctrl.dispose()
+
+    // 3) B4: SpatialCommentPanel preserves messageInput, replyDrafts & reassignDrafts when handlers return false!
+    const pendingDelivery: CommentDeliveryRecord = {
+      schemaVersion: 1,
+      deliveryId: "del-b4-fail",
+      commentId: "cmt-p1-14",
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      intent: "edit",
+      grantId: "gr-1",
+      targetSessionId: "sess-a",
+      previousSessionIds: [],
+      deliveryStatus: "pending",
+      claimedByActorId: null,
+      claimedBySessionId: null,
+      claimOperationId: null,
+      claimedAt: null,
+      replyId: null,
+      repliedAt: null,
+      linkedCandidate: null,
+      linkedReviewId: null,
+      noChangeConclusion: null,
+      reassignedCount: 0,
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReason: null,
+      dispatchedBy: "clinician-1",
+      createdAt: MOCK_TIME,
+      updatedAt: MOCK_TIME,
+    }
+    const panelState = {
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      volumeId: "vol-liver-30",
+      loading: false,
+      submitting: false,
+      busyActionKey: null,
+      error: null,
+      feedbackMessage: null,
+      comments: [
+        {
+          comment: cmt,
+          deliveries: [pendingDelivery],
+          grants: [],
+          replies: [],
+          linkedRuns: [],
+          unreadReplyCount: 0,
+          citationChain: {
+            commentId: cmt.commentId,
+            deliveryId: pendingDelivery.deliveryId,
+            grantId: "gr-1",
+            runId: null,
+            candidateRef: null,
+            reviewId: null,
+          },
+          sideEffects: {
+            dispatchCount: 1,
+            activeDeliveryCount: 1,
+            maskWriteCount: 0,
+          },
+        },
+      ],
+      reviews: [],
+      pendingReviewCount: 0,
+      unreadReplyCount: 0,
+      activeCommentId: null,
+      activeReviewDiff: null,
+      relocatedAnchor: null,
+      lastSyncedAt: MOCK_TIME,
+    }
+
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    const stagedPoint = {
+      kind: "point" as const,
+      plane: "axial" as const,
+      sliceIndex: 14,
+      pointPixel: [16, 16] as const,
+      pointLPS: [0, 0, -2] as const,
+      voxelIjk: [16, 16, 14] as const,
+      observation: badAnchor.observation,
+      derivedRoiBoundsLPS: { minLPS: [-2, -2, -3], maxLPS: [2, 2, -1] },
+    }
+    await act(async () => {
+      root.render(
+        <SpatialCommentPanel
+          state={panelState}
+          activeTool="crosshair"
+          stagedAnchor={stagedPoint}
+          activeRoiVertexCount={0}
+          availableSegments={[{ segmentId: "seg-2-tumor", label: "Tumor" }]}
+          selectedSegmentId="seg-2-tumor"
+          activeSegmentationRef={{ id: "seg-liver-30", revision: 1 }}
+          onSelectAnchorTool={() => {}}
+          onQuickStageCrosshairRoi={() => {}}
+          onFinalizeRoi={() => {}}
+          onClearAnchor={() => {}}
+          onSubmitComment={async () => false}
+          onRefresh={() => {}}
+          onSelectComment={() => {}}
+          onRelocateComment={() => {}}
+          onReturnFromRelocate={() => {}}
+          onRecoverDelivery={() => {}}
+          onReassignDelivery={async () => false}
+          onCancelDelivery={() => {}}
+          onReplyComment={async () => false}
+          onResolveComment={() => {}}
+          onOpenReviewDiff={() => {}}
+        />,
+      )
+    })
+
+    const msgEl = container.querySelector('[data-testid="comment-message-input"]') as HTMLTextAreaElement
+    const reassignEl = container.querySelector(
+      '[data-testid="delivery-reassign-input-del-b4-fail"]',
+    ) as HTMLInputElement
+    const replyEl = container.querySelector(
+      '[data-testid="comment-reply-input-cmt-p1-14"]',
+    ) as HTMLInputElement
+
+    const setTA = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+    const setIN = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set
+    await act(async () => {
+      setTA?.call(msgEl, "保留这条失败的评论内容")
+      msgEl.dispatchEvent(new Event("input", { bubbles: true }))
+      setIN?.call(reassignEl, "sess-next")
+      reassignEl.dispatchEvent(new Event("input", { bubbles: true }))
+      setIN?.call(replyEl, "保留这条失败的线程回复")
+      replyEl.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+
+    await act(async () => {
+      ;(container!.querySelector('[data-testid="comment-submit-btn"]') as HTMLButtonElement).click()
+      ;(container!.querySelector('[data-testid="delivery-reassign-btn-del-b4-fail"]') as HTMLButtonElement).click()
+      ;(container!.querySelector('[data-testid="comment-reply-submit-cmt-p1-14"]') as HTMLButtonElement).click()
+    })
+    await flush(4)
+
+    // Failed Core calls MUST NEVER wipe user-typed inputs!
+    expect(msgEl.value).toBe("保留这条失败的评论内容")
+    expect(reassignEl.value).toBe("sess-next")
+    expect(replyEl.value).toBe("保留这条失败的线程回复")
+
+    await act(async () => {
+      root.unmount()
+    })
+
+    // 4) B4: Top-level "审核队列" in App.tsx renders role="alert" diagnostic error instead of empty state when review.list returns 500
+    const appFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith("/v1/health")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            operationId: "system.health",
+            data: {
+              schemaVersion: 1,
+              status: "ok",
+              service: {
+                name: "medical-spatial-core",
+                version: "0.1.0",
+                runtime: "node",
+                nodeVersion: "v24.18.0",
+                workspaces: ["ws-ms45"],
+              },
+              sqlite: {
+                driver: "node:sqlite",
+                status: "ok",
+                sqliteVersion: "3.53.1",
+                journalMode: "wal",
+                foreignKeysEnabled: true,
+              },
+              worker: {
+                status: "ok",
+                protocolVersion: 1,
+                expectedProtocolVersion: 1,
+                engineVersion: "0.1.0",
+                pythonVersion: "3.12.13",
+                libraries: { numpy: "2.5.5" },
+              },
+              checkedAt: MOCK_TIME,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      }
+      if (url.includes("/v1/operations/workspace.inspect")) {
+        return jsonRes({
+          ok: true,
+          operationId: "workspace.inspect",
+          data: {
+            schemaVersion: 1,
+            protocolVersion: 1,
+            workspaceId: "ws-ms45",
+            workspace: {
+              schemaVersion: 1,
+              workspaceId: "ws-ms45",
+              createdAt: MOCK_TIME,
+              sqlite: {
+                driver: "node:sqlite",
+                sqliteVersion: "3.53.1",
+                schemaUserVersion: 10,
+                foreignKeysEnabled: true,
+                journalMode: "wal",
+                synchronousMode: "NORMAL",
+                busyTimeoutMs: 5000,
+              },
+              appliedMigrations: [
+                { version: 10, name: "v10", appliedAt: MOCK_TIME },
+              ],
+              layout: {
+                databaseFile: "core.sqlite",
+                assetsDir: "assets/sha256",
+                stagingDir: "staging",
+                cacheDir: "cache/derived",
+                exportsDir: "exports",
+              },
+            },
+            projects: [
+              {
+                schemaVersion: 1,
+                workspaceId: "ws-ms45",
+                projectId: "proj-a",
+                name: "项目 A",
+                artifactCount: 0,
+                entrySceneRef: null,
+                createdAt: MOCK_TIME,
+                updatedAt: MOCK_TIME,
+              },
+            ],
+            totalProjectCount: 1,
+            nextProjectCursor: null,
+            activeJobs: [],
+            availableOperationIds: ["project.inspect", "review.list"],
+            latestEventSequence: 1,
+          },
+        })
+      }
+      if (url.includes("/v1/operations/project.inspect")) {
+        return jsonRes({
+          ok: true,
+          operationId: "project.inspect",
+          data: {
+            schemaVersion: 1,
+            workspaceId: "ws-ms45",
+            projectId: "proj-a",
+            project: {
+              schemaVersion: 1,
+              workspaceId: "ws-ms45",
+              projectId: "proj-a",
+              name: "项目 A",
+              createdAt: MOCK_TIME,
+              updatedAt: MOCK_TIME,
+            },
+            entrySceneRef: null,
+            artifacts: [],
+            totalArtifactCount: 0,
+            nextCursor: null,
+            availableOperationIds: [],
+          },
+        })
+      }
+      if (url.includes("/v1/operations/draft.list")) {
+        return jsonRes({
+          ok: true,
+          operationId: "draft.list",
+          data: {
+            schemaVersion: 1,
+            workspaceId: "ws-ms45",
+            projectId: "proj-a",
+            totalCount: 0,
+            items: [],
+          },
+        })
+      }
+      if (url.includes("/v1/operations/review.list")) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "review queue backend unavailable",
+              retryable: true,
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        )
+      }
+      return baseMock.fetchImpl(input, init)
+    }
+
+    const appContainer = document.createElement("div")
+    document.body.append(appContainer)
+    const appRoot = createRoot(appContainer)
+    try {
+      await act(async () => {
+        appRoot.render(
+          <App
+            apiBaseUrl="http://127.0.0.1:45156"
+            initialWorkspaceId="ws-ms45"
+            initialToken="tok-clinician"
+            fetchImpl={appFetch}
+          />,
+        )
+      })
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25))
+      })
+      await flush(12)
+      const reviewsNavBtn = appContainer.querySelector(
+        '[data-testid="nav-reviews"]',
+      ) as HTMLButtonElement
+      expect(reviewsNavBtn).not.toBeNull()
+      await act(async () => {
+        reviewsNavBtn.click()
+      })
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25))
+      })
+      await flush(12)
+
+      const errAlert = appContainer.querySelector('[data-testid="top-review-queue-error"]')
+      expect(errAlert).not.toBeNull()
+      expect(errAlert?.getAttribute("role")).toBe("alert")
+      expect(errAlert?.textContent).toContain("INTERNAL_ERROR")
+      expect(appContainer.textContent).not.toContain("当前项目暂无审核候选")
+    } finally {
+      await act(async () => {
+        appRoot.unmount()
+      })
+      appContainer.remove()
+    }
+  })
+
+  it("B5 regression: synchronous in-flight guards prevent duplicate HTTP calls on double-click and disable comment action buttons while busy", async () => {
+    const rev = makeReview({
+      projectId: "proj-a",
+      reviewId: "rev-b5-lock",
+      candRev: 2,
+      baseApproved: { id: "seg-liver-30", revision: 1 },
+      changedSlices: [14],
+    })
+    const del: CommentDeliveryRecord = {
+      schemaVersion: 1,
+      deliveryId: "del-b5-lock",
+      commentId: "cmt-b5-1",
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      intent: "edit",
+      grantId: "gr-b5",
+      targetSessionId: "sess-a",
+      previousSessionIds: [],
+      deliveryStatus: "pending",
+      claimedByActorId: null,
+      claimedBySessionId: null,
+      claimOperationId: null,
+      claimedAt: null,
+      replyId: null,
+      repliedAt: null,
+      linkedCandidate: null,
+      linkedReviewId: null,
+      noChangeConclusion: null,
+      reassignedCount: 0,
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReason: null,
+      dispatchedBy: "clinician-1",
+      createdAt: MOCK_TIME,
+      updatedAt: MOCK_TIME,
+    }
+    const baseMock = createCommentReviewMock({
+      projects: {
+        "proj-a": {
+          comments: [],
+          grants: [],
+          deliveries: [del],
+          replies: [],
+          reviews: [rev],
+          runs: [],
+          approvedHead: { id: "seg-liver-30", revision: 1 },
+        },
+      },
+    })
+
+    let activeGateOp: string | null = null
+    let releaseActiveGate: (() => void) | null = null
+    const deferredFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      const opMatch = /\/v1\/operations\/([^/?]+)/.exec(url)
+      const op = opMatch ? opMatch[1] : ""
+      if (activeGateOp !== null && op === activeGateOp) {
+        activeGateOp = null
+        await new Promise<void>((resolve) => {
+          releaseActiveGate = resolve
+        })
+      }
+      return baseMock.fetchImpl(input, init)
+    }
+
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:45157",
+      workspaceId: "ws-ms45",
+      token: "tok-clinician",
+      fetch: deferredFetch,
+    })
+    const ctrl = new StudioCommentReviewController({
+      client,
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      volumeRef: { id: "vol-liver-30", revision: 1 },
+      grid: makeGrid(30),
+    })
+
+    const anchor = {
+      kind: "point" as const,
+      plane: "axial" as const,
+      sliceIndex: 14,
+      pointPixel: [16, 16] as const,
+      pointLPS: [0, 0, -2] as const,
+      voxelIjk: [16, 16, 14] as const,
+      observation: {
+        observationId: "obs-b5",
+        plane: "axial" as const,
+        sliceIndex: 14,
+        widthPx: 32,
+        heightPx: 32,
+        pixelConvention: "zero-based pixel center" as const,
+        originLPS: [-16, -16, -2] as const,
+        stepULPS: [1, 0, 0] as const,
+        stepVLPS: [0, 1, 0] as const,
+        frameId: "frame-ms45-ct",
+        sourceViewportRevision: 1,
+        windowWidth: 400,
+        windowLevel: 40,
+      },
+      derivedRoiBoundsLPS: { minLPS: [-2, -2, -3] as const, maxLPS: [2, 2, -1] as const },
+    }
+
+    // 1) Double-fire submitSpatialComment synchronously -> strictly 1 comment.create call!
+    const createCountBefore = baseMock.calls.filter((c) => c.op === "comment.create").length
+    activeGateOp = "comment.create"
+    const p1 = ctrl.submitSpatialComment({
+      action: "note",
+      anchor,
+      message: "防双击测试",
+      targetSegmentation: null,
+      segmentId: null,
+    })
+    const p2 = ctrl.submitSpatialComment({
+      action: "note",
+      anchor,
+      message: "防双击测试",
+      targetSegmentation: null,
+      segmentId: null,
+    })
+    expect(await p2).toBeNull()
+    releaseActiveGate?.()
+    await p1
+    expect(baseMock.calls.filter((c) => c.op === "comment.create").length - createCountBefore).toBe(1)
+
+    // 2) Double-fire reassignDelivery synchronously -> strictly 1 comment.reassignDelivery call!
+    const rBefore = baseMock.calls.filter((c) => c.op === "comment.reassignDelivery").length
+    activeGateOp = "comment.reassignDelivery"
+    const r1 = ctrl.reassignDelivery({
+      deliveryId: "del-b5-lock",
+      targetSessionId: "sess-b",
+      expectedTargetSessionId: "sess-a",
+    })
+    const r2 = ctrl.reassignDelivery({
+      deliveryId: "del-b5-lock",
+      targetSessionId: "sess-b",
+      expectedTargetSessionId: "sess-a",
+    })
+    expect(await r2).toBeNull()
+    releaseActiveGate?.()
+    await r1
+    expect(baseMock.calls.filter((c) => c.op === "comment.reassignDelivery").length - rBefore).toBe(1)
+
+    // 3) Double-fire recompareStaleReview synchronously -> strictly 1 review.inspect call!
+    const inspBefore = baseMock.calls.filter((c) => c.op === "review.inspect").length
+    activeGateOp = "review.inspect"
+    const rc1 = ctrl.recompareStaleReview("rev-b5-lock")
+    const rc2 = ctrl.recompareStaleReview("rev-b5-lock")
+    expect(await rc2).toBeNull()
+    releaseActiveGate?.()
+    await rc1
+    expect(baseMock.calls.filter((c) => c.op === "review.inspect").length - inspBefore).toBe(1)
+
+    // 4) Double-fire approveReview synchronously -> strictly 1 review.approve call!
+    const appBefore = baseMock.calls.filter((c) => c.op === "review.approve").length
+    activeGateOp = "review.approve"
+    const ap1 = ctrl.approveReview("rev-b5-lock", undefined, {
+      fallbackTarget: {
+        candidateRef: rev.candidate,
+        baseApprovedRef: rev.baseApproved,
+        contentHash: rev.contentHash,
+        validationId: rev.validationId,
+        isBaselineStale: false,
+      },
+    })
+    const ap2 = ctrl.approveReview("rev-b5-lock", undefined, {
+      fallbackTarget: {
+        candidateRef: rev.candidate,
+        baseApprovedRef: rev.baseApproved,
+        contentHash: rev.contentHash,
+        validationId: rev.validationId,
+        isBaselineStale: false,
+      },
+    })
+    expect(await ap2).toBe(false)
+    releaseActiveGate?.()
+    await ap1
+    expect(baseMock.calls.filter((c) => c.op === "review.approve").length - appBefore).toBe(1)
+    ctrl.dispose()
+
+    // 5) SpatialCommentPanel disables relocate, resolve, and reply view-diff buttons while busyActionKey !== null
+    const busyComment: SpatialCommentRecord = {
+      schemaVersion: 1,
+      commentId: "cmt-busy-ui",
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      volume: { id: "vol-liver-30", revision: 1 },
+      target: { id: "seg-liver-30", revision: 1 },
+      segmentId: "seg-2-tumor",
+      segmentIds: ["seg-2-tumor"],
+      frameId: "frame-ms45-ct",
+      anchor: {
+        kind: "point",
+        pointLPS: [0, 0, -2],
+        voxelIjk: [16, 16, 14],
+        continuousVoxelIjk: [16, 16, 14],
+        matchedVoxelCount: 1,
+        voxelSetSha256: MOCK_SHA,
+      },
+      observation: null,
+      authorId: "clinician-1",
+      intent: "edit",
+      message: "忙碌态按钮禁用检查",
+      status: "open",
+      resolutionNote: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      createdAt: MOCK_TIME,
+      updatedAt: MOCK_TIME,
+    }
+    const busyReply: CommentReplyRecord = {
+      schemaVersion: 1,
+      replyId: "rep-busy-ui",
+      commentId: "cmt-busy-ui",
+      grantId: null,
+      deliveryId: null,
+      sessionId: null,
+      workspaceId: "ws-ms45",
+      projectId: "proj-a",
+      authorId: "agent-1",
+      message: "含候选",
+      noChangeNeeded: false,
+      candidate: { id: "seg-liver-30", revision: 2 },
+      reviewId: "rev-b5-lock",
+      observationIds: [],
+      evidenceRefs: [],
+      createdAt: MOCK_TIME,
+    }
+
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <SpatialCommentPanel
+          state={{
+            workspaceId: "ws-ms45",
+            projectId: "proj-a",
+            volumeId: "vol-liver-30",
+            loading: false,
+            submitting: false,
+            busyActionKey: "relocate:cmt-busy-ui",
+            error: null,
+            feedbackMessage: null,
+            comments: [
+              {
+                comment: busyComment,
+                deliveries: [],
+                grants: [],
+                replies: [busyReply],
+                linkedRuns: [],
+                unreadReplyCount: 0,
+                citationChain: {
+                  commentId: "cmt-busy-ui",
+                  deliveryId: null,
+                  grantId: null,
+                  runId: "run-1",
+                  candidateRef: { id: "seg-liver-30", revision: 2 },
+                  reviewId: "rev-b5-lock",
+                },
+                sideEffects: {
+                  dispatchCount: 1,
+                  activeDeliveryCount: 0,
+                  maskWriteCount: 1,
+                },
+              },
+            ],
+            reviews: [],
+            pendingReviewCount: 0,
+            unreadReplyCount: 0,
+            activeCommentId: null,
+            activeReviewDiff: null,
+            relocatedAnchor: null,
+            lastSyncedAt: MOCK_TIME,
+          }}
+          activeTool="crosshair"
+          stagedAnchor={null}
+          activeRoiVertexCount={0}
+          availableSegments={[{ segmentId: "seg-2-tumor", label: "Tumor" }]}
+          selectedSegmentId="seg-2-tumor"
+          activeSegmentationRef={{ id: "seg-liver-30", revision: 1 }}
+          onSelectAnchorTool={() => {}}
+          onQuickStageCrosshairRoi={() => {}}
+          onFinalizeRoi={() => {}}
+          onClearAnchor={() => {}}
+          onSubmitComment={async () => true}
+          onRefresh={() => {}}
+          onSelectComment={() => {}}
+          onRelocateComment={() => {}}
+          onReturnFromRelocate={() => {}}
+          onRecoverDelivery={() => {}}
+          onReassignDelivery={async () => true}
+          onCancelDelivery={() => {}}
+          onReplyComment={async () => true}
+          onResolveComment={() => {}}
+          onOpenReviewDiff={() => {}}
+        />,
+      )
+    })
+
+    expect(
+      (container.querySelector('[data-testid="comment-relocate-btn-cmt-busy-ui"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(
+      (container.querySelector('[data-testid="comment-resolve-btn-cmt-busy-ui"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+    expect(
+      (container.querySelector('[data-testid="comment-reply-view-diff-rep-busy-ui"]') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
 
     await act(async () => {
       root.unmount()

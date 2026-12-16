@@ -111,6 +111,7 @@ import {
   isContourTool,
   isEditingTool,
   planePixelToWorldLPS,
+  validateSliceRoiPolygonPixels,
   voxelToPlanePixel,
   withSliceIndexForPlane,
 } from "@/lib/studio-mpr-geometry"
@@ -210,6 +211,8 @@ function commitBadgeClassName(lifecycle: StudioCommitLifecycle): string {
   }
 }
 
+const EMPTY_VEC2_LIST: readonly Vec2[] = []
+
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
@@ -248,6 +251,8 @@ export function StudyWorkspaceView({
     Math.floor(ny / 2),
     initialClampedZ,
   ])
+  const crosshairVoxelRef = React.useRef<[number, number, number]>(crosshairVoxel)
+  crosshairVoxelRef.current = crosshairVoxel
   const [zoom, setZoom] = React.useState<number>(1)
   const [pan, setPan] = React.useState<[number, number]>([0, 0])
   const [windowWidth, setWindowWidth] = React.useState<number>(STUDIO_WINDOW_PRESETS[0].width)
@@ -928,6 +933,12 @@ export function StudyWorkspaceView({
             }
           }
         },
+        onReviewResolved: (reviewId, status) => {
+          presenceStoreRef.current?.resolveMedicalReviewLocally(reviewId, status)
+        },
+        onReviewMarkedStale: (reviewId, reason) => {
+          presenceStoreRef.current?.markReviewStale(reviewId, reason)
+        },
         onApprovedHeadAdvanced: () => {
           void draftController.syncFromServer()
           void onRefreshStudy()
@@ -950,10 +961,10 @@ export function StudyWorkspaceView({
   )
 
   React.useEffect(() => {
-    setStagedCommentAnchor(null)
-    setActiveCommentRoiPoints([])
-    setActiveCommentRoiPlane(null)
-    setActiveCommentRoiSlice(null)
+    setStagedCommentAnchor((prev) => (prev === null ? prev : null))
+    setActiveCommentRoiPoints((prev) => (prev.length === 0 ? prev : []))
+    setActiveCommentRoiPlane((prev) => (prev === null ? prev : null))
+    setActiveCommentRoiSlice((prev) => (prev === null ? prev : null))
     void commentReviewController.refresh({ silent: true })
     return () => {
       commentReviewController.dispose()
@@ -961,6 +972,9 @@ export function StudyWorkspaceView({
   }, [commentReviewController])
 
   React.useEffect(() => {
+    if (commentReviewState.lastSyncedAt === null && commentReviewState.pendingReviewCount === 0) {
+      return
+    }
     onPendingReviewCountChange?.(
       commentReviewState.projectId,
       commentReviewState.pendingReviewCount,
@@ -969,9 +983,13 @@ export function StudyWorkspaceView({
     onPendingReviewCountChange,
     commentReviewState.projectId,
     commentReviewState.pendingReviewCount,
+    commentReviewState.lastSyncedAt,
   ])
 
   React.useEffect(() => {
+    if (commentReviewState.lastSyncedAt === null && commentReviewState.unreadReplyCount === 0) {
+      return
+    }
     onUnreadReplyCountChange?.(
       commentReviewState.projectId,
       commentReviewState.unreadReplyCount,
@@ -980,6 +998,7 @@ export function StudyWorkspaceView({
     onUnreadReplyCountChange,
     commentReviewState.projectId,
     commentReviewState.unreadReplyCount,
+    commentReviewState.lastSyncedAt,
   ])
 
   // Expose live Comment/Review controller bridge for Playwright E2E & downstream MS-46/MS-67
@@ -1104,30 +1123,19 @@ export function StudyWorkspaceView({
       const targetStore = presenceStore
       if (targetStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
       if (!beginApprovalFlight(item.id)) return
-      const projectClient = client.projects.open(study.projectId, { workspaceId })
-      void projectClient.reviews
-        .approve({
-          reviewId: item.reviewId,
-          expectedCandidate: item.candidateRef,
-          expectedBaseApproved: item.baseApprovedRef,
-          expectedContentHash: item.contentHash,
-          validationId: item.validationId,
-          idempotencyKey: `studio-review-approve-${item.reviewId}-${Date.now()}`,
-        })
-        .then(() => {
-          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
-          targetStore.resolveMedicalReviewLocally(item.reviewId, "approved")
-        })
-        .catch((err: unknown) => {
-          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
-          const isStaleConflict =
-            err instanceof MedicalSpatialApiError &&
-            (err.httpStatus === 409 || err.code === "REVISION_CONFLICT")
-          if (isStaleConflict) {
-            targetStore.markReviewStale(item.reviewId, err.message)
-          } else {
+      void commentReviewController
+        .approveReview(item.reviewId, undefined, {
+          fallbackTarget: {
+            candidateRef: item.candidateRef,
+            baseApprovedRef: item.baseApprovedRef,
+            contentHash: item.contentHash,
+            validationId: item.validationId,
+            isBaselineStale: item.isBaselineStale,
+          },
+          onError: (err) => {
+            if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
             targetStore.reportError(formatApprovalActionError("批准医学修订失败", err))
-          }
+          },
         })
         .finally(() => {
           endApprovalFlight(item.id)
@@ -1135,9 +1143,7 @@ export function StudyWorkspaceView({
     },
     [
       presenceStore,
-      client,
-      study.projectId,
-      workspaceId,
+      commentReviewController,
       beginApprovalFlight,
       endApprovalFlight,
       formatApprovalActionError,
@@ -1149,22 +1155,19 @@ export function StudyWorkspaceView({
       const targetStore = presenceStore
       if (targetStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
       if (!beginApprovalFlight(item.id)) return
-      const projectClient = client.projects.open(study.projectId, { workspaceId })
-      void projectClient.reviews
-        .reject({
-          reviewId: item.reviewId,
-          reason: "审核者在工作台拒绝候选修订",
-          expectedCandidate: item.candidateRef,
-          expectedContentHash: item.contentHash,
-          idempotencyKey: `studio-review-reject-${item.reviewId}-${Date.now()}`,
-        })
-        .then(() => {
-          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
-          targetStore.resolveMedicalReviewLocally(item.reviewId, "rejected")
-        })
-        .catch((err: unknown) => {
-          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
-          targetStore.reportError(formatApprovalActionError("拒绝医学修订失败", err))
+      void commentReviewController
+        .rejectReview(item.reviewId, "审核者在工作台拒绝候选修订", {
+          fallbackTarget: {
+            candidateRef: item.candidateRef,
+            baseApprovedRef: item.baseApprovedRef,
+            contentHash: item.contentHash,
+            validationId: item.validationId,
+            isBaselineStale: item.isBaselineStale,
+          },
+          onError: (err) => {
+            if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+            targetStore.reportError(formatApprovalActionError("拒绝医学修订失败", err))
+          },
         })
         .finally(() => {
           endApprovalFlight(item.id)
@@ -1172,9 +1175,7 @@ export function StudyWorkspaceView({
     },
     [
       presenceStore,
-      client,
-      study.projectId,
-      workspaceId,
+      commentReviewController,
       beginApprovalFlight,
       endApprovalFlight,
       formatApprovalActionError,
@@ -1186,21 +1187,18 @@ export function StudyWorkspaceView({
       const targetStore = presenceStore
       if (targetStore.getState().mutatingActionsDisabled) return
       if (!beginApprovalFlight(item.id)) return
-      const projectClient = client.projects.open(study.projectId, { workspaceId })
-      void projectClient.reviews
-        .inspect(item.reviewId)
-        .then((inspected) => {
-          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
-          targetStore.upsertMedicalReview(inspected.review, {
-            isBaselineStale: inspected.isBaselineStale,
-          })
-          setLiveAnnouncement(
-            `已重新比较审核请求 ${item.reviewId}（当前基线${inspected.isBaselineStale ? "仍已变更" : "已对齐"}）。`,
-          )
+      void commentReviewController
+        .recompareStaleReview(item.reviewId, {
+          onError: (err) => {
+            if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+            targetStore.reportError(formatApprovalActionError("重新比较审核失败", err))
+          },
         })
-        .catch((err: unknown) => {
-          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
-          targetStore.reportError(formatApprovalActionError("重新比较审核失败", err))
+        .then((updated) => {
+          if (!updated || !mountedRef.current || presenceStoreRef.current !== targetStore) return
+          setLiveAnnouncement(
+            `已重新比较审核请求 ${item.reviewId}（当前基线${updated.isBaselineStale ? "仍已变更" : "已对齐"}）。`,
+          )
         })
         .finally(() => {
           endApprovalFlight(item.id)
@@ -1208,9 +1206,7 @@ export function StudyWorkspaceView({
     },
     [
       presenceStore,
-      client,
-      study.projectId,
-      workspaceId,
+      commentReviewController,
       beginApprovalFlight,
       endApprovalFlight,
       formatApprovalActionError,
@@ -1456,28 +1452,26 @@ export function StudyWorkspaceView({
 
   const stepPlaneSlice = React.useCallback(
     (plane: MprPlane, delta: number) => {
-      setCrosshairVoxel((prev) => {
-        const cur = getSliceIndexForPlane(prev, plane)
-        const next = withSliceIndexForPlane(study.regularGrid, prev, plane, cur + delta)
-        collabController.handleManualUserInteraction("manual_scroll", {
-          plane,
-          sliceIndex: getSliceIndexForPlane(next, plane),
-          worldCrosshairLPS: planePixelToWorldLPS(
-            study.regularGrid,
-            "axial",
-            next[2],
-            next[0],
-            next[1],
-          ),
-        })
-        if (next[2] !== prev[2]) {
-          queueMicrotask(() => {
-            onSliceChange(study.projectId, study.volumeRef.id, next[2])
-          })
-        }
-        return next
-      })
+      const prev = crosshairVoxelRef.current
+      const cur = getSliceIndexForPlane(prev, plane)
+      const next = withSliceIndexForPlane(study.regularGrid, prev, plane, cur + delta)
+      crosshairVoxelRef.current = next
+      setCrosshairVoxel(next)
       setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_scroll", {
+        plane,
+        sliceIndex: getSliceIndexForPlane(next, plane),
+        worldCrosshairLPS: planePixelToWorldLPS(
+          study.regularGrid,
+          "axial",
+          next[2],
+          next[0],
+          next[1],
+        ),
+      })
+      if (next[2] !== prev[2]) {
+        onSliceChange(study.projectId, study.volumeRef.id, next[2])
+      }
     },
     [study.regularGrid, study.projectId, study.volumeRef.id, onSliceChange, collabController],
   )
@@ -1958,7 +1952,12 @@ export function StudyWorkspaceView({
 
   const finalizeCommentRoi = React.useCallback(
     (plane: MprPlane, sliceIdx: number) => {
-      if (activeCommentRoiPoints.length < 3) return
+      const roiValidation = validateSliceRoiPolygonPixels(activeCommentRoiPoints)
+      if (!roiValidation.ok) {
+        commentReviewController.reportClientError(roiValidation.message)
+        setLiveAnnouncement(roiValidation.message)
+        return
+      }
       const desc = describePlaneGeometry(study.regularGrid, plane)
       const obs = computePlaneObservationMapping(
         study.regularGrid,
@@ -1971,7 +1970,12 @@ export function StudyWorkspaceView({
         planePixelToWorldLPS(study.regularGrid, plane, sliceIdx, pt[0], pt[1]),
       )
       const derivedRoiBoundsLPS = computePhysicalBoundsFromPolygonLPS(polygonLPS)
-      if (!derivedRoiBoundsLPS) return
+      if (!derivedRoiBoundsLPS) {
+        commentReviewController.reportClientError(
+          "ROI 选区物理边界计算失败，请重新框选非退化区域。",
+        )
+        return
+      }
       setStagedCommentAnchor({
         kind: "sliceROI",
         plane,
@@ -2007,6 +2011,7 @@ export function StudyWorkspaceView({
     },
     [
       activeCommentRoiPoints,
+      commentReviewController,
       study.regularGrid,
       viewportRevision,
       displayedSegRef,
@@ -2200,6 +2205,194 @@ export function StudyWorkspaceView({
     ],
   )
 
+  const availableCommentSegments = React.useMemo(
+    () =>
+      activeSeg?.segments.map((s) => ({
+        segmentId: s.segmentId,
+        label: s.label,
+      })) ?? [],
+    [activeSeg],
+  )
+
+  const handleSelectAnchorTool = React.useCallback(
+    (tool: "comment-point" | "comment-roi") => {
+      setActiveCommentRoiPoints((prev) => (prev.length === 0 ? prev : []))
+      selectTool(tool)
+    },
+    [selectTool],
+  )
+
+  const handleFinalizeActiveCommentRoi = React.useCallback(() => {
+    const targetPlane = activeCommentRoiPlane ?? activePlane
+    const targetSlice =
+      activeCommentRoiSlice ??
+      getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+    finalizeCommentRoi(targetPlane, targetSlice)
+  }, [activeCommentRoiPlane, activePlane, activeCommentRoiSlice, finalizeCommentRoi])
+
+  const handleClearCommentAnchor = React.useCallback(() => {
+    setStagedCommentAnchor(null)
+    setActiveCommentRoiPoints((prev) => (prev.length === 0 ? prev : []))
+  }, [])
+
+  const handleSubmitSpatialComment = React.useCallback(
+    async ({
+      action,
+      message,
+      segmentId,
+      targetSessionId,
+    }: {
+      readonly action: import("@medical-spatial/contracts").CommentIntent
+      readonly message: string
+      readonly segmentId: string | null
+      readonly targetSessionId: string | null
+    }): Promise<boolean> => {
+      if (!stagedCommentAnchor) return false
+      const result = await commentReviewController.submitSpatialComment({
+        action,
+        anchor: stagedCommentAnchor,
+        message,
+        targetSegmentation: effectiveSegRef,
+        segmentId,
+        targetSessionId,
+      })
+      if (result) {
+        setStagedCommentAnchor(null)
+        setLiveAnnouncement(
+          action === "note"
+            ? `已保存空间留言 ${result.comment.commentId}（零运行）。`
+            : action === "ask"
+              ? `已发送只读询问 ${result.comment.commentId}。`
+              : `已发送限定 ROI 修改请求 ${result.comment.commentId}。`,
+        )
+        return true
+      }
+      return false
+    },
+    [stagedCommentAnchor, commentReviewController, effectiveSegRef],
+  )
+
+  const handleRefreshCommentsAndReviews = React.useCallback(() => {
+    void commentReviewController.refresh()
+  }, [commentReviewController])
+
+  const handleSelectCommentId = React.useCallback(
+    (cid: string | null) => {
+      commentReviewController.setActiveCommentId(cid)
+    },
+    [commentReviewController],
+  )
+
+  const handleRelocateCommentClick = React.useCallback(
+    (cid: string) => {
+      void handleRelocateComment(cid)
+    },
+    [handleRelocateComment],
+  )
+
+  const handleReturnFromRelocate = React.useCallback(() => {
+    const saved = commentReviewController.clearRelocatedAnchor()
+    restoreSavedViewportSnapshot(saved)
+  }, [commentReviewController, restoreSavedViewportSnapshot])
+
+  const handleRecoverDelivery = React.useCallback(
+    (
+      cid: string,
+      del: import("@medical-spatial/contracts").CommentDeliveryRecord,
+      grant: import("@medical-spatial/contracts").CommentGrantRecord | null,
+      origSess: string | null,
+    ) => {
+      void commentReviewController.recoverOrRetryDelivery({
+        commentId: cid,
+        delivery: del,
+        grant,
+        originalSessionId: origSess,
+      })
+    },
+    [commentReviewController],
+  )
+
+  const handleReassignDelivery = React.useCallback(
+    async (
+      delId: string,
+      nextSess: string | null,
+      expectedSess: string | null,
+    ): Promise<boolean> => {
+      const res = await commentReviewController.reassignDelivery({
+        deliveryId: delId,
+        targetSessionId: nextSess,
+        expectedTargetSessionId: expectedSess,
+        reason: "研究人员在 Studio 改派投递会话",
+      })
+      return res !== null
+    },
+    [commentReviewController],
+  )
+
+  const handleCancelDelivery = React.useCallback(
+    (delId: string) => {
+      void commentReviewController.cancelDelivery({ deliveryId: delId })
+    },
+    [commentReviewController],
+  )
+
+  const handleReplyComment = React.useCallback(
+    async (
+      cid: string,
+      msg: string,
+      noChange?: boolean,
+    ): Promise<boolean> => {
+      const reply = await commentReviewController.replyToComment({
+        commentId: cid,
+        message: msg,
+        noChangeNeeded: noChange,
+      })
+      return reply !== null
+    },
+    [commentReviewController],
+  )
+
+  const handleResolveComment = React.useCallback(
+    (cid: string, status: "open" | "resolved") => {
+      void commentReviewController.resolveComment({
+        commentId: cid,
+        status,
+      })
+    },
+    [commentReviewController],
+  )
+
+  const handleOpenReviewDiffClick = React.useCallback(
+    (reviewId: string) => {
+      void handleOpenReviewDiff(reviewId)
+    },
+    [handleOpenReviewDiff],
+  )
+
+  const handleApproveQueueReview = React.useCallback(
+    (reviewId: string) => {
+      void commentReviewController.approveReview(reviewId)
+    },
+    [commentReviewController],
+  )
+
+  const handleRejectQueueReview = React.useCallback(
+    (reviewId: string) => {
+      void commentReviewController.rejectReview(
+        reviewId,
+        "研究人员在审核队列拒绝候选修订",
+      )
+    },
+    [commentReviewController],
+  )
+
+  const handleRecompareQueueReview = React.useCallback(
+    (reviewId: string) => {
+      void commentReviewController.recompareStaleReview(reviewId)
+    },
+    [commentReviewController],
+  )
+
   const reviewDiffOverlaySpec = React.useMemo<ReviewDiffOverlaySpec | null>(() => {
     const activeDiff = commentReviewState.activeReviewDiff
     if (!activeDiff) return null
@@ -2234,10 +2427,10 @@ export function StudyWorkspaceView({
       canEdit={canEdit}
       unconfirmedPreviews={draftState.unconfirmedPreviews}
       pendingContour={draftState.pendingContour}
-      activeContourPoints={activePlane === plane ? activeContourPoints : []}
+      activeContourPoints={activePlane === plane ? activeContourPoints : EMPTY_VEC2_LIST}
       stagedCommentAnchor={stagedCommentAnchor}
       activeCommentRoiPoints={
-        activeCommentRoiPlane === plane ? activeCommentRoiPoints : []
+        activeCommentRoiPlane === plane ? activeCommentRoiPoints : EMPTY_VEC2_LIST
       }
       relocatedCommentAnchor={commentReviewState.relocatedAnchor}
       reviewDiffOverlay={reviewDiffOverlaySpec}
@@ -3203,120 +3396,34 @@ export function StudyWorkspaceView({
           activeTool={activeTool}
           stagedAnchor={stagedCommentAnchor}
           activeRoiVertexCount={activeCommentRoiPoints.length}
-          availableSegments={
-            activeSeg?.segments.map((s) => ({
-              segmentId: s.segmentId,
-              label: s.label,
-            })) ?? []
-          }
+          availableSegments={availableCommentSegments}
           selectedSegmentId={selectedSegmentId}
           activeSegmentationRef={effectiveSegRef}
-          onSelectAnchorTool={(tool) => {
-            setActiveCommentRoiPoints([])
-            selectTool(tool)
-          }}
+          onSelectAnchorTool={handleSelectAnchorTool}
           onQuickStageCrosshairRoi={handleQuickStageCrosshairRoi}
-          onFinalizeRoi={() => {
-            const targetPlane = activeCommentRoiPlane ?? activePlane
-            const targetSlice =
-              activeCommentRoiSlice ??
-              getSliceIndexForPlane(crosshairVoxel, targetPlane)
-            finalizeCommentRoi(targetPlane, targetSlice)
-          }}
-          onClearAnchor={() => {
-            setStagedCommentAnchor(null)
-            setActiveCommentRoiPoints([])
-          }}
-          onSubmitComment={async ({ action, message, segmentId, targetSessionId }) => {
-            if (!stagedCommentAnchor) return
-            const result = await commentReviewController.submitSpatialComment({
-              action,
-              anchor: stagedCommentAnchor,
-              message,
-              targetSegmentation: effectiveSegRef,
-              segmentId,
-              targetSessionId,
-            })
-            if (result) {
-              setStagedCommentAnchor(null)
-              setLiveAnnouncement(
-                action === "note"
-                  ? `已保存空间留言 ${result.comment.commentId}（零运行）。`
-                  : action === "ask"
-                    ? `已发送只读询问 ${result.comment.commentId}。`
-                    : `已发送限定 ROI 修改请求 ${result.comment.commentId}。`,
-              )
-            }
-          }}
-          onRefresh={() => {
-            void commentReviewController.refresh()
-          }}
-          onSelectComment={(cid) => commentReviewController.setActiveCommentId(cid)}
-          onRelocateComment={(cid) => {
-            void handleRelocateComment(cid)
-          }}
-          onReturnFromRelocate={() => {
-            const saved = commentReviewController.clearRelocatedAnchor()
-            restoreSavedViewportSnapshot(saved)
-          }}
-          onRecoverDelivery={(cid, del, grant, origSess) => {
-            void commentReviewController.recoverOrRetryDelivery({
-              commentId: cid,
-              delivery: del,
-              grant,
-              originalSessionId: origSess,
-            })
-          }}
-          onReassignDelivery={(delId, nextSess, expectedSess) => {
-            void commentReviewController.reassignDelivery({
-              deliveryId: delId,
-              targetSessionId: nextSess,
-              expectedTargetSessionId: expectedSess,
-              reason: "研究人员在 Studio 改派投递会话",
-            })
-          }}
-          onCancelDelivery={(delId) => {
-            void commentReviewController.cancelDelivery({ deliveryId: delId })
-          }}
-          onReplyComment={async (cid, msg, noChange) => {
-            await commentReviewController.replyToComment({
-              commentId: cid,
-              message: msg,
-              noChangeNeeded: noChange,
-            })
-          }}
-          onResolveComment={(cid, status) => {
-            void commentReviewController.resolveComment({
-              commentId: cid,
-              status,
-            })
-          }}
-          onOpenReviewDiff={(reviewId) => {
-            void handleOpenReviewDiff(reviewId)
-          }}
+          onFinalizeRoi={handleFinalizeActiveCommentRoi}
+          onClearAnchor={handleClearCommentAnchor}
+          onSubmitComment={handleSubmitSpatialComment}
+          onRefresh={handleRefreshCommentsAndReviews}
+          onSelectComment={handleSelectCommentId}
+          onRelocateComment={handleRelocateCommentClick}
+          onReturnFromRelocate={handleReturnFromRelocate}
+          onRecoverDelivery={handleRecoverDelivery}
+          onReassignDelivery={handleReassignDelivery}
+          onCancelDelivery={handleCancelDelivery}
+          onReplyComment={handleReplyComment}
+          onResolveComment={handleResolveComment}
+          onOpenReviewDiff={handleOpenReviewDiffClick}
         />
 
         {/* MS-45 (UI-02.a) Project-Scoped Review Queue & First-Diff Jump */}
         <ReviewQueuePanel
           state={commentReviewState}
-          onRefresh={() => {
-            void commentReviewController.refresh()
-          }}
-          onOpenReviewDiff={(reviewId) => {
-            void handleOpenReviewDiff(reviewId)
-          }}
-          onApproveReview={(reviewId) => {
-            void commentReviewController.approveReview(reviewId)
-          }}
-          onRejectReview={(reviewId) => {
-            void commentReviewController.rejectReview(
-              reviewId,
-              "研究人员在审核队列拒绝候选修订",
-            )
-          }}
-          onRecompareReview={(reviewId) => {
-            void commentReviewController.recompareStaleReview(reviewId)
-          }}
+          onRefresh={handleRefreshCommentsAndReviews}
+          onOpenReviewDiff={handleOpenReviewDiffClick}
+          onApproveReview={handleApproveQueueReview}
+          onRejectReview={handleRejectQueueReview}
+          onRecompareReview={handleRecompareQueueReview}
         />
 
         {/* MS-43 (UX-01.a) Independent Observation, One-Shot View Share, Focus Once, Follow & Manual Takeover */}

@@ -23,6 +23,7 @@ import type { MedicalSpatialClient } from "@medical-spatial/sdk"
 import { MedicalSpatialApiError } from "@medical-spatial/sdk"
 import { isAbortError, toStudioDiagnosticError } from "./studio-core"
 import type { MprPlane } from "./studio-mpr-geometry"
+import { validateSliceRoiPolygonLPS } from "./studio-mpr-geometry"
 import type { StudioDiagnosticError } from "./studio-types"
 
 export interface StagedPointSpatialAnchor {
@@ -180,6 +181,14 @@ export interface StudioCommentReviewState {
   readonly lastSyncedAt: string | null
 }
 
+export interface ReviewDecisionFallbackTarget {
+  readonly candidateRef: ArtifactRef
+  readonly baseApprovedRef: ArtifactRef | null
+  readonly contentHash: string
+  readonly validationId: string
+  readonly isBaselineStale: boolean
+}
+
 export interface StudioCommentReviewControllerOptions {
   readonly client: MedicalSpatialClient
   readonly workspaceId: string
@@ -188,6 +197,11 @@ export interface StudioCommentReviewControllerOptions {
   readonly grid: RegularGrid
   readonly onReviewsSynced?: (items: readonly StudioReviewQueueItem[]) => void
   readonly onApprovedHeadAdvanced?: (approvedHead: ArtifactRef) => void
+  readonly onReviewResolved?: (
+    reviewId: string,
+    status: "approved" | "rejected",
+  ) => void
+  readonly onReviewMarkedStale?: (reviewId: string, reason: string) => void
 }
 
 function genKey(prefix: string): string {
@@ -476,6 +490,11 @@ export class StudioCommentReviewController {
     items: readonly StudioReviewQueueItem[],
   ) => void
   private readonly onApprovedHeadAdvanced?: (approvedHead: ArtifactRef) => void
+  private readonly onReviewResolved?: (
+    reviewId: string,
+    status: "approved" | "rejected",
+  ) => void
+  private readonly onReviewMarkedStale?: (reviewId: string, reason: string) => void
 
   private state: StudioCommentReviewState
   private readonly listeners = new Set<() => void>()
@@ -485,6 +504,9 @@ export class StudioCommentReviewController {
   private readonly seenReplyIds = new Set<string>()
   private initialSyncCompleted = false
   private readonly liveRecompareByReviewId = new Map<string, HistoryDiffOutput>()
+  private isSubmittingComment = false
+  private readonly inFlightActions = new Set<string>()
+  private readonly inFlightReviewOps = new Set<string>()
 
   constructor(options: StudioCommentReviewControllerOptions) {
     this.client = options.client
@@ -494,6 +516,8 @@ export class StudioCommentReviewController {
     this.grid = options.grid
     this.onReviewsSynced = options.onReviewsSynced
     this.onApprovedHeadAdvanced = options.onApprovedHeadAdvanced
+    this.onReviewResolved = options.onReviewResolved
+    this.onReviewMarkedStale = options.onReviewMarkedStale
 
     this.state = {
       workspaceId: options.workspaceId,
@@ -577,6 +601,19 @@ export class StudioCommentReviewController {
     this.emit({
       ...this.state,
       error: null,
+      feedbackMessage: null,
+    })
+  }
+
+  reportClientError(message: string, code = "INVALID_ARGUMENT"): void {
+    if (this.disposed) return
+    this.emit({
+      ...this.state,
+      error: {
+        code,
+        message,
+        retryable: false,
+      },
       feedbackMessage: null,
     })
   }
@@ -960,7 +997,9 @@ export class StudioCommentReviewController {
     readonly delivery: CommentDeliveryRecord | null
     readonly grant: CommentGrantRecord | null
   } | null> {
-    if (this.disposed) return null
+    if (this.disposed || this.isSubmittingComment || this.state.submitting) {
+      return null
+    }
     const trimmedMessage = params.message.trim()
     if (!trimmedMessage) {
       this.emit({
@@ -972,6 +1011,21 @@ export class StudioCommentReviewController {
         },
       })
       return null
+    }
+
+    if (params.anchor.kind === "sliceROI") {
+      const roiCheck = validateSliceRoiPolygonLPS(params.anchor.polygonLPS)
+      if (!roiCheck.ok) {
+        this.emit({
+          ...this.state,
+          error: {
+            code: "INVALID_ARGUMENT",
+            message: roiCheck.message,
+            retryable: false,
+          },
+        })
+        return null
+      }
     }
 
     if (params.action === "edit") {
@@ -988,6 +1042,7 @@ export class StudioCommentReviewController {
       }
     }
 
+    this.isSubmittingComment = true
     this.emit({
       ...this.state,
       submitting: true,
@@ -1096,6 +1151,8 @@ export class StudioCommentReviewController {
         error: toStudioDiagnosticError(err, "提交空间评论失败。"),
       })
       return null
+    } finally {
+      this.isSubmittingComment = false
     }
   }
 
@@ -1108,6 +1165,8 @@ export class StudioCommentReviewController {
     const trimmed = params.message.trim()
     if (!trimmed) return null
     const busyKey = `reply:${params.commentId}`
+    if (this.inFlightActions.has(busyKey)) return null
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const res = await this.projectClient().comments.reply({
@@ -1133,6 +1192,8 @@ export class StudioCommentReviewController {
         error: toStudioDiagnosticError(err, "提交评论回复失败。"),
       })
       return null
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1144,6 +1205,8 @@ export class StudioCommentReviewController {
   }): Promise<CommentReassignDeliveryOutput | null> {
     if (this.disposed) return null
     const busyKey = `reassign:${params.deliveryId}`
+    if (this.inFlightActions.has(busyKey)) return null
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const res = await this.projectClient().comments.reassignDelivery({
@@ -1181,6 +1244,8 @@ export class StudioCommentReviewController {
         error: toStudioDiagnosticError(err, "改派投递会话失败。"),
       })
       return null
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1192,6 +1257,8 @@ export class StudioCommentReviewController {
   }): Promise<void> {
     if (this.disposed) return
     const busyKey = `recover:${params.delivery.deliveryId}`
+    if (this.inFlightActions.has(busyKey)) return
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const pc = this.projectClient()
@@ -1268,12 +1335,14 @@ export class StudioCommentReviewController {
         feedbackMessage: `投递 ${params.delivery.deliveryId} 状态为 ${params.delivery.deliveryStatus}，保留原进度。`,
       })
     } catch (err) {
-      if (this.disposed) return null as unknown as void
+      if (this.disposed) return
       this.emit({
         ...this.state,
         busyActionKey: null,
         error: toStudioDiagnosticError(err, "恢复或重试投递失败。"),
       })
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1283,6 +1352,8 @@ export class StudioCommentReviewController {
   }): Promise<void> {
     if (this.disposed) return
     const busyKey = `cancel:${params.deliveryId}`
+    if (this.inFlightActions.has(busyKey)) return
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const res = await this.projectClient().comments.cancelDelivery({
@@ -1304,6 +1375,8 @@ export class StudioCommentReviewController {
         busyActionKey: null,
         error: toStudioDiagnosticError(err, "取消投递失败。"),
       })
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1314,6 +1387,8 @@ export class StudioCommentReviewController {
   }): Promise<void> {
     if (this.disposed) return
     const busyKey = `resolve:${params.commentId}`
+    if (this.inFlightActions.has(busyKey)) return
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       await this.projectClient().comments.resolve({
@@ -1339,6 +1414,8 @@ export class StudioCommentReviewController {
         busyActionKey: null,
         error: toStudioDiagnosticError(err, "更新评论状态失败。"),
       })
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1353,6 +1430,8 @@ export class StudioCommentReviewController {
   }): Promise<ActiveRelocatedAnchorState | null> {
     if (this.disposed) return null
     const busyKey = `relocate:${params.commentId}`
+    if (this.inFlightActions.has(busyKey)) return null
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const res = await this.projectClient().comments.relocate({
@@ -1398,6 +1477,8 @@ export class StudioCommentReviewController {
         error: toStudioDiagnosticError(err, "定位空间锚点失败。"),
       })
       return null
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1426,6 +1507,8 @@ export class StudioCommentReviewController {
   } | null> {
     if (this.disposed) return null
     const busyKey = `inspect-review:${params.reviewId}`
+    if (this.inFlightActions.has(busyKey)) return null
+    this.inFlightActions.add(busyKey)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const inspected = await this.projectClient().reviews.inspect(
@@ -1467,6 +1550,7 @@ export class StudioCommentReviewController {
 
       const savedReturnView =
         this.state.activeReviewDiff?.savedReturnView ??
+        this.state.relocatedAnchor?.savedReturnView ??
         params.currentViewSnapshot
 
       const nextReviews = existing
@@ -1515,6 +1599,8 @@ export class StudioCommentReviewController {
         error: toStudioDiagnosticError(err, "加载审核差异失败。"),
       })
       return null
+    } finally {
+      this.inFlightActions.delete(busyKey)
     }
   }
 
@@ -1556,13 +1642,29 @@ export class StudioCommentReviewController {
   /**
    * AC3: Explicit "重新比较" for stale candidate reviews where approvedHead advanced.
    * Re-inspects live baseline status and computes live history.diff(currentApprovedHead -> candidate).
+   * Never swallows history.diff errors; surfaces failures cleanly via state.error.
    */
   async recompareStaleReview(
     reviewId: string,
+    options?: {
+      readonly preserveError?: boolean
+      readonly onError?: (err: unknown) => void
+    },
   ): Promise<StudioReviewQueueItem | null> {
     if (this.disposed) return null
     const busyKey = `recompare:${reviewId}`
-    this.emit({ ...this.state, busyActionKey: busyKey, error: null })
+    if (this.inFlightActions.has(busyKey) || this.inFlightReviewOps.has(reviewId)) {
+      return null
+    }
+    this.inFlightActions.add(busyKey)
+    this.inFlightReviewOps.add(reviewId)
+    const preservedError = options?.preserveError ? this.state.error : null
+    this.emit({
+      ...this.state,
+      busyActionKey: busyKey,
+      error: preservedError,
+      feedbackMessage: null,
+    })
     try {
       const pc = this.projectClient()
       const inspected = await pc.reviews.inspect(reviewId, {
@@ -1572,18 +1674,13 @@ export class StudioCommentReviewController {
 
       let liveDiff: HistoryDiffOutput | null = null
       if (inspected.currentApprovedHead) {
-        try {
-          liveDiff = await pc.history.diff({
-            from: inspected.currentApprovedHead,
-            to: inspected.review.candidate,
-          })
-          this.liveRecompareByReviewId.set(reviewId, liveDiff)
-        } catch {
-          // Non-fatal if history.diff unavailable in mock harness
-        }
+        liveDiff = await pc.history.diff({
+          from: inspected.currentApprovedHead,
+          to: inspected.review.candidate,
+        })
+        if (this.disposed) return null
+        this.liveRecompareByReviewId.set(reviewId, liveDiff)
       }
-
-      if (this.disposed) return null
 
       const existing = this.state.reviews.find(
         (r) => r.review.reviewId === reviewId,
@@ -1636,7 +1733,11 @@ export class StudioCommentReviewController {
       this.emit({
         ...this.state,
         busyActionKey: null,
+        error: preservedError,
         reviews: nextReviews,
+        pendingReviewCount: nextReviews.filter(
+          (r) => r.review.status === "pending",
+        ).length,
         activeReviewDiff: nextActiveDiff,
         feedbackMessage: `已完成重新比较 (${reviewId})：${diffNotice}`,
       })
@@ -1645,23 +1746,44 @@ export class StudioCommentReviewController {
       return updated
     } catch (err) {
       if (this.disposed) return null
+      options?.onError?.(err)
       this.emit({
         ...this.state,
         busyActionKey: null,
-        error: toStudioDiagnosticError(err, "重新比较过期候选失败。"),
+        feedbackMessage: null,
+        error:
+          preservedError ??
+          toStudioDiagnosticError(err, "重新比较过期候选失败。"),
       })
       return null
+    } finally {
+      this.inFlightActions.delete(busyKey)
+      this.inFlightReviewOps.delete(reviewId)
     }
   }
 
   async approveReview(
     reviewId: string,
     reason?: string,
+    options?: {
+      readonly fallbackTarget?: ReviewDecisionFallbackTarget
+      readonly onConflict?: (err: MedicalSpatialApiError) => void
+      readonly onError?: (err: unknown) => void
+    },
   ): Promise<boolean> {
     if (this.disposed) return false
     const item = this.state.reviews.find((r) => r.review.reviewId === reviewId)
-    if (!item) return false
-    if (item.isBaselineStale) {
+    const target = item
+      ? {
+          candidateRef: item.review.candidate,
+          baseApprovedRef: item.review.baseApproved,
+          contentHash: item.review.contentHash,
+          validationId: item.review.validationId,
+          isBaselineStale: item.isBaselineStale,
+        }
+      : options?.fallbackTarget ?? null
+    if (!target) return false
+    if (target.isBaselineStale) {
       this.emit({
         ...this.state,
         error: {
@@ -1675,19 +1797,26 @@ export class StudioCommentReviewController {
     }
 
     const busyKey = `approve:${reviewId}`
+    if (this.inFlightActions.has(busyKey) || this.inFlightReviewOps.has(reviewId)) {
+      return false
+    }
+    this.inFlightActions.add(busyKey)
+    this.inFlightReviewOps.add(reviewId)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
+    let shouldRecompareAfterConflict = false
     try {
       const res = await this.projectClient().reviews.approve({
         reviewId,
-        expectedCandidate: item.review.candidate,
-        expectedBaseApproved: item.review.baseApproved,
-        expectedContentHash: item.review.contentHash,
-        validationId: item.review.validationId,
+        expectedCandidate: target.candidateRef,
+        expectedBaseApproved: target.baseApprovedRef,
+        expectedContentHash: target.contentHash,
+        validationId: target.validationId,
         explicitSelfReview: true,
         ...(reason ? { reason } : {}),
         idempotencyKey: genKey(`studio-rev-approve-${reviewId}`),
       })
       if (this.disposed) return false
+      this.onReviewResolved?.(reviewId, "approved")
       this.onApprovedHeadAdvanced?.(res.approvedHead)
       this.emit({
         ...this.state,
@@ -1702,64 +1831,104 @@ export class StudioCommentReviewController {
         err instanceof MedicalSpatialApiError &&
         (err.httpStatus === 409 || err.code === "REVISION_CONFLICT")
       ) {
-        // Automatically mark stale & run recompare so user gets explicit 重新比较 entry
+        shouldRecompareAfterConflict = true
         this.emit({
           ...this.state,
           busyActionKey: null,
+          feedbackMessage: null,
           error: toStudioDiagnosticError(
             err,
             "认可版本已推进，无法直接批准，请点击「重新比较」。",
           ),
         })
-        await this.recompareStaleReview(reviewId)
-        return false
+        options?.onConflict?.(err)
+        this.onReviewMarkedStale?.(reviewId, err.message)
+      } else {
+        options?.onError?.(err)
+        this.emit({
+          ...this.state,
+          busyActionKey: null,
+          error: toStudioDiagnosticError(err, "批准医学修订失败。"),
+        })
       }
-      this.emit({
-        ...this.state,
-        busyActionKey: null,
-        error: toStudioDiagnosticError(err, "批准医学修订失败。"),
-      })
       return false
+    } finally {
+      this.inFlightActions.delete(busyKey)
+      this.inFlightReviewOps.delete(reviewId)
+      if (shouldRecompareAfterConflict && !this.disposed) {
+        await this.recompareStaleReview(reviewId, { preserveError: true })
+      }
     }
   }
 
-  async rejectReview(reviewId: string, reason: string): Promise<boolean> {
+  async rejectReview(
+    reviewId: string,
+    reason: string,
+    options?: {
+      readonly fallbackTarget?: ReviewDecisionFallbackTarget
+      readonly onError?: (err: unknown) => void
+    },
+  ): Promise<boolean> {
     if (this.disposed) return false
     const item = this.state.reviews.find((r) => r.review.reviewId === reviewId)
-    if (!item) return false
+    const target = item
+      ? {
+          candidateRef: item.review.candidate,
+          baseApprovedRef: item.review.baseApproved,
+          contentHash: item.review.contentHash,
+          validationId: item.review.validationId,
+          isBaselineStale: item.isBaselineStale,
+        }
+      : options?.fallbackTarget ?? null
+    if (!target) return false
     const trimmed = reason.trim() || "研究人员在审核队列拒绝该候选修订"
     const busyKey = `reject:${reviewId}`
+    if (this.inFlightActions.has(busyKey) || this.inFlightReviewOps.has(reviewId)) {
+      return false
+    }
+    this.inFlightActions.add(busyKey)
+    this.inFlightReviewOps.add(reviewId)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       await this.projectClient().reviews.reject({
         reviewId,
         reason: trimmed,
-        expectedCandidate: item.review.candidate,
-        expectedContentHash: item.review.contentHash,
+        expectedCandidate: target.candidateRef,
+        expectedContentHash: target.contentHash,
         idempotencyKey: genKey(`studio-rev-reject-${reviewId}`),
       })
       if (this.disposed) return false
+      this.onReviewResolved?.(reviewId, "rejected")
       this.emit({
         ...this.state,
         busyActionKey: null,
-        feedbackMessage: `已拒绝候选修订 ${item.review.candidate.id}@${item.review.candidate.revision}（审核 ${reviewId}）。`,
+        feedbackMessage: `已拒绝候选修订 ${target.candidateRef.id}@${target.candidateRef.revision}（审核 ${reviewId}）。`,
       })
       await this.refresh({ silent: true })
       return true
     } catch (err) {
       if (this.disposed) return false
+      options?.onError?.(err)
       this.emit({
         ...this.state,
         busyActionKey: null,
         error: toStudioDiagnosticError(err, "拒绝医学修订失败。"),
       })
       return false
+    } finally {
+      this.inFlightActions.delete(busyKey)
+      this.inFlightReviewOps.delete(reviewId)
     }
   }
 
   async adoptReviewToDraft(reviewId: string): Promise<ArtifactRef | null> {
     if (this.disposed) return null
     const busyKey = `adopt:${reviewId}`
+    if (this.inFlightActions.has(busyKey) || this.inFlightReviewOps.has(reviewId)) {
+      return null
+    }
+    this.inFlightActions.add(busyKey)
+    this.inFlightReviewOps.add(reviewId)
     this.emit({ ...this.state, busyActionKey: busyKey, error: null })
     try {
       const res = await this.projectClient().reviews.adoptToDraft({
@@ -1783,6 +1952,9 @@ export class StudioCommentReviewController {
         error: toStudioDiagnosticError(err, "基于最新基线另开草稿失败。"),
       })
       return null
+    } finally {
+      this.inFlightActions.delete(busyKey)
+      this.inFlightReviewOps.delete(reviewId)
     }
   }
 }

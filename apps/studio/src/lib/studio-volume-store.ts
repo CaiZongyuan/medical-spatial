@@ -440,7 +440,7 @@ export class StudioVolumeStore {
           const z = order[idx]
           if (this.sliceLoaded[z] === 1) continue
           await this.loadSingleAxialSlice(z, signal)
-          if (idx % 4 === 0) this.emit()
+          if (idx > 0 && idx % 32 === 0) this.emit()
         }
       },
     )

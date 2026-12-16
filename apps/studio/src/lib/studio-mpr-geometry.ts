@@ -119,6 +119,72 @@ export function isCommentAnchorTool(tool: StudioToolId): boolean {
   return tool === "comment-point" || tool === "comment-roi"
 }
 
+export function computePolygonArea2D(points: readonly Vec2[]): number {
+  if (points.length < 3) return 0
+  let sum = 0
+  for (let i = 0; i < points.length; i += 1) {
+    const [x1, y1] = points[i]
+    const [x2, y2] = points[(i + 1) % points.length]
+    sum += x1 * y2 - x2 * y1
+  }
+  return Math.abs(sum) * 0.5
+}
+
+export function validateSliceRoiPolygonPixels(
+  points: readonly Vec2[],
+): { readonly ok: true; readonly areaPx2: number } | { readonly ok: false; readonly message: string } {
+  if (points.length < 3) {
+    return {
+      ok: false,
+      message: "ROI 多边形至少需要 3 个不共线的顶点，请继续在切片上点选。",
+    }
+  }
+  const areaPx2 = computePolygonArea2D(points)
+  if (!Number.isFinite(areaPx2) || areaPx2 < 1e-4) {
+    return {
+      ok: false,
+      message:
+        "所选 ROI 顶点共线或面积为零，无法形成有效平面区域；请重新圈选至少 3 个不共线顶点。",
+    }
+  }
+  return { ok: true, areaPx2 }
+}
+
+export function validateSliceRoiPolygonLPS(
+  polygonLPS: readonly Vec3[],
+): { readonly ok: true; readonly areaMm2: number } | { readonly ok: false; readonly message: string } {
+  if (polygonLPS.length < 3) {
+    return {
+      ok: false,
+      message: "ROI 多边形至少需要 3 个不共线的物理顶点。",
+    }
+  }
+  const origin = polygonLPS[0]
+  let cx = 0
+  let cy = 0
+  let cz = 0
+  for (let i = 1; i < polygonLPS.length - 1; i += 1) {
+    const ax = polygonLPS[i][0] - origin[0]
+    const ay = polygonLPS[i][1] - origin[1]
+    const az = polygonLPS[i][2] - origin[2]
+    const bx = polygonLPS[i + 1][0] - origin[0]
+    const by = polygonLPS[i + 1][1] - origin[1]
+    const bz = polygonLPS[i + 1][2] - origin[2]
+    cx += ay * bz - az * by
+    cy += az * bx - ax * bz
+    cz += ax * by - ay * bx
+  }
+  const areaMm2 = 0.5 * Math.hypot(cx, cy, cz)
+  if (!Number.isFinite(areaMm2) || areaMm2 < 1e-4) {
+    return {
+      ok: false,
+      message:
+        "ROI 多边形顶点共线或物理面积为零，请重新圈选至少 3 个不共线顶点后再提交。",
+    }
+  }
+  return { ok: true, areaMm2 }
+}
+
 export function computePhysicalBoundsFromPolygonLPS(
   polygonLPS: readonly Vec3[],
 ): PhysicalBoundsLPS | null {

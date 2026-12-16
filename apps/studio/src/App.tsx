@@ -187,6 +187,8 @@ function StudioWorkbenchShell({
     }>
   >([])
   const [isLoadingReviewQueue, setIsLoadingReviewQueue] = React.useState(false)
+  const [reviewQueueError, setReviewQueueError] =
+    React.useState<StudioDiagnosticError | null>(null)
   const [reviewQueueProjectId, setReviewQueueProjectId] = React.useState<
     string | null
   >(null)
@@ -291,6 +293,7 @@ function StudioWorkbenchShell({
     setProjectPendingReviews({})
     setProjectReviewItems([])
     setReviewQueueProjectId(null)
+    setReviewQueueError(null)
     setIsLoadingReviewQueue(false)
   }, [])
 
@@ -644,9 +647,10 @@ function StudioWorkbenchShell({
       const controller = new AbortController()
       reviewQueueAbortRef.current = controller
 
-      // Immediately clear prior project's list so Project A items NEVER flash under Project B!
+      // Immediately clear prior project's list & error so Project A items NEVER flash under Project B!
       setProjectReviewItems([])
       setReviewQueueProjectId(targetProjectId)
+      setReviewQueueError(null)
 
       if (!wsId || !targetProjectId) {
         setIsLoadingReviewQueue(false)
@@ -709,6 +713,7 @@ function StudioWorkbenchShell({
           ...prev,
           [targetProjectId]: pendingCount,
         }))
+        setReviewQueueError(null)
         setIsLoadingReviewQueue(false)
       } catch (err) {
         if (
@@ -718,6 +723,9 @@ function StudioWorkbenchShell({
         ) {
           return
         }
+        setReviewQueueError(
+          toStudioDiagnosticError(err, "加载项目审核队列失败，请检查权限或重试。"),
+        )
         setIsLoadingReviewQueue(false)
       }
     },
@@ -726,28 +734,40 @@ function StudioWorkbenchShell({
 
   const handlePendingReviewCountChange = React.useCallback(
     (projId: string, count: number) => {
-      setProjectPendingReviews((prev) =>
-        prev[projId] === count ? prev : { ...prev, [projId]: count },
-      )
+      setProjectPendingReviews((prev) => {
+        const cur = prev[projId] ?? 0
+        if (cur === count) return prev
+        return { ...prev, [projId]: count }
+      })
     },
     [],
   )
 
-  // Keep active project's review queue hydrated strictly for activeProjectId (zero cross-project leakage!)
+  const projectDetailsRef = React.useRef(snapshot?.projectDetails)
+  projectDetailsRef.current = snapshot?.projectDetails
+
+  // Strictly project-isolated top-level Review Queue hydration ONLY when on "reviews" view (B1)
   React.useEffect(() => {
-    if (!snapshot?.workspaceId || !activeProjectId) {
+    if (activeView !== "reviews" || !snapshot?.workspaceId || !activeProjectId) {
       reviewQueueGenRef.current += 1
       reviewQueueAbortRef.current?.abort()
-      setProjectReviewItems([])
-      setReviewQueueProjectId(null)
-      return
-    }
-    if (activeView === "study") {
-      // StudyWorkspaceView owns live comment/review hydration & reports pending counts via callback
+      setProjectReviewItems((prev) => (prev.length === 0 ? prev : []))
+      setReviewQueueProjectId((prev) => (prev === null ? prev : null))
+      setReviewQueueError((prev) => (prev === null ? prev : null))
+      setIsLoadingReviewQueue((prev) => (prev ? false : prev))
       return
     }
     void refreshProjectReviewQueue(activeProjectId)
-  }, [snapshot?.workspaceId, activeProjectId, activeView, refreshProjectReviewQueue])
+    if (!projectDetailsRef.current?.[activeProjectId]) {
+      void refreshSingleProject(activeProjectId)
+    }
+  }, [
+    snapshot?.workspaceId,
+    activeProjectId,
+    activeView,
+    refreshProjectReviewQueue,
+    refreshSingleProject,
+  ])
 
   // Navigation helpers (cancel stale project/study loads immediately & guard unconfirmed edits)
   const navigateToTopView = React.useCallback(
@@ -775,7 +795,6 @@ function StudioWorkbenchShell({
             : activeProjectId
         if (view === "reviews" && queueProj) {
           setActiveProjectId(queueProj)
-          void refreshProjectReviewQueue(queueProj)
         }
         if (resolvedWorkspaceId) {
           persistState(resolvedWorkspaceId, {
@@ -792,7 +811,6 @@ function StudioWorkbenchShell({
       activeProjectId,
       persistState,
       recentStudies,
-      refreshProjectReviewQueue,
       resolvedWorkspaceId,
       runWithUnsavedGuard,
       snapshot?.projects,
@@ -2492,6 +2510,9 @@ function StudioWorkbenchShell({
                     onChange={(e) => {
                       const nextPid = e.target.value || null
                       setActiveProjectId(nextPid)
+                      if (nextPid && !snapshot.projectDetails[nextPid]) {
+                        void refreshSingleProject(nextPid)
+                      }
                     }}
                     className="h-8 rounded-md border border-input bg-background px-2.5 text-sm"
                   >
@@ -2518,7 +2539,30 @@ function StudioWorkbenchShell({
                 </div>
               </div>
 
-              {projectReviewItems.filter(
+              {reviewQueueError ? (
+                <Alert variant="destructive" data-testid="top-review-queue-error">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangleIcon className="size-4 shrink-0" />
+                    <AlertTitle>
+                      加载审核队列失败 ({reviewQueueError.code})
+                    </AlertTitle>
+                  </div>
+                  <AlertDescription>{reviewQueueError.message}</AlertDescription>
+                  <div className="mt-3">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isLoadingReviewQueue || !activeProjectId}
+                      onClick={() => void refreshProjectReviewQueue(activeProjectId)}
+                      data-testid="top-review-queue-retry-btn"
+                    >
+                      <RefreshCwIcon data-icon="inline-start" />
+                      重试加载
+                    </Button>
+                  </div>
+                </Alert>
+              ) : projectReviewItems.filter(
                 (i) => i.projectId === (activeProjectId ?? reviewQueueProjectId),
               ).length === 0 ? (
                 <Card className="border-dashed" data-testid="top-review-queue-empty">

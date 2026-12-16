@@ -1,3 +1,4 @@
+import * as React from "react"
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -37,7 +38,7 @@ function pillarStatusText(status: ReviewValidationPillarStatus): string {
   return "缺失"
 }
 
-export function ReviewDiffBanner({
+export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
   activeDiff,
   busy,
   onChangeOverlayMode,
@@ -404,4 +405,4 @@ export function ReviewDiffBanner({
       ) : null}
     </section>
   )
-}
+})

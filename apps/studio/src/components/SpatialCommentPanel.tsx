@@ -53,7 +53,7 @@ export interface SpatialCommentPanelProps {
     readonly message: string
     readonly segmentId: string | null
     readonly targetSessionId: string | null
-  }) => Promise<void>
+  }) => Promise<boolean>
   readonly onRefresh: () => void
   readonly onSelectComment: (commentId: string | null) => void
   readonly onRelocateComment: (commentId: string) => void
@@ -68,13 +68,13 @@ export interface SpatialCommentPanelProps {
     deliveryId: string,
     nextSessionId: string | null,
     expectedSessionId: string | null,
-  ) => void
+  ) => Promise<boolean>
   readonly onCancelDelivery: (deliveryId: string) => void
   readonly onReplyComment: (
     commentId: string,
     message: string,
     noChangeNeeded?: boolean,
-  ) => Promise<void>
+  ) => Promise<boolean>
   readonly onResolveComment: (
     commentId: string,
     status: "open" | "resolved",
@@ -158,7 +158,7 @@ function formatAnchorSummary(item: StudioCommentThreadItem): string {
   return `ROI 选区 ${anchor.plane ?? "axial"} ${sliceStr} · ${anchor.polygonLPS.length} 顶点 · ${anchor.areaMm2.toFixed(1)} mm²`
 }
 
-export function SpatialCommentPanel({
+export const SpatialCommentPanel = React.memo(function SpatialCommentPanel({
   state,
   activeTool,
   stagedAnchor,
@@ -210,13 +210,15 @@ export function SpatialCommentPanel({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!canSubmit) return
-    await onSubmitComment({
+    const ok = await onSubmitComment({
       action: selectedAction,
       message: messageInput,
       segmentId: effectiveSegmentId,
       targetSessionId: targetSessionInput.trim() || null,
     })
-    setMessageInput("")
+    if (ok) {
+      setMessageInput("")
+    }
   }
 
   return (
@@ -652,6 +654,7 @@ export function SpatialCommentPanel({
                       type="button"
                       size="xs"
                       variant="outline"
+                      disabled={state.busyActionKey !== null}
                       onClick={() => onRelocateComment(comment.commentId)}
                       data-testid={`comment-relocate-btn-${comment.commentId}`}
                       className="h-5 px-1.5 text-[10px]"
@@ -663,6 +666,7 @@ export function SpatialCommentPanel({
                       type="button"
                       size="xs"
                       variant="ghost"
+                      disabled={state.busyActionKey !== null}
                       onClick={() =>
                         onResolveComment(
                           comment.commentId,
@@ -841,15 +845,18 @@ export function SpatialCommentPanel({
                                 reassignVal.trim().length === 0
                               }
                               onClick={() => {
-                                onReassignDelivery(
+                                void onReassignDelivery(
                                   latestDelivery.deliveryId,
                                   reassignVal.trim(),
                                   latestDelivery.targetSessionId,
-                                )
-                                setReassignDrafts((prev) => ({
-                                  ...prev,
-                                  [latestDelivery.deliveryId]: "",
-                                }))
+                                ).then((ok) => {
+                                  if (ok) {
+                                    setReassignDrafts((prev) => ({
+                                      ...prev,
+                                      [latestDelivery.deliveryId]: "",
+                                    }))
+                                  }
+                                })
                               }}
                               data-testid={`delivery-reassign-btn-${latestDelivery.deliveryId}`}
                               className="h-6 shrink-0 px-1.5 text-[10px]"
@@ -959,6 +966,7 @@ export function SpatialCommentPanel({
                                   type="button"
                                   size="xs"
                                   variant="default"
+                                  disabled={state.busyActionKey !== null}
                                   onClick={() => onOpenReviewDiff(reply.reviewId!)}
                                   data-testid={`comment-reply-view-diff-${reply.replyId}`}
                                   className="h-5 px-2 text-[10px]"
@@ -999,11 +1007,13 @@ export function SpatialCommentPanel({
                       replyVal.trim().length === 0
                     }
                     onClick={() => {
-                      void onReplyComment(comment.commentId, replyVal).then(() => {
-                        setReplyDrafts((prev) => ({
-                          ...prev,
-                          [comment.commentId]: "",
-                        }))
+                      void onReplyComment(comment.commentId, replyVal).then((ok) => {
+                        if (ok) {
+                          setReplyDrafts((prev) => ({
+                            ...prev,
+                            [comment.commentId]: "",
+                          }))
+                        }
                       })
                     }}
                     data-testid={`comment-reply-submit-${comment.commentId}`}
@@ -1019,6 +1029,6 @@ export function SpatialCommentPanel({
       </div>
     </section>
   )
-}
+})
 
 export { CheckCircle2Icon, ShieldAlertIcon, SparklesIcon }

@@ -42,7 +42,7 @@ function reviewStatusLabel(status: StudioReviewQueueItem["review"]["status"]): s
   return "已拒绝"
 }
 
-export function ReviewQueuePanel({
+export const ReviewQueuePanel = React.memo(function ReviewQueuePanel({
   state,
   onRefresh,
   onOpenReviewDiff,
@@ -380,4 +380,4 @@ export function ReviewQueuePanel({
       </div>
     </section>
   )
-}
+})

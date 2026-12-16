@@ -207,6 +207,7 @@ export function MedicalMprViewport({
   const stageRef = React.useRef<HTMLDivElement | null>(null)
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const offscreenRef = React.useRef<HTMLCanvasElement | null>(null)
+  const diffOffscreenRef = React.useRef<HTMLCanvasElement | null>(null)
 
   const [stageSize, setStageSize] = React.useState<{ width: number; height: number }>({
     width: isPrimary ? 640 : 420,
@@ -364,63 +365,8 @@ export function MedicalMprViewport({
           rgba[p + 3] = 255
         }
 
-        // Blend Review Diff Overlay (Cyan=Added, Orange=Removed, Yellow=Retained) OR normal segment masks
-        if (reviewDiffOverlay && showOverlay) {
-          const blendDiff = (
-            baseMask: Uint8Array | null,
-            candMask: Uint8Array | null,
-          ) => {
-            const len = hu.length
-            for (let i = 0; i < len; i += 1) {
-              const b = baseMask ? baseMask[i] !== 0 : false
-              const c = candMask ? candMask[i] !== 0 : false
-              if (reviewDiffOverlay.mode === "baseline") {
-                if (!b) continue
-                const p = i * 4
-                rgba[p] = Math.round(rgba[p] * 0.45 + 234 * 0.55)
-                rgba[p + 1] = Math.round(rgba[p + 1] * 0.45 + 179 * 0.55)
-                rgba[p + 2] = Math.round(rgba[p + 2] * 0.45 + 8 * 0.55)
-              } else if (reviewDiffOverlay.mode === "candidate") {
-                if (!c) continue
-                const p = i * 4
-                rgba[p] = Math.round(rgba[p] * 0.45 + 6 * 0.55)
-                rgba[p + 1] = Math.round(rgba[p + 1] * 0.45 + 182 * 0.55)
-                rgba[p + 2] = Math.round(rgba[p + 2] * 0.45 + 212 * 0.55)
-              } else {
-                if (!b && !c) continue
-                const p = i * 4
-                // Added: cyan, Removed: orange, Retained: yellow (plan.md §11.2)
-                const [r, g, bl, alpha] =
-                  c && !b
-                    ? [6, 182, 212, 0.72]
-                    : b && !c
-                      ? [249, 115, 22, 0.72]
-                      : [234, 179, 8, 0.35]
-                const invAlpha = 1 - alpha
-                rgba[p] = Math.round(rgba[p] * invAlpha + r * alpha)
-                rgba[p + 1] = Math.round(rgba[p + 1] * invAlpha + g * alpha)
-                rgba[p + 2] = Math.round(rgba[p + 2] * invAlpha + bl * alpha)
-              }
-            }
-          }
-          for (const segId of reviewDiffOverlay.segmentIds) {
-            const baseMask = store.extractPlaneMask(
-              reviewDiffOverlay.baselineRef,
-              segId,
-              plane,
-              sliceIndex,
-            )
-            const candMask = store.extractPlaneMask(
-              reviewDiffOverlay.candidateRef,
-              segId,
-              plane,
-              sliceIndex,
-            )
-            if (baseMask || candMask) {
-              blendDiff(baseMask, candMask)
-            }
-          }
-        } else if (showOverlay && segmentationRef) {
+        // Keep offscreenRef strictly pure CT + authoritative segmentLayers (NEVER mutated by reviewDiffOverlay -> bit-exact viewer.snapshot parity!)
+        if (showOverlay && segmentationRef) {
           for (const layer of segmentLayers) {
             if (!layer.visible || layer.opacity <= 0) continue
             const mask = store.extractPlaneMask(
@@ -482,9 +428,93 @@ export function MedicalMprViewport({
         }
 
         offCtx.putImageData(img, 0, 0)
+
+        // Display-only review diff overlay canvas (Cyan=Added, Orange=Removed, Yellow=Retained) composited onto canvasRef without touching offscreenRef
+        let displaySource: HTMLCanvasElement = off
+        if (reviewDiffOverlay && showOverlay) {
+          let diffOff = diffOffscreenRef.current
+          if (!diffOff) {
+            diffOff = document.createElement("canvas")
+            diffOffscreenRef.current = diffOff
+          }
+          if (diffOff.width !== planeDesc.width || diffOff.height !== planeDesc.height) {
+            diffOff.width = planeDesc.width
+            diffOff.height = planeDesc.height
+          }
+          const diffCtx = diffOff.getContext("2d")
+          if (diffCtx) {
+            const diffImg = diffCtx.createImageData(planeDesc.width, planeDesc.height)
+            const drgba = diffImg.data
+            for (let i = 0; i < hu.length; i += 1) {
+              const raw = (hu[i] - low) * invW
+              const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
+              const p = i * 4
+              drgba[p] = v
+              drgba[p + 1] = v
+              drgba[p + 2] = v
+              drgba[p + 3] = 255
+            }
+            const blendDiff = (
+              baseMask: Uint8Array | null,
+              candMask: Uint8Array | null,
+            ) => {
+              const len = hu.length
+              for (let i = 0; i < len; i += 1) {
+                const b = baseMask ? baseMask[i] !== 0 : false
+                const c = candMask ? candMask[i] !== 0 : false
+                if (reviewDiffOverlay.mode === "baseline") {
+                  if (!b) continue
+                  const p = i * 4
+                  drgba[p] = Math.round(drgba[p] * 0.45 + 234 * 0.55)
+                  drgba[p + 1] = Math.round(drgba[p + 1] * 0.45 + 179 * 0.55)
+                  drgba[p + 2] = Math.round(drgba[p + 2] * 0.45 + 8 * 0.55)
+                } else if (reviewDiffOverlay.mode === "candidate") {
+                  if (!c) continue
+                  const p = i * 4
+                  drgba[p] = Math.round(drgba[p] * 0.45 + 6 * 0.55)
+                  drgba[p + 1] = Math.round(drgba[p + 1] * 0.45 + 182 * 0.55)
+                  drgba[p + 2] = Math.round(drgba[p + 2] * 0.45 + 212 * 0.55)
+                } else {
+                  if (!b && !c) continue
+                  const p = i * 4
+                  const [r, g, bl, alpha] =
+                    c && !b
+                      ? [6, 182, 212, 0.72]
+                      : b && !c
+                        ? [249, 115, 22, 0.72]
+                        : [234, 179, 8, 0.35]
+                  const invAlpha = 1 - alpha
+                  drgba[p] = Math.round(drgba[p] * invAlpha + r * alpha)
+                  drgba[p + 1] = Math.round(drgba[p + 1] * invAlpha + g * alpha)
+                  drgba[p + 2] = Math.round(drgba[p + 2] * invAlpha + bl * alpha)
+                }
+              }
+            }
+            for (const segId of reviewDiffOverlay.segmentIds) {
+              const baseMask = store.extractPlaneMask(
+                reviewDiffOverlay.baselineRef,
+                segId,
+                plane,
+                sliceIndex,
+              )
+              const candMask = store.extractPlaneMask(
+                reviewDiffOverlay.candidateRef,
+                segId,
+                plane,
+                sliceIndex,
+              )
+              if (baseMask || candMask) {
+                blendDiff(baseMask, candMask)
+              }
+            }
+            diffCtx.putImageData(diffImg, 0, 0)
+            displaySource = diffOff
+          }
+        }
+
         ctx.imageSmoothingEnabled = zoom < 2.5
         ctx.drawImage(
-          off,
+          displaySource,
           drawRect.drawX,
           drawRect.drawY,
           drawRect.drawW,
