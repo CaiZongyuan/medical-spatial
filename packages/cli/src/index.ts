@@ -8465,6 +8465,21 @@ export async function runMedicalCli(
         }
       }
 
+      if (sub === "availability") {
+        const avail = await projectClient.exec.getAvailability()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.getAvailability", data: avail }, null, 2)}\n`,
+          )
+        } else {
+          const st = avail.executorStatus
+          io.stdout(
+            `Research executor availability=${st.availability} sandbox=${st.sandboxKind} platform=${st.platform ?? "unknown"}\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "request") {
         const runId = (values["run-id"] ?? values.run ?? "").trim()
         if (!runId) {
@@ -8748,9 +8763,40 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "cancel") {
+        const authorizationId = (
+          positionals[2] ??
+          values["auth-id"] ??
+          ""
+        ).trim()
+        if (!authorizationId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing authorizationId (positional or "--auth-id") for "exec cancel".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const cancelled = await projectClient.exec.cancel({
+          authorizationId,
+          reason: values.reason?.trim() || undefined,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify({ ok: true, operationId: "exec.cancel", data: cancelled }, null, 2)}\n`,
+          )
+        } else {
+          io.stdout(
+            `Execution cancel ${cancelled.authorizationId}: state=${cancelled.state} cancelled=${cancelled.cancelled}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown exec subcommand "${sub ?? ""}". Expected "request", "decide", "inspect", "list", or "run".`,
+        message: `Unknown exec subcommand "${sub ?? ""}". Expected "availability", "request", "decide", "inspect", "list", "run", or "cancel".`,
         httpStatus: 400,
         retryable: false,
       })

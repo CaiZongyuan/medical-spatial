@@ -2364,6 +2364,28 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     }
   })
 
+  app.get("/v1/exec/availability", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/exec/availability.",
+        )
+      }
+      const execution = await operationRegistry.execute({
+        operationId: "exec.getAvailability",
+        principal,
+        workspaceId,
+        input: {},
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.getAvailability")
+    }
+  })
+
   app.post("/v1/exec/authorizations/:id/run", async (c) => {
     const authorizationId = c.req.param("id")
     try {
@@ -2384,6 +2406,29 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       return c.json(execution.response, execution.httpStatus)
     } catch (err) {
       return respondError(c, err, "exec.run")
+    }
+  })
+
+  app.post("/v1/exec/authorizations/:id/cancel", async (c) => {
+    const authorizationId = c.req.param("id")
+    try {
+      const principal = authenticate(c, authManager)
+      const { workspaceId, projectId, idempotencyKey, fields } =
+        await parseExecPostContext(
+          c,
+          "POST /v1/exec/authorizations/:id/cancel",
+        )
+      const execution = await operationRegistry.execute({
+        operationId: "exec.cancel",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: { ...fields, authorizationId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.cancel")
     }
   })
 

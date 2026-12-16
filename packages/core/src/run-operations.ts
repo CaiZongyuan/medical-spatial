@@ -1485,6 +1485,9 @@ export function registerBuiltinRunOperations(
         operationVersion: "1.0.0",
       })
 
+      // Abort any active isolated Python research executions linked to this run
+      registry.notifyRunCancelled(input.runId)
+
       const cancelledJobIds: string[] = []
       for (const jobId of requested.activeLinkedJobIds) {
         try {
