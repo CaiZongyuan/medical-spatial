@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 1,
+  "ticket": "MS-33",
+  "issue": "#35",
+  "planTask": "SHIP-3",
+  "integratedCommit": "2ff14770aaff7bcf70639a89b9ed1ef250574a65",
+  "voiceModel": "sambert-zhichu-v1 (voice 16)",
+  "totalDurationSec": 817.6,
+  "srtCueCount": 144,
+  "chapters": [
+    {
+      "id": "ch01",
+      "ms": "MS-32 (MS-27..32 总览)",
+      "tickets": [
+        "MS-27",
+        "MS-28",
+        "MS-29",
+        "MS-30",
+        "MS-31",
+        "MS-32",
+        "MS-33"
+      ],
+      "issue": "#35 (#29..#34)",
+      "mode": "INTEGRATION BASELINE + LIVE OFFLINE STUDIO",
+      "title": "Alpha 1 基线、默认案例许可、零模型离线环境与五类内容来源",
+      "startSec": 0.0,
+      "speechEndSec": 126.882,
+      "endSec": 127.682,
+      "audioDurationSec": 126.882,
+      "slotDurationSec": 127.682,
+      "timeRangeMMSS": "00:00 - 02:08"
+    },
+    {
+      "id": "ch02",
+      "ms": "MS-27, MS-31, MS-32",
+      "tickets": [
+        "MS-27",
+        "MS-31",
+        "MS-32"
+      ],
+      "issue": "#29, #33, #34",
+      "mode": "LIVE OFFLINE CHROMIUM + SLICER 5.12.4 PARITY",
+      "title": "编辑前基线定标、同位局部增删与净体积差复算",
+      "startSec": 127.682,
+      "speechEndSec": 267.654,
+      "endSec": 268.454,
+      "audioDurationSec": 139.972,
+      "slotDurationSec": 140.772,
+      "timeRangeMMSS": "02:08 - 04:28"
+    },
+    {
+      "id": "ch03",
+      "ms": "MS-28, MS-29, MS-31",
+      "tickets": [
+        "MS-28",
+        "MS-29",
+        "MS-31"
+      ],
+      "issue": "#30, #31, #33",
+      "mode": "LIVE VTK 3D + CONTROLLED CANCEL & GUARD DRILL",
+      "title": "真实 VTK 正式三维重建、双池调度、主动取消终态与历史回看",
+      "startSec": 268.454,
+      "speechEndSec": 403.311,
+      "endSec": 404.111,
+      "audioDurationSec": 134.857,
+      "slotDurationSec": 135.657,
+      "timeRangeMMSS": "04:28 - 06:44"
+    },
+    {
+      "id": "ch04",
+      "ms": "MS-31",
+      "tickets": [
+        "MS-31"
+      ],
+      "issue": "#33",
+      "mode": "LIVE OFFLINE CHROMIUM · STUDIO SCENES",
+      "title": "两套独立视图场景切换与统一底层医学数据摘要",
+      "startSec": 404.111,
+      "speechEndSec": 514.426,
+      "endSec": 515.226,
+      "audioDurationSec": 110.315,
+      "slotDurationSec": 111.115,
+      "timeRangeMMSS": "06:44 - 08:35"
+    },
+    {
+      "id": "ch05",
+      "ms": "MS-32, MS-27, MS-28",
+      "tickets": [
+        "MS-32",
+        "MS-27",
+        "MS-28"
+      ],
+      "issue": "#34, #29, #30",
+      "mode": "FULL SHUTDOWN + OFFLINE RESTART + 3-ENTRY PARITY",
+      "title": "彻底退出、断网重启与 CLI / SDK / Web Studio 三入口逐项复查",
+      "startSec": 515.226,
+      "speechEndSec": 639.331,
+      "endSec": 640.131,
+      "audioDurationSec": 124.105,
+      "slotDurationSec": 124.905,
+      "timeRangeMMSS": "08:35 - 10:40"
+    },
+    {
+      "id": "ch06",
+      "ms": "MS-30",
+      "tickets": [
+        "MS-30"
+      ],
+      "issue": "#32",
+      "mode": "INDEPENDENT BENCHMARK REPORT T4 · recordingActive=false",
+      "title": "独立性能基准报告 T4：冷暖 p95、显存、前后台竞争与诚实限制",
+      "startSec": 640.131,
+      "speechEndSec": 816.425,
+      "endSec": 817.425,
+      "audioDurationSec": 176.294,
+      "slotDurationSec": 177.294,
+      "timeRangeMMSS": "10:40 - 13:37"
+    }
+  ]
+}
