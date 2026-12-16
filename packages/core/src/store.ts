@@ -13528,10 +13528,12 @@ export class WorkspaceStore {
         if (resolvedGrantRow.delivery_status === "claimed") {
           const claimedSess = resolvedGrantRow.claimed_by_session_id ?? null
           const claimedActor = resolvedGrantRow.claimed_by_actor_id ?? null
-          if (effectiveSessionId !== null && claimedSess !== null && effectiveSessionId !== claimedSess) {
+          if (claimedSess !== null && effectiveSessionId !== claimedSess) {
             throw new CoreStoreError(
               "REVISION_CONFLICT",
-              `Comment delivery "${resolvedGrantRow.delivery_id}" was claimed by session "${claimedSess}", not "${effectiveSessionId}".`,
+              effectiveSessionId === null
+                ? `Comment delivery "${resolvedGrantRow.delivery_id}" was claimed by session "${claimedSess}"; reply must provide matching sessionId.`
+                : `Comment delivery "${resolvedGrantRow.delivery_id}" was claimed by session "${claimedSess}", not "${effectiveSessionId}".`,
               {
                 details: {
                   reason: "DELIVERY_SESSION_MISMATCH",
@@ -13562,12 +13564,13 @@ export class WorkspaceStore {
         } else if (
           resolvedGrantRow.delivery_status === "pending" &&
           resolvedGrantRow.target_session_id !== null &&
-          effectiveSessionId !== null &&
           effectiveSessionId !== resolvedGrantRow.target_session_id
         ) {
           throw new CoreStoreError(
             "REVISION_CONFLICT",
-            `Comment delivery "${resolvedGrantRow.delivery_id}" is assigned to session "${resolvedGrantRow.target_session_id}", not "${effectiveSessionId}".`,
+            effectiveSessionId === null
+              ? `Comment delivery "${resolvedGrantRow.delivery_id}" is assigned to session "${resolvedGrantRow.target_session_id}"; reply must provide matching sessionId.`
+              : `Comment delivery "${resolvedGrantRow.delivery_id}" is assigned to session "${resolvedGrantRow.target_session_id}", not "${effectiveSessionId}".`,
             {
               details: {
                 reason: "DELIVERY_SESSION_MISMATCH",

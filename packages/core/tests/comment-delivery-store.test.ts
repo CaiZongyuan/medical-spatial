@@ -1142,4 +1142,625 @@ describe("MS-37 Comment Delivery Lifecycle — Migration v6, Single-Claim Idempo
       }),
     })
   })
+
+  it("enforces B1 allowedSegments on comment.reply evidenceRefs (mesh, all 5 measurement types, unrecognized fail-closed), candidate, and linkedReviewId BEFORE idempotency", async () => {
+    const dir = makeTempWorkspaceDir()
+    const store = WorkspaceStore.open({ workspaceDir: dir, workspaceId: "ws-ms37" })
+    openStores.push(store)
+    const { grid, volumeRef, segRef } = seedProject(store, "proj-a")
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+    )
+
+    const clinician = makePrincipal("clinician-b1", FULL_PERMS)
+    const tumorOnly = makePrincipal("tumor-only-user", FULL_PERMS, {
+      allowedSegments: ["seg-tumor"],
+    })
+    const zeroDigest = "0".repeat(64)
+    const nowIso = "2026-04-01T00:00:00.000Z"
+
+    // Create tumor-scoped comment (accessible to tumorOnly)
+    await registry.execute({
+      operationId: "comment.create",
+      principal: clinician,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b1-cmt",
+      input: {
+        commentId: "cmt-b1-tumor",
+        volume: volumeRef,
+        target: segRef,
+        segmentId: "seg-tumor",
+        frameId: grid.spatial.frameId,
+        anchor: { kind: "point", pointLPS: voxelToLps(grid, 6, 6, 2) },
+        message: "Tumor-scoped comment for B1 verification.",
+      },
+    })
+
+    const putPayloadArtifact = (
+      artifactId: string,
+      kind: "measurement" | "mesh",
+      payload: Record<string, unknown>,
+    ) => {
+      const res = store.putArtifact({
+        projectId: "proj-a",
+        artifactId,
+        kind,
+        name: artifactId,
+        actorId: "seeder",
+        idempotencyKey: `k-seed-${artifactId}`,
+        operationName: `seed.${kind}`,
+        bytes: Buffer.from(JSON.stringify(payload), "utf8"),
+        mediaType: "application/json",
+        spatial: grid.spatial,
+        payload,
+      })
+      return { id: res.revision.id, revision: res.revision.revision }
+    }
+
+    // 1. Volume measurement for unauthorized seg-liver vs authorized seg-tumor
+    const makeVolMeasPayload = (segmentId: string, segmentNumber: number, label: string) => ({
+      schemaVersion: SCHEMA_VERSION,
+      kind: "measurement",
+      measurementKind: "spatial.volume",
+      sourceSegmentation: segRef,
+      sourceSegmentationContentSha256: zeroDigest,
+      sourceSegmentationLogicalDigestSha256: zeroDigest,
+      grid,
+      algorithmId: "spatial.volume.binary-voxel-count",
+      algorithmVersion: "1.0.0",
+      definition: "count(mask > 0) * abs(det(voxelToWorld[0:3,0:3])) mm^3; mL = mm^3 / 1000",
+      toleranceMm3: 1e-6,
+      overlapPolicy: "independent-per-segment",
+      affineDeterminant: 9.0,
+      voxelVolumeMm3: 9.0,
+      segments: [
+        {
+          segmentId,
+          segmentNumber,
+          label,
+          voxelCount: 10,
+          voxelVolumeMm3: 9.0,
+          affineDeterminant: 9.0,
+          volumeMm3: 90,
+          volumeMl: 0.09,
+          bboxIjk: null,
+          isEmpty: false,
+          sourceCheckpointAssetId: null,
+          sourceLogicalMaskSha256: zeroDigest,
+        },
+      ],
+      totalMeasuredSegments: 1,
+      computedAt: nowIso,
+    })
+    const measLiverRef = putPayloadArtifact(
+      "meas-liver",
+      "measurement",
+      makeVolMeasPayload("seg-liver", 1, "Liver"),
+    )
+    const measTumorRef = putPayloadArtifact(
+      "meas-tumor",
+      "measurement",
+      makeVolMeasPayload("seg-tumor", 2, "Tumor_1"),
+    )
+
+    // 2. Mesh for unauthorized seg-liver vs authorized seg-tumor
+    const makeMeshPayload = (segmentId: string, segmentNumber: number, label: string) => ({
+      schemaVersion: SCHEMA_VERSION,
+      kind: "mesh",
+      meshRole: "formal",
+      sourceSegmentation: segRef,
+      sourceSegmentationContentSha256: zeroDigest,
+      sourceSegmentationLogicalDigestSha256: zeroDigest,
+      sourceLogicalMaskSha256: zeroDigest,
+      segmentId,
+      segmentNumber,
+      label,
+      frameId: grid.spatial.frameId,
+      unit: "mm",
+      coordinateSystem: "LPS",
+      grid,
+      algorithmId: "vtk.flying-edges-3d",
+      algorithmVersion: "1.0.0",
+      vtkVersion: "9.7.2",
+      isovalue: 0.5,
+      boundaryPadVoxels: 1,
+      parameters: {
+        smoothingIterations: 0,
+        smoothingPassBand: 0.1,
+        decimationTargetReduction: 0,
+      },
+      cacheKeySha256: zeroDigest,
+      isEmpty: true,
+      vertexCount: 0,
+      triangleCount: 0,
+      rawDegenerateTriangleCount: 0,
+      degenerateTriangleCount: 0,
+      boundsLPS: null,
+      cropGeometry: null,
+      surfaceAreaMm2: 0,
+      meshEnclosedVolumeMm3: 0,
+      sourceMaskVoxelCount: 0,
+      sourceMaskVolumeMm3: 0,
+      sourceMaskVolumeMl: 0,
+      volumeMeasurementNote: "test",
+      surfaceSha256: zeroDigest,
+      vtpAssetRef: null,
+      binaryGeometryAssetRef: null,
+      jobId: "job-1",
+      computedAt: nowIso,
+    })
+    const meshLiverRef = putPayloadArtifact(
+      "mesh-liver",
+      "mesh",
+      makeMeshPayload("seg-liver", 1, "Liver"),
+    )
+    const meshTumorRef = putPayloadArtifact(
+      "mesh-tumor",
+      "mesh",
+      makeMeshPayload("seg-tumor", 2, "Tumor_1"),
+    )
+
+    // 3. Components measurement for unauthorized seg-liver
+    const compLiverRef = putPayloadArtifact("meas-comp-liver", "measurement", {
+      schemaVersion: SCHEMA_VERSION,
+      kind: "measurement",
+      measurementKind: "segmentation.components",
+      sourceSegmentation: segRef,
+      sourceSegmentationContentSha256: zeroDigest,
+      sourceSegmentId: "seg-liver",
+      sourceSegmentNumber: 1,
+      sourceSegmentLabel: "Liver",
+      sourceLogicalMaskSha256: zeroDigest,
+      grid,
+      connectivity: "26-corner",
+      connectivityDescription: "26-connected",
+      minVoxels: 1,
+      algorithmId: "segmentation.components.connected-labeling",
+      algorithmVersion: "1.0.0",
+      affineDeterminant: 9.0,
+      voxelVolumeMm3: 9.0,
+      totalSourceVoxels: 0,
+      totalSourceVolumeMm3: 0,
+      totalSourceVolumeMl: 0,
+      totalComponentCount: 0,
+      filteredComponentCount: 0,
+      excludedComponentCount: 0,
+      components: [],
+      computedAt: nowIso,
+    })
+
+    // 4. Algorithm measurement for unauthorized seg-liver
+    const algLiverRef = putPayloadArtifact("meas-alg-liver", "measurement", {
+      schemaVersion: SCHEMA_VERSION,
+      kind: "measurement",
+      measurementType: "external-algorithm",
+      measurementKind: "radiomics-stats",
+      segmentId: "seg-liver",
+      targetVolume: volumeRef,
+      sourceSegmentation: segRef,
+      regularGrid: grid,
+      authorizedRoiIjk: null,
+      resultAsset: {
+        assetId: "asset-alg-1",
+        sha256: zeroDigest,
+        mediaType: "application/json",
+        byteLength: 2,
+      },
+      data: { meanHu: 65 },
+      dataDigestSha256: zeroDigest,
+      externalAlgorithmProvenance: {
+        schemaVersion: SCHEMA_VERSION,
+        resultType: "derived-measurement",
+        callerDeclared: {
+          algorithmName: "ext-alg",
+          algorithmVersion: "1.0.0",
+          environment: "python-3.12",
+          parameters: {},
+          parametersHash: zeroDigest,
+          declaredInputs: {
+            sourceVolume: volumeRef,
+            sourceVolumeDigestSha256: zeroDigest,
+            sourceSegmentation: segRef,
+            sourceSegmentationContentDigestSha256: zeroDigest,
+            sourceSegmentLogicalMaskSha256: null,
+            verifiedInputDigestSha256: null,
+          },
+        },
+        coreMeasured: {
+          actorId: "seeder",
+          actorType: "human",
+          principalKind: "cli",
+          submittedAt: nowIso,
+          uploadSessionId: "up-1",
+          uploadFileName: "metrics.json",
+          uploadExpiresAt: nowIso,
+          measuredUploadSha256: zeroDigest,
+          measuredUploadByteLength: 2,
+          verifiedInputDigestSha256: zeroDigest,
+          measuredOutputDigestSha256: zeroDigest,
+          changedVoxelCount: null,
+          addedVoxelCount: null,
+          removedVoxelCount: null,
+          netDeltaVoxels: null,
+          actualChangedBboxIjk: null,
+          authorizedRoiIjk: null,
+          outOfRoiChangedVoxelCount: 0,
+          executablePluginRejectedCheckPassed: true,
+        },
+      },
+    })
+
+    // 5. Unrecognized measurement payload -> must fail closed (UNRECOGNIZED_SEGMENT_SCOPE)
+    const unknownMeasRef = putPayloadArtifact("meas-unknown", "measurement", {
+      schemaVersion: SCHEMA_VERSION,
+      kind: "measurement",
+      measurementKind: "custom.unrecognized",
+      value: 42,
+    })
+
+    // 6. Create a pending review request targeting segRef (which contains seg-liver + seg-tumor)
+    await registry.execute({
+      operationId: "draft.create",
+      principal: clinician,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b1-draft",
+      input: {
+        base: segRef,
+        draftId: "draft-b1-liver",
+      },
+    })
+    store.saveValidationReport({
+      schemaVersion: SCHEMA_VERSION,
+      validationId: "val-b1-1",
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      candidate: segRef,
+      contentHash: zeroDigest,
+      passed: true,
+      checks: [
+        {
+          checkId: "chk-grid",
+          kind: "spatial-grid",
+          passed: true,
+          message: "Grid verified.",
+        },
+      ],
+      verifiedAt: nowIso,
+      engineVersion: "0.1.0",
+    })
+    store.submitReviewRequest({
+      projectId: "proj-a",
+      reviewId: "rev-liver",
+      draftId: "draft-b1-liver",
+      expectedCandidate: segRef,
+      validationId: "val-b1-1",
+      contentHash: zeroDigest,
+      comparisonBaseline: segRef,
+      summary: {
+        changedSegmentCount: 0,
+        totalSegmentCount: 2,
+        totalAddedVoxels: 0,
+        totalRemovedVoxels: 0,
+        netDeltaVoxels: 0,
+        netVolumeDeltaMm3: 0,
+        netVolumeDeltaMl: 0,
+        changedSlices: [],
+        isEmptyDiff: true,
+      },
+      perSegmentDiffs: [],
+      actorId: "clinician-b1",
+      idempotencyKey: "k-b1-submit-rev",
+      inputHash: "c".repeat(64),
+    })
+
+    // Positive: tumor-only user CAN cite seg-tumor measurement & mesh
+    const okReply = await registry.execute({
+      operationId: "comment.reply",
+      principal: tumorOnly,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b1-committed",
+      input: {
+        commentId: "cmt-b1-tumor",
+        message: "Authorized tumor-only evidence.",
+        evidenceRefs: [
+          { kind: "measurement", artifact: measTumorRef },
+          { kind: "artifact", artifact: meshTumorRef },
+        ],
+      },
+    })
+    expect(okReply.kind).toBe("sync")
+
+    // Fresh keys: ALL unauthorized-segment references MUST fail with 403 SEGMENT_NOT_AUTHORIZED
+    for (const [label, input] of [
+      [
+        "volume measurement (seg-liver)",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized liver measurement",
+          evidenceRefs: [{ kind: "measurement", artifact: measLiverRef }],
+        },
+      ],
+      [
+        "mesh (seg-liver)",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized liver mesh",
+          evidenceRefs: [{ kind: "artifact", artifact: meshLiverRef }],
+        },
+      ],
+      [
+        "components measurement (seg-liver)",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized liver components",
+          evidenceRefs: [{ kind: "measurement", artifact: compLiverRef }],
+        },
+      ],
+      [
+        "algorithm measurement (seg-liver)",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized liver alg measurement",
+          evidenceRefs: [{ kind: "measurement", artifact: algLiverRef }],
+        },
+      ],
+      [
+        "linkedReviewId containing seg-liver",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized review link",
+          linkedReviewId: "rev-liver",
+        },
+      ],
+      [
+        "reviewId containing seg-liver",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized reviewId",
+          reviewId: "rev-liver",
+        },
+      ],
+      [
+        "candidate segmentation containing seg-liver",
+        {
+          commentId: "cmt-b1-tumor",
+          message: "Unauthorized candidate seg",
+          candidate: segRef,
+        },
+      ],
+    ] as const) {
+      await expect(
+        registry.execute({
+          operationId: "comment.reply",
+          principal: tumorOnly,
+          workspaceId: "ws-ms37",
+          projectId: "proj-a",
+          idempotencyKey: `k-b1-fresh-${label}`,
+          input,
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+      })
+
+      // D03 Auth-Before-Idempotency: reusing ALREADY-COMMITTED key "k-b1-committed"
+      // with unauthorized payload MUST return 403 PERMISSION_DENIED (NEVER 409 IDEMPOTENCY_CONFLICT)!
+      await expect(
+        registry.execute({
+          operationId: "comment.reply",
+          principal: tumorOnly,
+          workspaceId: "ws-ms37",
+          projectId: "proj-a",
+          idempotencyKey: "k-b1-committed",
+          input,
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+      })
+    }
+
+    // Fail-closed on unrecognized measurement payload (both fresh key & reused key)
+    for (const key of ["k-b1-unknown-fresh", "k-b1-committed"]) {
+      await expect(
+        registry.execute({
+          operationId: "comment.reply",
+          principal: tumorOnly,
+          workspaceId: "ws-ms37",
+          projectId: "proj-a",
+          idempotencyKey: key,
+          input: {
+            commentId: "cmt-b1-tumor",
+            message: "Unrecognized measurement",
+            evidenceRefs: [{ kind: "measurement", artifact: unknownMeasRef }],
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "UNRECOGNIZED_SEGMENT_SCOPE" }),
+      })
+    }
+  })
+
+  it("enforces B2 mandatory matching sessionId on comment.reply for both targetSessionId-pinned pending and claimed deliveries while preserving unassigned pending compatibility", async () => {
+    const dir = makeTempWorkspaceDir()
+    const store = WorkspaceStore.open({ workspaceDir: dir, workspaceId: "ws-ms37" })
+    openStores.push(store)
+    const { grid, volumeRef, segRef } = seedProject(store, "proj-a")
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+    )
+
+    const clinician = makePrincipal("clinician-b2", FULL_PERMS)
+    const agent = makePrincipal("agent-b2", FULL_PERMS, { actorType: "agent" })
+
+    await registry.execute({
+      operationId: "comment.create",
+      principal: clinician,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-cmt",
+      input: {
+        commentId: "cmt-b2",
+        volume: volumeRef,
+        target: segRef,
+        segmentId: "seg-tumor",
+        frameId: grid.spatial.frameId,
+        anchor: { kind: "point", pointLPS: voxelToLps(grid, 6, 6, 2) },
+        message: "Session binding regression check.",
+      },
+    })
+
+    // Case 1: Pinned pending delivery (targetSessionId = "sess-pinned")
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinician,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-send-pinned",
+      input: {
+        commentId: "cmt-b2",
+        intent: "ask",
+        grantId: "cgrant-b2-pinned",
+        deliveryId: "cdeliv-b2-pinned",
+        targetSessionId: "sess-pinned",
+      },
+    })
+
+    // Omitting sessionId on a targetSessionId-pinned pending delivery MUST fail with 409 DELIVERY_SESSION_MISMATCH!
+    await expect(
+      registry.execute({
+        operationId: "comment.reply",
+        principal: agent,
+        workspaceId: "ws-ms37",
+        projectId: "proj-a",
+        idempotencyKey: "k-b2-reply-pinned-omitted",
+        input: {
+          commentId: "cmt-b2",
+          deliveryId: "cdeliv-b2-pinned",
+          message: "Bypass attempt omitting sessionId on pinned pending delivery",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "REVISION_CONFLICT",
+      details: expect.objectContaining({
+        reason: "DELIVERY_SESSION_MISMATCH",
+        expectedSessionId: "sess-pinned",
+        requestedSessionId: null,
+      }),
+    })
+
+    // Matching sessionId succeeds
+    const pinnedReplyOk = await registry.execute({
+      operationId: "comment.reply",
+      principal: agent,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-reply-pinned-ok",
+      input: {
+        commentId: "cmt-b2",
+        deliveryId: "cdeliv-b2-pinned",
+        sessionId: "sess-pinned",
+        message: "Legitimate pinned session reply.",
+      },
+    })
+    expect(pinnedReplyOk.kind).toBe("sync")
+
+    // Case 2: Claimed delivery (claimedBySessionId = "sess-claimed", claimedByActorId = "agent-b2")
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinician,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-send-claimed",
+      input: {
+        commentId: "cmt-b2",
+        intent: "ask",
+        grantId: "cgrant-b2-claimed",
+        deliveryId: "cdeliv-b2-claimed",
+        targetSessionId: null,
+      },
+    })
+    await registry.execute({
+      operationId: "comment.claimDelivery",
+      principal: agent,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-claim",
+      input: {
+        deliveryId: "cdeliv-b2-claimed",
+        sessionId: "sess-claimed",
+      },
+    })
+
+    // Omitting sessionId on a claimed delivery (even by the SAME actor!) MUST fail with 409 DELIVERY_SESSION_MISMATCH!
+    await expect(
+      registry.execute({
+        operationId: "comment.reply",
+        principal: agent,
+        workspaceId: "ws-ms37",
+        projectId: "proj-a",
+        idempotencyKey: "k-b2-reply-claimed-omitted",
+        input: {
+          commentId: "cmt-b2",
+          deliveryId: "cdeliv-b2-claimed",
+          message: "Bypass attempt omitting sessionId on claimed delivery",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "REVISION_CONFLICT",
+      details: expect.objectContaining({
+        reason: "DELIVERY_SESSION_MISMATCH",
+        claimedBySessionId: "sess-claimed",
+        requestedSessionId: null,
+      }),
+    })
+
+    // Matching sessionId succeeds
+    const claimedReplyOk = await registry.execute({
+      operationId: "comment.reply",
+      principal: agent,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-reply-claimed-ok",
+      input: {
+        commentId: "cmt-b2",
+        deliveryId: "cdeliv-b2-claimed",
+        sessionId: "sess-claimed",
+        message: "Legitimate claimed session reply.",
+      },
+    })
+    expect(claimedReplyOk.kind).toBe("sync")
+
+    // Case 3: Unassigned pending delivery (targetSessionId = null) remains MS-36 compatible without sessionId
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinician,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-send-unassigned",
+      input: {
+        commentId: "cmt-b2",
+        intent: "ask",
+        grantId: "cgrant-b2-unassigned",
+        deliveryId: "cdeliv-b2-unassigned",
+      },
+    })
+    const unassignedReplyOk = await registry.execute({
+      operationId: "comment.reply",
+      principal: agent,
+      workspaceId: "ws-ms37",
+      projectId: "proj-a",
+      idempotencyKey: "k-b2-reply-unassigned-ok",
+      input: {
+        commentId: "cmt-b2",
+        commentGrantId: "cgrant-b2-unassigned",
+        message: "Backward-compatible MS-36 reply without sessionId on unassigned pending delivery.",
+      },
+    })
+    expect(unassignedReplyOk.kind).toBe("sync")
+  })
 })

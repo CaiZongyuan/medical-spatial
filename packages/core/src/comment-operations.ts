@@ -1,4 +1,5 @@
 import {
+  AlgorithmMeasurementPayloadSchema,
   type ArtifactRef,
   ArtifactRefSchema,
   type AuthPrincipal,
@@ -61,18 +62,26 @@ import {
   CommentSendOutputSchema,
   type CommentTargetBaselineStatus,
   CommentTargetBaselineStatusSchema,
+  ComponentsMeasurementPayloadSchema,
   CtVolumePayloadSchema,
   DEFAULT_GEOMETRY_TOLERANCE_MM,
+  DistanceMeasurementPayloadSchema,
   type MaskBboxXYZHalfOpen,
+  MeasurementPayloadSchema,
+  MeshPayloadSchema,
   NiftiVolumePayloadSchema,
   type PhysicalBoundsLPS,
   type RegularGrid,
+  type ReviewRequestRecord,
+  type RevisionRecord,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
+  SegmentationPayloadSchema,
   type SpatialAnchor,
   type SpatialAnchorInput,
   type SpatialCommentRecord,
+  SplitByPlaneMeasurementPayloadSchema,
   type Vec2,
   type Vec3,
   VolumePayloadSchema,
@@ -1269,13 +1278,187 @@ function assertDeliveryAuthorizedInAuthHook(params: {
   return grant
 }
 
+function assertRevisionSegmentsAuthorizedForPrincipal(params: {
+  readonly principal: AuthPrincipal
+  readonly store: WorkspaceStore
+  readonly rev: RevisionRecord
+  readonly actionVerb: string
+}): void {
+  const { principal, store, rev, actionVerb } = params
+  if (getPrincipalAllowedSegments(principal) === null) return
+
+  const failClosed = () => {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Principal "${principal.actorId}" cannot ${actionVerb} ${rev.kind} ${rev.id}@${rev.revision} because its segment scope could not be verified.`,
+      {
+        details: {
+          reason: "UNRECOGNIZED_SEGMENT_SCOPE",
+          artifactId: rev.id,
+          revision: rev.revision,
+          kind: rev.kind,
+        },
+      },
+    )
+  }
+
+  if (rev.kind === "segmentation") {
+    const parsed = SegmentationPayloadSchema.safeParse(rev.payload)
+    if (!parsed.success) {
+      failClosed()
+      return
+    }
+    assertSegmentsAllowedForPrincipal(
+      principal,
+      parsed.data.segments.map((s) => s.segmentId),
+      actionVerb,
+    )
+    return
+  }
+
+  if (rev.kind === "mesh") {
+    const parsed = MeshPayloadSchema.safeParse(rev.payload)
+    if (!parsed.success) {
+      failClosed()
+      return
+    }
+    assertSegmentsAllowedForPrincipal(
+      principal,
+      [parsed.data.segmentId],
+      actionVerb,
+    )
+    return
+  }
+
+  if (rev.kind === "measurement") {
+    const volMeas = MeasurementPayloadSchema.safeParse(rev.payload)
+    if (volMeas.success) {
+      assertSegmentsAllowedForPrincipal(
+        principal,
+        volMeas.data.segments.map((s) => s.segmentId),
+        actionVerb,
+      )
+      return
+    }
+
+    const compMeas = ComponentsMeasurementPayloadSchema.safeParse(rev.payload)
+    if (compMeas.success) {
+      assertSegmentsAllowedForPrincipal(
+        principal,
+        [compMeas.data.sourceSegmentId],
+        actionVerb,
+      )
+      return
+    }
+
+    const distMeas = DistanceMeasurementPayloadSchema.safeParse(rev.payload)
+    if (distMeas.success) {
+      const segIds = new Set<string>()
+      for (const ep of [distMeas.data.endpointA, distMeas.data.endpointB]) {
+        if (ep.segmentId) segIds.add(ep.segmentId)
+        if (ep.sourceKind === "mesh" && ep.sourceArtifact) {
+          const meshRev = store.getRevision(ep.sourceArtifact)
+          if (meshRev && meshRev.kind === "mesh") {
+            const mp = MeshPayloadSchema.safeParse(meshRev.payload)
+            if (!mp.success) {
+              failClosed()
+              return
+            }
+            segIds.add(mp.data.segmentId)
+          }
+        }
+      }
+      for (const src of distMeas.data.sourceProvenance) {
+        if (src.segmentId) segIds.add(src.segmentId)
+      }
+      if (segIds.size > 0) {
+        assertSegmentsAllowedForPrincipal(principal, [...segIds], actionVerb)
+      }
+      return
+    }
+
+    const splitMeas = SplitByPlaneMeasurementPayloadSchema.safeParse(rev.payload)
+    if (splitMeas.success) {
+      const segIds = [
+        ...new Set([
+          splitMeas.data.sourceSegmentId,
+          splitMeas.data.positiveOutput.segmentId,
+          splitMeas.data.negativeOutput.segmentId,
+        ]),
+      ]
+      assertSegmentsAllowedForPrincipal(principal, segIds, actionVerb)
+      return
+    }
+
+    const algMeas = AlgorithmMeasurementPayloadSchema.safeParse(rev.payload)
+    if (algMeas.success) {
+      if (algMeas.data.segmentId) {
+        assertSegmentsAllowedForPrincipal(
+          principal,
+          [algMeas.data.segmentId],
+          actionVerb,
+        )
+        return
+      }
+      if (algMeas.data.sourceSegmentation !== null) {
+        const srcRev = store.getRevision(algMeas.data.sourceSegmentation)
+        if (!srcRev) {
+          failClosed()
+          return
+        }
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          rev: srcRev,
+          actionVerb,
+        })
+      }
+      return
+    }
+
+    // Fail closed on unrecognized measurement payload when principal.allowedSegments is restricted
+    failClosed()
+  }
+}
+
+function assertReviewSegmentsAuthorizedForPrincipal(params: {
+  readonly principal: AuthPrincipal
+  readonly store: WorkspaceStore
+  readonly review: ReviewRequestRecord
+  readonly actionVerb: string
+}): void {
+  if (getPrincipalAllowedSegments(params.principal) === null) return
+  const candRev = params.store.getRevision(params.review.candidate)
+  if (!candRev) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Principal "${params.principal.actorId}" cannot ${params.actionVerb} review "${params.review.reviewId}" because its candidate segment scope could not be verified.`,
+      {
+        details: {
+          reason: "UNRECOGNIZED_SEGMENT_SCOPE",
+          reviewId: params.review.reviewId,
+          artifactId: params.review.candidate.id,
+          revision: params.review.candidate.revision,
+        },
+      },
+    )
+  }
+  assertRevisionSegmentsAuthorizedForPrincipal({
+    principal: params.principal,
+    store: params.store,
+    rev: candRev,
+    actionVerb: params.actionVerb,
+  })
+}
+
 function validateSingleEvidenceRef(params: {
+  readonly principal: AuthPrincipal
   readonly store: WorkspaceStore
   readonly projectId: string
   readonly ref: CommentEvidenceRef
   readonly requireExists: boolean
 }): void {
-  const { store, projectId, ref, requireExists } = params
+  const { principal, store, projectId, ref, requireExists } = params
   if (ref.kind === "artifact" || ref.kind === "measurement") {
     const rev = store.getRevision(ref.artifact)
     if (!rev) {
@@ -1302,6 +1485,12 @@ function validateSingleEvidenceRef(params: {
         },
       )
     }
+    assertRevisionSegmentsAuthorizedForPrincipal({
+      principal,
+      store,
+      rev,
+      actionVerb: "cite evidence for",
+    })
     return
   }
 
@@ -1323,9 +1512,18 @@ function validateSingleEvidenceRef(params: {
       { details: { reason: "CROSS_PROJECT_EVIDENCE", assetId, projectId } },
     )
   }
+  const exportScope = store.getExportAssetScope(assetId)
+  if (exportScope && exportScope.segmentIds.length > 0) {
+    assertSegmentsAllowedForPrincipal(
+      principal,
+      exportScope.segmentIds,
+      "cite evidence for",
+    )
+  }
 }
 
 function assertEvidenceRefsAuthorizedInAuthHook(params: {
+  readonly principal: AuthPrincipal
   readonly store: WorkspaceStore
   readonly projectId: string
   readonly rawEvidenceRefs: unknown
@@ -1335,6 +1533,7 @@ function assertEvidenceRefsAuthorizedInAuthHook(params: {
     const parsed = CommentEvidenceRefSchema.safeParse(item)
     if (!parsed.success) continue
     validateSingleEvidenceRef({
+      principal: params.principal,
       store: params.store,
       projectId: params.projectId,
       ref: parsed.data,
@@ -1344,12 +1543,14 @@ function assertEvidenceRefsAuthorizedInAuthHook(params: {
 }
 
 function validateEvidenceRefsForProject(params: {
+  readonly principal: AuthPrincipal
   readonly store: WorkspaceStore
   readonly projectId: string
   readonly evidenceRefs: readonly CommentEvidenceRef[]
 }): void {
   for (const ref of params.evidenceRefs) {
     validateSingleEvidenceRef({
+      principal: params.principal,
       store: params.store,
       projectId: params.projectId,
       ref,
@@ -2311,12 +2512,20 @@ export function registerBuiltinCommentOperations(
       const parsedCand = ArtifactRefSchema.safeParse(raw.candidate)
       if (parsedCand.success) {
         const rev = store.getRevision(parsedCand.data)
-        if (rev && rev.projectId !== projectId) {
-          throw new CoreStoreError(
-            "PERMISSION_DENIED",
-            `Candidate ${parsedCand.data.id}@${parsedCand.data.revision} does not belong to project "${projectId}".`,
-            { details: { projectId, artifactId: parsedCand.data.id } },
-          )
+        if (rev) {
+          if (rev.projectId !== projectId) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Candidate ${parsedCand.data.id}@${parsedCand.data.revision} does not belong to project "${projectId}".`,
+              { details: { projectId, artifactId: parsedCand.data.id } },
+            )
+          }
+          assertRevisionSegmentsAuthorizedForPrincipal({
+            principal,
+            store,
+            rev,
+            actionVerb: "attach candidate for",
+          })
         }
       }
       for (const candidateReviewId of [raw.reviewId, raw.linkedReviewId]) {
@@ -2324,18 +2533,27 @@ export function registerBuiltinCommentOperations(
           const parsedRev = SafeIdSchema.safeParse(candidateReviewId)
           if (parsedRev.success) {
             const review = store.getReviewRequest(parsedRev.data)
-            if (review && review.projectId !== projectId) {
-              throw new CoreStoreError(
-                "PERMISSION_DENIED",
-                `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
-                { details: { reviewId: review.reviewId, projectId } },
-              )
+            if (review) {
+              if (review.projectId !== projectId) {
+                throw new CoreStoreError(
+                  "PERMISSION_DENIED",
+                  `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
+                  { details: { reviewId: review.reviewId, projectId } },
+                )
+              }
+              assertReviewSegmentsAuthorizedForPrincipal({
+                principal,
+                store,
+                review,
+                actionVerb: "link review for",
+              })
             }
           }
         }
       }
 
       assertEvidenceRefsAuthorizedInAuthHook({
+        principal,
         store,
         projectId,
         rawEvidenceRefs: raw.evidenceRefs,
@@ -2441,6 +2659,12 @@ export function registerBuiltinCommentOperations(
             { details: { candidate: input.candidate, projectId } },
           )
         }
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          rev,
+          actionVerb: "attach candidate for",
+        })
       }
       if (effectiveReviewId) {
         const review = ctx.store.getReviewRequest(effectiveReviewId)
@@ -2458,10 +2682,17 @@ export function registerBuiltinCommentOperations(
             { details: { reviewId: effectiveReviewId, projectId } },
           )
         }
+        assertReviewSegmentsAuthorizedForPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          review,
+          actionVerb: "link review for",
+        })
       }
 
       const evidenceRefs = input.evidenceRefs ?? []
       validateEvidenceRefsForProject({
+        principal: ctx.principal,
         store: ctx.store,
         projectId,
         evidenceRefs,
