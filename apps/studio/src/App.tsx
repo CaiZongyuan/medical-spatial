@@ -2287,6 +2287,7 @@ function StudioWorkbenchShell({
               }
               onReturnToProject={() => navigateToProject(activeStudy.projectId)}
               onRefreshStudy={() => refreshSingleProject(activeStudy.projectId)}
+              onUnauthorized={() => setConnectionOpen(true)}
             />
           ) : null}
         </main>

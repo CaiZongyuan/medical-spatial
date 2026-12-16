@@ -492,6 +492,22 @@ import {
   WorkerExportSegRequestSchema,
   WorkerExportSegResponseSchema,
 } from "./export.js"
+import {
+  SceneCamera3DSchema,
+  SceneInspectInputSchema,
+  SceneInspectOutputSchema,
+  SceneLayoutModeSchema,
+  SceneListInputSchema,
+  SceneListItemSchema,
+  SceneListOutputSchema,
+  ScenePayloadSchema,
+  ScenePinnedDigestsSchema,
+  ScenePlaneSchema,
+  SceneSaveInputSchema,
+  SceneSaveOutputSchema,
+  SceneSegmentAppearanceSchema,
+  SceneViewportStateSchema,
+} from "./scene.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
@@ -508,6 +524,7 @@ export * from "./operations.js"
 export * from "./paths.js"
 export * from "./projects.js"
 export * from "./review.js"
+export * from "./scene.js"
 export * from "./scheduler.js"
 export * from "./segment-ops.js"
 export * from "./service.js"
@@ -1118,6 +1135,20 @@ export interface ContractJsonSchemas {
     WorkerExportMeshData: Record<string, unknown>
     WorkerExportMeshRequest: Record<string, unknown>
     WorkerExportMeshResponse: Record<string, unknown>
+    SceneLayoutMode: Record<string, unknown>
+    ScenePlane: Record<string, unknown>
+    SceneCamera3D: Record<string, unknown>
+    SceneSegmentAppearance: Record<string, unknown>
+    SceneViewportState: Record<string, unknown>
+    ScenePinnedDigests: Record<string, unknown>
+    ScenePayload: Record<string, unknown>
+    SceneSaveInput: Record<string, unknown>
+    SceneSaveOutput: Record<string, unknown>
+    SceneInspectInput: Record<string, unknown>
+    SceneInspectOutput: Record<string, unknown>
+    SceneListInput: Record<string, unknown>
+    SceneListItem: Record<string, unknown>
+    SceneListOutput: Record<string, unknown>
   }
 }
 
@@ -2548,6 +2579,58 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       WorkerExportMeshResponse: z.toJSONSchema(
         WorkerExportMeshResponseSchema,
       ) as Record<string, unknown>,
+      SceneLayoutMode: z.toJSONSchema(SceneLayoutModeSchema) as Record<
+        string,
+        unknown
+      >,
+      ScenePlane: z.toJSONSchema(ScenePlaneSchema) as Record<string, unknown>,
+      SceneCamera3D: z.toJSONSchema(SceneCamera3DSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneSegmentAppearance: z.toJSONSchema(
+        SceneSegmentAppearanceSchema,
+      ) as Record<string, unknown>,
+      SceneViewportState: z.toJSONSchema(SceneViewportStateSchema) as Record<
+        string,
+        unknown
+      >,
+      ScenePinnedDigests: z.toJSONSchema(ScenePinnedDigestsSchema) as Record<
+        string,
+        unknown
+      >,
+      ScenePayload: z.toJSONSchema(ScenePayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneSaveInput: z.toJSONSchema(SceneSaveInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneSaveOutput: z.toJSONSchema(SceneSaveOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneInspectInput: z.toJSONSchema(SceneInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneInspectOutput: z.toJSONSchema(SceneInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneListInput: z.toJSONSchema(SceneListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneListItem: z.toJSONSchema(SceneListItemSchema) as Record<
+        string,
+        unknown
+      >,
+      SceneListOutput: z.toJSONSchema(SceneListOutputSchema) as Record<
+        string,
+        unknown
+      >,
     },
   }
 }
