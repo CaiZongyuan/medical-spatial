@@ -49,7 +49,10 @@ import {
   resolveDefaultResearchExecutorAdapter,
 } from "./exec-adapter.js"
 import type { OperationRegistry } from "./operation-registry.js"
-import { resolveEffectivePrincipalForGrant } from "./run-operations.js"
+import {
+  assertRunAuthorizedForPrincipal,
+  resolveEffectivePrincipalForGrant,
+} from "./run-operations.js"
 import {
   assertRevisionSegmentsAuthorizedForPrincipal,
   assertSegmentsAllowedForPrincipal,
@@ -210,6 +213,7 @@ function resolveExecCommentGrant(params: {
   readonly projectId: string
   readonly inputCommentGrantId?: string | null
   readonly runCommentGrantId?: string | null
+  readonly hasRun?: boolean
   readonly requireActive: boolean
   readonly actionVerb: string
 }): {
@@ -223,6 +227,7 @@ function resolveExecCommentGrant(params: {
     projectId,
     inputCommentGrantId,
     runCommentGrantId,
+    hasRun = false,
     requireActive,
     actionVerb,
   } = params
@@ -266,12 +271,12 @@ function resolveExecCommentGrant(params: {
 
   if (
     principalGrantId !== null &&
-    cleanRunGrantId !== null &&
+    (hasRun || cleanRunGrantId !== null) &&
     principalGrantId !== cleanRunGrantId
   ) {
     throw new CoreStoreError(
       "PERMISSION_DENIED",
-      `Research run is bound to comment grant "${cleanRunGrantId}", which does not match principal commentGrantId "${principalGrantId}".`,
+      `Research run is bound to comment grant "${cleanRunGrantId ?? "none"}", which does not match principal commentGrantId "${principalGrantId}".`,
       {
         details: {
           reason: "COMMENT_GRANT_MISMATCH",
@@ -284,12 +289,12 @@ function resolveExecCommentGrant(params: {
 
   if (
     cleanInputGrantId !== null &&
-    cleanRunGrantId !== null &&
+    (hasRun || cleanRunGrantId !== null) &&
     cleanInputGrantId !== cleanRunGrantId
   ) {
     throw new CoreStoreError(
       "PERMISSION_DENIED",
-      `Input commentGrantId "${cleanInputGrantId}" does not match research run comment grant "${cleanRunGrantId}".`,
+      `Input commentGrantId "${cleanInputGrantId}" does not match research run comment grant "${cleanRunGrantId ?? "none"}".`,
       {
         details: {
           reason: "COMMENT_GRANT_MISMATCH",
@@ -565,25 +570,21 @@ export function registerBuiltinExecOperations(
           : {}
 
       let runCommentGrantId: string | null = null
+      let hasRun = false
       if (typeof raw.runId === "string" && raw.runId.trim().length > 0) {
         const parsedRunId = SafeIdSchema.safeParse(raw.runId.trim())
         if (parsedRunId.success) {
           const run = store.getResearchRun(parsedRunId.data)
           if (run) {
-            if (run.projectId !== projectId) {
-              throw new CoreStoreError(
-                "PERMISSION_DENIED",
-                `Research run "${run.runId}" does not belong to project "${projectId}".`,
-                {
-                  details: {
-                    reason: "CROSS_PROJECT_RUN",
-                    runId: run.runId,
-                    projectId,
-                  },
-                },
-              )
-            }
+            hasRun = true
             runCommentGrantId = run.commentGrantId
+            assertRunAuthorizedForPrincipal({
+              principal,
+              store,
+              projectId,
+              run,
+              actionVerb: "request research execution authorization for",
+            })
           }
         }
       }
@@ -596,6 +597,7 @@ export function registerBuiltinExecOperations(
         projectId,
         inputCommentGrantId: rawGrantId,
         runCommentGrantId,
+        hasRun,
         requireActive: true,
         actionVerb: "request research execution authorization for",
       })
@@ -680,19 +682,13 @@ export function registerBuiltinExecOperations(
           { details: { runId: input.runId } },
         )
       }
-      if (run.projectId !== ctx.projectId) {
-        throw new CoreStoreError(
-          "PERMISSION_DENIED",
-          `Research run "${input.runId}" does not belong to project "${ctx.projectId}".`,
-          {
-            details: {
-              reason: "CROSS_PROJECT_RUN",
-              runId: input.runId,
-              projectId: ctx.projectId,
-            },
-          },
-        )
-      }
+      assertRunAuthorizedForPrincipal({
+        principal: ctx.principal,
+        store: ctx.store,
+        projectId: ctx.projectId,
+        run,
+        actionVerb: "request research execution authorization for",
+      })
 
       const grantCtx = resolveExecCommentGrant({
         principal: ctx.principal,
@@ -700,6 +696,7 @@ export function registerBuiltinExecOperations(
         projectId: ctx.projectId,
         inputCommentGrantId: input.commentGrantId ?? null,
         runCommentGrantId: run.commentGrantId,
+        hasRun: true,
         requireActive: true,
         actionVerb: "request research execution authorization for",
       })
@@ -1048,7 +1045,7 @@ export function registerBuiltinExecOperations(
     permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
     idempotencyRequired: false,
     projectScoped: true,
-    assertAuthorized({ workspaceId, projectId, rawInput, resolveStore }) {
+    assertAuthorized({ principal, workspaceId, projectId, rawInput, resolveStore }) {
       if (!projectId) return
       const store = resolveStore(workspaceId)
       const raw =
@@ -1059,18 +1056,14 @@ export function registerBuiltinExecOperations(
         const parsedRunId = SafeIdSchema.safeParse(raw.runId.trim())
         if (parsedRunId.success) {
           const run = store.getResearchRun(parsedRunId.data)
-          if (run && run.projectId !== projectId) {
-            throw new CoreStoreError(
-              "PERMISSION_DENIED",
-              `Research run "${run.runId}" does not belong to project "${projectId}".`,
-              {
-                details: {
-                  reason: "CROSS_PROJECT_RUN",
-                  runId: run.runId,
-                  projectId,
-                },
-              },
-            )
+          if (run) {
+            assertRunAuthorizedForPrincipal({
+              principal,
+              store,
+              projectId,
+              run,
+              actionVerb: "list execution authorizations for",
+            })
           }
         }
       }
@@ -1088,6 +1081,18 @@ export function registerBuiltinExecOperations(
           `Project "${ctx.projectId}" does not exist.`,
           { details: { projectId: ctx.projectId } },
         )
+      }
+      if (input.runId) {
+        const run = ctx.store.getResearchRun(input.runId)
+        if (run) {
+          assertRunAuthorizedForPrincipal({
+            principal: ctx.principal,
+            store: ctx.store,
+            projectId: ctx.projectId,
+            run,
+            actionVerb: "list execution authorizations for",
+          })
+        }
       }
 
       const listed = ctx.store.listExecAuthorizations({
@@ -1376,7 +1381,10 @@ export function registerBuiltinExecOperations(
         input.lockfileSha256 ?? effectiveEnvLock.lockfileSha256
       if (
         effectiveLockfileSha256 !== card.environmentLock.lockfileSha256 ||
-        effectiveEnvLock.lockfileSha256 !== card.environmentLock.lockfileSha256
+        effectiveEnvLock.lockfileSha256 !== card.environmentLock.lockfileSha256 ||
+        (input.lockfileSha256 !== undefined &&
+          input.environmentLock !== undefined &&
+          input.lockfileSha256 !== input.environmentLock.lockfileSha256)
       ) {
         mutatedFields.push("environmentLock.lockfileSha256")
       }
@@ -1432,6 +1440,7 @@ export function registerBuiltinExecOperations(
       })
 
       if (
+        mutatedFields.length > 0 ||
         candidateBindingDigestSha256 !== card.bindingDigestSha256 ||
         (input.expectedBindingDigestSha256 !== undefined &&
           input.expectedBindingDigestSha256 !== card.bindingDigestSha256)
@@ -1606,25 +1615,75 @@ export function registerBuiltinExecOperations(
       }
 
       // 8. Execute through pluggable ResearchExecutorAdapter (mock in MS-64, isolated Python in MS-65)
-      const adapterResult = await adapter.execute(
-        {
-          executionId,
-          authorizationId: card.authorizationId,
-          workspaceId: ctx.workspaceId,
-          projectId: ctx.projectId,
-          runId: card.runId,
-          bindingDigestSha256: card.bindingDigestSha256,
-          executedBy: ctx.principal.actorId,
-          commentGrantId: card.commentGrantId,
-          codeSource: card.codeSource,
-          codeSha256: card.codeSha256,
-          environmentLock: card.environmentLock,
-          inputScope: card.inputScope,
-          resourceBudget: card.resourceBudget,
-          expectedOutputs: card.expectedOutputs,
-        },
-        { signal: ctx.signal },
-      )
+      let adapterResult: Awaited<ReturnType<ResearchExecutorAdapter["execute"]>>
+      try {
+        adapterResult = await adapter.execute(
+          {
+            executionId,
+            authorizationId: card.authorizationId,
+            workspaceId: ctx.workspaceId,
+            projectId: ctx.projectId,
+            runId: card.runId,
+            bindingDigestSha256: card.bindingDigestSha256,
+            executedBy: ctx.principal.actorId,
+            commentGrantId: card.commentGrantId,
+            codeSource: card.codeSource,
+            codeSha256: card.codeSha256,
+            environmentLock: card.environmentLock,
+            inputScope: card.inputScope,
+            resourceBudget: card.resourceBudget,
+            expectedOutputs: card.expectedOutputs,
+          },
+          { signal: ctx.signal },
+        )
+      } catch (err) {
+        const sanitizedMsg = sanitizePublicMessage(
+          err instanceof Error
+            ? err.message
+            : "Research executor adapter threw an unexpected error.",
+          "Research executor adapter threw an unexpected error.",
+        )
+        const errorCode =
+          err instanceof CoreStoreError ? err.code : "WORKER_FAILED"
+        try {
+          ctx.store.recordExecExecutionReceipt({
+            executionId,
+            authorizationId: card.authorizationId,
+            projectId: ctx.projectId,
+            runId: card.runId,
+            bindingDigestSha256: card.bindingDigestSha256,
+            executedBy: ctx.principal.actorId,
+            sandboxKind: liveExecutorStatus.sandboxKind,
+            status: "failed",
+            exitCode: -1,
+            durationMs: 0,
+            outputDigestSha256: null,
+            outputByteLength: 0,
+            summary: {
+              crashed: true,
+              bindingDigestSha256: card.bindingDigestSha256,
+            },
+            outputArtifacts: [],
+            errorCode,
+            errorMessage: sanitizedMsg,
+            nowIso: nowIsoFn(),
+          })
+        } catch {
+          // Do not mask the primary executor failure if receipt persistence also fails
+        }
+        if (err instanceof CoreStoreError) {
+          throw err
+        }
+        throw new CoreStoreError("WORKER_FAILED", sanitizedMsg, {
+          retryable: false,
+          cause: err,
+          details: {
+            reason: "EXEC_ADAPTER_THREW",
+            authorizationId: card.authorizationId,
+            executionId,
+          },
+        })
+      }
 
       // 9. Persist execution receipt & Research Run audit step (NEVER mutating approvedHead!)
       const persisted = ctx.store.recordExecExecutionReceipt({

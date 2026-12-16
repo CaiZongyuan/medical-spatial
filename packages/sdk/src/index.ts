@@ -2870,7 +2870,7 @@ export class ProjectClient {
     listAuthorizations: (
       options?: ExecListAuthorizationsOptions,
     ) => Promise<ExecListAuthorizationsOutput>
-    run: (options: ExecRunOptions) => Promise<ExecRunOutput>
+    run: (options: ExecRunOptions) => Promise<ExecRunResult>
   }
 
   constructor(
@@ -5793,7 +5793,7 @@ export class ProjectClient {
     return ExecListAuthorizationsOutputSchema.parse(syncRes.data)
   }
 
-  async runExecAuthorization(options: ExecRunOptions): Promise<ExecRunOutput> {
+  async runExecAuthorization(options: ExecRunOptions): Promise<ExecRunResult> {
     const res = await this.executeOperation<ExecRunOutput>(
       "exec.run",
       {
@@ -5826,10 +5826,20 @@ export class ProjectClient {
           ? { writeIntent: options.writeIntent }
           : {}),
       },
-      { signal: options.signal },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
     )
     const syncRes = assertSyncOperationResponse(res, "exec.run")
-    return ExecRunOutputSchema.parse(syncRes.data)
+    const data = ExecRunOutputSchema.parse(syncRes.data)
+    return {
+      ...data,
+      ...(syncRes.receipt
+        ? { operationReceipt: OperationReceiptSchema.parse(syncRes.receipt) }
+        : {}),
+      replayed: Boolean(syncRes.replayed),
+    }
   }
 
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
@@ -8481,5 +8491,11 @@ export interface ExecRunOptions {
   readonly inputScope?: ExecInputScopeInput
   readonly resourceBudget?: Partial<ExecResourceBudget>
   readonly writeIntent?: ExecWriteIntent
+  readonly idempotencyKey?: string
   readonly signal?: AbortSignal
+}
+
+export interface ExecRunResult extends ExecRunOutput {
+  readonly operationReceipt?: OperationReceipt
+  readonly replayed: boolean
 }

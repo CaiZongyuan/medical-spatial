@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs"
+import { DatabaseSync } from "node:sqlite"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -1363,6 +1364,32 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
 
     const projA = seedProjectWithVolumeSegAndRun(store, "proj-a")
     const projB = seedProjectWithVolumeSegAndRun(store, "proj-b")
+    // Create a volume-only run in proj-a so liver-only specialist is authorized for the run itself
+    const liverOnlyRun = store.createResearchRun({
+      runId: "run-proj-a-liver",
+      projectId: "proj-a",
+      title: "Liver-only run",
+      question: null,
+      initiatorActorId: "liver-specialist",
+      initiatorActorType: "human",
+      inputRevisions: [
+        {
+          role: "volume",
+          artifact: projA.volRef,
+          kind: "volume",
+          contentSha256: projA.volSha,
+          segmentIds: [],
+        },
+      ],
+      commentId: null,
+      deliveryId: null,
+      commentGrantId: null,
+      budget: ResearchRunBudgetSchema.parse({}),
+      idempotencyKey: "seed-run-proj-a-liver",
+      inputHash: sha256Bytes(new TextEncoder().encode("seed-run-proj-a-liver")),
+      operationVersion: "1.0.0",
+      buildOutput: (r) => ({ run: r.run }),
+    })
     const mockAdapter = new MockResearchExecutorAdapter({ mode: "accept" })
     const registry = registerDefaultCoreOperations(
       new OperationRegistry({ resolveStore: () => store }),
@@ -1388,7 +1415,7 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
         projectId: "proj-a",
         idempotencyKey: "req-seg-out",
         input: {
-          runId: projA.runId,
+          runId: liverOnlyRun.run.runId,
           purpose: "Try reading unauthorized spleen segment",
           expectedOutputs: { kind: "summary", description: "Spleen stats" },
           codeSource: SAMPLE_PYTHON_CODE,
@@ -1396,6 +1423,32 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
           inputScope: {
             inputRevisions: [projA.volRef],
             allowedSegments: ["seg-spleen"],
+            readOnlyInputs: true,
+            writeIntent: "read_only_stats",
+          },
+        },
+      }),
+      "PERMISSION_DENIED",
+      "SEGMENT_NOT_AUTHORIZED",
+    )
+
+    // 1b. Run pinning unauthorized segment ('seg-spleen') also fails closed with 403 BEFORE idempotency
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.requestAuthorization",
+        principal: liverOnly,
+        workspaceId: "ws-ms64",
+        projectId: "proj-a",
+        idempotencyKey: "req-run-seg-out",
+        input: {
+          runId: projA.runId,
+          purpose: "Try attaching to run pinning spleen segment",
+          expectedOutputs: { kind: "summary", description: "Liver stats" },
+          codeSource: SAMPLE_PYTHON_CODE,
+          environmentLock: SAMPLE_ENV_LOCK,
+          inputScope: {
+            inputRevisions: [projA.volRef],
+            allowedSegments: ["seg-liver"],
             readOnlyInputs: true,
             writeIntent: "read_only_stats",
           },
@@ -1468,7 +1521,7 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
           idempotencyKey: "req-liver-ok",
           input: {
             authorizationId: "execauth-liver-ok",
-            runId: projA.runId,
+            runId: liverOnlyRun.run.runId,
             purpose: "Authorized liver stats",
             expectedOutputs: { kind: "summary", description: "Liver stats" },
             codeSource: SAMPLE_PYTHON_CODE,
@@ -1500,7 +1553,7 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
         idempotencyKey: "req-liver-ok",
         input: {
           authorizationId: "execauth-liver-ok",
-          runId: projA.runId,
+          runId: liverOnlyRun.run.runId,
           purpose: "Authorized liver stats",
           expectedOutputs: { kind: "summary", description: "Liver stats" },
           codeSource: SAMPLE_PYTHON_CODE,
@@ -1543,5 +1596,468 @@ describe("MS-64 (EXEC-01.a) Research Execution Authorization Card & One-Shot CAS
       ).response.data,
     )
     expect(listed.items).toHaveLength(0)
+  })
+
+  it("B1 regression: rejects comment-grant caller targeting unbound human runs or other-grant runs on requestAuthorization (fresh & reused key) and listAuthorizations", async () => {
+    const wsDir = makeTempDir("ms64-b1-grant-iso-")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms64",
+    })
+    openStores.push(store)
+
+    const seeded = seedProjectWithVolumeSegAndRun(store, "proj-b1")
+    const mockAdapter = new MockResearchExecutorAdapter({ mode: "accept" })
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+      { researchExecutorAdapter: mockAdapter },
+    )
+
+    const human = makePrincipal("dr-owner", { actorType: "human" })
+
+    // Create two distinct ask comment grants
+    const createGrant = async (suffix: string) => {
+      const cmt = await registry.execute({
+        operationId: "comment.create",
+        principal: human,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        idempotencyKey: `b1-cmt-${suffix}`,
+        input: {
+          volume: seeded.volRef,
+          target: seeded.segRef,
+          segmentIds: ["seg-liver"],
+          frameId: "frame-proj-b1",
+          anchor: { kind: "point", pointLPS: [0, 0, 0] },
+          message: `Comment ${suffix}`,
+        },
+      })
+      const commentId = (
+        cmt.response.data as { comment: { commentId: string } }
+      ).comment.commentId
+      const sent = await registry.execute({
+        operationId: "comment.send",
+        principal: human,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        idempotencyKey: `b1-send-${suffix}`,
+        input: {
+          commentId,
+          intent: "ask",
+          targetSessionId: `sess-${suffix}`,
+        },
+      })
+      return {
+        commentId,
+        grantId: (sent.response.data as { grant: { grantId: string } }).grant
+          .grantId,
+      }
+    }
+
+    const g1 = await createGrant("g1")
+    const g2 = await createGrant("g2")
+
+    const grant1Agent = makePrincipal("agent-g1", {
+      actorType: "agent",
+      commentGrantId: g1.grantId,
+      allowedSegments: ["seg-liver"],
+    })
+    const grant2Agent = makePrincipal("agent-g2", {
+      actorType: "agent",
+      commentGrantId: g2.grantId,
+      allowedSegments: ["seg-liver"],
+    })
+
+    // Create bound runs for g1 and g2, plus an unbound human run (seeded.runId has commentGrantId === null)
+    const unboundHumanRun = store.createResearchRun({
+      runId: "run-unbound-human",
+      projectId: "proj-b1",
+      title: "Unbound human run",
+      question: null,
+      initiatorActorId: "dr-owner",
+      initiatorActorType: "human",
+      inputRevisions: [
+        {
+          role: "volume",
+          artifact: seeded.volRef,
+          kind: "volume",
+          contentSha256: seeded.volSha,
+          segmentIds: [],
+        },
+      ],
+      commentId: null,
+      deliveryId: null,
+      commentGrantId: null,
+      budget: ResearchRunBudgetSchema.parse({}),
+      idempotencyKey: "seed-run-unbound",
+      inputHash: sha256Bytes(new TextEncoder().encode("seed-run-unbound")),
+      operationVersion: "1.0.0",
+      buildOutput: (r) => ({ run: r.run }),
+    })
+
+    await registry.execute({
+      operationId: "run.create",
+      principal: grant1Agent,
+      workspaceId: "ws-ms64",
+      projectId: "proj-b1",
+      idempotencyKey: "b1-run-g1",
+      input: {
+        runId: "run-bound-g1",
+        title: "Bound run G1",
+        commentId: g1.commentId,
+        commentGrantId: g1.grantId,
+        inputRevisions: [{ role: "volume", artifact: seeded.volRef }],
+      },
+    })
+    await registry.execute({
+      operationId: "run.create",
+      principal: grant2Agent,
+      workspaceId: "ws-ms64",
+      projectId: "proj-b1",
+      idempotencyKey: "b1-run-g2",
+      input: {
+        runId: "run-bound-g2",
+        title: "Bound run G2",
+        commentId: g2.commentId,
+        commentGrantId: g2.grantId,
+        inputRevisions: [{ role: "volume", artifact: seeded.volRef }],
+      },
+    })
+
+    // First commit a valid authorization on grant1's own bound run using key 'b1-committed-key'
+    await registry.execute({
+      operationId: "exec.requestAuthorization",
+      principal: grant1Agent,
+      workspaceId: "ws-ms64",
+      projectId: "proj-b1",
+      idempotencyKey: "b1-committed-key",
+      input: {
+        authorizationId: "execauth-b1-ok",
+        runId: "run-bound-g1",
+        purpose: "Authorized calculation on own bound run",
+        expectedOutputs: { kind: "summary", description: "Summary" },
+        codeSource: SAMPLE_PYTHON_CODE,
+        environmentLock: SAMPLE_ENV_LOCK,
+        inputScope: {
+          inputRevisions: [seeded.volRef],
+          allowedSegments: ["seg-liver"],
+          readOnlyInputs: true,
+          writeIntent: "read_only_stats",
+        },
+      },
+    })
+
+    // 1. Grant-bound caller targeting unbound human run with FRESH key -> 403 COMMENT_GRANT_MISMATCH
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.requestAuthorization",
+        principal: grant1Agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        idempotencyKey: "b1-fresh-unbound-key",
+        input: {
+          runId: unboundHumanRun.run.runId,
+          purpose: "Attempt binding to unbound human run",
+          expectedOutputs: { kind: "summary", description: "Summary" },
+          codeSource: SAMPLE_PYTHON_CODE,
+          environmentLock: SAMPLE_ENV_LOCK,
+          inputScope: {
+            inputRevisions: [seeded.volRef],
+            allowedSegments: ["seg-liver"],
+            readOnlyInputs: true,
+            writeIntent: "read_only_stats",
+          },
+        },
+      }),
+      "PERMISSION_DENIED",
+      "COMMENT_GRANT_MISMATCH",
+    )
+
+    // 2. Grant-bound caller targeting unbound human run with REUSED committed key -> 403 BEFORE idempotency (NOT 409!)
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.requestAuthorization",
+        principal: grant1Agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        idempotencyKey: "b1-committed-key",
+        input: {
+          runId: unboundHumanRun.run.runId,
+          purpose: "Attempt binding to unbound human run with reused key",
+          expectedOutputs: { kind: "summary", description: "Summary" },
+          codeSource: SAMPLE_PYTHON_CODE,
+          environmentLock: SAMPLE_ENV_LOCK,
+          inputScope: {
+            inputRevisions: [seeded.volRef],
+            allowedSegments: ["seg-liver"],
+            readOnlyInputs: true,
+            writeIntent: "read_only_stats",
+          },
+        },
+      }),
+      "PERMISSION_DENIED",
+      "COMMENT_GRANT_MISMATCH",
+    )
+
+    // 3. Unbound principal passing explicit input.commentGrantId on unbound run -> 403 COMMENT_GRANT_MISMATCH
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.requestAuthorization",
+        principal: human,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        idempotencyKey: "b1-explicit-grant-on-unbound",
+        input: {
+          runId: unboundHumanRun.run.runId,
+          commentGrantId: g1.grantId,
+          purpose: "Explicit grant on unbound run",
+          expectedOutputs: { kind: "summary", description: "Summary" },
+          codeSource: SAMPLE_PYTHON_CODE,
+          environmentLock: SAMPLE_ENV_LOCK,
+          inputScope: {
+            inputRevisions: [seeded.volRef],
+            allowedSegments: ["seg-liver"],
+            readOnlyInputs: true,
+            writeIntent: "read_only_stats",
+          },
+        },
+      }),
+      "PERMISSION_DENIED",
+      "COMMENT_GRANT_MISMATCH",
+    )
+
+    // 4. Grant-bound caller filtering exec.listAuthorizations by unbound run OR another grant's run -> 403 COMMENT_GRANT_MISMATCH
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.listAuthorizations",
+        principal: grant1Agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        input: { runId: unboundHumanRun.run.runId },
+      }),
+      "PERMISSION_DENIED",
+      "COMMENT_GRANT_MISMATCH",
+    )
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.listAuthorizations",
+        principal: grant1Agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b1",
+        input: { runId: "run-bound-g2" },
+      }),
+      "PERMISSION_DENIED",
+      "COMMENT_GRANT_MISMATCH",
+    )
+
+    // Own bound run lists cleanly
+    const ownList = ExecListAuthorizationsOutputSchema.parse(
+      (
+        await registry.execute({
+          operationId: "exec.listAuthorizations",
+          principal: grant1Agent,
+          workspaceId: "ws-ms64",
+          projectId: "proj-b1",
+          input: { runId: "run-bound-g1" },
+        })
+      ).response.data,
+    )
+    expect(ownList.totalCount).toBe(1)
+    expect(ownList.items[0]?.authorizationId).toBe("execauth-b1-ok")
+  })
+
+  it("B2 & crash-safety regression: rejects stored revision digest tampering and contradictory input pairs with 403 EXEC_BINDING_MISMATCH, and records failed receipt if adapter.execute() throws", async () => {
+    const wsDir = makeTempDir("ms64-b2-tamper-")
+    const store = WorkspaceStore.open({
+      workspaceDir: wsDir,
+      workspaceId: "ws-ms64",
+    })
+    openStores.push(store)
+
+    const seeded = seedProjectWithVolumeSegAndRun(store, "proj-b2")
+    let throwInAdapter = false
+    const mockAdapter = new MockResearchExecutorAdapter({
+      mode: "accept",
+      onExecute: () => {
+        if (throwInAdapter) {
+          throw new Error("Simulated sandbox crash inside isolated worker")
+        }
+      },
+    })
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+      { researchExecutorAdapter: mockAdapter },
+    )
+
+    const agent = makePrincipal("agent-b2", { actorType: "agent" })
+    const human = makePrincipal("human-b2", { actorType: "human" })
+
+    const req = ExecRequestAuthorizationOutputSchema.parse(
+      (
+        await registry.execute({
+          operationId: "exec.requestAuthorization",
+          principal: agent,
+          workspaceId: "ws-ms64",
+          projectId: "proj-b2",
+          idempotencyKey: "b2-req-1",
+          input: {
+            authorizationId: "execauth-b2-1",
+            runId: seeded.runId,
+            purpose: "B2 binding gate test",
+            expectedOutputs: { kind: "summary", description: "Summary" },
+            codeSource: SAMPLE_PYTHON_CODE,
+            environmentLock: SAMPLE_ENV_LOCK,
+            inputScope: {
+              inputRevisions: [seeded.volRef],
+              allowedSegments: ["seg-liver"],
+              readOnlyInputs: true,
+              writeIntent: "read_only_stats",
+            },
+            resourceBudget: SAMPLE_BUDGET,
+          },
+        })
+      ).response.data,
+    )
+    await registry.execute({
+      operationId: "exec.decideAuthorization",
+      principal: human,
+      workspaceId: "ws-ms64",
+      projectId: "proj-b2",
+      idempotencyKey: "b2-dec-1",
+      input: {
+        authorizationId: req.authorization.authorizationId,
+        decision: "approve",
+      },
+    })
+
+    // 1. Contradictory pair: valid codeSource + mutated codeSha256 -> 403 EXEC_BINDING_MISMATCH
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.run",
+        principal: agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b2",
+        input: {
+          authorizationId: "execauth-b2-1",
+          codeSource: SAMPLE_PYTHON_CODE,
+          codeSha256: "e".repeat(64),
+        },
+      }),
+      "PERMISSION_DENIED",
+      "EXEC_BINDING_MISMATCH",
+    )
+
+    // 2. Contradictory pair: mutated environmentLock + valid lockfileSha256 -> 403 EXEC_BINDING_MISMATCH
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.run",
+        principal: agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b2",
+        input: {
+          authorizationId: "execauth-b2-1",
+          environmentLock: {
+            ...SAMPLE_ENV_LOCK,
+            lockfileSha256: "d".repeat(64),
+          },
+          lockfileSha256: SAMPLE_ENV_LOCK.lockfileSha256,
+        },
+      }),
+      "PERMISSION_DENIED",
+      "EXEC_BINDING_MISMATCH",
+    )
+    expect(mockAdapter.invocations).toHaveLength(0)
+
+    // 3. Stored revision content_sha256 tampered directly in SQLite -> exec.run without inputScope override MUST catch it!
+    const rawDb = new DatabaseSync(join(wsDir, "core.sqlite"))
+    try {
+      rawDb
+        .prepare(
+          "UPDATE revisions SET content_sha256 = ? WHERE artifact_id = ? AND revision = 1",
+        )
+        .run("9".repeat(64), seeded.volRef.id)
+    } finally {
+      rawDb.close()
+    }
+
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.run",
+        principal: agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b2",
+        input: {
+          authorizationId: "execauth-b2-1",
+        },
+      }),
+      "PERMISSION_DENIED",
+      "EXEC_BINDING_MISMATCH",
+    )
+    expect(mockAdapter.invocations).toHaveLength(0)
+
+    // Restore original content_sha256 and verify crash-safety when adapter.execute() throws after CAS
+    const restoreDb = new DatabaseSync(join(wsDir, "core.sqlite"))
+    try {
+      restoreDb
+        .prepare(
+          "UPDATE revisions SET content_sha256 = ? WHERE artifact_id = ? AND revision = 1",
+        )
+        .run(seeded.volSha, seeded.volRef.id)
+    } finally {
+      restoreDb.close()
+    }
+
+    throwInAdapter = true
+    await expectCoreError(
+      registry.execute({
+        operationId: "exec.run",
+        principal: agent,
+        workspaceId: "ws-ms64",
+        projectId: "proj-b2",
+        input: {
+          authorizationId: "execauth-b2-1",
+        },
+      }),
+      "WORKER_FAILED",
+      "EXEC_ADAPTER_THREW",
+    )
+
+    // Card is consumed AND has a persisted failed execution receipt + failed run step!
+    const afterCrash = ExecInspectAuthorizationOutputSchema.parse(
+      (
+        await registry.execute({
+          operationId: "exec.inspectAuthorization",
+          principal: human,
+          workspaceId: "ws-ms64",
+          projectId: "proj-b2",
+          input: { authorizationId: "execauth-b2-1" },
+        })
+      ).response.data,
+    )
+    expect(afterCrash.authorization.status).toBe("consumed")
+    expect(afterCrash.authorization.executionReceipt).not.toBeNull()
+    expect(afterCrash.authorization.executionReceipt?.status).toBe("failed")
+    expect(afterCrash.authorization.executionReceipt?.exitCode).toBe(-1)
+    expect(afterCrash.authorization.executionReceipt?.errorCode).toBe(
+      "WORKER_FAILED",
+    )
+    expect(afterCrash.authorization.approvedHeadMutated).toBe(false)
+
+    const runSnap = RunInspectOutputSchema.parse(
+      (
+        await registry.execute({
+          operationId: "run.inspect",
+          principal: human,
+          workspaceId: "ws-ms64",
+          projectId: "proj-b2",
+          input: { runId: seeded.runId, includeEvents: true },
+        })
+      ).response.data,
+    )
+    expect(
+      runSnap.events.filter(
+        (e) => e.operationId === "exec.run" && e.stepStatus === "failed",
+      ).length,
+    ).toBeGreaterThanOrEqual(4) // 3 binding-mismatch diagnostics + 1 adapter crash failure
   })
 })

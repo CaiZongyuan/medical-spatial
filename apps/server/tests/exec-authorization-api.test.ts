@@ -656,6 +656,140 @@ describe("MS-64 HTTP REST, SDK & CLI Parity for Research Execution Authorization
     }
     expect(cliListParsed.data.totalCount).toBe(4)
 
+    // --- 8b. B3 regression: optional idempotencyKey parity across HTTP REST, SDK & CLI on exec.run ---
+    const idemCard = await agentSdk.exec.requestAuthorization({
+      authorizationId: "execauth-idem-rest",
+      runId: fixture.runId,
+      purpose: "B3 idempotencyKey parity test on REST / SDK / CLI",
+      expectedOutputs: { kind: "summary", description: "Summary" },
+      codeSource: SAMPLE_CODE,
+      environmentLock: SAMPLE_ENV,
+      inputScope: {
+        inputRevisions: [fixture.volRef],
+        allowedSegments: ["seg-liver"],
+        readOnlyInputs: true,
+        writeIntent: "read_only_stats",
+      },
+      idempotencyKey: "req-idem-rest",
+    })
+    await humanSdk.exec.decideAuthorization({
+      authorizationId: idemCard.authorization.authorizationId,
+      decision: "approve",
+      idempotencyKey: "dec-idem-rest",
+    })
+
+    const callsBeforeRestIdem = mockAdapter.invocations.length
+    const restIdemFirst = await fetch(
+      `${svc.baseUrl}/v1/exec/authorizations/execauth-idem-rest/run`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentToken}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": "idem-exec-run-shared",
+        },
+        body: JSON.stringify({
+          workspaceId: "ws-ms64-http",
+          projectId: "proj-exec",
+        }),
+      },
+    )
+    expect(restIdemFirst.status).toBe(200)
+    const restIdemFirstBody = (await restIdemFirst.json()) as {
+      ok: boolean
+      replayed?: boolean
+      data: { receipt: { executionId: string } }
+    }
+    expect(restIdemFirstBody.ok).toBe(true)
+    expect(restIdemFirstBody.replayed).toBe(false)
+    expect(mockAdapter.invocations.length).toBe(callsBeforeRestIdem + 1)
+
+    // Same-key retry over HTTP REST -> 200 replayed: true, adapter NOT re-invoked!
+    const restIdemReplay = await fetch(
+      `${svc.baseUrl}/v1/exec/authorizations/execauth-idem-rest/run`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentToken}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": "idem-exec-run-shared",
+        },
+        body: JSON.stringify({
+          workspaceId: "ws-ms64-http",
+          projectId: "proj-exec",
+        }),
+      },
+    )
+    expect(restIdemReplay.status).toBe(200)
+    const restIdemReplayBody = (await restIdemReplay.json()) as {
+      ok: boolean
+      replayed?: boolean
+      data: { receipt: { executionId: string } }
+    }
+    expect(restIdemReplayBody.replayed).toBe(true)
+    expect(restIdemReplayBody.data.receipt.executionId).toBe(
+      restIdemFirstBody.data.receipt.executionId,
+    )
+    expect(mockAdapter.invocations.length).toBe(callsBeforeRestIdem + 1)
+
+    // Same-key retry via SDK -> replayed: true, exact same executionId!
+    const sdkIdemReplay = await agentSdk.exec.run({
+      authorizationId: "execauth-idem-rest",
+      idempotencyKey: "idem-exec-run-shared",
+    })
+    expect(sdkIdemReplay.replayed).toBe(true)
+    expect(sdkIdemReplay.receipt.executionId).toBe(
+      restIdemFirstBody.data.receipt.executionId,
+    )
+    expect(mockAdapter.invocations.length).toBe(callsBeforeRestIdem + 1)
+
+    // Same-key retry via CLI -> exitCode 0, replayed: true!
+    const cliIdemReplay = await runCliSubprocess(
+      [
+        "exec",
+        "run",
+        "execauth-idem-rest",
+        "--idempotency-key",
+        "idem-exec-run-shared",
+        "--json",
+      ],
+      cliEnvAgent,
+    )
+    expect(cliIdemReplay.exitCode).toBe(0)
+    const cliIdemParsed = JSON.parse(cliIdemReplay.stdout) as {
+      data: { replayed: boolean; receipt: { executionId: string } }
+    }
+    expect(cliIdemParsed.data.replayed).toBe(true)
+    expect(cliIdemParsed.data.receipt.executionId).toBe(
+      restIdemFirstBody.data.receipt.executionId,
+    )
+    expect(mockAdapter.invocations.length).toBe(callsBeforeRestIdem + 1)
+
+    // Distinct key (and omitted key) on REST -> 403 EXEC_AUTHORIZATION_ALREADY_CONSUMED!
+    const restDistinctKey = await fetch(
+      `${svc.baseUrl}/v1/exec/authorizations/execauth-idem-rest/run`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentToken}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": "idem-exec-run-different",
+        },
+        body: JSON.stringify({
+          workspaceId: "ws-ms64-http",
+          projectId: "proj-exec",
+        }),
+      },
+    )
+    expect(restDistinctKey.status).toBe(403)
+    const restDistinctBody = (await restDistinctKey.json()) as {
+      error: { details?: { reason?: string } }
+    }
+    expect(restDistinctBody.error.details?.reason).toBe(
+      "EXEC_AUTHORIZATION_ALREADY_CONSUMED",
+    )
+    expect(mockAdapter.invocations.length).toBe(callsBeforeRestIdem + 1)
+
     // --- 9. Full Service Restart / Reconnect queryability ---
     await svc.stop()
     svc = await startSvc()
@@ -693,5 +827,5 @@ describe("MS-64 HTTP REST, SDK & CLI Parity for Research Execution Authorization
       svc.workspaceRegistry.getMountedWorkspace("ws-ms64-http").store
     expect(restartedStore.getApprovedHead("seg-liver-mask")).toBeNull()
     expect(restartedStore.verifyWorkspace().ok).toBe(true)
-  })
+  }, 30_000)
 })

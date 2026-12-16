@@ -8733,6 +8733,7 @@ export async function runMedicalCli(
               )
             : undefined,
           writeIntent,
+          idempotencyKey: values["idempotency-key"]?.trim() || undefined,
         })
 
         if (jsonMode) {

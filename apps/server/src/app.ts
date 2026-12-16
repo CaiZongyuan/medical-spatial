@@ -2368,15 +2368,17 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     const authorizationId = c.req.param("id")
     try {
       const principal = authenticate(c, authManager)
-      const { workspaceId, projectId, fields } = await parseExecPostContext(
-        c,
-        "POST /v1/exec/authorizations/:id/run",
-      )
+      const { workspaceId, projectId, idempotencyKey, fields } =
+        await parseExecPostContext(
+          c,
+          "POST /v1/exec/authorizations/:id/run",
+        )
       const execution = await operationRegistry.execute({
         operationId: "exec.run",
         principal,
         workspaceId,
         projectId,
+        idempotencyKey,
         input: { ...fields, authorizationId },
       })
       return c.json(execution.response, execution.httpStatus)
