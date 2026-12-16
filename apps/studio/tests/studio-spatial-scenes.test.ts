@@ -503,4 +503,101 @@ describe("MS-31 parseMsbgBinarySurface & StudioSpatialController", () => {
 
     ctrl.dispose()
   })
+
+  it("hydrates segmentation logical digests and saves/reloads patient-LPS point landmarks (MS-32)", async () => {
+    const landmarkPayload = {
+      schemaVersion: 1 as const,
+      kind: "annotation" as const,
+      annotationKind: "point-landmark" as const,
+      label: "Tumor_1_Interior_LPS",
+      description: "Verified interior landmark",
+      pointLPS: [-101.835984, -84.662172, -292.5] as [number, number, number],
+      frameId: "frame-ms31-test",
+      dicomFrameOfReferenceUID: null,
+      coordinateSystem: "LPS" as const,
+      unit: "mm" as const,
+      referenceArtifact: { id: "seg-1", revision: 2 },
+      referenceArtifactKind: "segmentation" as const,
+      referenceArtifactContentSha256: SHA_A,
+      segmentId: "Tumor_1",
+      localPoint: null,
+      localCoordinateSystem: null,
+      appliedTransforms: null,
+      createdAt: "2026-12-16T00:00:00.000Z",
+    }
+
+    const mockProjectClient = {
+      artifacts: {
+        list: vi.fn(async (opts?: { kind?: string }) => {
+          if (opts?.kind === "annotation") {
+            return {
+              items: [{ id: "ann-lm-1", latestRevision: 1 }],
+              nextCursor: null,
+            }
+          }
+          return { items: [], nextCursor: null }
+        }),
+        getRevision: vi.fn(async () => ({
+          artifactRef: { id: "ann-lm-1", revision: 1 },
+          payload: landmarkPayload,
+        })),
+      },
+      segmentations: {
+        inspect: vi.fn(async () => ({
+          segmentationLogicalDigestSha256: SHA_A,
+          segments: [
+            { segmentId: "Tumor_1", logicalMaskSha256: SHA_B },
+          ],
+        })),
+      },
+      annotations: {
+        createPoint: vi.fn(async (input: { label: string; pointLPS: [number, number, number] }) => ({
+          output: {
+            annotation: { id: "ann-lm-2", revision: 1 },
+            label: input.label,
+            description: null,
+            pointLPS: input.pointLPS,
+            frameId: "frame-ms31-test",
+            referenceArtifact: { id: "seg-1", revision: 2 },
+            segmentId: "Tumor_1",
+            createdAt: "2026-12-16T01:00:00.000Z",
+          },
+        })),
+      },
+      scenes: {
+        list: vi.fn(async () => ({ items: [], totalCount: 0 })),
+      },
+    }
+
+    const mockClient = {
+      projects: { open: () => mockProjectClient },
+    } as unknown as MedicalSpatialClient
+
+    const ctrl = new StudioSpatialController({
+      client: mockClient,
+      workspaceId: "ws-ms32",
+      projectId: "proj-ms32",
+      volumeRef: { id: "vol-1", revision: 1 },
+      grid: TEST_GRID,
+      initialSourceRef: { id: "seg-1", revision: 2 },
+    })
+
+    await ctrl.hydrateFromCore()
+    expect(ctrl.getState().activeSegmentationLogicalDigestSha256).toBe(SHA_A)
+    expect(ctrl.getState().activeSegmentLogicalMaskSha256ById["Tumor_1"]).toBe(SHA_B)
+    expect(ctrl.getState().landmarks).toHaveLength(1)
+    expect(ctrl.getState().landmarks[0]?.label).toBe("Tumor_1_Interior_LPS")
+    expect(ctrl.getState().landmarks[0]?.pointLPS).toEqual([-101.835984, -84.662172, -292.5])
+
+    const created = await ctrl.savePointLandmark({
+      label: "Manual_LPS_Check",
+      pointLPS: [-77.92, -45.32, -297],
+      referenceArtifact: { id: "seg-1", revision: 2 },
+      segmentId: "Tumor_1",
+    })
+    expect(created?.landmarkRef.id).toBe("ann-lm-2")
+    expect(ctrl.getState().landmarks).toHaveLength(2)
+
+    ctrl.dispose()
+  })
 })

@@ -7,6 +7,7 @@ import {
   type MeshBoundsLPSTuple,
   type MeshParameters,
   type MeshRole,
+  PointLandmarkAnnotationPayloadSchema,
   type RegularGrid,
   type SceneInspectOutput,
   type SceneListItem,
@@ -117,6 +118,18 @@ export interface StudioSpatialJobState {
   readonly cancelRequested: boolean
 }
 
+export interface StudioPointLandmarkRecord {
+  readonly key: string
+  readonly landmarkRef: ArtifactRef
+  readonly label: string
+  readonly description: string | null
+  readonly pointLPS: Vec3
+  readonly frameId: string
+  readonly referenceArtifact: ArtifactRef | null
+  readonly segmentId: string | null
+  readonly createdAt: string
+}
+
 export interface StudioSpatialNotice {
   readonly kind: "info" | "warning" | "error"
   readonly code?: string
@@ -126,6 +139,8 @@ export interface StudioSpatialNotice {
 
 export interface StudioSpatialControllerState {
   readonly activeSourceRef: ArtifactRef | null
+  readonly activeSegmentationLogicalDigestSha256: string | null
+  readonly activeSegmentLogicalMaskSha256ById: Readonly<Record<string, string>>
   readonly measurements: readonly StudioVolumeMeasurementRecord[]
   readonly activeMeasurementKeyBySegment: Readonly<Record<string, string>>
   readonly inspectedMeasurementKey: string | null
@@ -140,6 +155,8 @@ export interface StudioSpatialControllerState {
   readonly activeSceneRestoredInfo: SceneInspectOutput | null
   readonly scenesLoading: boolean
   readonly sceneSaving: boolean
+  readonly landmarks: readonly StudioPointLandmarkRecord[]
+  readonly landmarkSaving: boolean
   readonly guardedLateCompletionCount: number
   readonly lastCancelledJobId: string | null
   readonly lastNotice: StudioSpatialNotice | null
@@ -259,6 +276,9 @@ export class StudioSpatialController {
   private cachedState: StudioSpatialControllerState | null = null
 
   private activeSourceRef: ArtifactRef | null
+  private activeSegmentationLogicalDigestSha256: string | null = null
+  private activeSegmentLogicalMaskSha256ById: Record<string, string> = {}
+  private digestFetchGeneration = 0
   private readonly measurementsByKey = new Map<
     string,
     StudioVolumeMeasurementRecord
@@ -289,6 +309,8 @@ export class StudioSpatialController {
   private activeSceneRestoredInfo: SceneInspectOutput | null = null
   private scenesLoading = false
   private sceneSaving = false
+  private readonly landmarksByKey = new Map<string, StudioPointLandmarkRecord>()
+  private landmarkSaving = false
   private guardedLateCompletionCount = 0
   private lastCancelledJobId: string | null = null
   private lastNotice: StudioSpatialNotice | null = null
@@ -333,18 +355,183 @@ export class StudioSpatialController {
     if (nextRef && prev && nextRef.id === prev.id && nextRef.revision > prev.revision) {
       this.recomputeAllDeltas(nextRef)
     }
+    if (nextRef) {
+      void this.refreshActiveSegmentationDigests(nextRef)
+    } else {
+      this.activeSegmentationLogicalDigestSha256 = null
+      this.activeSegmentLogicalMaskSha256ById = {}
+    }
     this.emit()
   }
 
   /**
-   * Hydrates existing persisted measurements, formal meshes, and saved scenes for this study from Core.
+   * Hydrates existing persisted measurements, formal meshes, landmarks, digests, and saved scenes for this study from Core.
    */
   async hydrateFromCore(): Promise<void> {
     if (this.disposed) return
     await Promise.all([
       this.refreshScenes(),
       this.loadPersistedArtifacts(),
+      this.refreshLandmarks(),
+      this.activeSourceRef
+        ? this.refreshActiveSegmentationDigests(this.activeSourceRef)
+        : Promise.resolve(),
     ])
+  }
+
+  private async refreshActiveSegmentationDigests(ref: ArtifactRef): Promise<void> {
+    if (
+      this.disposed ||
+      typeof this.projectClient.segmentations?.inspect !== "function"
+    ) {
+      return
+    }
+    const gen = ++this.digestFetchGeneration
+    try {
+      const inspected = await this.projectClient.segmentations.inspect(
+        ref.id,
+        ref.revision,
+        { signal: this.lifecycleAbort.signal },
+      )
+      if (this.disposed || gen !== this.digestFetchGeneration) return
+      if (
+        !this.activeSourceRef ||
+        this.activeSourceRef.id !== ref.id ||
+        this.activeSourceRef.revision !== ref.revision
+      ) {
+        return
+      }
+      this.activeSegmentationLogicalDigestSha256 =
+        inspected.segmentationLogicalDigestSha256
+      const nextMap: Record<string, string> = {}
+      for (const seg of inspected.segments) {
+        nextMap[seg.segmentId] = seg.logicalMaskSha256
+      }
+      this.activeSegmentLogicalMaskSha256ById = nextMap
+      this.emit()
+    } catch {
+      // Non-fatal digest lookup error; measurement/UI remains functional
+    }
+  }
+
+  async refreshLandmarks(): Promise<void> {
+    if (
+      this.disposed ||
+      typeof this.projectClient.artifacts?.list !== "function"
+    ) {
+      return
+    }
+    try {
+      const annList = await this.projectClient.artifacts
+        .list({ kind: "annotation", limit: 100, signal: this.lifecycleAbort.signal })
+        .catch(() => null)
+      if (!annList || this.disposed) return
+      for (const art of annList.items) {
+        const key = meshKey({ id: art.id, revision: art.latestRevision })
+        if (this.landmarksByKey.has(key)) continue
+        try {
+          const rev = await this.projectClient.artifacts.getRevision(
+            art.id,
+            art.latestRevision,
+            { signal: this.lifecycleAbort.signal },
+          )
+          if (this.disposed) return
+          const parsed = PointLandmarkAnnotationPayloadSchema.safeParse(rev.payload)
+          if (!parsed.success) continue
+          const payload = parsed.data
+          if (payload.frameId !== this.grid.spatial.frameId) continue
+          this.landmarksByKey.set(key, {
+            key,
+            landmarkRef: { ...rev.artifactRef },
+            label: payload.label,
+            description: payload.description,
+            pointLPS: [...payload.pointLPS] as Vec3,
+            frameId: payload.frameId,
+            referenceArtifact: payload.referenceArtifact
+              ? { ...payload.referenceArtifact }
+              : null,
+            segmentId: payload.segmentId,
+            createdAt: payload.createdAt,
+          })
+        } catch {
+          // Skip unreadable or non-point annotations
+        }
+      }
+      this.emit()
+    } catch (err) {
+      if (isAbortError(err) || this.disposed) return
+    }
+  }
+
+  async savePointLandmark(params: {
+    readonly label: string
+    readonly pointLPS: Vec3
+    readonly referenceArtifact?: ArtifactRef | null
+    readonly segmentId?: string | null
+    readonly description?: string
+    readonly idempotencyKey?: string
+  }): Promise<StudioPointLandmarkRecord | null> {
+    if (
+      this.disposed ||
+      typeof this.projectClient.annotations?.createPoint !== "function"
+    ) {
+      return null
+    }
+    const cleanLabel = params.label.trim()
+    if (!cleanLabel) return null
+    this.landmarkSaving = true
+    this.emit()
+    try {
+      const res = await this.projectClient.annotations.createPoint({
+        label: cleanLabel,
+        pointLPS: params.pointLPS,
+        frameId: this.grid.spatial.frameId,
+        dicomFrameOfReferenceUID:
+          this.grid.spatial.dicomFrameOfReferenceUID ?? undefined,
+        referenceArtifact: params.referenceArtifact ?? this.volumeRef,
+        segmentId: params.segmentId ?? undefined,
+        description: params.description,
+        idempotencyKey:
+          params.idempotencyKey ?? generateId("studio-landmark-pt"),
+        signal: this.lifecycleAbort.signal,
+      })
+      if (this.disposed) return null
+      const out = res.output
+      const key = meshKey(out.annotation)
+      const record: StudioPointLandmarkRecord = {
+        key,
+        landmarkRef: { ...out.annotation },
+        label: out.label,
+        description: out.description,
+        pointLPS: [...out.pointLPS] as Vec3,
+        frameId: out.frameId,
+        referenceArtifact: out.referenceArtifact
+          ? { ...out.referenceArtifact }
+          : null,
+        segmentId: out.segmentId,
+        createdAt: out.createdAt,
+      }
+      this.landmarksByKey.set(key, record)
+      this.setNotice(
+        "info",
+        `已保存物理标志点「${record.label}」(${record.pointLPS.map((v) => v.toFixed(2)).join(", ")} mm LPS)`,
+        "LANDMARK_SAVED",
+      )
+      return record
+    } catch (err) {
+      if (this.disposed || isAbortError(err)) return null
+      const msg = sanitizePublicMessage(
+        err instanceof Error ? err.message : String(err),
+        "保存物理标志点失败。",
+      )
+      this.setNotice("error", msg, err instanceof MedicalSpatialApiError ? err.code : undefined)
+      return null
+    } finally {
+      if (!this.disposed) {
+        this.landmarkSaving = false
+        this.emit()
+      }
+    }
   }
 
   private async loadPersistedArtifacts(): Promise<void> {
@@ -1123,8 +1310,17 @@ export class StudioSpatialController {
       meshGeometryByKey[key] = geom
     }
 
+    const landmarks = Array.from(this.landmarksByKey.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    )
+
     this.cachedState = {
       activeSourceRef: this.activeSourceRef ? { ...this.activeSourceRef } : null,
+      activeSegmentationLogicalDigestSha256:
+        this.activeSegmentationLogicalDigestSha256,
+      activeSegmentLogicalMaskSha256ById: {
+        ...this.activeSegmentLogicalMaskSha256ById,
+      },
       measurements,
       activeMeasurementKeyBySegment,
       inspectedMeasurementKey: this.inspectedMeasurementKey,
@@ -1139,6 +1335,8 @@ export class StudioSpatialController {
       activeSceneRestoredInfo: this.activeSceneRestoredInfo,
       scenesLoading: this.scenesLoading,
       sceneSaving: this.sceneSaving,
+      landmarks,
+      landmarkSaving: this.landmarkSaving,
       guardedLateCompletionCount: this.guardedLateCompletionCount,
       lastCancelledJobId: this.lastCancelledJobId,
       lastNotice: this.lastNotice,

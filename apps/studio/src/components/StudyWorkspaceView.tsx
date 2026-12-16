@@ -231,6 +231,7 @@ export function StudyWorkspaceView({
   })
   const [smoothingIterations, setSmoothingIterations] = React.useState<number>(0)
   const [sceneNameInput, setSceneNameInput] = React.useState<string>("")
+  const [landmarkLabelInput, setLandmarkLabelInput] = React.useState<string>("")
   const [pinnedSceneSegRef, setPinnedSceneSegRef] = React.useState<ArtifactRef | null>(null)
   const activeDraft =
     study.drafts.find((d) => d.draftId === activeDraftId) ??
@@ -906,6 +907,30 @@ export function StudyWorkspaceView({
     selectedSegmentId,
     camera3D,
     segmentLayers,
+  ])
+
+  const handleSaveLandmark = React.useCallback(async () => {
+    const label =
+      landmarkLabelInput.trim() ||
+      `LPS 标志点 #${spatialState.landmarks.length + 1}`
+    const saved = await spatialController.savePointLandmark({
+      label,
+      pointLPS: [crosshairWorldLPS[0], crosshairWorldLPS[1], crosshairWorldLPS[2]],
+      referenceArtifact: effectiveSegRef ?? study.volumeRef,
+      segmentId: selectedSegmentId,
+    })
+    if (saved) {
+      setLandmarkLabelInput("")
+      setLiveAnnouncement(`已保存物理标志点 ${saved.label}`)
+    }
+  }, [
+    landmarkLabelInput,
+    spatialState.landmarks.length,
+    spatialController,
+    crosshairWorldLPS,
+    effectiveSegRef,
+    study.volumeRef,
+    selectedSegmentId,
   ])
 
   const handleReopenScene = React.useCallback(
@@ -1788,11 +1813,84 @@ export function StudyWorkspaceView({
         </div>
       </div>
 
-      {/* Right Inspector Panel: Target Segment & Layers, Draft & History, Spatial Metadata */}
+      {/* Right Inspector Panel: Content Origins, Target Segment & Layers, Quantitative & 3D, Scenes, Draft & Landmarks */}
       <aside
         className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
         data-testid="study-inspector"
       >
+        {/* MS-32 Explicit Content Origin Classification (Original / Reference / Initial Scene / Manual Draft / No Model Prediction) */}
+        <section
+          className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/40 p-2.5"
+          data-testid="content-origin-section"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-foreground">
+              内容来源区分
+            </span>
+            <span className="font-mono text-[10px] text-muted-foreground">
+              Alpha 1 离线确定性
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            <Badge
+              variant="secondary"
+              className="h-5 gap-1 px-1.5 text-[10px]"
+              data-testid="origin-tag-original-imaging"
+              data-origin-category="original-imaging"
+              data-origin-ref={formatArtifactRef(study.volumeRef)}
+            >
+              原始影像 · {formatArtifactRef(study.volumeRef)}
+            </Badge>
+            <Badge
+              variant="secondary"
+              className="h-5 gap-1 px-1.5 text-[10px]"
+              data-testid="origin-tag-reference-segmentation"
+              data-origin-category="reference-segmentation"
+              data-origin-ref={activeSeg ? `${activeSeg.ref.id}@1` : "none"}
+            >
+              参考分割 · {activeSeg ? `${activeSeg.ref.id}@1` : "未导入"}
+            </Badge>
+            <Badge
+              variant="outline"
+              className="h-5 gap-1 px-1.5 text-[10px]"
+              data-testid="origin-tag-initial-scene"
+              data-origin-category="initial-display-scene"
+              data-scene-count={String(spatialState.scenes.length)}
+            >
+              初始场景 · {spatialState.scenes.length > 0 ? `已存 ${spatialState.scenes.length}` : "默认视图"}
+            </Badge>
+            <Badge
+              variant={
+                effectiveSegRef && effectiveSegRef.revision > 1
+                  ? "default"
+                  : "outline"
+              }
+              className="h-5 gap-1 px-1.5 text-[10px]"
+              data-testid="origin-tag-manual-edit"
+              data-origin-category="manual-human-edit"
+              data-has-manual-edit={
+                effectiveSegRef && effectiveSegRef.revision > 1 ? "true" : "false"
+              }
+            >
+              人工草稿 ·{" "}
+              {effectiveSegRef && effectiveSegRef.revision > 1
+                ? `已修订 @${effectiveSegRef.revision}`
+                : draftState.draftId
+                  ? "已开稿 (@1)"
+                  : "未修改"}
+            </Badge>
+            <Badge
+              variant="outline"
+              className="h-5 gap-1 border-emerald-500/40 bg-emerald-500/10 px-1.5 text-[10px] text-emerald-800 dark:text-emerald-300"
+              data-testid="origin-tag-prediction"
+              data-origin-category="prediction"
+              data-prediction-status="none"
+            >
+              无模型预测
+            </Badge>
+          </div>
+        </section>
+
         {/* Segmentation Target & Layer Manager (AC1 & AC3 Hidden Segment Invariance) */}
         <section className="flex flex-col gap-2">
           <div className="flex items-center justify-between">
@@ -1831,6 +1929,29 @@ export function StudyWorkspaceView({
                   {draftState.approvedHead ? "已认可" : "参考分割"}
                 </Badge>
               </div>
+
+              {spatialState.activeSegmentationLogicalDigestSha256 ? (
+                <div
+                  className="flex flex-col gap-0.5 rounded-md border border-border/70 bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground"
+                  data-testid="inspector-mask-digest"
+                  data-seg-logical-digest={spatialState.activeSegmentationLogicalDigestSha256}
+                  data-segment-mask-digest={
+                    selectedSegmentId
+                      ? (spatialState.activeSegmentLogicalMaskSha256ById[selectedSegmentId] ?? "")
+                      : ""
+                  }
+                >
+                  <span className="truncate">
+                    分割摘要: {spatialState.activeSegmentationLogicalDigestSha256.slice(0, 16)}…
+                  </span>
+                  {selectedSegmentId &&
+                  spatialState.activeSegmentLogicalMaskSha256ById[selectedSegmentId] ? (
+                    <span className="truncate">
+                      对象掩膜: {spatialState.activeSegmentLogicalMaskSha256ById[selectedSegmentId].slice(0, 16)}…
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="flex flex-col gap-1.5" data-testid="inspector-segments-list">
                 {segmentLayers.map((layer) => {
@@ -2653,6 +2774,74 @@ export function StudyWorkspaceView({
               </dd>
             </div>
           </dl>
+
+          {/* MS-32 Physical LPS Point Landmarks (annotation.createPoint) */}
+          <div
+            className="mt-2 flex flex-col gap-1.5 border-t border-border/70 pt-2"
+            data-testid="landmarks-section"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-foreground">
+                物理标志点 LPS ({spatialState.landmarks.length})
+              </span>
+              <span className="font-mono text-[10px] text-muted-foreground">
+                annotation.createPoint
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Input
+                value={landmarkLabelInput}
+                onChange={(e) => setLandmarkLabelInput(e.target.value)}
+                placeholder="标志点名称（如：Tumor_1_Center）"
+                aria-label="标志点名称"
+                data-testid="landmark-label-input"
+                className="h-7 text-xs"
+              />
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={spatialState.landmarkSaving}
+                onClick={() => void handleSaveLandmark()}
+                data-testid="landmark-save-btn"
+                className="shrink-0"
+              >
+                {spatialState.landmarkSaving ? "保存中…" : "保存标志点"}
+              </Button>
+            </div>
+            {spatialState.landmarks.length > 0 ? (
+              <div
+                className="flex max-h-[120px] flex-col gap-1 overflow-y-auto"
+                data-testid="landmarks-list"
+              >
+                {spatialState.landmarks.map((lm) => (
+                  <div
+                    key={lm.key}
+                    data-testid={`landmark-item-${lm.landmarkRef.id}`}
+                    data-landmark-ref={formatArtifactRef(lm.landmarkRef)}
+                    data-landmark-label={lm.label}
+                    data-point-lps={`${lm.pointLPS[0]},${lm.pointLPS[1]},${lm.pointLPS[2]}`}
+                    className="flex flex-col gap-0.5 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-[10px]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate font-medium text-foreground">{lm.label}</span>
+                      <span className="shrink-0 font-mono text-muted-foreground">
+                        {formatArtifactRef(lm.landmarkRef)}
+                      </span>
+                    </div>
+                    <span className="font-mono text-muted-foreground">
+                      LPS ({lm.pointLPS[0].toFixed(3)}, {lm.pointLPS[1].toFixed(3)},{" "}
+                      {lm.pointLPS[2].toFixed(3)}) mm
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-muted-foreground">
+                将十字线定位到目标解剖点后点击“保存标志点”，可在 CLI / SDK / Web 重启后复核同一 LPS 坐标。
+              </p>
+            )}
+          </div>
         </section>
       </aside>
     </div>
