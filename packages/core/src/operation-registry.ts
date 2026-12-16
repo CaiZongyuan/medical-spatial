@@ -2620,6 +2620,7 @@ export function registerDefaultCoreOperations(
   options?: {
     workerAdapter?: CoreOperationsWorkerAdapter
     allowedImportRoots?: readonly string[]
+    allowedRestoreRoots?: readonly string[]
     now?: () => string
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
@@ -2859,6 +2860,7 @@ export function registerDefaultCoreOperations(
   })
   registerBuiltinWorkspaceBackupOperations(registry, {
     allowedImportRoots: options?.allowedImportRoots,
+    allowedRestoreRoots: options?.allowedRestoreRoots,
     getBackupFaultHooks: options?.getWorkspaceBackupFaultHooks,
     getRestoreFaultHooks: options?.getWorkspaceRestoreFaultHooks,
     getActiveWorkspaceScope: options?.getActiveWorkspaceScope,

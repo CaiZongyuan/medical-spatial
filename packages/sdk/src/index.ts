@@ -872,6 +872,7 @@ export interface WorkspaceInspectBackupOptions {
 }
 
 export interface WorkspaceRestoreOptions {
+  readonly workspaceId?: string
   readonly backupBytes?: Uint8Array | ArrayBuffer
   readonly backupPath?: string
   readonly source?: WorkspaceRestoreSource
@@ -8232,6 +8233,8 @@ export class MedicalSpatialClient {
             backupId: string,
             opts?: Omit<WorkspaceInspectBackupOptions, "workspaceId">,
           ) => this.inspectWorkspaceBackup(backupId, { ...opts, workspaceId }),
+          restore: (opts: Omit<WorkspaceRestoreOptions, "workspaceId">) =>
+            this.restoreWorkspace({ ...opts, workspaceId }),
         }),
       restore: (opts: WorkspaceRestoreOptions) => this.restoreWorkspace(opts),
     })
@@ -8530,10 +8533,15 @@ export class MedicalSpatialClient {
   async restoreWorkspace(
     options: WorkspaceRestoreOptions,
   ): Promise<WorkspaceRestoreOutput> {
+    const resolvedWorkspaceId =
+      options.workspaceId?.trim() || this.defaultWorkspaceId || undefined
     if (options.backupBytes !== undefined) {
       const qs = new URLSearchParams({
         targetWorkspaceDir: options.targetWorkspaceDir,
       })
+      if (resolvedWorkspaceId) {
+        qs.set("workspaceId", resolvedWorkspaceId)
+      }
       if (options.sourceWorkspaceDir) {
         qs.set("sourceWorkspaceDir", options.sourceWorkspaceDir)
       }
@@ -8586,6 +8594,7 @@ export class MedicalSpatialClient {
       method: "POST",
       headers: this.buildHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
         backupPath,
         targetWorkspaceDir: options.targetWorkspaceDir,
         ...(options.sourceWorkspaceDir

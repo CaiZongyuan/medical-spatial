@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -132,6 +133,38 @@ function makeSampleGrid(frameId = "frame-lps-ms56"): RegularGrid {
     storageOrder: "x-fastest",
     dtype: "int16",
   }
+}
+
+function buildRawUstarArchive(
+  entries: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>,
+): Buffer {
+  const chunks: Buffer[] = []
+  for (const entry of entries) {
+    const header = Buffer.alloc(512, 0)
+    header.write(entry.path, 0, Math.min(entry.path.length, 100), "utf8")
+    header.write("0000644\0", 100, "ascii")
+    header.write("0000000\0", 108, "ascii")
+    header.write("0000000\0", 116, "ascii")
+    header.write(`${entry.bytes.byteLength.toString(8).padStart(11, "0")}\0`, 124, "ascii")
+    header.write("00000000000\0", 136, "ascii")
+    header.fill(0x20, 148, 156)
+    header[156] = 0x30
+    header.write("ustar\0", 257, "ascii")
+    header.write("00", 263, "ascii")
+    let sum = 0
+    for (let i = 0; i < 512; i += 1) sum += header[i]
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii")
+    chunks.push(header)
+    if (entry.bytes.byteLength > 0) {
+      chunks.push(Buffer.from(entry.bytes))
+      const rem = entry.bytes.byteLength % 512
+      if (rem !== 0) {
+        chunks.push(Buffer.alloc(512 - rem, 0))
+      }
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0))
+  return Buffer.concat(chunks)
 }
 
 function sha256Text(text: string): string {
@@ -1125,5 +1158,229 @@ describe("MS-56 Core Full Workspace Consistent Backup & Empty-Target Restore", (
     expect(cHead.approvedRecord?.approvedBy).toBe("dr-reviewer-a")
     expect(cHead.status).toBe("approved")
     expect(cHead.sourceApprovedReference).toBeUndefined()
+  })
+
+  it("B1 + B2 + B3 hardening: enforces allowedRestoreRoots (incl. traversal & symlink/junction escape), converts duplicate/conflicting TAR entries into sanitized CORRUPT_ASSET, and enforces workspaceId scope before staging", async () => {
+    const allowedRoot = makeTempDir("ms56-hardening-root-")
+    const outsideRoot = makeTempDir("ms56-hardening-outside-")
+    const wsDirA = join(allowedRoot, "ws-src-a")
+    mkdirSync(wsDirA, { recursive: true })
+
+    const { store: storeA, owner } = await seedRichWorkspace({
+      wsDir: wsDirA,
+      workspaceId: "ws-hardening-src",
+      projectId: "proj-hardening-1",
+    })
+    const backup = await createWorkspaceBackup(storeA, {
+      principal: owner,
+      backupId: "wsbkp-hardening-1",
+      idempotencyKey: "hardening-bkp-1",
+    })
+    const backupFile = backup.packageDiskPath
+    storeA.close()
+
+    // B2-1: Duplicate core.sqlite entries in TAR -> sanitized CORRUPT_ASSET (NO raw EEXIST / local path!)
+    const dupTarPath = join(makeTempDir("ms56-dup-tar-"), "dup-sqlite.msbackup.tar")
+    const fakeSql1 = Buffer.from("SQLite format 3\0first")
+    const fakeSql2 = Buffer.from("SQLite format 3\0second")
+    const dupBody = {
+      ...backup.backupRecord.manifest,
+      sqliteSnapshotBytes: fakeSql1.byteLength,
+      sqliteSnapshotSha256: createHash("sha256").update(fakeSql1).digest("hex"),
+      assetCount: 0,
+      totalAssetBytes: 0,
+      assets: [],
+    }
+    const dupManifest = {
+      ...dupBody,
+      manifestDigestSha256: computeManifestDigestSha256(
+        dupBody as unknown as Record<string, unknown>,
+      ),
+    }
+    writeFileSync(
+      dupTarPath,
+      buildRawUstarArchive([
+        {
+          path: WORKSPACE_BACKUP_MANIFEST_PATH,
+          bytes: Buffer.from(JSON.stringify(dupManifest)),
+        },
+        { path: WORKSPACE_BACKUP_SQLITE_PATH, bytes: fakeSql1 },
+        { path: WORKSPACE_BACKUP_SQLITE_PATH, bytes: fakeSql2 },
+      ]),
+    )
+
+    const dupTarget = join(allowedRoot, "tgt-dup")
+    mkdirSync(dupTarget, { recursive: true })
+    let dupErr: unknown
+    try {
+      await restoreWorkspaceFromBackup({
+        principal: owner,
+        expectedWorkspaceId: "ws-hardening-src",
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [allowedRoot],
+        backupPath: dupTarPath,
+        targetWorkspaceDir: dupTarget,
+      })
+    } catch (err) {
+      dupErr = err
+    }
+    expect(dupErr).toMatchObject({ code: "CORRUPT_ASSET" })
+    expect(containsLocalFilesystemPath((dupErr as Error).message)).toBe(false)
+    expect(readdirSync(dupTarget)).toEqual([])
+
+    // B2-2: Conflicting file vs directory path in TAR (assets/sha256/aa then assets/sha256/aa/bb) -> sanitized CORRUPT_ASSET
+    const conflictTarPath = join(makeTempDir("ms56-conflict-tar-"), "conflict.msbackup.tar")
+    writeFileSync(
+      conflictTarPath,
+      buildRawUstarArchive([
+        {
+          path: WORKSPACE_BACKUP_MANIFEST_PATH,
+          bytes: Buffer.from(JSON.stringify(dupManifest)),
+        },
+        { path: "assets/sha256/aa", bytes: Buffer.from("file-at-parent") },
+        { path: "assets/sha256/aa/bb", bytes: Buffer.from("child-under-file") },
+      ]),
+    )
+
+    let conflictErr: unknown
+    try {
+      await restoreWorkspaceFromBackup({
+        principal: owner,
+        expectedWorkspaceId: "ws-hardening-src",
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [allowedRoot],
+        backupPath: conflictTarPath,
+        targetWorkspaceDir: dupTarget,
+      })
+    } catch (err) {
+      conflictErr = err
+    }
+    expect(conflictErr).toMatchObject({ code: "CORRUPT_ASSET" })
+    expect(containsLocalFilesystemPath((conflictErr as Error).message)).toBe(false)
+    expect(readdirSync(dupTarget)).toEqual([])
+
+    // B1-1: Unconfigured allowedRestoreRoots ([]) fails closed with PERMISSION_DENIED
+    await expect(
+      restoreWorkspaceFromBackup({
+        principal: owner,
+        expectedWorkspaceId: "ws-hardening-src",
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [],
+        backupPath: backupFile,
+        targetWorkspaceDir: dupTarget,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "RESTORE_ROOTS_NOT_CONFIGURED" },
+    })
+
+    // B1-2: Outside path (even non-empty!), ../ traversal, and symlink/NTFS junction escaping root -> PERMISSION_DENIED with zero oracle leak
+    const nonEmptyOutside = join(outsideRoot, "victim-dir")
+    mkdirSync(nonEmptyOutside, { recursive: true })
+    writeFileSync(join(nonEmptyOutside, "secret.txt"), "do-not-probe")
+    const escapeLink = join(allowedRoot, "escape-link")
+    symlinkSync(
+      outsideRoot,
+      escapeLink,
+      process.platform === "win32" ? "junction" : "dir",
+    )
+
+    for (const badTarget of [
+      nonEmptyOutside,
+      join(allowedRoot, "..", "escaped-sibling"),
+      escapeLink,
+      join(escapeLink, "nested-escape"),
+    ]) {
+      let pathErr: unknown
+      try {
+        await restoreWorkspaceFromBackup({
+          principal: owner,
+          expectedWorkspaceId: "ws-hardening-src",
+          requireWorkspaceScope: true,
+          allowedRestoreRoots: [allowedRoot],
+          backupPath: backupFile,
+          targetWorkspaceDir: badTarget,
+        })
+      } catch (err) {
+        pathErr = err
+      }
+      expect(pathErr).toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: { reason: "RESTORE_PATH_NOT_AUTHORIZED", field: "targetWorkspaceDir" },
+      })
+      expect(
+        (pathErr as { details?: Record<string, unknown> }).details?.existingEntryCount,
+      ).toBeUndefined()
+      expect(containsLocalFilesystemPath((pathErr as Error).message)).toBe(false)
+    }
+
+    // B1-3: Outside sourceWorkspaceDir is ALSO rejected BEFORE reading lock/discovery!
+    await expect(
+      restoreWorkspaceFromBackup({
+        principal: owner,
+        expectedWorkspaceId: "ws-hardening-src",
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [allowedRoot],
+        backupPath: backupFile,
+        targetWorkspaceDir: dupTarget,
+        sourceWorkspaceDir: nonEmptyOutside,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "RESTORE_PATH_NOT_AUTHORIZED", field: "sourceWorkspaceDir" },
+    })
+
+    // B3: Scoped other-workspace admin fails closed before staging when omitting workspaceId OR targeting mismatching workspaceId
+    const otherWsAdmin = makeAdminPrincipal("ws-other-tenant", "other-admin")
+    await expect(
+      restoreWorkspaceFromBackup({
+        principal: otherWsAdmin,
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [allowedRoot],
+        backupPath: backupFile,
+        targetWorkspaceDir: dupTarget,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "WORKSPACE_SCOPE_REQUIRED" },
+    })
+    await expect(
+      restoreWorkspaceFromBackup({
+        principal: otherWsAdmin,
+        expectedWorkspaceId: "ws-hardening-src",
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [allowedRoot],
+        backupPath: backupFile,
+        targetWorkspaceDir: dupTarget,
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+    await expect(
+      restoreWorkspaceFromBackup({
+        principal: otherWsAdmin,
+        expectedWorkspaceId: "ws-other-tenant",
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: [allowedRoot],
+        backupPath: backupFile,
+        targetWorkspaceDir: dupTarget,
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: { reason: "RESTORE_WORKSPACE_ID_MISMATCH" },
+    })
+    expect(readdirSync(dupTarget)).toEqual([])
+
+    // Legitimate restore into the exact same retryable target inside allowedRoot with matching workspaceId SUCCEEDS!
+    const okOut = await restoreWorkspaceFromBackup({
+      principal: owner,
+      expectedWorkspaceId: "ws-hardening-src",
+      requireWorkspaceScope: true,
+      allowedRestoreRoots: [allowedRoot],
+      backupPath: backupFile,
+      targetWorkspaceDir: dupTarget,
+      sourceWorkspaceDir: wsDirA,
+      sourceQuiesced: true,
+    })
+    expect(okOut.verifyOk).toBe(true)
+    expect(okOut.workspaceId).toBe("ws-hardening-src")
   })
 })

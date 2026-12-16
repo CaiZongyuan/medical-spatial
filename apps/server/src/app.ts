@@ -103,6 +103,7 @@ export interface ServerAppOptions {
   workspaceRegistry?: WorkspaceRegistry
   operationRegistry?: OperationRegistry
   allowedImportRoots?: readonly string[]
+  allowedRestoreRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
@@ -552,6 +553,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       {
         workerAdapter: workerManager,
         allowedImportRoots: options.allowedImportRoots,
+        allowedRestoreRoots: options.allowedRestoreRoots,
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
         getProjectExportFaultHooks: options.getProjectExportFaultHooks,
@@ -3293,11 +3295,31 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           )
         }
 
-        // D03 Step 1: Enforce admin restore permission BEFORE reading target or staging
+        const workspaceId =
+          (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+          c.req.header("x-ms-workspace-id")?.trim() ||
+          undefined
+        const targetWorkspaceDir =
+          typeof body.targetWorkspaceDir === "string"
+            ? body.targetWorkspaceDir.trim()
+            : ""
+        const sourceWorkspaceDir =
+          typeof body.sourceWorkspaceDir === "string" &&
+          body.sourceWorkspaceDir.trim()
+            ? body.sourceWorkspaceDir.trim()
+            : undefined
+
+        // D03 Step 1: Enforce admin restore permission, workspace scope, and allowed roots
+        // strictly BEFORE checking target emptiness, reading source locks, or staging!
         assertWorkspaceRestoreAdminAuthorized({
           principal,
+          workspaceId,
+          requireWorkspaceScope: true,
           rawInput: body,
           allowedImportRoots: options.allowedImportRoots ?? [],
+          allowedRestoreRoots: options.allowedRestoreRoots ?? [],
+          targetWorkspaceDir,
+          sourceWorkspaceDir,
         })
 
         const backupPath =
@@ -3310,10 +3332,6 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
                   "string"
               ? (body.source as { backupPath: string }).backupPath.trim()
               : ""
-        const targetWorkspaceDir =
-          typeof body.targetWorkspaceDir === "string"
-            ? body.targetWorkspaceDir.trim()
-            : ""
         if (!backupPath || !targetWorkspaceDir) {
           throw new CoreStoreError(
             "INVALID_ARGUMENT",
@@ -3321,11 +3339,6 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           )
         }
 
-        const sourceWorkspaceDir =
-          typeof body.sourceWorkspaceDir === "string" &&
-          body.sourceWorkspaceDir.trim()
-            ? body.sourceWorkspaceDir.trim()
-            : undefined
         const sourceQuiesced =
           typeof body.sourceQuiesced === "boolean"
             ? body.sourceQuiesced
@@ -3342,6 +3355,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         const activeScope = workspaceRegistry.listActiveWorkspaceScope()
         const restored = await restoreWorkspaceFromBackup({
           principal,
+          expectedWorkspaceId: workspaceId,
+          requireWorkspaceScope: true,
+          allowedRestoreRoots: options.allowedRestoreRoots ?? [],
           backupPath,
           targetWorkspaceDir,
           sourceWorkspaceDir,
@@ -3364,15 +3380,30 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       }
 
       // Raw binary .msbackup.tar streaming upload path
-      // D03 Step 1: Enforce admin restore authorization BEFORE reading any body bytes!
-      assertWorkspaceRestoreAdminAuthorized({
-        principal,
-      })
-
+      const workspaceId =
+        c.req.query("workspaceId")?.trim() ||
+        c.req.header("x-ms-workspace-id")?.trim() ||
+        undefined
       const targetWorkspaceDir =
         c.req.query("targetWorkspaceDir")?.trim() ||
         c.req.header("x-ms-target-workspace-dir")?.trim() ||
         ""
+      const sourceWorkspaceDir =
+        c.req.query("sourceWorkspaceDir")?.trim() ||
+        c.req.header("x-ms-source-workspace-dir")?.trim() ||
+        undefined
+
+      // D03 Step 1: Enforce admin restore authorization, workspace scope, and allowed restore roots
+      // strictly BEFORE validating limits, reading body bytes, or touching disk!
+      assertWorkspaceRestoreAdminAuthorized({
+        principal,
+        workspaceId,
+        requireWorkspaceScope: true,
+        allowedRestoreRoots: options.allowedRestoreRoots ?? [],
+        targetWorkspaceDir,
+        sourceWorkspaceDir,
+      })
+
       if (!targetWorkspaceDir) {
         throw new CoreStoreError(
           "INVALID_ARGUMENT",
@@ -3380,10 +3411,6 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           { details: { field: "targetWorkspaceDir" } },
         )
       }
-      const sourceWorkspaceDir =
-        c.req.query("sourceWorkspaceDir")?.trim() ||
-        c.req.header("x-ms-source-workspace-dir")?.trim() ||
-        undefined
       const rawQuiesced =
         c.req.query("sourceQuiesced")?.trim() ||
         c.req.header("x-ms-source-quiesced")?.trim() ||
@@ -3439,6 +3466,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         const activeScope = workspaceRegistry.listActiveWorkspaceScope()
         const restored = await restoreWorkspaceFromBackup({
           principal,
+          expectedWorkspaceId: workspaceId,
+          requireWorkspaceScope: true,
+          allowedRestoreRoots: options.allowedRestoreRoots ?? [],
           backupPath: staged.backupFilePath,
           targetWorkspaceDir,
           sourceWorkspaceDir,

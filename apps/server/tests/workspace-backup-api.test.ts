@@ -2,10 +2,12 @@ import { execFile, execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -17,10 +19,13 @@ import {
   type SegmentationPayload,
   type Vec3,
   WORKSPACE_BACKUP_FORMAT_ID,
+  WORKSPACE_BACKUP_MANIFEST_PATH,
   WORKSPACE_BACKUP_MEDIA_TYPE,
+  WORKSPACE_BACKUP_SQLITE_PATH,
   WorkspaceBackupOutputSchema,
   WorkspaceBackupVerifyReportSchema,
   WorkspaceRestoreOutputSchema,
+  computeManifestDigestSha256,
   containsLocalFilesystemPath,
 } from "@medical-spatial/contracts"
 import {
@@ -203,6 +208,38 @@ function hasAnyLocalPath(value: unknown): boolean {
     return Object.values(value as Record<string, unknown>).some(hasAnyLocalPath)
   }
   return false
+}
+
+function buildRawUstarArchive(
+  entries: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>,
+): Buffer {
+  const chunks: Buffer[] = []
+  for (const entry of entries) {
+    const header = Buffer.alloc(512, 0)
+    header.write(entry.path, 0, Math.min(entry.path.length, 100), "utf8")
+    header.write("0000644\0", 100, "ascii")
+    header.write("0000000\0", 108, "ascii")
+    header.write("0000000\0", 116, "ascii")
+    header.write(`${entry.bytes.byteLength.toString(8).padStart(11, "0")}\0`, 124, "ascii")
+    header.write("00000000000\0", 136, "ascii")
+    header.fill(0x20, 148, 156)
+    header[156] = 0x30
+    header.write("ustar\0", 257, "ascii")
+    header.write("00", 263, "ascii")
+    let sum = 0
+    for (let i = 0; i < 512; i += 1) sum += header[i]
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii")
+    chunks.push(header)
+    if (entry.bytes.byteLength > 0) {
+      chunks.push(Buffer.from(entry.bytes))
+      const rem = entry.bytes.byteLength % 512
+      if (rem !== 0) {
+        chunks.push(Buffer.alloc(512 - rem, 0))
+      }
+    }
+  }
+  chunks.push(Buffer.alloc(1024, 0))
+  return Buffer.concat(chunks)
 }
 
 function sha256Text(text: string): string {
@@ -676,6 +713,7 @@ describe("MS-56 Server/SDK/CLI Full Workspace Backup, Empty-Target Restore & MS-
         port: 0,
         persistentWorker: true,
         allowedImportRoots: [niftiDir],
+        allowedRestoreRoots: [wsDirA, wsDirC, nonEmptyDir],
         initialCredentials: [
           {
             principal: {
@@ -784,7 +822,7 @@ describe("MS-56 Server/SDK/CLI Full Workspace Backup, Empty-Target Restore & MS-
 
       // AC2: Attempting restore while Source Server A is STILL RUNNING fails closed with 409 SOURCE_WORKSPACE_NOT_QUIESCED!
       const liveRestoreRes = await fetch(
-        `${svcA.baseUrl}/v1/workspaces/restore?targetWorkspaceDir=${encodeURIComponent(wsDirC)}&sourceWorkspaceDir=${encodeURIComponent(wsDirA)}`,
+        `${svcA.baseUrl}/v1/workspaces/restore?workspaceId=ws-e2e-source-a&targetWorkspaceDir=${encodeURIComponent(wsDirC)}&sourceWorkspaceDir=${encodeURIComponent(wsDirA)}`,
         {
           method: "POST",
           headers: {
@@ -813,6 +851,7 @@ describe("MS-56 Server/SDK/CLI Full Workspace Backup, Empty-Target Restore & MS-
         mode: "standalone",
         port: 0,
         persistentWorker: false,
+        allowedRestoreRoots: [wsDirA, wsDirC, nonEmptyDir],
         initialCredentials: [
           {
             principal: {
@@ -885,6 +924,8 @@ describe("MS-56 Server/SDK/CLI Full Workspace Backup, Empty-Target Restore & MS-
           "workspace",
           "restore",
           wsBackupPath,
+          "--workspace",
+          "ws-e2e-source-a",
           "--target",
           nonEmptyDir,
           "--source-workspace-dir",
@@ -907,6 +948,8 @@ describe("MS-56 Server/SDK/CLI Full Workspace Backup, Empty-Target Restore & MS-
           "workspace",
           "restore",
           wsBackupPath,
+          "--workspace",
+          "ws-e2e-source-a",
           "--target",
           wsDirC,
           "--source-workspace-dir",
@@ -1045,5 +1088,427 @@ describe("MS-56 Server/SDK/CLI Full Workspace Backup, Empty-Target Restore & MS-
       expect(storeC.verifyWorkspace().ok).toBe(true)
     },
     90_000,
+  )
+
+  it(
+    "B1 + B2 + B3 HTTP security regressions: confines targetWorkspaceDir & sourceWorkspaceDir to allowedRestoreRoots (blocking traversal, symlinks/junctions & FS oracle), returns sanitized 422 on duplicate TAR entries, and rejects cross-workspace binary streaming BEFORE staging/limits",
+    async () => {
+      const wsDirSrc = mkdtempSync(join(tmpdir(), "ms56-sec-src-"))
+      const wsDirHost = mkdtempSync(join(tmpdir(), "ms56-sec-host-"))
+      const allowedRoot = mkdtempSync(join(tmpdir(), "ms56-sec-allowed-"))
+      const outsideRoot = mkdtempSync(join(tmpdir(), "ms56-sec-outside-"))
+      const transferDir = mkdtempSync(join(tmpdir(), "ms56-sec-transfer-"))
+      cleanups.push(() => rmSync(wsDirSrc, { recursive: true, force: true }))
+      cleanups.push(() => rmSync(wsDirHost, { recursive: true, force: true }))
+      cleanups.push(() => rmSync(allowedRoot, { recursive: true, force: true }))
+      cleanups.push(() => rmSync(outsideRoot, { recursive: true, force: true }))
+      cleanups.push(() => rmSync(transferDir, { recursive: true, force: true }))
+
+      // Create a real backup of ws-sec-src and quiesce it
+      const svcSrc = await ensureWorkspaceService({
+        workspaceDir: wsDirSrc,
+        workspaceId: "ws-sec-src",
+        hostName: "host-sec-src",
+        mode: "standalone",
+        port: 0,
+        persistentWorker: false,
+        initialCredentials: [
+          {
+            principal: {
+              actorId: "sec-src-admin",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-sec-src"],
+              allowedProjects: ["ws-sec-src:*"],
+              permissions: FULL_ADMIN_PERMISSIONS,
+            },
+          },
+        ],
+      })
+      if (!svcSrc.isOwner) throw new Error("Expected owned source service")
+      const srcAdminToken = svcSrc.issuedCredentials[0].token
+      const srcStore = svcSrc.workspaceRegistry.getMountedWorkspace("ws-sec-src").store
+      srcStore.createProject({ projectId: "proj-sec-1", name: "Security Case" })
+      const sdkSrc = createClient({
+        baseUrl: svcSrc.baseUrl,
+        token: srcAdminToken,
+        workspaceId: "ws-sec-src",
+      })
+      const bkp = await sdkSrc.workspaces.open("ws-sec-src").backup({
+        backupId: "wsbkp-sec-1",
+        idempotencyKey: "sec-bkp-idem-1",
+      })
+      const bkpBytes = (
+        await sdkSrc.assets.read(bkp.data.packageAsset.assetId, {
+          workspaceId: "ws-sec-src",
+        })
+      ).bytes
+      const realBackupPath = join(transferDir, "ws-sec-src.msbackup.tar")
+      writeFileSync(realBackupPath, bkpBytes)
+      const bkpManifest = (
+        await sdkSrc.workspaces.open("ws-sec-src").inspectBackup("wsbkp-sec-1")
+      ).manifest
+      await svcSrc.stop()
+
+      // B1-A: Unconfigured server (no allowedRestoreRoots) fails closed with 403 on ALL restore routes & leaks ZERO existingEntryCount!
+      const outsideNonEmpty = join(outsideRoot, "non-empty-victim")
+      mkdirSync(outsideNonEmpty, { recursive: true })
+      writeFileSync(join(outsideNonEmpty, "precious.txt"), "do-not-probe")
+
+      const svcUnconf = await ensureWorkspaceService({
+        workspaceDir: wsDirHost,
+        workspaceId: "ws-sec-host",
+        hostName: "host-sec-unconf",
+        mode: "standalone",
+        port: 0,
+        persistentWorker: false,
+        allowedImportRoots: [transferDir],
+        initialCredentials: [
+          {
+            principal: {
+              actorId: "global-admin",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["*"],
+              allowedProjects: ["*"],
+              permissions: FULL_ADMIN_PERMISSIONS,
+            },
+          },
+        ],
+      })
+      if (!svcUnconf.isOwner) throw new Error("Expected owned unconfigured service")
+      const unconfToken = svcUnconf.issuedCredentials[0].token
+      try {
+        const resBinUnconf = await fetch(
+          `${svcUnconf.baseUrl}/v1/workspaces/restore?targetWorkspaceDir=${encodeURIComponent(outsideNonEmpty)}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${unconfToken}`,
+              "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+            },
+            body: bkpBytes,
+          },
+        )
+        expect(resBinUnconf.status).toBe(403)
+        const binErr = (await resBinUnconf.json()) as {
+          error: { code: string; details?: Record<string, unknown> }
+        }
+        expect(binErr.error.code).toBe("PERMISSION_DENIED")
+        expect(binErr.error.details?.reason).toBe("RESTORE_ROOTS_NOT_CONFIGURED")
+        expect(binErr.error.details?.existingEntryCount).toBeUndefined()
+        expect(hasAnyLocalPath(binErr)).toBe(false)
+
+        const resOpUnconf = await fetch(
+          `${svcUnconf.baseUrl}/v1/operations/workspace.restore`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${unconfToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              workspaceId: "ws-sec-host",
+              input: {
+                source: { kind: "backupPath", backupPath: realBackupPath },
+                targetWorkspaceDir: outsideNonEmpty,
+              },
+            }),
+          },
+        )
+        expect(resOpUnconf.status).toBe(403)
+        const opErr = (await resOpUnconf.json()) as {
+          error: { code: string; details?: Record<string, unknown> }
+        }
+        expect(opErr.error.code).toBe("PERMISSION_DENIED")
+        expect(opErr.error.details?.existingEntryCount).toBeUndefined()
+        expect(hasAnyLocalPath(opErr)).toBe(false)
+      } finally {
+        await svcUnconf.stop()
+      }
+
+      // B1-B + B2 + B3 on configured service with allowedRestoreRoots: [allowedRoot]
+      const svcConf = await ensureWorkspaceService({
+        workspaceDir: wsDirHost,
+        workspaceId: "ws-sec-host",
+        hostName: "host-sec-conf",
+        mode: "standalone",
+        port: 0,
+        persistentWorker: false,
+        allowedImportRoots: [transferDir],
+        allowedRestoreRoots: [allowedRoot],
+        initialCredentials: [
+          {
+            principal: {
+              actorId: "global-admin",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["*"],
+              allowedProjects: ["*"],
+              permissions: FULL_ADMIN_PERMISSIONS,
+            },
+          },
+          {
+            principal: {
+              actorId: "other-ws-admin",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-other"],
+              allowedProjects: ["ws-other:*"],
+              permissions: FULL_ADMIN_PERMISSIONS,
+            },
+          },
+          {
+            principal: {
+              actorId: "src-ws-admin",
+              actorType: "human",
+              principalKind: "cli",
+              allowedWorkspaces: ["ws-sec-src"],
+              allowedProjects: ["ws-sec-src:*"],
+              permissions: FULL_ADMIN_PERMISSIONS,
+            },
+          },
+        ],
+      })
+      if (!svcConf.isOwner) throw new Error("Expected owned configured service")
+      cleanups.push(() => svcConf.stop())
+      const [globalCred, otherAdminCred, srcAdminCred] = svcConf.issuedCredentials
+
+      // B1-B: Outside path, ../ traversal, NTFS junction/symlink escape, and outside sourceWorkspaceDir
+      const escapeLink = join(allowedRoot, "junction-escape")
+      symlinkSync(
+        outsideRoot,
+        escapeLink,
+        process.platform === "win32" ? "junction" : "dir",
+      )
+      const traversalTarget = join(allowedRoot, "..", "ms56-traversal-escape")
+      const nestedLinkTarget = join(escapeLink, "nested-new-ws")
+      const validEmptyTarget = join(allowedRoot, "valid-empty-target")
+      mkdirSync(validEmptyTarget, { recursive: true })
+
+      for (const badTarget of [
+        outsideNonEmpty,
+        traversalTarget,
+        escapeLink,
+        nestedLinkTarget,
+      ]) {
+        // Binary route
+        const rBin = await fetch(
+          `${svcConf.baseUrl}/v1/workspaces/restore?targetWorkspaceDir=${encodeURIComponent(badTarget)}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${globalCred.token}`,
+              "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+            },
+            body: bkpBytes,
+          },
+        )
+        expect(rBin.status).toBe(403)
+        const rBinJson = (await rBin.json()) as {
+          error: { code: string; details?: Record<string, unknown> }
+        }
+        expect(rBinJson.error.code).toBe("PERMISSION_DENIED")
+        expect(rBinJson.error.details?.existingEntryCount).toBeUndefined()
+        expect(hasAnyLocalPath(rBinJson)).toBe(false)
+
+        // JSON route
+        const rJson = await fetch(`${svcConf.baseUrl}/v1/workspaces/restore`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${globalCred.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            backupPath: realBackupPath,
+            targetWorkspaceDir: badTarget,
+          }),
+        })
+        expect(rJson.status).toBe(403)
+        const rJsonBody = (await rJson.json()) as {
+          error: { code: string; details?: Record<string, unknown> }
+        }
+        expect(rJsonBody.error.code).toBe("PERMISSION_DENIED")
+        expect(rJsonBody.error.details?.existingEntryCount).toBeUndefined()
+        expect(hasAnyLocalPath(rJsonBody)).toBe(false)
+
+        // Generic operations route
+        const rOp = await fetch(
+          `${svcConf.baseUrl}/v1/operations/workspace.restore`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${globalCred.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              workspaceId: "ws-sec-host",
+              input: {
+                source: { kind: "backupPath", backupPath: realBackupPath },
+                targetWorkspaceDir: badTarget,
+              },
+            }),
+          },
+        )
+        expect(rOp.status).toBe(403)
+        const rOpBody = (await rOp.json()) as {
+          error: { code: string; details?: Record<string, unknown> }
+        }
+        expect(rOpBody.error.code).toBe("PERMISSION_DENIED")
+        expect(rOpBody.error.details?.existingEntryCount).toBeUndefined()
+        expect(hasAnyLocalPath(rOpBody)).toBe(false)
+      }
+      expect(existsSync(nestedLinkTarget)).toBe(false)
+      expect(existsSync(traversalTarget)).toBe(false)
+
+      // Outside sourceWorkspaceDir rejected BEFORE reading writer.lock/discovery.json
+      const rBadSrc = await fetch(
+        `${svcConf.baseUrl}/v1/workspaces/restore?targetWorkspaceDir=${encodeURIComponent(validEmptyTarget)}&sourceWorkspaceDir=${encodeURIComponent(outsideNonEmpty)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${globalCred.token}`,
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          },
+          body: bkpBytes,
+        },
+      )
+      expect(rBadSrc.status).toBe(403)
+      const rBadSrcJson = (await rBadSrc.json()) as {
+        error: { code: string; details?: Record<string, unknown> }
+      }
+      expect(rBadSrcJson.error.code).toBe("PERMISSION_DENIED")
+      expect(rBadSrcJson.error.details?.field).toBe("sourceWorkspaceDir")
+      expect(hasAnyLocalPath(rBadSrcJson)).toBe(false)
+      expect(readdirSync(validEmptyTarget)).toEqual([])
+
+      // B3: Cross-workspace admin (`allowedWorkspaces: ["ws-other"]`, `allowedProjects: ["ws-other:*"]`)
+      // MUST get 403 PERMISSION_DENIED BEFORE staging / maxRestoreBytes=10 (NOT 422 LIMIT_EXCEEDED!)
+      const dummyPayload64 = new Uint8Array(64).fill(0x41)
+      const rCrossNoWs = await fetch(
+        `${svcConf.baseUrl}/v1/workspaces/restore?targetWorkspaceDir=${encodeURIComponent(validEmptyTarget)}&maxRestoreBytes=10`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${otherAdminCred.token}`,
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          },
+          body: dummyPayload64,
+        },
+      )
+      expect(rCrossNoWs.status).toBe(403)
+      const rCrossNoWsJson = (await rCrossNoWs.json()) as {
+        error: { code: string; details?: Record<string, unknown> }
+      }
+      expect(rCrossNoWsJson.error.code).toBe("PERMISSION_DENIED")
+      expect(rCrossNoWsJson.error.details?.reason).toBe("WORKSPACE_SCOPE_REQUIRED")
+      expect(readdirSync(validEmptyTarget)).toEqual([])
+
+      const rCrossWrongWs = await fetch(
+        `${svcConf.baseUrl}/v1/workspaces/restore?workspaceId=ws-sec-src&targetWorkspaceDir=${encodeURIComponent(validEmptyTarget)}&maxRestoreBytes=10`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${otherAdminCred.token}`,
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          },
+          body: dummyPayload64,
+        },
+      )
+      expect(rCrossWrongWs.status).toBe(403)
+      expect(readdirSync(validEmptyTarget)).toEqual([])
+
+      // Spoofing ?workspaceId=ws-other with backup of ws-sec-src fails closed 403 RESTORE_WORKSPACE_ID_MISMATCH!
+      const rCrossSpoof = await fetch(
+        `${svcConf.baseUrl}/v1/workspaces/restore?workspaceId=ws-other&targetWorkspaceDir=${encodeURIComponent(validEmptyTarget)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${otherAdminCred.token}`,
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          },
+          body: bkpBytes,
+        },
+      )
+      expect(rCrossSpoof.status).toBe(403)
+      const rCrossSpoofJson = (await rCrossSpoof.json()) as {
+        error: { code: string; details?: Record<string, unknown> }
+      }
+      expect(rCrossSpoofJson.error.code).toBe("PERMISSION_DENIED")
+      expect(rCrossSpoofJson.error.details?.reason).toBe(
+        "RESTORE_WORKSPACE_ID_MISMATCH",
+      )
+      expect(readdirSync(validEmptyTarget)).toEqual([])
+
+      // B2: Malicious .msbackup.tar with duplicate core.sqlite entries returns HTTP 422 CORRUPT_ASSET (NOT 500 EEXIST!) with ZERO local paths
+      const dupTarPath = join(transferDir, "dup-sqlite-http.msbackup.tar")
+      const sqlA = Buffer.from("SQLite format 3\0dupA")
+      const sqlB = Buffer.from("SQLite format 3\0dupB")
+      const dupBody = {
+        ...bkpManifest,
+        sqliteSnapshotBytes: sqlA.byteLength,
+        sqliteSnapshotSha256: createHash("sha256").update(sqlA).digest("hex"),
+        assetCount: 0,
+        totalAssetBytes: 0,
+        assets: [],
+      }
+      const dupManifest = {
+        ...dupBody,
+        manifestDigestSha256: computeManifestDigestSha256(
+          dupBody as unknown as Record<string, unknown>,
+        ),
+      }
+      writeFileSync(
+        dupTarPath,
+        buildRawUstarArchive([
+          {
+            path: WORKSPACE_BACKUP_MANIFEST_PATH,
+            bytes: Buffer.from(JSON.stringify(dupManifest)),
+          },
+          { path: WORKSPACE_BACKUP_SQLITE_PATH, bytes: sqlA },
+          { path: WORKSPACE_BACKUP_SQLITE_PATH, bytes: sqlB },
+        ]),
+      )
+
+      const rDup = await fetch(
+        `${svcConf.baseUrl}/v1/workspaces/restore?workspaceId=ws-sec-src&targetWorkspaceDir=${encodeURIComponent(validEmptyTarget)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${srcAdminCred.token}`,
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          },
+          body: new Uint8Array(readFileSync(dupTarPath)),
+        },
+      )
+      expect(rDup.status).toBe(422)
+      const rDupJson = (await rDup.json()) as {
+        error: { code: string; message: string }
+      }
+      expect(rDupJson.error.code).toBe("CORRUPT_ASSET")
+      expect(hasAnyLocalPath(rDupJson)).toBe(false)
+      expect(readdirSync(validEmptyTarget)).toEqual([])
+
+      // Retry legitimate restore into exact same validEmptyTarget with authorized workspace-scoped admin -> 201!
+      const rOk = await fetch(
+        `${svcConf.baseUrl}/v1/workspaces/restore?workspaceId=ws-sec-src&targetWorkspaceDir=${encodeURIComponent(validEmptyTarget)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${srcAdminCred.token}`,
+            "Content-Type": WORKSPACE_BACKUP_MEDIA_TYPE,
+          },
+          body: bkpBytes,
+        },
+      )
+      expect(rOk.status).toBe(201)
+      const rOkJson = (await rOk.json()) as { ok: boolean; data: unknown }
+      expect(rOkJson.ok).toBe(true)
+      expect(hasAnyLocalPath(rOkJson)).toBe(false)
+      expect(WorkspaceRestoreOutputSchema.parse(rOkJson.data).workspaceId).toBe(
+        "ws-sec-src",
+      )
+    },
+    60_000,
   )
 })

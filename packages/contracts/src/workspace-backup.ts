@@ -255,6 +255,9 @@ export const WorkspaceRestoreInputSchema = z.looseObject({
     .optional()
     .default(SCHEMA_VERSION)
     .describe("Contract schema version (1)."),
+  workspaceId: SafeIdSchema.optional().describe(
+    "Expected workspaceId inside the backup archive (required unless caller holds global '*' workspace restore authority).",
+  ),
   source: WorkspaceRestoreSourceSchema.describe(
     "Source .msbackup.tar archive to verify and restore.",
   ),

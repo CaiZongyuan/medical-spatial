@@ -4,10 +4,12 @@ import {
   createReadStream,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
+  realpathSync,
   renameSync,
   statSync,
   statfsSync,
@@ -15,7 +17,7 @@ import {
   writeSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import {
   type AuthPrincipal,
@@ -57,7 +59,7 @@ import {
   verifyWorkspaceBackupStream,
 } from "@medical-spatial/contracts"
 import { sha256Bytes, sha256CanonicalJson } from "./canonical.js"
-import { CoreStoreError } from "./errors.js"
+import { CoreStoreError, isErrnoException } from "./errors.js"
 import { forceRemoveTreeSync } from "./exec-isolated-adapter.js"
 import { CURRENT_STORE_SCHEMA_VERSION } from "./migrations.js"
 import type {
@@ -88,7 +90,10 @@ import {
   type StoreFaultHooks,
   WorkspaceStore,
 } from "./store.js"
-import { assertDirectoryPathWithinAllowedRoots } from "./uploads.js"
+import {
+  assertDirectoryPathWithinAllowedRoots,
+  isPathContainedInCanonicalRoot,
+} from "./uploads.js"
 
 export const DEFAULT_MAX_RESTORE_BYTES = 32 * 1024 * 1024 * 1024 // 32 GiB
 export const DEFAULT_MAX_RESTORE_ENTRIES = 500_000
@@ -114,6 +119,7 @@ export interface WorkspaceRestoreFaultHooks {
 
 export interface WorkspaceBackupOperationsOptions {
   readonly allowedImportRoots?: readonly string[]
+  readonly allowedRestoreRoots?: readonly string[]
   readonly getBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
   readonly getRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
   readonly getActiveWorkspaceScope?: () => {
@@ -421,13 +427,146 @@ export function assertWorkspaceBackupAdminAuthorized(params: {
   }
 }
 
+function normalizeRealpath(p: string): string {
+  return p.replace(/^\\\\\?\\/, "")
+}
+
+function lstatExistsSync(p: string): boolean {
+  try {
+    lstatSync(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function assertWorkspaceRestoreDirectoryWithinAllowedRoots(
+  rawDirectoryPath: string,
+  allowedRestoreRoots: readonly string[],
+  fieldName: "targetWorkspaceDir" | "sourceWorkspaceDir",
+): { canonicalCandidate: string; matchedRoot: string } {
+  const trimmed = rawDirectoryPath.trim()
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      `${fieldName} must be a non-empty path.`,
+      { details: { field: fieldName } },
+    )
+  }
+
+  if (allowedRestoreRoots.length === 0) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      "Workspace restore is disabled because no authorized restore roots are configured.",
+      {
+        details: {
+          reason: "RESTORE_ROOTS_NOT_CONFIGURED",
+          field: fieldName,
+          operationId: "workspace.restore",
+        },
+        suggestions: [
+          "Configure allowedRestoreRoots on the Core service before executing workspace.restore.",
+        ],
+      },
+    )
+  }
+
+  const canonicalRoots: string[] = []
+  for (const rawRoot of allowedRestoreRoots) {
+    const cleanRoot = rawRoot.trim()
+    if (!cleanRoot) continue
+    try {
+      const resolvedRoot = resolve(cleanRoot)
+      if (existsSync(resolvedRoot)) {
+        canonicalRoots.push(normalizeRealpath(realpathSync.native(resolvedRoot)))
+      }
+    } catch {
+      // ignore unresolvable root entry
+    }
+  }
+
+  if (canonicalRoots.length === 0) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Requested ${fieldName} falls outside configured authorized restore roots.`,
+      {
+        details: {
+          reason: "RESTORE_PATH_NOT_AUTHORIZED",
+          field: fieldName,
+          operationId: "workspace.restore",
+        },
+      },
+    )
+  }
+
+  const resolvedCandidate = resolve(trimmed)
+  let existingAncestor = resolvedCandidate
+  const trailingSegments: string[] = []
+  while (!lstatExistsSync(existingAncestor)) {
+    const parent = dirname(existingAncestor)
+    if (parent === existingAncestor) break
+    trailingSegments.unshift(relative(parent, existingAncestor))
+    existingAncestor = parent
+  }
+
+  let canonicalCandidate: string
+  try {
+    const canonicalAncestor = lstatExistsSync(existingAncestor)
+      ? normalizeRealpath(realpathSync.native(existingAncestor))
+      : existingAncestor
+    canonicalCandidate =
+      trailingSegments.length > 0
+        ? resolve(canonicalAncestor, ...trailingSegments)
+        : canonicalAncestor
+  } catch {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Requested ${fieldName} falls outside configured authorized restore roots.`,
+      {
+        details: {
+          reason: "RESTORE_PATH_NOT_AUTHORIZED",
+          field: fieldName,
+          operationId: "workspace.restore",
+        },
+      },
+    )
+  }
+
+  const matchedRoot = canonicalRoots.find((root) =>
+    isPathContainedInCanonicalRoot(root, canonicalCandidate),
+  )
+  if (!matchedRoot) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Requested ${fieldName} falls outside configured authorized restore roots.`,
+      {
+        details: {
+          reason: "RESTORE_PATH_NOT_AUTHORIZED",
+          field: fieldName,
+          operationId: "workspace.restore",
+        },
+        suggestions: [
+          "Choose a directory strictly inside an authorized restore root.",
+        ],
+      },
+    )
+  }
+
+  return { canonicalCandidate, matchedRoot }
+}
+
 export function assertWorkspaceRestoreAdminAuthorized(params: {
   readonly principal: AuthPrincipal
   readonly workspaceId?: string
+  readonly requireWorkspaceScope?: boolean
   readonly rawInput?: unknown
   readonly allowedImportRoots?: readonly string[]
+  readonly allowedRestoreRoots?: readonly string[]
+  readonly targetWorkspaceDir?: string
+  readonly sourceWorkspaceDir?: string
 }): void {
-  const { principal, workspaceId } = params
+  const { principal } = params
+  const workspaceId = params.workspaceId?.trim() || undefined
 
   if (
     typeof principal.commentGrantId === "string" &&
@@ -506,6 +645,22 @@ export function assertWorkspaceRestoreAdminAuthorized(params: {
         },
       )
     }
+  } else if (params.requireWorkspaceScope !== false) {
+    const hasGlobalWildcardRestoreAuthority =
+      principal.allowedWorkspaces.includes("*") &&
+      principal.allowedProjects.includes("*")
+    if (!hasGlobalWildcardRestoreAuthority) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" must specify an authorized workspaceId or hold wildcard ("*") workspace restore authority to execute "workspace.restore".`,
+        {
+          details: {
+            reason: "WORKSPACE_SCOPE_REQUIRED",
+            operationId: "workspace.restore",
+          },
+        },
+      )
+    }
   } else {
     const hasWildcardProjectScope =
       principal.allowedProjects.includes("*") ||
@@ -524,12 +679,61 @@ export function assertWorkspaceRestoreAdminAuthorized(params: {
     }
   }
 
-  if (
-    params.rawInput !== null &&
-    typeof params.rawInput === "object" &&
-    params.allowedImportRoots !== undefined
-  ) {
-    const rawObj = params.rawInput as { source?: unknown; backupPath?: unknown }
+  const rawObj =
+    params.rawInput !== null && typeof params.rawInput === "object"
+      ? (params.rawInput as {
+          source?: unknown
+          backupPath?: unknown
+          targetWorkspaceDir?: unknown
+          sourceWorkspaceDir?: unknown
+        })
+      : undefined
+
+  if (params.allowedRestoreRoots !== undefined) {
+    if (params.allowedRestoreRoots.length === 0) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        "Workspace restore is disabled because no authorized restore roots are configured.",
+        {
+          details: {
+            reason: "RESTORE_ROOTS_NOT_CONFIGURED",
+            operationId: "workspace.restore",
+          },
+          suggestions: [
+            "Configure allowedRestoreRoots on the Core service before executing workspace.restore.",
+          ],
+        },
+      )
+    }
+    const targetDir =
+      typeof params.targetWorkspaceDir === "string"
+        ? params.targetWorkspaceDir.trim()
+        : typeof rawObj?.targetWorkspaceDir === "string"
+          ? rawObj.targetWorkspaceDir.trim()
+          : ""
+    if (targetDir.length > 0) {
+      assertWorkspaceRestoreDirectoryWithinAllowedRoots(
+        targetDir,
+        params.allowedRestoreRoots,
+        "targetWorkspaceDir",
+      )
+    }
+    const sourceDir =
+      typeof params.sourceWorkspaceDir === "string"
+        ? params.sourceWorkspaceDir.trim()
+        : typeof rawObj?.sourceWorkspaceDir === "string"
+          ? rawObj.sourceWorkspaceDir.trim()
+          : ""
+    if (sourceDir.length > 0) {
+      assertWorkspaceRestoreDirectoryWithinAllowedRoots(
+        sourceDir,
+        params.allowedRestoreRoots,
+        "sourceWorkspaceDir",
+      )
+    }
+  }
+
+  if (rawObj && params.allowedImportRoots !== undefined) {
     const directPath =
       typeof rawObj.backupPath === "string" ? rawObj.backupPath.trim() : ""
     const source = rawObj.source
@@ -1107,6 +1311,9 @@ function assertSourceWorkspaceQuiesced(params: {
 
 export interface RestoreWorkspaceFromBackupOptions {
   readonly principal: AuthPrincipal
+  readonly expectedWorkspaceId?: string
+  readonly requireWorkspaceScope?: boolean
+  readonly allowedRestoreRoots?: readonly string[]
   readonly backupPath: string
   readonly targetWorkspaceDir: string
   readonly sourceWorkspaceDir?: string
@@ -1128,10 +1335,17 @@ export async function restoreWorkspaceFromBackup(
   const maxRestoreBytes = options.maxRestoreBytes ?? DEFAULT_MAX_RESTORE_BYTES
   const maxRestoreEntries =
     options.maxRestoreEntries ?? DEFAULT_MAX_RESTORE_ENTRIES
+  const expectedWorkspaceId = options.expectedWorkspaceId?.trim() || undefined
 
-  // Precondition 1: Admin Permission (strictly BEFORE any filesystem mutation!)
+  // Precondition 1: Admin Permission, Workspace Scope & Allowed Restore Root Containment
+  // (strictly BEFORE any filesystem mutation, lock/discovery probe, or empty-dir oracle!)
   assertWorkspaceRestoreAdminAuthorized({
     principal: options.principal,
+    workspaceId: expectedWorkspaceId,
+    requireWorkspaceScope: options.requireWorkspaceScope ?? false,
+    allowedRestoreRoots: options.allowedRestoreRoots,
+    targetWorkspaceDir: options.targetWorkspaceDir,
+    sourceWorkspaceDir: options.sourceWorkspaceDir,
   })
 
   if (!options.targetWorkspaceDir || !options.targetWorkspaceDir.trim()) {
@@ -1140,6 +1354,24 @@ export async function restoreWorkspaceFromBackup(
       "targetWorkspaceDir is required for workspace.restore.",
       { details: { field: "targetWorkspaceDir" } },
     )
+  }
+
+  let resolvedTarget = resolve(options.targetWorkspaceDir)
+  let resolvedSourceWorkspaceDir = options.sourceWorkspaceDir
+  if (options.allowedRestoreRoots !== undefined) {
+    resolvedTarget = assertWorkspaceRestoreDirectoryWithinAllowedRoots(
+      options.targetWorkspaceDir,
+      options.allowedRestoreRoots,
+      "targetWorkspaceDir",
+    ).canonicalCandidate
+    if (options.sourceWorkspaceDir?.trim()) {
+      resolvedSourceWorkspaceDir =
+        assertWorkspaceRestoreDirectoryWithinAllowedRoots(
+          options.sourceWorkspaceDir,
+          options.allowedRestoreRoots,
+          "sourceWorkspaceDir",
+        ).canonicalCandidate
+    }
   }
 
   if (!existsSync(options.backupPath)) {
@@ -1151,13 +1383,12 @@ export async function restoreWorkspaceFromBackup(
 
   // Precondition 2: Source Quiesce Check
   const { canonicalSourceKey } = assertSourceWorkspaceQuiesced({
-    sourceWorkspaceDir: options.sourceWorkspaceDir,
+    sourceWorkspaceDir: resolvedSourceWorkspaceDir,
     sourceQuiesced: options.sourceQuiesced,
     activeMountedCanonicalDirs: options.activeMountedCanonicalDirs,
     isPidAlive,
   })
 
-  const resolvedTarget = resolve(options.targetWorkspaceDir)
   const { canonicalDir: canonicalTargetDir, canonicalKey: canonicalTargetKey } =
     canonicalizeWorkspaceDir(resolvedTarget, { createIfMissing: false })
 
@@ -1261,6 +1492,7 @@ export async function restoreWorkspaceFromBackup(
     mkdirSync(stagingDir, { recursive: true })
 
     let openFd: number | null = null
+    const seenExtractedPaths = new Set<string>()
     const closeOpenFd = (): void => {
       if (openFd !== null) {
         const fd = openFd
@@ -1291,12 +1523,41 @@ export async function restoreWorkspaceFromBackup(
             if (!isSafeArchivePath(entryPath)) {
               return
             }
+            const seenKey =
+              process.platform === "win32" ? entryPath.toLowerCase() : entryPath
+            if (seenExtractedPaths.has(seenKey)) {
+              return
+            }
+            seenExtractedPaths.add(seenKey)
             const destPath = resolveContainedPath(
               stagingDir!,
               ...entryPath.split("/"),
             )
-            mkdirSync(dirname(destPath), { recursive: true })
-            openFd = openSync(destPath, "wx")
+            try {
+              mkdirSync(dirname(destPath), { recursive: true })
+              openFd = openSync(destPath, "wx")
+            } catch (fsErr) {
+              if (
+                isErrnoException(fsErr) &&
+                (fsErr.code === "EEXIST" ||
+                  fsErr.code === "ENOTDIR" ||
+                  fsErr.code === "EISDIR" ||
+                  fsErr.code === "ENAMETOOLONG" ||
+                  fsErr.code === "EINVAL")
+              ) {
+                throw new CoreStoreError(
+                  "CORRUPT_ASSET",
+                  "Workspace backup archive contains duplicate or conflicting entry paths.",
+                  {
+                    retryable: false,
+                    details: {
+                      reason: "CONFLICTING_ARCHIVE_ENTRY",
+                    },
+                  },
+                )
+              }
+              throw fsErr
+            }
           },
           onEntryChunk: (_entryPath, chunk) => {
             if (openFd === null || chunk.byteLength === 0) return
@@ -1388,6 +1649,22 @@ export async function restoreWorkspaceFromBackup(
       throwForBackupVerificationFailure(verified.report.issues)
     }
     const manifest = verified.manifest
+
+    if (expectedWorkspaceId && manifest.workspaceId !== expectedWorkspaceId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Backup archive workspaceId ("${manifest.workspaceId}") does not match authorized restore workspaceId ("${expectedWorkspaceId}").`,
+        {
+          retryable: false,
+          details: {
+            reason: "RESTORE_WORKSPACE_ID_MISMATCH",
+            expectedWorkspaceId,
+            actualWorkspaceId: manifest.workspaceId,
+            operationId: "workspace.restore",
+          },
+        },
+      )
+    }
 
     // Re-verify principal is authorized specifically for the backed-up workspaceId!
     assertWorkspaceRestoreAdminAuthorized({
@@ -1668,6 +1945,7 @@ export function registerBuiltinWorkspaceBackupOperations(
 ): OperationRegistry {
   const nowFn = options?.now ?? (() => new Date().toISOString())
   const allowedImportRoots = options?.allowedImportRoots ?? []
+  const allowedRestoreRoots = options?.allowedRestoreRoots ?? []
 
   registry.register<WorkspaceBackupInput, WorkspaceBackupOutput>({
     id: "workspace.backup",
@@ -1800,11 +2078,37 @@ export function registerBuiltinWorkspaceBackupOperations(
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_ADMIN) &&
       hasPrincipalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE) &&
       resolveAuthorizedProjectIds(principal, workspaceId) === "all",
-    assertAuthorized: ({ principal, rawInput }) => {
+    assertAuthorized: ({ principal, workspaceId, rawInput }) => {
+      const rawObj =
+        rawInput !== null && typeof rawInput === "object"
+          ? (rawInput as {
+              workspaceId?: unknown
+              targetWorkspaceDir?: unknown
+              sourceWorkspaceDir?: unknown
+            })
+          : undefined
+      const requestedWorkspaceId =
+        typeof rawObj?.workspaceId === "string" && rawObj.workspaceId.trim()
+          ? rawObj.workspaceId.trim()
+          : principal.allowedWorkspaces.includes("*") &&
+              principal.allowedProjects.includes("*")
+            ? undefined
+            : workspaceId
       assertWorkspaceRestoreAdminAuthorized({
         principal,
+        workspaceId: requestedWorkspaceId,
+        requireWorkspaceScope: true,
         rawInput,
         allowedImportRoots,
+        allowedRestoreRoots,
+        targetWorkspaceDir:
+          typeof rawObj?.targetWorkspaceDir === "string"
+            ? rawObj.targetWorkspaceDir
+            : undefined,
+        sourceWorkspaceDir:
+          typeof rawObj?.sourceWorkspaceDir === "string"
+            ? rawObj.sourceWorkspaceDir
+            : undefined,
       })
     },
     async execute(input, ctx) {
@@ -1839,9 +2143,19 @@ export function registerBuiltinWorkspaceBackupOperations(
         resolvedBackupPath = staged.backupFilePath
       }
 
+      const expectedWorkspaceId =
+        input.workspaceId?.trim() ||
+        (ctx.principal.allowedWorkspaces.includes("*") &&
+        ctx.principal.allowedProjects.includes("*")
+          ? undefined
+          : ctx.workspaceId)
+
       const activeScope = options?.getActiveWorkspaceScope?.()
       return restoreWorkspaceFromBackup({
         principal: ctx.principal,
+        expectedWorkspaceId,
+        requireWorkspaceScope: true,
+        allowedRestoreRoots,
         backupPath: resolvedBackupPath,
         targetWorkspaceDir: input.targetWorkspaceDir,
         sourceWorkspaceDir: input.sourceWorkspaceDir,

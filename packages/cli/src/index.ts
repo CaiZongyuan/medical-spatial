@@ -1651,8 +1651,13 @@ export async function runMedicalCli(
             ? parseIntArg(values["max-restore-entries"], "max-restore-entries")
             : undefined
 
+        const explicitRestoreWorkspaceId =
+          values.workspace?.trim() || env.MS_WORKSPACE_ID?.trim() || undefined
         const backupBytes = new Uint8Array(readFileSync(backupPath))
         const restored = await client.restoreWorkspace({
+          ...(explicitRestoreWorkspaceId
+            ? { workspaceId: explicitRestoreWorkspaceId }
+            : {}),
           backupBytes,
           targetWorkspaceDir: resolve(targetDir),
           ...(values["source-workspace-dir"]?.trim()
