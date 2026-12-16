@@ -37,6 +37,7 @@ import {
   OperationRegistry,
   type StoreFaultHooks,
   type UploadQuotaConfig,
+  assertRevisionSegmentsAuthorizedForPrincipal,
   assertRunAuthorizedForPrincipal,
   assertRunEventAuthorizedForPrincipal,
   createUploadSession,
@@ -1979,6 +1980,209 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     )
   }
 
+  // --- Research Run Archive, Read-Only Replay & Recompute REST Routes (MS-39) ---
+
+  app.post("/v1/runs/:runId/archive", async (c) => {
+    const runId = c.req.param("runId")
+    try {
+      const principal = authenticate(c, authManager)
+      let body: Record<string, unknown> = {}
+      try {
+        const rawText = await c.req.text()
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as unknown
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          } else {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "Request body for POST /v1/runs/:runId/archive must be a JSON object.",
+            )
+          }
+        }
+      } catch (err) {
+        if (err instanceof CoreStoreError) throw err
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Invalid JSON request body for POST /v1/runs/:runId/archive.",
+        )
+      }
+
+      const workspaceId =
+        (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+        c.req.query("workspaceId")?.trim() ||
+        ""
+      const projectId =
+        (typeof body.projectId === "string" && body.projectId.trim()) ||
+        c.req.query("projectId")?.trim() ||
+        ""
+      if (!workspaceId || !projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Both workspaceId and projectId are required for POST /v1/runs/:runId/archive.",
+        )
+      }
+      const idempotencyKey =
+        (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) ||
+        c.req.header("idempotency-key")?.trim() ||
+        undefined
+      const nestedInput =
+        body.input && typeof body.input === "object" && !Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>)
+          : body
+      const {
+        workspaceId: _ws,
+        projectId: _proj,
+        idempotencyKey: _idem,
+        input: _inp,
+        ...archiveFields
+      } = nestedInput
+
+      const execution = await operationRegistry.execute({
+        operationId: "run.archive",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: { ...archiveFields, runId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "run.archive")
+    }
+  })
+
+  app.get("/v1/runs/:runId/replay", async (c) => {
+    const runId = c.req.param("runId")
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim() || ""
+      const projectId = c.req.query("projectId")?.trim() || ""
+      if (!workspaceId || !projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameters workspaceId and projectId are required for GET /v1/runs/:runId/replay.",
+        )
+      }
+      const manifestRevRaw = c.req.query("manifestRevision")?.trim()
+      const toSeqRaw = c.req.query("toSequence")?.trim()
+      const manifestId = c.req.query("manifestId")?.trim()
+      let manifestRevision: number | undefined
+      if (manifestRevRaw !== undefined && manifestRevRaw !== "") {
+        const parsed = Number(manifestRevRaw)
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Query parameter manifestRevision must be a positive integer.",
+            { details: { field: "manifestRevision" } },
+          )
+        }
+        manifestRevision = parsed
+      }
+      let toSequence: number | undefined
+      if (toSeqRaw !== undefined && toSeqRaw !== "") {
+        const parsed = Number(toSeqRaw)
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Query parameter toSequence must be a positive integer.",
+            { details: { field: "toSequence" } },
+          )
+        }
+        toSequence = parsed
+      }
+
+      const execution = await operationRegistry.execute({
+        operationId: "run.replay",
+        principal,
+        workspaceId,
+        projectId,
+        input: {
+          runId,
+          ...(manifestId && manifestRevision !== undefined
+            ? { manifest: { id: manifestId, revision: manifestRevision } }
+            : manifestRevision !== undefined
+              ? { manifestRevision }
+              : {}),
+          ...(toSequence !== undefined ? { toSequence } : {}),
+        },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "run.replay")
+    }
+  })
+
+  app.post("/v1/runs/:runId/recompute", async (c) => {
+    const runId = c.req.param("runId")
+    try {
+      const principal = authenticate(c, authManager)
+      let body: Record<string, unknown> = {}
+      try {
+        const rawText = await c.req.text()
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as unknown
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          } else {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "Request body for POST /v1/runs/:runId/recompute must be a JSON object.",
+            )
+          }
+        }
+      } catch (err) {
+        if (err instanceof CoreStoreError) throw err
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Invalid JSON request body for POST /v1/runs/:runId/recompute.",
+        )
+      }
+
+      const workspaceId =
+        (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+        c.req.query("workspaceId")?.trim() ||
+        ""
+      const projectId =
+        (typeof body.projectId === "string" && body.projectId.trim()) ||
+        c.req.query("projectId")?.trim() ||
+        ""
+      if (!workspaceId || !projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Both workspaceId and projectId are required for POST /v1/runs/:runId/recompute.",
+        )
+      }
+      const idempotencyKey =
+        (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) ||
+        c.req.header("idempotency-key")?.trim() ||
+        undefined
+      const nestedInput =
+        body.input && typeof body.input === "object" && !Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>)
+          : body
+      const {
+        workspaceId: _ws,
+        projectId: _proj,
+        idempotencyKey: _idem,
+        input: _inp,
+        ...recomputeFields
+      } = nestedInput
+
+      const execution = await operationRegistry.execute({
+        operationId: "run.recompute",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: { ...recomputeFields, runId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "run.recompute")
+    }
+  })
+
   app.post("/v1/uploads", async (c) => {
     try {
       const principal = authenticate(c, authManager)
@@ -2333,6 +2537,19 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           `Artifact "${artifactId}" is not accessible in project "${requestedProjectId}".`,
           { details: { workspaceId, projectId: requestedProjectId, artifactId } },
         )
+      }
+
+      const revRecord = mounted.store.getRevision({
+        id: artifactId,
+        revision: revNum,
+      })
+      if (revRecord) {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal,
+          store: mounted.store,
+          rev: revRecord,
+          actionVerb: "read artifact revision for",
+        })
       }
 
       const body = ArtifactRevisionDetailResponseSchema.parse({

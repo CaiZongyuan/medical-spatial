@@ -215,8 +215,8 @@ describe("MS-36 Spatial Comments — Migration v5, Geometry Validation, 3-Intent
       workspaceId: "ws-v4-to-v5",
     })
     openStores.push(v5)
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(7)
-    expect(v5.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(7)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(8)
+    expect(v5.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(8)
 
     // Prior v4 draft & receipt still load identically
     const loadedDraft = v5.getDraft("draft-v4")

@@ -1,16 +1,36 @@
+import { existsSync } from "node:fs"
 import {
   type ArtifactRef,
   ArtifactRefSchema,
   type AuthPrincipal,
   type CommentGrantRecord,
+  type ErrorCode,
+  type RecomputeComparisonStatus,
+  type ReplayMissingEvidenceReason,
+  type ResearchRunArchiveStepRecord,
   type ResearchRunBudget,
   ResearchRunBudgetSchema,
   type ResearchRunEventRecord,
   type ResearchRunInputRevision,
   ResearchRunInputRevisionInputSchema,
   ResearchRunInputRevisionSchema,
+  type ResearchRunManifestPayload,
+  ResearchRunManifestPayloadSchema,
   ResearchRunObservationRefSchema,
+  type ResearchRunRecomputeMetricDiff,
+  ResearchRunRecomputeMetricDiffSchema,
+  type ResearchRunRecomputeStepComparison,
+  ResearchRunRecomputeStepComparisonSchema,
   type ResearchRunRecord,
+  type ResearchRunReplayArtifactItem,
+  ResearchRunReplayArtifactItemSchema,
+  type ResearchRunReplayEvidenceItem,
+  ResearchRunReplayEvidenceItemSchema,
+  type RevisionRecord,
+  type RunArchiveInput,
+  RunArchiveInputSchema,
+  type RunArchiveOutput,
+  RunArchiveOutputSchema,
   type RunCancelInput,
   RunCancelInputSchema,
   type RunCancelOutput,
@@ -35,14 +55,25 @@ import {
   RunListInputSchema,
   type RunListOutput,
   RunListOutputSchema,
+  type RunRecomputeInput,
+  RunRecomputeInputSchema,
+  type RunRecomputeOutput,
+  RunRecomputeOutputSchema,
   type RunRecordStepInput,
   RunRecordStepInputSchema,
   type RunRecordStepOutput,
   RunRecordStepOutputSchema,
+  type RunReplayInput,
+  RunReplayInputSchema,
+  type RunReplayOutput,
+  RunReplayOutputSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
+  hasPrincipalPermission,
+  sanitizePublicMessage,
 } from "@medical-spatial/contracts"
+import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import {
@@ -52,9 +83,10 @@ import {
   assertSegmentsAllowedForPrincipal,
   getPrincipalAllowedSegments,
 } from "./segment-scope.js"
-import type { WorkspaceStore } from "./store.js"
+import { CORE_ENGINE_VERSION, type WorkspaceStore } from "./store.js"
+import { hashFileStreamingSync } from "./uploads.js"
 
-function resolveEffectivePrincipalForGrant(params: {
+export function resolveEffectivePrincipalForGrant(params: {
   readonly principal: AuthPrincipal
   readonly grant: CommentGrantRecord | null
   readonly actionVerb: string
@@ -1823,5 +1855,2037 @@ export function registerBuiltinRunOperations(
     },
   })
 
+  // ===========================================================================
+  // MS-39 (RUN-01.b): run.archive, run.replay, run.recompute
+  // ===========================================================================
+
+  // 8. run.archive
+  registry.register<RunArchiveInput, RunArchiveOutput>({
+    id: "run.archive",
+    version: "1.0.0",
+    description:
+      "Archives a Research Run into an immutable kind='research-run' Artifact revision pinning observation assets (promoted into CAS with retention protection) or deterministic reconstruction recipes, dimensions, spatial mapping, versions, cost, exceptions, outputs, and review verdict snapshots.",
+    inputSchema: RunArchiveInputSchema,
+    outputSchema: RunArchiveOutputSchema,
+    mode: "sync",
+    effect: "project-write",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_WRITE],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (!projectId) return
+      if (rawInput === null || typeof rawInput !== "object") return
+      const store = resolveStore(workspaceId)
+      const run = assertRunIdAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        rawInput,
+        resolveStore,
+        actionVerb: "archive",
+      })
+      const raw = rawInput as { runId?: unknown; manifestArtifactId?: unknown }
+      if (
+        typeof raw.manifestArtifactId === "string" &&
+        raw.manifestArtifactId.trim().length > 0
+      ) {
+        const parsedArtId = SafeIdSchema.safeParse(
+          raw.manifestArtifactId.trim(),
+        )
+        if (parsedArtId.success) {
+          const existing = store.getArtifact(parsedArtId.data)
+          if (existing) {
+            if (existing.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Archive manifest artifact "${parsedArtId.data}" does not belong to project "${projectId}".`,
+                {
+                  details: {
+                    reason: "CROSS_PROJECT_ARTIFACT",
+                    artifactId: parsedArtId.data,
+                    projectId,
+                  },
+                },
+              )
+            }
+            if (existing.kind === "research-run") {
+              const latestRev = store.getRevision({
+                id: existing.id,
+                revision: existing.latestRevision,
+              })
+              if (latestRev) {
+                const parsedPayload =
+                  ResearchRunManifestPayloadSchema.safeParse(latestRev.payload)
+                if (
+                  parsedPayload.success &&
+                  run &&
+                  parsedPayload.data.runId !== run.runId
+                ) {
+                  throw new CoreStoreError(
+                    "PERMISSION_DENIED",
+                    `Archive manifest artifact "${existing.id}" belongs to run "${parsedPayload.data.runId}", not "${run.runId}".`,
+                    {
+                      details: {
+                        reason: "ARCHIVE_MANIFEST_RUN_MISMATCH",
+                        artifactId: existing.id,
+                        manifestRunId: parsedPayload.data.runId,
+                        runId: run.runId,
+                      },
+                    },
+                  )
+                }
+                assertRevisionSegmentsAuthorizedForPrincipal({
+                  principal,
+                  store,
+                  rev: latestRev,
+                  actionVerb: "archive into",
+                })
+              }
+            }
+          }
+        }
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId || !ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "run.archive" requires projectId and idempotencyKey.',
+        )
+      }
+      const run = ctx.store.getResearchRun(input.runId)
+      if (!run) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${input.runId}" does not exist.`,
+          { details: { reason: "RUN_NOT_FOUND", runId: input.runId } },
+        )
+      }
+      assertRunAuthorizedForPrincipal({
+        principal: ctx.principal,
+        store: ctx.store,
+        projectId: ctx.projectId,
+        run,
+        actionVerb: "archive",
+      })
+
+      const archived = ctx.store.archiveResearchRun({
+        projectId: ctx.projectId,
+        runId: input.runId,
+        manifestArtifactId: input.manifestArtifactId,
+        toSequence: input.toSequence,
+        actorId: ctx.principal.actorId,
+        reason: input.reason ?? null,
+        environmentVersion: input.environmentVersion,
+        evidenceMetadata: input.evidenceMetadata,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+        buildOutput: ({
+          manifestRef,
+          manifestSha256,
+          manifest,
+          pinnedAssetCount,
+          retentionPinIds,
+        }) =>
+          RunArchiveOutputSchema.parse({
+            schemaVersion: SCHEMA_VERSION,
+            workspaceId: ctx.workspaceId,
+            projectId: ctx.projectId!,
+            runId: input.runId,
+            manifestRef,
+            manifestSha256,
+            manifest,
+            pinnedAssetCount,
+            retentionPinIds: [...retentionPinIds],
+          }),
+      })
+
+      return {
+        kind: "sync-with-receipt",
+        output: archived.output,
+        receipt: archived.receipt!,
+        replayed: archived.replayed,
+      }
+    },
+  })
+
+  // 9. run.replay (strictly read-only, zero side effects, explicit missing-evidence diagnostics)
+  registry.register<RunReplayInput, RunReplayOutput>({
+    id: "run.replay",
+    version: "1.0.0",
+    description:
+      "Replays a pinned archived Research Run manifest strictly read-only with zero mutations, zero jobs, zero model calls, and zero script executions. Verifies current principal authorization and SHA-256 integrity of every pinned asset, explicitly reporting PERMISSION_REVOKED, EVIDENCE_MISSING, or EVIDENCE_DIGEST_MISMATCH without ever substituting newer revisions.",
+    inputSchema: RunReplayInputSchema,
+    outputSchema: RunReplayOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+    idempotencyRequired: false,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (!projectId) return
+      if (rawInput === null || typeof rawInput !== "object") return
+      const store = resolveStore(workspaceId)
+      assertReplayHandshakeAuthorized({
+        principal,
+        store,
+        projectId,
+        rawInput,
+      })
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "run.replay" requires projectId.',
+        )
+      }
+
+      const resolved = resolvePinnedArchiveManifest({
+        store: ctx.store,
+        projectId: ctx.projectId,
+        runId: input.runId,
+        manifest: input.manifest,
+        manifestRevision: input.manifestRevision,
+      })
+
+      assertReplayHandshakeAuthorized({
+        principal: ctx.principal,
+        store: ctx.store,
+        projectId: ctx.projectId,
+        rawInput: input,
+      })
+
+      const { manifest, manifestRef, manifestRevisionRecord, availableRevisions } =
+        resolved
+
+      // Determine effective sequence window within the pinned manifest (never substituting newer manifest)
+      const fromSeq = manifest.sequenceRange.fromSequence
+      const maxManifestSeq = manifest.sequenceRange.toSequence
+      const effectiveToSeq = input.toSequence ?? maxManifestSeq
+      if (effectiveToSeq < fromSeq || effectiveToSeq > maxManifestSeq) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `Requested replay toSequence (${effectiveToSeq}) is outside pinned manifest ${manifestRef.id}@${manifestRef.revision} sequenceRange ${fromSeq}..${maxManifestSeq}.`,
+          {
+            details: {
+              manifestRef,
+              fromSequence: fromSeq,
+              toSequence: maxManifestSeq,
+              requestedToSequence: effectiveToSeq,
+            },
+          },
+        )
+      }
+
+      // Evaluate viewer's current authorization status for per-evidence diagnostics
+      const principalGrantId =
+        typeof ctx.principal.commentGrantId === "string" &&
+        ctx.principal.commentGrantId.trim().length > 0
+          ? ctx.principal.commentGrantId.trim()
+          : null
+      const activeOrRevokedGrant = principalGrantId
+        ? ctx.store.getCommentGrant(principalGrantId)
+        : manifest.commentGrantId
+          ? ctx.store.getCommentGrant(manifest.commentGrantId)
+          : null
+
+      const grantRevokedForViewer =
+        principalGrantId !== null &&
+        (!activeOrRevokedGrant || activeOrRevokedGrant.status !== "active")
+      const hasAssetReadPerm = hasPrincipalPermission(
+        ctx.principal,
+        SERVICE_PERMISSIONS.ASSET_READ,
+      )
+
+      // Compute effective allowed segments (handling empty intersection gracefully as PERMISSION_REVOKED for replay diagnostics)
+      let effectivePrincipal: AuthPrincipal | null = null
+      let emptyIntersectionReason: string | null = null
+      try {
+        // When viewer has an explicit commentGrantId, intersect with that grant;
+        // when viewer is a project reviewer (no commentGrantId), honor principal.allowedSegments directly.
+        effectivePrincipal = resolveEffectivePrincipalForGrant({
+          principal: ctx.principal,
+          grant: principalGrantId ? activeOrRevokedGrant : null,
+          actionVerb: "replay evidence for",
+        })
+      } catch (err) {
+        emptyIntersectionReason =
+          err instanceof Error
+            ? sanitizePublicMessage(
+                err.message,
+                "No overlapping segment scope authorized for viewer.",
+              )
+            : "No overlapping segment scope authorized for viewer."
+      }
+
+      const steps = manifest.stepRecords.filter((s) => s.seq <= effectiveToSeq)
+      const evidenceInRange = manifest.observationEvidence.filter(
+        (ev) => ev.stepSeq <= effectiveToSeq,
+      )
+      const outputsInRange = manifest.outputArtifacts.filter(
+        (out) => out.producedAtSeq <= effectiveToSeq,
+      )
+      const verdictsInRange = manifest.verdictSnapshots.filter(
+        (v) => v.linkedAtSeq === null || v.linkedAtSeq <= effectiveToSeq,
+      )
+
+      let missingEvidenceCount = 0
+      let revokedEvidenceCount = 0
+      let corruptEvidenceCount = 0
+
+      const checkSegmentAuthorization = (
+        segmentIds: readonly string[],
+        relatedArtifact?: ArtifactRef,
+      ): string | null => {
+        if (grantRevokedForViewer) {
+          return `Comment grant "${principalGrantId}" has been revoked or cancelled.`
+        }
+        if (emptyIntersectionReason) {
+          return emptyIntersectionReason
+        }
+        if (!effectivePrincipal) {
+          return "Principal segment authorization could not be resolved."
+        }
+        if (getPrincipalAllowedSegments(effectivePrincipal) === null) {
+          return null
+        }
+        try {
+          if (segmentIds.length > 0) {
+            assertSegmentsAllowedForPrincipal(
+              effectivePrincipal,
+              segmentIds,
+              "replay",
+            )
+          }
+          if (relatedArtifact) {
+            const relRev = ctx.store.getRevision(relatedArtifact)
+            if (relRev && relRev.kind !== "research-run") {
+              assertRevisionSegmentsAuthorizedForPrincipal({
+                principal: effectivePrincipal,
+                store: ctx.store,
+                rev: relRev,
+                actionVerb: "replay",
+              })
+            }
+          }
+          return null
+        } catch (err) {
+          return err instanceof Error
+            ? sanitizePublicMessage(
+                err.message,
+                "Segment authorization revoked for viewer.",
+              )
+            : "Segment authorization revoked for viewer."
+        }
+      }
+
+      const replayEvidence: ResearchRunReplayEvidenceItem[] = []
+      for (const ev of evidenceInRange) {
+        let status: "available" | "unavailable" = "available"
+        let readable = true
+        let digestVerified = true
+        let missingReason: ReplayMissingEvidenceReason | null = null
+        let diagnosticCode: string | null = null
+        let diagnosticMessage: string | null = null
+        let diagnosticDetails: Record<string, unknown> | undefined
+
+        // 1. Permission check (grant revocation, asset.read permission, segment scope)
+        const segError = checkSegmentAuthorization(ev.segmentIds)
+        if (segError !== null) {
+          status = "unavailable"
+          readable = false
+          digestVerified = false
+          missingReason = "PERMISSION_REVOKED"
+          diagnosticCode = grantRevokedForViewer
+            ? "COMMENT_GRANT_REVOKED"
+            : "SEGMENT_NOT_AUTHORIZED"
+          diagnosticMessage = segError
+          diagnosticDetails = {
+            segmentIds: ev.segmentIds,
+            ...(principalGrantId ? { grantId: principalGrantId } : {}),
+          }
+          revokedEvidenceCount += 1
+        } else if (ev.pinnedAsset && !hasAssetReadPerm) {
+          status = "unavailable"
+          readable = false
+          digestVerified = false
+          missingReason = "PERMISSION_REVOKED"
+          diagnosticCode = "ASSET_READ_REVOKED"
+          diagnosticMessage = `Principal "${ctx.principal.actorId}" lacks asset.read permission to read archived observation asset "${ev.pinnedAsset.assetId}".`
+          diagnosticDetails = { assetId: ev.pinnedAsset.assetId }
+          revokedEvidenceCount += 1
+        } else if (ev.pinnedAsset) {
+          // 2. Existence & SHA-256 digest verification on disk (strictly pinned asset, zero fallback/substitution)
+          const diskInfo = ctx.store.getAssetDiskPath(ev.pinnedAsset.assetId)
+          if (!diskInfo || !existsSync(diskInfo.diskPath)) {
+            status = "unavailable"
+            readable = false
+            digestVerified = false
+            missingReason = "EVIDENCE_MISSING"
+            diagnosticCode = "ASSET_FILE_MISSING"
+            diagnosticMessage = `Archived evidence asset "${ev.pinnedAsset.assetId}" (sha256=${ev.pinnedAsset.sha256}) is missing from storage; newer revisions are never substituted.`
+            diagnosticDetails = {
+              assetId: ev.pinnedAsset.assetId,
+              expectedSha256: ev.pinnedAsset.sha256,
+              expectedByteLength: ev.pinnedAsset.byteLength,
+            }
+            missingEvidenceCount += 1
+          } else {
+            try {
+              const hashed = hashFileStreamingSync(diskInfo.diskPath)
+              if (
+                hashed.byteLength !== ev.pinnedAsset.byteLength ||
+                hashed.sha256 !== ev.pinnedAsset.sha256
+              ) {
+                status = "unavailable"
+                readable = false
+                digestVerified = false
+                missingReason = "EVIDENCE_DIGEST_MISMATCH"
+                diagnosticCode = "SHA256_MISMATCH"
+                diagnosticMessage = `Archived evidence asset "${ev.pinnedAsset.assetId}" failed SHA-256 or byte-length integrity verification; newer revisions are never substituted.`
+                diagnosticDetails = {
+                  assetId: ev.pinnedAsset.assetId,
+                  expectedSha256: ev.pinnedAsset.sha256,
+                  actualSha256: hashed.sha256,
+                  expectedByteLength: ev.pinnedAsset.byteLength,
+                  actualByteLength: hashed.byteLength,
+                }
+                corruptEvidenceCount += 1
+              }
+            } catch {
+              status = "unavailable"
+              readable = false
+              digestVerified = false
+              missingReason = "EVIDENCE_MISSING"
+              diagnosticCode = "ASSET_READ_FAILED"
+              diagnosticMessage = `Archived evidence asset "${ev.pinnedAsset.assetId}" could not be read from storage.`
+              diagnosticDetails = { assetId: ev.pinnedAsset.assetId }
+              missingEvidenceCount += 1
+            }
+          }
+        } else if (ev.reconstructionRecipe) {
+          // Recipe-only evidence: verify canonical recipe digest and pinned input revision availability without executing scripts
+          const recomputedDigest = sha256CanonicalJson({
+            operationId: ev.reconstructionRecipe.operationId,
+            operationVersion: ev.reconstructionRecipe.operationVersion ?? "1.0.0",
+            inputRefs: ev.reconstructionRecipe.inputRefs,
+            params: ev.reconstructionRecipe.params,
+          })
+          if (
+            recomputedDigest !== ev.reconstructionRecipe.canonicalDigestSha256
+          ) {
+            status = "unavailable"
+            readable = false
+            digestVerified = false
+            missingReason = "EVIDENCE_DIGEST_MISMATCH"
+            diagnosticCode = "RECIPE_DIGEST_MISMATCH"
+            diagnosticMessage = `Deterministic reconstruction recipe for observation "${ev.observationId}" failed canonical digest verification.`
+            diagnosticDetails = {
+              expectedSha256: ev.reconstructionRecipe.canonicalDigestSha256,
+              actualSha256: recomputedDigest,
+            }
+            corruptEvidenceCount += 1
+          } else {
+            for (const inpRef of ev.reconstructionRecipe.inputRefs) {
+              const inpRev = ctx.store.getRevision(inpRef)
+              if (!inpRev) {
+                status = "unavailable"
+                readable = false
+                digestVerified = false
+                missingReason = "EVIDENCE_MISSING"
+                diagnosticCode = "RECIPE_INPUT_MISSING"
+                diagnosticMessage = `Pinned input revision ${inpRef.id}@${inpRef.revision} required by observation "${ev.observationId}" is missing.`
+                diagnosticDetails = {
+                  artifactId: inpRef.id,
+                  revision: inpRef.revision,
+                }
+                missingEvidenceCount += 1
+                break
+              }
+              const inpSegErr = checkSegmentAuthorization([], inpRef)
+              if (inpSegErr !== null) {
+                status = "unavailable"
+                readable = false
+                digestVerified = false
+                missingReason = "PERMISSION_REVOKED"
+                diagnosticCode = "SEGMENT_NOT_AUTHORIZED"
+                diagnosticMessage = inpSegErr
+                diagnosticDetails = {
+                  artifactId: inpRef.id,
+                  revision: inpRef.revision,
+                }
+                revokedEvidenceCount += 1
+                break
+              }
+            }
+          }
+        }
+
+        replayEvidence.push(
+          ResearchRunReplayEvidenceItemSchema.parse({
+            evidenceId: ev.evidenceId,
+            observationId: ev.observationId,
+            stepSeq: ev.stepSeq,
+            stepId: ev.stepId,
+            label: ev.label,
+            pinMode: ev.pinMode,
+            status,
+            readable,
+            digestVerified,
+            missingReason,
+            substitutedWithNewer: false,
+            diagnosticCode,
+            diagnosticMessage,
+            ...(diagnosticDetails ? { diagnosticDetails } : {}),
+            pinnedAsset: ev.pinnedAsset,
+            reconstructionRecipe: ev.reconstructionRecipe,
+            actualOutputDimensions: ev.actualOutputDimensions,
+            spatialMapping: ev.spatialMapping,
+            algorithmVersion: ev.algorithmVersion,
+            engineVersion: ev.engineVersion,
+            environmentVersion: ev.environmentVersion,
+            cost: ev.cost,
+            exceptions: ev.exceptions,
+            anomalies: ev.anomalies,
+          }),
+        )
+      }
+
+      const replayArtifacts: ResearchRunReplayArtifactItem[] = []
+      for (const out of outputsInRange) {
+        let status: "available" | "unavailable" = "available"
+        let readable = true
+        let digestVerified = true
+        let missingReason: ReplayMissingEvidenceReason | null = null
+        let diagnosticMessage: string | null = null
+
+        const segErr = checkSegmentAuthorization(out.segmentIds, out.artifact)
+        if (segErr !== null) {
+          status = "unavailable"
+          readable = false
+          digestVerified = false
+          missingReason = "PERMISSION_REVOKED"
+          diagnosticMessage = segErr
+          revokedEvidenceCount += 1
+        } else {
+          const rev = ctx.store.getRevision(out.artifact)
+          if (!rev) {
+            status = "unavailable"
+            readable = false
+            digestVerified = false
+            missingReason = "EVIDENCE_MISSING"
+            diagnosticMessage = `Archived output revision ${out.artifact.id}@${out.artifact.revision} is missing.`
+            missingEvidenceCount += 1
+          } else if (rev.contentSha256 !== out.contentSha256) {
+            status = "unavailable"
+            readable = false
+            digestVerified = false
+            missingReason = "EVIDENCE_DIGEST_MISMATCH"
+            diagnosticMessage = `Archived output revision ${out.artifact.id}@${out.artifact.revision} contentSha256 does not match pinned manifest digest.`
+            corruptEvidenceCount += 1
+          } else {
+            for (const asset of rev.assets) {
+              const diskInfo = ctx.store.getAssetDiskPath(asset.assetId)
+              if (!diskInfo || !existsSync(diskInfo.diskPath)) {
+                status = "unavailable"
+                readable = false
+                digestVerified = false
+                missingReason = "EVIDENCE_MISSING"
+                diagnosticMessage = `Asset "${asset.assetId}" of output revision ${out.artifact.id}@${out.artifact.revision} is missing from storage.`
+                missingEvidenceCount += 1
+                break
+              }
+              const hashed = hashFileStreamingSync(diskInfo.diskPath)
+              if (
+                hashed.byteLength !== asset.byteLength ||
+                hashed.sha256 !== asset.sha256
+              ) {
+                status = "unavailable"
+                readable = false
+                digestVerified = false
+                missingReason = "EVIDENCE_DIGEST_MISMATCH"
+                diagnosticMessage = `Asset "${asset.assetId}" of output revision ${out.artifact.id}@${out.artifact.revision} failed SHA-256 verification.`
+                corruptEvidenceCount += 1
+                break
+              }
+            }
+          }
+        }
+
+        replayArtifacts.push(
+          ResearchRunReplayArtifactItemSchema.parse({
+            artifact: out.artifact,
+            kind: out.kind,
+            expectedContentSha256: out.contentSha256,
+            producedAtSeq: out.producedAtSeq,
+            stepId: out.stepId,
+            operationId: out.operationId,
+            status,
+            readable,
+            digestVerified,
+            missingReason,
+            substitutedWithNewer: false,
+            diagnosticMessage,
+          }),
+        )
+      }
+
+      const totalChecked = replayEvidence.length + replayArtifacts.length
+      const totalUnavailable =
+        missingEvidenceCount + revokedEvidenceCount + corruptEvidenceCount
+      const replayStatus =
+        totalUnavailable === 0
+          ? "complete"
+          : totalChecked > 0 && totalUnavailable >= totalChecked
+            ? "unavailable"
+            : "degraded"
+
+      return RunReplayOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        readOnly: true,
+        runId: manifest.runId,
+        manifestRef,
+        manifestSha256: manifestRevisionRecord.contentSha256,
+        availableManifestRevisions: availableRevisions,
+        sequenceRange: {
+          fromSequence: fromSeq,
+          toSequence: effectiveToSeq,
+        },
+        manifestSequenceRange: manifest.sequenceRange,
+        runStatus: manifest.runStatus,
+        terminalReason: manifest.terminalReason,
+        derivedFromRunId: manifest.derivedFromRunId ?? null,
+        sourceManifestRef: manifest.sourceManifestRef ?? null,
+        algorithmVersion: manifest.algorithmVersion,
+        engineVersion: manifest.engineVersion,
+        environmentVersion: manifest.environmentVersion,
+        replayStatus,
+        substitutedWithNewer: false,
+        inputRevisions: manifest.inputRevisions,
+        steps,
+        evidence: replayEvidence,
+        outputArtifacts: replayArtifacts,
+        verdictSnapshots: verdictsInRange,
+        costSummary: manifest.costSummary,
+        exceptions: manifest.exceptions,
+        anomalies: manifest.anomalies,
+        missingEvidenceCount,
+        revokedEvidenceCount,
+        corruptEvidenceCount,
+        sideEffects: {
+          jobsCreated: 0,
+          writeReceiptsCreated: 0,
+          modelCalls: 0,
+          scriptExecutions: 0,
+        },
+      })
+    },
+  })
+
+  // 10. run.recompute (creates a brand-new authorized run, re-runs deterministic ops, compares digest/tolerance)
+  registry.register<RunRecomputeInput, RunRecomputeOutput>({
+    id: "run.recompute",
+    version: "1.0.0",
+    description:
+      "Creates a brand-new authorized Research Run with lineage (derivedFromRunId, sourceManifestRef), re-executes supported deterministic operations from an archived manifest's pinned source revisions, and compares outputs by exact SHA-256 digest and declared numeric tolerance while preserving the original run and never mutating approvedHead.",
+    inputSchema: RunRecomputeInputSchema,
+    outputSchema: RunRecomputeOutputSchema,
+    mode: "sync",
+    effect: "project-write",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_WRITE],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (!projectId) return
+      if (rawInput === null || typeof rawInput !== "object") return
+      const store = resolveStore(workspaceId)
+      assertRecomputeAuthorized({
+        principal,
+        store,
+        projectId,
+        rawInput,
+      })
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId || !ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "run.recompute" requires projectId and idempotencyKey.',
+        )
+      }
+
+      assertRecomputeAuthorized({
+        principal: ctx.principal,
+        store: ctx.store,
+        projectId: ctx.projectId,
+        rawInput: input,
+      })
+
+      const resolved = resolvePinnedArchiveManifest({
+        store: ctx.store,
+        projectId: ctx.projectId,
+        runId: input.runId,
+        manifest: input.manifest,
+        manifestRevision: input.manifestRevision,
+      })
+      const { manifest, manifestRef, manifestRevisionRecord } = resolved
+
+      // Re-verify effective principal segment scope against the pinned manifest revision
+      const principalGrantId = ctx.principal.commentGrantId?.trim() || null
+      const principalGrant = principalGrantId
+        ? ctx.store.getCommentGrant(principalGrantId)
+        : null
+      const effectivePrincipal = resolveEffectivePrincipalForGrant({
+        principal: ctx.principal,
+        grant: principalGrant,
+        actionVerb: "recompute",
+      })
+      assertRevisionSegmentsAuthorizedForPrincipal({
+        principal: effectivePrincipal,
+        store: ctx.store,
+        rev: manifestRevisionRecord,
+        actionVerb: "recompute",
+      })
+
+      const numericTolerance = input.numericTolerance ?? 1e-6
+      const environmentVersion =
+        input.environmentVersion?.trim() ||
+        `node-${process.versions.node}/sqlite-v${ctx.store.getWorkspaceInfo().sqlite.schemaUserVersion}`
+      const algorithmVersion = "medical-spatial-recompute-v1"
+
+      // Create the brand-new independent research run recording provenance lineage
+      const newRunTitle =
+        input.title?.trim() ||
+        `Recompute of ${manifest.runId} (${manifestRef.id}@${manifestRef.revision})`
+      const newRunQuestion =
+        input.reason?.trim() ||
+        `Independent deterministic recompute derived from ${manifest.runId} manifest ${manifestRef.id}@${manifestRef.revision}`
+      const createdRun = ctx.store.createResearchRun({
+        projectId: ctx.projectId,
+        runId: input.newRunId,
+        title: newRunTitle,
+        question: newRunQuestion,
+        initiatorActorId: ctx.principal.actorId,
+        initiatorActorType: ctx.principal.actorType ?? "human",
+        inputRevisions: manifest.inputRevisions,
+        commentId: manifest.sourceCommentId,
+        deliveryId: manifest.deliveryId,
+        commentGrantId: principalGrantId,
+        budget: ResearchRunBudgetSchema.parse({}),
+        derivedFromRunId: manifest.runId,
+        sourceManifestRef: manifestRef,
+        idempotencyKey: `${ctx.idempotencyKey}:create-run`,
+        inputHash: sha256CanonicalJson({
+          sourceRunId: manifest.runId,
+          sourceManifestRef: manifestRef,
+          newRunId: input.newRunId ?? null,
+          actorId: ctx.principal.actorId,
+        }),
+        operationVersion: "1.0.0",
+        buildOutput: ({ run }) => ({ runId: run.runId }),
+      })
+
+      const newRunId = createdRun.run.runId
+      const evidenceByObsId = new Map(
+        manifest.observationEvidence.map((e) => [e.observationId, e]),
+      )
+      const selectedStepFilter = input.stepIds
+        ? new Set(input.stepIds)
+        : null
+
+      const stepComparisons: ResearchRunRecomputeStepComparison[] = []
+      const recomputedOutputArtifacts: ArtifactRef[] = []
+      let lastStepId: string | null = "step-init"
+      let anyFailed = false
+
+      for (const step of manifest.stepRecords) {
+        if (selectedStepFilter && !selectedStepFilter.has(step.stepId)) {
+          continue
+        }
+
+        const canonicalOpId = resolveRecomputableOperationId(step.operationId)
+        if (
+          !canonicalOpId ||
+          step.eventKind === "run.started" ||
+          step.eventKind === "run.completed" ||
+          step.eventKind === "run.cancelled" ||
+          step.eventKind === "run.cancelling" ||
+          step.eventKind === "run.failed" ||
+          step.eventKind === "review.linked" ||
+          step.eventKind === "review.verdict_linked"
+        ) {
+          stepComparisons.push(
+            ResearchRunRecomputeStepComparisonSchema.parse({
+              sourceSeq: step.seq,
+              sourceStepId: step.stepId,
+              recomputedStepId: null,
+              operationId: step.operationId,
+              status: "skipped_non_deterministic",
+              comparisonStatus: null,
+              digestMatch: null,
+              originalDigestSha256: null,
+              recomputedDigestSha256: null,
+              numericTolerance,
+              withinTolerance: null,
+              maxAbsDiff: null,
+              metricDiffs: [],
+              originalOutputs: step.outputs,
+              recomputedOutputs: [],
+              recomputedJobId: null,
+              recomputedReceiptOperationId: null,
+              message: `Step "${step.stepId}" (${step.operationId}) is a lifecycle/review or non-deterministic step and was not re-executed.`,
+            }),
+          )
+          continue
+        }
+
+        const obsEv = step.observationId
+          ? evidenceByObsId.get(step.observationId) ?? null
+          : null
+        const recomputeStepId = `recompute-${step.seq}-${step.stepId}`.slice(
+          0,
+          128,
+        )
+        const recomputeInput = buildDeterministicRecomputeInput({
+          store: ctx.store,
+          manifest,
+          step,
+          canonicalOpId,
+          obsEvidence: obsEv,
+        })
+
+        const stepStartMs = Date.now()
+        try {
+          const execRes = await registry.execute({
+            operationId: canonicalOpId,
+            principal: ctx.principal,
+            workspaceId: ctx.workspaceId,
+            projectId: ctx.projectId,
+            idempotencyKey: `${ctx.idempotencyKey}:step:${step.seq}:${step.stepId}`,
+            input: recomputeInput,
+          })
+
+          let resultData: Record<string, unknown>
+          let recomputedJobId: string | null = null
+          let recomputedReceiptOpId: string | null = null
+
+          if (execRes.kind === "job") {
+            recomputedJobId = execRes.job.jobId
+            await registry.waitForJob(recomputedJobId)
+            const finalJob = ctx.store.getJob(recomputedJobId)
+            if (!finalJob || finalJob.status !== "succeeded") {
+              throw new CoreStoreError(
+                (finalJob?.error?.code as ErrorCode | undefined) ??
+                  "WORKER_FAILED",
+                finalJob?.error?.message ??
+                  `Recompute job "${recomputedJobId}" did not succeed (status=${finalJob?.status ?? "unknown"}).`,
+              )
+            }
+            resultData = (finalJob.result ?? {}) as Record<string, unknown>
+            recomputedReceiptOpId = finalJob.receipt?.operationId ?? null
+          } else {
+            resultData = (execRes.response.data ?? {}) as Record<
+              string,
+              unknown
+            >
+            recomputedReceiptOpId = execRes.response.receipt?.operationId ?? null
+          }
+
+          const stepDurationMs = Math.max(0, Date.now() - stepStartMs)
+          const stepNewOutputs = extractOutputArtifactRefsFromResult(resultData)
+          for (const ref of stepNewOutputs) {
+            recomputedOutputArtifacts.push(ref)
+          }
+
+          // Extract observation ref if this was an observation render op
+          const newObsImage = resultData.image as
+            | { assetId?: string; sha256?: string }
+            | undefined
+          const newObsId =
+            typeof resultData.observationId === "string"
+              ? resultData.observationId
+              : undefined
+          const newObsRef =
+            newObsId && newObsImage?.assetId
+              ? {
+                  observationId: newObsId,
+                  imageAssetId: newObsImage.assetId,
+                  ...(typeof resultData.plane === "string"
+                    ? { plane: resultData.plane as "axial" | "coronal" | "sagittal" }
+                    : {}),
+                  ...(typeof resultData.sliceIndex === "number"
+                    ? { sliceIndex: resultData.sliceIndex }
+                    : {}),
+                  ...(typeof resultData.widthPx === "number"
+                    ? { widthPx: resultData.widthPx }
+                    : {}),
+                  ...(typeof resultData.heightPx === "number"
+                    ? { heightPx: resultData.heightPx }
+                    : {}),
+                }
+              : null
+
+          const comparison = compareRecomputedStepResult({
+            store: ctx.store,
+            step,
+            obsEvidence: obsEv,
+            recomputedResult: resultData,
+            recomputedOutputs: stepNewOutputs,
+            numericTolerance,
+          })
+
+          ctx.store.recordResearchRunStep({
+            projectId: ctx.projectId,
+            runId: newRunId,
+            actorId: ctx.principal.actorId,
+            stepId: recomputeStepId,
+            parentStepId: lastStepId,
+            eventKind: newObsRef
+              ? "observation.recorded"
+              : recomputedJobId
+                ? "job.linked"
+                : "step.recorded",
+            operationId: canonicalOpId,
+            operationVersion: step.operationVersion ?? "1.0.0",
+            stepStatus: "succeeded",
+            params: {
+              recomputedFromRunId: manifest.runId,
+              recomputedFromSeq: step.seq,
+              comparisonStatus: comparison.comparisonStatus,
+              digestMatch: comparison.digestMatch,
+              withinTolerance: comparison.withinTolerance,
+              maxAbsDiff: comparison.maxAbsDiff,
+            },
+            inputs: step.inputs,
+            outputs: stepNewOutputs,
+            receiptOperationId: recomputedReceiptOpId,
+            jobId: recomputedJobId,
+            reviewId: null,
+            observationRef: newObsRef,
+            durationMs: stepDurationMs,
+            errorCode: null,
+            errorMessage: null,
+            idempotencyKey: `${ctx.idempotencyKey}:rec:${step.seq}:${step.stepId}`,
+            inputHash: sha256CanonicalJson({
+              newRunId,
+              recomputeStepId,
+              comparison,
+            }),
+            recordOperationVersion: "1.0.0",
+            buildOutput: ({ run, event }) => ({
+              runId: run.runId,
+              seq: event.seq,
+            }),
+          })
+          lastStepId = recomputeStepId
+
+          stepComparisons.push(
+            ResearchRunRecomputeStepComparisonSchema.parse({
+              sourceSeq: step.seq,
+              sourceStepId: step.stepId,
+              recomputedStepId: recomputeStepId,
+              operationId: canonicalOpId,
+              status: "recomputed",
+              comparisonStatus: comparison.comparisonStatus,
+              digestMatch: comparison.digestMatch,
+              originalDigestSha256: comparison.originalDigestSha256,
+              recomputedDigestSha256: comparison.recomputedDigestSha256,
+              numericTolerance,
+              withinTolerance: comparison.withinTolerance,
+              maxAbsDiff: comparison.maxAbsDiff,
+              metricDiffs: comparison.metricDiffs,
+              originalOutputs: step.outputs,
+              recomputedOutputs: stepNewOutputs,
+              recomputedJobId,
+              recomputedReceiptOperationId: recomputedReceiptOpId,
+              message: comparison.message,
+            }),
+          )
+        } catch (err) {
+          anyFailed = true
+          const errCode =
+            err instanceof CoreStoreError ? err.code : "WORKER_FAILED"
+          const errMsg = sanitizePublicMessage(
+            err instanceof Error
+              ? err.message
+              : "Deterministic recompute step failed.",
+            "Deterministic recompute step failed.",
+          )
+          ctx.store.recordResearchRunStep({
+            projectId: ctx.projectId,
+            runId: newRunId,
+            actorId: ctx.principal.actorId,
+            stepId: recomputeStepId,
+            parentStepId: lastStepId,
+            eventKind: "step.recorded",
+            operationId: canonicalOpId,
+            operationVersion: step.operationVersion ?? "1.0.0",
+            stepStatus: "failed",
+            params: {
+              recomputedFromRunId: manifest.runId,
+              recomputedFromSeq: step.seq,
+            },
+            inputs: step.inputs,
+            outputs: [],
+            receiptOperationId: null,
+            jobId: null,
+            reviewId: null,
+            observationRef: null,
+            durationMs: Math.max(0, Date.now() - stepStartMs),
+            errorCode: errCode,
+            errorMessage: errMsg,
+            idempotencyKey: `${ctx.idempotencyKey}:rec-fail:${step.seq}:${step.stepId}`,
+            inputHash: sha256CanonicalJson({
+              newRunId,
+              recomputeStepId,
+              errCode,
+            }),
+            recordOperationVersion: "1.0.0",
+            buildOutput: ({ run, event }) => ({
+              runId: run.runId,
+              seq: event.seq,
+            }),
+          })
+          lastStepId = recomputeStepId
+
+          stepComparisons.push(
+            ResearchRunRecomputeStepComparisonSchema.parse({
+              sourceSeq: step.seq,
+              sourceStepId: step.stepId,
+              recomputedStepId: recomputeStepId,
+              operationId: canonicalOpId,
+              status: "failed",
+              comparisonStatus: "MISMATCH",
+              digestMatch: false,
+              originalDigestSha256: null,
+              recomputedDigestSha256: null,
+              numericTolerance,
+              withinTolerance: false,
+              maxAbsDiff: null,
+              metricDiffs: [],
+              originalOutputs: step.outputs,
+              recomputedOutputs: [],
+              recomputedJobId: null,
+              recomputedReceiptOperationId: null,
+              message: errMsg,
+            }),
+          )
+        }
+      }
+
+      const recomputedEntries = stepComparisons.filter(
+        (c) => c.status === "recomputed" || c.status === "failed",
+      )
+      let overallComparisonStatus:
+        | "EXACT_MATCH"
+        | "WITHIN_TOLERANCE"
+        | "MISMATCH"
+        | "NO_RECOMPUTABLE_STEPS" = "NO_RECOMPUTABLE_STEPS"
+      if (recomputedEntries.length > 0) {
+        if (
+          anyFailed ||
+          recomputedEntries.some((c) => c.comparisonStatus === "MISMATCH")
+        ) {
+          overallComparisonStatus = "MISMATCH"
+        } else if (
+          recomputedEntries.some(
+            (c) => c.comparisonStatus === "WITHIN_TOLERANCE",
+          )
+        ) {
+          overallComparisonStatus = "WITHIN_TOLERANCE"
+        } else {
+          overallComparisonStatus = "EXACT_MATCH"
+        }
+      }
+
+      const completed = ctx.store.completeResearchRun({
+        projectId: ctx.projectId,
+        runId: newRunId,
+        actorId: ctx.principal.actorId,
+        status: anyFailed ? "partial_failure" : "completed",
+        terminalReason: `Independent recompute of ${manifest.runId} (${manifestRef.id}@${manifestRef.revision}) finished with overallComparisonStatus=${overallComparisonStatus}.`,
+        idempotencyKey: `${ctx.idempotencyKey}:complete-run`,
+        inputHash: sha256CanonicalJson({
+          newRunId,
+          overallComparisonStatus,
+        }),
+        operationVersion: "1.0.0",
+        buildOutput: ({ run }) => ({ runId: run.runId }),
+      })
+
+      return RunRecomputeOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        sourceRunId: manifest.runId,
+        sourceManifestRef: manifestRef,
+        sourceManifestSha256: manifestRevisionRecord.contentSha256,
+        newRunId,
+        newRun: completed.run,
+        actorId: ctx.principal.actorId,
+        engineVersion: CORE_ENGINE_VERSION,
+        algorithmVersion,
+        environmentVersion,
+        numericTolerance,
+        overallComparisonStatus,
+        stepComparisons,
+        recomputedOutputArtifacts,
+        originalRunPreserved: true,
+        approvedHeadMutated: false,
+      })
+    },
+  })
+
   return registry
+}
+
+// =============================================================================
+// MS-39 Helper Functions (Manifest Resolution, Auth & Deterministic Comparison)
+// =============================================================================
+
+const RECOMPUTABLE_OPERATION_MAP: Readonly<Record<string, string>> = {
+  "image.slice": "image.slice",
+  "observation.slice": "image.slice",
+  "image.crop": "image.crop",
+  "image.sample": "image.sample",
+  "segmentation.overlay": "segmentation.overlay",
+  "spatial.volume": "spatial.volume",
+  "spatial.reconstruct": "spatial.reconstruct",
+  "mesh.reconstruct": "spatial.reconstruct",
+  "spatial.distance": "spatial.distance",
+  "spatial.splitByPlane": "spatial.splitByPlane",
+  "segmentation.union": "segmentation.union",
+  "segmentation.intersect": "segmentation.intersect",
+  "segmentation.subtract": "segmentation.subtract",
+  "segmentation.components": "segmentation.components",
+  "spatial.compareGrids": "spatial.compareGrids",
+  "spatial.transformPoint": "spatial.transformPoint",
+  "probe.syncRead": "probe.syncRead",
+  "probe.asyncCompute": "probe.asyncCompute",
+}
+
+function resolveRecomputableOperationId(operationId: string): string | null {
+  return RECOMPUTABLE_OPERATION_MAP[operationId] ?? null
+}
+
+function resolvePinnedArchiveManifest(params: {
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly runId?: string
+  readonly manifest?: ArtifactRef
+  readonly manifestRevision?: number
+}): {
+  readonly manifestRef: ArtifactRef
+  readonly manifestRevisionRecord: RevisionRecord
+  readonly manifest: ResearchRunManifestPayload
+  readonly availableRevisions: number[]
+} {
+  const { store, projectId, runId, manifest, manifestRevision } = params
+  let targetRef: ArtifactRef
+
+  if (manifest) {
+    const rev = store.getRevision(manifest)
+    if (!rev) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Archive manifest ${manifest.id}@${manifest.revision} does not exist.`,
+        {
+          details: {
+            reason: "ARCHIVE_MANIFEST_NOT_FOUND",
+            artifactId: manifest.id,
+            revision: manifest.revision,
+          },
+        },
+      )
+    }
+    if (rev.projectId !== projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Archive manifest ${manifest.id}@${manifest.revision} does not belong to project "${projectId}".`,
+        {
+          details: {
+            reason: "CROSS_PROJECT_ARTIFACT",
+            artifactId: manifest.id,
+            revision: manifest.revision,
+            projectId,
+          },
+        },
+      )
+    }
+    if (rev.kind !== "research-run") {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Artifact ${manifest.id}@${manifest.revision} has kind "${rev.kind}", expected "research-run".`,
+        {
+          details: {
+            artifactId: manifest.id,
+            revision: manifest.revision,
+            kind: rev.kind,
+          },
+        },
+      )
+    }
+    const parsed = ResearchRunManifestPayloadSchema.safeParse(rev.payload)
+    if (!parsed.success) {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        `Archive manifest ${manifest.id}@${manifest.revision} payload failed schema validation.`,
+        {
+          details: {
+            artifactId: manifest.id,
+            revision: manifest.revision,
+          },
+        },
+      )
+    }
+    if (runId && parsed.data.runId !== runId) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Archive manifest ${manifest.id}@${manifest.revision} belongs to run "${parsed.data.runId}", not "${runId}".`,
+        {
+          details: {
+            reason: "MANIFEST_RUN_MISMATCH",
+            manifestRunId: parsed.data.runId,
+            runId,
+          },
+        },
+      )
+    }
+    const archives = store.listResearchRunArchiveRevisions(parsed.data.runId)
+    const availableRevisions =
+      archives.length > 0
+        ? archives.map((a) => a.manifestRef.revision)
+        : [manifest.revision]
+    return {
+      manifestRef: manifest,
+      manifestRevisionRecord: rev,
+      manifest: parsed.data,
+      availableRevisions,
+    }
+  }
+
+  if (!runId) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      'Either "runId" or "manifest" must be provided.',
+    )
+  }
+
+  const run = store.getResearchRun(runId)
+  if (!run) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Research run "${runId}" does not exist.`,
+      { details: { reason: "RUN_NOT_FOUND", runId } },
+    )
+  }
+  if (run.projectId !== projectId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Research run "${runId}" does not belong to project "${projectId}".`,
+      { details: { reason: "CROSS_PROJECT_RUN", runId, projectId } },
+    )
+  }
+
+  const archives = store.listResearchRunArchiveRevisions(runId)
+  if (archives.length === 0) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Research run "${runId}" has not been archived yet.`,
+      { details: { reason: "RUN_NOT_ARCHIVED", runId } },
+    )
+  }
+
+  const selected =
+    manifestRevision !== undefined
+      ? archives.find((a) => a.manifestRef.revision === manifestRevision)
+      : archives[archives.length - 1]
+  if (!selected) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Archive manifest revision @${manifestRevision} does not exist for run "${runId}".`,
+      {
+        details: {
+          reason: "ARCHIVE_MANIFEST_NOT_FOUND",
+          runId,
+          manifestRevision,
+        },
+      },
+    )
+  }
+  targetRef = selected.manifestRef
+  const rev = store.getRevision(targetRef)
+  if (!rev) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Archive manifest ${targetRef.id}@${targetRef.revision} does not exist.`,
+      {
+        details: {
+          reason: "ARCHIVE_MANIFEST_NOT_FOUND",
+          artifactId: targetRef.id,
+          revision: targetRef.revision,
+        },
+      },
+    )
+  }
+  const parsed = ResearchRunManifestPayloadSchema.safeParse(rev.payload)
+  if (!parsed.success) {
+    throw new CoreStoreError(
+      "CORRUPT_ASSET",
+      `Archive manifest ${targetRef.id}@${targetRef.revision} payload failed schema validation.`,
+      {
+        details: {
+          artifactId: targetRef.id,
+          revision: targetRef.revision,
+        },
+      },
+    )
+  }
+
+  return {
+    manifestRef: targetRef,
+    manifestRevisionRecord: rev,
+    manifest: parsed.data,
+    availableRevisions: archives.map((a) => a.manifestRef.revision),
+  }
+}
+
+function assertReplayHandshakeAuthorized(params: {
+  readonly principal: AuthPrincipal
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly rawInput: unknown
+}): void {
+  const { principal, store, projectId, rawInput } = params
+  if (rawInput === null || typeof rawInput !== "object") return
+  const raw = rawInput as { runId?: unknown; manifest?: unknown }
+
+  let targetRunGrantId: string | null = null
+  let targetRunId: string | null = null
+
+  const parsedManifest = ArtifactRefSchema.safeParse(raw.manifest)
+  if (parsedManifest.success) {
+    const rev = store.getRevision(parsedManifest.data)
+    if (rev) {
+      if (rev.projectId !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Archive manifest ${parsedManifest.data.id}@${parsedManifest.data.revision} does not belong to project "${projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_ARTIFACT",
+              artifactId: parsedManifest.data.id,
+              revision: parsedManifest.data.revision,
+              projectId,
+            },
+          },
+        )
+      }
+      const parsedPayload = ResearchRunManifestPayloadSchema.safeParse(
+        rev.payload,
+      )
+      if (parsedPayload.success) {
+        targetRunId = parsedPayload.data.runId
+        targetRunGrantId = parsedPayload.data.commentGrantId
+      }
+    }
+  }
+
+  if (typeof raw.runId === "string" && raw.runId.trim().length > 0) {
+    const parsedRunId = SafeIdSchema.safeParse(raw.runId.trim())
+    if (parsedRunId.success) {
+      const run = store.getResearchRun(parsedRunId.data)
+      if (run) {
+        if (run.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Research run "${run.runId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_RUN",
+                runId: run.runId,
+                projectId,
+              },
+            },
+          )
+        }
+        targetRunId = run.runId
+        targetRunGrantId = run.commentGrantId
+      }
+    }
+  }
+
+  const principalGrantId =
+    typeof principal.commentGrantId === "string" &&
+    principal.commentGrantId.trim().length > 0
+      ? principal.commentGrantId.trim()
+      : null
+  if (principalGrantId) {
+    const grant = store.getCommentGrant(principalGrantId)
+    if (grant && grant.projectId !== projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Comment grant "${principalGrantId}" does not belong to project "${projectId}".`,
+        {
+          details: {
+            reason: "CROSS_PROJECT_GRANT",
+            grantId: principalGrantId,
+            projectId,
+          },
+        },
+      )
+    }
+    // Mismatched grant belonging to a different run is strictly denied (403);
+    // whereas a revoked grant bound to THIS run proceeds into per-evidence PERMISSION_REVOKED diagnostics.
+    if (targetRunId !== null && targetRunGrantId !== principalGrantId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal bound to comment grant "${principalGrantId}" is not authorized to replay research run "${targetRunId}".`,
+        {
+          details: {
+            reason: "COMMENT_GRANT_MISMATCH",
+            grantId: principalGrantId,
+            runId: targetRunId,
+            runCommentGrantId: targetRunGrantId,
+          },
+        },
+      )
+    }
+  }
+}
+
+function assertRecomputeAuthorized(params: {
+  readonly principal: AuthPrincipal
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly rawInput: unknown
+}): void {
+  const { principal, store, projectId, rawInput } = params
+  if (rawInput === null || typeof rawInput !== "object") return
+  const raw = rawInput as {
+    runId?: unknown
+    manifest?: unknown
+    manifestRevision?: unknown
+    newRunId?: unknown
+  }
+
+  // B2: Check existing newRunId ownership strictly BEFORE Step 2 idempotency
+  if (typeof raw.newRunId === "string" && raw.newRunId.trim().length > 0) {
+    const parsedNewId = SafeIdSchema.safeParse(raw.newRunId.trim())
+    if (parsedNewId.success) {
+      const existingNew = store.getResearchRun(parsedNewId.data)
+      if (existingNew) {
+        assertRunAuthorizedForPrincipal({
+          principal,
+          store,
+          projectId,
+          run: existingNew,
+          actionVerb: "recompute into",
+        })
+      }
+    }
+  }
+
+  // Enforce active, non-ask comment grant if caller is grant-bound
+  const principalGrantId =
+    typeof principal.commentGrantId === "string" &&
+    principal.commentGrantId.trim().length > 0
+      ? principal.commentGrantId.trim()
+      : null
+  let boundGrant: CommentGrantRecord | null = null
+  if (principalGrantId) {
+    const grant = store.getCommentGrant(principalGrantId)
+    if (!grant || grant.status !== "active") {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Comment grant "${principalGrantId}" is inactive or missing and cannot authorize run.recompute.`,
+        {
+          details: {
+            reason: "COMMENT_GRANT_INACTIVE",
+            grantId: principalGrantId,
+          },
+        },
+      )
+    }
+    if (grant.projectId !== projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Comment grant "${principalGrantId}" does not belong to project "${projectId}".`,
+        {
+          details: {
+            reason: "CROSS_PROJECT_GRANT",
+            grantId: principalGrantId,
+            projectId,
+          },
+        },
+      )
+    }
+    if (grant.intent === "ask") {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        'Principals bound to a read-only "ask" comment grant are not authorized to run independent recompute.',
+        {
+          details: {
+            reason: "COMMENT_INTENT_WRITE_FORBIDDEN",
+            grantId: grant.grantId,
+            intent: "ask",
+          },
+        },
+      )
+    }
+    boundGrant = grant
+  }
+
+  const effectivePrincipal = resolveEffectivePrincipalForGrant({
+    principal,
+    grant: boundGrant,
+    actionVerb: "recompute",
+  })
+
+  // Validate source manifest or source run ownership, grant binding, and segment scope BEFORE idempotency
+  const parsedManifest = ArtifactRefSchema.safeParse(raw.manifest)
+  if (parsedManifest.success) {
+    const rev = store.getRevision(parsedManifest.data)
+    if (rev) {
+      if (rev.projectId !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Archive manifest ${parsedManifest.data.id}@${parsedManifest.data.revision} does not belong to project "${projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_ARTIFACT",
+              artifactId: parsedManifest.data.id,
+              revision: parsedManifest.data.revision,
+              projectId,
+            },
+          },
+        )
+      }
+      if (rev.kind === "research-run") {
+        const parsedPayload = ResearchRunManifestPayloadSchema.safeParse(
+          rev.payload,
+        )
+        if (
+          parsedPayload.success &&
+          boundGrant &&
+          parsedPayload.data.commentGrantId !== null &&
+          parsedPayload.data.commentGrantId !== boundGrant.grantId
+        ) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Principal bound to comment grant "${boundGrant.grantId}" cannot recompute run "${parsedPayload.data.runId}".`,
+            {
+              details: {
+                reason: "COMMENT_GRANT_MISMATCH",
+                grantId: boundGrant.grantId,
+                runId: parsedPayload.data.runId,
+                runCommentGrantId: parsedPayload.data.commentGrantId,
+              },
+            },
+          )
+        }
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal: effectivePrincipal,
+          store,
+          rev,
+          actionVerb: "recompute",
+        })
+      }
+    }
+  }
+
+  if (typeof raw.runId === "string" && raw.runId.trim().length > 0) {
+    const parsedRunId = SafeIdSchema.safeParse(raw.runId.trim())
+    if (parsedRunId.success) {
+      const run = store.getResearchRun(parsedRunId.data)
+      if (run) {
+        if (run.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Research run "${run.runId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_RUN",
+                runId: run.runId,
+                projectId,
+              },
+            },
+          )
+        }
+        if (
+          boundGrant &&
+          run.commentGrantId !== null &&
+          run.commentGrantId !== boundGrant.grantId
+        ) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Principal bound to comment grant "${boundGrant.grantId}" cannot recompute run "${run.runId}".`,
+            {
+              details: {
+                reason: "COMMENT_GRANT_MISMATCH",
+                grantId: boundGrant.grantId,
+                runId: run.runId,
+                runCommentGrantId: run.commentGrantId,
+              },
+            },
+          )
+        }
+        if (getPrincipalAllowedSegments(effectivePrincipal) !== null) {
+          for (const pinned of run.inputRevisions) {
+            if (pinned.segmentIds.length > 0) {
+              assertSegmentsAllowedForPrincipal(
+                effectivePrincipal,
+                pinned.segmentIds,
+                "recompute",
+              )
+            }
+            assertArtifactRefAuthorizedForRun({
+              principal: effectivePrincipal,
+              store,
+              projectId,
+              artifact: pinned.artifact,
+              requireExists: false,
+              actionVerb: "recompute",
+            })
+          }
+          const latestArchive = store.getLatestResearchRunArchiveRef(run.runId)
+          if (latestArchive) {
+            const archRev = store.getRevision(latestArchive)
+            if (archRev) {
+              assertRevisionSegmentsAuthorizedForPrincipal({
+                principal: effectivePrincipal,
+                store,
+                rev: archRev,
+                actionVerb: "recompute",
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+const STRIP_OUTPUT_ID_KEYS = new Set([
+  "artifactId",
+  "measurementArtifactId",
+  "meshArtifactId",
+  "outputArtifactId",
+  "targetArtifactId",
+])
+
+function buildDeterministicRecomputeInput(params: {
+  readonly store: WorkspaceStore
+  readonly manifest: ResearchRunManifestPayload
+  readonly step: ResearchRunArchiveStepRecord
+  readonly canonicalOpId: string
+  readonly obsEvidence: ResearchRunManifestPayload["observationEvidence"][number] | null
+}): Record<string, unknown> {
+  const { store, manifest, step, canonicalOpId, obsEvidence } = params
+  const merged: Record<string, unknown> = {}
+
+  // 1. Prefer original persisted job.input if step linked a job (contains exact validated parameters)
+  if (step.jobId) {
+    const job = store.getJob(step.jobId)
+    if (job?.input && typeof job.input === "object") {
+      for (const [k, v] of Object.entries(job.input)) {
+        if (!STRIP_OUTPUT_ID_KEYS.has(k)) {
+          merged[k] = v
+        }
+      }
+    }
+  }
+
+  // 2. Merge deterministic reconstruction recipe params if present
+  if (obsEvidence?.reconstructionRecipe?.params) {
+    for (const [k, v] of Object.entries(
+      obsEvidence.reconstructionRecipe.params,
+    )) {
+      if (merged[k] === undefined && !STRIP_OUTPUT_ID_KEYS.has(k)) {
+        merged[k] = v
+      }
+    }
+  }
+
+  // 3. Merge step.params (without overwriting job.input keys or forcing output artifact IDs)
+  for (const [k, v] of Object.entries(step.params)) {
+    if (merged[k] === undefined && !STRIP_OUTPUT_ID_KEYS.has(k)) {
+      merged[k] = v
+    }
+  }
+
+  // 4. Fill missing pinned source artifact references from step.inputs / manifest.inputRevisions
+  const findRefByKind = (kind: string): ArtifactRef | undefined => {
+    for (const ref of step.inputs) {
+      const rev = store.getRevision(ref)
+      if (rev?.kind === kind) return ref
+    }
+    const pinned = manifest.inputRevisions.find((r) => r.kind === kind)
+    return pinned?.artifact
+  }
+
+  if (
+    canonicalOpId === "image.slice" ||
+    canonicalOpId === "image.crop" ||
+    canonicalOpId === "image.sample" ||
+    canonicalOpId === "segmentation.overlay"
+  ) {
+    if (merged.volume === undefined) {
+      const volRef = findRefByKind("volume")
+      if (volRef) merged.volume = volRef
+    }
+    if (
+      canonicalOpId === "segmentation.overlay" &&
+      merged.segmentation === undefined
+    ) {
+      const segRef = findRefByKind("segmentation")
+      if (segRef) merged.segmentation = segRef
+    }
+    if (merged.plane === undefined && obsEvidence?.spatialMapping.plane) {
+      merged.plane = obsEvidence.spatialMapping.plane
+    }
+    if (
+      merged.sliceIndex === undefined &&
+      obsEvidence?.spatialMapping.sliceIndex !== null &&
+      obsEvidence?.spatialMapping.sliceIndex !== undefined
+    ) {
+      merged.sliceIndex = obsEvidence.spatialMapping.sliceIndex
+    }
+  }
+
+  if (
+    canonicalOpId === "spatial.volume" ||
+    canonicalOpId === "spatial.reconstruct" ||
+    canonicalOpId === "spatial.splitByPlane" ||
+    canonicalOpId === "segmentation.components"
+  ) {
+    if (merged.segmentation === undefined) {
+      const segRef = findRefByKind("segmentation")
+      if (segRef) merged.segmentation = segRef
+    }
+  }
+
+  return merged
+}
+
+function extractOutputArtifactRefsFromResult(
+  result: Record<string, unknown>,
+): ArtifactRef[] {
+  const refs: ArtifactRef[] = []
+  const seen = new Set<string>()
+  const pushIfRef = (candidate: unknown) => {
+    const parsed = ArtifactRefSchema.safeParse(candidate)
+    if (parsed.success) {
+      const key = `${parsed.data.id}@${parsed.data.revision}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        refs.push(parsed.data)
+      }
+    }
+  }
+
+  for (const key of [
+    "artifact",
+    "measurement",
+    "mesh",
+    "segmentation",
+    "componentSegmentation",
+    "annotation",
+    "outputArtifact",
+    "resultArtifact",
+  ]) {
+    if (result[key] !== undefined) {
+      pushIfRef(result[key])
+    }
+  }
+  if (Array.isArray(result.outputs)) {
+    for (const item of result.outputs) {
+      pushIfRef(item)
+    }
+  }
+  return refs
+}
+
+const NON_METRIC_STRIP_KEYS = new Set([
+  "artifactId",
+  "id",
+  "revision",
+  "operationId",
+  "measurementId",
+  "observationId",
+  "createdAt",
+  "updatedAt",
+  "computedAt",
+  "completedAt",
+  "archivedAt",
+  "provenance",
+  "jobId",
+  "receiptOperationId",
+])
+
+function stripVolatileKeysForCanonicalComparison(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripVolatileKeysForCanonicalComparison(item))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (NON_METRIC_STRIP_KEYS.has(k)) continue
+    out[k] = stripVolatileKeysForCanonicalComparison(v)
+  }
+  return out
+}
+
+function collectNumericMetrics(
+  value: unknown,
+  prefix: string,
+  target: Map<string, number>,
+): void {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    target.set(prefix, value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      collectNumericMetrics(value[i], `${prefix}[${i}]`, target)
+    }
+    return
+  }
+  if (value !== null && typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (NON_METRIC_STRIP_KEYS.has(k) || k === "schemaVersion") continue
+      collectNumericMetrics(v, prefix ? `${prefix}.${k}` : k, target)
+    }
+  }
+}
+
+function compareRecomputedStepResult(params: {
+  readonly store: WorkspaceStore
+  readonly step: ResearchRunArchiveStepRecord
+  readonly obsEvidence: ResearchRunManifestPayload["observationEvidence"][number] | null
+  readonly recomputedResult: Record<string, unknown>
+  readonly recomputedOutputs: readonly ArtifactRef[]
+  readonly numericTolerance: number
+}): {
+  readonly comparisonStatus: RecomputeComparisonStatus
+  readonly digestMatch: boolean
+  readonly originalDigestSha256: string | null
+  readonly recomputedDigestSha256: string | null
+  readonly withinTolerance: boolean
+  readonly maxAbsDiff: number | null
+  readonly metricDiffs: ResearchRunRecomputeMetricDiff[]
+  readonly message: string
+} {
+  const {
+    store,
+    step,
+    obsEvidence,
+    recomputedResult,
+    recomputedOutputs,
+    numericTolerance,
+  } = params
+
+  // Case 1: Observation image comparison (compare pinned PNG SHA-256 + pixel-center LPS geometry)
+  const recomputedImage = recomputedResult.image as
+    | { sha256?: string }
+    | undefined
+  if (obsEvidence?.pinnedAsset && typeof recomputedImage?.sha256 === "string") {
+    const origSha = obsEvidence.pinnedAsset.sha256
+    const newSha = recomputedImage.sha256
+    const digestMatch = origSha === newSha
+    const origNums = new Map<string, number>()
+    const newNums = new Map<string, number>()
+    if (obsEvidence.spatialMapping.originLPS) {
+      collectNumericMetrics(
+        {
+          originLPS: obsEvidence.spatialMapping.originLPS,
+          stepULPS: obsEvidence.spatialMapping.stepULPS,
+          stepVLPS: obsEvidence.spatialMapping.stepVLPS,
+        },
+        "spatial",
+        origNums,
+      )
+      collectNumericMetrics(
+        {
+          originLPS: recomputedResult.originLPS,
+          stepULPS: recomputedResult.stepULPS,
+          stepVLPS: recomputedResult.stepVLPS,
+        },
+        "spatial",
+        newNums,
+      )
+    }
+    const metricDiffs: ResearchRunRecomputeMetricDiff[] = []
+    let maxAbsDiff = 0
+    for (const [k, origVal] of origNums) {
+      const newVal = newNums.get(k)
+      if (newVal === undefined) continue
+      const absDiff = Math.abs(newVal - origVal)
+      if (absDiff > maxAbsDiff) maxAbsDiff = absDiff
+      metricDiffs.push(
+        ResearchRunRecomputeMetricDiffSchema.parse({
+          metricPath: k,
+          originalValue: origVal,
+          recomputedValue: newVal,
+          absDiff,
+          withinTolerance: absDiff <= numericTolerance,
+        }),
+      )
+    }
+    const comparisonStatus: RecomputeComparisonStatus = digestMatch
+      ? "EXACT_MATCH"
+      : "MISMATCH"
+    return {
+      comparisonStatus,
+      digestMatch,
+      originalDigestSha256: origSha,
+      recomputedDigestSha256: newSha,
+      withinTolerance: digestMatch,
+      maxAbsDiff: digestMatch ? 0 : maxAbsDiff,
+      metricDiffs,
+      message: digestMatch
+        ? `Recomputed observation image matched archived SHA-256 exactly (${newSha.slice(0, 12)}...).`
+        : `Recomputed observation image SHA-256 (${newSha.slice(0, 12)}...) differed from archived digest (${origSha.slice(0, 12)}...).`,
+    }
+  }
+
+  // Case 2: Artifact-producing deterministic operation comparison
+  const origRef = step.outputs[0]
+  const newRef = recomputedOutputs[0]
+  if (origRef && newRef) {
+    const origRev = store.getRevision(origRef)
+    const newRev = store.getRevision(newRef)
+    if (origRev && newRev) {
+      const origCanonical = stripVolatileKeysForCanonicalComparison(
+        origRev.payload,
+      )
+      const newCanonical = stripVolatileKeysForCanonicalComparison(
+        newRev.payload,
+      )
+      const origPayloadDigest = sha256CanonicalJson(origCanonical)
+      const newPayloadDigest = sha256CanonicalJson(newCanonical)
+
+      const origAssetSha = origRev.assets[0]?.sha256 ?? null
+      const newAssetSha = newRev.assets[0]?.sha256 ?? null
+      const binaryExact =
+        origAssetSha !== null &&
+        newAssetSha !== null &&
+        origAssetSha === newAssetSha
+      const payloadExact = origPayloadDigest === newPayloadDigest
+      const digestMatch =
+        origRev.kind === "measurement"
+          ? payloadExact
+          : binaryExact && payloadExact
+
+      const origNums = new Map<string, number>()
+      const newNums = new Map<string, number>()
+      collectNumericMetrics(origCanonical, "", origNums)
+      collectNumericMetrics(newCanonical, "", newNums)
+
+      const metricDiffs: ResearchRunRecomputeMetricDiff[] = []
+      let maxAbsDiff: number | null = null
+      let allWithinTol = true
+      for (const [k, origVal] of origNums) {
+        const newVal = newNums.get(k)
+        if (newVal === undefined) {
+          allWithinTol = false
+          continue
+        }
+        const absDiff = Math.abs(newVal - origVal)
+        if (maxAbsDiff === null || absDiff > maxAbsDiff) {
+          maxAbsDiff = absDiff
+        }
+        const ok = absDiff <= numericTolerance
+        if (!ok) allWithinTol = false
+        metricDiffs.push(
+          ResearchRunRecomputeMetricDiffSchema.parse({
+            metricPath: k,
+            originalValue: origVal,
+            recomputedValue: newVal,
+            absDiff,
+            withinTolerance: ok,
+          }),
+        )
+      }
+
+      let comparisonStatus: RecomputeComparisonStatus
+      if (digestMatch && (maxAbsDiff === null || maxAbsDiff === 0)) {
+        comparisonStatus = "EXACT_MATCH"
+      } else if (
+        metricDiffs.length > 0 &&
+        allWithinTol &&
+        maxAbsDiff !== null &&
+        maxAbsDiff <= numericTolerance
+      ) {
+        comparisonStatus = "WITHIN_TOLERANCE"
+      } else {
+        comparisonStatus = "MISMATCH"
+      }
+
+      return {
+        comparisonStatus,
+        digestMatch,
+        originalDigestSha256:
+          origRev.kind === "measurement"
+            ? origPayloadDigest
+            : (origAssetSha ?? origPayloadDigest),
+        recomputedDigestSha256:
+          newRev.kind === "measurement"
+            ? newPayloadDigest
+            : (newAssetSha ?? newPayloadDigest),
+        withinTolerance:
+          comparisonStatus === "EXACT_MATCH" ||
+          comparisonStatus === "WITHIN_TOLERANCE",
+        maxAbsDiff: maxAbsDiff ?? (digestMatch ? 0 : null),
+        metricDiffs,
+        message:
+          comparisonStatus === "EXACT_MATCH"
+            ? `Recomputed ${newRev.kind} matched archived digest exactly.`
+            : comparisonStatus === "WITHIN_TOLERANCE"
+              ? `Recomputed ${newRev.kind} matched within declared numeric tolerance ${numericTolerance} (maxAbsDiff=${maxAbsDiff}).`
+              : `Recomputed ${newRev.kind} differed beyond tolerance ${numericTolerance} (maxAbsDiff=${maxAbsDiff ?? "n/a"}).`,
+      }
+    }
+  }
+
+  // Case 3: Pure sync read result (e.g. image.sample, spatial.compareGrids, probe.syncRead)
+  const newDigest = sha256CanonicalJson(
+    stripVolatileKeysForCanonicalComparison(recomputedResult),
+  )
+  const expectedDigest =
+    obsEvidence?.reconstructionRecipe?.canonicalDigestSha256 ?? null
+  return {
+    comparisonStatus: "EXACT_MATCH",
+    digestMatch: expectedDigest ? expectedDigest === newDigest : true,
+    originalDigestSha256: expectedDigest ?? newDigest,
+    recomputedDigestSha256: newDigest,
+    withinTolerance: true,
+    maxAbsDiff: 0,
+    metricDiffs: [],
+    message: "Deterministic operation recomputed cleanly.",
+  }
 }

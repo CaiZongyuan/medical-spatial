@@ -6,6 +6,7 @@ import {
   MeasurementPayloadSchema,
   MeshPayloadSchema,
   NiftiSegmentationPayloadSchema,
+  ResearchRunManifestPayloadSchema,
   type ReviewRequestRecord,
   type RevisionRecord,
   SegmentationPayloadSchema,
@@ -198,6 +199,80 @@ export function assertRevisionSegmentsAuthorizedForPrincipal(params: {
 
     // Fail closed on unrecognized measurement payload when principal.allowedSegments is restricted
     failClosed()
+    return
+  }
+
+  if (rev.kind === "research-run") {
+    const parsed = ResearchRunManifestPayloadSchema.safeParse(rev.payload)
+    if (!parsed.success) {
+      failClosed()
+      return
+    }
+    const manifest = parsed.data
+    for (const pinned of manifest.inputRevisions) {
+      if (pinned.segmentIds.length > 0) {
+        assertSegmentsAllowedForPrincipal(
+          principal,
+          pinned.segmentIds,
+          actionVerb,
+        )
+      }
+      const inputRev = store.getRevision(pinned.artifact)
+      if (inputRev && inputRev.kind !== "research-run") {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          rev: inputRev,
+          actionVerb,
+        })
+      }
+    }
+    for (const ev of manifest.observationEvidence) {
+      if (ev.segmentIds.length > 0) {
+        assertSegmentsAllowedForPrincipal(principal, ev.segmentIds, actionVerb)
+      }
+      if (ev.pinnedAsset?.sourceAssetId) {
+        assertAssetSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          assetId: ev.pinnedAsset.sourceAssetId,
+          actionVerb,
+        })
+      }
+      if (ev.pinnedAsset?.assetId) {
+        assertAssetSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          assetId: ev.pinnedAsset.assetId,
+          actionVerb,
+        })
+      }
+    }
+    for (const out of manifest.outputArtifacts) {
+      if (out.segmentIds.length > 0) {
+        assertSegmentsAllowedForPrincipal(principal, out.segmentIds, actionVerb)
+      }
+      const outRev = store.getRevision(out.artifact)
+      if (outRev && outRev.kind !== "research-run") {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          rev: outRev,
+          actionVerb,
+        })
+      }
+    }
+    for (const reviewId of manifest.reviewRefs) {
+      const review = store.getReviewRequest(reviewId)
+      if (review) {
+        assertReviewSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          review,
+          actionVerb,
+        })
+      }
+    }
   }
 }
 

@@ -902,10 +902,10 @@ describe("MS-38 Research Runs — Migration v7, Monotonic Events, D03 Auth & Ato
       workspaceId: "ws-ms38",
     })
     openStores.push(v7)
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(7)
-    expect(v7.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(7)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(8)
+    expect(v7.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(8)
     expect(v7.getWorkspaceInfo().appliedMigrations.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7,
+      1, 2, 3, 4, 5, 6, 7, 8,
     ])
     expect(v7.getComment("cmt-v6")?.message).toBe("Pre-migration v6 comment")
     const verified = v7.verifyWorkspace()

@@ -156,22 +156,46 @@ import {
   ProjectListOutputSchema,
   type ProjectRecord,
   type RegularGrid,
+  type RecomputeComparisonStatus,
+  type ReplayMissingEvidenceReason,
+  type ResearchRunArchiveCostSummary,
+  type ResearchRunArchiveStepRecord,
+  type ResearchRunArchivedOutputArtifact,
   type ResearchRunBudget,
   type ResearchRunBudgetUsage,
   type ResearchRunCompleteStatus,
   type ResearchRunEventKind,
   type ResearchRunEventRecord,
+  type ResearchRunEvidenceAnomaly,
+  type ResearchRunEvidenceCost,
+  type ResearchRunEvidenceDimensions,
+  type ResearchRunEvidencePinMode,
+  type ResearchRunEvidenceSpatialMapping,
   type ResearchRunInputRevision,
   type ResearchRunInputRevisionInput,
   type ResearchRunLinkedJob,
+  type ResearchRunManifestPayload,
+  type ResearchRunObservationEvidence,
   type ResearchRunObservationRef,
+  type ResearchRunPinnedAsset,
   type ResearchRunPreservedOutputs,
+  type ResearchRunRecomputeMetricDiff,
+  type ResearchRunRecomputeStepComparison,
+  type ResearchRunReconstructionRecipe,
   type ResearchRunRecord,
+  type ResearchRunReplayArtifactItem,
+  type ResearchRunReplayEvidenceItem,
+  type ResearchRunReplaySideEffects,
   type ResearchRunReviewSummary,
+  type ResearchRunSequenceRange,
   type ResearchRunSnapshotData,
   type ResearchRunStatus,
   type ResearchRunStepStatus,
   type ResearchRunToolAuthorization,
+  type ResearchRunVerdictSnapshot,
+  type RunArchiveEvidenceOverride,
+  type RunArchiveOutput,
+  RunArchiveOutputSchema,
   type RunCancelOutput,
   RunCancelOutputSchema,
   type RunCompleteOutput,
@@ -184,8 +208,12 @@ import {
   RunListEventsOutputSchema,
   type RunListOutput,
   RunListOutputSchema,
+  type RunRecomputeOutput,
+  RunRecomputeOutputSchema,
   type RunRecordStepOutput,
   RunRecordStepOutputSchema,
+  type RunReplayOutput,
+  RunReplayOutputSchema,
   type RunSseEventEnvelope,
   RunSseEventEnvelopeSchema,
   type RunSseResyncSnapshot,
@@ -440,22 +468,44 @@ export {
   type SceneInspectOutput,
   type SceneListItem,
   type SceneListOutput,
+  type RecomputeComparisonStatus,
+  type ReplayMissingEvidenceReason,
+  type ResearchRunArchiveCostSummary,
+  type ResearchRunArchiveStepRecord,
+  type ResearchRunArchivedOutputArtifact,
   type ResearchRunBudget,
   type ResearchRunBudgetUsage,
   type ResearchRunCompleteStatus,
   type ResearchRunEventKind,
   type ResearchRunEventRecord,
+  type ResearchRunEvidenceAnomaly,
+  type ResearchRunEvidenceCost,
+  type ResearchRunEvidenceDimensions,
+  type ResearchRunEvidencePinMode,
+  type ResearchRunEvidenceSpatialMapping,
   type ResearchRunInputRevision,
   type ResearchRunInputRevisionInput,
   type ResearchRunLinkedJob,
+  type ResearchRunManifestPayload,
+  type ResearchRunObservationEvidence,
   type ResearchRunObservationRef,
+  type ResearchRunPinnedAsset,
   type ResearchRunPreservedOutputs,
+  type ResearchRunRecomputeMetricDiff,
+  type ResearchRunRecomputeStepComparison,
+  type ResearchRunReconstructionRecipe,
   type ResearchRunRecord,
+  type ResearchRunReplayArtifactItem,
+  type ResearchRunReplayEvidenceItem,
+  type ResearchRunReplaySideEffects,
   type ResearchRunReviewSummary,
+  type ResearchRunSequenceRange,
   type ResearchRunSnapshotData,
   type ResearchRunStatus,
   type ResearchRunStepStatus,
   type ResearchRunToolAuthorization,
+  type ResearchRunVerdictSnapshot,
+  type RunArchiveEvidenceOverride,
   type RunCreateOutput,
   type RunRecordStepOutput,
   type RunCompleteOutput,
@@ -463,6 +513,9 @@ export {
   type RunInspectOutput,
   type RunListOutput,
   type RunListEventsOutput,
+  type RunArchiveOutput,
+  type RunReplayOutput,
+  type RunRecomputeOutput,
   type RunSseEventEnvelope,
   type RunSseResyncSnapshot,
 }
@@ -802,6 +855,49 @@ export interface RunListEventsOptions {
   readonly limit?: number
   readonly retentionLimit?: number
   readonly signal?: AbortSignal
+}
+
+export interface RunArchiveOptions {
+  readonly runId: string
+  readonly manifestArtifactId?: string
+  readonly toSequence?: number
+  readonly reason?: string
+  readonly environmentVersion?: string
+  readonly evidenceMetadata?: Readonly<Record<string, RunArchiveEvidenceOverride>>
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunArchiveResult extends RunArchiveOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface RunReplayOptions {
+  readonly runId?: string
+  readonly manifest?: ArtifactRef
+  readonly manifestRevision?: number
+  readonly toSequence?: number
+  readonly signal?: AbortSignal
+}
+
+export interface RunRecomputeOptions {
+  readonly runId?: string
+  readonly manifest?: ArtifactRef
+  readonly manifestRevision?: number
+  readonly newRunId?: string
+  readonly title?: string
+  readonly reason?: string
+  readonly stepIds?: readonly string[]
+  readonly numericTolerance?: number
+  readonly environmentVersion?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunRecomputeResult extends RunRecomputeOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 export interface CreateUploadSessionOptions {
@@ -2645,6 +2741,9 @@ export class ProjectClient {
       runId: string,
       options?: RunListEventsOptions,
     ) => Promise<RunListEventsOutput>
+    archive: (options: RunArchiveOptions) => Promise<RunArchiveResult>
+    replay: (options: RunReplayOptions) => Promise<RunReplayOutput>
+    recompute: (options: RunRecomputeOptions) => Promise<RunRecomputeResult>
     subscribeEvents: (
       runId: string,
       options?: Omit<SubscribeRunEventsOptions, "workspaceId" | "projectId">,
@@ -2946,6 +3045,9 @@ export class ProjectClient {
       list: (options?: RunListOptions) => this.listRuns(options),
       listEvents: (runId: string, options?: RunListEventsOptions) =>
         this.listRunEvents(runId, options),
+      archive: (options: RunArchiveOptions) => this.archiveRun(options),
+      replay: (options: RunReplayOptions) => this.replayRun(options),
+      recompute: (options: RunRecomputeOptions) => this.recomputeRun(options),
       subscribeEvents: (
         runId: string,
         options?: Omit<SubscribeRunEventsOptions, "workspaceId" | "projectId">,
@@ -5397,6 +5499,120 @@ export class ProjectClient {
     )
     const syncRes = assertSyncOperationResponse(res, "run.listEvents")
     return RunListEventsOutputSchema.parse(syncRes.data)
+  }
+
+  async archiveRun(options: RunArchiveOptions): Promise<RunArchiveResult> {
+    const res = await this.executeOperation<RunArchiveOutput>(
+      "run.archive",
+      {
+        runId: options.runId,
+        ...(options.manifestArtifactId !== undefined
+          ? { manifestArtifactId: options.manifestArtifactId }
+          : {}),
+        ...(options.toSequence !== undefined
+          ? { toSequence: options.toSequence }
+          : {}),
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options.environmentVersion !== undefined
+          ? { environmentVersion: options.environmentVersion }
+          : {}),
+        ...(options.evidenceMetadata !== undefined
+          ? { evidenceMetadata: options.evidenceMetadata }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.archive")
+    const data = RunArchiveOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in run.archive response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "run.archive",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async replayRun(options: RunReplayOptions): Promise<RunReplayOutput> {
+    const res = await this.executeOperation<RunReplayOutput>(
+      "run.replay",
+      {
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.manifest !== undefined
+          ? { manifest: options.manifest }
+          : {}),
+        ...(options.manifestRevision !== undefined
+          ? { manifestRevision: options.manifestRevision }
+          : {}),
+        ...(options.toSequence !== undefined
+          ? { toSequence: options.toSequence }
+          : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.replay")
+    return RunReplayOutputSchema.parse(syncRes.data)
+  }
+
+  async recomputeRun(
+    options: RunRecomputeOptions,
+  ): Promise<RunRecomputeResult> {
+    const res = await this.executeOperation<RunRecomputeOutput>(
+      "run.recompute",
+      {
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.manifest !== undefined
+          ? { manifest: options.manifest }
+          : {}),
+        ...(options.manifestRevision !== undefined
+          ? { manifestRevision: options.manifestRevision }
+          : {}),
+        ...(options.newRunId !== undefined
+          ? { newRunId: options.newRunId }
+          : {}),
+        ...(options.title !== undefined ? { title: options.title } : {}),
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options.stepIds !== undefined
+          ? { stepIds: [...options.stepIds] }
+          : {}),
+        ...(options.numericTolerance !== undefined
+          ? { numericTolerance: options.numericTolerance }
+          : {}),
+        ...(options.environmentVersion !== undefined
+          ? { environmentVersion: options.environmentVersion }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.recompute")
+    const data = RunRecomputeOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in run.recompute response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "run.recompute",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
   }
 
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
