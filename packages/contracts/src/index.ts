@@ -570,8 +570,13 @@ import {
   ProjectExportBundleRecordSchema,
   ProjectExportInputSchema,
   ProjectExportOutputSchema,
+  ProjectImportInputSchema,
+  ProjectImportOutputSchema,
+  ProjectImportProvenanceRecordSchema,
   ProjectInspectExportInputSchema,
   ProjectInspectExportOutputSchema,
+  ProjectInspectImportProvenanceInputSchema,
+  ProjectInspectImportProvenanceOutputSchema,
   ProjectPackageManifestSchema,
 } from "./project-package.js"
 import {
@@ -651,6 +656,7 @@ export const ErrorCodeSchema = z.enum([
   "LIMIT_EXCEEDED",
   "MISSING_EXPORT_DEPENDENCY",
   "INSUFFICIENT_EXPORT_CAPACITY",
+  "DUPLICATE_IMPORT_SOURCE",
   "IDEMPOTENCY_CONFLICT",
   "SERVICE_PROTOCOL_INCOMPATIBLE",
   "SERVICE_UNREACHABLE",
@@ -1310,6 +1316,11 @@ export interface ContractJsonSchemas {
     ProjectInspectExportInput: Record<string, unknown>
     ProjectInspectExportOutput: Record<string, unknown>
     ProjectBundleVerifyReport: Record<string, unknown>
+    ProjectImportInput: Record<string, unknown>
+    ProjectImportOutput: Record<string, unknown>
+    ProjectImportProvenanceRecord: Record<string, unknown>
+    ProjectInspectImportProvenanceInput: Record<string, unknown>
+    ProjectInspectImportProvenanceOutput: Record<string, unknown>
     ExecAuthorizationStatus: Record<string, unknown>
     ExecDecision: Record<string, unknown>
     ExecWriteIntent: Record<string, unknown>
@@ -3028,6 +3039,23 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       ProjectBundleVerifyReport: z.toJSONSchema(
         ProjectBundleVerifyReportSchema,
+      ) as Record<string, unknown>,
+      ProjectImportInput: z.toJSONSchema(ProjectImportInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectImportOutput: z.toJSONSchema(ProjectImportOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectImportProvenanceRecord: z.toJSONSchema(
+        ProjectImportProvenanceRecordSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectImportProvenanceInput: z.toJSONSchema(
+        ProjectInspectImportProvenanceInputSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectImportProvenanceOutput: z.toJSONSchema(
+        ProjectInspectImportProvenanceOutputSchema,
       ) as Record<string, unknown>,
       ExecAuthorizationStatus: z.toJSONSchema(
         ExecAuthorizationStatusSchema,

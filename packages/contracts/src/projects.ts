@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { JobRecordSchema } from "./operations.js"
+import { ProjectImportProvenanceRecordSchema } from "./project-package.js"
 import { WORKSPACE_SCOPE_SENTINEL } from "./service.js"
 import {
   ArtifactRefSchema,
@@ -123,6 +124,7 @@ export const ProjectInspectOutputSchema = z.looseObject({
   totalArtifactCount: z.number().int().nonnegative(),
   nextCursor: z.string().min(1).nullable(),
   availableOperationIds: z.array(SafeIdSchema),
+  importProvenance: ProjectImportProvenanceRecordSchema.nullable().optional(),
 })
 export type ProjectInspectOutput = z.infer<typeof ProjectInspectOutputSchema>
 

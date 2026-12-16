@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 9 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 10 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -615,6 +615,39 @@ CREATE INDEX IF NOT EXISTS idx_research_exec_receipts_run
   ON research_exec_receipts(run_id, executed_at DESC);
 `
 
+const V10_PROJECT_IMPORT_PROVENANCE_SQL = `
+CREATE TABLE IF NOT EXISTS project_imports (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL,
+  source_workspace_id TEXT NOT NULL,
+  source_project_id TEXT NOT NULL,
+  source_snapshot_id TEXT NOT NULL,
+  manifest_digest_sha256 TEXT NOT NULL,
+  archive_sha256 TEXT NOT NULL,
+  format TEXT NOT NULL,
+  format_version TEXT NOT NULL,
+  exported_at TEXT NOT NULL,
+  exported_by TEXT NOT NULL,
+  imported_at TEXT NOT NULL,
+  imported_by TEXT NOT NULL,
+  entry_scene_artifact_id TEXT,
+  entry_scene_revision INTEGER,
+  source_provenance_chain_json TEXT NOT NULL DEFAULT '[]',
+  pkg_ref_mapping_json TEXT NOT NULL DEFAULT '{}',
+  source_reference_revisions_json TEXT NOT NULL DEFAULT '[]',
+  source_reviews_json TEXT NOT NULL DEFAULT '[]',
+  source_review_events_json TEXT NOT NULL DEFAULT '[]',
+  source_approved_heads_json TEXT NOT NULL DEFAULT '[]',
+  licenses_and_provenance_json TEXT NOT NULL DEFAULT '[]',
+  non_clinical_notice TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_imports_source_dedup
+  ON project_imports(workspace_id, source_snapshot_id, manifest_digest_sha256);
+CREATE INDEX IF NOT EXISTS idx_project_imports_source_project
+  ON project_imports(workspace_id, source_workspace_id, source_project_id);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -660,6 +693,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 9,
     name: "v9_research_exec_auth",
     sql: V9_RESEARCH_EXEC_AUTH_SQL,
+  },
+  {
+    version: 10,
+    name: "v10_project_import_provenance",
+    sql: V10_PROJECT_IMPORT_PROVENANCE_SQL,
   },
 ]
 

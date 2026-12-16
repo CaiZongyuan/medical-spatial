@@ -104,6 +104,10 @@ import {
   type ProjectExportFaultHooks,
   registerBuiltinProjectExportOperations,
 } from "./project-export.js"
+import {
+  type ProjectImportFaultHooks,
+  registerBuiltinProjectImportOperations,
+} from "./project-import.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -2167,6 +2171,8 @@ export function registerBuiltinProjectOperations(
         )
       }
 
+      const importProvenance = ctx.store.getProjectImportProvenance(projectId)
+
       return ProjectInspectOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
         workspaceId: ctx.workspaceId,
@@ -2177,6 +2183,7 @@ export function registerBuiltinProjectOperations(
         totalArtifactCount: page.totalCount,
         nextCursor: page.nextCursor,
         availableOperationIds: ctx.listAuthorizedOperationIds(),
+        ...(importProvenance ? { importProvenance } : {}),
       })
     },
   })
@@ -2581,6 +2588,7 @@ export function registerDefaultCoreOperations(
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
     getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
+    getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
     checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
@@ -2785,6 +2793,11 @@ export function registerDefaultCoreOperations(
   })
   registerBuiltinProjectExportOperations(registry, {
     getFaultHooks: options?.getProjectExportFaultHooks,
+    now: options?.now,
+  })
+  registerBuiltinProjectImportOperations(registry, {
+    allowedImportRoots: options?.allowedImportRoots,
+    getFaultHooks: options?.getProjectImportFaultHooks,
     now: options?.now,
   })
   return registry
