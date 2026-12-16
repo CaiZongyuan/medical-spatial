@@ -222,7 +222,7 @@ export interface AgentPresenceState {
   readonly userReducedMotionOverride: boolean | null
   readonly reducedMotion: boolean
   readonly shouldAnimate: boolean
-  readonly edgeHighlightPhase: "none" | "navigate" | "perceive"
+  readonly edgeHighlightPhase: "none" | "navigate"
   readonly perceive: PerceiveStatusSummary | null
   readonly navigate: NavigateStatusSummary | null
   readonly draft: DraftActivitySummary | null
@@ -321,6 +321,50 @@ export function formatArtifactRefShort(ref: ArtifactRef): string {
 
 function asFiniteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null
+}
+
+function computeReliableProgress(
+  rawCompleted: unknown,
+  rawTotal: unknown,
+): {
+  readonly completed: number | null
+  readonly total: number | null
+  readonly percent: number | null
+  readonly hasReliableDenominator: boolean
+} {
+  const total = asFiniteNumber(rawTotal)
+  const completed = asFiniteNumber(rawCompleted)
+  const hasReliableDenominator =
+    total !== null &&
+    total > 0 &&
+    completed !== null &&
+    completed >= 0 &&
+    completed <= total
+  if (!hasReliableDenominator) {
+    return {
+      completed: null,
+      total: null,
+      percent: null,
+      hasReliableDenominator: false,
+    }
+  }
+  return {
+    completed,
+    total,
+    percent: Math.round((completed / total) * 100),
+    hasReliableDenominator: true,
+  }
+}
+
+function reconcileTerminalDraft(
+  draft: DraftActivitySummary | null,
+): DraftActivitySummary | null {
+  if (!draft) return null
+  return {
+    ...draft,
+    hasUnsavedWork: false,
+    pendingCount: 0,
+  }
 }
 
 function asString(value: unknown): string | null {
@@ -624,6 +668,7 @@ export class AgentPresenceStore {
 
   private readonly seenEventKeys = new Set<string>()
   private readonly savedOutputKeys = new Set<string>()
+  private runGeneration = 0
   private state: AgentPresenceState
 
   constructor(options?: AgentPresenceStoreOptions) {
@@ -751,10 +796,8 @@ export class AgentPresenceStore {
       isActiveRun &&
       displayPhase !== "idle"
 
-    const edgeHighlightPhase: "none" | "navigate" | "perceive" =
-      shouldAnimate && (displayPhase === "navigate" || displayPhase === "perceive")
-        ? displayPhase
-        : "none"
+    const edgeHighlightPhase: "none" | "navigate" =
+      shouldAnimate && displayPhase === "navigate" ? "navigate" : "none"
 
     return {
       ...base,
@@ -803,21 +846,45 @@ export class AgentPresenceStore {
   }
 
   /**
+   * Invalidates any in-flight async stop/resync callbacks on study switch or unmount.
+   */
+  dispose(): void {
+    this.runGeneration += 1
+  }
+
+  /**
+   * Surfaces an actionable error without altering unrelated review staleness or run status.
+   */
+  reportError(message: string): void {
+    const clean = message.trim()
+    if (!clean) return
+    this.commit(
+      {
+        ...this.state,
+        lastError: clean,
+      },
+      clean,
+    )
+  }
+
+  /**
    * Starts tracking a Research Run (e.g. from `run.create` or `run.inspect`).
    */
   bindRun(run: ResearchRunRecord): void {
     const isNewRun = this.state.runId !== run.runId
     if (isNewRun) {
+      this.runGeneration += 1
       this.seenEventKeys.clear()
       this.savedOutputKeys.clear()
     }
     const now = this.nowMsFn()
     const createdMs = Date.parse(run.createdAt)
     const stageStart = Number.isFinite(createdMs) ? Math.min(createdMs, now) : now
+    const terminal = isTerminalRunStatus(run.status)
     const stopLifecycle: AgentStopLifecycle =
       run.status === "cancelling"
         ? "stopping"
-        : isTerminalRunStatus(run.status)
+        : terminal
           ? "stopped"
           : "none"
 
@@ -829,17 +896,23 @@ export class AgentPresenceStore {
         runStatus: run.status,
         terminalReason: run.terminalReason,
         stopLifecycle,
-        rawPhase: isTerminalRunStatus(run.status)
+        stopRequestedAtMs: isNewRun ? null : this.state.stopRequestedAtMs,
+        rawPhase: terminal
           ? this.state.rawPhase
           : isNewRun
             ? "idle"
             : this.state.rawPhase,
         currentStepLabel: isNewRun ? run.title : this.state.currentStepLabel,
         stageStartedAtMs: isNewRun ? stageStart : (this.state.stageStartedAtMs ?? stageStart),
+        draft: isNewRun
+          ? null
+          : terminal
+            ? reconcileTerminalDraft(this.state.draft)
+            : this.state.draft,
         allSteps: isNewRun ? [] : this.state.allSteps,
         thumbnails: isNewRun ? [] : this.state.thumbnails,
         savedOutputs: isNewRun ? [] : this.state.savedOutputs,
-        unsavedItems: isNewRun ? [] : this.state.unsavedItems,
+        unsavedItems: isNewRun || terminal ? [] : this.state.unsavedItems,
         pendingApprovals: isNewRun ? [] : this.state.pendingApprovals,
         linkedJobs: isNewRun ? [] : this.state.linkedJobs,
         cancelledJobIds: isNewRun ? [] : this.state.cancelledJobIds,
@@ -919,6 +992,10 @@ export class AgentPresenceStore {
     const eventTimeMs = Date.parse(event.createdAt)
     const timestampMs = Number.isFinite(eventTimeMs) ? eventTimeMs : now
 
+    const sameRun = this.state.runId === null || this.state.runId === event.runId
+    const isBackfill = sameRun && this.state.lastSequence > 0 && event.seq < this.state.lastSequence
+    const alreadyTerminal = sameRun && isTerminalRunStatus(this.state.runStatus)
+
     let next: AgentPresenceState = {
       ...this.state,
       runId: this.state.runId ?? event.runId,
@@ -930,94 +1007,110 @@ export class AgentPresenceStore {
     const phase = classifyRunEventPhase(event)
     const stepLabel = defaultStepLabelForEvent(event, phase)
 
-    // Determine run lifecycle transitions from authoritative run events
+    // Determine run lifecycle transitions from authoritative forward run events (never let backfill regress state!)
     let announcement: string | null = null
-    if (event.eventKind === "run.started") {
-      next = {
-        ...next,
-        runStatus: "running",
-        stopLifecycle: "none",
-        terminalReason: null,
-        stageStartedAtMs: now,
-      }
-      announcement = `助手已开始运行：${stepLabel}。`
-    } else if (event.eventKind === "run.cancelling") {
-      next = {
-        ...next,
-        runStatus: "cancelling",
-        stopLifecycle: "stopping",
-      }
-      announcement = "正在停止运行，等待在途任务确认结束。"
-    } else if (
-      event.eventKind === "run.cancelled" ||
-      event.eventKind === "run.completed" ||
-      event.eventKind === "run.failed"
-    ) {
-      const terminalStatus: ResearchRunStatus =
-        event.eventKind === "run.cancelled"
-          ? "cancelled"
-          : event.eventKind === "run.failed"
-            ? "failed"
-            : ((asString(event.params.terminalStatus) as ResearchRunStatus | null) ??
-              "completed")
-      const terminalReason =
-        asString(event.params.reason) ??
-        asString(event.params.terminalReason) ??
-        event.errorMessage ??
-        (event.eventKind === "run.cancelled"
-          ? "用户主动停止运行"
-          : event.eventKind === "run.failed"
-            ? "运行异常终止"
-            : "运行正常完成")
-      next = {
-        ...next,
-        runStatus: terminalStatus,
-        stopLifecycle: "stopped",
-        terminalReason,
-        unsavedItems: [],
-      }
-      announcement =
-        event.eventKind === "run.cancelled"
-          ? `运行已确认停止（${terminalReason}），已保存 ${next.savedOutputs.length} 项成果。`
-          : event.eventKind === "run.failed"
-            ? `运行已终止（${terminalReason}）。`
-            : `运行已完成（${terminalReason}）。`
-    } else {
-      if (next.runStatus === null) {
-        next = { ...next, runStatus: "running" }
-      }
-      if (phase !== prevPhase) {
+    if (!isBackfill) {
+      if (event.eventKind === "run.started") {
+        if (!alreadyTerminal) {
+          next = {
+            ...next,
+            runStatus: "running",
+            stopLifecycle: "none",
+            terminalReason: null,
+            stageStartedAtMs: now,
+          }
+          announcement = `助手已开始运行：${stepLabel}。`
+        }
+      } else if (event.eventKind === "run.cancelling") {
+        if (!alreadyTerminal) {
+          next = {
+            ...next,
+            runStatus: "cancelling",
+            stopLifecycle: "stopping",
+          }
+          announcement = "正在停止运行，等待在途任务确认结束。"
+        }
+      } else if (
+        event.eventKind === "run.cancelled" ||
+        event.eventKind === "run.completed" ||
+        event.eventKind === "run.failed"
+      ) {
+        const terminalStatus: ResearchRunStatus =
+          event.eventKind === "run.cancelled"
+            ? "cancelled"
+            : event.eventKind === "run.failed"
+              ? "failed"
+              : ((asString(event.params.terminalStatus) as ResearchRunStatus | null) ??
+                "completed")
+        const terminalReason =
+          asString(event.params.reason) ??
+          asString(event.params.terminalReason) ??
+          event.errorMessage ??
+          (event.eventKind === "run.cancelled"
+            ? "用户主动停止运行"
+            : event.eventKind === "run.failed"
+              ? "运行异常终止"
+              : "运行正常完成")
         next = {
           ...next,
-          stageStartedAtMs: now,
-          elapsedMs: 0,
+          runStatus: terminalStatus,
+          stopLifecycle: "stopped",
+          terminalReason,
+          unsavedItems: [],
+          draft: reconcileTerminalDraft(next.draft),
         }
-        announcement = `助手进入「${PHASE_LABELS_ZH[phase]}」阶段：${stepLabel}`
-      } else if (next.stageStartedAtMs === null) {
-        next = { ...next, stageStartedAtMs: now }
+        announcement =
+          event.eventKind === "run.cancelled"
+            ? `运行已确认停止（${terminalReason}），已保存 ${next.savedOutputs.length} 项成果。`
+            : event.eventKind === "run.failed"
+              ? `运行已终止（${terminalReason}）。`
+              : `运行已完成（${terminalReason}）。`
+      } else if (!alreadyTerminal) {
+        if (next.runStatus === null) {
+          next = { ...next, runStatus: "running" }
+        }
+        if (phase !== prevPhase) {
+          next = {
+            ...next,
+            stageStartedAtMs: now,
+            elapsedMs: 0,
+          }
+          announcement = `助手进入「${PHASE_LABELS_ZH[phase]}」阶段：${stepLabel}`
+        } else if (next.stageStartedAtMs === null) {
+          next = { ...next, stageStartedAtMs: now }
+        }
       }
     }
 
+    const nowTerminal = isTerminalRunStatus(next.runStatus)
+
     // Track unsaved / in-flight vs receipt-confirmed persisted outputs
-    let unsavedItems = [...next.unsavedItems]
+    // Never insert stale unsaved items from out-of-order backfills or after terminal state!
+    let unsavedItems = nowTerminal ? [] : [...next.unsavedItems]
     let savedOutputs = [...next.savedOutputs]
 
-    if (event.stepStatus === "started") {
-      const existingIdx = unsavedItems.findIndex((u) => u.id === event.stepId)
-      const item: UnsavedInFlightItem = {
-        id: event.stepId,
-        operationId: event.operationId,
-        label: stepLabel,
-        jobId: event.jobId,
-        startedAt: event.createdAt,
-        sequence: event.seq,
-      }
-      if (existingIdx >= 0) {
-        unsavedItems[existingIdx] = item
+    if (!isBackfill && !nowTerminal) {
+      if (event.stepStatus === "started") {
+        const existingIdx = unsavedItems.findIndex((u) => u.id === event.stepId)
+        const item: UnsavedInFlightItem = {
+          id: event.stepId,
+          operationId: event.operationId,
+          label: stepLabel,
+          jobId: event.jobId,
+          startedAt: event.createdAt,
+          sequence: event.seq,
+        }
+        if (existingIdx >= 0) {
+          unsavedItems[existingIdx] = item
+        } else {
+          unsavedItems.push(item)
+        }
       } else {
-        unsavedItems.push(item)
+        unsavedItems = unsavedItems.filter(
+          (u) => u.id !== event.stepId && (!event.jobId || u.jobId !== event.jobId),
+        )
       }
-    } else {
+    } else if (event.stepStatus !== "started" && !nowTerminal) {
       unsavedItems = unsavedItems.filter(
         (u) => u.id !== event.stepId && (!event.jobId || u.jobId !== event.jobId),
       )
@@ -1095,14 +1188,16 @@ export class AgentPresenceStore {
         (covered.length > 0 ? covered.length : null)
       const summaryText = formatSliceRangeText(covered, sliceIndex, readCount, totalCount)
 
-      perceive = {
-        plane,
-        sliceIndex,
-        coveredSliceIndices: covered.length > 0 ? covered : [sliceIndex],
-        readCount,
-        totalCount,
-        summaryText,
-        observationId: obs?.observationId ?? null,
+      if (!isBackfill) {
+        perceive = {
+          plane,
+          sliceIndex,
+          coveredSliceIndices: covered.length > 0 ? covered : [sliceIndex],
+          readCount,
+          totalCount,
+          summaryText,
+          observationId: obs?.observationId ?? null,
+        }
       }
 
       const thumbId = obs?.observationId ?? `obs-seq-${event.seq}`
@@ -1110,7 +1205,9 @@ export class AgentPresenceStore {
         asVec3(event.params.worldAnchorLPS) ??
         (obs?.spatialMapping?.originLPS ?? null)
       const existingThumbIdx = thumbnails.findIndex((t) => t.id === thumbId)
-      const updatedThumbs = thumbnails.map((t) => ({ ...t, isCurrent: false }))
+      const updatedThumbs = isBackfill
+        ? [...thumbnails]
+        : thumbnails.map((t) => ({ ...t, isCurrent: false }))
       const nextThumb: ObservedSliceThumbnail = {
         id: thumbId,
         observationId: thumbId,
@@ -1120,7 +1217,7 @@ export class AgentPresenceStore {
         imageAssetId: obs?.imageAssetId ?? null,
         label: obs?.label ?? summaryText,
         worldAnchorLPS: anchorLPS,
-        isCurrent: true,
+        isCurrent: !isBackfill,
         capturedAt: event.createdAt,
         sequence: event.seq,
       }
@@ -1129,10 +1226,13 @@ export class AgentPresenceStore {
       } else {
         updatedThumbs.push(nextThumb)
       }
+      updatedThumbs.sort((a, b) => a.sequence - b.sequence)
       thumbnails = updatedThumbs.slice(-12)
 
-      this.onObservationEventFn?.(event)
-    } else if (phase === "navigate") {
+      if (!isBackfill) {
+        this.onObservationEventFn?.(event)
+      }
+    } else if (!isBackfill && phase === "navigate") {
       const plane: ObservationPlane =
         (asString(event.params.plane) as ObservationPlane | null) ?? "axial"
       const sliceIndex = asFiniteNumber(event.params.sliceIndex) ?? 0
@@ -1146,17 +1246,19 @@ export class AgentPresenceStore {
         worldLPS: asVec3(event.params.worldLPS) ?? asVec3(event.params.worldAnchorLPS),
         highlightedAtMs: now,
       }
-    } else if (phase === "draft") {
+    } else if (!isBackfill && phase === "draft") {
       const baselineRef =
         event.inputs[0] ?? asArtifactRef(event.params.baselineRef) ?? next.draft?.baselineRef ?? null
       const candidateRef =
         event.outputs[0] ?? asArtifactRef(event.params.candidateRef) ?? next.draft?.candidateRef ?? null
-      const pendingDraftCount = unsavedItems.filter(
-        (u) =>
-          u.operationId.startsWith("draft.") ||
-          u.operationId.startsWith("mask.") ||
-          u.operationId.startsWith("segmentation."),
-      ).length
+      const pendingDraftCount = nowTerminal
+        ? 0
+        : unsavedItems.filter(
+            (u) =>
+              u.operationId.startsWith("draft.") ||
+              u.operationId.startsWith("mask.") ||
+              u.operationId.startsWith("segmentation."),
+          ).length
       const confirmedDraftCount = savedOutputs.filter(
         (s) =>
           s.operationId.startsWith("draft.") ||
@@ -1172,23 +1274,21 @@ export class AgentPresenceStore {
         pendingCount: pendingDraftCount,
         confirmedCount: confirmedDraftCount,
       }
-    } else if (phase === "compute") {
-      const total = asFiniteNumber(event.params.progressTotal)
-      const completed = asFiniteNumber(event.params.progressCompleted)
-      const hasReliableDenominator = total !== null && total > 0 && completed !== null && completed >= 0
-      const percent = hasReliableDenominator
-        ? Math.max(0, Math.min(100, Math.round((completed / total) * 100)))
-        : null
+    } else if (!isBackfill && phase === "compute") {
+      const progress = computeReliableProgress(
+        event.params.progressCompleted,
+        event.params.progressTotal,
+      )
       compute = {
         jobId: event.jobId ?? next.compute?.jobId ?? null,
         taskLabel: asString(event.params.taskLabel) ?? stepLabel,
         phaseLabel: asString(event.params.phaseLabel) ?? event.operationId,
-        completed: hasReliableDenominator ? completed : null,
-        total: hasReliableDenominator ? total : null,
-        percent,
-        hasReliableDenominator,
+        completed: progress.completed,
+        total: progress.total,
+        percent: progress.percent,
+        hasReliableDenominator: progress.hasReliableDenominator,
       }
-    } else if (phase === "verify") {
+    } else if (!isBackfill && phase === "verify") {
       const rawPillars = (event.params.pillars as Record<string, unknown> | undefined) ?? {}
       const toPillar = (v: unknown): "passed" | "failed" | "pending" =>
         v === "passed" || v === true
@@ -1216,7 +1316,7 @@ export class AgentPresenceStore {
         outOfBoundsCount: asFiniteNumber(event.params.outOfBoundsCount),
         failedChecks,
       }
-    } else if (phase === "revert") {
+    } else if (!isBackfill && phase === "revert") {
       const sourceRef = event.inputs[0] ?? asArtifactRef(event.params.sourceRef)
       const newDraftRef = event.outputs[0] ?? asArtifactRef(event.params.newDraftRef)
       revert = {
@@ -1230,11 +1330,16 @@ export class AgentPresenceStore {
       }
     }
 
-    // Coalesce high-frequency duplicate messages (same phase + operationId + label within window, no new outputs)
+    if (nowTerminal) {
+      draft = reconcileTerminalDraft(draft)
+    }
+
+    // Coalesce high-frequency duplicate messages (forward events only) & maintain strict monotonic sequence order
     const allSteps = [...next.allSteps]
     let coalescedMessageCount = next.coalescedMessageCount
     const prevStep = allSteps[allSteps.length - 1]
     const shouldCoalesce =
+      !isBackfill &&
       Boolean(prevStep) &&
       prevStep.runId === event.runId &&
       prevStep.phase === phase &&
@@ -1276,13 +1381,17 @@ export class AgentPresenceStore {
         errorCode: event.errorCode,
         errorMessage: event.errorMessage,
       })
+      if (isBackfill) {
+        allSteps.sort((a, b) => a.sequence - b.sequence)
+      }
     }
 
     this.commit(
       {
         ...next,
-        rawPhase: phase,
-        currentStepLabel: stepLabel,
+        rawPhase: isBackfill || alreadyTerminal ? next.rawPhase : phase,
+        currentStepLabel:
+          isBackfill || alreadyTerminal ? next.currentStepLabel : stepLabel,
         perceive,
         navigate,
         draft,
@@ -1303,7 +1412,7 @@ export class AgentPresenceStore {
 
   /**
    * Updates live compute job progress from a real Core `JobRecord`.
-   * Displays percentage ONLY when a reliable denominator (`total > 0`) exists!
+   * Displays percentage ONLY when a reliable denominator (`total > 0 && 0 <= completed <= total`) exists!
    */
   ingestJobProgress(
     job: JobRecord,
@@ -1314,18 +1423,12 @@ export class AgentPresenceStore {
     },
   ): void {
     const now = this.nowMsFn()
-    const total = options?.total ?? null
-    const completed = options?.completed ?? null
-    const hasReliableDenominator =
-      total !== null && total > 0 && completed !== null && completed >= 0
-    const percent = hasReliableDenominator
-      ? Math.max(0, Math.min(100, Math.round((completed / total) * 100)))
-      : null
+    const progress = computeReliableProgress(options?.completed, options?.total)
 
     const taskLabel = options?.taskLabel ?? job.operationName
     const phaseLabel =
-      (job.progress as { stage?: string; message?: string } | null | undefined)?.stage ??
-      (job.progress as { message?: string } | null | undefined)?.message ??
+      asString(job.progress?.phase) ??
+      asString(job.progress?.message) ??
       job.status
 
     const existingJobIdx = this.state.linkedJobs.findIndex((j) => j.jobId === job.jobId)
@@ -1333,8 +1436,11 @@ export class AgentPresenceStore {
       jobId: job.jobId,
       operationName: job.operationName,
       status: job.status,
-      linkedAtSeq: existingJobIdx >= 0 ? this.state.linkedJobs[existingJobIdx].linkedAtSeq : Math.max(1, this.state.lastSequence),
-      receiptOperationId: typeof job.receiptOperationId === "string" ? job.receiptOperationId : null,
+      linkedAtSeq:
+        existingJobIdx >= 0
+          ? this.state.linkedJobs[existingJobIdx].linkedAtSeq
+          : Math.max(1, this.state.lastSequence),
+      receiptOperationId: asString(job.receipt?.operationId),
       completedAt: job.completedAt ?? null,
       errorCode: job.error?.code ?? null,
     }
@@ -1349,10 +1455,10 @@ export class AgentPresenceStore {
       jobId: job.jobId,
       taskLabel,
       phaseLabel,
-      completed: hasReliableDenominator ? completed : null,
-      total: hasReliableDenominator ? total : null,
-      percent,
-      hasReliableDenominator,
+      completed: progress.completed,
+      total: progress.total,
+      percent: progress.percent,
+      hasReliableDenominator: progress.hasReliableDenominator,
     }
 
     const stageStartedAtMs =
@@ -1470,7 +1576,12 @@ export class AgentPresenceStore {
     const runId = this.state.runId
     if (!runId) return
 
+    const prevRunStatus = this.state.runStatus
+    const prevStopLifecycle = this.state.stopLifecycle
+    const prevStopRequestedAtMs = this.state.stopRequestedAtMs
+    const gen = this.runGeneration
     const now = this.nowMsFn()
+
     // Phase 1: Immediate "正在停止" feedback
     this.commit(
       {
@@ -1491,7 +1602,20 @@ export class AgentPresenceStore {
 
     try {
       const result = await this.onCancelRunFn(runId, reason)
-      if (!result) return
+      if (gen !== this.runGeneration || this.state.runId !== runId) {
+        return
+      }
+      if (!result) {
+        if (!isTerminalRunStatus(this.state.runStatus)) {
+          this.commit({
+            ...this.state,
+            runStatus: prevRunStatus,
+            stopLifecycle: prevStopLifecycle,
+            stopRequestedAtMs: prevStopRequestedAtMs,
+          })
+        }
+        return
+      }
 
       const allJobsTerminal = (result.linkedJobs ?? []).every((j) =>
         TERMINAL_JOB_STATUSES.has(j.status),
@@ -1515,13 +1639,24 @@ export class AgentPresenceStore {
         })
       }
     } catch (err) {
+      if (gen !== this.runGeneration || this.state.runId !== runId) {
+        return
+      }
       const msg = err instanceof Error ? err.message : "停止运行请求失败"
+      if (isTerminalRunStatus(this.state.runStatus)) {
+        // Authoritative terminal event already arrived while cancel request was in flight
+        this.commit({ ...this.state, lastError: msg })
+        return
+      }
       this.commit(
         {
           ...this.state,
+          runStatus: prevRunStatus,
+          stopLifecycle: prevStopLifecycle,
+          stopRequestedAtMs: prevStopRequestedAtMs,
           lastError: msg,
         },
-        `停止请求返回异常：${msg}`,
+        `停止请求失败，可重试：${msg}`,
       )
     }
   }
@@ -1571,6 +1706,7 @@ export class AgentPresenceStore {
         cancelledJobIds: params.cancelledJobIds ?? this.state.cancelledJobIds,
         savedOutputs,
         unsavedItems: [],
+        draft: reconcileTerminalDraft(this.state.draft),
       },
       `运行已终止（${terminalReason}），共确认保存 ${savedOutputs.length} 项成果。`,
     )
@@ -1621,6 +1757,7 @@ export class AgentPresenceStore {
     })
 
     if (this.state.runId !== snapshot.run.runId) {
+      this.runGeneration += 1
       this.seenEventKeys.clear()
       this.savedOutputKeys.clear()
       this.state = {
@@ -1631,6 +1768,7 @@ export class AgentPresenceStore {
         thumbnails: [],
         savedOutputs: [],
         unsavedItems: [],
+        draft: null,
         pendingApprovals: [],
         lastSequence: 0,
       }
@@ -1695,13 +1833,14 @@ export class AgentPresenceStore {
       pendingApprovals = nextApprovals
     }
 
+    const snapshotIsTerminal = isTerminalRunStatus(snapshot.run.status)
     const allJobsTerminal = snapshot.linkedJobs.every((j) =>
       TERMINAL_JOB_STATUSES.has(j.status),
     )
     const stopLifecycle: AgentStopLifecycle =
       snapshot.run.status === "cancelling"
         ? "stopping"
-        : isTerminalRunStatus(snapshot.run.status) && allJobsTerminal
+        : snapshotIsTerminal && allJobsTerminal
           ? "stopped"
           : "none"
 
@@ -1718,6 +1857,10 @@ export class AgentPresenceStore {
         stopLifecycle,
         linkedJobs: [...snapshot.linkedJobs],
         savedOutputs,
+        unsavedItems: snapshotIsTerminal ? [] : this.state.unsavedItems,
+        draft: snapshotIsTerminal
+          ? reconcileTerminalDraft(this.state.draft)
+          : this.state.draft,
         pendingApprovals,
         lastSequence: Math.max(this.state.lastSequence, snapshot.latestSeq),
         connectionState: "connected",
@@ -1736,6 +1879,7 @@ export class AgentPresenceStore {
     const runId = this.state.runId
     if (!runId || !this.onRequestResyncFn) return false
 
+    const gen = this.runGeneration
     this.commit({
       ...this.state,
       connectionState: "resyncing",
@@ -1743,6 +1887,9 @@ export class AgentPresenceStore {
 
     try {
       const res = await this.onRequestResyncFn(runId, this.state.lastSequence)
+      if (gen !== this.runGeneration || this.state.runId !== runId) {
+        return false
+      }
       if (!res) {
         this.commit({
           ...this.state,
@@ -1756,6 +1903,9 @@ export class AgentPresenceStore {
       })
       return true
     } catch (err) {
+      if (gen !== this.runGeneration || this.state.runId !== runId) {
+        return false
+      }
       const msg = err instanceof Error ? err.message : "快照校正失败"
       this.commit(
         {

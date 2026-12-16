@@ -46,7 +46,10 @@ import {
   ViewCollaborationController,
   type ViewCollaborationState,
 } from "@medical-spatial/imaging"
-import type { MedicalSpatialClient } from "@medical-spatial/sdk"
+import {
+  MedicalSpatialApiError,
+  type MedicalSpatialClient,
+} from "@medical-spatial/sdk"
 import { worldLPSToVoxel } from "@medical-spatial/spatial"
 import { AgentPresencePanel } from "@/components/AgentPresencePanel"
 import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
@@ -253,6 +256,10 @@ export function StudyWorkspaceView({
   const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(false)
+  const [busyApprovalIds, setBusyApprovalIds] = React.useState<readonly string[]>([])
+  const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
+  const presenceStoreRef = React.useRef<AgentPresenceStore | null>(null)
+  const approvedHeadRef = React.useRef<ArtifactRef | null>(null)
   const renderLayerCapturersRef = React.useRef<
     Partial<
       Record<
@@ -756,16 +763,71 @@ export function StudyWorkspaceView({
           projectClient.exec.listAuthorizations({ runId, status: "pending" }).catch(() => null),
           projectClient.reviews.list({ status: "pending" }).catch(() => null),
         ])
+        let pendingReviews:
+          | readonly {
+              readonly review: import("@medical-spatial/contracts").ReviewRequestRecord
+              readonly isBaselineStale?: boolean
+              readonly staleReason?: string | null
+            }[]
+          | undefined
+        if (reviewRes) {
+          const existingApprovals = presenceStoreRef.current?.getState().pendingApprovals ?? []
+          pendingReviews = await Promise.all(
+            reviewRes.items.map(async (review) => {
+              try {
+                const inspected = await projectClient.reviews.inspect(review.reviewId)
+                return {
+                  review: inspected.review,
+                  isBaselineStale: inspected.isBaselineStale,
+                }
+              } catch {
+                const prevItem = existingApprovals.find(
+                  (a): a is MedicalReviewPendingItem =>
+                    a.kind === "medical_review" && a.reviewId === review.reviewId,
+                )
+                const curApproved = approvedHeadRef.current
+                const approvedMismatch =
+                  curApproved !== null &&
+                  curApproved.id === review.artifactId &&
+                  (review.baseApproved === null ||
+                    review.baseApproved.id !== curApproved.id ||
+                    review.baseApproved.revision !== curApproved.revision)
+                const isBaselineStale = Boolean(prevItem?.isBaselineStale || approvedMismatch)
+                return {
+                  review,
+                  isBaselineStale,
+                  staleReason: prevItem?.staleReason ?? null,
+                }
+              }
+            }),
+          )
+        }
         return {
           snapshot,
           execAuthorizations: execRes?.items,
-          pendingReviews: reviewRes?.items.map((review) => ({ review })),
+          pendingReviews,
         }
       },
     })
     // Recreate cleanly when study / project / workspace / collabController changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, workspaceId, study.projectId, study.volumeRef.id, collabController])
+
+  React.useEffect(() => {
+    approvedHeadRef.current = draftState.approvedHead
+  }, [draftState.approvedHead])
+
+  React.useEffect(() => {
+    presenceStoreRef.current = presenceStore
+    inFlightApprovalsRef.current.clear()
+    setBusyApprovalIds([])
+    return () => {
+      presenceStore.dispose()
+      if (presenceStoreRef.current === presenceStore) {
+        presenceStoreRef.current = null
+      }
+    }
+  }, [presenceStore])
 
   const presenceState: AgentPresenceState = React.useSyncExternalStore(
     React.useCallback((onChange) => presenceStore.subscribe(onChange), [presenceStore]),
@@ -857,9 +919,36 @@ export function StudyWorkspaceView({
     [collabController, study.regularGrid, study.volumeRef, effectiveSegRef, nx, ny],
   )
 
+  const formatApprovalActionError = React.useCallback(
+    (prefix: string, err: unknown): string => {
+      if (err instanceof MedicalSpatialApiError) {
+        return `${prefix} (${err.code}): ${err.message}`
+      }
+      const diag = toStudioDiagnosticError(err, prefix)
+      return `${prefix} (${diag.code}): ${diag.message}`
+    },
+    [],
+  )
+
+  const beginApprovalFlight = React.useCallback((itemId: string): boolean => {
+    if (inFlightApprovalsRef.current.has(itemId)) return false
+    inFlightApprovalsRef.current.add(itemId)
+    setBusyApprovalIds([...inFlightApprovalsRef.current])
+    return true
+  }, [])
+
+  const endApprovalFlight = React.useCallback((itemId: string): void => {
+    if (!inFlightApprovalsRef.current.delete(itemId)) return
+    if (mountedRef.current) {
+      setBusyApprovalIds([...inFlightApprovalsRef.current])
+    }
+  }, [])
+
   const handleDecideComputeAuth = React.useCallback(
     (item: ComputeAuthorizationPendingItem, decision: ExecDecision) => {
-      if (presenceStore.getState().mutatingActionsDisabled) return
+      const targetStore = presenceStore
+      if (targetStore.getState().mutatingActionsDisabled) return
+      if (!beginApprovalFlight(item.id)) return
       const projectClient = client.projects.open(study.projectId, { workspaceId })
       void projectClient.exec
         .decideAuthorization({
@@ -869,18 +958,33 @@ export function StudyWorkspaceView({
           idempotencyKey: `studio-exec-decide-${item.authorizationId}-${decision}-${Date.now()}`,
         })
         .then(() => {
-          presenceStore.resolveComputeAuthorizationLocally(item.authorizationId, decision)
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.resolveComputeAuthorizationLocally(item.authorizationId, decision)
         })
-        .catch(() => {
-          // Keep pending card visible until Core confirms
+        .catch((err: unknown) => {
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.reportError(formatApprovalActionError("计算许可处理失败", err))
+        })
+        .finally(() => {
+          endApprovalFlight(item.id)
         })
     },
-    [presenceStore, client, study.projectId, workspaceId],
+    [
+      presenceStore,
+      client,
+      study.projectId,
+      workspaceId,
+      beginApprovalFlight,
+      endApprovalFlight,
+      formatApprovalActionError,
+    ],
   )
 
   const handleApproveMedicalReview = React.useCallback(
     (item: MedicalReviewPendingItem) => {
-      if (presenceStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
+      const targetStore = presenceStore
+      if (targetStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
+      if (!beginApprovalFlight(item.id)) return
       const projectClient = client.projects.open(study.projectId, { workspaceId })
       void projectClient.reviews
         .approve({
@@ -892,18 +996,40 @@ export function StudyWorkspaceView({
           idempotencyKey: `studio-review-approve-${item.reviewId}-${Date.now()}`,
         })
         .then(() => {
-          presenceStore.resolveMedicalReviewLocally(item.reviewId, "approved")
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.resolveMedicalReviewLocally(item.reviewId, "approved")
         })
-        .catch(() => {
-          presenceStore.markReviewStale(item.reviewId)
+        .catch((err: unknown) => {
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          const isStaleConflict =
+            err instanceof MedicalSpatialApiError &&
+            (err.httpStatus === 409 || err.code === "REVISION_CONFLICT")
+          if (isStaleConflict) {
+            targetStore.markReviewStale(item.reviewId, err.message)
+          } else {
+            targetStore.reportError(formatApprovalActionError("批准医学修订失败", err))
+          }
+        })
+        .finally(() => {
+          endApprovalFlight(item.id)
         })
     },
-    [presenceStore, client, study.projectId, workspaceId],
+    [
+      presenceStore,
+      client,
+      study.projectId,
+      workspaceId,
+      beginApprovalFlight,
+      endApprovalFlight,
+      formatApprovalActionError,
+    ],
   )
 
   const handleRejectMedicalReview = React.useCallback(
     (item: MedicalReviewPendingItem) => {
-      if (presenceStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
+      const targetStore = presenceStore
+      if (targetStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
+      if (!beginApprovalFlight(item.id)) return
       const projectClient = client.projects.open(study.projectId, { workspaceId })
       void projectClient.reviews
         .reject({
@@ -914,30 +1040,62 @@ export function StudyWorkspaceView({
           idempotencyKey: `studio-review-reject-${item.reviewId}-${Date.now()}`,
         })
         .then(() => {
-          presenceStore.resolveMedicalReviewLocally(item.reviewId, "rejected")
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.resolveMedicalReviewLocally(item.reviewId, "rejected")
         })
-        .catch(() => {})
+        .catch((err: unknown) => {
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.reportError(formatApprovalActionError("拒绝医学修订失败", err))
+        })
+        .finally(() => {
+          endApprovalFlight(item.id)
+        })
     },
-    [presenceStore, client, study.projectId, workspaceId],
+    [
+      presenceStore,
+      client,
+      study.projectId,
+      workspaceId,
+      beginApprovalFlight,
+      endApprovalFlight,
+      formatApprovalActionError,
+    ],
   )
 
   const handleRecompareMedicalReview = React.useCallback(
     (item: MedicalReviewPendingItem) => {
-      if (presenceStore.getState().mutatingActionsDisabled) return
+      const targetStore = presenceStore
+      if (targetStore.getState().mutatingActionsDisabled) return
+      if (!beginApprovalFlight(item.id)) return
       const projectClient = client.projects.open(study.projectId, { workspaceId })
       void projectClient.reviews
         .inspect(item.reviewId)
         .then((inspected) => {
-          presenceStore.upsertMedicalReview(inspected.review, {
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.upsertMedicalReview(inspected.review, {
             isBaselineStale: inspected.isBaselineStale,
           })
           setLiveAnnouncement(
             `已重新比较审核请求 ${item.reviewId}（当前基线${inspected.isBaselineStale ? "仍已变更" : "已对齐"}）。`,
           )
         })
-        .catch(() => {})
+        .catch((err: unknown) => {
+          if (!mountedRef.current || presenceStoreRef.current !== targetStore) return
+          targetStore.reportError(formatApprovalActionError("重新比较审核失败", err))
+        })
+        .finally(() => {
+          endApprovalFlight(item.id)
+        })
     },
-    [presenceStore, client, study.projectId, workspaceId],
+    [
+      presenceStore,
+      client,
+      study.projectId,
+      workspaceId,
+      beginApprovalFlight,
+      endApprovalFlight,
+      formatApprovalActionError,
+    ],
   )
 
   // Keep controller's camera & revision metadata aligned with Studio state
@@ -2516,6 +2674,7 @@ export function StudyWorkspaceView({
         {/* MS-44 (UX-01.b) Real-Time Agent Presence, Activity Timeline, Pending Approvals, Stop & Reconnect */}
         <AgentPresencePanel
           state={presenceState}
+          busyApprovalIds={busyApprovalIds}
           onCollapsePanel={() => setInspectorCollapsed(true)}
           onStopRun={handleStopAgentRun}
           onToggleReducedMotion={handleToggleReducedMotion}

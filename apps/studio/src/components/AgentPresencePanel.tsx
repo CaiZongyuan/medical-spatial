@@ -39,6 +39,7 @@ import {
 
 export interface AgentPresencePanelProps {
   readonly state: AgentPresenceState
+  readonly busyApprovalIds?: readonly string[]
   readonly onCollapsePanel: () => void
   readonly onStopRun: () => void
   readonly onToggleReducedMotion: () => void
@@ -132,6 +133,7 @@ function pillarStatusLabel(status: "passed" | "failed" | "pending"): string {
 
 export function AgentPresencePanel({
   state,
+  busyApprovalIds = [],
   onCollapsePanel,
   onStopRun,
   onToggleReducedMotion,
@@ -154,6 +156,7 @@ export function AgentPresencePanel({
     state.runId !== null && !isTerminal && state.stopLifecycle !== "stopped"
   const canStop = isActiveRun && !isStopping && !state.mutatingActionsDisabled
   const actionsDisabled = state.mutatingActionsDisabled
+  const isItemBusy = (itemId: string) => busyApprovalIds.includes(itemId)
 
   return (
     <section
@@ -340,7 +343,7 @@ export function AgentPresencePanel({
                   <Button
                     type="button"
                     size="xs"
-                    disabled={actionsDisabled}
+                    disabled={actionsDisabled || isItemBusy(item.id)}
                     onClick={() => onDecideComputeAuth?.(item, "approve")}
                     data-testid={`compute-approve-btn-${item.authorizationId}`}
                   >
@@ -350,7 +353,7 @@ export function AgentPresencePanel({
                     type="button"
                     size="xs"
                     variant="outline"
-                    disabled={actionsDisabled}
+                    disabled={actionsDisabled || isItemBusy(item.id)}
                     onClick={() => onDecideComputeAuth?.(item, "reject")}
                     data-testid={`compute-reject-btn-${item.authorizationId}`}
                   >
@@ -360,7 +363,7 @@ export function AgentPresencePanel({
                     type="button"
                     size="xs"
                     variant="ghost"
-                    disabled={actionsDisabled}
+                    disabled={actionsDisabled || isItemBusy(item.id)}
                     onClick={() => onDecideComputeAuth?.(item, "save_draft_only")}
                     data-testid={`compute-draft-only-btn-${item.authorizationId}`}
                   >
@@ -433,7 +436,7 @@ export function AgentPresencePanel({
                         type="button"
                         size="xs"
                         variant="default"
-                        disabled={actionsDisabled}
+                        disabled={actionsDisabled || isItemBusy(item.id)}
                         onClick={() => onRecompareMedicalReview?.(item)}
                         data-testid={`review-recompare-btn-${item.reviewId}`}
                       >
@@ -456,7 +459,7 @@ export function AgentPresencePanel({
                     <Button
                       type="button"
                       size="xs"
-                      disabled={actionsDisabled}
+                      disabled={actionsDisabled || isItemBusy(item.id)}
                       onClick={() => onApproveMedicalReview?.(item)}
                       data-testid={`review-approve-btn-${item.reviewId}`}
                     >
@@ -466,7 +469,7 @@ export function AgentPresencePanel({
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={actionsDisabled}
+                      disabled={actionsDisabled || isItemBusy(item.id)}
                       onClick={() => onRejectMedicalReview?.(item)}
                       data-testid={`review-reject-btn-${item.reviewId}`}
                     >

@@ -320,13 +320,21 @@ function make30SliceStudy(): StudioStudyItem {
 function createStudioPresenceMockFetch(options?: {
   readonly deferCancelResolve?: boolean
   readonly resyncSnapshot?: ResearchRunSnapshotData
+  readonly pendingListReviews?: readonly ReviewRequestRecord[]
+  readonly reviewInspectIsStale?: boolean
+  readonly failReviewInspect?: boolean
+  readonly approveReviewError?: { readonly status: number; readonly code: string; readonly message: string }
+  readonly failComputeDecide?: boolean
+  readonly deferComputeDecide?: boolean
 }) {
   const cancelCalls: Array<Record<string, unknown>> = []
   const inspectCalls: Array<Record<string, unknown>> = []
   const decideExecCalls: Array<Record<string, unknown>> = []
   const reviewInspectCalls: Array<Record<string, unknown>> = []
   const reviewApproveCalls: Array<Record<string, unknown>> = []
+  const reviewRejectCalls: Array<Record<string, unknown>> = []
   let pendingCancelResolver: ((res: Response) => void) | null = null
+  let pendingComputeResolver: ((res: Response) => void) | null = null
 
   // Build deterministic non-zero int16 CT buffer so offscreen pixel hashes are real & non-trivial!
   const ctBuf = new Int16Array(16 * 16 * 30)
@@ -669,7 +677,20 @@ function createStudioPresenceMockFetch(options?: {
 
       if (opId === "exec.decideAuthorization") {
         decideExecCalls.push(inputPayload)
-        return jsonRes({
+        if (options?.failComputeDecide) {
+          return jsonRes(
+            {
+              ok: false,
+              error: {
+                code: "PERMISSION_DENIED",
+                message: "Actor lacks exec.decide permission",
+                retryable: false,
+              },
+            },
+            403,
+          )
+        }
+        const okRes = jsonRes({
           ok: true,
           operationId: opId,
           operationVersion: "1.0.0",
@@ -686,9 +707,16 @@ function createStudioPresenceMockFetch(options?: {
             approvedHeadMutated: false,
           },
         })
+        if (options?.deferComputeDecide) {
+          return await new Promise<Response>((resolve) => {
+            pendingComputeResolver = resolve
+          })
+        }
+        return okRes
       }
 
       if (opId === "review.list") {
+        const items = options?.pendingListReviews ? [...options.pendingListReviews] : []
         return jsonRes({
           ok: true,
           operationId: opId,
@@ -697,14 +725,27 @@ function createStudioPresenceMockFetch(options?: {
             schemaVersion: 1,
             workspaceId: "ws-ms44-test",
             projectId: "proj-ms44-test",
-            totalCount: 0,
-            items: [],
+            totalCount: items.length,
+            items,
           },
         })
       }
 
       if (opId === "review.inspect") {
         reviewInspectCalls.push(inputPayload)
+        if (options?.failReviewInspect) {
+          return jsonRes(
+            {
+              ok: false,
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "review.inspect temporarily unavailable",
+                retryable: true,
+              },
+            },
+            503,
+          )
+        }
         return jsonRes({
           ok: true,
           operationId: opId,
@@ -717,7 +758,7 @@ function createStudioPresenceMockFetch(options?: {
               reviewId: String(inputPayload.reviewId ?? "rev-ms44-01"),
             }),
             currentApprovedHead: null,
-            isBaselineStale: false,
+            isBaselineStale: options?.reviewInspectIsStale ?? false,
             isCurrentApprovedHead: false,
             events: [],
           },
@@ -726,6 +767,19 @@ function createStudioPresenceMockFetch(options?: {
 
       if (opId === "review.approve") {
         reviewApproveCalls.push(inputPayload)
+        if (options?.approveReviewError) {
+          return jsonRes(
+            {
+              ok: false,
+              error: {
+                code: options.approveReviewError.code,
+                message: options.approveReviewError.message,
+                retryable: false,
+              },
+            },
+            options.approveReviewError.status,
+          )
+        }
         const rev = makeReviewRequest({
           reviewId: String(inputPayload.reviewId ?? "rev-ms44-01"),
           status: "approved",
@@ -752,6 +806,21 @@ function createStudioPresenceMockFetch(options?: {
             events: [],
           },
         })
+      }
+
+      if (opId === "review.reject") {
+        reviewRejectCalls.push(inputPayload)
+        return jsonRes(
+          {
+            ok: false,
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "Reject persistence failed",
+              retryable: true,
+            },
+          },
+          500,
+        )
       }
 
       if (opId === "scene.list") {
@@ -812,9 +881,29 @@ function createStudioPresenceMockFetch(options?: {
     decideExecCalls,
     reviewInspectCalls,
     reviewApproveCalls,
+    reviewRejectCalls,
     resolveDeferredCancel: (runId = "run-ms44-01", reason = "用户停止") => {
       pendingCancelResolver?.(buildCancelResponse(runId, reason))
       pendingCancelResolver = null
+    },
+    resolveDeferredComputeDecide: (authId = "exec-auth-44") => {
+      pendingComputeResolver?.(
+        jsonRes({
+          ok: true,
+          operationId: "exec.decideAuthorization",
+          operationVersion: "1.0.0",
+          receipt: makeMockReceipt("exec.decideAuthorization"),
+          data: {
+            schemaVersion: 1,
+            workspaceId: "ws-ms44-test",
+            projectId: "proj-ms44-test",
+            authorization: makeExecAuthCard({ authorizationId: authId, status: "approved" }),
+            runEventSeq: 10,
+            approvedHeadMutated: false,
+          },
+        }),
+      )
+      pendingComputeResolver = null
     },
   }
 }
@@ -1162,6 +1251,290 @@ describe("MS-44 Pure AgentPresenceStore State Machine (7 Phases, Timing, Dedup, 
     expect(store.getState().terminalReason).toBe("用户确认停止")
     expect(store.getState().savedOutputs).toHaveLength(1)
     expect(store.getState().cancelledJobIds).toEqual(["job-1"])
+  })
+
+  it("seals B1, B2, B4, B6 & Polish 1/3: stop failure rollback & retry, strict reliable denominator + JobProgressSchema fields, out-of-order backfill monotonic ordering, runGeneration stale-async isolation, and navigate-only edge highlight", async () => {
+    // B1: requestStop rollback on failure + successful retry
+    let failFirstCancel = true
+    let resolveLateCancel: ((val: { run: ResearchRunRecord }) => void) | null = null
+    let resolveLateResync: ((val: { snapshot: ResearchRunSnapshotData }) => void) | null = null
+
+    const store = new AgentPresenceStore({
+      onCancelRun: async (runId, reason) => {
+        if (failFirstCancel) {
+          failFirstCancel = false
+          throw new Error("Transient 503 cancel failure")
+        }
+        if (runId === "run-old") {
+          return await new Promise((resolve) => {
+            resolveLateCancel = resolve
+          })
+        }
+        return {
+          run: makeRunRecord({ runId, status: "cancelled", terminalReason: reason }),
+          linkedJobs: [],
+        }
+      },
+      onRequestResync: async (runId) => {
+        if (runId === "run-old") {
+          return await new Promise((resolve) => {
+            resolveLateResync = resolve
+          })
+        }
+        return null
+      },
+    })
+
+    store.bindRun(makeRunRecord({ runId: "run-b1" }))
+    await store.requestStop("retryable stop")
+    // Must roll back cleanly so user is NOT wedged in "stopping"!
+    expect(store.getState().stopLifecycle).toBe("none")
+    expect(store.getState().runStatus).toBe("running")
+    expect(store.getState().lastError).toContain("Transient 503 cancel failure")
+
+    // Retry Stop succeeds cleanly!
+    await store.requestStop("second attempt")
+    expect(store.getState().stopLifecycle).toBe("stopped")
+    expect(store.getState().runStatus).toBe("cancelled")
+
+    // B2: Unreliable denominators (completed > total, Infinity, total <= 0) & real JobProgressSchema fields
+    store.bindRun(makeRunRecord({ runId: "run-b2" }))
+    store.ingestRunEvent(
+      makeRunEvent(1, {
+        runId: "run-b2",
+        operationId: "spatial.volume",
+        params: { progressCompleted: 8, progressTotal: 5 },
+      }),
+    )
+    expect(store.getState().compute?.hasReliableDenominator).toBe(false)
+    expect(store.getState().compute?.percent).toBeNull()
+    expect(store.getState().compute?.completed).toBeNull()
+    expect(store.getState().compute?.total).toBeNull()
+
+    store.ingestRunEvent(
+      makeRunEvent(2, {
+        runId: "run-b2",
+        operationId: "spatial.volume",
+        params: { progressCompleted: Number.POSITIVE_INFINITY, progressTotal: 10 },
+      }),
+    )
+    expect(store.getState().compute?.hasReliableDenominator).toBe(false)
+    expect(store.getState().compute?.percent).toBeNull()
+
+    // Real JobProgressSchema: progress.phase & receipt.operationId + completed > total rejected vs valid 3/5
+    store.ingestJobProgress(
+      {
+        schemaVersion: 1,
+        jobId: "job-b2",
+        workspaceId: "ws-ms44-test",
+        projectId: "proj-ms44-test",
+        operationName: "spatial.reconstruct",
+        operationVersion: "1.0.0",
+        status: "running",
+        progress: {
+          percent: 60,
+          phase: "marching-cubes",
+          message: "extracting surface",
+          updatedAt: MOCK_TIME,
+        },
+        receipt: {
+          schemaVersion: 1,
+          operationId: "op-mesh-receipt-44",
+          operationName: "spatial.reconstruct",
+          operationVersion: "1.0.0",
+          workspaceId: "ws-ms44-test",
+          projectId: "proj-ms44-test",
+          actorId: "agent-spatial-1",
+          idempotencyKey: "k-mesh",
+          inputHash: MOCK_SHA,
+          status: "succeeded",
+          artifactRef: null,
+          result: {},
+          error: null,
+          createdAt: MOCK_TIME,
+          completedAt: MOCK_TIME,
+        },
+        error: null,
+        createdAt: MOCK_TIME,
+        updatedAt: MOCK_TIME,
+        completedAt: null,
+      },
+      { completed: 7, total: 5 },
+    )
+    expect(store.getState().compute?.hasReliableDenominator).toBe(false)
+    expect(store.getState().compute?.percent).toBeNull()
+    expect(store.getState().compute?.phaseLabel).toBe("marching-cubes")
+    expect(store.getState().linkedJobs[0]?.receiptOperationId).toBe("op-mesh-receipt-44")
+
+    // Polish 3: perceive keeps edgeHighlightPhase === "none"; navigate enables "navigate"
+    store.ingestRunEvent(
+      makeRunEvent(3, {
+        runId: "run-b2",
+        eventKind: "observation.recorded",
+        operationId: "image.montage",
+        observationRef: {
+          observationId: "obs-p3",
+          plane: "axial",
+          sliceIndex: 14,
+          coveredSliceIndices: [12, 13, 14, 15, 16],
+          frameCount: 5,
+        },
+      }),
+    )
+    expect(store.getState().displayPhase).toBe("perceive")
+    expect(store.getState().edgeHighlightPhase).toBe("none")
+
+    // B4 + Polish 1: Out-of-order / gap-backfill monotonic order, no phase/unsaved regression, terminal clears unsaved & draft
+    store.bindRun(makeRunRecord({ runId: "run-b4" }))
+    store.ingestRunEvent(
+      makeRunEvent(1, {
+        runId: "run-b4",
+        operationId: "draft.applyStroke",
+        stepStatus: "started",
+        params: { segmentLabel: "Tumor", scope: "z=14" },
+      }),
+    )
+    expect(store.getState().draft?.pendingCount).toBe(1)
+    expect(store.getState().unsavedItems).toHaveLength(1)
+
+    store.ingestRunEvent(
+      makeRunEvent(5, {
+        runId: "run-b4",
+        operationId: "review.validateCandidate",
+        stepStatus: "succeeded",
+        params: { stepLabel: "最终四支柱核验" },
+      }),
+    )
+    expect(store.getState().rawPhase).toBe("verify")
+    expect(store.getState().currentStepLabel).toBe("最终四支柱核验")
+
+    // Now backfill older seq=2 (started draft) & seq=3 (succeeded output) -> MUST NOT regress active phase or insert stale unsaved item!
+    store.ingestRunEvent(
+      makeRunEvent(2, {
+        runId: "run-b4",
+        stepId: "backfill-stale-started",
+        operationId: "draft.applyStroke",
+        stepStatus: "started",
+        params: { stepLabel: "延迟回填的旧起草" },
+      }),
+    )
+    store.ingestRunEvent(
+      makeRunEvent(3, {
+        runId: "run-b4",
+        operationId: "draft.applyStroke",
+        stepStatus: "succeeded",
+        outputs: [{ id: "seg-liver-30", revision: 3 }],
+        receiptOperationId: "rcpt-backfill-3",
+      }),
+    )
+    expect(store.getState().allSteps.map((s) => s.sequence)).toEqual([1, 2, 3, 5])
+    expect(store.getState().rawPhase).toBe("verify")
+    expect(store.getState().currentStepLabel).toBe("最终四支柱核验")
+    expect(store.getState().unsavedItems.some((u) => u.id === "backfill-stale-started")).toBe(false)
+    expect(store.getState().savedOutputs.some((o) => o.artifactRef?.revision === 3)).toBe(true)
+
+    // Terminal snapshot resync clears unsavedItems AND reconciles draft.pendingCount = 0 / hasUnsavedWork = false
+    store.applySnapshotResync({
+      schemaVersion: 1,
+      workspaceId: "ws-ms44-test",
+      projectId: "proj-ms44-test",
+      run: makeRunRecord({ runId: "run-b4", status: "completed", terminalReason: "全部完成", latestSeq: 5 }),
+      toolAuthorization: {
+        commentId: null,
+        deliveryId: null,
+        commentGrantId: null,
+        grantIntent: null,
+        grantStatus: null,
+        allowMaskWrite: false,
+        allowDraftCreate: true,
+        allowSubmitReview: true,
+        allowReviewVerdict: false,
+        allowedSegments: [],
+      },
+      reviewSummary: {
+        linkedReviewIds: [],
+        pendingReviewIds: [],
+        approvedReviewIds: [],
+        rejectedReviewIds: [],
+        approvedHeadMutatedByRun: false,
+      },
+      linkedJobs: [],
+      preservedOutputs: {
+        succeededStepCount: 2,
+        failedStepCount: 0,
+        cancelledStepCount: 0,
+        outputArtifacts: [{ id: "seg-liver-30", revision: 3 }],
+        receiptOperationIds: ["rcpt-backfill-3"],
+        observationIds: [],
+        linkedReviewIds: [],
+      },
+      earliestRetainedSeq: 1,
+      latestSeq: 5,
+      events: [],
+    })
+    expect(store.getState().unsavedItems).toHaveLength(0)
+    expect(store.getState().draft?.pendingCount).toBe(0)
+    expect(store.getState().draft?.hasUnsavedWork).toBe(false)
+
+    // B6: runGeneration guard prevents late stop/resync from an old run from mutating a newly bound run!
+    store.bindRun(makeRunRecord({ runId: "run-old" }))
+    const staleStopPromise = store.requestStop("cancel old run")
+    const staleResyncPromise = store.reconnectAndResync()
+
+    // Switch to new run while old async promises are still in flight
+    store.bindRun(makeRunRecord({ runId: "run-new", status: "running" }))
+    expect(store.getState().runId).toBe("run-new")
+    expect(store.getState().runStatus).toBe("running")
+
+    resolveLateCancel?.({
+      run: makeRunRecord({ runId: "run-old", status: "cancelled", terminalReason: "old cancelled" }),
+    })
+    resolveLateResync?.({
+      snapshot: {
+        schemaVersion: 1,
+        workspaceId: "ws-ms44-test",
+        projectId: "proj-ms44-test",
+        run: makeRunRecord({ runId: "run-old", status: "failed", terminalReason: "old failed", latestSeq: 9 }),
+        toolAuthorization: {
+          commentId: null,
+          deliveryId: null,
+          commentGrantId: null,
+          grantIntent: null,
+          grantStatus: null,
+          allowMaskWrite: false,
+          allowDraftCreate: true,
+          allowSubmitReview: true,
+          allowReviewVerdict: false,
+          allowedSegments: [],
+        },
+        reviewSummary: {
+          linkedReviewIds: [],
+          pendingReviewIds: [],
+          approvedReviewIds: [],
+          rejectedReviewIds: [],
+          approvedHeadMutatedByRun: false,
+        },
+        linkedJobs: [],
+        preservedOutputs: {
+          succeededStepCount: 0,
+          failedStepCount: 1,
+          cancelledStepCount: 0,
+          outputArtifacts: [],
+          receiptOperationIds: [],
+          observationIds: [],
+          linkedReviewIds: [],
+        },
+        earliestRetainedSeq: 1,
+        latestSeq: 9,
+        events: [],
+      },
+    })
+    await Promise.all([staleStopPromise, staleResyncPromise])
+
+    // Newly bound run-new MUST remain completely untouched!
+    expect(store.getState().runId).toBe("run-new")
+    expect(store.getState().runStatus).toBe("running")
+    expect(store.getState().stopLifecycle).toBe("none")
   })
 })
 
@@ -1720,5 +2093,159 @@ describe("MS-44 Studio UI Integration (Approvals, Collapsed Bar Stop, Disconnect
     } finally {
       window.matchMedia = origMatchMedia
     }
+  })
+
+  it("seals B3, B5 & Polish 2 in Studio UI: preserves stale review across resync, distinguishes 403 permission error vs 409 stale conflict, prevents double-submission, surfaces reject errors, and prevents collapsed bar compute % leakage across phases & terminal states", async () => {
+    const staleRev = makeReviewRequest({ reviewId: "rev-stale-b3" })
+    const mock = createStudioPresenceMockFetch({
+      pendingListReviews: [staleRev],
+      reviewInspectIsStale: true,
+      approveReviewError: {
+        status: 403,
+        code: "PERMISSION_DENIED",
+        message: "SELF_REVIEW_FORBIDDEN: author cannot self-approve in multi-reviewer mode",
+      },
+      deferComputeDecide: true,
+    })
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:44410",
+      workspaceId: "ws-ms44-test",
+      token: "ms_cli_ms44_studio_test",
+      fetch: mock.fetchImpl,
+    })
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={client}
+          workspaceId="ws-ms44-test"
+          study={make30SliceStudy()}
+          sliceIndex={14}
+          activeDraftId={null}
+          onSliceChange={() => {}}
+          onSelectDraft={() => {}}
+          onCreateDraft={async () => {
+            throw new Error("unused")
+          }}
+          onOpenImportSeg={() => {}}
+          onReturnToProject={() => {}}
+          onRefreshStudy={async () => {}}
+        />,
+      )
+    })
+
+    const win = window as unknown as {
+      __MS_STUDIO_AGENT_PRESENCE__?: AgentPresenceStore
+    }
+    const presence = win.__MS_STUDIO_AGENT_PRESENCE__!
+
+    // B3 Part 1: Resync MUST inspect pending reviews and keep isBaselineStale=true!
+    await act(async () => {
+      presence.bindRun(makeRunRecord())
+      presence.upsertMedicalReview(staleRev, { isBaselineStale: true })
+      presence.handleDisconnect("sse dropped")
+    })
+    const resyncBtn = container.querySelector('[data-testid="agent-resync-now-btn"]') as HTMLButtonElement
+    await act(async () => {
+      resyncBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(mock.reviewInspectCalls.length).toBeGreaterThanOrEqual(1)
+    expect(container.querySelector('[data-testid="review-recompare-btn-rev-stale-b3"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="review-approve-btn-rev-stale-b3"]')).toBeNull()
+
+    // B3 Part 2: 403 PERMISSION_DENIED on Approve surfaces error WITHOUT falsely marking review stale!
+    const freshRev = makeReviewRequest({ reviewId: "rev-fresh-403" })
+    await act(async () => {
+      presence.upsertMedicalReview(freshRev, { isBaselineStale: false })
+    })
+    const approveBtn = container.querySelector('[data-testid="review-approve-btn-rev-fresh-403"]') as HTMLButtonElement
+    await act(async () => {
+      approveBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(container.querySelector('[data-testid="agent-presence-error"]')?.textContent).toContain(
+      "PERMISSION_DENIED",
+    )
+    // Review MUST remain fresh (approve button still shown, NOT falsely replaced by "重新比较"!)
+    expect(container.querySelector('[data-testid="review-approve-btn-rev-fresh-403"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="review-recompare-btn-rev-fresh-403"]')).toBeNull()
+
+    // B3 Part 3: Reject 500 surfaces real error (not silently swallowed!)
+    const rejectBtn = container.querySelector('[data-testid="review-reject-btn-rev-fresh-403"]') as HTMLButtonElement
+    await act(async () => {
+      rejectBtn.click()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(mock.reviewRejectCalls).toHaveLength(1)
+    expect(container.querySelector('[data-testid="agent-presence-error"]')?.textContent).toContain(
+      "拒绝医学修订失败",
+    )
+
+    // B3 Part 4: Double-clicking compute approval while in-flight submits strictly ONCE
+    await act(async () => {
+      presence.upsertComputeAuthorization(makeExecAuthCard())
+    })
+    const computeApproveBtn = container.querySelector(
+      '[data-testid="compute-approve-btn-exec-auth-44"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      computeApproveBtn.click()
+      computeApproveBtn.click()
+    })
+    expect(mock.decideExecCalls).toHaveLength(1)
+    await act(async () => {
+      mock.resolveDeferredComputeDecide("exec-auth-44")
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    // B5 & Polish 2: CollapsedStatusBar shows compute % ONLY during active compute, NEVER leaks to verify or terminal!
+    await act(async () => {
+      presence.resolveMedicalReviewLocally("rev-stale-b3", "rejected")
+      presence.resolveMedicalReviewLocally("rev-fresh-403", "rejected")
+      presence.ingestRunEvent(
+        makeRunEvent(10, {
+          eventKind: "job.updated",
+          operationId: "spatial.reconstruct",
+          stepStatus: "started",
+          params: { taskLabel: "重建网格", progressCompleted: 3, progressTotal: 5 },
+        }),
+      )
+    })
+    const collapseBtn = container.querySelector('[data-testid="inspector-collapse-btn"]') as HTMLButtonElement
+    await act(async () => {
+      collapseBtn.click()
+    })
+    expect(container.querySelector('[data-testid="collapsed-progress-percent"]')?.textContent).toContain(
+      "3/5 (60%)",
+    )
+
+    // Move to verify phase -> stale 60% MUST disappear!
+    await act(async () => {
+      presence.ingestRunEvent(
+        makeRunEvent(11, {
+          operationId: "review.validateCandidate",
+          stepStatus: "succeeded",
+          params: { stepLabel: "四支柱核验" },
+        }),
+      )
+    })
+    expect(container.querySelector('[data-testid="collapsed-progress-percent"]')).toBeNull()
+
+    // Terminal completed -> displays "助手：已完成", zero leaked progress %
+    await act(async () => {
+      presence.ingestRunEvent(
+        makeRunEvent(12, {
+          eventKind: "run.completed",
+          operationId: "run.complete",
+          stepStatus: "succeeded",
+          params: { terminalStatus: "completed", terminalReason: "研究完成" },
+        }),
+      )
+    })
+    expect(container.querySelector('[data-testid="collapsed-phase-indicator"]')?.textContent).toContain(
+      "已完成",
+    )
+    expect(container.querySelector('[data-testid="collapsed-progress-percent"]')).toBeNull()
   })
 })

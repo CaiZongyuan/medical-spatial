@@ -97,10 +97,9 @@ export function CollapsedAgentStatusBar({
 }: CollapsedAgentStatusBarProps) {
   const isDisconnected = state.connectionState !== "connected"
   const isStopping = state.stopLifecycle === "stopping"
+  const isTerminal = isTerminalRunStatus(state.runStatus)
   const isActiveRun =
-    state.runId !== null &&
-    !isTerminalRunStatus(state.runStatus) &&
-    state.stopLifecycle !== "stopped"
+    state.runId !== null && !isTerminal && state.stopLifecycle !== "stopped"
   const canStop = isActiveRun && !isStopping && !state.mutatingActionsDisabled
   const pendingCount = state.pendingApprovals.length
 
@@ -112,7 +111,21 @@ export function CollapsedAgentStatusBar({
       ? "正在停止…"
       : state.runStatus === "cancelled"
         ? "已停止"
-        : state.phaseLabel
+        : state.runStatus === "completed"
+          ? "已完成"
+          : state.runStatus === "completed_no_changes"
+            ? "已完成（无变更）"
+            : state.runStatus === "partial_failure"
+              ? "部分失败"
+              : state.runStatus === "failed"
+                ? "已失败"
+                : state.phaseLabel
+
+  const showCollapsedComputePercent =
+    state.rawPhase === "compute" &&
+    !isTerminal &&
+    state.compute?.hasReliableDenominator === true &&
+    state.compute.percent !== null
 
   return (
     <div
@@ -156,7 +169,7 @@ export function CollapsedAgentStatusBar({
           {state.currentStepLabel}
         </span>
 
-        {state.compute?.hasReliableDenominator && state.compute.percent !== null ? (
+        {showCollapsedComputePercent && state.compute ? (
           <Badge
             variant="secondary"
             className="h-5 font-mono text-[10px]"
