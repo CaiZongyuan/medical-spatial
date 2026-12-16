@@ -325,7 +325,7 @@ export interface OperationDefinition<
   ) => void
   readonly isAdvertisedForPrincipal?: (
     principal: AuthPrincipal,
-    workspaceId: string,
+    workspaceId?: string,
   ) => boolean
   readonly resolveTargetArtifactId?: (input: TInput) => string | undefined
   execute(
@@ -867,14 +867,12 @@ export class OperationRegistry {
         ) {
           return false
         }
-        if (workspaceId !== undefined) {
-          const def = this.definitions.get(desc.id)
-          if (
-            def?.isAdvertisedForPrincipal &&
-            !def.isAdvertisedForPrincipal(principal, workspaceId)
-          ) {
-            return false
-          }
+        const def = this.definitions.get(desc.id)
+        if (
+          def?.isAdvertisedForPrincipal &&
+          !def.isAdvertisedForPrincipal(principal, workspaceId)
+        ) {
+          return false
         }
         return true
       })
@@ -2057,7 +2055,9 @@ export function registerBuiltinProjectOperations(
     projectScoped: false,
     dedupScope: "workspace",
     isAdvertisedForPrincipal: (principal, workspaceId) =>
-      resolveAuthorizedProjectIds(principal, workspaceId) === "all",
+      workspaceId !== undefined
+        ? resolveAuthorizedProjectIds(principal, workspaceId) === "all"
+        : principal.allowedProjects.includes("*"),
     assertAuthorized: ({ principal, workspaceId, rawInput }) => {
       if (resolveAuthorizedProjectIds(principal, workspaceId) === "all") {
         return

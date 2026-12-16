@@ -202,7 +202,7 @@ Commands:
   artifacts list                        List authorized artifacts with pagination and optional kind/project filter
   artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
   assets read <assetId>                 Read authorized asset bytes (supports HTTP Range and --out)
-  operations list                       List registered operations and their metadata
+  operations list [--authorized]        List registered operations (or only operations authorized for caller & active grant)
   operations describe <id>              Inspect runtime schema, permissions, and parameters for an operation
   run create                            Create a pinned Research Run (project, initiator, input revisions, budget, optional comment)
   run record-step                       Record a monotonic ordered step event on an active Research Run
@@ -211,12 +211,17 @@ Commands:
   run inspect                           Inspect a Research Run's authoritative snapshot, grants, reviews, jobs & events
   run list                              List Research Runs in the authorized project
   run events                            Stream or list monotonic Research Run events with Last-Event-ID resume & gap resync
+  run archive                           Archive a Research Run into an immutable manifest & retention pins
+  run replay                            Read-only replay of an archived Research Run (zero medical writes, zero code execution)
+  run recompute                         Create a new Research Run recomputing deterministic steps against archived outputs
   run <operationId>                     Execute a synchronous or asynchronous operation
+  exec availability                     Check isolated Python executor availability
   exec request                          Request a cryptographically bound one-shot Python Execution Authorization Card
   exec decide                           Human-only decision on an Execution Authorization Card (approve/reject/save_draft_only/revoke)
   exec inspect <authorizationId>        Inspect a persisted Execution Authorization Card, code draft, decision & receipt
   exec list                             List Execution Authorization Cards in the project (filterable by --run/--status)
   exec run <authorizationId>            Consume an approved one-shot Execution Authorization Card and run via executor adapter
+  exec cancel <authorizationId>         Cancel an active Python execution job
   jobs status <jobId>                   Query persistent job status, progress, and committed result
   jobs cancel <jobId>                   Request cancellation of an active job
   events tail                           Stream workspace SSE events (with cursor replay & resync)
@@ -317,13 +322,131 @@ Events Options:
 Exit Codes:
   0  Success
   2  INVALID_ARGUMENT / UNSUPPORTED_OPERATION
-  3  UNAUTHORIZED / PERMISSION_DENIED
-  4  RESOURCE_NOT_FOUND / CORRUPT_ASSET
-  5  IDEMPOTENCY_CONFLICT / REVISION_CONFLICT / SERVICE_LOCK_CONFLICT / SERVICE_PROTOCOL_INCOMPATIBLE
+  3  UNAUTHORIZED / PERMISSION_DENIED (including OUT_OF_ROI, HUMAN_REVIEWER_REQUIRED, DISALLOWED_REMOTE_HOST)
+  4  RESOURCE_NOT_FOUND / CORRUPT_ASSET / MISSING_EXPORT_DEPENDENCY / VERIFICATION_EVIDENCE_INCOMPLETE
+  5  IDEMPOTENCY_CONFLICT / REVISION_CONFLICT / STALE_OBSERVATION / VERIFICATION_EVIDENCE_STALE / SERVICE_LOCK_CONFLICT / SERVICE_PROTOCOL_INCOMPATIBLE
   6  UNSUPPORTED_SCHEMA_VERSION / UNSUPPORTED_FORMAT / SPATIAL_MISMATCH
-  7  LIMIT_EXCEEDED / WORKER_FAILED / WORKER_UNAVAILABLE / CANCELLED
+  7  LIMIT_EXCEEDED / WORKER_FAILED / WORKER_UNAVAILABLE / UI_SESSION_UNAVAILABLE / CANCELLED / SERVICE_UNREACHABLE
   1  INTERNAL_ERROR
 `
+
+const COMMAND_HELP_SECTIONS: Readonly<Record<string, string>> = {
+  operations: `Usage: medical operations <list|describe> [options]
+
+Subcommands:
+  operations list [--authorized]        List all registered operations (or only caller/grant-authorized operations with --authorized)
+  operations describe <operationId>     Print input/output JSON Schema, permissions, and idempotency requirements
+
+Examples:
+  medical operations list --authorized --workspace <wsId> --json
+  medical operations describe observation.bundle --json
+  medical operations describe annotation.applyStroke --json
+`,
+  comment: `Usage: medical comment <subcommand> [options]
+
+Subcommands:
+  comment create                        Create a spatial note (zero dispatch/model/mask side effects)
+  comment send                          Dispatch a comment with --intent ask|edit (bounded --segments & --roi)
+  comment inspect --comment <id>        Inspect comment, grants, replies, and live baseline staleness
+  comment list                          List comments (filter by --volume, --target, --segment, --intent, --status)
+  comment relocate --comment <id>       Re-locate pinned anchor and verify voxelSetSha256 parity
+  comment reply --comment <id>          Append an auditable reply (--candidate/--review allowed only under edit; --no-change-needed for no-op)
+  comment resolve --comment <id>        Mark comment resolved/open (separate from medical review approval)
+  comment claim-delivery                Atomically claim a pending delivery (--delivery <id> --session <id> --idempotency-key <k>)
+  comment reassign-delivery             Reassign pending delivery to a new session (--delivery <id> --target-session <id>)
+  comment inspect-delivery              Inspect delivery status, claim receipt, and linked replies
+  comment list-deliveries               List deliveries (filter by --comment, --status, --session, --intent)
+  comment cancel-delivery               Cancel pending/claimed delivery and revoke its grant
+`,
+  observation: `Usage: medical observation bundle [options]
+
+Key Options:
+  --mode <observation|verification>     Observation bundle (default) or 4-pillar verification bundle
+  --volume <volId>@<rev>                Required pinned volume reference
+  --segmentation <segId>@<rev>          Optional pinned segmentation (candidate in verification mode)
+  --baseline <segId>@<rev>              Baseline segmentation (required in verification mode)
+  --draft <draftId>                     Draft identifier (for verification mode)
+  --comment <commentId>                 Optional spatial comment anchor
+  --anchor-lps <x,y,z>                  Optional LPS focus point in mm
+  --items-json <json> | --items-file    Read-only item array (image.overview|montage|crop|slice|sample, segmentation.overlay|inspect, spatial.volume, history.diff)
+  --fill-in-for <bundleId>              Fill missing items/pillars on the exact same pinned snapshot
+  --verification-pillars <p1,p2>        Specific verification pillars to fill (changeScope,spatialMapping,integrity,boundaryCheck)
+  --max-frames / --max-pixels / --max-bytes / --max-elapsed-ms   Per-bundle budget limits
+  --run <runId>                         Attach observation accounting to an active Research Run
+`,
+  image: `Usage: medical image <overview|montage|slice|crop|sample|bundle> [options]
+
+Subcommands:
+  image overview --volume <id@rev>      Low-resolution multi-scale overview + segment bounding boxes
+  image montage --volume <id@rev>       Multi-slice grid (--slices 6,7,8,9,10 or --start-slice/--count/--stride)
+  image slice --volume <id@rev>         Single orthogonal slice (--plane axial|coronal|sagittal --index <n>)
+  image crop --volume <id@rev>          Native-resolution ROI crop (--anchor-lps x,y,z --size-px w,h [--orthogonal])
+  image sample --volume <id@rev>        Raw calibrated HU intensity (--point-lps x,y,z | --voxel x,y,z | --roi x0,x1,y0,y1,z0,z1)
+  image bundle --volume <id@rev>        Alias for 'medical observation bundle'
+`,
+  draft: `Usage: medical draft <subcommand> [options]
+
+Subcommands:
+  draft create --from <seg@rev>         Open draft (--comment-grant <id> --idempotency-key <k>)
+  draft inspect --draft <id>            Inspect draft head, edits, added/removed voxels, and receipts
+  draft list                            List drafts in project (--artifact <id> --status open|submitted|closed)
+  draft stroke                          Bounded paint/erase stroke (--draft --expected-head --segment --op paint|erase --plane --slice --points --radius-mm [--roi] [--comment-grant])
+  draft contour                         Bounded vector contour (--draft --expected-head --segment --action fill|erase|... --plane --slice --polygon --normal [--roi] [--comment-grant])
+  draft apply-patch                     Local XOR patch (--draft --expected-head --segment --bbox --before-sha256 --encoding --payload-b64 [--roi] [--comment-grant])
+  draft undo / draft redo               Auditable undo/redo (--draft <id> --expected-head <seg@rev>)
+  draft checkpoint                      Compact XOR chain into verified D05 checkpoint
+  draft semantics                       Update segment metadata while preserving voxel grid
+  draft submit-review                   Freeze candidate into pending ReviewRequest (--draft --candidate [--verification-id <id>] [--require-verification] [--comment-grant])
+`,
+  review: `Usage: medical review <validate|inspect|list|approve|reject|adopt-to-draft|approved-head|set-policy> [options]
+
+Notes:
+  - Agents may call 'review validate' (under edit grant) and 'draft submit-review'.
+  - 'review approve', 'review reject', and 'review set-policy' are strictly human-only (Core rejects agents with 403 HUMAN_REVIEWER_REQUIRED).
+`,
+  run: `Usage: medical run <create|record-step|complete|cancel|inspect|list|events|archive|replay|recompute|operationId> [options]
+
+Subcommands:
+  run create --title <t> --input-rev <role=id@rev>   Create pinned Research Run (--comment --delivery --comment-grant --max-steps --max-observations)
+  run record-step --run <id> --op <opId>             Record monotonic step event (--step-status --error-code --error-message --review)
+  run complete --run <id> --reason <text>            Complete run (--status completed|completed_no_changes|partial_failure|failed)
+  run cancel --run <id> --reason <text>              Atomically cancel run & linked jobs
+  run inspect --run <id>                             Inspect snapshot, events, reviews, and jobs
+  run list                                           List Research Runs in project
+  run events --run <id> [--rest-list] [--after-seq]  List or stream SSE run events with resume
+  run archive --run <id>                             Archive immutable run manifest & retention pins
+  run replay --run <id>                              Read-only replay (zero medical writes, zero code execution)
+  run recompute --run <id>                           Create a new run comparing recomputed outputs
+`,
+  history: `Usage: medical history <diff|restore> [options]
+
+Subcommands:
+  history diff --from <seg@rev> --to <seg@rev>       Per-segment voxel and volume diff between pinned revisions
+  history restore                                    Restore older revision into open draft (forbidden under comment grants)
+`,
+  spatial: `Usage: medical spatial <volume|reconstruct|inspect-mesh|compare-grids|transform-point|resample|split-by-plane|distance|inspect-distance> [options]
+
+Key Subcommands:
+  spatial volume --segmentation <seg@rev> [--segment <id>] [--wait]
+  spatial distance --definition point-to-point|surface-min ...
+  spatial compare-grids --source <a@rev> --target <b@rev>
+`,
+  segmentation: `Usage: medical segmentation <import|inspect|read-mask|overlay|union|intersect|subtract|components> [options]
+
+Key Subcommands:
+  segmentation inspect --segmentation <seg@rev>
+  segmentation overlay --volume <vol@rev> --segmentation <seg@rev> --plane axial --index <z>
+  segmentation components --segmentation <seg@rev> --segment <id> [--connectivity 6-face|18-edge|26-corner]
+`,
+}
+
+export function formatCommandHelpText(command?: string): string {
+  const key = command?.trim().toLowerCase()
+  if (key && key in COMMAND_HELP_SECTIONS) {
+    return `${COMMAND_HELP_SECTIONS[key]}\nCommon options: --url, --token, --workspace, --project, --json, -h/--help\n`
+  }
+  return USAGE_TEXT
+}
 
 export function exitCodeForErrorCode(code: string): number {
   switch (code as ErrorCode) {
@@ -643,6 +766,16 @@ function parseJsonInputArg(raw: string | undefined): unknown {
   }
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase()
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    normalized === "[::1]"
+  )
+}
+
 function requireUrl(
   flagUrl: string | undefined,
   env: NodeJS.ProcessEnv,
@@ -655,6 +788,44 @@ function requireUrl(
       httpStatus: 400,
       retryable: false,
       suggestions: ["Pass --url http://127.0.0.1:<port> or set MS_SERVICE_URL."],
+    })
+  }
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(url)
+  } catch {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: "Service URL must be a valid http:// or https:// URL.",
+      httpStatus: 400,
+      retryable: false,
+      suggestions: ["Pass --url http://127.0.0.1:<port> or set MS_SERVICE_URL."],
+    })
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Unsupported service URL protocol "${parsedUrl.protocol}"; expected http: or https:.`,
+      httpStatus: 400,
+      retryable: false,
+    })
+  }
+  if (
+    !isLoopbackHostname(parsedUrl.hostname) &&
+    env.MS_ALLOW_REMOTE_URL?.trim() !== "1"
+  ) {
+    throw new MedicalSpatialApiError({
+      code: "PERMISSION_DENIED",
+      message: `Outbound request to non-loopback host "${parsedUrl.hostname}" is blocked by default local-only policy.`,
+      httpStatus: 403,
+      retryable: false,
+      details: {
+        reason: "DISALLOWED_REMOTE_HOST",
+        hostname: parsedUrl.hostname,
+      },
+      suggestions: [
+        "Connect only to the local Core service on 127.0.0.1 or localhost (set MS_ALLOW_REMOTE_URL=1 only for explicitly authorized remote hosts).",
+      ],
     })
   }
   return url
@@ -933,8 +1104,13 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--u1",
   "--v0",
   "--v1",
+  "--anchor-lps",
   "--center-lps",
   "--point-lps",
+  "--plane-origin-lps",
+  "--point-a",
+  "--point-b",
+  "--local-point",
   "--points",
   "--polygon",
   "--origin",
@@ -983,6 +1159,7 @@ export async function runMedicalCli(
       options: {
         help: { type: "boolean", short: "h" },
         json: { type: "boolean" },
+        authorized: { type: "boolean" },
         url: { type: "string" },
         token: { type: "string" },
         workspace: { type: "string" },
@@ -1269,12 +1446,23 @@ export async function runMedicalCli(
     const cmd = positionals[0]
 
     if (!cmd || cmd === "help" || values.help) {
+      const targetCommand =
+        cmd === "help" ? positionals[1] : cmd
+      const helpText = formatCommandHelpText(targetCommand)
       if (jsonMode) {
         io.stdout(
-          `${JSON.stringify({ ok: true, usage: USAGE_TEXT.trim() }, null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              ok: true,
+              ...(targetCommand ? { command: targetCommand } : {}),
+              usage: helpText.trim(),
+            },
+            null,
+            2,
+          )}\n`,
         )
       } else {
-        io.stdout(USAGE_TEXT)
+        io.stdout(helpText)
       }
       return 0
     }
@@ -4948,10 +5136,24 @@ export async function runMedicalCli(
     if (cmd === "operations") {
       const sub = positionals[1]
       if (sub === "list") {
-        const operations = await client.listOperations()
+        const authorizedOnly = Boolean(values.authorized)
+        const operations = await client.listOperations(
+          authorizedOnly ? { authorizedOnly: true, workspaceId } : undefined,
+        )
         if (jsonMode) {
           io.stdout(
-            `${JSON.stringify({ ok: true, operationId: "operations.list", data: { operations } }, null, 2)}\n`,
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "operations.list",
+                data: {
+                  ...(authorizedOnly ? { authorizedOnly: true } : {}),
+                  operations,
+                },
+              },
+              null,
+              2,
+            )}\n`,
           )
         } else {
           for (const op of operations) {
@@ -6424,6 +6626,9 @@ export async function runMedicalCli(
                     result.segmentationLogicalDigestSha256,
                   sources: result.sources,
                   recomputedSlices: result.recomputedSlices,
+                  ...(result.verificationEvidence
+                    ? { verificationEvidence: result.verificationEvidence }
+                    : {}),
                 },
                 receipt: result.receipt,
               },
@@ -6845,6 +7050,9 @@ export async function runMedicalCli(
             ...(values["expected-frame-id"]?.trim()
               ? { expectedFrameId: values["expected-frame-id"].trim() }
               : {}),
+            ...(values["comment-grant"]?.trim()
+              ? { commentGrantId: values["comment-grant"].trim() }
+              : {}),
             idempotencyKey,
           })
         } else {
@@ -6911,6 +7119,9 @@ export async function runMedicalCli(
             ...(partitionPolicy ? { partitionPolicy } : {}),
             ...(values["expected-frame-id"]?.trim()
               ? { expectedFrameId: values["expected-frame-id"].trim() }
+              : {}),
+            ...(values["comment-grant"]?.trim()
+              ? { commentGrantId: values["comment-grant"].trim() }
               : {}),
             idempotencyKey,
           })

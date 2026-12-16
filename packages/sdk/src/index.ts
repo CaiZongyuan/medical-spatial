@@ -8725,9 +8725,21 @@ export class MedicalSpatialClient {
   }
 
   async listOperations(options?: {
+    authorizedOnly?: boolean
+    workspaceId?: string
     signal?: AbortSignal
   }): Promise<OperationDescriptor[]> {
-    const { json } = await this.requestJson("/v1/operations", {
+    const params = new URLSearchParams()
+    if (options?.authorizedOnly) {
+      params.set("authorized", "true")
+      const wsId = options.workspaceId ?? this.defaultWorkspaceId
+      if (wsId) {
+        params.set("workspaceId", wsId)
+      }
+    }
+    const qs = params.toString()
+    const path = qs ? `/v1/operations?${qs}` : "/v1/operations"
+    const { json } = await this.requestJson(path, {
       method: "GET",
       signal: options?.signal,
       operationId: "operations.list",
