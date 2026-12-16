@@ -28,6 +28,13 @@ import {
   UploadFileResponseSchema,
   UploadSessionCreateRequestSchema,
   UploadSessionResponseSchema,
+  ViewSessionDisconnectRequestSchema,
+  ViewSessionHeartbeatRequestSchema,
+  ViewSessionRegisterRequestSchema,
+  ViewSessionResponseSchema,
+  ViewSessionRevokeRequestSchema,
+  ViewSessionShareRequestSchema,
+  ViewShareGrantResponseSchema,
   type WorkspaceEvent,
   exportContractJsonSchemas,
   resolveAuthorizedProjectIds,
@@ -37,6 +44,7 @@ import {
   type CheckpointPolicyOptions,
   type CoreResourceBudget,
   CoreStoreError,
+  LiveViewSessionRegistry,
   type ObservationBundleFaultHooks,
   OperationRegistry,
   type ProjectExportFaultHooks,
@@ -102,6 +110,7 @@ export interface ServerAppOptions {
   authManager?: AuthManager
   workspaceRegistry?: WorkspaceRegistry
   operationRegistry?: OperationRegistry
+  viewSessionRegistry?: LiveViewSessionRegistry
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
@@ -126,6 +135,7 @@ export interface ServerRuntime {
   authManager: AuthManager
   workspaceRegistry: WorkspaceRegistry
   operationRegistry: OperationRegistry
+  viewSessionRegistry: LiveViewSessionRegistry
   close(): Promise<void>
 }
 
@@ -158,6 +168,8 @@ function httpStatusForCoreError(
     case "UNAUTHORIZED":
       return 401
     case "PERMISSION_DENIED":
+    case "VIEW_SHARE_EXPIRED_OR_CONSUMED":
+    case "MODEL_PIXEL_ACCESS_DENIED":
       return 403
     case "RESOURCE_NOT_FOUND":
       return 404
@@ -537,6 +549,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       mode: options.serviceMode,
       protocolVersion,
     })
+  const viewSessionRegistry =
+    options.viewSessionRegistry ??
+    new LiveViewSessionRegistry(options.nowMs ? { nowMs: options.nowMs } : undefined)
 
   const operationRegistry =
     options.operationRegistry ??
@@ -566,6 +581,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
+        viewSessionRegistry,
       },
     )
 
@@ -4157,6 +4173,305 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     }
   })
 
+  // --- MS-43 Live View-Session & Ephemeral View-Share Authorization Routes ---
+  // Strictly ephemeral session-scoped state (never bumps SQLite schema; never grants edit/write permissions).
+
+  const assertViewSessionPrincipalAllowed = (
+    principal: AuthPrincipal,
+    mode: "mutate" | "inspect",
+  ) => {
+    // B2: commentGrant-scoped callers (ask & edit) are strictly forbidden from mutating or inspecting live view-sessions
+    if (
+      typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+    ) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Comment-grant-scoped principal "${principal.actorId}" is forbidden from accessing live view-session controls.`,
+        {
+          details: {
+            reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+            commentGrantId: principal.commentGrantId.trim(),
+          },
+        },
+      )
+    }
+    // B1: Agents (and service principals) cannot register human UI sessions or mint/mutate view-share grants
+    if (
+      mode === "mutate" &&
+      principal.actorType !== undefined &&
+      principal.actorType !== "human"
+    ) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" (actorType="${principal.actorType}") cannot manage human UI view sessions or mint view-share grants.`,
+        {
+          details: {
+            reason: "HUMAN_SESSION_REQUIRED",
+            actorType: principal.actorType,
+          },
+        },
+      )
+    }
+  }
+
+  app.post("/v1/view-sessions/:sessionId/register", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
+      const sessionId = c.req.param("sessionId")
+      const parsed = await parseJsonBody(
+        c,
+        ViewSessionRegisterRequestSchema,
+        "viewSession.register",
+      )
+      if (!parsed.ok) return parsed.response
+
+      assertProjectPermission(
+        principal,
+        parsed.data.workspaceId,
+        parsed.data.projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+      // Verify workspace is mounted
+      workspaceRegistry.getMountedWorkspace(parsed.data.workspaceId)
+
+      const record = viewSessionRegistry.registerSession({
+        sessionId,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        studyId: parsed.data.studyId,
+        actorId: principal.actorId,
+        viewportIds: parsed.data.viewportIds,
+        activeViewportId: parsed.data.activeViewportId,
+        initialSnapshot: parsed.data.initialSnapshot,
+      })
+
+      return c.json(
+        ViewSessionResponseSchema.parse({
+          ok: true,
+          operationId: "viewSession.register",
+          data: record,
+        }),
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "viewSession.register")
+    }
+  })
+
+  app.post("/v1/view-sessions/:sessionId/heartbeat", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
+      const sessionId = c.req.param("sessionId")
+      const parsed = await parseJsonBody(
+        c,
+        ViewSessionHeartbeatRequestSchema,
+        "viewSession.heartbeat",
+      )
+      if (!parsed.ok) return parsed.response
+
+      assertProjectPermission(
+        principal,
+        parsed.data.workspaceId,
+        parsed.data.projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const record = viewSessionRegistry.heartbeatSession({
+        sessionId,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        actorId: principal.actorId,
+        studyId: parsed.data.studyId,
+        activeViewportId: parsed.data.activeViewportId,
+        snapshot: parsed.data.snapshot,
+      })
+
+      return c.json(
+        ViewSessionResponseSchema.parse({
+          ok: true,
+          operationId: "viewSession.heartbeat",
+          data: record,
+        }),
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "viewSession.heartbeat")
+    }
+  })
+
+  app.post("/v1/view-sessions/:sessionId/disconnect", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
+      const sessionId = c.req.param("sessionId")
+      const parsed = await parseJsonBody(
+        c,
+        ViewSessionDisconnectRequestSchema,
+        "viewSession.disconnect",
+      )
+      if (!parsed.ok) return parsed.response
+
+      assertProjectPermission(
+        principal,
+        parsed.data.workspaceId,
+        parsed.data.projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const record = viewSessionRegistry.disconnectSession({
+        sessionId,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        actorId: principal.actorId,
+        reason: parsed.data.reason,
+      })
+
+      return c.json(
+        ViewSessionResponseSchema.parse({
+          ok: true,
+          operationId: "viewSession.disconnect",
+          data: record,
+        }),
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "viewSession.disconnect")
+    }
+  })
+
+  app.post("/v1/view-sessions/:sessionId/share", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
+      const sessionId = c.req.param("sessionId")
+      const parsed = await parseJsonBody(
+        c,
+        ViewSessionShareRequestSchema,
+        "viewSession.share",
+      )
+      if (!parsed.ok) return parsed.response
+
+      // View sharing is strictly separate from edit/write permissions: only ARTIFACT_READ is required!
+      assertProjectPermission(
+        principal,
+        parsed.data.workspaceId,
+        parsed.data.projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const result = viewSessionRegistry.grantViewShare({
+        sessionId,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        studyId: parsed.data.studyId,
+        grantedByActorId: principal.actorId,
+        viewportId: parsed.data.viewportId,
+        authorizedViewportIds: parsed.data.authorizedViewportIds,
+        mode: parsed.data.mode,
+        ttlMs: parsed.data.ttlMs,
+        modelPixelAccessAuthorized: parsed.data.modelPixelAccessAuthorized,
+        allowedModelDestinations: parsed.data.allowedModelDestinations,
+        snapshot: parsed.data.snapshot,
+      })
+
+      return c.json(
+        ViewShareGrantResponseSchema.parse({
+          ok: true,
+          operationId: "viewSession.share",
+          data: result,
+        }),
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "viewSession.share")
+    }
+  })
+
+  app.post("/v1/view-sessions/:sessionId/revoke", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
+      const sessionId = c.req.param("sessionId")
+      const parsed = await parseJsonBody(
+        c,
+        ViewSessionRevokeRequestSchema,
+        "viewSession.revoke",
+      )
+      if (!parsed.ok) return parsed.response
+
+      assertProjectPermission(
+        principal,
+        parsed.data.workspaceId,
+        parsed.data.projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const record = viewSessionRegistry.revokeViewShare({
+        sessionId,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        actorId: principal.actorId,
+        grantId: parsed.data.grantId,
+        viewportId: parsed.data.viewportId,
+      })
+
+      return c.json(
+        ViewSessionResponseSchema.parse({
+          ok: true,
+          operationId: "viewSession.revoke",
+          data: record,
+        }),
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "viewSession.revoke")
+    }
+  })
+
+  app.get("/v1/view-sessions/:sessionId", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "inspect")
+      const sessionId = c.req.param("sessionId")
+      const workspaceId = c.req.query("workspaceId")?.trim()
+      const projectId = c.req.query("projectId")?.trim()
+      if (!workspaceId || !projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Query parameters "workspaceId" and "projectId" are required.',
+        )
+      }
+      assertProjectPermission(
+        principal,
+        workspaceId,
+        projectId,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+      )
+
+      const record = viewSessionRegistry.inspectSession({
+        sessionId,
+        workspaceId,
+        projectId,
+      })
+
+      return c.json(
+        ViewSessionResponseSchema.parse({
+          ok: true,
+          operationId: "viewSession.inspect",
+          data: record,
+        }),
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err, "viewSession.inspect")
+    }
+  })
+
   // --- Existing M0 Geometry & Pairing Probe Routes ---
 
   app.post("/v1/probes/geometry", async (c) => {
@@ -4267,6 +4582,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     authManager,
     workspaceRegistry,
     operationRegistry,
+    viewSessionRegistry,
     async close() {
       for (const cleanup of [...activeSseCleanups]) {
         cleanup()
