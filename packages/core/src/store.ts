@@ -171,6 +171,13 @@ export interface PutArtifactInput {
   sources?: ArtifactRef[]
   spatial?: SpatialReference
   payload: Record<string, unknown>
+  inputHashOverride?: string
+  buildResult?: (published: {
+    readonly artifactRef: ArtifactRef
+    readonly asset: AssetRef
+    readonly contentSha256: string
+    readonly committedAt: string
+  }) => Record<string, unknown>
 }
 
 export interface PutRevisionResult {
@@ -1467,13 +1474,15 @@ export class WorkspaceStore {
       spatial: spatial ?? null,
       payload: input.payload,
     })
-    const inputHash = sha256CanonicalJson({
-      operationName,
-      operationVersion,
-      parametersHash,
-      bytesSha256: callerBytesSha256,
-      byteLength: input.bytes.byteLength,
-    })
+    const inputHash =
+      input.inputHashOverride ??
+      sha256CanonicalJson({
+        operationName,
+        operationVersion,
+        parametersHash,
+        bytesSha256: callerBytesSha256,
+        byteLength: input.bytes.byteLength,
+      })
 
     // Reject obvious expected-length/checksum mismatch before staging/idempotency replay
     // so corrupted uploads always fail explicitly and never mutate heads.
@@ -2063,12 +2072,19 @@ export class WorkspaceStore {
         id: committedArtifactId,
         revision: committedRevisionNumber,
       }
-      const resultSummary: Record<string, unknown> = {
-        artifactRef,
-        assetId: canonicalAssetId,
-        assetSha256: verifiedSha256,
-        contentSha256,
-      }
+      const resultSummary: Record<string, unknown> = input.buildResult
+        ? input.buildResult({
+            artifactRef,
+            asset: assetRef,
+            contentSha256,
+            committedAt,
+          })
+        : {
+            artifactRef,
+            assetId: canonicalAssetId,
+            assetSha256: verifiedSha256,
+            contentSha256,
+          }
 
       this.insertOperationRowInTx({
         operationId,
