@@ -41,7 +41,12 @@ import type {
   SceneCamera3D,
   Vec2,
 } from "@medical-spatial/contracts"
+import {
+  ViewCollaborationController,
+  type ViewCollaborationState,
+} from "@medical-spatial/imaging"
 import type { MedicalSpatialClient } from "@medical-spatial/sdk"
+import { worldLPSToVoxel } from "@medical-spatial/spatial"
 import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
 import {
   type ContourCommitPayload,
@@ -50,6 +55,7 @@ import {
   type ViewportSegmentLayer,
 } from "@/components/MedicalMprViewport"
 import { Surface3DPanel } from "@/components/Surface3DPanel"
+import { ViewCollaborationPanel } from "@/components/ViewCollaborationPanel"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -72,6 +78,7 @@ import {
   type StudioToolId,
   type StudioViewMode,
   clampVoxel,
+  computePlaneObservationMapping,
   describePlaneGeometry,
   getSegmentColorRgb,
   getSliceIndexForPlane,
@@ -233,6 +240,22 @@ export function StudyWorkspaceView({
   const [sceneNameInput, setSceneNameInput] = React.useState<string>("")
   const [landmarkLabelInput, setLandmarkLabelInput] = React.useState<string>("")
   const [pinnedSceneSegRef, setPinnedSceneSegRef] = React.useState<ArtifactRef | null>(null)
+  const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
+  const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
+  const renderLayerCapturersRef = React.useRef<
+    Partial<
+      Record<
+        MprPlane,
+        () => {
+          readonly imagePngBase64?: string
+          readonly widthPx: number
+          readonly heightPx: number
+          readonly renderLayerOnly: true
+        } | null
+      >
+    >
+  >({})
+  const applyingFromCollabRef = React.useRef(false)
   const activeDraft =
     study.drafts.find((d) => d.draftId === activeDraftId) ??
     study.drafts.find((d) => d.status === "open") ??
@@ -510,6 +533,343 @@ export function StudyWorkspaceView({
     }
   }, [volumeStore, showOverlay, displayedSegRef, segmentLayers])
 
+  // MS-43 (UX-01.a) View Collaboration Controller: Independent Observation, One-Shot Share, Focus Once, Follow & Manual Takeover
+  const viewSessionId = React.useMemo(
+    () => `studio-vs-${study.projectId}-${study.volumeRef.id}-r${study.volumeRef.revision}`,
+    [study.projectId, study.volumeRef.id, study.volumeRef.revision],
+  )
+
+  const collabController = React.useMemo(() => {
+    const initMapping = computePlaneObservationMapping(
+      study.regularGrid,
+      "axial",
+      initialClampedZ,
+      1,
+      activeDraft?.head ?? activeSeg?.ref ?? null,
+    )
+    const initWorldLPS = planePixelToWorldLPS(
+      study.regularGrid,
+      "axial",
+      initialClampedZ,
+      Math.floor(nx / 2),
+      Math.floor(ny / 2),
+    )
+    return new ViewCollaborationController({
+      workspaceId,
+      projectId: study.projectId,
+      studyId: study.volumeRef.id,
+      sessionId: viewSessionId,
+      availableViewportIds: ["main-axial", "coronal", "sagittal"],
+      initialUserView: {
+        viewportId: "main-axial",
+        plane: "axial",
+        sliceIndex: initialClampedZ,
+        worldCrosshairLPS: initWorldLPS,
+        windowWidth: STUDIO_WINDOW_PRESETS[0].width,
+        windowLevel: STUDIO_WINDOW_PRESETS[0].level,
+        zoom: 1,
+        panPx: [0, 0],
+        viewportRevision: 1,
+        volume: study.volumeRef,
+        segmentation: activeDraft?.head ?? activeSeg?.ref ?? null,
+        visibleSegmentIds: activeSeg?.segments.map((s) => s.segmentId) ?? [],
+        frameId: initMapping.frameId,
+        originLPS: initMapping.originLPS,
+        stepULPS: initMapping.stepULPS,
+        stepVLPS: initMapping.stepVLPS,
+        widthPx: initMapping.widthPx ?? nx,
+        heightPx: initMapping.heightPx ?? ny,
+      },
+      captureRenderLayer: (viewportId) => {
+        const plane: MprPlane =
+          viewportId === "coronal"
+            ? "coronal"
+            : viewportId === "sagittal"
+              ? "sagittal"
+              : "axial"
+        return renderLayerCapturersRef.current[plane]?.() ?? { renderLayerOnly: true }
+      },
+      onApplyViewport: (_viewportId, nextView, reason) => {
+        applyingFromCollabRef.current = true
+        try {
+          setActivePlane(nextView.plane)
+          const projected = worldLPSToVoxel(
+            study.regularGrid,
+            nextView.worldCrosshairLPS,
+          )
+          const baseVoxel = clampVoxel(study.regularGrid, [
+            Math.round(projected[0]),
+            Math.round(projected[1]),
+            Math.round(projected[2]),
+          ])
+          const nextVoxel = withSliceIndexForPlane(
+            study.regularGrid,
+            baseVoxel,
+            nextView.plane,
+            nextView.sliceIndex,
+          )
+          setCrosshairVoxel(nextVoxel)
+          setWindowWidth(nextView.windowWidth)
+          setWindowLevel(nextView.windowLevel)
+          setZoom(nextView.zoom)
+          setPan([nextView.panPx[0], nextView.panPx[1]])
+          setViewportRevision(nextView.viewportRevision)
+          if (reason === "historical_focus" && nextView.segmentation) {
+            setPinnedSceneSegRef({ ...nextView.segmentation })
+          } else if (reason === "return_previous") {
+            setPinnedSceneSegRef(null)
+          }
+          onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+        } finally {
+          queueMicrotask(() => {
+            applyingFromCollabRef.current = false
+          })
+        }
+      },
+    })
+    // Recreate cleanly on study / project / workspace change (automatically isolates old study/project follow bindings!)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceId, study.projectId, study.volumeRef.id, study.volumeRef.revision, viewSessionId])
+
+  const collabState: ViewCollaborationState = React.useSyncExternalStore(
+    React.useCallback((onChange) => collabController.subscribe(onChange), [collabController]),
+    React.useCallback(() => collabController.getState(), [collabController]),
+  )
+
+  // Register live view session with Core on mount and disconnect cleanly on unmount / study switch
+  React.useEffect(() => {
+    const projectClient = client.projects.open(study.projectId, { workspaceId })
+    void projectClient.viewSessions
+      .register(viewSessionId, {
+        studyId: study.volumeRef.id,
+        viewportIds: ["main-axial", "coronal", "sagittal"],
+        activeViewportId: "main-axial",
+      })
+      .catch(() => {
+        // Non-fatal in offline/mock harnesses that do not mount /v1/view-sessions/*
+      })
+    return () => {
+      void projectClient.viewSessions
+        .disconnect(viewSessionId, { reason: "study_switched" })
+        .catch(() => {})
+    }
+  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId])
+
+  // Expose live controller bridge for MS-44 Agent Presence & Playwright E2E verification
+  React.useEffect(() => {
+    const win = window as unknown as {
+      __MS_STUDIO_VIEW_COLLAB__?: ViewCollaborationController
+    }
+    win.__MS_STUDIO_VIEW_COLLAB__ = collabController
+    return () => {
+      if (win.__MS_STUDIO_VIEW_COLLAB__ === collabController) {
+        delete win.__MS_STUDIO_VIEW_COLLAB__
+      }
+    }
+  }, [collabController])
+
+  // Keep controller's camera & revision metadata aligned with Studio state
+  React.useEffect(() => {
+    if (applyingFromCollabRef.current) return
+    const curSlice = getSliceIndexForPlane(crosshairVoxel, activePlane)
+    const mapping = computePlaneObservationMapping(
+      study.regularGrid,
+      activePlane,
+      curSlice,
+      viewportRevision,
+      displayedSegRef,
+    )
+    const worldLPS = planePixelToWorldLPS(
+      study.regularGrid,
+      "axial",
+      crosshairVoxel[2],
+      crosshairVoxel[0],
+      crosshairVoxel[1],
+    )
+    const vpId =
+      activePlane === "coronal"
+        ? "coronal"
+        : activePlane === "sagittal"
+          ? "sagittal"
+          : "main-axial"
+    collabController.syncUserView(
+      {
+        viewportId: vpId,
+        plane: activePlane,
+        sliceIndex: curSlice,
+        worldCrosshairLPS: worldLPS,
+        windowWidth,
+        windowLevel,
+        zoom,
+        panPx: [pan[0], pan[1]],
+        volume: study.volumeRef,
+        segmentation: displayedSegRef,
+        visibleSegmentIds: segmentLayers.filter((l) => l.visible).map((l) => l.segmentId),
+        frameId: mapping.frameId,
+        originLPS: mapping.originLPS,
+        stepULPS: mapping.stepULPS,
+        stepVLPS: mapping.stepVLPS,
+        widthPx: mapping.widthPx ?? nx,
+        heightPx: mapping.heightPx ?? ny,
+      },
+      { incrementRevision: false },
+    )
+  }, [
+    collabController,
+    crosshairVoxel,
+    activePlane,
+    viewportRevision,
+    displayedSegRef,
+    study.regularGrid,
+    study.volumeRef,
+    windowWidth,
+    windowLevel,
+    zoom,
+    pan,
+    segmentLayers,
+  ])
+
+  const handleRegisterRenderLayerCapture = React.useCallback(
+    (
+      plane: MprPlane,
+      capture:
+        | (() => {
+            readonly imagePngBase64?: string
+            readonly widthPx: number
+            readonly heightPx: number
+            readonly renderLayerOnly: true
+          } | null)
+        | null,
+    ) => {
+      if (capture) {
+        renderLayerCapturersRef.current[plane] = capture
+      } else {
+        delete renderLayerCapturersRef.current[plane]
+      }
+    },
+    [],
+  )
+
+  const handleShareViewOnce = React.useCallback(() => {
+    const res = collabController.shareCurrentViewOnce({
+      viewportId: "main-axial",
+      modelPixelAccessAuthorized: allowModelPixelAccess,
+    })
+    if (!res.ok) {
+      setShareFeedback(`分享失败 (${res.code}): ${res.message}`)
+      return
+    }
+    setShareFeedback(
+      `已单次分享 ${res.snapshot.viewportId} · z=${res.snapshot.sliceIndex} · rev=${res.snapshot.viewportRevision} · 模型取图=${allowModelPixelAccess ? "允许" : "拒绝"}`,
+    )
+    const projectClient = client.projects.open(study.projectId, { workspaceId })
+    void projectClient.viewSessions
+      .share(viewSessionId, {
+        studyId: study.volumeRef.id,
+        viewportId: res.snapshot.viewportId,
+        mode: "share_once",
+        modelPixelAccessAuthorized: allowModelPixelAccess,
+        snapshot: res.snapshot,
+      })
+      .catch(() => {
+        // Local share state remains authoritative when mock fetch does not mount view-sessions
+      })
+  }, [
+    collabController,
+    allowModelPixelAccess,
+    client,
+    study.projectId,
+    study.volumeRef.id,
+    workspaceId,
+    viewSessionId,
+  ])
+
+  const handleFocusAgentAnchor = React.useCallback(() => {
+    const obs = collabController.getState().agentIndependentObservation
+    if (!obs.worldAnchorLPS) return
+    collabController.focusObservationAnchor({
+      anchorId: obs.observationId ?? `agent-obs-${obs.sequence}`,
+      observationId: obs.observationId ?? undefined,
+      label: obs.label,
+      plane: obs.plane,
+      sliceIndex: obs.sliceIndex,
+      worldLPS: obs.worldAnchorLPS,
+      pinnedVolume: obs.pinnedVolume ?? study.volumeRef,
+      pinnedSegmentation: obs.pinnedSegmentation,
+      targetViewportId: "main-axial",
+    })
+  }, [collabController, study.volumeRef])
+
+  // B4: Centralized transition watcher — whenever Follow mode exits for ANY reason
+  // (manual takeover via scroll/drag/draw/pan/WL/zoom, returnToPreviousView, stopFollow,
+  // run_stopped, authorization_revoked, authorization_expired, disconnect), immediately
+  // revoke Core's active follow_bound grant!
+  React.useEffect(() => {
+    let prevMode = collabController.getState().mode
+    const projectClient = client.projects.open(study.projectId, { workspaceId })
+    return collabController.subscribe((next) => {
+      if (prevMode === "following" && next.mode !== "following") {
+        const reason = next.lastUnbindReason ?? "user_stopped"
+        void projectClient.viewSessions
+          .revoke(viewSessionId, { reason })
+          .catch(() => {})
+      }
+      prevMode = next.mode
+    })
+  }, [collabController, client, study.projectId, workspaceId, viewSessionId])
+
+  const handleToggleFollow = React.useCallback(() => {
+    const cur = collabController.getState()
+    const projectClient = client.projects.open(study.projectId, { workspaceId })
+    if (cur.mode === "following") {
+      collabController.stopFollow("user_stopped")
+      return
+    }
+    const started = collabController.startFollow({
+      authorizedViewportIds: ["main-axial"],
+      modelPixelAccessAuthorized: allowModelPixelAccess,
+    })
+    if (started.ok) {
+      const snapshot = collabController.buildCurrentSnapshot("main-axial")
+      void projectClient.viewSessions
+        .share(viewSessionId, {
+          studyId: study.volumeRef.id,
+          viewportId: "main-axial",
+          authorizedViewportIds: ["main-axial"],
+          mode: "follow_bound",
+          modelPixelAccessAuthorized: allowModelPixelAccess,
+          snapshot,
+        })
+        .catch(() => {})
+    }
+  }, [
+    collabController,
+    client,
+    study.projectId,
+    study.volumeRef.id,
+    workspaceId,
+    viewSessionId,
+    allowModelPixelAccess,
+  ])
+
+  const handleReturnToPreviousView = React.useCallback(() => {
+    collabController.returnToPreviousView()
+  }, [collabController])
+
+  const handleRevokeViewAuthorization = React.useCallback(() => {
+    const wasFollowing = collabController.getState().mode === "following"
+    collabController.revokeAuthorization()
+    setShareFeedback("已撤回当前视图共享授权。")
+    // Follow-mode revocation is dispatched automatically by the transition watcher above;
+    // when revoking a share_once grant in independent mode, revoke on Core directly here.
+    if (!wasFollowing) {
+      const projectClient = client.projects.open(study.projectId, { workspaceId })
+      void projectClient.viewSessions
+        .revoke(viewSessionId, { reason: "authorization_revoked" })
+        .catch(() => {})
+    }
+  }, [collabController, client, study.projectId, workspaceId, viewSessionId])
+
   const updateCrosshair = React.useCallback(
     (nextVoxelRaw: [number, number, number]) => {
       const clamped = clampVoxel(study.regularGrid, nextVoxelRaw)
@@ -520,11 +880,29 @@ export function StudyWorkspaceView({
         return clamped
       })
       setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_drag", {
+        sliceIndex: getSliceIndexForPlane(clamped, activePlane),
+        worldCrosshairLPS: planePixelToWorldLPS(
+          study.regularGrid,
+          "axial",
+          clamped[2],
+          clamped[0],
+          clamped[1],
+        ),
+      })
       if (clamped[2] !== sliceIndex) {
         onSliceChange(study.projectId, study.volumeRef.id, clamped[2])
       }
     },
-    [study.regularGrid, study.projectId, study.volumeRef.id, sliceIndex, onSliceChange],
+    [
+      study.regularGrid,
+      study.projectId,
+      study.volumeRef.id,
+      sliceIndex,
+      onSliceChange,
+      collabController,
+      activePlane,
+    ],
   )
 
   const stepPlaneSlice = React.useCallback(
@@ -532,6 +910,17 @@ export function StudyWorkspaceView({
       setCrosshairVoxel((prev) => {
         const cur = getSliceIndexForPlane(prev, plane)
         const next = withSliceIndexForPlane(study.regularGrid, prev, plane, cur + delta)
+        collabController.handleManualUserInteraction("manual_scroll", {
+          plane,
+          sliceIndex: getSliceIndexForPlane(next, plane),
+          worldCrosshairLPS: planePixelToWorldLPS(
+            study.regularGrid,
+            "axial",
+            next[2],
+            next[0],
+            next[1],
+          ),
+        })
         if (next[2] !== prev[2]) {
           queueMicrotask(() => {
             onSliceChange(study.projectId, study.volumeRef.id, next[2])
@@ -541,7 +930,7 @@ export function StudyWorkspaceView({
       })
       setViewportRevision((r) => r + 1)
     },
-    [study.regularGrid, study.projectId, study.volumeRef.id, onSliceChange],
+    [study.regularGrid, study.projectId, study.volumeRef.id, onSliceChange, collabController],
   )
 
   const selectTool = React.useCallback((nextTool: StudioToolId) => {
@@ -1013,19 +1402,38 @@ export function StudyWorkspaceView({
       onActivatePlane={setActivePlane}
       onCrosshairChange={updateCrosshair}
       onSliceStep={stepPlaneSlice}
-      onZoomChange={setZoom}
-      onPanChange={setPan}
+      onZoomChange={(nextZoom) => {
+        setZoom(nextZoom)
+        setViewportRevision((r) => r + 1)
+        collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
+      }}
+      onPanChange={(nextPan) => {
+        setPan(nextPan)
+        setViewportRevision((r) => r + 1)
+        collabController.handleManualUserInteraction("manual_pan", {
+          panPx: [nextPan[0], nextPan[1]],
+        })
+      }}
       onWindowLevelChange={(w, l) => {
         setWindowWidth(w)
         setWindowLevel(l)
+        setViewportRevision((r) => r + 1)
+        collabController.handleManualUserInteraction("manual_wl", {
+          windowWidth: w,
+          windowLevel: l,
+        })
       }}
-      onActiveStrokeChange={(active) => draftController.setActiveStrokeLocal(active)}
+      onActiveStrokeChange={(active) => {
+        draftController.setActiveStrokeLocal(active)
+        collabController.setActivelyDrawing(active)
+      }}
       onCommitStroke={handleCommitStroke}
       onAddContourPoint={(p, pt) => {
         setActivePlane(p)
         setActiveContourPoints((prev) => [...prev, pt])
       }}
       onCommitContour={handleCommitContour}
+      onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
     />
   )
 
@@ -1818,6 +2226,25 @@ export function StudyWorkspaceView({
         className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
         data-testid="study-inspector"
       >
+        {/* MS-43 (UX-01.a) Independent Observation, One-Shot View Share, Focus Once, Follow & Manual Takeover */}
+        <ViewCollaborationPanel
+          state={collabState}
+          allowModelPixelAccess={allowModelPixelAccess}
+          shareFeedback={shareFeedback}
+          onToggleModelPixelAccess={setAllowModelPixelAccess}
+          onShareOnce={handleShareViewOnce}
+          onFocusAgentAnchor={handleFocusAgentAnchor}
+          onToggleFollow={handleToggleFollow}
+          onReturnToPreviousView={handleReturnToPreviousView}
+          onConfirmHistoricalFocus={() => {
+            collabController.confirmHistoricalFocus()
+          }}
+          onDismissStaleRevisionPrompt={() => {
+            collabController.dismissStaleRevisionPrompt()
+          }}
+          onRevokeAuthorization={handleRevokeViewAuthorization}
+        />
+
         {/* MS-32 Explicit Content Origin Classification (Original / Reference / Initial Scene / Manual Draft / No Model Prediction) */}
         <section
           className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/40 p-2.5"

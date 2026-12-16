@@ -160,6 +160,10 @@ export function exitCodeForErrorCode(code: ErrorCode): number {
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "REVISION_CONFLICT":
+    case "DUPLICATE_IMPORT_SOURCE":
+    case "TARGET_WORKSPACE_NOT_EMPTY":
+    case "SOURCE_WORKSPACE_NOT_QUIESCED":
+    case "SERVICE_LOCK_CONFLICT":
     case "VERIFICATION_EVIDENCE_STALE":
       return 5
     case "UNSUPPORTED_SCHEMA_VERSION":
