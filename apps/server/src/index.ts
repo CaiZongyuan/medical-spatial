@@ -210,6 +210,7 @@ function buildInitialCredentials(params: {
     {
       principal: {
         actorId: "studio-local-operator",
+        actorType: "human",
         principalKind: "browser",
         origin: params.origin,
         allowedWorkspaces: [params.workspaceId, "*"],
@@ -221,6 +222,7 @@ function buildInitialCredentials(params: {
     {
       principal: {
         actorId: "cli-local-operator",
+        actorType: "human",
         principalKind: "cli",
         allowedWorkspaces: [params.workspaceId, "*"],
         allowedProjects: ["*"],
@@ -234,6 +236,7 @@ function buildInitialCredentials(params: {
     creds.push({
       principal: {
         actorId: "studio-local-readonly",
+        actorType: "human",
         principalKind: "browser",
         origin: params.origin,
         allowedWorkspaces: [params.workspaceId, "*"],
