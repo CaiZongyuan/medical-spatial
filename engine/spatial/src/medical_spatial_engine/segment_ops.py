@@ -37,6 +37,7 @@ from .annotation import (
     _is_strict_int,
     _logical_mask_sha256_from_slice_digests,
     _read_segment_slices_selective,
+    count_voxels_outside_roi_polygon,
     decode_xor_patch,
     encode_optimal_xor_patch,
 )
@@ -675,6 +676,7 @@ def _finalize_multi_segment_updates(
     allowed_root: str | pathlib.Path | None,
     allowed_input_root: str | pathlib.Path | None,
     roi_tuple: tuple[int, int, int, int, int, int] | None,
+    roi_polygon: dict[str, Any] | None = None,
     authorized_segment_ids: set[str] | None,
     enforce_mutex_group_ids: list[str] | None,
 ) -> dict[str, Any]:
@@ -708,28 +710,48 @@ def _finalize_multi_segment_updates(
                     )
                 )
 
-        if has_change and roi_tuple is not None:
-            rx0, rx1, ry0, ry1, rz0, rz1 = roi_tuple
+        if has_change and (roi_tuple is not None or roi_polygon is not None):
             cz, cy, cx = np.nonzero(xor_mask)
-            oob = (
-                (cx < rx0)
-                | (cx >= rx1)
-                | (cy < ry0)
-                | (cy >= ry1)
-                | (cz < rz0)
-                | (cz >= rz1)
-            )
-            if np.any(oob):
-                oob_cnt = int(np.count_nonzero(oob))
-                roi_failures.append(
-                    _obj_diag(
-                        seg_id,
-                        "PERMISSION_DENIED",
-                        "STROKE_OUT_OF_ROI",
-                        f"Mutation on segment '{seg_id}' affects {oob_cnt} voxel(s) outside authorized roiIjk.",
-                        {"outOfRoiVoxelCount": oob_cnt},
-                    )
+            if roi_tuple is not None:
+                rx0, rx1, ry0, ry1, rz0, rz1 = roi_tuple
+                oob = (
+                    (cx < rx0)
+                    | (cx >= rx1)
+                    | (cy < ry0)
+                    | (cy >= ry1)
+                    | (cz < rz0)
+                    | (cz >= rz1)
                 )
+                if np.any(oob):
+                    oob_cnt = int(np.count_nonzero(oob))
+                    roi_failures.append(
+                        _obj_diag(
+                            seg_id,
+                            "PERMISSION_DENIED",
+                            "STROKE_OUT_OF_ROI",
+                            f"Mutation on segment '{seg_id}' affects {oob_cnt} voxel(s) outside authorized roiIjk.",
+                            {"outOfRoiVoxelCount": oob_cnt},
+                        )
+                    )
+            if roi_polygon is not None:
+                v2w_mat = np.array(canonical_grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
+                oob_poly_cnt = count_voxels_outside_roi_polygon(
+                    v2w=v2w_mat,
+                    cx=cx,
+                    cy=cy,
+                    cz=cz,
+                    roi_polygon=roi_polygon,
+                )
+                if oob_poly_cnt > 0:
+                    roi_failures.append(
+                        _obj_diag(
+                            seg_id,
+                            "PERMISSION_DENIED",
+                            "STROKE_OUT_OF_ROI",
+                            f"Mutation on segment '{seg_id}' affects {oob_poly_cnt} voxel(s) outside authorized roiPolygon.",
+                            {"outOfRoiVoxelCount": oob_poly_cnt, "roiConstraint": "polygon"},
+                        )
+                    )
 
     if auth_failures:
         raise AnnotationError(
@@ -1240,6 +1262,7 @@ def apply_contour_operation(
     polygon_lps = contour.get("polygonLPS")
     normal_lps = contour.get("normalLPS")
     roi_ijk = contour.get("roiIjk")
+    roi_polygon = contour.get("roiPolygon")
     raw_auth_ids = contour.get("authorizedSegmentIds")
     authorized_ids: set[str] | None = (
         {str(s) for s in raw_auth_ids} if isinstance(raw_auth_ids, list) else None
@@ -1369,6 +1392,7 @@ def apply_contour_operation(
         allowed_root=allowed_root,
         allowed_input_root=allowed_input_root,
         roi_tuple=roi_tuple,
+        roi_polygon=roi_polygon,
         authorized_segment_ids=authorized_ids,
         enforce_mutex_group_ids=mutex_group_ids if action == "fill" else None,
     )
@@ -1536,6 +1560,7 @@ def apply_patch_operation(
 
     is_inverse = bool(patch_request.get("isInverse", False))
     roi_ijk = patch_request.get("roiIjk")
+    roi_polygon = patch_request.get("roiPolygon")
     first_seg_id = str(patches[0].get("segmentId") or "target")
     roi_tuple = _validate_roi_ijk(roi_ijk, nx, ny, nz, segment_id=first_seg_id)
     raw_auth_ids = patch_request.get("authorizedSegmentIds")
@@ -1890,6 +1915,7 @@ def apply_patch_operation(
         allowed_root=allowed_root,
         allowed_input_root=allowed_input_root,
         roi_tuple=roi_tuple,
+        roi_polygon=roi_polygon,
         authorized_segment_ids=authorized_ids,
         enforce_mutex_group_ids=enforce_mutex_ids,
     )

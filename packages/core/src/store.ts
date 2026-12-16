@@ -34,6 +34,24 @@ import {
   ArtifactRevisionDetailDataSchema,
   type AssetRef,
   AssetRefSchema,
+  CommentDeliveryStatusSchema,
+  type CommentDispatchIntent,
+  CommentDispatchIntentSchema,
+  type CommentGrantRecord,
+  CommentGrantRecordSchema,
+  CommentGrantStatusSchema,
+  type CommentIntent,
+  CommentIntentSchema,
+  type CommentObservationRef,
+  CommentObservationRefSchema,
+  type CommentReplyRecord,
+  CommentReplyRecordSchema,
+  type CommentRoiPolygonConstraint,
+  CommentRoiPolygonConstraintSchema,
+  type CommentSideEffectSummary,
+  CommentSideEffectSummarySchema,
+  type CommentStatus,
+  CommentStatusSchema,
   type DraftRecord,
   DraftRecordSchema,
   type DraftStatus,
@@ -45,6 +63,14 @@ import {
   ExportFileEntrySchema,
   type ExportFileRole,
   type ExportFormat,
+  type MaskBboxXYZHalfOpen,
+  MaskBboxXYZHalfOpenSchema,
+  type PhysicalBoundsLPS,
+  PhysicalBoundsLPSSchema,
+  type SpatialAnchor,
+  SpatialAnchorSchema,
+  type SpatialCommentRecord,
+  SpatialCommentRecordSchema,
   type JobProgress,
   JobProgressSchema,
   type JobRecord,
@@ -482,6 +508,8 @@ export interface CreateDraftInput {
   readonly adoptedFromReviewId?: string
   readonly adoptedSegmentIds?: readonly string[]
   readonly adoptionNote?: string
+  readonly commentGrantId?: string
+  readonly commentId?: string
   readonly actorId: string
   readonly idempotencyKey: string
   readonly inputHash: string
@@ -761,6 +789,189 @@ interface RawDraftRow {
   status: string
   created_at: string
   updated_at: string
+  comment_grant_id?: string | null
+  comment_id?: string | null
+}
+
+interface RawCommentRow {
+  comment_id: string
+  workspace_id: string
+  project_id: string
+  volume_artifact_id: string
+  volume_revision: number
+  target_artifact_id: string | null
+  target_revision: number | null
+  segment_ids_json: string
+  frame_id: string
+  anchor_kind: string
+  anchor_json: string
+  observation_json: string | null
+  message: string
+  author_id: string
+  intent: string
+  status: string
+  resolved_by: string | null
+  resolved_at: string | null
+  resolution_note: string | null
+  created_at: string
+  updated_at: string
+}
+
+interface RawCommentGrantRow {
+  grant_id: string
+  delivery_id: string
+  comment_id: string
+  workspace_id: string
+  project_id: string
+  intent: string
+  status: string
+  delivery_status: string
+  target_session_id: string | null
+  granted_by: string
+  target_artifact_id: string | null
+  target_revision: number | null
+  base_approved_artifact_id: string | null
+  base_approved_revision: number | null
+  allowed_segments_json: string
+  roi_ijk_json: string | null
+  roi_bounds_lps_json: string | null
+  roi_polygon_json: string | null
+  allowed_operations_json: string
+  allow_mask_write: number
+  allow_draft_create: number
+  allow_submit_review: number
+  note: string | null
+  created_at: string
+  updated_at: string
+}
+
+interface RawCommentReplyRow {
+  reply_id: string
+  comment_id: string
+  grant_id: string | null
+  workspace_id: string
+  project_id: string
+  author_id: string
+  message: string
+  observation_ids_json: string
+  candidate_artifact_id: string | null
+  candidate_revision: number | null
+  review_id: string | null
+  no_change_needed: number
+  created_at: string
+}
+
+export interface CreateCommentStoreInput {
+  readonly projectId: string
+  readonly commentId?: string
+  readonly volume: ArtifactRef
+  readonly target: ArtifactRef | null
+  readonly segmentIds: readonly string[]
+  readonly frameId: string
+  readonly anchor: SpatialAnchor
+  readonly observation: CommentObservationRef | null
+  readonly message: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (
+    comment: SpatialCommentRecord,
+    sideEffects: CommentSideEffectSummary,
+  ) => Record<string, unknown>
+}
+
+export interface CreateCommentStoreResult {
+  readonly comment: SpatialCommentRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CreateCommentGrantStoreInput {
+  readonly projectId: string
+  readonly commentId: string
+  readonly grantId?: string
+  readonly deliveryId?: string
+  readonly intent: CommentDispatchIntent
+  readonly targetSessionId: string | null
+  readonly target: ArtifactRef | null
+  readonly baseApprovedAtGrant: ArtifactRef | null
+  readonly allowedSegments: readonly string[]
+  readonly roiIjk: MaskBboxXYZHalfOpen | null
+  readonly roiBoundsLPS: PhysicalBoundsLPS | null
+  readonly roiPolygon: CommentRoiPolygonConstraint | null
+  readonly allowedOperations: readonly string[]
+  readonly allowMaskWrite: boolean
+  readonly allowDraftCreate: boolean
+  readonly allowSubmitReview: boolean
+  readonly note?: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (
+    comment: SpatialCommentRecord,
+    grant: CommentGrantRecord,
+    sideEffects: CommentSideEffectSummary,
+  ) => Record<string, unknown>
+}
+
+export interface CreateCommentGrantStoreResult {
+  readonly comment: SpatialCommentRecord
+  readonly grant: CommentGrantRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface CreateCommentReplyStoreInput {
+  readonly projectId: string
+  readonly commentId: string
+  readonly replyId?: string
+  readonly grantId: string | null
+  readonly message: string
+  readonly observationIds: readonly string[]
+  readonly candidate: ArtifactRef | null
+  readonly reviewId: string | null
+  readonly noChangeNeeded: boolean
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (
+    reply: CommentReplyRecord,
+    sideEffects: CommentSideEffectSummary,
+  ) => Record<string, unknown>
+}
+
+export interface CreateCommentReplyStoreResult {
+  readonly reply: CommentReplyRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface ResolveCommentStoreInput {
+  readonly projectId: string
+  readonly commentId: string
+  readonly status: CommentStatus
+  readonly resolutionNote?: string
+  readonly actorId: string
+  readonly idempotencyKey: string
+  readonly inputHash: string
+  readonly operationVersion?: string
+  readonly buildOutput: (
+    comment: SpatialCommentRecord,
+    sideEffects: CommentSideEffectSummary,
+  ) => Record<string, unknown>
+}
+
+export interface ResolveCommentStoreResult {
+  readonly comment: SpatialCommentRecord
+  readonly output: Record<string, unknown>
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 function encodeKeysetCursor(createdAt: string, id: string): string {
@@ -7775,15 +7986,26 @@ export class WorkspaceStore {
               : {}),
           }
         : {}),
+      ...(row.comment_grant_id ? { commentGrantId: row.comment_grant_id } : {}),
+      ...(row.comment_id ? { commentId: row.comment_id } : {}),
     })
+  }
+
+  private getDraftSelectColumns(): string {
+    return this.schemaUserVersion >= 5
+      ? `draft_id, workspace_id, project_id, artifact_id,
+         base_revision, base_approved_revision, head_revision,
+         author_id, status, created_at, updated_at,
+         comment_grant_id, comment_id`
+      : `draft_id, workspace_id, project_id, artifact_id,
+         base_revision, base_approved_revision, head_revision,
+         author_id, status, created_at, updated_at`
   }
 
   private selectDraftRow(draftId: string): RawDraftRow | undefined {
     return this.db
       .prepare(
-        `SELECT draft_id, workspace_id, project_id, artifact_id,
-                base_revision, base_approved_revision, head_revision,
-                author_id, status, created_at, updated_at
+        `SELECT ${this.getDraftSelectColumns()}
          FROM drafts
          WHERE draft_id = ? AND workspace_id = ?`,
       )
@@ -7819,9 +8041,7 @@ export class WorkspaceStore {
     }
     const rows = this.db
       .prepare(
-        `SELECT draft_id, workspace_id, project_id, artifact_id,
-                base_revision, base_approved_revision, head_revision,
-                author_id, status, created_at, updated_at
+        `SELECT ${this.getDraftSelectColumns()}
          FROM drafts
          WHERE ${clauses.join(" AND ")}
          ORDER BY created_at ASC, draft_id ASC`,
@@ -8061,26 +8281,52 @@ export class WorkspaceStore {
         .get(base.id) as { approved_revision: number } | undefined
       const baseApprovedRevision = approvedRow?.approved_revision ?? null
 
-      this.db
-        .prepare(
-          `INSERT INTO drafts (
-            draft_id, workspace_id, project_id, artifact_id,
-            base_revision, base_approved_revision, head_revision,
-            author_id, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
-        )
-        .run(
-          requestedDraftId,
-          this.workspaceId,
-          projectId,
-          base.id,
-          base.revision,
-          baseApprovedRevision,
-          base.revision,
-          actorId,
-          now,
-          now,
-        )
+      if (this.schemaUserVersion >= 5) {
+        this.db
+          .prepare(
+            `INSERT INTO drafts (
+              draft_id, workspace_id, project_id, artifact_id,
+              base_revision, base_approved_revision, head_revision,
+              author_id, status, created_at, updated_at,
+              comment_grant_id, comment_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          )
+          .run(
+            requestedDraftId,
+            this.workspaceId,
+            projectId,
+            base.id,
+            base.revision,
+            baseApprovedRevision,
+            base.revision,
+            actorId,
+            now,
+            now,
+            input.commentGrantId ?? null,
+            input.commentId ?? null,
+          )
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO drafts (
+              draft_id, workspace_id, project_id, artifact_id,
+              base_revision, base_approved_revision, head_revision,
+              author_id, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+          )
+          .run(
+            requestedDraftId,
+            this.workspaceId,
+            projectId,
+            base.id,
+            base.revision,
+            baseApprovedRevision,
+            base.revision,
+            actorId,
+            now,
+            now,
+          )
+      }
 
       if (provenanceBlob) {
         this.db
@@ -8123,6 +8369,8 @@ export class WorkspaceStore {
                 : {}),
             }
           : {}),
+        ...(input.commentGrantId ? { commentGrantId: input.commentGrantId } : {}),
+        ...(input.commentId ? { commentId: input.commentId } : {}),
       })
 
       const output: Record<string, unknown> = {
@@ -11832,5 +12080,1253 @@ export class WorkspaceStore {
     })
     this.emitEventToListeners(event)
     return event
+  }
+
+  // --- Spatial Comments, Scoped Intent Grants & Replies (MS-36 / Plan §10.3, D09) ---
+
+  private assertSchemaV5(feature: string): void {
+    if (this.schemaUserVersion < 5) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        `${feature} requires workspace schema version >= 5.`,
+        { details: { schemaUserVersion: this.schemaUserVersion, requiredVersion: 5 } },
+      )
+    }
+  }
+
+  private insertOperationReceiptRow(params: {
+    readonly operationId: string
+    readonly scopeKey: string
+    readonly projectId: string
+    readonly actorId: string
+    readonly operationName: string
+    readonly operationVersion: string
+    readonly idempotencyKey: string
+    readonly inputHash: string
+    readonly status: "succeeded"
+    readonly artifactRef: ArtifactRef | null
+    readonly result: Record<string, unknown>
+    readonly createdAt: string
+    readonly completedAt: string
+  }): OperationReceipt {
+    this.insertOperationRowInTx({
+      operationId: params.operationId,
+      scopeKey: params.scopeKey,
+      projectId: params.projectId,
+      actorId: params.actorId,
+      operationName: params.operationName,
+      operationVersion: params.operationVersion,
+      idempotencyKey: params.idempotencyKey,
+      inputHash: params.inputHash,
+      artifactId: params.artifactRef?.id ?? null,
+      artifactRevision: params.artifactRef?.revision ?? null,
+      resultJson: JSON.stringify(params.result),
+      createdAt: params.createdAt,
+      completedAt: params.completedAt,
+    })
+    return OperationReceiptSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      operationId: params.operationId,
+      operationName: params.operationName,
+      operationVersion: params.operationVersion,
+      workspaceId: this.workspaceId,
+      projectId: params.projectId,
+      actorId: params.actorId,
+      idempotencyKey: params.idempotencyKey,
+      inputHash: params.inputHash,
+      status: params.status,
+      artifactRef: params.artifactRef,
+      result: params.result,
+      error: null,
+      replayed: false,
+      createdAt: params.createdAt,
+      completedAt: params.completedAt,
+    })
+  }
+
+  private hydrateCommentRow(row: RawCommentRow): SpatialCommentRecord {
+    const segmentIds = JSON.parse(row.segment_ids_json) as string[]
+    const anchor = SpatialAnchorSchema.parse(JSON.parse(row.anchor_json))
+    const observation = row.observation_json
+      ? CommentObservationRefSchema.parse(JSON.parse(row.observation_json))
+      : null
+    return SpatialCommentRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      commentId: row.comment_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      volume: { id: row.volume_artifact_id, revision: row.volume_revision },
+      target:
+        row.target_artifact_id !== null && row.target_revision !== null
+          ? { id: row.target_artifact_id, revision: row.target_revision }
+          : null,
+      segmentId: segmentIds.length > 0 ? segmentIds[0] : null,
+      segmentIds,
+      frameId: row.frame_id,
+      anchor,
+      observation,
+      message: row.message,
+      authorId: row.author_id,
+      intent: CommentIntentSchema.parse(row.intent),
+      status: CommentStatusSchema.parse(row.status),
+      resolvedBy: row.resolved_by,
+      resolvedAt: row.resolved_at,
+      resolutionNote: row.resolution_note,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })
+  }
+
+  private hydrateCommentGrantRow(row: RawCommentGrantRow): CommentGrantRecord {
+    const allowedSegments = JSON.parse(row.allowed_segments_json) as string[]
+    const roiIjk = row.roi_ijk_json
+      ? MaskBboxXYZHalfOpenSchema.parse(JSON.parse(row.roi_ijk_json))
+      : null
+    const roiBoundsLPS = row.roi_bounds_lps_json
+      ? PhysicalBoundsLPSSchema.parse(JSON.parse(row.roi_bounds_lps_json))
+      : null
+    const roiPolygon = row.roi_polygon_json
+      ? CommentRoiPolygonConstraintSchema.parse(JSON.parse(row.roi_polygon_json))
+      : null
+    const allowedOperations = JSON.parse(row.allowed_operations_json) as string[]
+    return CommentGrantRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      grantId: row.grant_id,
+      deliveryId: row.delivery_id,
+      commentId: row.comment_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      intent: CommentDispatchIntentSchema.parse(row.intent),
+      status: CommentGrantStatusSchema.parse(row.status),
+      deliveryStatus: CommentDeliveryStatusSchema.parse(row.delivery_status),
+      targetSessionId: row.target_session_id,
+      grantedBy: row.granted_by,
+      target:
+        row.target_artifact_id !== null && row.target_revision !== null
+          ? { id: row.target_artifact_id, revision: row.target_revision }
+          : null,
+      baseApprovedAtGrant:
+        row.base_approved_artifact_id !== null &&
+        row.base_approved_revision !== null
+          ? {
+              id: row.base_approved_artifact_id,
+              revision: row.base_approved_revision,
+            }
+          : null,
+      allowedSegments,
+      roiIjk,
+      roiBoundsLPS,
+      roiPolygon,
+      allowedOperations,
+      allowMaskWrite: row.allow_mask_write === 1,
+      allowDraftCreate: row.allow_draft_create === 1,
+      allowSubmitReview: row.allow_submit_review === 1,
+      allowReviewVerdict: false,
+      ...(row.note !== null ? { note: row.note } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })
+  }
+
+  private hydrateCommentReplyRow(row: RawCommentReplyRow): CommentReplyRecord {
+    const observationIds = JSON.parse(row.observation_ids_json) as string[]
+    return CommentReplyRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      replyId: row.reply_id,
+      commentId: row.comment_id,
+      grantId: row.grant_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      authorId: row.author_id,
+      message: row.message,
+      observationIds,
+      candidate:
+        row.candidate_artifact_id !== null && row.candidate_revision !== null
+          ? { id: row.candidate_artifact_id, revision: row.candidate_revision }
+          : null,
+      reviewId: row.review_id,
+      noChangeNeeded: row.no_change_needed === 1,
+      createdAt: row.created_at,
+    })
+  }
+
+  private selectCommentRow(commentId: string): RawCommentRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT comment_id, workspace_id, project_id,
+                volume_artifact_id, volume_revision,
+                target_artifact_id, target_revision,
+                segment_ids_json, frame_id, anchor_kind, anchor_json,
+                observation_json, message, author_id, intent, status,
+                resolved_by, resolved_at, resolution_note, created_at, updated_at
+         FROM comments
+         WHERE comment_id = ? AND workspace_id = ?`,
+      )
+      .get(commentId, this.workspaceId) as RawCommentRow | undefined
+  }
+
+  private selectCommentGrantRow(grantId: string): RawCommentGrantRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT grant_id, delivery_id, comment_id, workspace_id, project_id,
+                intent, status, delivery_status, target_session_id, granted_by,
+                target_artifact_id, target_revision,
+                base_approved_artifact_id, base_approved_revision,
+                allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
+                allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
+                note, created_at, updated_at
+         FROM comment_grants
+         WHERE grant_id = ? AND workspace_id = ?`,
+      )
+      .get(grantId, this.workspaceId) as RawCommentGrantRow | undefined
+  }
+
+  getComment(commentId: string): SpatialCommentRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return null
+    const safeId = assertSafeSegment(commentId, "commentId")
+    const row = this.selectCommentRow(safeId)
+    return row ? this.hydrateCommentRow(row) : null
+  }
+
+  listComments(filter?: {
+    projectId?: string
+    volumeId?: string
+    targetId?: string
+    segmentId?: string
+    intent?: CommentIntent
+    status?: CommentStatus
+  }): SpatialCommentRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return []
+    const clauses: string[] = ["workspace_id = ?"]
+    const params: string[] = [this.workspaceId]
+    if (filter?.projectId) {
+      clauses.push("project_id = ?")
+      params.push(assertSafeSegment(filter.projectId, "projectId"))
+    }
+    if (filter?.volumeId) {
+      clauses.push("volume_artifact_id = ?")
+      params.push(assertSafeSegment(filter.volumeId, "volumeId"))
+    }
+    if (filter?.targetId) {
+      clauses.push("target_artifact_id = ?")
+      params.push(assertSafeSegment(filter.targetId, "targetId"))
+    }
+    if (filter?.intent) {
+      clauses.push("intent = ?")
+      params.push(CommentIntentSchema.parse(filter.intent))
+    }
+    if (filter?.status) {
+      clauses.push("status = ?")
+      params.push(CommentStatusSchema.parse(filter.status))
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT comment_id, workspace_id, project_id,
+                volume_artifact_id, volume_revision,
+                target_artifact_id, target_revision,
+                segment_ids_json, frame_id, anchor_kind, anchor_json,
+                observation_json, message, author_id, intent, status,
+                resolved_by, resolved_at, resolution_note, created_at, updated_at
+         FROM comments
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at ASC, comment_id ASC`,
+      )
+      .all(...params) as unknown as RawCommentRow[]
+
+    const hydrated = rows.map((row) => this.hydrateCommentRow(row))
+    if (filter?.segmentId) {
+      const safeSeg = assertSafeSegment(filter.segmentId, "segmentId")
+      return hydrated.filter((c) => c.segmentIds.includes(safeSeg))
+    }
+    return hydrated
+  }
+
+  getCommentGrant(grantId: string): CommentGrantRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return null
+    const safeId = assertSafeSegment(grantId, "grantId")
+    const row = this.selectCommentGrantRow(safeId)
+    return row ? this.hydrateCommentGrantRow(row) : null
+  }
+
+  listCommentGrants(commentId: string): CommentGrantRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return []
+    const safeId = assertSafeSegment(commentId, "commentId")
+    const rows = this.db
+      .prepare(
+        `SELECT grant_id, delivery_id, comment_id, workspace_id, project_id,
+                intent, status, delivery_status, target_session_id, granted_by,
+                target_artifact_id, target_revision,
+                base_approved_artifact_id, base_approved_revision,
+                allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
+                allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
+                note, created_at, updated_at
+         FROM comment_grants
+         WHERE comment_id = ? AND workspace_id = ?
+         ORDER BY created_at ASC, grant_id ASC`,
+      )
+      .all(safeId, this.workspaceId) as unknown as RawCommentGrantRow[]
+    return rows.map((row) => this.hydrateCommentGrantRow(row))
+  }
+
+  listCommentReplies(commentId: string): CommentReplyRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) return []
+    const safeId = assertSafeSegment(commentId, "commentId")
+    const rows = this.db
+      .prepare(
+        `SELECT reply_id, comment_id, grant_id, workspace_id, project_id,
+                author_id, message, observation_ids_json,
+                candidate_artifact_id, candidate_revision, review_id,
+                no_change_needed, created_at
+         FROM comment_replies
+         WHERE comment_id = ? AND workspace_id = ?
+         ORDER BY created_at ASC, reply_id ASC`,
+      )
+      .all(safeId, this.workspaceId) as unknown as RawCommentReplyRow[]
+    return rows.map((row) => this.hydrateCommentReplyRow(row))
+  }
+
+  computeCommentSideEffects(commentId: string): CommentSideEffectSummary {
+    this.assertOpen()
+    if (this.schemaUserVersion < 5) {
+      return CommentSideEffectSummarySchema.parse({
+        dispatchCount: 0,
+        activeGrantCount: 0,
+        modelCallCount: 0,
+        maskWriteCount: 0,
+        replyCount: 0,
+      })
+    }
+    const safeId = assertSafeSegment(commentId, "commentId")
+    const grantStats = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total_count,
+                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_count
+         FROM comment_grants
+         WHERE comment_id = ? AND workspace_id = ?`,
+      )
+      .get(safeId, this.workspaceId) as
+      | { total_count: number; active_count: number | null }
+      | undefined
+
+    const replyStats = this.db
+      .prepare(
+        `SELECT COUNT(*) AS reply_count
+         FROM comment_replies
+         WHERE comment_id = ? AND workspace_id = ?`,
+      )
+      .get(safeId, this.workspaceId) as { reply_count: number } | undefined
+
+    // Count mask edits committed on drafts linked to this comment (draft.head_revision > draft.base_revision)
+    const draftRows = this.db
+      .prepare(
+        `SELECT draft_id, base_revision, head_revision
+         FROM drafts
+         WHERE comment_id = ? AND workspace_id = ?`,
+      )
+      .all(safeId, this.workspaceId) as Array<{
+      draft_id: string
+      base_revision: number
+      head_revision: number
+    }>
+
+    let maskWriteCount = 0
+    for (const d of draftRows) {
+      if (d.head_revision !== d.base_revision) {
+        const revRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM operations
+             WHERE workspace_id = ?
+               AND status = 'succeeded'
+               AND operation_name IN ('annotation.applyStroke', 'annotation.applyContour', 'segmentation.applyPatch', 'history.restore')
+               AND result_json LIKE ?`,
+          )
+          .get(this.workspaceId, `%"draftId":"${d.draft_id}"%`) as
+          | { cnt: number }
+          | undefined
+        maskWriteCount += Math.max(1, revRow?.cnt ?? 0)
+      }
+    }
+
+    return CommentSideEffectSummarySchema.parse({
+      dispatchCount: grantStats?.total_count ?? 0,
+      activeGrantCount: grantStats?.active_count ?? 0,
+      modelCallCount: 0,
+      maskWriteCount,
+      replyCount: replyStats?.reply_count ?? 0,
+    })
+  }
+
+  createComment(input: CreateCommentStoreInput): CreateCommentStoreResult {
+    this.assertOpen()
+    this.assertSchemaV5("Spatial comments")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const commentId = input.commentId
+      ? assertSafeSegment(input.commentId, "commentId")
+      : `cmt-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.create",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.create" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.create",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const storedCommentId =
+          typeof (storedOutput.comment as { commentId?: unknown } | undefined)
+            ?.commentId === "string"
+            ? (storedOutput.comment as { commentId: string }).commentId
+            : commentId
+        const commentRow = this.selectCommentRow(storedCommentId)
+        if (!commentRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Spatial comment "${storedCommentId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        return {
+          comment: this.hydrateCommentRow(commentRow),
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      if (this.selectCommentRow(commentId)) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Spatial comment "${commentId}" already exists.`,
+          { details: { commentId } },
+        )
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO comments (
+            comment_id, workspace_id, project_id,
+            volume_artifact_id, volume_revision,
+            target_artifact_id, target_revision,
+            segment_ids_json, frame_id, anchor_kind, anchor_json,
+            observation_json, message, author_id, intent, status,
+            resolved_by, resolved_at, resolution_note, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'note', 'open', NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          commentId,
+          this.workspaceId,
+          projectId,
+          input.volume.id,
+          input.volume.revision,
+          input.target?.id ?? null,
+          input.target?.revision ?? null,
+          JSON.stringify([...input.segmentIds]),
+          input.frameId,
+          input.anchor.kind,
+          JSON.stringify(input.anchor),
+          input.observation ? JSON.stringify(input.observation) : null,
+          input.message,
+          actorId,
+          now,
+          now,
+        )
+
+      const comment = SpatialCommentRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        commentId,
+        workspaceId: this.workspaceId,
+        projectId,
+        volume: input.volume,
+        target: input.target,
+        segmentId: input.segmentIds.length > 0 ? input.segmentIds[0] : null,
+        segmentIds: [...input.segmentIds],
+        frameId: input.frameId,
+        anchor: input.anchor,
+        observation: input.observation,
+        message: input.message,
+        authorId: actorId,
+        intent: "note",
+        status: "open",
+        resolvedBy: null,
+        resolvedAt: null,
+        resolutionNote: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const sideEffects = CommentSideEffectSummarySchema.parse({
+        dispatchCount: 0,
+        activeGrantCount: 0,
+        modelCallCount: 0,
+        maskWriteCount: 0,
+        replyCount: 0,
+      })
+
+      const output = input.buildOutput(comment, sideEffects)
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.create",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: input.target ?? input.volume,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.created",
+          operationId,
+          input.target?.id ?? input.volume.id,
+          input.target?.revision ?? input.volume.revision,
+          actorId,
+          JSON.stringify({
+            commentId,
+            intent: "note",
+            anchorKind: input.anchor.kind,
+            volume: input.volume,
+            target: input.target,
+            segmentIds: [...input.segmentIds],
+          }),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.created",
+        operationId,
+        artifactRef: input.target ?? input.volume,
+        actorId,
+        payload: {
+          commentId,
+          intent: "note",
+          anchorKind: input.anchor.kind,
+          volume: input.volume,
+          target: input.target,
+          segmentIds: [...input.segmentIds],
+        },
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return { comment, output, receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist spatial comment in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  createCommentGrant(
+    input: CreateCommentGrantStoreInput,
+  ): CreateCommentGrantStoreResult {
+    this.assertOpen()
+    this.assertSchemaV5("Spatial comment dispatch grants")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const commentId = assertSafeSegment(input.commentId, "commentId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const grantId = input.grantId
+      ? assertSafeSegment(input.grantId, "grantId")
+      : `cgrant-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const deliveryId = input.deliveryId
+      ? assertSafeSegment(input.deliveryId, "deliveryId")
+      : `cdeliv-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.send",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.send" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.send",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const storedGrantId =
+          typeof (storedOutput.grant as { grantId?: unknown } | undefined)
+            ?.grantId === "string"
+            ? (storedOutput.grant as { grantId: string }).grantId
+            : grantId
+        const grantRow = this.selectCommentGrantRow(storedGrantId)
+        const commentRow = this.selectCommentRow(commentId)
+        if (!grantRow || !commentRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Comment grant "${storedGrantId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        return {
+          comment: this.hydrateCommentRow(commentRow),
+          grant: this.hydrateCommentGrantRow(grantRow),
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const commentRow = this.selectCommentRow(commentId)
+      if (!commentRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Spatial comment "${commentId}" does not exist.`,
+          { details: { commentId } },
+        )
+      }
+      if (commentRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Spatial comment "${commentId}" does not belong to project "${projectId}".`,
+          { details: { commentId, projectId } },
+        )
+      }
+      if (this.selectCommentGrantRow(grantId)) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment grant "${grantId}" already exists.`,
+          { details: { grantId } },
+        )
+      }
+
+      const existingDelivery = this.db
+        .prepare(
+          "SELECT grant_id FROM comment_grants WHERE delivery_id = ?",
+        )
+        .get(deliveryId) as { grant_id: string } | undefined
+      if (existingDelivery) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Delivery "${deliveryId}" already exists on grant "${existingDelivery.grant_id}".`,
+          { details: { deliveryId, existingGrantId: existingDelivery.grant_id } },
+        )
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO comment_grants (
+            grant_id, delivery_id, comment_id, workspace_id, project_id,
+            intent, status, delivery_status, target_session_id, granted_by,
+            target_artifact_id, target_revision,
+            base_approved_artifact_id, base_approved_revision,
+            allowed_segments_json, roi_ijk_json, roi_bounds_lps_json, roi_polygon_json,
+            allowed_operations_json, allow_mask_write, allow_draft_create, allow_submit_review,
+            note, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'active', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          grantId,
+          deliveryId,
+          commentId,
+          this.workspaceId,
+          projectId,
+          input.intent,
+          input.targetSessionId,
+          actorId,
+          input.target?.id ?? null,
+          input.target?.revision ?? null,
+          input.baseApprovedAtGrant?.id ?? null,
+          input.baseApprovedAtGrant?.revision ?? null,
+          JSON.stringify([...input.allowedSegments]),
+          input.roiIjk ? JSON.stringify(input.roiIjk) : null,
+          input.roiBoundsLPS ? JSON.stringify(input.roiBoundsLPS) : null,
+          input.roiPolygon ? JSON.stringify(input.roiPolygon) : null,
+          JSON.stringify([...input.allowedOperations]),
+          input.allowMaskWrite ? 1 : 0,
+          input.allowDraftCreate ? 1 : 0,
+          input.allowSubmitReview ? 1 : 0,
+          input.note ?? null,
+          now,
+          now,
+        )
+
+      // Update comment's latest dispatched intent (note -> ask -> edit, never silently widening ask without explicit edit grant)
+      this.db
+        .prepare(
+          `UPDATE comments SET intent = ?, updated_at = ? WHERE comment_id = ?`,
+        )
+        .run(input.intent, now, commentId)
+
+      const updatedCommentRow = this.selectCommentRow(commentId)!
+      const comment = this.hydrateCommentRow(updatedCommentRow)
+      const grant = this.hydrateCommentGrantRow(this.selectCommentGrantRow(grantId)!)
+      const sideEffects = this.computeCommentSideEffects(commentId)
+
+      const output = input.buildOutput(comment, grant, sideEffects)
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.send",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef: input.target ?? comment.volume,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.sent",
+          operationId,
+          input.target?.id ?? comment.volume.id,
+          input.target?.revision ?? comment.volume.revision,
+          actorId,
+          JSON.stringify({
+            commentId,
+            grantId,
+            deliveryId,
+            intent: input.intent,
+            allowMaskWrite: input.allowMaskWrite,
+            allowedSegments: [...input.allowedSegments],
+            roiIjk: input.roiIjk,
+          }),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.sent",
+        operationId,
+        artifactRef: input.target ?? comment.volume,
+        actorId,
+        payload: {
+          commentId,
+          grantId,
+          deliveryId,
+          intent: input.intent,
+          allowMaskWrite: input.allowMaskWrite,
+          allowedSegments: [...input.allowedSegments],
+          roiIjk: input.roiIjk,
+        },
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return { comment, grant, output, receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist spatial comment grant in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  createCommentReply(
+    input: CreateCommentReplyStoreInput,
+  ): CreateCommentReplyStoreResult {
+    this.assertOpen()
+    this.assertSchemaV5("Spatial comment replies")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const commentId = assertSafeSegment(input.commentId, "commentId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const replyId = input.replyId
+      ? assertSafeSegment(input.replyId, "replyId")
+      : `creply-${randomUUID().replaceAll("-", "").slice(0, 14)}`
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.reply",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.reply" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.reply",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const storedReply = CommentReplyRecordSchema.parse(storedOutput.reply)
+        return {
+          reply: storedReply,
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const commentRow = this.selectCommentRow(commentId)
+      if (!commentRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Spatial comment "${commentId}" does not exist.`,
+          { details: { commentId } },
+        )
+      }
+      if (commentRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Spatial comment "${commentId}" does not belong to project "${projectId}".`,
+          { details: { commentId, projectId } },
+        )
+      }
+
+      const existingReply = this.db
+        .prepare("SELECT reply_id FROM comment_replies WHERE reply_id = ?")
+        .get(replyId) as { reply_id: string } | undefined
+      if (existingReply) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Comment reply "${replyId}" already exists.`,
+          { details: { replyId } },
+        )
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO comment_replies (
+            reply_id, comment_id, grant_id, workspace_id, project_id,
+            author_id, message, observation_ids_json,
+            candidate_artifact_id, candidate_revision, review_id,
+            no_change_needed, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          replyId,
+          commentId,
+          input.grantId,
+          this.workspaceId,
+          projectId,
+          actorId,
+          input.message,
+          JSON.stringify([...input.observationIds]),
+          input.candidate?.id ?? null,
+          input.candidate?.revision ?? null,
+          input.reviewId,
+          input.noChangeNeeded ? 1 : 0,
+          now,
+        )
+
+      if (input.grantId) {
+        this.db
+          .prepare(
+            `UPDATE comment_grants SET delivery_status = 'replied', updated_at = ?
+             WHERE grant_id = ? AND delivery_status IN ('pending', 'claimed')`,
+          )
+          .run(now, input.grantId)
+      }
+
+      this.db
+        .prepare("UPDATE comments SET updated_at = ? WHERE comment_id = ?")
+        .run(now, commentId)
+
+      const reply = CommentReplyRecordSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        replyId,
+        commentId,
+        grantId: input.grantId,
+        workspaceId: this.workspaceId,
+        projectId,
+        authorId: actorId,
+        message: input.message,
+        observationIds: [...input.observationIds],
+        candidate: input.candidate,
+        reviewId: input.reviewId,
+        noChangeNeeded: input.noChangeNeeded,
+        createdAt: now,
+      })
+
+      const sideEffects = this.computeCommentSideEffects(commentId)
+      const output = input.buildOutput(reply, sideEffects)
+      const artifactRef: ArtifactRef =
+        input.candidate ??
+        (commentRow.target_artifact_id !== null &&
+        commentRow.target_revision !== null
+          ? {
+              id: commentRow.target_artifact_id,
+              revision: commentRow.target_revision,
+            }
+          : {
+              id: commentRow.volume_artifact_id,
+              revision: commentRow.volume_revision,
+            })
+
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.reply",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.replied",
+          operationId,
+          artifactRef.id,
+          artifactRef.revision,
+          actorId,
+          JSON.stringify({
+            commentId,
+            replyId,
+            grantId: input.grantId,
+            candidate: input.candidate,
+            reviewId: input.reviewId,
+            noChangeNeeded: input.noChangeNeeded,
+          }),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.replied",
+        operationId,
+        artifactRef,
+        actorId,
+        payload: {
+          commentId,
+          replyId,
+          grantId: input.grantId,
+          candidate: input.candidate,
+          reviewId: input.reviewId,
+          noChangeNeeded: input.noChangeNeeded,
+        },
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return { reply, output, receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist spatial comment reply in SQLite.",
+        { cause: err },
+      )
+    }
+  }
+
+  resolveComment(input: ResolveCommentStoreInput): ResolveCommentStoreResult {
+    this.assertOpen()
+    this.assertSchemaV5("Spatial comment resolution")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const commentId = assertSafeSegment(input.commentId, "commentId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const idempotencyKey = input.idempotencyKey.trim()
+    if (!idempotencyKey) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "idempotencyKey must be a non-empty string.",
+      )
+    }
+    const operationVersion = (input.operationVersion ?? "1.0.0").trim()
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+    const now = this.nowFn()
+    let emittedEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.resolve",
+        idempotencyKey,
+      })
+      if (existingReceipt) {
+        this.db.exec("ROLLBACK;")
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${idempotencyKey}" for operation "comment.resolve" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "comment.resolve",
+                idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const receipt = this.rowToOperationReceipt(existingReceipt, true)
+        const storedOutput = (receipt.result ?? {}) as Record<string, unknown>
+        const commentRow = this.selectCommentRow(commentId)
+        if (!commentRow) {
+          throw new CoreStoreError(
+            "CORRUPT_ASSET",
+            `Spatial comment "${commentId}" referenced by stored receipt does not exist.`,
+          )
+        }
+        return {
+          comment: this.hydrateCommentRow(commentRow),
+          output: storedOutput,
+          receipt,
+          replayed: true,
+        }
+      }
+
+      const commentRow = this.selectCommentRow(commentId)
+      if (!commentRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Spatial comment "${commentId}" does not exist.`,
+          { details: { commentId } },
+        )
+      }
+      if (commentRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Spatial comment "${commentId}" does not belong to project "${projectId}".`,
+          { details: { commentId, projectId } },
+        )
+      }
+
+      const resolvedBy = input.status === "resolved" ? actorId : null
+      const resolvedAt = input.status === "resolved" ? now : null
+      const resolutionNote =
+        input.status === "resolved" ? (input.resolutionNote ?? null) : null
+
+      this.db
+        .prepare(
+          `UPDATE comments
+           SET status = ?, resolved_by = ?, resolved_at = ?, resolution_note = ?, updated_at = ?
+           WHERE comment_id = ?`,
+        )
+        .run(input.status, resolvedBy, resolvedAt, resolutionNote, now, commentId)
+
+      const comment = this.hydrateCommentRow(this.selectCommentRow(commentId)!)
+      const sideEffects = this.computeCommentSideEffects(commentId)
+      const output = input.buildOutput(comment, sideEffects)
+      const artifactRef: ArtifactRef = comment.target ?? comment.volume
+
+      const receipt = this.insertOperationReceiptRow({
+        operationId,
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "comment.resolve",
+        operationVersion,
+        idempotencyKey,
+        inputHash: input.inputHash,
+        status: "succeeded",
+        artifactRef,
+        result: output,
+        createdAt: now,
+        completedAt: now,
+      })
+
+      const eventRes = this.db
+        .prepare(
+          `INSERT INTO events (
+            workspace_id, project_id, event_type, operation_id,
+            artifact_id, artifact_revision, actor_id, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.workspaceId,
+          projectId,
+          "comment.resolved",
+          operationId,
+          artifactRef.id,
+          artifactRef.revision,
+          actorId,
+          JSON.stringify({
+            commentId,
+            status: input.status,
+            resolutionNote,
+          }),
+          now,
+        )
+
+      emittedEvent = WorkspaceEventSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        sequence: Number(eventRes.lastInsertRowid),
+        workspaceId: this.workspaceId,
+        projectId,
+        eventType: "comment.resolved",
+        operationId,
+        artifactRef,
+        actorId,
+        payload: {
+          commentId,
+          status: input.status,
+          resolutionNote,
+        },
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+      this.emitEventToListeners(emittedEvent)
+      return { comment, output, receipt, replayed: false }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to resolve spatial comment in SQLite.",
+        { cause: err },
+      )
+    }
   }
 }

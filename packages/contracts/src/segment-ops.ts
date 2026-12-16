@@ -2,6 +2,7 @@ import { z } from "zod"
 import {
   AnnotationPlaneSchema,
   PatchEncodingSchema,
+  RoiPolygonConstraintSchema,
   WorkerAnnotationOtherSegmentInputSchema,
   WorkerAnnotationTargetSegmentInputSchema,
 } from "./annotation.js"
@@ -245,6 +246,9 @@ export const ApplyContourInputSchema = z.looseObject({
     .min(1)
     .optional()
     .describe("Optional authorized segment allow-list verified before mutation."),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment grant identifier; enforces intent, allowedSegments, per-voxel ROI, and baseline staleness.",
+  ),
   partitionPolicy: PartitionPolicySchema.optional().describe(
     "Overlap vs mutually-exclusive partition policy (defaults to allow-overlap).",
   ),
@@ -435,6 +439,9 @@ export const ApplyPatchInputSchema = z
       .min(1)
       .optional()
       .describe("Optional authorized segment allow-list verified before mutation."),
+    commentGrantId: SafeIdSchema.optional().describe(
+      "Optional active spatial comment grant identifier; enforces intent, allowedSegments, per-voxel ROI, and baseline staleness.",
+    ),
     partitionPolicy: PartitionPolicySchema.optional().describe(
       "Optional overlap vs mutually-exclusive partition policy.",
     ),
@@ -575,6 +582,9 @@ export const UpdateSegmentSemanticsInputSchema = z.looseObject({
   expectedFrameId: z.string().min(1).optional(),
   expectedGridDigestSha256: Sha256HexSchema.optional(),
   allowedSegmentIds: z.array(SafeIdSchema).min(1).optional(),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment grant identifier enforcing edit scope.",
+  ),
 })
 
 export type UpdateSegmentSemanticsInput = z.infer<
@@ -690,6 +700,7 @@ export const WorkerAnnotationApplyContourPayloadSchema = z.looseObject({
     polygonLPS: z.array(Vec3Schema).max(4096),
     normalLPS: Vec3Schema,
     roiIjk: MaskBboxXYZHalfOpenSchema.optional(),
+    roiPolygon: RoiPolygonConstraintSchema.optional(),
     partitionMode: PartitionModeSchema,
     mutexSegmentIds: z.array(SafeIdSchema),
     authorizedSegmentIds: z.array(SafeIdSchema).optional(),
@@ -772,6 +783,7 @@ export const WorkerSegmentationApplyPatchPayloadSchema = z.looseObject({
     commandId: SafeIdSchema,
     patches: z.array(WorkerPatchItemInputSchema).min(1),
     roiIjk: MaskBboxXYZHalfOpenSchema.optional(),
+    roiPolygon: RoiPolygonConstraintSchema.optional(),
     partitionMode: PartitionModeSchema,
     mutexSegmentIds: z.array(SafeIdSchema),
     authorizedSegmentIds: z.array(SafeIdSchema).optional(),

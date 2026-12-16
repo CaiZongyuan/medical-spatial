@@ -136,6 +136,9 @@ export const DraftUndoInputSchema = z.looseObject({
   commandId: SafeIdSchema.optional().describe(
     "Optional client command identifier (auto-generated if omitted).",
   ),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment grant identifier enforcing edit scope.",
+  ),
 })
 
 export type DraftUndoInput = z.infer<typeof DraftUndoInputSchema>
@@ -181,6 +184,9 @@ export const DraftRedoInputSchema = z.looseObject({
   ),
   commandId: SafeIdSchema.optional().describe(
     "Optional client command identifier (auto-generated if omitted).",
+  ),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment grant identifier enforcing edit scope.",
   ),
 })
 
@@ -316,6 +322,9 @@ export const HistoryRestoreInputSchema = z.looseObject({
   ),
   commandId: SafeIdSchema.optional().describe(
     "Optional client command identifier (auto-generated if omitted).",
+  ),
+  commentGrantId: SafeIdSchema.optional().describe(
+    "Optional active spatial comment grant identifier enforcing edit scope.",
   ),
 })
 

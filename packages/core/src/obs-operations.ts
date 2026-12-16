@@ -50,6 +50,7 @@ import {
   type WorkerSegmentationOverlayPayload,
 } from "@medical-spatial/contracts"
 import { compareGrids } from "@medical-spatial/spatial"
+import { assertCommentGrantAuthorizedInAuthHook } from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { resolveContainedPath } from "./paths.js"
@@ -541,6 +542,16 @@ export function registerBuiltinObservationOperations(
     permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
     idempotencyRequired: false,
     projectScoped: true,
+    assertAuthorized: ({ principal, workspaceId, projectId, resolveStore }) => {
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "image.slice",
+        operationKind: "observe",
+      })
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(
@@ -631,6 +642,16 @@ export function registerBuiltinObservationOperations(
     permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
     idempotencyRequired: false,
     projectScoped: true,
+    assertAuthorized: ({ principal, workspaceId, projectId, resolveStore }) => {
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "image.crop",
+        operationKind: "observe",
+      })
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(
@@ -731,6 +752,16 @@ export function registerBuiltinObservationOperations(
     permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
     idempotencyRequired: false,
     projectScoped: true,
+    assertAuthorized: ({ principal, workspaceId, projectId, resolveStore }) => {
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "image.sample",
+        operationKind: "observe",
+      })
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(
@@ -838,6 +869,16 @@ export function registerBuiltinObservationOperations(
     permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
     idempotencyRequired: false,
     projectScoped: true,
+    assertAuthorized: ({ principal, workspaceId, projectId, resolveStore }) => {
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "segmentation.overlay",
+        operationKind: "observe",
+      })
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(

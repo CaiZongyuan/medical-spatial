@@ -65,6 +65,10 @@ import {
   type WorkerProgressMessage,
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
+import {
+  assertCommentGrantAuthorizedInAuthHook,
+  resolveAndEnforceEditGrantScope,
+} from "./comment-operations.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
 import { loadPinnedSegmentationForProject } from "./seg-operations.js"
@@ -1046,7 +1050,21 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown; expectedHead?: unknown }
+      const rawObj = rawInput as {
+        draftId?: unknown
+        expectedHead?: unknown
+        commentGrantId?: unknown
+      }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "draft.undo",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -1102,6 +1120,15 @@ export function registerBuiltinHistoryOperations(
         input.draftId,
         input.expectedHead,
       )
+      resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "draft.undo",
+        inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: draft.commentGrantId ?? undefined,
+        targetArtifactId: draft.artifactId,
+      })
 
       const { revision: headRev, segPayload } =
         loadPinnedSegmentationForProject(ctx.store, projectId, input.expectedHead)
@@ -1575,7 +1602,21 @@ export function registerBuiltinHistoryOperations(
       resolveStore,
     }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const rawObj = rawInput as { draftId?: unknown; expectedHead?: unknown }
+      const rawObj = rawInput as {
+        draftId?: unknown
+        expectedHead?: unknown
+        commentGrantId?: unknown
+      }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "draft.redo",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -1631,6 +1672,15 @@ export function registerBuiltinHistoryOperations(
         input.draftId,
         input.expectedHead,
       )
+      resolveAndEnforceEditGrantScope({
+        store: ctx.store,
+        principal: ctx.principal,
+        projectId,
+        operationId: "draft.redo",
+        inputCommentGrantId: input.commentGrantId,
+        draftCommentGrantId: draft.commentGrantId ?? undefined,
+        targetArtifactId: draft.artifactId,
+      })
 
       const stack = deriveDraftHistoryStack(ctx.store, draft)
       if (stack.redoStack.length === 0) {
@@ -2238,7 +2288,18 @@ export function registerBuiltinHistoryOperations(
         draftId?: unknown
         expectedHead?: unknown
         restoreFrom?: unknown
+        commentGrantId?: unknown
       }
+      assertCommentGrantAuthorizedInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        resolveStore,
+        operationId: "history.restore",
+        operationKind: "write",
+        rawCommentGrantId: rawObj.commentGrantId,
+        rawDraftId: rawObj.draftId,
+      })
       const draft = assertDraftOwnedByProject(
         resolveStore,
         workspaceId,
@@ -2337,6 +2398,23 @@ export function registerBuiltinHistoryOperations(
         input.draftId,
         input.expectedHead,
       )
+      const activeGrantId =
+        ctx.principal.commentGrantId ??
+        input.commentGrantId ??
+        draft.commentGrantId
+      if (activeGrantId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Operation "history.restore" is forbidden under comment grant "${activeGrantId}"; full-revision restores cannot bypass per-voxel ROI and segment bounds.`,
+          {
+            details: {
+              reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+              grantId: activeGrantId,
+              operationId: "history.restore",
+            },
+          },
+        )
+      }
 
       if (input.restoreFrom.id !== draft.artifactId) {
         throw new CoreStoreError(

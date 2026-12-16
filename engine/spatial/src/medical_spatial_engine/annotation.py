@@ -581,6 +581,130 @@ def rasterize_physical_mm_stroke(
     return hit_z, hit_y, hit_x
 
 
+def _point_in_polygon_2d_exact(
+    px: np.ndarray,
+    py: np.ndarray,
+    poly_x: np.ndarray,
+    poly_y: np.ndarray,
+) -> np.ndarray:
+    """Vectorized exact even-odd ray-casting point-in-polygon with deterministic boundary inclusion."""
+    n = poly_x.shape[0]
+    inside = np.zeros(px.shape, dtype=bool)
+    on_edge = np.zeros(px.shape, dtype=bool)
+    eps_sq = (1e-9) ** 2
+
+    for i in range(n):
+        j = (i + 1) % n
+        x1 = float(poly_x[i])
+        y1 = float(poly_y[i])
+        x2 = float(poly_x[j])
+        y2 = float(poly_y[j])
+
+        dx = x2 - x1
+        dy = y2 - y1
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq > 1e-24:
+            t = np.clip(((px - x1) * dx + (py - y1) * dy) / seg_len_sq, 0.0, 1.0)
+            cx = x1 + t * dx
+            cy = y1 + t * dy
+            dist_sq = (px - cx) ** 2 + (py - cy) ** 2
+            on_edge |= dist_sq <= eps_sq
+        else:
+            on_edge |= ((px - x1) ** 2 + (py - y1) ** 2) <= eps_sq
+
+        cond = (y1 > py) != (y2 > py)
+        if np.any(cond):
+            x_intersect = x1 + (py - y1) * (x2 - x1) / (dy if abs(dy) > 1e-24 else 1.0)
+            inside ^= cond & (px < x_intersect)
+
+    return inside | on_edge
+
+
+def count_voxels_outside_roi_polygon(
+    *,
+    v2w: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    roi_polygon: dict[str, Any],
+) -> int:
+    """Count modified voxels (cx, cy, cz) falling outside a coplanar slice ROI polygon constraint."""
+    if cx.size == 0:
+        return 0
+    plane = str(roi_polygon.get("plane") or "")
+    if plane == "axial":
+        slice_axis, u_axis = 2, 0
+    elif plane == "coronal":
+        slice_axis, u_axis = 1, 0
+    elif plane == "sagittal":
+        slice_axis, u_axis = 0, 1
+    else:
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            f"Invalid roiPolygon plane '{plane}'.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
+
+    slice_range = roi_polygon.get("sliceRange")
+    if (
+        not isinstance(slice_range, (list, tuple))
+        or len(slice_range) != 2
+        or not all(_is_strict_int(v) for v in slice_range)
+        or int(slice_range[1]) <= int(slice_range[0])
+    ):
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.sliceRange must be a half-open integer pair [start, end) with start < end.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
+    s0, s1 = int(slice_range[0]), int(slice_range[1])
+
+    slice_coords = (cx, cy, cz)[slice_axis]
+    oob_slice = (slice_coords < s0) | (slice_coords >= s1)
+
+    origin = np.array(roi_polygon["planeOriginLPS"], dtype=np.float64)
+    normal = np.array(roi_polygon["normalLPS"], dtype=np.float64)
+    n_norm = float(np.linalg.norm(normal))
+    if not math.isfinite(n_norm) or n_norm <= 1e-12:
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.normalLPS must be a non-zero unit vector.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
+    unit_n = normal / n_norm
+
+    step_u = v2w[:3, u_axis]
+    proj_u = float(np.dot(step_u, unit_n))
+    tang = step_u - proj_u * unit_n
+    if float(np.linalg.norm(tang)) <= 1e-9:
+        cand = np.array([1.0, 0.0, 0.0] if abs(unit_n[0]) < 0.9 else [0.0, 1.0, 0.0], dtype=np.float64)
+        tang = cand - float(np.dot(cand, unit_n)) * unit_n
+    b1 = tang / float(np.linalg.norm(tang))
+    b2 = np.cross(unit_n, b1)
+    b2 = b2 / float(np.linalg.norm(b2))
+
+    pts = np.array(roi_polygon["polygonLPS"], dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 3:
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.polygonLPS must have at least 3 3D LPS vertices.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
+    rel_poly = pts - origin.reshape((1, 3))
+    poly_x = rel_poly @ b1
+    poly_y = rel_poly @ b2
+
+    ijk = np.stack([cx.astype(np.float64), cy.astype(np.float64), cz.astype(np.float64)], axis=1)
+    world = ijk @ v2w[:3, :3].T + v2w[:3, 3].reshape((1, 3))
+    rel_vox = world - origin.reshape((1, 3))
+    vox_px = rel_vox @ b1
+    vox_py = rel_vox @ b2
+
+    inside = _point_in_polygon_2d_exact(vox_px, vox_py, poly_x, poly_y)
+    oob = oob_slice | (~inside)
+    return int(np.count_nonzero(oob))
+
+
 # --- Selective D05 Checkpoint Helpers ---
 
 
@@ -814,6 +938,7 @@ def apply_stroke_operation(
     points_lps = stroke.get("pointsLPS")
     radius_mm = stroke.get("radiusMm")
     roi_ijk = stroke.get("roiIjk")
+    roi_polygon = stroke.get("roiPolygon")
     client_patch_superseded = bool(stroke.get("clientPatchSuperseded", False))
 
     # Step 1: Deterministic physical-mm rasterization & bounds checks (STRICTLY ONCE)
@@ -825,6 +950,28 @@ def apply_stroke_operation(
         radius_mm=radius_mm,
         roi_ijk=roi_ijk,
     )
+
+    if roi_polygon is not None and hit_x.size > 0:
+        oob_poly = count_voxels_outside_roi_polygon(
+            v2w=v2w,
+            cx=hit_x,
+            cy=hit_y,
+            cz=hit_z,
+            roi_polygon=roi_polygon,
+        )
+        if oob_poly > 0:
+            raise AnnotationError(
+                "PERMISSION_DENIED",
+                f"Stroke extends outside authorized roiPolygon ({oob_poly} voxel(s) outside polygon ROI).",
+                details={
+                    "reason": "STROKE_OUT_OF_ROI",
+                    "roiConstraint": "polygon",
+                    "outOfRoiVoxelCount": oob_poly,
+                },
+                suggestions=[
+                    "Restrict all modified voxels strictly inside the authorized comment edit ROI polygon."
+                ],
+            )
 
     # Step 2: Decode target segment mask
     seg_id = str(target_segment["segmentId"])
