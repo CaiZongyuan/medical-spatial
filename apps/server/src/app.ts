@@ -39,6 +39,7 @@ import {
   CoreStoreError,
   OperationRegistry,
   type ProjectExportFaultHooks,
+  type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
   assertRevisionSegmentsAuthorizedForPrincipal,
@@ -84,6 +85,7 @@ export interface ServerAppOptions {
   workerOptions?: WorkerManagerOptions
   workerScheduler?: WorkerScheduler
   resourceBudget?: Partial<CoreResourceBudget>
+  researchExecutorAdapter?: ResearchExecutorAdapter
   m0ProbeOptions?: M0ProbeRouteOptions
   serviceId?: string
   serviceMode?: ServiceMode
@@ -537,6 +539,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         getProjectExportFaultHooks: options.getProjectExportFaultHooks,
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
+        researchExecutorAdapter: options.researchExecutorAdapter,
       },
     )
 
@@ -2222,6 +2225,198 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       return c.json(execution.response, execution.httpStatus)
     } catch (err) {
       return respondError(c, err, "run.recompute")
+    }
+  })
+
+  // --- Research Python Execution Authorization REST Routes (MS-64) ---
+
+  const parseExecPostContext = async (c: Context, routeLabel: string) => {
+    let body: Record<string, unknown> = {}
+    try {
+      const rawText = await c.req.text()
+      if (rawText.trim().length > 0) {
+        const parsed = JSON.parse(rawText) as unknown
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>
+        } else {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            `Request body for ${routeLabel} must be a JSON object.`,
+          )
+        }
+      }
+    } catch (err) {
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Invalid JSON request body for ${routeLabel}.`,
+      )
+    }
+
+    const workspaceId =
+      (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+      c.req.query("workspaceId")?.trim() ||
+      ""
+    const projectId =
+      (typeof body.projectId === "string" && body.projectId.trim()) ||
+      c.req.query("projectId")?.trim() ||
+      ""
+    if (!workspaceId || !projectId) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Both workspaceId and projectId are required for ${routeLabel}.`,
+      )
+    }
+    const idempotencyKey =
+      (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) ||
+      c.req.header("idempotency-key")?.trim() ||
+      undefined
+    const nestedInput =
+      body.input && typeof body.input === "object" && !Array.isArray(body.input)
+        ? (body.input as Record<string, unknown>)
+        : body
+    const {
+      workspaceId: _ws,
+      projectId: _proj,
+      idempotencyKey: _idem,
+      input: _inp,
+      ...fields
+    } = nestedInput
+    return { workspaceId, projectId, idempotencyKey, fields }
+  }
+
+  app.post("/v1/exec/authorizations", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const { workspaceId, projectId, idempotencyKey, fields } =
+        await parseExecPostContext(c, "POST /v1/exec/authorizations")
+      const execution = await operationRegistry.execute({
+        operationId: "exec.requestAuthorization",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: fields,
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.requestAuthorization")
+    }
+  })
+
+  app.post("/v1/exec/authorizations/:id/decide", async (c) => {
+    const authorizationId = c.req.param("id")
+    try {
+      const principal = authenticate(c, authManager)
+      const { workspaceId, projectId, idempotencyKey, fields } =
+        await parseExecPostContext(c, "POST /v1/exec/authorizations/:id/decide")
+      const execution = await operationRegistry.execute({
+        operationId: "exec.decideAuthorization",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: { ...fields, authorizationId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.decideAuthorization")
+    }
+  })
+
+  app.get("/v1/exec/authorizations/:id", async (c) => {
+    const authorizationId = c.req.param("id")
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim() || ""
+      const projectId = c.req.query("projectId")?.trim() || ""
+      if (!workspaceId || !projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameters workspaceId and projectId are required for GET /v1/exec/authorizations/:id.",
+        )
+      }
+      const execution = await operationRegistry.execute({
+        operationId: "exec.inspectAuthorization",
+        principal,
+        workspaceId,
+        projectId,
+        input: { authorizationId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.inspectAuthorization")
+    }
+  })
+
+  app.get("/v1/exec/authorizations", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim() || ""
+      const projectId = c.req.query("projectId")?.trim() || ""
+      if (!workspaceId || !projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameters workspaceId and projectId are required for GET /v1/exec/authorizations.",
+        )
+      }
+      const runId = c.req.query("runId")?.trim()
+      const status = c.req.query("status")?.trim()
+      const requestedBy = c.req.query("requestedBy")?.trim()
+      const cursor = c.req.query("cursor")?.trim()
+      const limitRaw = c.req.query("limit")?.trim()
+      let limit: number | undefined
+      if (limitRaw !== undefined && limitRaw !== "") {
+        const parsed = Number(limitRaw)
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Query parameter limit must be an integer between 1 and 200.",
+            { details: { field: "limit" } },
+          )
+        }
+        limit = parsed
+      }
+
+      const execution = await operationRegistry.execute({
+        operationId: "exec.listAuthorizations",
+        principal,
+        workspaceId,
+        projectId,
+        input: {
+          ...(runId ? { runId } : {}),
+          ...(status ? { status } : {}),
+          ...(requestedBy ? { requestedBy } : {}),
+          ...(cursor ? { cursor } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.listAuthorizations")
+    }
+  })
+
+  app.post("/v1/exec/authorizations/:id/run", async (c) => {
+    const authorizationId = c.req.param("id")
+    try {
+      const principal = authenticate(c, authManager)
+      const { workspaceId, projectId, idempotencyKey, fields } =
+        await parseExecPostContext(
+          c,
+          "POST /v1/exec/authorizations/:id/run",
+        )
+      const execution = await operationRegistry.execute({
+        operationId: "exec.run",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: { ...fields, authorizationId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "exec.run")
     }
   })
 

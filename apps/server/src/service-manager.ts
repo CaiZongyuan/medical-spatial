@@ -15,6 +15,7 @@ import {
   type CoreResourceBudget,
   CoreStoreError,
   type ProjectExportFaultHooks,
+  type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
   acquireOrDiscoverWorkspaceLock,
@@ -46,6 +47,7 @@ export interface EnsureWorkspaceServiceOptions {
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
   resourceBudget?: Partial<CoreResourceBudget>
+  researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
@@ -105,6 +107,7 @@ export interface StartMultiWorkspaceServiceOptions {
   initialCredentials?: IssueCredentialInput[]
   workerOptions?: WorkerManagerOptions
   resourceBudget?: Partial<CoreResourceBudget>
+  researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
@@ -297,6 +300,7 @@ export async function ensureWorkspaceService(
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
     resourceBudget: options.resourceBudget,
+    researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,
@@ -426,6 +430,7 @@ export async function startMultiWorkspaceService(
     persistentWorker: options.persistentWorker ?? false,
     workerOptions: { logger: () => {}, ...options.workerOptions },
     resourceBudget: options.resourceBudget,
+    researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     uploadLimits: options.uploadLimits,
     nowMs: options.nowMs,

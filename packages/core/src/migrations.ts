@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 8 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 9 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -549,6 +549,72 @@ CREATE INDEX IF NOT EXISTS idx_asset_retention_pins_run
   ON asset_retention_pins(run_id, manifest_revision);
 `
 
+const V9_RESEARCH_EXEC_AUTH_SQL = `
+CREATE TABLE IF NOT EXISTS research_exec_authorizations (
+  authorization_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  requested_by TEXT NOT NULL,
+  requested_by_actor_type TEXT NOT NULL CHECK (requested_by_actor_type IN ('human', 'agent', 'service')),
+  comment_grant_id TEXT REFERENCES comment_grants(grant_id),
+  purpose TEXT NOT NULL,
+  expected_outputs_json TEXT NOT NULL,
+  authorization_effect TEXT NOT NULL,
+  code_source TEXT NOT NULL,
+  code_sha256 TEXT NOT NULL,
+  code_byte_length INTEGER NOT NULL CHECK (code_byte_length >= 1),
+  environment_lock_json TEXT NOT NULL,
+  lockfile_sha256 TEXT NOT NULL,
+  input_scope_json TEXT NOT NULL,
+  write_intent TEXT NOT NULL CHECK (write_intent IN ('read_only_stats', 'draft_candidate')),
+  resource_budget_json TEXT NOT NULL,
+  binding_digest_sha256 TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('draft_only', 'pending', 'approved', 'rejected', 'revoked', 'consumed', 'expired')),
+  executor_availability TEXT NOT NULL CHECK (executor_availability IN ('available', 'unavailable')),
+  executor_status_json TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  decided_by TEXT,
+  decided_at TEXT,
+  decision_reason TEXT,
+  consumed_at TEXT,
+  consumed_by TEXT,
+  consumed_by_job_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS research_exec_receipts (
+  execution_id TEXT PRIMARY KEY,
+  authorization_id TEXT NOT NULL UNIQUE REFERENCES research_exec_authorizations(authorization_id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  binding_digest_sha256 TEXT NOT NULL,
+  executed_by TEXT NOT NULL,
+  sandbox_kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed')),
+  exit_code INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+  output_digest_sha256 TEXT,
+  output_byte_length INTEGER NOT NULL CHECK (output_byte_length >= 0),
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  output_artifacts_json TEXT NOT NULL DEFAULT '[]',
+  error_code TEXT,
+  error_message TEXT,
+  executed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_exec_auth_project_order
+  ON research_exec_authorizations(project_id, created_at DESC, authorization_id);
+CREATE INDEX IF NOT EXISTS idx_research_exec_auth_run
+  ON research_exec_authorizations(run_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_research_exec_auth_status
+  ON research_exec_authorizations(project_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_research_exec_receipts_run
+  ON research_exec_receipts(run_id, executed_at DESC);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -589,6 +655,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 8,
     name: "v8_research_run_archives",
     sql: V8_RESEARCH_RUN_ARCHIVES_SQL,
+  },
+  {
+    version: 9,
+    name: "v9_research_exec_auth",
+    sql: V9_RESEARCH_EXEC_AUTH_SQL,
   },
 ]
 

@@ -172,8 +172,8 @@ describe("MS-39 (RUN-01.b): Research Run Evidence Archive, Read-Only Replay & In
       workspaceId: "ws-ms39",
     })
     openStores.push(store)
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(8)
-    expect(store.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(8)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(9)
+    expect(store.getWorkspaceInfo().sqlite.schemaUserVersion).toBe(9)
     expect(store.verifyWorkspace().ok).toBe(true)
 
     const migratedRun = store.getResearchRun("run-v7-migrated")

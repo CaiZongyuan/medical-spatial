@@ -126,6 +126,10 @@ const ASK_ALLOWED_OPERATIONS: readonly string[] = [
   "run.listEvents",
   "run.archive",
   "run.replay",
+  "exec.requestAuthorization",
+  "exec.inspectAuthorization",
+  "exec.listAuthorizations",
+  "exec.run",
 ]
 
 const EDIT_ALLOWED_OPERATIONS: readonly string[] = [

@@ -98,6 +98,8 @@ import {
   type ExportWorkerAdapter,
   registerBuiltinExportOperations,
 } from "./export-operations.js"
+import type { ResearchExecutorAdapter } from "./exec-adapter.js"
+import { registerBuiltinExecOperations } from "./exec-operations.js"
 import {
   type ProjectExportFaultHooks,
   registerBuiltinProjectExportOperations,
@@ -2582,6 +2584,7 @@ export function registerDefaultCoreOperations(
     checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
+    researchExecutorAdapter?: ResearchExecutorAdapter
     hasLiveUiSession?: (ctx: {
       readonly workspaceId: string
       readonly projectId: string
@@ -2666,6 +2669,11 @@ export function registerDefaultCoreOperations(
   })
   registerBuiltinCommentOperations(registry)
   registerBuiltinRunOperations(registry)
+  registerBuiltinExecOperations(registry, {
+    researchExecutorAdapter: options?.researchExecutorAdapter,
+    nowMs: options?.nowMs,
+    now: options?.now,
+  })
   registerBuiltinSegmentOpsOperations(registry, {
     segmentOpsWorkerAdapter:
       options?.workerAdapter &&

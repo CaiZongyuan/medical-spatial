@@ -574,11 +574,39 @@ import {
   ProjectInspectExportOutputSchema,
   ProjectPackageManifestSchema,
 } from "./project-package.js"
+import {
+  ExecAuthorizationCardSchema,
+  ExecAuthorizationStatusSchema,
+  ExecDecideAuthorizationInputSchema,
+  ExecDecideAuthorizationOutputSchema,
+  ExecDecisionSchema,
+  ExecEnvironmentLockSchema,
+  ExecExecutionReceiptSchema,
+  ExecExecutorAvailabilitySchema,
+  ExecExecutorStatusSchema,
+  ExecExpectedOutputKindSchema,
+  ExecExpectedOutputsSchema,
+  ExecInputScopeInputSchema,
+  ExecInputScopeSchema,
+  ExecInspectAuthorizationInputSchema,
+  ExecInspectAuthorizationOutputSchema,
+  ExecListAuthorizationsInputSchema,
+  ExecListAuthorizationsOutputSchema,
+  ExecPinnedInputRevisionInputSchema,
+  ExecPinnedInputRevisionSchema,
+  ExecRequestAuthorizationInputSchema,
+  ExecRequestAuthorizationOutputSchema,
+  ExecResourceBudgetSchema,
+  ExecRunInputSchema,
+  ExecRunOutputSchema,
+  ExecWriteIntentSchema,
+} from "./exec.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
 export * from "./comments.js"
 export * from "./dicom-decode.js"
+export * from "./exec.js"
 export * from "./export.js"
 export * from "./history.js"
 export * from "./io-ct.js"
@@ -1282,6 +1310,31 @@ export interface ContractJsonSchemas {
     ProjectInspectExportInput: Record<string, unknown>
     ProjectInspectExportOutput: Record<string, unknown>
     ProjectBundleVerifyReport: Record<string, unknown>
+    ExecAuthorizationStatus: Record<string, unknown>
+    ExecDecision: Record<string, unknown>
+    ExecWriteIntent: Record<string, unknown>
+    ExecExpectedOutputKind: Record<string, unknown>
+    ExecExecutorAvailability: Record<string, unknown>
+    ExecEnvironmentLock: Record<string, unknown>
+    ExecPinnedInputRevisionInput: Record<string, unknown>
+    ExecPinnedInputRevision: Record<string, unknown>
+    ExecInputScopeInput: Record<string, unknown>
+    ExecInputScope: Record<string, unknown>
+    ExecResourceBudget: Record<string, unknown>
+    ExecExpectedOutputs: Record<string, unknown>
+    ExecExecutorStatus: Record<string, unknown>
+    ExecExecutionReceipt: Record<string, unknown>
+    ExecAuthorizationCard: Record<string, unknown>
+    ExecRequestAuthorizationInput: Record<string, unknown>
+    ExecRequestAuthorizationOutput: Record<string, unknown>
+    ExecDecideAuthorizationInput: Record<string, unknown>
+    ExecDecideAuthorizationOutput: Record<string, unknown>
+    ExecInspectAuthorizationInput: Record<string, unknown>
+    ExecInspectAuthorizationOutput: Record<string, unknown>
+    ExecListAuthorizationsInput: Record<string, unknown>
+    ExecListAuthorizationsOutput: Record<string, unknown>
+    ExecRunInput: Record<string, unknown>
+    ExecRunOutput: Record<string, unknown>
   }
 }
 
@@ -2976,6 +3029,91 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ProjectBundleVerifyReport: z.toJSONSchema(
         ProjectBundleVerifyReportSchema,
       ) as Record<string, unknown>,
+      ExecAuthorizationStatus: z.toJSONSchema(
+        ExecAuthorizationStatusSchema,
+      ) as Record<string, unknown>,
+      ExecDecision: z.toJSONSchema(ExecDecisionSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecWriteIntent: z.toJSONSchema(ExecWriteIntentSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecExpectedOutputKind: z.toJSONSchema(
+        ExecExpectedOutputKindSchema,
+      ) as Record<string, unknown>,
+      ExecExecutorAvailability: z.toJSONSchema(
+        ExecExecutorAvailabilitySchema,
+      ) as Record<string, unknown>,
+      ExecEnvironmentLock: z.toJSONSchema(ExecEnvironmentLockSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecPinnedInputRevisionInput: z.toJSONSchema(
+        ExecPinnedInputRevisionInputSchema,
+      ) as Record<string, unknown>,
+      ExecPinnedInputRevision: z.toJSONSchema(
+        ExecPinnedInputRevisionSchema,
+      ) as Record<string, unknown>,
+      ExecInputScopeInput: z.toJSONSchema(ExecInputScopeInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecInputScope: z.toJSONSchema(ExecInputScopeSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecResourceBudget: z.toJSONSchema(ExecResourceBudgetSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecExpectedOutputs: z.toJSONSchema(ExecExpectedOutputsSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecExecutorStatus: z.toJSONSchema(ExecExecutorStatusSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecExecutionReceipt: z.toJSONSchema(
+        ExecExecutionReceiptSchema,
+      ) as Record<string, unknown>,
+      ExecAuthorizationCard: z.toJSONSchema(
+        ExecAuthorizationCardSchema,
+      ) as Record<string, unknown>,
+      ExecRequestAuthorizationInput: z.toJSONSchema(
+        ExecRequestAuthorizationInputSchema,
+      ) as Record<string, unknown>,
+      ExecRequestAuthorizationOutput: z.toJSONSchema(
+        ExecRequestAuthorizationOutputSchema,
+      ) as Record<string, unknown>,
+      ExecDecideAuthorizationInput: z.toJSONSchema(
+        ExecDecideAuthorizationInputSchema,
+      ) as Record<string, unknown>,
+      ExecDecideAuthorizationOutput: z.toJSONSchema(
+        ExecDecideAuthorizationOutputSchema,
+      ) as Record<string, unknown>,
+      ExecInspectAuthorizationInput: z.toJSONSchema(
+        ExecInspectAuthorizationInputSchema,
+      ) as Record<string, unknown>,
+      ExecInspectAuthorizationOutput: z.toJSONSchema(
+        ExecInspectAuthorizationOutputSchema,
+      ) as Record<string, unknown>,
+      ExecListAuthorizationsInput: z.toJSONSchema(
+        ExecListAuthorizationsInputSchema,
+      ) as Record<string, unknown>,
+      ExecListAuthorizationsOutput: z.toJSONSchema(
+        ExecListAuthorizationsOutputSchema,
+      ) as Record<string, unknown>,
+      ExecRunInput: z.toJSONSchema(ExecRunInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecRunOutput: z.toJSONSchema(ExecRunOutputSchema) as Record<
+        string,
+        unknown
+      >,
     },
   }
 }
