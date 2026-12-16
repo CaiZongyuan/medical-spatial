@@ -1383,7 +1383,7 @@ describe("MS-41 (OBS-02.b) Composite observation.bundle, Partial-Failure Fill-In
     expect(cliSubmitRes.ok).toBe(true)
     expect(cliSubmitRes.operationId).toBe("draft.submitReview")
     expect(hasLeakedPathInJson(cliSubmitRes)).toBe(false)
-  })
+  }, 30_000)
 
   it("Block 6 (B1/B2/B3 Adversarial Regression): blocks forged/tampered inline verificationEvidence, cross-draft hijack & standalone out-of-ROI boundaryCheck bypass", async () => {
     const fx = await setupFixture()

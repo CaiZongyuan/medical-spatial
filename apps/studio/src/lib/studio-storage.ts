@@ -1,7 +1,13 @@
 import {
+  type ArtifactRef,
   containsLocalFilesystemPath,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
+import {
+  type StudioEmbedBootConfig,
+  parseEmbedArtifactRef,
+  parseStrictEmbedOrigin,
+} from "./studio-embed-bridge"
 import type {
   StudioConnectionConfig,
   StudioPersistedWorkspaceState,
@@ -28,10 +34,14 @@ export interface BootstrapResolution {
   readonly connection: StudioConnectionConfig
   readonly scrubbedUrlToken: boolean
   readonly explicitUrlAuthProvided: boolean
+  readonly embed: StudioEmbedBootConfig
   readonly initialRouteHint: {
     readonly view?: StudioView
     readonly projectId?: string
     readonly volumeId?: string
+    readonly volumeRef?: ArtifactRef
+    readonly segmentationRef?: ArtifactRef
+    readonly commentId?: string
     readonly sliceIndex?: number
   } | null
 }
@@ -145,6 +155,9 @@ export function resolveAndScrubBootstrap(props: {
   initialWorkspaceId?: string
   initialToken?: string
   initialSessionToken?: string
+  embedMode?: boolean
+  allowedParentOrigin?: string
+  readOnly?: boolean
 }): BootstrapResolution {
   const stored = loadSessionConnection()
   let urlBaseUrl: string | undefined
@@ -153,6 +166,13 @@ export function resolveAndScrubBootstrap(props: {
   let urlSessionToken: string | undefined
   let scrubbedUrlToken = false
   let initialRouteHint: BootstrapResolution["initialRouteHint"] = null
+  let urlEmbedEnabled = false
+  let rawUrlParentOrigin: string | undefined
+  let urlReadOnly = false
+  let urlProjectId: string | undefined
+  let urlVolumeRef: ArtifactRef | undefined
+  let urlSegmentationRef: ArtifactRef | undefined
+  let urlCommentId: string | undefined
 
   if (typeof window !== "undefined") {
     const url = new URL(window.location.href)
@@ -166,9 +186,30 @@ export function resolveAndScrubBootstrap(props: {
     urlToken = params.get("token")?.trim() || undefined
     urlSessionToken = params.get("sessionToken")?.trim() || undefined
 
+    const rawEmbed = params.get("embed")?.trim().toLowerCase()
+    const rawEmbedMode = params.get("embedMode")?.trim().toLowerCase()
+    urlEmbedEnabled =
+      rawEmbed === "1" ||
+      rawEmbed === "true" ||
+      rawEmbedMode === "iframe"
+    rawUrlParentOrigin =
+      params.get("parentOrigin")?.trim() ||
+      params.get("allowedParentOrigin")?.trim() ||
+      undefined
+    const rawReadOnly = params.get("readOnly")?.trim().toLowerCase()
+    urlReadOnly = rawReadOnly === "1" || rawReadOnly === "true"
+
     const rawView = params.get("view")?.trim() as StudioView | undefined
     const rawProjectId = params.get("projectId")?.trim() || undefined
-    const rawVolumeId = params.get("volumeId")?.trim() || undefined
+    urlProjectId = rawProjectId
+    const parsedVolumeRef = parseEmbedArtifactRef(params.get("volumeRef"))
+    const parsedSegRef = parseEmbedArtifactRef(params.get("segmentationRef"))
+    urlVolumeRef = parsedVolumeRef ?? undefined
+    urlSegmentationRef = parsedSegRef ?? undefined
+    urlCommentId = params.get("commentId")?.trim() || undefined
+
+    const rawVolumeId =
+      params.get("volumeId")?.trim() || parsedVolumeRef?.id || undefined
     const rawSlice = params.get("slice")?.trim()
     const parsedSlice =
       rawSlice !== undefined && /^\d+$/.test(rawSlice)
@@ -179,12 +220,18 @@ export function resolveAndScrubBootstrap(props: {
       (rawView && VALID_VIEWS.has(rawView)) ||
       rawProjectId ||
       rawVolumeId ||
+      urlVolumeRef ||
+      urlSegmentationRef ||
+      urlCommentId ||
       parsedSlice !== undefined
     ) {
       initialRouteHint = {
         ...(rawView && VALID_VIEWS.has(rawView) ? { view: rawView } : {}),
         ...(rawProjectId ? { projectId: rawProjectId } : {}),
         ...(rawVolumeId ? { volumeId: rawVolumeId } : {}),
+        ...(urlVolumeRef ? { volumeRef: urlVolumeRef } : {}),
+        ...(urlSegmentationRef ? { segmentationRef: urlSegmentationRef } : {}),
+        ...(urlCommentId ? { commentId: urlCommentId } : {}),
         ...(parsedSlice !== undefined ? { sliceIndex: parsedSlice } : {}),
       }
     }
@@ -201,6 +248,22 @@ export function resolveAndScrubBootstrap(props: {
         // Ignore in restricted history contexts.
       }
     }
+  }
+
+  const embedEnabled = Boolean(props.embedMode || urlEmbedEnabled)
+  const rawParentOrigin = props.allowedParentOrigin ?? rawUrlParentOrigin
+  const parsedParentOrigin = parseStrictEmbedOrigin(rawParentOrigin)
+  const embed: StudioEmbedBootConfig = {
+    enabled: embedEnabled,
+    allowedParentOrigin: parsedParentOrigin,
+    invalidParentOriginProvided: Boolean(
+      embedEnabled && rawParentOrigin && !parsedParentOrigin,
+    ),
+    readOnly: Boolean(props.readOnly || urlReadOnly),
+    ...(urlProjectId ? { initialProjectId: urlProjectId } : {}),
+    ...(urlVolumeRef ? { initialVolumeRef: urlVolumeRef } : {}),
+    ...(urlSegmentationRef ? { initialSegmentationRef: urlSegmentationRef } : {}),
+    ...(urlCommentId ? { initialCommentId: urlCommentId } : {}),
   }
 
   const explicitUrlAuthProvided = Boolean(urlToken || urlSessionToken)
@@ -251,6 +314,7 @@ export function resolveAndScrubBootstrap(props: {
     connection,
     scrubbedUrlToken,
     explicitUrlAuthProvided,
+    embed,
     initialRouteHint,
   }
 }

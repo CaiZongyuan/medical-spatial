@@ -139,6 +139,12 @@ export interface MedicalMprViewportProps {
         } | null)
       | null,
   ) => void
+  readonly onFrameRendered?: (info: {
+    readonly plane: MprPlane
+    readonly sliceIndex: number
+    readonly widthPx: number
+    readonly heightPx: number
+  }) => void
 }
 
 interface ActiveStrokeState {
@@ -214,7 +220,10 @@ export function MedicalMprViewport({
   onAddCommentRoiPoint,
   onFinalizeCommentRoi,
   onRegisterRenderLayerCapture,
+  onFrameRendered,
 }: MedicalMprViewportProps) {
+  const onFrameRenderedRef = React.useRef(onFrameRendered)
+  onFrameRenderedRef.current = onFrameRendered
   const stageRef = React.useRef<HTMLDivElement | null>(null)
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const offscreenRef = React.useRef<HTMLCanvasElement | null>(null)
@@ -539,6 +548,14 @@ export function MedicalMprViewport({
           drawRect.drawW,
           drawRect.drawH,
         )
+
+        // Emit frameShown callback STRICTLY AFTER real medical pixels are drawn on canvas!
+        onFrameRenderedRef.current?.({
+          plane,
+          sliceIndex,
+          widthPx: planeDesc.width,
+          heightPx: planeDesc.height,
+        })
 
         // Display-only accessible contour line styles on canvasRef (Cyan solid=Added, Orange dashed=Removed, Yellow dotted=Retained)
         if (diffClassMap) {

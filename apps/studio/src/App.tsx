@@ -39,6 +39,10 @@ import {
 } from "@/components/ProjectExchangePanel"
 import { ResearchHistoryView } from "@/components/ResearchHistoryView"
 import {
+  RecoveredCoreJobsBanner,
+  WorkerRecoveryBanner,
+} from "@/components/RuntimeDiagnosticsBanner"
+import {
   StudyWorkspaceView,
   type StudyUnsavedGuardState,
 } from "@/components/StudyWorkspaceView"
@@ -74,6 +78,15 @@ import {
   type StreamingImportOutcome,
 } from "@/lib/studio-core"
 import {
+  type EmbedCommentCreatedPayload,
+  type EmbedCommentFocusedPayload,
+  type EmbedFocusCommentPayload,
+  type EmbedFrameShownPayload,
+  type EmbedOpenPayload,
+  type EmbedRevisionCommittedPayload,
+  StudioEmbedBridge,
+} from "@/lib/studio-embed-bridge"
+import {
   createEmptyWorkspaceState,
   loadPersistedWorkspaceState,
   pruneRecentPositionsByAuthorization,
@@ -100,6 +113,10 @@ export interface StudioAppProps {
   readonly initialToken?: string
   readonly initialSessionToken?: string
   readonly fetchImpl?: typeof globalThis.fetch
+  readonly embedMode?: boolean
+  readonly allowedParentOrigin?: string
+  readonly embedParentWindow?: MessageEventSource | null
+  readonly readOnly?: boolean
 }
 
 function statusBadgeVariant(
@@ -139,6 +156,10 @@ function StudioWorkbenchShell({
   initialToken,
   initialSessionToken,
   fetchImpl,
+  embedMode,
+  allowedParentOrigin,
+  embedParentWindow,
+  readOnly,
 }: StudioAppProps) {
   const { theme, setTheme } = useTheme()
 
@@ -149,7 +170,29 @@ function StudioWorkbenchShell({
       initialWorkspaceId,
       initialToken,
       initialSessionToken,
+      embedMode,
+      allowedParentOrigin,
+      readOnly,
     }),
+  )
+
+  const [embedReadOnly, setEmbedReadOnly] = React.useState<boolean>(
+    bootstrap.embed.readOnly,
+  )
+  const [explicitWorkerError, setExplicitWorkerError] = React.useState<string | null>(
+    null,
+  )
+  const [isRecoveringWorker, setIsRecoveringWorker] = React.useState(false)
+  const [focusCommentCommand, setFocusCommentCommand] = React.useState<{
+    readonly commentId: string
+    readonly nonce: number
+    readonly requestId?: string
+  } | null>(null)
+  const embedBridgeRef = React.useRef<StudioEmbedBridge | null>(null)
+  const embedSessionIdRef = React.useRef<string | null>(null)
+  const embedOpenGenRef = React.useRef<number>(0)
+  const [embedSessionIdState, setEmbedSessionIdState] = React.useState<string | null>(
+    null,
   )
 
   const [connection, setConnection] = React.useState<StudioConnectionConfig>(
@@ -179,6 +222,7 @@ function StudioWorkbenchShell({
     readonly draftId: string | null
     readonly sliceIndex: number
     readonly initialReviewId?: string | null
+    readonly initialCommentId?: string | null
   } | null>(null)
   const [projectPendingReviews, setProjectPendingReviews] = React.useState<
     Readonly<Record<string, number>>
@@ -239,10 +283,11 @@ function StudioWorkbenchShell({
   const hasRestoredInitialStateRef = React.useRef(false)
   const activeStudyTargetRef = React.useRef<typeof activeStudyTarget>(null)
 
-  // Unsaved-leave guard state for active Study edits (MS-25 AC2).
+  // Unsaved-leave guard state for active Study edits (MS-25 AC2 & MS-63 AC2).
   const unsavedGuardRef = React.useRef<StudyUnsavedGuardState>({
     dirty: false,
     unconfirmedCount: 0,
+    activeDraftId: null,
     commitLifecycle: "idle",
     discardPending: () => {},
   })
@@ -256,6 +301,13 @@ function StudioWorkbenchShell({
   const handleStudyUnsavedStateChange = React.useCallback(
     (next: StudyUnsavedGuardState) => {
       unsavedGuardRef.current = next
+      embedBridgeRef.current?.emitDirtyChanged({
+        projectId: activeStudyTargetRef.current?.projectId ?? null,
+        dirty: next.dirty,
+        pendingStrokeCount: next.unconfirmedCount,
+        activeDraftId: next.activeDraftId,
+        commitLifecycle: next.commitLifecycle,
+      })
     },
     [],
   )
@@ -286,6 +338,7 @@ function StudioWorkbenchShell({
     unsavedGuardRef.current = {
       dirty: false,
       unconfirmedCount: 0,
+      activeDraftId: null,
       commitLifecycle: "idle",
       discardPending: () => {},
     }
@@ -419,11 +472,17 @@ function StudioWorkbenchShell({
                   projectId: matched.projectId,
                   volumeId: matched.volumeRef.id,
                   volumeRevision: matched.volumeRef.revision,
-                  segmentationId: matched.segmentations[0]?.ref.id ?? null,
+                  segmentationId:
+                    hint.segmentationRef?.id ??
+                    matched.segmentations[0]?.ref.id ??
+                    null,
                   segmentationRevision:
-                    matched.segmentations[0]?.ref.revision ?? null,
+                    hint.segmentationRef?.revision ??
+                    matched.segmentations[0]?.ref.revision ??
+                    null,
                   draftId: matched.drafts[0]?.draftId ?? null,
                   sliceIndex: defaultSlice,
+                  ...(hint.commentId ? { initialCommentId: hint.commentId } : {}),
                 }
               } else {
                 nextView = "project"
@@ -588,6 +647,11 @@ function StudioWorkbenchShell({
 
   // Initial load on mount
   React.useEffect(() => {
+    // In iframe embed mode with no initial token yet, wait for the host's `open` command!
+    if (bootstrap.embed.enabled && !connection.token && !connection.sessionToken) {
+      setIsLoadingWorkspace(false)
+      return
+    }
     let active = true
     queueMicrotask(() => {
       if (active) {
@@ -1266,6 +1330,345 @@ function StudioWorkbenchShell({
     [clearAuthenticatedScope, refreshWorkspace],
   )
 
+  const handleRecoverWorker = React.useCallback(async () => {
+    setIsRecoveringWorker(true)
+    try {
+      const fetchFn = fetchImpl ?? globalThis.fetch
+      const base = connection.baseUrl.replace(/\/+$/, "")
+      const headers: Record<string, string> = {}
+      if (connection.sessionToken) {
+        headers["X-MS-Session"] = connection.sessionToken
+      } else if (connection.token) {
+        headers["Authorization"] = `Bearer ${connection.token}`
+      }
+      await fetchFn(`${base}/v1/worker/recover`, {
+        method: "POST",
+        headers,
+      })
+      setExplicitWorkerError(null)
+      await refreshWorkspace(undefined, { preserveCurrentRoute: true })
+    } catch {
+      await refreshWorkspace(undefined, { preserveCurrentRoute: true })
+    } finally {
+      setIsRecoveringWorker(false)
+    }
+  }, [connection, fetchImpl, refreshWorkspace])
+
+  const snapshotRef = React.useRef<StudioWorkspaceSnapshot | null>(snapshot)
+  snapshotRef.current = snapshot
+  const connectionRef = React.useRef<StudioConnectionConfig>(connection)
+  connectionRef.current = connection
+  const refreshWorkspaceRef = React.useRef(refreshWorkspace)
+  refreshWorkspaceRef.current = refreshWorkspace
+  const openStudyRef = React.useRef(openStudy)
+  openStudyRef.current = openStudy
+  const clearAuthenticatedScopeRef = React.useRef(clearAuthenticatedScope)
+  clearAuthenticatedScopeRef.current = clearAuthenticatedScope
+
+  const handleEmbedOpen = React.useCallback(
+    async (
+      payload: EmbedOpenPayload,
+      ctx: { readonly sessionId: string; readonly requestId?: string },
+    ) => {
+      if (embedSessionIdRef.current !== ctx.sessionId) return
+      const openGen = ++embedOpenGenRef.current
+      if (payload.readOnly !== undefined) {
+        setEmbedReadOnly(payload.readOnly)
+        embedBridgeRef.current?.setReadOnly(payload.readOnly)
+      }
+
+      // Strictly isolate prior project state before switching projects or credentials.
+      const prevStudyTarget = activeStudyTargetRef.current
+      if (prevStudyTarget && prevStudyTarget.projectId !== payload.projectId) {
+        unsavedGuardRef.current.discardPending()
+        activeStudyTargetRef.current = null
+        setActiveStudyTarget(null)
+        setActiveProjectId(null)
+      }
+
+      // Apply optional auth credential / workspace override in memory (NEVER into URL!)
+      let effectiveSnap = snapshotRef.current
+      const curConn = connectionRef.current
+      const authChanged = Boolean(
+        payload.authToken ||
+          payload.sessionToken ||
+          (payload.workspaceId && payload.workspaceId !== curConn.workspaceId),
+      )
+
+      if (authChanged || !effectiveSnap) {
+        let nextToken = curConn.token
+        let nextSessionToken = curConn.sessionToken
+        if (payload.sessionToken) {
+          nextSessionToken = payload.sessionToken
+          nextToken = undefined
+        } else if (payload.authToken) {
+          if (payload.authToken.startsWith("ms_browser_")) {
+            nextSessionToken = payload.authToken
+            nextToken = undefined
+          } else {
+            nextToken = payload.authToken
+            nextSessionToken = undefined
+          }
+        }
+        const nextConn: StudioConnectionConfig = {
+          baseUrl: curConn.baseUrl,
+          workspaceId: payload.workspaceId ?? curConn.workspaceId,
+          ...(nextToken ? { token: nextToken } : {}),
+          ...(nextSessionToken ? { sessionToken: nextSessionToken } : {}),
+        }
+        if (authChanged) {
+          clearAuthenticatedScopeRef.current()
+          setConnection(nextConn)
+          saveSessionConnection(nextConn)
+        }
+        hasRestoredInitialStateRef.current = true
+        effectiveSnap = await refreshWorkspaceRef.current(nextConn, {
+          preserveCurrentRoute: true,
+        })
+        if (
+          embedSessionIdRef.current !== ctx.sessionId ||
+          openGen !== embedOpenGenRef.current
+        ) {
+          return
+        }
+        if (!effectiveSnap) {
+          embedBridgeRef.current?.emitError(
+            {
+              code: "UNAUTHORIZED",
+              message:
+                "Core rejected the session credential or workspace access during embed open.",
+              retryable: false,
+              commandType: "open",
+            },
+            ctx.requestId,
+          )
+          return
+        }
+      }
+
+      const detail = effectiveSnap.projectDetails[payload.projectId]
+      if (!detail) {
+        embedBridgeRef.current?.emitError(
+          {
+            code: "PERMISSION_DENIED",
+            message: `Project "${payload.projectId}" is not authorized or does not exist in this workspace.`,
+            retryable: false,
+            commandType: "open",
+          },
+          ctx.requestId,
+        )
+        return
+      }
+
+      const matchedStudy = payload.volumeRef
+        ? detail.studies.find(
+            (s) =>
+              s.volumeRef.id === payload.volumeRef?.id &&
+              (payload.volumeRef.revision === s.volumeRef.revision ||
+                payload.volumeRef.revision >= 1),
+          )
+        : detail.studies[0]
+
+      if (!matchedStudy) {
+        if (payload.volumeRef) {
+          embedBridgeRef.current?.emitError(
+            {
+              code: "RESOURCE_NOT_FOUND",
+              message: `Pinned volume "${payload.volumeRef.id}@${payload.volumeRef.revision}" was not found in project "${payload.projectId}".`,
+              retryable: false,
+              commandType: "open",
+            },
+            ctx.requestId,
+          )
+          return
+        }
+        setActiveProjectId(payload.projectId)
+        setActiveStudyTarget(null)
+        setActiveView("project")
+        return
+      }
+
+      const pinnedSeg = payload.segmentationRef
+        ? matchedStudy.segmentations.find(
+            (seg) => seg.ref.id === payload.segmentationRef?.id,
+          ) ?? matchedStudy.segmentations[0]
+        : matchedStudy.segmentations[0]
+
+      const nextTarget = {
+        projectId: matchedStudy.projectId,
+        volumeId: matchedStudy.volumeRef.id,
+        volumeRevision: payload.volumeRef?.revision ?? matchedStudy.volumeRef.revision,
+        segmentationId: payload.segmentationRef?.id ?? pinnedSeg?.ref.id ?? null,
+        segmentationRevision:
+          payload.segmentationRef?.revision ?? pinnedSeg?.ref.revision ?? null,
+        draftId: matchedStudy.drafts[0]?.draftId ?? null,
+        sliceIndex: Math.floor(matchedStudy.sliceCount / 2),
+        initialReviewId: null,
+        initialCommentId: null,
+      }
+      activeStudyTargetRef.current = nextTarget
+      setStudyRailOverride(true)
+      setActiveProjectId(matchedStudy.projectId)
+      setActiveStudyTarget(nextTarget)
+      setActiveView("study")
+
+      if (payload.commentId) {
+        setFocusCommentCommand({
+          commentId: payload.commentId,
+          nonce: Date.now() + Math.random(),
+          requestId: ctx.requestId,
+        })
+      }
+    },
+    [],
+  )
+
+  const handleEmbedFocusComment = React.useCallback(
+    async (
+      payload: EmbedFocusCommentPayload,
+      ctx: { readonly sessionId: string; readonly requestId?: string },
+    ) => {
+      if (embedSessionIdRef.current !== ctx.sessionId) return
+      const snap = snapshotRef.current
+      if (!snap || !snap.projectDetails[payload.projectId]) {
+        embedBridgeRef.current?.emitError(
+          {
+            code: "PERMISSION_DENIED",
+            message: `Project "${payload.projectId}" is not authorized in this session.`,
+            retryable: false,
+            commandType: "focusComment",
+          },
+          ctx.requestId,
+        )
+        return
+      }
+      const curTarget = activeStudyTargetRef.current
+      if (!curTarget || curTarget.projectId !== payload.projectId) {
+        const firstStudy = snap.projectDetails[payload.projectId].studies[0]
+        if (!firstStudy) {
+          embedBridgeRef.current?.emitError(
+            {
+              code: "RESOURCE_NOT_FOUND",
+              message: `No study found in project "${payload.projectId}" to focus comment "${payload.commentId}".`,
+              retryable: false,
+              commandType: "focusComment",
+            },
+            ctx.requestId,
+          )
+          return
+        }
+        openStudyRef.current(firstStudy)
+      }
+      setFocusCommentCommand({
+        commentId: payload.commentId,
+        nonce: Date.now() + Math.random(),
+        requestId: ctx.requestId,
+      })
+    },
+    [],
+  )
+
+  // Mount / unmount StudioEmbedBridge cleanly with fresh per-mount sessionId & zero listener leaks!
+  React.useEffect(() => {
+    if (!bootstrap.embed.enabled || !bootstrap.embed.allowedParentOrigin) {
+      return
+    }
+    const bridge = new StudioEmbedBridge({
+      allowedParentOrigin: bootstrap.embed.allowedParentOrigin,
+      readOnly: bootstrap.embed.readOnly,
+      ...(embedParentWindow !== undefined ? { parentWindow: embedParentWindow } : {}),
+      handlers: {
+        onOpen: handleEmbedOpen,
+        onFocusComment: handleEmbedFocusComment,
+        getUnsavedState: () => ({
+          projectId: activeStudyTargetRef.current?.projectId ?? null,
+          dirty: unsavedGuardRef.current.dirty,
+          pendingStrokeCount: unsavedGuardRef.current.unconfirmedCount,
+          activeDraftId: unsavedGuardRef.current.activeDraftId,
+          commitLifecycle: unsavedGuardRef.current.commitLifecycle,
+        }),
+        onCloseTeardown: () => {
+          embedOpenGenRef.current += 1
+          clearAuthenticatedScopeRef.current()
+        },
+      },
+    })
+    embedBridgeRef.current = bridge
+    embedSessionIdRef.current = bridge.sessionId
+    setEmbedSessionIdState(bridge.sessionId)
+    bridge.emitReady()
+
+    return () => {
+      embedOpenGenRef.current += 1
+      bridge.dispose()
+      if (embedBridgeRef.current === bridge) {
+        embedBridgeRef.current = null
+        embedSessionIdRef.current = null
+      }
+    }
+  }, [
+    bootstrap.embed.enabled,
+    bootstrap.embed.allowedParentOrigin,
+    bootstrap.embed.readOnly,
+    embedParentWindow,
+    handleEmbedOpen,
+    handleEmbedFocusComment,
+  ])
+
+  const handleEmbedFrameShown = React.useCallback(
+    (payload: EmbedFrameShownPayload) => {
+      embedBridgeRef.current?.emitFrameShown(payload)
+    },
+    [],
+  )
+
+  const handleEmbedRevisionCommitted = React.useCallback(
+    (payload: EmbedRevisionCommittedPayload) => {
+      embedBridgeRef.current?.emitRevisionCommitted(payload)
+    },
+    [],
+  )
+
+  const handleEmbedCommentCreated = React.useCallback(
+    (payload: EmbedCommentCreatedPayload) => {
+      embedBridgeRef.current?.emitCommentCreated(payload)
+    },
+    [],
+  )
+
+  const handleEmbedCommentFocused = React.useCallback(
+    (payload: EmbedCommentFocusedPayload, requestId?: string) => {
+      embedBridgeRef.current?.emitCommentFocused(payload, requestId)
+    },
+    [],
+  )
+
+  const handleEmbedCommentFocusError = React.useCallback(
+    (info: { readonly code: string; readonly message: string }, requestId?: string) => {
+      embedBridgeRef.current?.emitError(
+        {
+          code: info.code,
+          message: info.message,
+          retryable: false,
+          commandType: "focusComment",
+        },
+        requestId,
+      )
+    },
+    [],
+  )
+
+  const handleEmbedWriteRejected = React.useCallback(
+    (info: { readonly code: string; readonly message: string }) => {
+      embedBridgeRef.current?.emitError({
+        code: info.code,
+        message: info.message,
+        retryable: false,
+      })
+    },
+    [],
+  )
+
   const authorizedProjects = React.useMemo(
     () => snapshot?.projects ?? [],
     [snapshot],
@@ -1387,6 +1790,9 @@ function StudioWorkbenchShell({
       className="flex h-dvh min-h-[600px] w-full overflow-hidden bg-sidebar text-foreground"
       data-testid="studio-shell"
       data-theme-mode={isDark ? "dark" : "light"}
+      data-embed-mode={bootstrap.embed.enabled ? "true" : "false"}
+      data-embed-session-id={embedSessionIdState ?? ""}
+      data-readonly={embedReadOnly ? "true" : "false"}
     >
       {/* Collapsible Left Navigation Rail (Prototype #1 Warm Atelier) */}
       <nav
@@ -1777,6 +2183,33 @@ function StudioWorkbenchShell({
 
         {/* Main Content Surface */}
         <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {/* MS-63 Runtime Diagnostics: Worker Recovery & Reloaded Active Core Jobs */}
+          {(snapshot?.health && snapshot.health.data.worker.status !== "ok") ||
+          explicitWorkerError ||
+          (snapshot?.activeJobs && snapshot.activeJobs.length > 0) ? (
+            <div className="mx-auto flex w-full max-w-6xl flex-col gap-2 px-4 pt-3">
+              <WorkerRecoveryBanner
+                health={snapshot?.health ?? null}
+                explicitWorkerError={explicitWorkerError}
+                isRecovering={isRecoveringWorker}
+                isRechecking={isLoadingWorkspace}
+                onRecoverWorker={() => void handleRecoverWorker()}
+                onRecheckHealth={() =>
+                  void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+                }
+              />
+              {snapshot?.activeJobs && snapshot.activeJobs.length > 0 ? (
+                <RecoveredCoreJobsBanner
+                  activeJobs={snapshot.activeJobs}
+                  isRefreshing={isLoadingWorkspace}
+                  onRefreshJobs={() =>
+                    void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+                  }
+                />
+              ) : null}
+            </div>
+          ) : null}
+
           {/* Global Workspace Error Banner */}
           {workspaceError ? (
             <div className="mx-auto w-full max-w-5xl px-6 pt-6">
@@ -2864,12 +3297,23 @@ function StudioWorkbenchShell({
               study={activeStudy}
               sliceIndex={activeStudyTarget.sliceIndex}
               activeDraftId={activeStudyTarget.draftId}
+              readOnly={embedReadOnly}
+              availableOperationIds={activeProjectDetail?.availableOperationIds}
               initialReviewId={activeStudyTarget.initialReviewId ?? null}
+              initialCommentId={activeStudyTarget.initialCommentId ?? null}
+              focusCommentCommand={focusCommentCommand}
               onPendingReviewCountChange={handlePendingReviewCountChange}
               onSliceChange={handleStudySliceChange}
               onSelectDraft={handleSelectDraft}
               onCreateDraft={handleCreateDraft}
               onDraftHeadUpdated={handleDraftHeadUpdated}
+              onFrameShown={handleEmbedFrameShown}
+              onRevisionCommitted={handleEmbedRevisionCommitted}
+              onCommentCreated={handleEmbedCommentCreated}
+              onCommentFocused={handleEmbedCommentFocused}
+              onCommentFocusError={handleEmbedCommentFocusError}
+              onWriteRejected={handleEmbedWriteRejected}
+              onWorkerUnavailable={(msg) => setExplicitWorkerError(msg)}
               onUnsavedStateChange={handleStudyUnsavedStateChange}
               onOpenImportSeg={(study) =>
                 setImportDialogState({
@@ -2903,6 +3347,7 @@ function StudioWorkbenchShell({
           unsavedGuardRef.current = {
             dirty: false,
             unconfirmedCount: 0,
+            activeDraftId: null,
             commitLifecycle: "idle",
             discardPending: () => {},
           }

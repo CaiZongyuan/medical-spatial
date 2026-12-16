@@ -36,6 +36,11 @@
       "import": "./dist/worker-manager.js",
       "default": "./dist/worker-manager.js"
     },
+    "./web-static": {
+      "types": "./dist/web-static.d.ts",
+      "import": "./dist/web-static.js",
+      "default": "./dist/web-static.js"
+    },
     "./workspace-registry": {
       "types": "./dist/workspace-registry.d.ts",
       "import": "./dist/workspace-registry.js",

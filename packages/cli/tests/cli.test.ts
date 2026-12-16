@@ -1,5 +1,6 @@
+import { EventEmitter } from "node:events"
 import { execFile } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { promisify } from "node:util"
@@ -714,6 +715,104 @@ describe("@medical-spatial/cli (MS-10)", () => {
           cliSource.includes(`sub !== "${sub}"`)
         expect(hasSubCheck, `Missing subcommand "${cmd} ${sub}"`).toBe(true)
       }
+    }
+  })
+
+  it("supports `medical serve` help, loopback/origin validation, and runtime-only server spawning without static server/Studio imports (MS-63)", async () => {
+    const helpCap = makeCaptureIo()
+    expect(await runMedicalCli(["serve", "--help"], helpCap.io)).toBe(0)
+    expect(helpCap.getStdout()).toContain("Usage: medical serve --workspace <dir>")
+    expect(helpCap.getStdout()).toContain("--allowed-embed-origins")
+
+    // Missing --workspace -> exit 2
+    const missingWs = makeCaptureIo()
+    expect(await runMedicalCli(["serve", "--json"], missingWs.io)).toBe(2)
+    expect(JSON.parse(missingWs.getStdout()).error.code).toBe("INVALID_ARGUMENT")
+
+    // Non-loopback --host -> exit 3 PERMISSION_DENIED
+    const badHost = makeCaptureIo()
+    expect(
+      await runMedicalCli(
+        ["serve", "--workspace", "./ws", "--host", "0.0.0.0", "--json"],
+        badHost.io,
+      ),
+    ).toBe(3)
+    expect(JSON.parse(badHost.getStdout()).error.code).toBe("PERMISSION_DENIED")
+
+    // Wildcard --allowed-embed-origins -> exit 2 INVALID_ARGUMENT
+    const badOrigin = makeCaptureIo()
+    expect(
+      await runMedicalCli(
+        [
+          "serve",
+          "--workspace",
+          "./ws",
+          "--allowed-embed-origins",
+          "*",
+          "--json",
+        ],
+        badOrigin.io,
+      ),
+    ).toBe(2)
+    expect(JSON.parse(badOrigin.getStdout()).error.code).toBe("INVALID_ARGUMENT")
+
+    // Valid --web --web-dir --allowed-embed-origins spawns runtime server entry cleanly
+    const tmpDir = mkdtempSync(join(tmpdir(), "ms-cli-serve-"))
+    try {
+      const fakeWebDir = join(tmpDir, "studio-dist")
+      mkdirSync(fakeWebDir, { recursive: true })
+      writeFileSync(join(fakeWebDir, "index.html"), "<!doctype html>", "utf8")
+      const fakeServerEntry = join(tmpDir, "fake-server.mjs")
+      writeFileSync(fakeServerEntry, "// stub", "utf8")
+
+      let spawnedArgs: readonly string[] = []
+      const fakeSpawn = (_cmd: string, args: readonly string[]) => {
+        spawnedArgs = args
+        const child = Object.assign(new EventEmitter(), {
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        })
+        queueMicrotask(() => {
+          child.stdout.emit("data", '{"ok":true,"mode":"serve-web"}\n')
+          child.emit("close", 0)
+        })
+        return child as unknown as ReturnType<
+          typeof import("node:child_process").spawn
+        >
+      }
+
+      const cap = makeCaptureIo()
+      const exitCode = await runMedicalCli(
+        [
+          "serve",
+          "--workspace",
+          join(tmpDir, "ws"),
+          "--port",
+          "46305",
+          "--web",
+          "--web-dir",
+          fakeWebDir,
+          "--allowed-embed-origins",
+          "http://127.0.0.1:46310",
+          "--server-entry",
+          fakeServerEntry,
+          "--json",
+        ],
+        { ...cap.io, spawn: fakeSpawn },
+      )
+      expect(exitCode).toBe(0)
+      expect(spawnedArgs).toContain("--web")
+      expect(spawnedArgs).toContain("--web-dir")
+      expect(spawnedArgs).toContain("--allowed-embed-origins")
+      expect(spawnedArgs).toContain("http://127.0.0.1:46310")
+      expect(spawnedArgs).toContain("46305")
+      expect(JSON.parse(cap.getStdout())).toMatchObject({
+        ok: true,
+        mode: "serve-web",
+      })
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

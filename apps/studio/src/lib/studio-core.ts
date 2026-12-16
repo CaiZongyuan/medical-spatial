@@ -353,6 +353,7 @@ export async function loadAuthorizedWorkspaceSnapshot(
       projectDetails: {},
       allStudies: [],
       activeJobCount: 0,
+      activeJobs: [],
     }
   }
 
@@ -383,6 +384,7 @@ export async function loadAuthorizedWorkspaceSnapshot(
     projectDetails,
     allStudies,
     activeJobCount: wsInspect.activeJobs.length,
+    activeJobs: wsInspect.activeJobs,
   }
 }
 

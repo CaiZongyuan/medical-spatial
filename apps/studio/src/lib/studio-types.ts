@@ -2,6 +2,7 @@ import type {
   ArtifactRef,
   DraftRecord,
   HealthResponse,
+  JobRecord,
   ProjectImportProvenanceRecord,
   ProjectSummary,
   RegularGrid,
@@ -126,6 +127,7 @@ export interface StudioWorkspaceSnapshot {
   readonly projectDetails: Readonly<Record<string, StudioProjectDetail>>
   readonly allStudies: readonly StudioStudyItem[]
   readonly activeJobCount: number
+  readonly activeJobs: readonly JobRecord[]
 }
 
 export interface StudioSearchResults {

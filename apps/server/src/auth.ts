@@ -135,11 +135,60 @@ export interface IssuedCredential {
 }
 
 export interface RequestAuthHeaders {
+  method?: string
   host?: string
   origin?: string
+  referer?: string
+  secFetchSite?: string
   authorization?: string
   sessionToken?: string
   cookie?: string
+}
+
+function extractSameOriginFromBrowserHeaders(
+  headers: RequestAuthHeaders,
+  requestUrl: string,
+): string | null {
+  // Defense-in-depth: only safe read methods (GET / HEAD) may omit the Origin header on same-origin
+  // browser requests per the Fetch spec; state-changing methods (POST/PUT/DELETE) MUST carry Origin.
+  const method = headers.method?.trim().toUpperCase()
+  if (method && method !== "GET" && method !== "HEAD") {
+    return null
+  }
+
+  const hostHeader = headers.host?.trim()
+  let requestOrigin: string | null = null
+  try {
+    const parsed = new URL(requestUrl)
+    const proto = parsed.protocol
+    if (proto !== "http:" && proto !== "https:") return null
+    requestOrigin = hostHeader ? `${proto}//${hostHeader}` : parsed.origin
+  } catch {
+    return null
+  }
+  if (!requestOrigin || !isAllowedLoopbackOrigin(requestOrigin)) {
+    return null
+  }
+
+  // Case 1: Browser-controlled forbidden header Sec-Fetch-Site: same-origin
+  if (headers.secFetchSite?.trim().toLowerCase() === "same-origin") {
+    return requestOrigin
+  }
+
+  // Case 2: Same-origin Referer header matching the loopback request origin
+  const referer = headers.referer?.trim()
+  if (referer) {
+    try {
+      const refUrl = new URL(referer)
+      if (refUrl.origin === requestOrigin) {
+        return requestOrigin
+      }
+    } catch {
+      return null
+    }
+  }
+
+  return null
 }
 
 export class AuthManager {
@@ -355,7 +404,9 @@ export class AuthManager {
           "CLI tokens cannot be presented as browser session credentials.",
         )
       }
-      if (!originHeader || originHeader !== entry.principal.origin) {
+      const effectiveBrowserOrigin =
+        originHeader ?? extractSameOriginFromBrowserHeaders(headers, requestUrl)
+      if (!effectiveBrowserOrigin || effectiveBrowserOrigin !== entry.principal.origin) {
         throw new AuthError(
           403,
           "PERMISSION_DENIED",

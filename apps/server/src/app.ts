@@ -94,6 +94,7 @@ import {
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
 import { WorkerScheduler } from "./worker-scheduler.js"
+import { registerStaticWebRoutes } from "./web-static.js"
 import { WorkspaceRegistry } from "./workspace-registry.js"
 
 export interface ServerAppOptions {
@@ -113,6 +114,8 @@ export interface ServerAppOptions {
   viewSessionRegistry?: LiveViewSessionRegistry
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
+  webDir?: string
+  allowedEmbedOrigins?: readonly string[]
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
@@ -258,8 +261,11 @@ function respondError(
 function authenticate(c: Context, authManager: AuthManager): AuthPrincipal {
   return authManager.authenticateRequest(
     {
+      method: c.req.method,
       host: c.req.header("host"),
       origin: c.req.header("origin"),
+      referer: c.req.header("referer"),
+      secFetchSite: c.req.header("sec-fetch-site"),
       authorization: c.req.header("authorization"),
       sessionToken: c.req.header("x-ms-session"),
       cookie: c.req.header("cookie"),
@@ -4549,6 +4555,13 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   })
 
   registerM0ProbeRoutes(app, options.m0ProbeOptions)
+
+  if (options.webDir) {
+    registerStaticWebRoutes(app, {
+      webDir: options.webDir,
+      allowedEmbedOrigins: options.allowedEmbedOrigins,
+    })
+  }
 
   app.notFound((c) => {
     const body = ApiErrorResponseSchema.parse({
