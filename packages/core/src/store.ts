@@ -64,6 +64,25 @@ import {
   DraftRecordSchema,
   type DraftStatus,
   DraftStatusSchema,
+  EXEC_AUTHORIZATION_EFFECT_NOTICE,
+  type ExecAuthorizationCard,
+  ExecAuthorizationCardSchema,
+  type ExecAuthorizationStatus,
+  type ExecDecision,
+  type ExecEnvironmentLock,
+  ExecEnvironmentLockSchema,
+  type ExecExecutionReceipt,
+  ExecExecutionReceiptSchema,
+  type ExecExecutorAvailability,
+  type ExecExecutorStatus,
+  ExecExecutorStatusSchema,
+  type ExecExpectedOutputs,
+  ExecExpectedOutputsSchema,
+  type ExecInputScope,
+  ExecInputScopeSchema,
+  type ExecResourceBudget,
+  ExecResourceBudgetSchema,
+  type ExecWriteIntent,
   type ExportApprovalStatus,
   type ExportBundleRecord,
   ExportBundleRecordSchema,
@@ -18887,6 +18906,1481 @@ export class WorkspaceStore {
           manifestSha256: archived.manifestSha256,
         }),
       })
+    }
+  }
+
+  // ===========================================================================
+  // MS-64 (EXEC-01.a): Research Python Execution Authorization Cards & Receipts
+  // ===========================================================================
+
+  private selectExecAuthorizationRow(authorizationId: string): {
+    authorization_id: string
+    workspace_id: string
+    project_id: string
+    run_id: string
+    requested_by: string
+    requested_by_actor_type: ActorType
+    comment_grant_id: string | null
+    purpose: string
+    expected_outputs_json: string
+    authorization_effect: string
+    code_source: string
+    code_sha256: string
+    code_byte_length: number
+    environment_lock_json: string
+    lockfile_sha256: string
+    input_scope_json: string
+    write_intent: ExecWriteIntent
+    resource_budget_json: string
+    binding_digest_sha256: string
+    status: ExecAuthorizationStatus
+    executor_availability: ExecExecutorAvailability
+    executor_status_json: string
+    expires_at: string
+    created_at: string
+    updated_at: string
+    decided_by: string | null
+    decided_at: string | null
+    decision_reason: string | null
+    consumed_at: string | null
+    consumed_by: string | null
+    consumed_by_job_id: string | null
+  } | null {
+    if (this.schemaUserVersion < 9) return null
+    const row = this.db
+      .prepare(
+        `SELECT * FROM research_exec_authorizations
+         WHERE authorization_id = ? AND workspace_id = ?`,
+      )
+      .get(authorizationId, this.workspaceId) as
+      | {
+          authorization_id: string
+          workspace_id: string
+          project_id: string
+          run_id: string
+          requested_by: string
+          requested_by_actor_type: ActorType
+          comment_grant_id: string | null
+          purpose: string
+          expected_outputs_json: string
+          authorization_effect: string
+          code_source: string
+          code_sha256: string
+          code_byte_length: number
+          environment_lock_json: string
+          lockfile_sha256: string
+          input_scope_json: string
+          write_intent: ExecWriteIntent
+          resource_budget_json: string
+          binding_digest_sha256: string
+          status: ExecAuthorizationStatus
+          executor_availability: ExecExecutorAvailability
+          executor_status_json: string
+          expires_at: string
+          created_at: string
+          updated_at: string
+          decided_by: string | null
+          decided_at: string | null
+          decision_reason: string | null
+          consumed_at: string | null
+          consumed_by: string | null
+          consumed_by_job_id: string | null
+        }
+      | undefined
+    return row ?? null
+  }
+
+  private selectExecReceiptRow(authorizationId: string): {
+    execution_id: string
+    authorization_id: string
+    workspace_id: string
+    project_id: string
+    run_id: string
+    binding_digest_sha256: string
+    executed_by: string
+    sandbox_kind: string
+    status: "succeeded" | "failed"
+    exit_code: number
+    duration_ms: number
+    output_digest_sha256: string | null
+    output_byte_length: number
+    summary_json: string
+    output_artifacts_json: string
+    error_code: string | null
+    error_message: string | null
+    executed_at: string
+  } | null {
+    if (this.schemaUserVersion < 9) return null
+    const row = this.db
+      .prepare(
+        `SELECT * FROM research_exec_receipts
+         WHERE authorization_id = ? AND workspace_id = ?`,
+      )
+      .get(authorizationId, this.workspaceId) as
+      | {
+          execution_id: string
+          authorization_id: string
+          workspace_id: string
+          project_id: string
+          run_id: string
+          binding_digest_sha256: string
+          executed_by: string
+          sandbox_kind: string
+          status: "succeeded" | "failed"
+          exit_code: number
+          duration_ms: number
+          output_digest_sha256: string | null
+          output_byte_length: number
+          summary_json: string
+          output_artifacts_json: string
+          error_code: string | null
+          error_message: string | null
+          executed_at: string
+        }
+      | undefined
+    return row ?? null
+  }
+
+  private hydrateExecReceiptRow(
+    row: NonNullable<ReturnType<WorkspaceStore["selectExecReceiptRow"]>>,
+  ): ExecExecutionReceipt {
+    return ExecExecutionReceiptSchema.parse({
+      executionId: row.execution_id,
+      authorizationId: row.authorization_id,
+      projectId: row.project_id,
+      runId: row.run_id,
+      bindingDigestSha256: row.binding_digest_sha256,
+      executedBy: row.executed_by,
+      sandboxKind: row.sandbox_kind,
+      status: row.status,
+      exitCode: row.exit_code,
+      durationMs: row.duration_ms,
+      outputDigestSha256: row.output_digest_sha256,
+      outputByteLength: row.output_byte_length,
+      summary: JSON.parse(row.summary_json) as Record<string, unknown>,
+      outputArtifacts: JSON.parse(row.output_artifacts_json) as ArtifactRef[],
+      approvedHeadMutated: false,
+      executedAt: row.executed_at,
+      errorCode: row.error_code,
+      errorMessage: row.error_message,
+    })
+  }
+
+  private hydrateExecAuthorizationRow(
+    row: NonNullable<ReturnType<WorkspaceStore["selectExecAuthorizationRow"]>>,
+    nowMs: number,
+  ): ExecAuthorizationCard {
+    const receiptRow = this.selectExecReceiptRow(row.authorization_id)
+    const receipt = receiptRow ? this.hydrateExecReceiptRow(receiptRow) : null
+    const expiresMs = Date.parse(row.expires_at)
+    const effectiveStatus: ExecAuthorizationStatus =
+      (row.status === "pending" || row.status === "approved") &&
+      Number.isFinite(expiresMs) &&
+      expiresMs <= nowMs
+        ? "expired"
+        : row.status
+
+    return ExecAuthorizationCardSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      authorizationId: row.authorization_id,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      runId: row.run_id,
+      requestedBy: row.requested_by,
+      requestedByActorType: row.requested_by_actor_type,
+      commentGrantId: row.comment_grant_id,
+      purpose: row.purpose,
+      expectedOutputs: ExecExpectedOutputsSchema.parse(
+        JSON.parse(row.expected_outputs_json),
+      ),
+      authorizationEffect: EXEC_AUTHORIZATION_EFFECT_NOTICE,
+      codeSource: row.code_source,
+      codeSha256: row.code_sha256,
+      codeByteLength: row.code_byte_length,
+      environmentLock: ExecEnvironmentLockSchema.parse(
+        JSON.parse(row.environment_lock_json),
+      ),
+      inputScope: ExecInputScopeSchema.parse(JSON.parse(row.input_scope_json)),
+      resourceBudget: ExecResourceBudgetSchema.parse(
+        JSON.parse(row.resource_budget_json),
+      ),
+      bindingDigestSha256: row.binding_digest_sha256,
+      status: effectiveStatus,
+      executorAvailability: row.executor_availability,
+      executorStatus: ExecExecutorStatusSchema.parse(
+        JSON.parse(row.executor_status_json),
+      ),
+      draftPreserved: true,
+      approvedHeadMutated: false,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      decidedBy: row.decided_by,
+      decidedAt: row.decided_at,
+      decisionReason: row.decision_reason,
+      consumedAt: row.consumed_at,
+      consumedBy: row.consumed_by,
+      consumedByJobId: row.consumed_by_job_id,
+      executionReceipt: receipt,
+    })
+  }
+
+  private appendExecRunEventInTx(input: {
+    readonly projectId: string
+    readonly runId: string
+    readonly operationId: string
+    readonly stepId: string
+    readonly stepStatus: "succeeded" | "failed" | "cancelled" | "skipped"
+    readonly actorId: string
+    readonly params: Record<string, unknown>
+    readonly inputs: readonly ArtifactRef[]
+    readonly outputs: readonly ArtifactRef[]
+    readonly receiptOperationId: string | null
+    readonly durationMs: number | null
+    readonly errorCode: string | null
+    readonly errorMessage: string | null
+    readonly workspaceEventType: string
+    readonly workspaceEventPayload: Record<string, unknown>
+    readonly now: string
+  }): {
+    readonly seq: number
+    readonly workspaceEvent: WorkspaceEvent
+    readonly runEvent: ResearchRunEventRecord
+  } | null {
+    const runRow = this.selectResearchRunRow(input.runId)
+    if (!runRow) return null
+    const nextSeq = runRow.latest_seq + 1
+    const nextStepsUsed = runRow.steps_used + 1
+
+    this.db
+      .prepare(
+        `UPDATE research_runs
+         SET latest_seq = ?, steps_used = ?, updated_at = ?
+         WHERE run_id = ? AND workspace_id = ?`,
+      )
+      .run(nextSeq, nextStepsUsed, input.now, input.runId, this.workspaceId)
+
+    const primaryArtifact: ArtifactRef | null =
+      input.outputs[0] ?? input.inputs[0] ?? null
+
+    const workspaceEvent = this.insertEventRowInTx({
+      projectId: input.projectId,
+      eventType: input.workspaceEventType,
+      operationId: input.receiptOperationId,
+      artifactRef: primaryArtifact,
+      actorId: input.actorId,
+      payload: {
+        ...input.workspaceEventPayload,
+        runId: input.runId,
+        seq: nextSeq,
+      },
+      createdAt: input.now,
+    })
+
+    const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    this.db
+      .prepare(
+        `INSERT INTO research_run_events (
+          event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+          event_kind, step_id, parent_step_id, operation_id, operation_version,
+          step_status, actor_id, params_json, inputs_json, outputs_json,
+          receipt_operation_id, job_id, review_id, observation_ref_json,
+          duration_ms, error_code, error_message, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'step.recorded', ?, NULL, ?, '1.0.0', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
+      )
+      .run(
+        eventId,
+        input.runId,
+        this.workspaceId,
+        input.projectId,
+        nextSeq,
+        workspaceEvent.sequence,
+        input.stepId,
+        input.operationId,
+        input.stepStatus,
+        input.actorId,
+        JSON.stringify(input.params),
+        JSON.stringify(input.inputs),
+        JSON.stringify(input.outputs),
+        input.receiptOperationId,
+        input.durationMs,
+        input.errorCode,
+        input.errorMessage,
+        input.now,
+      )
+
+    const runEvent = this.listResearchRunEvents(input.runId, {
+      afterSeq: nextSeq - 1,
+      limit: 1,
+    })[0]
+
+    return {
+      seq: nextSeq,
+      workspaceEvent,
+      runEvent,
+    }
+  }
+
+  getExecAuthorization(
+    authorizationId: string,
+    options?: { readonly nowMs?: number },
+  ): ExecAuthorizationCard | null {
+    this.assertOpen()
+    const row = this.selectExecAuthorizationRow(authorizationId)
+    if (!row) return null
+    const nowMs = options?.nowMs ?? Date.parse(this.nowFn())
+    return this.hydrateExecAuthorizationRow(row, nowMs)
+  }
+
+  listExecAuthorizations(options: {
+    readonly projectId: string
+    readonly runId?: string
+    readonly status?: ExecAuthorizationStatus
+    readonly requestedBy?: string
+    readonly limit?: number
+    readonly cursor?: string
+    readonly nowMs?: number
+  }): {
+    readonly totalCount: number
+    readonly nextCursor: string | null
+    readonly items: ExecAuthorizationCard[]
+  } {
+    this.assertOpen()
+    if (this.schemaUserVersion < 9) {
+      return { totalCount: 0, nextCursor: null, items: [] }
+    }
+    const nowMs = options.nowMs ?? Date.parse(this.nowFn())
+    const clauses: string[] = ["workspace_id = ?", "project_id = ?"]
+    const params: Array<string | number> = [this.workspaceId, options.projectId]
+
+    if (options.runId) {
+      clauses.push("run_id = ?")
+      params.push(options.runId)
+    }
+    if (options.requestedBy) {
+      clauses.push("requested_by = ?")
+      params.push(options.requestedBy)
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM research_exec_authorizations
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at DESC, authorization_id ASC`,
+      )
+      .all(...params) as Array<
+      NonNullable<ReturnType<WorkspaceStore["selectExecAuthorizationRow"]>>
+    >
+
+    const hydrated = rows
+      .map((row) => this.hydrateExecAuthorizationRow(row, nowMs))
+      .filter((card) =>
+        options.status ? card.status === options.status : true,
+      )
+
+    let offset = 0
+    if (options.cursor) {
+      try {
+        const decoded = JSON.parse(
+          Buffer.from(options.cursor, "base64url").toString("utf8"),
+        ) as { offset?: unknown }
+        if (
+          typeof decoded.offset === "number" &&
+          Number.isInteger(decoded.offset) &&
+          decoded.offset >= 0
+        ) {
+          offset = decoded.offset
+        } else {
+          throw new Error("Invalid offset")
+        }
+      } catch {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Pagination cursor for exec.listAuthorizations is invalid.",
+          { details: { field: "cursor" } },
+        )
+      }
+    }
+
+    const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 50)))
+    const page = hydrated.slice(offset, offset + limit)
+    const nextCursor =
+      offset + page.length < hydrated.length
+        ? Buffer.from(
+            JSON.stringify({ offset: offset + page.length }),
+            "utf8",
+          ).toString("base64url")
+        : null
+
+    return {
+      totalCount: hydrated.length,
+      nextCursor,
+      items: page,
+    }
+  }
+
+  markExecAuthorizationExpiredIfNeeded(
+    authorizationId: string,
+    nowIso: string,
+  ): boolean {
+    this.assertOpen()
+    if (this.schemaUserVersion < 9) return false
+    const res = this.db
+      .prepare(
+        `UPDATE research_exec_authorizations
+         SET status = 'expired', updated_at = ?
+         WHERE authorization_id = ?
+           AND workspace_id = ?
+           AND status IN ('pending', 'approved')
+           AND expires_at <= ?`,
+      )
+      .run(nowIso, authorizationId, this.workspaceId, nowIso)
+    return Number(res.changes) > 0
+  }
+
+  createExecAuthorization<TOutput extends Record<string, unknown>>(input: {
+    readonly authorizationId?: string
+    readonly projectId: string
+    readonly runId: string
+    readonly requestedBy: string
+    readonly requestedByActorType: ActorType
+    readonly commentGrantId: string | null
+    readonly purpose: string
+    readonly expectedOutputs: ExecExpectedOutputs
+    readonly codeSource: string
+    readonly codeSha256: string
+    readonly codeByteLength: number
+    readonly environmentLock: ExecEnvironmentLock
+    readonly inputScope: ExecInputScope
+    readonly resourceBudget: ExecResourceBudget
+    readonly bindingDigestSha256: string
+    readonly status: "draft_only" | "pending"
+    readonly executorStatus: ExecExecutorStatus
+    readonly decisionReason: string | null
+    readonly expiresAt: string
+    readonly nowIso: string
+    readonly idempotencyKey: string
+    readonly inputHash: string
+    readonly operationVersion: string
+    readonly buildOutput: (created: {
+      readonly authorization: ExecAuthorizationCard
+      readonly runEventSeq: number
+    }) => TOutput
+  }): {
+    readonly authorization: ExecAuthorizationCard
+    readonly runEventSeq: number
+    readonly output: TOutput
+    readonly receipt: OperationReceipt
+    readonly replayed: boolean
+  } {
+    this.assertOpen()
+    const now = input.nowIso
+    const nowMs = Date.parse(now)
+    const authorizationId =
+      input.authorizationId ??
+      `execauth-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const opReceiptId = `op-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingOp = this.findOperationReceiptRow({
+        scopeKey: input.projectId,
+        projectId: input.projectId,
+        actorId: input.requestedBy,
+        operationName: "exec.requestAuthorization",
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingOp) {
+        if (existingOp.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" for operation "exec.requestAuthorization" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "exec.requestAuthorization",
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existingOp.operation_id,
+              },
+            },
+          )
+        }
+        const replayedReceipt = this.rowToOperationReceipt(existingOp, true)
+        const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+        const parsedOut = replayedOutput as unknown as {
+          authorization: ExecAuthorizationCard
+          runEventSeq: number
+        }
+        this.db.exec("COMMIT;")
+        return {
+          authorization: parsedOut.authorization,
+          runEventSeq: parsedOut.runEventSeq,
+          output: replayedOutput,
+          receipt: replayedReceipt,
+          replayed: true,
+        }
+      }
+
+      const runRow = this.selectResearchRunRow(input.runId)
+      if (!runRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${input.runId}" does not exist.`,
+          { details: { runId: input.runId } },
+        )
+      }
+      if (runRow.project_id !== input.projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Research run "${input.runId}" does not belong to project "${input.projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_RUN",
+              runId: input.runId,
+              projectId: input.projectId,
+            },
+          },
+        )
+      }
+      if (runRow.status !== "running") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Research run "${input.runId}" has status "${runRow.status}"; execution authorizations can only be requested on an active running run.`,
+          {
+            details: {
+              reason: "RUN_NOT_RUNNING",
+              runId: input.runId,
+              status: runRow.status,
+            },
+          },
+        )
+      }
+
+      const collision = this.selectExecAuthorizationRow(authorizationId)
+      if (collision) {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Execution authorization "${authorizationId}" already exists.`,
+          {
+            details: {
+              reason: "EXEC_AUTHORIZATION_ALREADY_EXISTS",
+              authorizationId,
+            },
+          },
+        )
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO research_exec_authorizations (
+            authorization_id, workspace_id, project_id, run_id,
+            requested_by, requested_by_actor_type, comment_grant_id,
+            purpose, expected_outputs_json, authorization_effect,
+            code_source, code_sha256, code_byte_length,
+            environment_lock_json, lockfile_sha256,
+            input_scope_json, write_intent, resource_budget_json,
+            binding_digest_sha256, status,
+            executor_availability, executor_status_json,
+            expires_at, created_at, updated_at,
+            decided_by, decided_at, decision_reason,
+            consumed_at, consumed_by, consumed_by_job_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL)`,
+        )
+        .run(
+          authorizationId,
+          this.workspaceId,
+          input.projectId,
+          input.runId,
+          input.requestedBy,
+          input.requestedByActorType,
+          input.commentGrantId,
+          input.purpose,
+          JSON.stringify(input.expectedOutputs),
+          EXEC_AUTHORIZATION_EFFECT_NOTICE,
+          input.codeSource,
+          input.codeSha256,
+          input.codeByteLength,
+          JSON.stringify(input.environmentLock),
+          input.environmentLock.lockfileSha256,
+          JSON.stringify(input.inputScope),
+          input.inputScope.writeIntent,
+          JSON.stringify(input.resourceBudget),
+          input.bindingDigestSha256,
+          input.status,
+          input.executorStatus.availability,
+          JSON.stringify(input.executorStatus),
+          input.expiresAt,
+          now,
+          now,
+          input.decisionReason,
+        )
+
+      const inputArtifactRefs: ArtifactRef[] =
+        input.inputScope.inputRevisions.map((r) => ({
+          id: r.id,
+          revision: r.revision,
+        }))
+
+      const runEvt = this.appendExecRunEventInTx({
+        projectId: input.projectId,
+        runId: input.runId,
+        operationId: "exec.requestAuthorization",
+        stepId: `step-exec-req-${authorizationId}`.slice(0, 128),
+        stepStatus: input.status === "draft_only" ? "skipped" : "succeeded",
+        actorId: input.requestedBy,
+        params: {
+          execAuthId: authorizationId,
+          execAuthStatus: input.status,
+          execAuthEffect: EXEC_AUTHORIZATION_EFFECT_NOTICE,
+          bindingDigestSha256: input.bindingDigestSha256,
+          codeSha256: input.codeSha256,
+          lockfileSha256: input.environmentLock.lockfileSha256,
+          writeIntent: input.inputScope.writeIntent,
+          expectedOutputKind: input.expectedOutputs.kind,
+          executorAvailability: input.executorStatus.availability,
+          sandboxKind: input.executorStatus.sandboxKind,
+          expiresAt: input.expiresAt,
+          draftPreserved: true,
+          approvedHeadMutated: false,
+        },
+        inputs: inputArtifactRefs,
+        outputs: [],
+        receiptOperationId: opReceiptId,
+        durationMs: 0,
+        errorCode: null,
+        errorMessage: null,
+        workspaceEventType: "exec.authorization.requested",
+        workspaceEventPayload: {
+          execAuthId: authorizationId,
+          status: input.status,
+          bindingDigestSha256: input.bindingDigestSha256,
+          codeSha256: input.codeSha256,
+          executorAvailability: input.executorStatus.availability,
+        },
+        now,
+      })
+      if (!runEvt) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          `Failed to record research run event for execution authorization "${authorizationId}".`,
+        )
+      }
+      emittedWorkspaceEvent = runEvt.workspaceEvent
+      emittedRunEvent = runEvt.runEvent
+
+      const card = this.hydrateExecAuthorizationRow(
+        this.selectExecAuthorizationRow(authorizationId)!,
+        nowMs,
+      )
+      const output = input.buildOutput({
+        authorization: card,
+        runEventSeq: runEvt.seq,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO operations (
+            operation_id, workspace_id, scope_key, project_id, actor_id,
+            operation_name, operation_version, idempotency_key, input_hash,
+            status, artifact_id, artifact_revision, result_json, error_json,
+            created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, 'exec.requestAuthorization', ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
+        )
+        .run(
+          opReceiptId,
+          this.workspaceId,
+          input.projectId,
+          input.projectId,
+          input.requestedBy,
+          input.operationVersion,
+          input.idempotencyKey,
+          input.inputHash,
+          JSON.stringify(output),
+          now,
+          now,
+        )
+
+      const receiptRow = this.db
+        .prepare("SELECT * FROM operations WHERE operation_id = ?")
+        .get(opReceiptId) as unknown as RawOperationRow
+      const receipt = this.rowToOperationReceipt(receiptRow, false)
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+      if (emittedRunEvent) {
+        this.emitRunEventToListeners(emittedRunEvent)
+      }
+      return {
+        authorization: card,
+        runEventSeq: runEvt.seq,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist execution authorization request in SQLite transaction.",
+        { cause: err },
+      )
+    }
+  }
+
+  decideExecAuthorization<TOutput extends Record<string, unknown>>(input: {
+    readonly authorizationId: string
+    readonly projectId: string
+    readonly actorId: string
+    readonly decision: ExecDecision
+    readonly reason: string | null
+    readonly expectedBindingDigestSha256?: string
+    readonly executorStatus: ExecExecutorStatus
+    readonly nowIso: string
+    readonly idempotencyKey: string
+    readonly inputHash: string
+    readonly operationVersion: string
+    readonly buildOutput: (decided: {
+      readonly authorization: ExecAuthorizationCard
+      readonly runEventSeq: number | null
+    }) => TOutput
+  }): {
+    readonly authorization: ExecAuthorizationCard
+    readonly runEventSeq: number | null
+    readonly output: TOutput
+    readonly receipt: OperationReceipt
+    readonly replayed: boolean
+  } {
+    this.assertOpen()
+    const now = input.nowIso
+    const nowMs = Date.parse(now)
+    // Persist any natural expiration BEFORE entering the decision transaction
+    this.markExecAuthorizationExpiredIfNeeded(input.authorizationId, now)
+
+    const opReceiptId = `op-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const existingOp = this.findOperationReceiptRow({
+        scopeKey: input.projectId,
+        projectId: input.projectId,
+        actorId: input.actorId,
+        operationName: "exec.decideAuthorization",
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingOp) {
+        if (existingOp.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" for operation "exec.decideAuthorization" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "exec.decideAuthorization",
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existingOp.operation_id,
+              },
+            },
+          )
+        }
+        const replayedReceipt = this.rowToOperationReceipt(existingOp, true)
+        const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+        const parsedOut = replayedOutput as unknown as {
+          authorization: ExecAuthorizationCard
+          runEventSeq: number | null
+        }
+        this.db.exec("COMMIT;")
+        return {
+          authorization: parsedOut.authorization,
+          runEventSeq: parsedOut.runEventSeq ?? null,
+          output: replayedOutput,
+          receipt: replayedReceipt,
+          replayed: true,
+        }
+      }
+
+      const row = this.selectExecAuthorizationRow(input.authorizationId)
+      if (!row) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Execution authorization "${input.authorizationId}" does not exist.`,
+          { details: { authorizationId: input.authorizationId } },
+        )
+      }
+      if (row.project_id !== input.projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Execution authorization "${input.authorizationId}" does not belong to project "${input.projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_AUTHORIZATION",
+              authorizationId: input.authorizationId,
+              projectId: input.projectId,
+            },
+          },
+        )
+      }
+
+      if (
+        input.expectedBindingDigestSha256 &&
+        input.expectedBindingDigestSha256 !== row.binding_digest_sha256
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Binding digest mismatch while deciding execution authorization "${input.authorizationId}".`,
+          {
+            details: {
+              reason: "EXEC_BINDING_MISMATCH",
+              authorizationId: input.authorizationId,
+              expectedBindingDigestSha256: row.binding_digest_sha256,
+              actualBindingDigestSha256: input.expectedBindingDigestSha256,
+            },
+          },
+        )
+      }
+
+      if (row.status === "consumed") {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Execution authorization "${input.authorizationId}" has already been consumed and cannot be decided again.`,
+          {
+            details: {
+              reason: "EXEC_AUTHORIZATION_ALREADY_CONSUMED",
+              authorizationId: input.authorizationId,
+              status: row.status,
+            },
+          },
+        )
+      }
+
+      if (row.status === "expired") {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Execution authorization "${input.authorizationId}" has expired and requires a fresh request.`,
+          {
+            details: {
+              reason: "EXEC_AUTHORIZATION_EXPIRED",
+              authorizationId: input.authorizationId,
+              expiresAt: row.expires_at,
+            },
+          },
+        )
+      }
+
+      let nextStatus: ExecAuthorizationStatus
+      let stepStatus: "succeeded" | "cancelled" | "skipped"
+      if (input.decision === "approve") {
+        if (input.executorStatus.availability !== "available") {
+          throw new CoreStoreError(
+            "WORKER_UNAVAILABLE",
+            input.executorStatus.reason ??
+              "Isolated research Python executor is unavailable; execution approval is refused while code draft inspection/export remains available.",
+            {
+              retryable: true,
+              details: {
+                reason: "EXEC_EXECUTOR_UNAVAILABLE",
+                authorizationId: input.authorizationId,
+                sandboxKind: input.executorStatus.sandboxKind,
+                draftPreserved: true,
+              },
+            },
+          )
+        }
+        if (row.status !== "pending") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Cannot approve execution authorization "${input.authorizationId}" from status "${row.status}".`,
+            {
+              details: {
+                reason: "EXEC_INVALID_STATE_TRANSITION",
+                authorizationId: input.authorizationId,
+                currentStatus: row.status,
+                requestedDecision: input.decision,
+              },
+            },
+          )
+        }
+        const runRow = this.selectResearchRunRow(row.run_id)
+        if (!runRow || runRow.status !== "running") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Linked research run "${row.run_id}" is not running (status="${runRow?.status ?? "missing"}"); cannot approve execution.`,
+            {
+              details: {
+                reason: "RUN_NOT_RUNNING",
+                runId: row.run_id,
+                status: runRow?.status ?? "missing",
+              },
+            },
+          )
+        }
+        nextStatus = "approved"
+        stepStatus = "succeeded"
+      } else if (input.decision === "reject") {
+        if (row.status !== "pending" && row.status !== "draft_only") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Cannot reject execution authorization "${input.authorizationId}" from status "${row.status}".`,
+            {
+              details: {
+                reason: "EXEC_INVALID_STATE_TRANSITION",
+                authorizationId: input.authorizationId,
+                currentStatus: row.status,
+                requestedDecision: input.decision,
+              },
+            },
+          )
+        }
+        nextStatus = "rejected"
+        stepStatus = "skipped"
+      } else if (input.decision === "save_draft_only") {
+        if (row.status !== "pending" && row.status !== "draft_only") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Cannot save execution authorization "${input.authorizationId}" as draft_only from status "${row.status}".`,
+            {
+              details: {
+                reason: "EXEC_INVALID_STATE_TRANSITION",
+                authorizationId: input.authorizationId,
+                currentStatus: row.status,
+                requestedDecision: input.decision,
+              },
+            },
+          )
+        }
+        nextStatus = "draft_only"
+        stepStatus = "skipped"
+      } else {
+        // revoke
+        if (row.status !== "pending" && row.status !== "approved") {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Cannot revoke execution authorization "${input.authorizationId}" from status "${row.status}".`,
+            {
+              details: {
+                reason: "EXEC_INVALID_STATE_TRANSITION",
+                authorizationId: input.authorizationId,
+                currentStatus: row.status,
+                requestedDecision: input.decision,
+              },
+            },
+          )
+        }
+        nextStatus = "revoked"
+        stepStatus = "cancelled"
+      }
+
+      this.db
+        .prepare(
+          `UPDATE research_exec_authorizations
+           SET status = ?,
+               executor_availability = ?,
+               executor_status_json = ?,
+               decided_by = ?,
+               decided_at = ?,
+               decision_reason = ?,
+               updated_at = ?
+           WHERE authorization_id = ? AND workspace_id = ?`,
+        )
+        .run(
+          nextStatus,
+          input.executorStatus.availability,
+          JSON.stringify(input.executorStatus),
+          input.actorId,
+          now,
+          input.reason,
+          now,
+          input.authorizationId,
+          this.workspaceId,
+        )
+
+      const parsedScope = ExecInputScopeSchema.parse(
+        JSON.parse(row.input_scope_json),
+      )
+      const inputArtifactRefs: ArtifactRef[] = parsedScope.inputRevisions.map(
+        (r) => ({ id: r.id, revision: r.revision }),
+      )
+
+      const runEvt = this.appendExecRunEventInTx({
+        projectId: input.projectId,
+        runId: row.run_id,
+        operationId: "exec.decideAuthorization",
+        stepId:
+          `step-exec-dec-${input.authorizationId}-${input.decision}`.slice(
+            0,
+            128,
+          ),
+        stepStatus,
+        actorId: input.actorId,
+        params: {
+          execAuthId: input.authorizationId,
+          execAuthDecision: input.decision,
+          execAuthStatus: nextStatus,
+          execAuthEffect: EXEC_AUTHORIZATION_EFFECT_NOTICE,
+          decidedBy: input.actorId,
+          bindingDigestSha256: row.binding_digest_sha256,
+          codeSha256: row.code_sha256,
+          lockfileSha256: row.lockfile_sha256,
+          writeIntent: row.write_intent,
+          ...(input.reason ? { decisionReason: input.reason } : {}),
+          draftPreserved: true,
+          approvedHeadMutated: false,
+        },
+        inputs: inputArtifactRefs,
+        outputs: [],
+        receiptOperationId: opReceiptId,
+        durationMs: 0,
+        errorCode: null,
+        errorMessage: null,
+        workspaceEventType: "exec.authorization.decided",
+        workspaceEventPayload: {
+          execAuthId: input.authorizationId,
+          decision: input.decision,
+          status: nextStatus,
+          decidedBy: input.actorId,
+          bindingDigestSha256: row.binding_digest_sha256,
+        },
+        now,
+      })
+
+      emittedWorkspaceEvent = runEvt?.workspaceEvent ?? null
+      emittedRunEvent = runEvt?.runEvent ?? null
+
+      const card = this.hydrateExecAuthorizationRow(
+        this.selectExecAuthorizationRow(input.authorizationId)!,
+        nowMs,
+      )
+      const output = input.buildOutput({
+        authorization: card,
+        runEventSeq: runEvt?.seq ?? null,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO operations (
+            operation_id, workspace_id, scope_key, project_id, actor_id,
+            operation_name, operation_version, idempotency_key, input_hash,
+            status, artifact_id, artifact_revision, result_json, error_json,
+            created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, 'exec.decideAuthorization', ?, ?, ?, 'succeeded', NULL, NULL, ?, NULL, ?, ?)`,
+        )
+        .run(
+          opReceiptId,
+          this.workspaceId,
+          input.projectId,
+          input.projectId,
+          input.actorId,
+          input.operationVersion,
+          input.idempotencyKey,
+          input.inputHash,
+          JSON.stringify(output),
+          now,
+          now,
+        )
+
+      const receiptRow = this.db
+        .prepare("SELECT * FROM operations WHERE operation_id = ?")
+        .get(opReceiptId) as unknown as RawOperationRow
+      const receipt = this.rowToOperationReceipt(receiptRow, false)
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+      if (emittedRunEvent) {
+        this.emitRunEventToListeners(emittedRunEvent)
+      }
+      return {
+        authorization: card,
+        runEventSeq: runEvt?.seq ?? null,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to record execution authorization decision in SQLite transaction.",
+        { cause: err },
+      )
+    }
+  }
+
+  consumeExecAuthorizationCas(input: {
+    readonly authorizationId: string
+    readonly projectId: string
+    readonly actorId: string
+    readonly expectedBindingDigestSha256: string
+    readonly executionId: string
+    readonly nowIso: string
+  }):
+    | { readonly consumed: true; readonly card: ExecAuthorizationCard }
+    | {
+        readonly consumed: false
+        readonly currentStatus: ExecAuthorizationStatus | null
+      } {
+    this.assertOpen()
+    const now = input.nowIso
+    const nowMs = Date.parse(now)
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const updateRes = this.db
+        .prepare(
+          `UPDATE research_exec_authorizations
+           SET status = 'consumed',
+               consumed_at = ?,
+               consumed_by = ?,
+               consumed_by_job_id = ?,
+               updated_at = ?
+           WHERE authorization_id = ?
+             AND workspace_id = ?
+             AND project_id = ?
+             AND status = 'approved'
+             AND binding_digest_sha256 = ?
+             AND expires_at > ?`,
+        )
+        .run(
+          now,
+          input.actorId,
+          input.executionId,
+          now,
+          input.authorizationId,
+          this.workspaceId,
+          input.projectId,
+          input.expectedBindingDigestSha256,
+          now,
+        )
+
+      if (Number(updateRes.changes) !== 1) {
+        const currentRow = this.selectExecAuthorizationRow(
+          input.authorizationId,
+        )
+        if (!currentRow) {
+          this.db.exec("COMMIT;")
+          return { consumed: false, currentStatus: null }
+        }
+        let currentStatus: ExecAuthorizationStatus = currentRow.status
+        if (
+          (currentRow.status === "pending" ||
+            currentRow.status === "approved") &&
+          Date.parse(currentRow.expires_at) <= nowMs
+        ) {
+          this.db
+            .prepare(
+              `UPDATE research_exec_authorizations
+               SET status = 'expired', updated_at = ?
+               WHERE authorization_id = ? AND workspace_id = ?`,
+            )
+            .run(now, input.authorizationId, this.workspaceId)
+          currentStatus = "expired"
+        }
+        this.db.exec("COMMIT;")
+        return { consumed: false, currentStatus }
+      }
+
+      const row = this.selectExecAuthorizationRow(input.authorizationId)!
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId: input.projectId,
+        eventType: "exec.authorization.consumed",
+        operationId: null,
+        artifactRef: null,
+        actorId: input.actorId,
+        payload: {
+          execAuthId: input.authorizationId,
+          executionId: input.executionId,
+          runId: row.run_id,
+          bindingDigestSha256: row.binding_digest_sha256,
+          consumedBy: input.actorId,
+        },
+        createdAt: now,
+      })
+
+      const card = this.hydrateExecAuthorizationRow(row, nowMs)
+      this.db.exec("COMMIT;")
+
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+      return { consumed: true, card }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to atomically consume execution authorization card.",
+        { cause: err },
+      )
+    }
+  }
+
+  recordExecExecutionReceipt(input: {
+    readonly executionId: string
+    readonly authorizationId: string
+    readonly projectId: string
+    readonly runId: string
+    readonly bindingDigestSha256: string
+    readonly executedBy: string
+    readonly sandboxKind: string
+    readonly status: "succeeded" | "failed"
+    readonly exitCode: number
+    readonly durationMs: number
+    readonly outputDigestSha256: string | null
+    readonly outputByteLength: number
+    readonly summary: Record<string, unknown>
+    readonly outputArtifacts: readonly ArtifactRef[]
+    readonly errorCode: string | null
+    readonly errorMessage: string | null
+    readonly nowIso: string
+  }): {
+    readonly authorization: ExecAuthorizationCard
+    readonly receipt: ExecExecutionReceipt
+    readonly runEventSeq: number
+  } {
+    this.assertOpen()
+    const now = input.nowIso
+    const nowMs = Date.parse(now)
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const authRow = this.selectExecAuthorizationRow(input.authorizationId)
+      if (!authRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Execution authorization "${input.authorizationId}" does not exist.`,
+        )
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO research_exec_receipts (
+            execution_id, authorization_id, workspace_id, project_id, run_id,
+            binding_digest_sha256, executed_by, sandbox_kind, status, exit_code,
+            duration_ms, output_digest_sha256, output_byte_length,
+            summary_json, output_artifacts_json, error_code, error_message, executed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.executionId,
+          input.authorizationId,
+          this.workspaceId,
+          input.projectId,
+          input.runId,
+          input.bindingDigestSha256,
+          input.executedBy,
+          input.sandboxKind,
+          input.status,
+          input.exitCode,
+          input.durationMs,
+          input.outputDigestSha256,
+          input.outputByteLength,
+          JSON.stringify(input.summary),
+          JSON.stringify(input.outputArtifacts),
+          input.errorCode,
+          input.errorMessage,
+          now,
+        )
+
+      this.db
+        .prepare(
+          `UPDATE research_exec_authorizations
+           SET updated_at = ?
+           WHERE authorization_id = ? AND workspace_id = ?`,
+        )
+        .run(now, input.authorizationId, this.workspaceId)
+
+      const parsedScope = ExecInputScopeSchema.parse(
+        JSON.parse(authRow.input_scope_json),
+      )
+      const inputArtifactRefs: ArtifactRef[] = parsedScope.inputRevisions.map(
+        (r) => ({ id: r.id, revision: r.revision }),
+      )
+
+      const runEvt = this.appendExecRunEventInTx({
+        projectId: input.projectId,
+        runId: input.runId,
+        operationId: "exec.run",
+        stepId: `step-exec-run-${input.executionId}`.slice(0, 128),
+        stepStatus: input.status === "succeeded" ? "succeeded" : "failed",
+        actorId: input.executedBy,
+        params: {
+          execAuthId: input.authorizationId,
+          executionId: input.executionId,
+          bindingDigestSha256: input.bindingDigestSha256,
+          codeSha256: authRow.code_sha256,
+          lockfileSha256: authRow.lockfile_sha256,
+          writeIntent: authRow.write_intent,
+          sandboxKind: input.sandboxKind,
+          exitCode: input.exitCode,
+          ...(input.outputDigestSha256
+            ? { outputDigestSha256: input.outputDigestSha256 }
+            : {}),
+          outputByteLength: input.outputByteLength,
+          approvedHeadMutated: false,
+        },
+        inputs: inputArtifactRefs,
+        outputs: input.outputArtifacts,
+        receiptOperationId: null,
+        durationMs: input.durationMs,
+        errorCode: input.errorCode,
+        errorMessage: input.errorMessage,
+        workspaceEventType: "exec.execution.completed",
+        workspaceEventPayload: {
+          execAuthId: input.authorizationId,
+          executionId: input.executionId,
+          status: input.status,
+          exitCode: input.exitCode,
+          sandboxKind: input.sandboxKind,
+          bindingDigestSha256: input.bindingDigestSha256,
+        },
+        now,
+      })
+
+      if (!runEvt) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          `Linked research run "${input.runId}" disappeared while recording execution receipt.`,
+        )
+      }
+      emittedWorkspaceEvent = runEvt.workspaceEvent
+      emittedRunEvent = runEvt.runEvent
+
+      const receipt = this.hydrateExecReceiptRow(
+        this.selectExecReceiptRow(input.authorizationId)!,
+      )
+      const authorization = this.hydrateExecAuthorizationRow(
+        this.selectExecAuthorizationRow(input.authorizationId)!,
+        nowMs,
+      )
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+      if (emittedRunEvent) {
+        this.emitRunEventToListeners(emittedRunEvent)
+      }
+      return {
+        authorization,
+        receipt,
+        runEventSeq: runEvt.seq,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist research execution receipt in SQLite transaction.",
+        { cause: err },
+      )
+    }
+  }
+
+  recordExecRunDiagnosticEvent(input: {
+    readonly authorizationId: string
+    readonly projectId: string
+    readonly runId: string
+    readonly actorId: string
+    readonly errorCode: string
+    readonly errorMessage: string
+    readonly reason: string
+    readonly sandboxKind?: string
+    readonly nowIso: string
+  }): number | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 9) return null
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const authRow = this.selectExecAuthorizationRow(input.authorizationId)
+      const runEvt = this.appendExecRunEventInTx({
+        projectId: input.projectId,
+        runId: input.runId,
+        operationId: "exec.run",
+        stepId:
+          `step-exec-refused-${input.authorizationId}-${randomUUID().slice(0, 8)}`.slice(
+            0,
+            128,
+          ),
+        stepStatus: "failed",
+        actorId: input.actorId,
+        params: {
+          execAuthId: input.authorizationId,
+          refusalReason: input.reason,
+          ...(authRow
+            ? {
+                bindingDigestSha256: authRow.binding_digest_sha256,
+                codeSha256: authRow.code_sha256,
+                execAuthStatus: authRow.status,
+              }
+            : {}),
+          ...(input.sandboxKind ? { sandboxKind: input.sandboxKind } : {}),
+          draftPreserved: true,
+          approvedHeadMutated: false,
+        },
+        inputs: [],
+        outputs: [],
+        receiptOperationId: null,
+        durationMs: 0,
+        errorCode: input.errorCode,
+        errorMessage: input.errorMessage,
+        workspaceEventType: "exec.execution.refused",
+        workspaceEventPayload: {
+          execAuthId: input.authorizationId,
+          reason: input.reason,
+          errorCode: input.errorCode,
+        },
+        now: input.nowIso,
+      })
+
+      emittedWorkspaceEvent = runEvt?.workspaceEvent ?? null
+      emittedRunEvent = runEvt?.runEvent ?? null
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+      if (emittedRunEvent) {
+        this.emitRunEventToListeners(emittedRunEvent)
+      }
+      return runEvt?.seq ?? null
+    } catch {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      return null
     }
   }
 }
