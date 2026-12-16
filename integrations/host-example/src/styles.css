@@ -446,3 +446,31 @@ button:disabled {
   padding: 1px;
   cursor: pointer;
 }
+
+/* M2 On-Demand Embeddable Annotation Editor Host */
+.ms-embed-mount-target {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 260px;
+}
+
+.ms-embed-inline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: #a9bdd4;
+}
+
+.ms-embed-host input[type="number"] {
+  width: 84px;
+  background: #080d14;
+  color: #e4ecf5;
+  border: 1px solid #26364d;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
