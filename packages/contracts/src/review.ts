@@ -6,6 +6,7 @@ import {
   HistoryDiffSliceEntrySchema,
 } from "./history.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
+import { VerificationEvidenceBundleSchema } from "./obs-bundle.js"
 import { ArtifactRefSchema, SCHEMA_VERSION } from "./spatial.js"
 import { SafeIdSchema } from "./store.js"
 
@@ -163,6 +164,7 @@ export const ReviewRequestRecordSchema = z.looseObject({
   adoptedFromReviewId: SafeIdSchema.optional(),
   adoptedFromCandidate: ArtifactRefSchema.optional(),
   adoptedSegmentIds: z.array(SafeIdSchema).optional(),
+  verificationEvidence: VerificationEvidenceBundleSchema.optional(),
 })
 
 export type ReviewRequestRecord = z.infer<typeof ReviewRequestRecordSchema>
@@ -221,6 +223,18 @@ export const DraftSubmitReviewInputSchema = z.looseObject({
   commentGrantId: SafeIdSchema.optional().describe(
     "Optional active spatial comment grant identifier enforcing edit/submit scope.",
   ),
+  verificationId: SafeIdSchema.optional().describe(
+    "Optional VerificationEvidenceBundle identifier produced by observation.bundle(mode='verification') or post-write verification.",
+  ),
+  verificationEvidence: VerificationEvidenceBundleSchema.optional().describe(
+    "Optional inline VerificationEvidenceBundle validated for 4-pillar completeness and revision/digest freshness before review submission.",
+  ),
+  requireVerificationEvidence: z
+    .boolean()
+    .optional()
+    .describe(
+      "When true, mandates complete, non-stale 4-pillar verification evidence (changeScope, spatialMapping, integrity, boundaryCheck) before freezing the draft for review.",
+    ),
 })
 
 export type DraftSubmitReviewInput = z.infer<typeof DraftSubmitReviewInputSchema>

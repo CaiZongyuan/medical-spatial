@@ -161,12 +161,13 @@ export interface ObservationOperationsOptions {
   }) => boolean
 }
 
-interface LoadedVolumeForObs {
+export interface LoadedVolumeForObs {
   readonly regularGrid: RegularGrid
   readonly workerSpec: WorkerObsVolumeSpec
+  readonly contentSha256: string
 }
 
-interface LoadedSegmentForObs {
+export interface LoadedSegmentForObs {
   readonly segmentId: string
   readonly segmentNumber: number
   readonly label: string
@@ -174,14 +175,15 @@ interface LoadedSegmentForObs {
   readonly checkpointPayloadPath: string | null
 }
 
-interface LoadedSegmentationForObs {
+export interface LoadedSegmentationForObs {
   readonly regularGrid: RegularGrid
   readonly segments: readonly LoadedSegmentForObs[]
+  readonly contentSha256: string
 }
 
-const DEFAULT_ANCHOR_ROI_SIZE_PX: [number, number] = [64, 64]
+export const DEFAULT_ANCHOR_ROI_SIZE_PX: [number, number] = [64, 64]
 
-function loadPinnedVolumeForObservation(
+export function loadPinnedVolumeForObservation(
   store: WorkspaceStore,
   projectId: string,
   volumeRef: ArtifactRef,
@@ -295,6 +297,7 @@ function loadPinnedVolumeForObservation(
 
   return {
     regularGrid,
+    contentSha256: rev.contentSha256,
     workerSpec: {
       volumeBinaryPath: resolvedAsset.diskPath,
       regularGrid,
@@ -306,7 +309,7 @@ function loadPinnedVolumeForObservation(
   }
 }
 
-function loadPinnedSegmentationForObservation(
+export function loadPinnedSegmentationForObservation(
   store: WorkspaceStore,
   projectId: string,
   segRef: ArtifactRef,
@@ -379,6 +382,7 @@ function loadPinnedSegmentationForObservation(
     return {
       regularGrid: parsedDicom.data.regularGrid,
       segments,
+      contentSha256: rev.contentSha256,
     }
   }
 
@@ -448,6 +452,7 @@ function loadPinnedSegmentationForObservation(
     return {
       regularGrid: parsedNifti.data.referenceGrid,
       segments,
+      contentSha256: rev.contentSha256,
     }
   }
 
@@ -458,7 +463,7 @@ function loadPinnedSegmentationForObservation(
   )
 }
 
-function assertVolumeAndSegmentationGridMatch(
+export function assertVolumeAndSegmentationGridMatch(
   volGrid: RegularGrid,
   segGrid: RegularGrid,
 ): void {
@@ -490,7 +495,7 @@ function assertVolumeAndSegmentationGridMatch(
   }
 }
 
-function withEphemeralObsOutputDir<T>(
+export function withEphemeralObsOutputDir<T>(
   store: WorkspaceStore,
   fn: (tmpDir: string) => Promise<T>,
 ): Promise<T> {
@@ -512,7 +517,7 @@ function withEphemeralObsOutputDir<T>(
   })
 }
 
-function assertScaleBudget(scaleFactor: number, maxScaleFactor: number): void {
+export function assertScaleBudget(scaleFactor: number, maxScaleFactor: number): void {
   if (scaleFactor > maxScaleFactor) {
     throw new CoreStoreError(
       "LIMIT_EXCEEDED",
@@ -525,11 +530,11 @@ function assertScaleBudget(scaleFactor: number, maxScaleFactor: number): void {
   }
 }
 
-function makeObservationId(): string {
+export function makeObservationId(): string {
   return `obs-${randomUUID().replaceAll("-", "").slice(0, 16)}`
 }
 
-function resolveDisplayAliases(input: {
+export function resolveDisplayAliases(input: {
   readonly flipHorizontal: boolean
   readonly flipVertical: boolean
   readonly flipX?: boolean
@@ -548,7 +553,7 @@ function resolveDisplayAliases(input: {
   }
 }
 
-function authorizeObservationInAuthHook(params: {
+export function authorizeObservationInAuthHook(params: {
   readonly principal: AuthPrincipal
   readonly workspaceId: string
   readonly projectId: string | undefined
@@ -682,7 +687,7 @@ function authorizeObservationInAuthHook(params: {
   }
 }
 
-function resolveEffectiveObservationPrincipal(params: {
+export function resolveEffectiveObservationPrincipal(params: {
   readonly principal: AuthPrincipal
   readonly store: WorkspaceStore
   readonly projectId: string
@@ -729,7 +734,7 @@ function resolveEffectiveObservationPrincipal(params: {
   }
 }
 
-function selectAuthorizedSegmentsForObservation(params: {
+export function selectAuthorizedSegmentsForObservation(params: {
   readonly segRef: ArtifactRef
   readonly allSegments: readonly LoadedSegmentForObs[]
   readonly requestedSegmentIds?: readonly string[]
@@ -776,7 +781,7 @@ function selectAuthorizedSegmentsForObservation(params: {
   return [...allSegments]
 }
 
-function buildIndependentObservationViewState(params: {
+export function buildIndependentObservationViewState(params: {
   readonly ownerRunId?: string
   readonly plane: ObservationPlane
   readonly sliceIndex: number
@@ -810,7 +815,7 @@ function buildIndependentObservationViewState(params: {
   })
 }
 
-function buildNarrowingErrorSpec(params: {
+export function buildNarrowingErrorSpec(params: {
   readonly runId: string
   readonly operationId: string
   readonly plane: ObservationPlane
@@ -976,7 +981,7 @@ function buildNarrowingErrorSpec(params: {
   }
 }
 
-function preflightRunObservationBudget(params: {
+export function preflightRunObservationBudget(params: {
   readonly store: WorkspaceStore
   readonly projectId: string
   readonly runId: string
@@ -1074,7 +1079,7 @@ function preflightRunObservationBudget(params: {
   )
 }
 
-function estimatePlaneDims(
+export function estimatePlaneDims(
   grid: RegularGrid,
   plane: ObservationPlane,
 ): { width: number; height: number; axisDim: number } {
@@ -1084,7 +1089,7 @@ function estimatePlaneDims(
   return { width: ny, height: nz, axisDim: nx }
 }
 
-function commitRenderedSliceObservation(params: {
+export function commitRenderedSliceObservation(params: {
   store: WorkspaceStore
   workspaceId: string
   projectId: string
@@ -1197,7 +1202,7 @@ function commitRenderedSliceObservation(params: {
   }
 }
 
-function buildReconstructionRecipe(
+export function buildReconstructionRecipe(
   operationId: string,
   inputs: readonly ArtifactRef[],
   params: Record<string, unknown>,

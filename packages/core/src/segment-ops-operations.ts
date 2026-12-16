@@ -56,6 +56,7 @@ import {
   resolveAndEnforceEditGrantScope,
 } from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
+import { buildAndPersistAutoPostWriteVerification } from "./obs-bundle-operations.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
 import {
@@ -1601,9 +1602,43 @@ export function registerBuiltinSegmentOpsOperations(
         },
       })
 
+      const parsedContourOutput = ApplyContourOutputSchema.parse(
+        committed.output,
+      )
+      const contourVer = committed.replayed
+        ? ctx.store.getLatestVerificationBundleForDraftCandidate(
+            draft.draftId,
+            parsedContourOutput.head,
+          )?.evidence
+        : buildAndPersistAutoPostWriteVerification({
+            store: ctx.store,
+            projectId,
+            draftId: draft.draftId,
+            baseline: draft.baseApproved ?? draft.base,
+            candidate: parsedContourOutput.head,
+            volume: segPayload.targetVolume,
+            plane: input.plane,
+            sliceIndex: input.sliceIndex,
+            addedVoxels: parsedContourOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.addedVoxels,
+              0,
+            ),
+            removedVoxels: parsedContourOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.removedVoxels,
+              0,
+            ),
+            changedSlices: parsedContourOutput.recomputedSlices,
+            changedSegmentIds: parsedContourOutput.affectedSegmentIds,
+            roiIjk: effectiveRoiIjk ?? null,
+            allowedSegmentIds: input.allowedSegmentIds ?? null,
+          })
+
       return {
         kind: "sync-with-receipt",
-        output: ApplyContourOutputSchema.parse(committed.output),
+        output: ApplyContourOutputSchema.parse({
+          ...parsedContourOutput,
+          ...(contourVer ? { verificationEvidence: contourVer } : {}),
+        }),
         receipt: committed.receipt,
         replayed: committed.replayed,
       }
@@ -2354,9 +2389,43 @@ export function registerBuiltinSegmentOpsOperations(
         },
       })
 
+      const parsedPatchOutput = ApplyPatchOutputSchema.parse(committed.output)
+      const patchVer = committed.replayed
+        ? ctx.store.getLatestVerificationBundleForDraftCandidate(
+            draft.draftId,
+            parsedPatchOutput.head,
+          )?.evidence
+        : buildAndPersistAutoPostWriteVerification({
+            store: ctx.store,
+            projectId,
+            draftId: draft.draftId,
+            baseline: draft.baseApproved ?? draft.base,
+            candidate: parsedPatchOutput.head,
+            volume: segPayload.targetVolume,
+            plane: "axial",
+            sliceIndex:
+              parsedPatchOutput.recomputedSlices[0] ??
+              Math.floor(grid.dimensionsXYZ[2] / 2),
+            addedVoxels: parsedPatchOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.addedVoxels,
+              0,
+            ),
+            removedVoxels: parsedPatchOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.removedVoxels,
+              0,
+            ),
+            changedSlices: parsedPatchOutput.recomputedSlices,
+            changedSegmentIds: parsedPatchOutput.affectedSegmentIds,
+            roiIjk: effectiveRoiIjk ?? null,
+            allowedSegmentIds: input.allowedSegmentIds ?? null,
+          })
+
       return {
         kind: "sync-with-receipt",
-        output: ApplyPatchOutputSchema.parse(committed.output),
+        output: ApplyPatchOutputSchema.parse({
+          ...parsedPatchOutput,
+          ...(patchVer ? { verificationEvidence: patchVer } : {}),
+        }),
         receipt: committed.receipt,
         replayed: committed.replayed,
       }

@@ -156,9 +156,11 @@ export function exitCodeForErrorCode(code: ErrorCode): number {
       return 3
     case "CORRUPT_ASSET":
     case "MISSING_EXPORT_DEPENDENCY":
+    case "VERIFICATION_EVIDENCE_INCOMPLETE":
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "REVISION_CONFLICT":
+    case "VERIFICATION_EVIDENCE_STALE":
       return 5
     case "UNSUPPORTED_SCHEMA_VERSION":
       return 6

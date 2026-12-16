@@ -37,6 +37,7 @@ import {
   type CheckpointPolicyOptions,
   type CoreResourceBudget,
   CoreStoreError,
+  type ObservationBundleFaultHooks,
   OperationRegistry,
   type ProjectExportFaultHooks,
   type ResearchExecutorAdapter,
@@ -98,6 +99,7 @@ export interface ServerAppOptions {
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
+  getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -149,6 +151,7 @@ function httpStatusForCoreError(
       return 404
     case "REVISION_CONFLICT":
     case "STALE_OBSERVATION":
+    case "VERIFICATION_EVIDENCE_STALE":
     case "IDEMPOTENCY_CONFLICT":
     case "SERVICE_LOCK_CONFLICT":
     case "SERVICE_PROTOCOL_INCOMPATIBLE":
@@ -160,6 +163,7 @@ function httpStatusForCoreError(
     case "LIMIT_EXCEEDED":
     case "UNSUPPORTED_FORMAT":
     case "UNSUPPORTED_SCHEMA_VERSION":
+    case "VERIFICATION_EVIDENCE_INCOMPLETE":
       return 422
     case "INSUFFICIENT_EXPORT_CAPACITY":
       return 507
@@ -537,6 +541,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
         getProjectExportFaultHooks: options.getProjectExportFaultHooks,
+        getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
@@ -838,6 +843,76 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         },
       })
 
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, opId)
+    }
+  })
+
+  app.post("/v1/observations/bundle", async (c) => {
+    const opId = "observation.bundle"
+    try {
+      const requestAuthHeaders = {
+        host: c.req.header("host"),
+        origin: c.req.header("origin"),
+        authorization: c.req.header("authorization"),
+        sessionToken: c.req.header("x-ms-session"),
+        cookie: c.req.header("cookie"),
+      }
+      const requestUrl = c.req.url
+      const principal = authManager.authenticateRequest(
+        requestAuthHeaders,
+        requestUrl,
+      )
+      let rawBody: unknown
+      try {
+        rawBody = await c.req.json()
+      } catch {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Request body must be valid JSON.",
+        )
+      }
+      if (rawBody === null || typeof rawBody !== "object") {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Request body must be a JSON object.",
+        )
+      }
+      const bodyObj = rawBody as Record<string, unknown>
+      const normalizedEnvelope =
+        "input" in bodyObj
+          ? bodyObj
+          : (() => {
+              const { workspaceId, projectId, idempotencyKey, ...restInput } =
+                bodyObj
+              return {
+                workspaceId,
+                projectId,
+                ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+                input: restInput,
+              }
+            })()
+      const parsed = OperationExecuteRequestSchema.safeParse(normalizedEnvelope)
+      if (!parsed.success) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          sanitizePublicMessage(
+            parsed.error.issues[0]?.message ??
+              "Request payload failed schema validation.",
+            "Request payload failed schema validation.",
+          ),
+        )
+      }
+      const execution = await operationRegistry.execute({
+        operationId: opId,
+        principal,
+        workspaceId: parsed.data.workspaceId,
+        projectId: parsed.data.projectId,
+        idempotencyKey: parsed.data.idempotencyKey,
+        expectedLatestRevision: parsed.data.expectedLatestRevision,
+        input: parsed.data.input,
+      })
       return c.json(execution.response, execution.httpStatus)
     } catch (err) {
       return respondError(c, err, opId)

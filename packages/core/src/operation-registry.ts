@@ -121,6 +121,10 @@ import {
   type ObservationWorkerAdapter,
   registerBuiltinObservationOperations,
 } from "./obs-operations.js"
+import {
+  type ObservationBundleFaultHooks,
+  registerBuiltinObservationBundleOperation,
+} from "./obs-bundle-operations.js"
 import { stagingDirPath } from "./paths.js"
 import { registerBuiltinReviewOperations } from "./review-operations.js"
 import { registerBuiltinRunOperations } from "./run-operations.js"
@@ -2581,6 +2585,7 @@ export function registerDefaultCoreOperations(
     nowMs?: () => number
     getFaultHooks?: () => StoreFaultHooks | undefined
     getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
+    getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
     checkpointPolicy?: CheckpointPolicyOptions
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
@@ -2698,6 +2703,20 @@ export function registerDefaultCoreOperations(
         : undefined,
     budgets: options?.observationBudgets,
     hasLiveUiSession: options?.hasLiveUiSession,
+  })
+  registerBuiltinObservationBundleOperation(registry, {
+    observationWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeImageSlice === "function" &&
+      typeof options.workerAdapter.executeImageCrop === "function" &&
+      typeof options.workerAdapter.executeImageSample === "function" &&
+      typeof options.workerAdapter.executeSegmentationOverlay === "function"
+        ? (options.workerAdapter as ObservationWorkerAdapter)
+        : undefined,
+    historyWorkerAdapter,
+    budgets: options?.observationBudgets,
+    getFaultHooks: options?.getObservationBundleFaultHooks,
+    now: options?.now,
   })
   registerBuiltinSpatialComputeOperations(registry, {
     spatialVolumeWorkerAdapter:
