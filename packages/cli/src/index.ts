@@ -65,8 +65,11 @@ import {
   NiftiExportVersionSchema,
   type NiftiImportSource,
   type NiftiMaskSegmentInput,
+  type ObservationBundleItemInput,
+  type ObservationBundleMode,
   type ObservationPlane,
   type ObservationRotateDeg,
+  type VerificationPillarName,
   type OperationDescriptor,
   type PartitionPolicy,
   type PatchEncoding,
@@ -183,6 +186,7 @@ Commands:
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping, direct anchor, orthogonal planes & LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
+  observation bundle                    Execute read-only composite observation.bundle (or verification bundle) on shared pinned revisions
   viewer snapshot                       Request live browser viewport snapshot (reports UI_SESSION_UNAVAILABLE headless)
   nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
   nifti import-volume                   Import a NIfTI (.nii/.nii.gz) volume via nifti.importVolume
@@ -332,11 +336,13 @@ export function exitCodeForErrorCode(code: string): number {
     case "RESOURCE_NOT_FOUND":
     case "CORRUPT_ASSET":
     case "MISSING_EXPORT_DEPENDENCY":
+    case "VERIFICATION_EVIDENCE_INCOMPLETE":
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "DUPLICATE_IMPORT_SOURCE":
     case "REVISION_CONFLICT":
     case "STALE_OBSERVATION":
+    case "VERIFICATION_EVIDENCE_STALE":
     case "SERVICE_LOCK_CONFLICT":
     case "SERVICE_PROTOCOL_INCOMPATIBLE":
       return 5
@@ -1201,6 +1207,17 @@ export async function runMedicalCli(
         "max-observations": { type: "string" },
         "max-jobs": { type: "string" },
         "max-duration-ms": { type: "string" },
+        baseline: { type: "string" },
+        "items-json": { type: "string" },
+        "items-file": { type: "string" },
+        "max-frames": { type: "string" },
+        "max-pixels": { type: "string" },
+        "max-bytes": { type: "string" },
+        "max-elapsed-ms": { type: "string" },
+        "fill-in-for": { type: "string" },
+        "verification-id": { type: "string" },
+        "require-verification": { type: "boolean" },
+        "verification-pillars": { type: "string" },
         "step-id": { type: "string" },
         "parent-step": { type: "string" },
         "event-kind": { type: "string" },
@@ -2616,6 +2633,169 @@ export async function runMedicalCli(
         httpStatus: 400,
         retryable: false,
       })
+    }
+
+    if (cmd === "observation" || (cmd === "image" && positionals[1] === "bundle")) {
+      const sub = positionals[1]
+      if (sub !== "bundle") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: `Unknown observation subcommand "${sub ?? ""}". Expected "bundle".`,
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+      const volArg = values.volume?.trim()
+      if (!volArg) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message:
+            'Flag "--volume <artifactId>@<revision>" is required for "medical observation bundle".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const volume = parsePinnedArtifactRef(volArg)
+      const segmentation = values.segmentation?.trim()
+        ? parsePinnedArtifactRef(values.segmentation.trim())
+        : undefined
+      const baselineSegmentation = values.baseline?.trim()
+        ? parsePinnedArtifactRef(values.baseline.trim())
+        : undefined
+      const modeRaw = values.mode?.trim() || "observation"
+      if (modeRaw !== "observation" && modeRaw !== "verification") {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message: 'Flag "--mode" must be "observation" or "verification".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      const mode: ObservationBundleMode = modeRaw
+      let items: ObservationBundleItemInput[] | undefined
+      if (values["items-file"]?.trim()) {
+        const rawText = readFileSync(values["items-file"].trim(), "utf8")
+        try {
+          items = JSON.parse(rawText) as ObservationBundleItemInput[]
+        } catch {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--items-file" must contain valid JSON.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+      } else if (values["items-json"]?.trim()) {
+        try {
+          items = JSON.parse(
+            values["items-json"].trim(),
+          ) as ObservationBundleItemInput[]
+        } catch {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--items-json" must be valid JSON.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+      }
+      const anchorLPS = values["anchor-lps"]?.trim()
+        ? (parseFloatTupleArg(
+            values["anchor-lps"].trim(),
+            3,
+            "anchor-lps",
+          ) as [number, number, number])
+        : undefined
+      const verificationPillars = values["verification-pillars"]?.trim()
+        ? (values["verification-pillars"]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean) as VerificationPillarName[])
+        : undefined
+      const maxFrames =
+        values["max-frames"] !== undefined
+          ? parseIntArg(values["max-frames"], "max-frames")
+          : undefined
+      const maxPixels =
+        values["max-pixels"] !== undefined
+          ? parseIntArg(values["max-pixels"], "max-pixels")
+          : undefined
+      const maxBytes =
+        values["max-bytes"] !== undefined
+          ? parseIntArg(values["max-bytes"], "max-bytes")
+          : undefined
+      const maxElapsedMs =
+        values["max-elapsed-ms"] !== undefined
+          ? parseIntArg(values["max-elapsed-ms"], "max-elapsed-ms")
+          : undefined
+      const hasBudget =
+        maxFrames !== undefined ||
+        maxPixels !== undefined ||
+        maxBytes !== undefined ||
+        maxElapsedMs !== undefined
+      const roiIjk = values.roi?.trim()
+        ? (parseFloatTupleArg(values.roi.trim(), 6, "roi").map((n) =>
+            Math.trunc(n),
+          ) as [number, number, number, number, number, number])
+        : undefined
+      const bundle = await projectClient.observations.bundle({
+        volume,
+        ...(segmentation ? { segmentation } : {}),
+        ...(baselineSegmentation ? { baselineSegmentation } : {}),
+        ...(values.draft?.trim() ? { draftId: values.draft.trim() } : {}),
+        ...(values["frame-id"]?.trim()
+          ? { frameId: values["frame-id"].trim() }
+          : {}),
+        ...(anchorLPS ? { anchorLPS } : {}),
+        ...(values.comment?.trim() ? { commentId: values.comment.trim() } : {}),
+        ...(roiIjk ? { roiIjk } : {}),
+        mode,
+        ...(verificationPillars && verificationPillars.length > 0
+          ? { verificationPillars }
+          : {}),
+        ...(values.ww !== undefined
+          ? { windowWidth: parseFiniteNumArg(values.ww, "ww") }
+          : {}),
+        ...(values.wl !== undefined
+          ? { windowLevel: parseFiniteNumArg(values.wl, "wl") }
+          : {}),
+        ...(hasBudget
+          ? {
+              bundleBudget: {
+                ...(maxFrames !== undefined ? { maxFrames } : {}),
+                ...(maxPixels !== undefined ? { maxPixels } : {}),
+                ...(maxBytes !== undefined ? { maxBytes } : {}),
+                ...(maxElapsedMs !== undefined ? { maxElapsedMs } : {}),
+              },
+            }
+          : {}),
+        ...(values["fill-in-for"]?.trim()
+          ? { fillInForBundleId: values["fill-in-for"].trim() }
+          : {}),
+        ...(values.run?.trim() ? { runId: values.run.trim() } : {}),
+        ...(items !== undefined ? { items } : {}),
+      })
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: true,
+              operationId: "observation.bundle",
+              data: bundle,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Bundle: ${bundle.bundleId} mode=${bundle.mode} status=${bundle.status} items=${bundle.metrics.succeededItems}/${bundle.metrics.totalItems} dedup=${bundle.metrics.deduplicatedItems} pixels=${bundle.metrics.pixelsDelivered}/${bundle.metrics.pixelsRequested} savedPx=${bundle.metrics.deduplicatedPixelsSaved} elapsedMs=${bundle.metrics.totalElapsedMs}${bundle.verificationEvidence ? ` verification=${bundle.verificationEvidence.verificationId}(${bundle.verificationEvidence.status})` : ""}\n`,
+        )
+      }
+      return 0
     }
 
     if (cmd === "image") {
@@ -6848,6 +7028,10 @@ export async function runMedicalCli(
           reviewId: values["review-id"]?.trim() || undefined,
           note: values.note?.trim() || undefined,
           commentGrantId: values["comment-grant"]?.trim() || undefined,
+          verificationId: values["verification-id"]?.trim() || undefined,
+          ...(values["require-verification"]
+            ? { requireVerificationEvidence: true }
+            : {}),
           idempotencyKey,
         })
         const { receipt, replayed, ...data } = result

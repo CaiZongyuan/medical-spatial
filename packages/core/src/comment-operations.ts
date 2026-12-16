@@ -106,6 +106,7 @@ import {
 import type { WorkspaceStore } from "./store.js"
 
 const ASK_ALLOWED_OPERATIONS: readonly string[] = [
+  "observation.bundle",
   "image.overview",
   "image.montage",
   "image.slice",

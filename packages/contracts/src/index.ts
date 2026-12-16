@@ -215,6 +215,17 @@ import {
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
 } from "./obs.js"
+import {
+  ObservationBundleBudgetSchema,
+  ObservationBundleFillInSpecSchema,
+  ObservationBundleInputSchema,
+  ObservationBundleItemInputSchema,
+  ObservationBundleItemResultSchema,
+  ObservationBundleMetricsSchema,
+  ObservationBundleMissingItemSchema,
+  ObservationBundleOutputSchema,
+  VerificationEvidenceBundleSchema,
+} from "./obs-bundle.js"
 
 import {
   CheckpointCompactInputSchema,
@@ -637,6 +648,7 @@ export * from "./io-nifti.js"
 export * from "./io-seg.js"
 export * from "./mask-checkpoint.js"
 export * from "./obs.js"
+export * from "./obs-bundle.js"
 export * from "./operations.js"
 export * from "./paths.js"
 export * from "./project-package.js"
@@ -669,6 +681,8 @@ export const ErrorCodeSchema = z.enum([
   "RESOURCE_NOT_FOUND",
   "REVISION_CONFLICT",
   "STALE_OBSERVATION",
+  "VERIFICATION_EVIDENCE_INCOMPLETE",
+  "VERIFICATION_EVIDENCE_STALE",
   "UNAUTHORIZED",
   "PERMISSION_DENIED",
   "LIMIT_EXCEEDED",
@@ -1382,6 +1396,15 @@ export interface ContractJsonSchemas {
     ExecGetAvailabilityOutput: Record<string, unknown>
     ExecCancelInput: Record<string, unknown>
     ExecCancelOutput: Record<string, unknown>
+    ObservationBundleBudget: Record<string, unknown>
+    ObservationBundleItemInput: Record<string, unknown>
+    ObservationBundleInput: Record<string, unknown>
+    ObservationBundleItemResult: Record<string, unknown>
+    ObservationBundleMissingItem: Record<string, unknown>
+    ObservationBundleFillInSpec: Record<string, unknown>
+    ObservationBundleMetrics: Record<string, unknown>
+    VerificationEvidenceBundle: Record<string, unknown>
+    ObservationBundleOutput: Record<string, unknown>
   }
 }
 
@@ -3236,6 +3259,33 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ObservationBundleBudget: z.toJSONSchema(
+        ObservationBundleBudgetSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleItemInput: z.toJSONSchema(
+        ObservationBundleItemInputSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleInput: z.toJSONSchema(
+        ObservationBundleInputSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleItemResult: z.toJSONSchema(
+        ObservationBundleItemResultSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleMissingItem: z.toJSONSchema(
+        ObservationBundleMissingItemSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleFillInSpec: z.toJSONSchema(
+        ObservationBundleFillInSpecSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleMetrics: z.toJSONSchema(
+        ObservationBundleMetricsSchema,
+      ) as Record<string, unknown>,
+      VerificationEvidenceBundle: z.toJSONSchema(
+        VerificationEvidenceBundleSchema,
+      ) as Record<string, unknown>,
+      ObservationBundleOutput: z.toJSONSchema(
+        ObservationBundleOutputSchema,
+      ) as Record<string, unknown>,
     },
   }
 }

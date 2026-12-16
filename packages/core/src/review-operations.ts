@@ -56,11 +56,15 @@ import {
   type SegmentationSegmentRecord,
   type ValidationCheckItem,
   ValidationReportSchema,
+  VERIFICATION_PILLAR_NAMES,
+  type VerificationEvidenceBundle,
   type WorkerHistorySegmentInput,
+  evaluateVerificationEvidenceGate,
   isHumanPrincipal,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { validateRegularGrid } from "@medical-spatial/spatial"
+import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
   assertCommentGrantAuthorizedInAuthHook,
@@ -1109,6 +1113,8 @@ export function registerBuiltinReviewOperations(
         expectedCandidate?: unknown
         validationId?: unknown
         commentGrantId?: unknown
+        verificationId?: unknown
+        verificationEvidence?: unknown
       }
       assertCommentGrantAuthorizedInAuthHook({
         principal,
@@ -1171,6 +1177,43 @@ export function registerBuiltinReviewOperations(
               `Validation report "${report.validationId}" does not belong to project "${projectId}".`,
               { details: { validationId: report.validationId, projectId } },
             )
+          }
+        }
+      }
+
+      const rawVerificationIdsToCheck: string[] = []
+      if (typeof rawObj.verificationId === "string") {
+        rawVerificationIdsToCheck.push(rawObj.verificationId)
+      }
+      if (
+        rawObj.verificationEvidence !== null &&
+        typeof rawObj.verificationEvidence === "object" &&
+        typeof (rawObj.verificationEvidence as { verificationId?: unknown })
+          .verificationId === "string"
+      ) {
+        rawVerificationIdsToCheck.push(
+          (rawObj.verificationEvidence as { verificationId: string })
+            .verificationId,
+        )
+      }
+      if (projectId !== undefined) {
+        for (const rawVerId of rawVerificationIdsToCheck) {
+          const parsedVer = SafeIdSchema.safeParse(rawVerId)
+          if (parsedVer.success) {
+            const storedVer = store.getVerificationBundle(parsedVer.data)
+            if (storedVer && storedVer.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Verification evidence "${storedVer.verificationId}" does not belong to project "${projectId}".`,
+                {
+                  details: {
+                    reason: "CROSS_PROJECT_VERIFICATION",
+                    verificationId: storedVer.verificationId,
+                    projectId,
+                  },
+                },
+              )
+            }
           }
         }
       }
@@ -1410,6 +1453,336 @@ export function registerBuiltinReviewOperations(
 
       // Compute exact per-object & per-slice diff against comparisonBaseline = baseApproved ?? base
       const comparisonBaseline: ArtifactRef = draft.baseApproved ?? draft.base
+
+      // --- Mandatory Verification-Before-Submit Gate (MS-41 / OBS-02.b AC3) ---
+      let resolvedVerification: VerificationEvidenceBundle | undefined
+      const verificationExplicitlyRequested =
+        input.verificationId !== undefined ||
+        input.verificationEvidence !== undefined ||
+        input.requireVerificationEvidence === true
+
+      const buildVerificationFillInSpec = (
+        actionRequired: "complete_verification" | "rebuild_verification",
+        pillarsNeeded: readonly (typeof VERIFICATION_PILLAR_NAMES)[number][],
+        bundleId?: string,
+        volumeRef?: ArtifactRef,
+      ) => ({
+        operationId: "observation.bundle" as const,
+        mode: "verification" as const,
+        ...(actionRequired === "complete_verification" && bundleId
+          ? { fillInForBundleId: bundleId }
+          : {}),
+        volume: volumeRef ?? candidateLoaded.segPayload.targetVolume,
+        segmentation: input.expectedCandidate,
+        baselineSegmentation: comparisonBaseline,
+        draftId: draft.draftId,
+        frameId: candidateLoaded.segPayload.regularGrid.spatial.frameId,
+        verificationPillars: [...pillarsNeeded],
+      })
+
+      const throwGateFailure = (
+        evidenceForError: VerificationEvidenceBundle,
+        gate: Extract<
+          ReturnType<typeof evaluateVerificationEvidenceGate>,
+          { ok: false }
+        >,
+      ): never => {
+        const pillarsNeeded =
+          gate.actionRequired === "rebuild_verification"
+            ? [...VERIFICATION_PILLAR_NAMES]
+            : [
+                ...new Set([
+                  ...gate.missingVerificationItems,
+                  ...gate.failedVerificationItems,
+                ]),
+              ]
+        throw new CoreStoreError(gate.code, gate.message, {
+          details: {
+            reason: gate.reason,
+            draftId: draft.draftId,
+            verificationId: evidenceForError.verificationId,
+            ...(evidenceForError.draftId !== undefined
+              ? { verifiedDraftId: evidenceForError.draftId }
+              : {}),
+            verifiedCandidate: evidenceForError.candidate,
+            currentCandidate: input.expectedCandidate,
+            verifiedBaseline: evidenceForError.baseline,
+            currentBaseline: comparisonBaseline,
+            missingVerificationItems: gate.missingVerificationItems,
+            failedVerificationItems: gate.failedVerificationItems,
+            actionRequired: gate.actionRequired,
+            fillInSpec: buildVerificationFillInSpec(
+              gate.actionRequired,
+              pillarsNeeded,
+              evidenceForError.bundleId,
+              evidenceForError.volume,
+            ),
+          },
+          suggestions: [
+            gate.actionRequired === "rebuild_verification"
+              ? `Candidate, baseline, or draft binding changed. Rebuild complete verification via observation.bundle(mode="verification") on ${input.expectedCandidate.id}@${input.expectedCandidate.revision}.`
+              : `Fill missing verification pillar(s) (${pillarsNeeded.join(", ")}) on ${input.expectedCandidate.id}@${input.expectedCandidate.revision} via observation.bundle(mode="verification") and resubmit.`,
+          ],
+        })
+      }
+
+      if (input.verificationId !== undefined) {
+        const storedVer = ctx.store.getVerificationBundle(input.verificationId)
+        if (!storedVer) {
+          throw new CoreStoreError(
+            "VERIFICATION_EVIDENCE_INCOMPLETE",
+            `Verification evidence "${input.verificationId}" does not exist. Complete verification via observation.bundle(mode="verification") before submitting.`,
+            {
+              details: {
+                reason: "VERIFICATION_NOT_FOUND",
+                verificationId: input.verificationId,
+                draftId: draft.draftId,
+                missingVerificationItems: [...VERIFICATION_PILLAR_NAMES],
+                failedVerificationItems: [],
+                actionRequired: "complete_verification",
+                fillInSpec: buildVerificationFillInSpec(
+                  "complete_verification",
+                  VERIFICATION_PILLAR_NAMES,
+                ),
+              },
+              suggestions: [
+                `Run observation.bundle(mode="verification") on ${input.expectedCandidate.id}@${input.expectedCandidate.revision} before calling draft.submitReview.`,
+              ],
+            },
+          )
+        }
+        if (storedVer.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Verification evidence "${input.verificationId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_VERIFICATION",
+                verificationId: input.verificationId,
+                projectId,
+              },
+            },
+          )
+        }
+        const storedDraftId = storedVer.draftId ?? storedVer.evidence.draftId
+        if (storedDraftId !== undefined && storedDraftId !== draft.draftId) {
+          throw new CoreStoreError(
+            "VERIFICATION_EVIDENCE_STALE",
+            `Verification evidence "${input.verificationId}" is bound to draft "${storedDraftId}", not target draft "${draft.draftId}". Rebuild verification evidence on draft "${draft.draftId}" before submitting.`,
+            {
+              details: {
+                reason: "DRAFT_MISMATCH",
+                draftId: draft.draftId,
+                verifiedDraftId: storedDraftId,
+                verificationId: input.verificationId,
+                missingVerificationItems: [],
+                failedVerificationItems: [],
+                actionRequired: "rebuild_verification",
+                fillInSpec: buildVerificationFillInSpec(
+                  "rebuild_verification",
+                  VERIFICATION_PILLAR_NAMES,
+                  storedVer.bundleId,
+                  storedVer.evidence.volume,
+                ),
+              },
+              suggestions: [
+                `Run observation.bundle(mode="verification", draftId="${draft.draftId}") on ${input.expectedCandidate.id}@${input.expectedCandidate.revision}.`,
+              ],
+            },
+          )
+        }
+        resolvedVerification = storedVer.evidence
+      } else if (input.verificationEvidence !== undefined) {
+        const inlineEv = input.verificationEvidence
+        // 1. Evaluate inline payload first so incomplete/stale/cross-draft payloads report exact pillar/staleness errors
+        const inlineGate = evaluateVerificationEvidenceGate({
+          evidence: inlineEv,
+          expectedCandidate: input.expectedCandidate,
+          expectedBaseline: comparisonBaseline,
+          actualCandidateContentHash: contentHash,
+          actualCandidateLogicalDigestSha256:
+            candidateLoaded.segPayload.segmentationLogicalDigestSha256,
+          expectedFrameId:
+            candidateLoaded.segPayload.regularGrid.spatial.frameId,
+          expectedDraftId: draft.draftId,
+        })
+        if (!inlineGate.ok) {
+          throwGateFailure(inlineEv, inlineGate)
+        }
+
+        // 2. B1 Authenticity Guard: NEVER trust an untrusted inline verificationEvidence without Core-persisted backing!
+        const storedVer = ctx.store.getVerificationBundle(
+          inlineEv.verificationId,
+        )
+        if (!storedVer) {
+          throw new CoreStoreError(
+            "VERIFICATION_EVIDENCE_INCOMPLETE",
+            `Inline verification evidence "${inlineEv.verificationId}" is not backed by an authoritative Core-persisted verification record and cannot authorize review submission.`,
+            {
+              details: {
+                reason: "UNTRUSTED_OR_UNKNOWN_VERIFICATION_EVIDENCE",
+                verificationId: inlineEv.verificationId,
+                draftId: draft.draftId,
+                missingVerificationItems: [...VERIFICATION_PILLAR_NAMES],
+                failedVerificationItems: [],
+                actionRequired: "complete_verification",
+                fillInSpec: buildVerificationFillInSpec(
+                  "complete_verification",
+                  VERIFICATION_PILLAR_NAMES,
+                ),
+              },
+              suggestions: [
+                `Generate authoritative verification evidence via observation.bundle(mode="verification") on ${input.expectedCandidate.id}@${input.expectedCandidate.revision} and pass its verificationId.`,
+              ],
+            },
+          )
+        }
+        if (storedVer.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Verification evidence "${inlineEv.verificationId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_VERIFICATION",
+                verificationId: inlineEv.verificationId,
+                projectId,
+              },
+            },
+          )
+        }
+        const storedDraftId = storedVer.draftId ?? storedVer.evidence.draftId
+        if (storedDraftId !== undefined && storedDraftId !== draft.draftId) {
+          throw new CoreStoreError(
+            "VERIFICATION_EVIDENCE_STALE",
+            `Verification evidence "${inlineEv.verificationId}" is bound to draft "${storedDraftId}", not target draft "${draft.draftId}". Rebuild verification evidence on draft "${draft.draftId}" before submitting.`,
+            {
+              details: {
+                reason: "DRAFT_MISMATCH",
+                draftId: draft.draftId,
+                verifiedDraftId: storedDraftId,
+                verificationId: inlineEv.verificationId,
+                missingVerificationItems: [],
+                failedVerificationItems: [],
+                actionRequired: "rebuild_verification",
+                fillInSpec: buildVerificationFillInSpec(
+                  "rebuild_verification",
+                  VERIFICATION_PILLAR_NAMES,
+                  storedVer.bundleId,
+                  storedVer.evidence.volume,
+                ),
+              },
+            },
+          )
+        }
+        if (
+          sha256CanonicalJson(inlineEv) !==
+          sha256CanonicalJson(storedVer.evidence)
+        ) {
+          const authGate = evaluateVerificationEvidenceGate({
+            evidence: storedVer.evidence,
+            expectedCandidate: input.expectedCandidate,
+            expectedBaseline: comparisonBaseline,
+            actualCandidateContentHash: contentHash,
+            actualCandidateLogicalDigestSha256:
+              candidateLoaded.segPayload.segmentationLogicalDigestSha256,
+            expectedFrameId:
+              candidateLoaded.segPayload.regularGrid.spatial.frameId,
+            expectedDraftId: draft.draftId,
+          })
+          throw new CoreStoreError(
+            "VERIFICATION_EVIDENCE_INCOMPLETE",
+            `Inline verification evidence "${inlineEv.verificationId}" does not match Core's authoritative persisted verification record (tampered payload rejected).`,
+            {
+              details: {
+                reason: "VERIFICATION_EVIDENCE_TAMPERED",
+                verificationId: inlineEv.verificationId,
+                draftId: draft.draftId,
+                missingVerificationItems: authGate.ok
+                  ? []
+                  : authGate.missingVerificationItems,
+                failedVerificationItems: authGate.ok
+                  ? []
+                  : authGate.failedVerificationItems,
+                actionRequired: "rebuild_verification",
+                fillInSpec: buildVerificationFillInSpec(
+                  "rebuild_verification",
+                  VERIFICATION_PILLAR_NAMES,
+                  storedVer.bundleId,
+                  storedVer.evidence.volume,
+                ),
+              },
+              suggestions: [
+                `Pass the unmodified verificationId returned by observation.bundle(mode="verification") or rebuild verification on ${input.expectedCandidate.id}@${input.expectedCandidate.revision}.`,
+              ],
+            },
+          )
+        }
+        // Always evaluate and persist Core's authoritative record
+        resolvedVerification = storedVer.evidence
+      } else {
+        const latestDraftVer =
+          ctx.store.getLatestVerificationBundleForDraftCandidate(
+            draft.draftId,
+            input.expectedCandidate,
+          )
+        if (latestDraftVer && latestDraftVer.projectId === projectId) {
+          resolvedVerification = latestDraftVer.evidence
+        } else if (input.requireVerificationEvidence === true) {
+          throw new CoreStoreError(
+            "VERIFICATION_EVIDENCE_INCOMPLETE",
+            `Submitting draft "${draft.draftId}" requires complete 4-pillar verification evidence (changeScope, spatialMapping, integrity, boundaryCheck).`,
+            {
+              details: {
+                reason: "VERIFICATION_REQUIRED",
+                draftId: draft.draftId,
+                candidate: input.expectedCandidate,
+                baseline: comparisonBaseline,
+                missingVerificationItems: [...VERIFICATION_PILLAR_NAMES],
+                failedVerificationItems: [],
+                actionRequired: "complete_verification",
+                fillInSpec: buildVerificationFillInSpec(
+                  "complete_verification",
+                  VERIFICATION_PILLAR_NAMES,
+                ),
+              },
+              suggestions: [
+                `Run observation.bundle(mode="verification") on ${input.expectedCandidate.id}@${input.expectedCandidate.revision} and pass the returned verificationId.`,
+              ],
+            },
+          )
+        }
+      }
+
+      if (resolvedVerification !== undefined) {
+        const gate = evaluateVerificationEvidenceGate({
+          evidence: resolvedVerification,
+          expectedCandidate: input.expectedCandidate,
+          expectedBaseline: comparisonBaseline,
+          actualCandidateContentHash: contentHash,
+          actualCandidateLogicalDigestSha256:
+            candidateLoaded.segPayload.segmentationLogicalDigestSha256,
+          expectedFrameId:
+            candidateLoaded.segPayload.regularGrid.spatial.frameId,
+          expectedDraftId: draft.draftId,
+        })
+        if (!gate.ok) {
+          throwGateFailure(resolvedVerification, gate)
+        }
+      } else if (verificationExplicitlyRequested) {
+        throw new CoreStoreError(
+          "VERIFICATION_EVIDENCE_INCOMPLETE",
+          `Verification evidence is missing for candidate ${input.expectedCandidate.id}@${input.expectedCandidate.revision}.`,
+          {
+            details: {
+              reason: "VERIFICATION_REQUIRED",
+              draftId: draft.draftId,
+              missingVerificationItems: [...VERIFICATION_PILLAR_NAMES],
+              failedVerificationItems: [],
+              actionRequired: "complete_verification",
+            },
+          },
+        )
+      }
       const voxelVolumeMm3 = Math.abs(
         computeAffineDeterminant(
           candidateLoaded.segPayload.regularGrid.voxelToWorld,
@@ -1543,6 +1916,9 @@ export function registerBuiltinReviewOperations(
         comparisonBaseline,
         summary,
         perSegmentDiffs,
+        ...(resolvedVerification
+          ? { verificationEvidence: resolvedVerification }
+          : {}),
         reviewId: input.reviewId,
         note: input.note,
         actorId: ctx.principal.actorId,

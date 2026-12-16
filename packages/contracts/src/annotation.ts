@@ -17,6 +17,7 @@ import {
   ObservationSamplingScaleSchema,
   ObservationSourceKindSchema,
 } from "./obs.js"
+import { VerificationEvidenceBundleSchema } from "./obs-bundle.js"
 import {
   ArtifactRefSchema,
   AssetRefSchema,
@@ -422,6 +423,7 @@ export const ApplyStrokeOutputSchema = z.looseObject({
   segmentationLogicalDigestSha256: Sha256HexSchema,
   sources: z.array(ArtifactRefSchema),
   recomputedSlices: z.array(z.number().int().nonnegative()),
+  verificationEvidence: VerificationEvidenceBundleSchema.optional(),
 })
 
 export type ApplyStrokeOutput = z.infer<typeof ApplyStrokeOutputSchema>
