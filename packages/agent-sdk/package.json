@@ -1,0 +1,46 @@
+{
+  "name": "@medical-spatial/agent-sdk",
+  "version": "0.1.0",
+  "description": "Shared harness-agnostic Agent SDK runtime (model catalog, egress destination policy, thinking-level fallback, durable sessions, context compaction, SSE resume, and idempotent tool recovery across dual hosts).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js",
+      "default": "./dist/testing.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "agentRuntimeCompatibility": {
+    "protocolVersion": "1.0",
+    "piDurableBaseline": "1.7.0",
+    "owner": "medical-spatial",
+    "hosts": [
+      "medical-spatial-studio",
+      "clinmesh"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}
