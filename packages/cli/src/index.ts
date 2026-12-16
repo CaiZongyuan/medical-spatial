@@ -145,6 +145,9 @@ Commands:
   export seg                            Export a pinned segmentation revision as a verified multi-frame DICOM BINARY SEG
   export mesh                           Export a pinned formal 3D VTP surface with spatial, algorithm & simplification error metadata
   export inspect                        Inspect a committed export bundle, manifest, approval status & downloadable asset refs
+  scene save                            Save a presentation scene artifact separately from medical revisions
+  scene inspect                         Inspect a pinned scene@rev artifact, viewport state, and medical digest parity
+  scene list                            List saved presentation scenes in the project (filterable by --volume)
   volume slice                          Read a single axial volume slice via authorized HTTP Range with on-demand rescale
   artifacts list                        List authorized artifacts with pagination and optional kind/project filter
   artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
@@ -918,6 +921,7 @@ export async function runMedicalCli(
         "reference-volume": { type: "string" },
         "intensity-unit": { type: "string" },
         volume: { type: "string" },
+        scene: { type: "string" },
         segmentation: { type: "string" },
         segment: { type: "string", multiple: true },
         "segment-number": { type: "string" },
@@ -7026,6 +7030,125 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown export subcommand "${sub ?? ""}". Expected "nifti", "seg", "mesh", or "inspect".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "scene") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, {
+        workspaceId: wsId,
+      })
+
+      if (sub === "inspect") {
+        const rawSceneRef = values.scene?.trim() || positionals[2]?.trim()
+        if (!rawSceneRef) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--scene <sceneId>@<rev>" is required for "medical scene inspect".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "scene.inspect",
+          })
+        }
+        const sceneRef = parsePinnedArtifactRef(rawSceneRef)
+        const inspected = await projectClient.scenes.inspect(sceneRef)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "scene.inspect",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Scene ${inspected.scene.id}@${inspected.scene.revision} "${inspected.name}" layout=${inspected.viewport.layout} W/L=${inspected.viewport.windowWidth}/${inspected.viewport.windowLevel} historical=${inspected.isHistorical} medicalDigestUnchanged=${inspected.medicalDigestUnchanged}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "list") {
+        const rawVol = values.volume?.trim()
+        const volumeId = rawVol ? rawVol.split("@")[0] : undefined
+        const limit = values.limit ? parseIntArg(values.limit, "limit") : undefined
+        const listed = await projectClient.scenes.list({
+          ...(volumeId ? { volumeId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "scene.list",
+                data: listed,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(`Scenes (${listed.items.length}/${listed.totalCount}):\n`)
+          for (const item of listed.items) {
+            io.stdout(
+              `  - ${item.scene.id}@${item.scene.revision} "${item.name}" layout=${item.viewport.layout} historical=${item.isHistorical}\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "save") {
+        if (!values.input) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--input <json|@file>" is required for "medical scene save".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "scene.save",
+          })
+        }
+        const rawPayload = parseJsonInputArg(values.input)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() || `cli-scene-save-${randomUUID()}`
+        const saved = await projectClient.scenes.save({
+          ...(rawPayload as unknown as Parameters<typeof projectClient.scenes.save>[0]),
+          idempotencyKey,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "scene.save",
+                data: saved,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Saved scene ${saved.scene.id}@${saved.scene.revision} "${saved.name}"\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown scene subcommand "${sub ?? ""}". Expected "save", "inspect", or "list".`,
         httpStatus: 400,
         retryable: false,
       })

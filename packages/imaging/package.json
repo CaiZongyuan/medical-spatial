@@ -26,6 +26,11 @@
       "types": "./dist/stroke-commit-queue.d.ts",
       "import": "./dist/stroke-commit-queue.js",
       "default": "./dist/stroke-commit-queue.js"
+    },
+    "./surface-viewport": {
+      "types": "./dist/surface-viewport.d.ts",
+      "import": "./dist/surface-viewport.js",
+      "default": "./dist/surface-viewport.js"
     }
   },
   "files": [

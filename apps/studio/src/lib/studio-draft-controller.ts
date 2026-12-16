@@ -1066,7 +1066,9 @@ export class StudioDraftController {
       undoBusy: this.auxiliaryBusy,
       undoDepthRemaining: this.undoDepthRemaining,
       redoDepthAvailable: this.redoDepthAvailable,
-      unconfirmedPreviews: Array.from(this.previewsByCommandId.values()),
+      unconfirmedPreviews: Array.from(this.previewsByCommandId.values()).filter(
+        (preview) => !this.draftId || preview.draftId === this.draftId,
+      ),
       pendingContour: this.pendingContour,
       history: this.history,
       segmentVoxelCounts: this.segmentVoxelCounts,
