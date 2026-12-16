@@ -31,9 +31,32 @@ export interface CreateSessionRequest {
 
 export interface HostRebindGrant {
   grantToken: string
+  actorId?: string
+  principalId?: string
   authorizationEpoch?: string
   pinnedRevisions?: Record<string, string>
   domainAttributes?: Record<string, string | number | boolean | null>
+}
+
+export type SessionAccessAction =
+  | "read"
+  | "select_model"
+  | "submit_turn"
+  | "resolve_tool_approval"
+  | "compact"
+  | "resume_events"
+  | "rebind_scope"
+  | "stop"
+
+export interface HostSessionAccessCheck {
+  session: DurableSessionRecord
+  actorId: string
+  action: SessionAccessAction
+}
+
+export interface HostSessionAccessDecision {
+  allowed: boolean
+  reason?: string
 }
 
 /**
@@ -48,6 +71,13 @@ export interface HostIdentityPort {
     session: DurableSessionRecord,
     freshGrant: HostRebindGrant,
   ): Promise<HostScopeRefreshResult>
+  /**
+   * Optional explicit delegation/authorization hook. When omitted, ONLY
+   * `session.scope.principalId` may access or mutate the session.
+   */
+  authorizeSessionAccess?(
+    check: HostSessionAccessCheck,
+  ): Promise<HostSessionAccessDecision>
 }
 
 export interface ListEventsSinceResult {

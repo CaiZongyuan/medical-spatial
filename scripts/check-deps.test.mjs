@@ -126,7 +126,10 @@ test("catches dependency direction and boundary escape violations", () => {
         },
       }),
     )
-    write("apps/server/src/index.ts", "export const ok = true\n")
+    write(
+      "apps/server/src/index.ts",
+      'import { InMemoryHostStorage } from "@medical-spatial/agent-sdk/testing"\nexport const ok = InMemoryHostStorage\n',
+    )
 
     // 5. spatial importing hono, server, and node:fs
     write(
@@ -252,6 +255,9 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/studio:../../server/src/app.js"))
     assert.ok(reasons.includes("@medical-spatial/server:@cornerstonejs/core"))
     assert.ok(reasons.includes("@medical-spatial/server:@medical-spatial/agent-sdk"))
+    assert.ok(
+      reasons.includes("@medical-spatial/server:@medical-spatial/agent-sdk/testing"),
+    )
     assert.ok(reasons.includes("@medical-spatial/spatial:@medical-spatial/server"))
     assert.ok(reasons.includes("@medical-spatial/spatial:hono"))
     assert.ok(reasons.includes("@medical-spatial/spatial:node:fs"))

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
   AgentRuntimeError,
   ModelCatalogService,
+  classifyEndpointHost,
   evaluateEgressPolicy,
   resolveThinkingLevelFallback,
   sanitizeEndpointHost,
@@ -232,6 +233,7 @@ describe("ModelCatalogService, thinking-level fallback, and egress policy", () =
     const noToolsModel: ModelCatalogEntry = {
       ...cloudVisionModel,
       destinationClass: "local_loopback",
+      endpointHost: "127.0.0.1:8080",
       supportsImages: false,
       supportsTools: false,
     }
@@ -263,5 +265,155 @@ describe("ModelCatalogService, thinking-level fallback, and egress policy", () =
         requireTools: true,
       }),
     ).toThrowError(/does not support tool calling/)
+  })
+
+  it("B1: classifies actual endpoint hosts strictly and blocks destinationClass spoofing across all sources", () => {
+    // Legitimate loopback & private LAN hosts
+    expect(classifyEndpointHost("http://localhost:11434/v1")).toBe(
+      "local_loopback",
+    )
+    expect(classifyEndpointHost("http://127.0.0.1:8080/v1")).toBe(
+      "local_loopback",
+    )
+    expect(classifyEndpointHost("http://127.20.1.9:8080/v1")).toBe(
+      "local_loopback",
+    )
+    expect(classifyEndpointHost("http://[::1]:8080/v1")).toBe("local_loopback")
+    expect(classifyEndpointHost("http://10.12.0.5:8000/v1")).toBe("private_lan")
+    expect(classifyEndpointHost("http://172.16.4.2:8000/v1")).toBe("private_lan")
+    expect(classifyEndpointHost("http://192.168.1.50:8000/v1")).toBe(
+      "private_lan",
+    )
+    expect(classifyEndpointHost("http://[fd12:3456::1]:8000/v1")).toBe(
+      "private_lan",
+    )
+
+    // All 4 adversarial spoof URLs MUST classify as external_cloud (non-loopback)
+    const spoofUrls = [
+      "https://evil.example.com/v1",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://0.0.0.0:11434/v1",
+      "http://localhost.evil.com/v1",
+    ]
+    for (const url of spoofUrls) {
+      expect(classifyEndpointHost(url)).toBe("external_cloud")
+    }
+    expect(classifyEndpointHost("http://[::]:11434/v1")).toBe("external_cloud")
+    expect(classifyEndpointHost("http://[fe80::1]:11434/v1")).toBe(
+      "external_cloud",
+    )
+    expect(classifyEndpointHost(null)).toBe("external_cloud")
+
+    // 1. approved_local_cli rejects all 4 spoof URLs when registered as local_loopback
+    const catalog = new ModelCatalogService({
+      approvedLocalCliProviderIds: ["spoof-cli"],
+      approvedLocalCliModels: spoofUrls.map((url, idx) => ({
+        providerId: "spoof-cli",
+        modelId: `cli-spoof-${idx}`,
+        displayName: `Spoof CLI ${idx}`,
+        api: "local-cli" as const,
+        destinationClass: "local_loopback" as const,
+        endpointUrl: url,
+        supportsImages: true,
+        supportsTools: true,
+        reasoning: false,
+      })),
+      // 2. server_config & user_config clamp mismatched destinationClass upward to external_cloud
+      serverConfigModels: spoofUrls.slice(0, 2).map((url, idx) => ({
+        providerId: "spoof-server",
+        modelId: `srv-spoof-${idx}`,
+        displayName: `Spoof Server ${idx}`,
+        api: "openai-completions" as const,
+        destinationClass: "local_loopback" as const,
+        endpointUrl: url,
+        supportsImages: true,
+        supportsTools: true,
+        reasoning: false,
+      })),
+      userConfigModels: spoofUrls.slice(2, 4).map((url, idx) => ({
+        providerId: "spoof-user",
+        modelId: `usr-spoof-${idx}`,
+        displayName: `Spoof User ${idx}`,
+        api: "openai-completions" as const,
+        destinationClass: "local_loopback" as const,
+        endpointUrl: url,
+        supportsImages: true,
+        supportsTools: true,
+        reasoning: false,
+      })),
+    })
+
+    // None of the 4 spoofed approved_local_cli models may be registered
+    expect(
+      catalog.listModels({ sourceKind: "approved_local_cli" }),
+    ).toHaveLength(0)
+
+    const localOnlyPolicy = {
+      allowedDestinations: ["local_loopback"] as const,
+      allowCloudText: false,
+      allowCloudImages: false,
+      requireExplicitMockOptIn: true,
+    }
+
+    // All 4 server_config / user_config spoofed models are clamped to external_cloud and denied
+    for (const model of catalog.listModels()) {
+      expect(model.destinationClass).toBe("external_cloud")
+      try {
+        evaluateEgressPolicy({
+          model,
+          policy: {
+            ...localOnlyPolicy,
+            allowedDestinations: [...localOnlyPolicy.allowedDestinations],
+          },
+          hasImagePayload: false,
+          hasTools: false,
+        })
+        expect.unreachable("Expected EGRESS_DESTINATION_DENIED")
+      } catch (err) {
+        expect(err).toBeInstanceOf(AgentRuntimeError)
+        expect((err as AgentRuntimeError).code).toBe(
+          "EGRESS_DESTINATION_DENIED",
+        )
+      }
+    }
+
+    // 3. Direct hand-crafted spoofed ModelCatalogEntry passed into evaluateEgressPolicy ALSO fails closed
+    for (const url of spoofUrls) {
+      const spoofedEntry: ModelCatalogEntry = {
+        providerId: "crafted",
+        modelId: "spoofed-direct",
+        displayName: "Crafted Spoof",
+        sourceKind: "server_config",
+        api: "openai-completions",
+        destinationClass: "local_loopback",
+        endpointHost: sanitizeEndpointHost(url),
+        contextWindow: 128_000,
+        maxOutputTokens: 4_096,
+        supportsImages: true,
+        supportsTools: true,
+        reasoning: false,
+        supportedThinkingLevels: ["off"],
+        defaultThinkingLevel: "off",
+        supportsAdaptiveThinking: false,
+        authReady: true,
+      }
+      try {
+        evaluateEgressPolicy({
+          model: spoofedEntry,
+          policy: {
+            ...localOnlyPolicy,
+            allowedDestinations: [...localOnlyPolicy.allowedDestinations],
+          },
+          hasImagePayload: false,
+          hasTools: false,
+        })
+        expect.unreachable("Expected ENDPOINT_DESTINATION_MISMATCH")
+      } catch (err) {
+        expect(err).toBeInstanceOf(AgentRuntimeError)
+        const runtimeErr = err as AgentRuntimeError
+        expect(runtimeErr.code).toBe("EGRESS_DESTINATION_DENIED")
+        expect(runtimeErr.details.reason).toBe("ENDPOINT_DESTINATION_MISMATCH")
+      }
+    }
   })
 })

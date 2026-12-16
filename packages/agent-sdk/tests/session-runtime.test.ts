@@ -273,4 +273,369 @@ describe("AgentSessionRuntime edge cases, auto-compaction, adapter facade & secu
       "awaiting_rebind",
     )
   })
+
+  it("B2: enforces cross-actor session isolation across all 8 runtime methods with optional explicit host delegation", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    // Strip delegation hook to verify strict default owner-only enforcement first
+    const strictIdentity = {
+      resolveInitialScope: harness.identity.resolveInitialScope,
+      refreshScope: harness.identity.refreshScope,
+      validateRebindScope: harness.identity.validateRebindScope,
+    }
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const driver = new MockModelDriver()
+    const runtime = new AgentSessionRuntime({
+      identity: strictIdentity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+      requireCallerActor: true,
+    })
+
+    const owner = "actor-a"
+    const intruder = "actor-b"
+    const session = await runtime.createSession({
+      sessionId: "sess-owner-isolation",
+      workspaceId: "ws-iso",
+      principalId: owner,
+      model: harness.models.highVisionToolModel,
+    })
+
+    // Queue approval-gated tool call as owner
+    driver.enqueueResponse({
+      assistantText: "Waiting for owner approval.",
+      toolCalls: [
+        {
+          callId: "c-iso-1",
+          name: harness.approvalToolCall.name,
+          arguments: harness.approvalToolCall.arguments,
+          idempotencyKey: "iso-approval-key-1",
+        },
+      ],
+    })
+    const paused = await runtime.submitTurn(session.sessionId, {
+      actorId: owner,
+      message: "Propose write action.",
+    })
+    const approvalId = paused.pendingApprovalId!
+    const callsBeforeIntrusion = driver.callCount
+
+    // Intruder actor-b is denied on ALL 8 methods with 0 driver calls & 0 tool executions!
+    await expect(
+      runtime.getSession(session.sessionId, { actorId: intruder }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.selectModel(session.sessionId, {
+        actorId: intruder,
+        ...harness.models.lowThinkingModel,
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.submitTurn(session.sessionId, {
+        actorId: intruder,
+        message: "Hijack turn",
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.resolveToolApproval(session.sessionId, approvalId, {
+        decision: "allow",
+        decidedBy: intruder,
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.compactSession(session.sessionId, { actorId: intruder }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.resumeFromSequence(session.sessionId, 0, { actorId: intruder }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.rebindScope(session.sessionId, harness.createFreshRebindGrant(), {
+        actorId: intruder,
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+    await expect(
+      runtime.stop(session.sessionId, "hijack", { actorId: intruder }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+
+    // Missing actorId also fails closed when requireCallerActor: true
+    await expect(
+      runtime.getSession(session.sessionId),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+
+    expect(driver.callCount).toBe(callsBeforeIntrusion)
+    expect(harness.getApprovalToolExecutionCount()).toBe(0)
+
+    // Owner succeeds cleanly; contradictory deny after allow throws APPROVAL_ALREADY_RESOLVED
+    const allowed = await runtime.resolveToolApproval(
+      session.sessionId,
+      approvalId,
+      { decision: "allow", decidedBy: owner },
+    )
+    expect(allowed.replayed).toBe(false)
+    expect(harness.getApprovalToolExecutionCount()).toBe(1)
+
+    await expect(
+      runtime.resolveToolApproval(session.sessionId, approvalId, {
+        decision: "deny",
+        decidedBy: owner,
+      }),
+    ).rejects.toMatchObject({ code: "APPROVAL_ALREADY_RESOLVED" })
+  })
+
+  it("B3: serializes concurrent Promise.all double-approvals to strictly 1 tool execution and monotonic unique sequences", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    // Wrap approval tool with an async delay to force real concurrent overlap if unlocked
+    const slowTools = {
+      listTools: harness.tools.listTools,
+      async getTool(name: string, scope: Parameters<typeof harness.tools.getTool>[1]) {
+        const base = await harness.tools.getTool(name, scope)
+        if (!base || name !== harness.approvalToolCall.name) return base
+        return {
+          ...base,
+          async execute(
+            args: Record<string, unknown>,
+            ctx: Parameters<typeof base.execute>[1],
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 25))
+            return base.execute(args, ctx)
+          },
+        }
+      },
+    }
+
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const driver = new MockModelDriver()
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: slowTools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+    })
+
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+    })
+    driver.enqueueResponse({
+      assistantText: "Proposing draft.",
+      toolCalls: [
+        {
+          callId: "c-race-1",
+          name: harness.approvalToolCall.name,
+          arguments: harness.approvalToolCall.arguments,
+          idempotencyKey: "race-idem-key-1",
+        },
+      ],
+    })
+    const paused = await runtime.submitTurn(session.sessionId, {
+      message: "Race test",
+    })
+    const approvalId = paused.pendingApprovalId!
+
+    const [r1, r2] = await Promise.all([
+      runtime.resolveToolApproval(session.sessionId, approvalId, {
+        decision: "allow",
+        decidedBy: harness.operatorId,
+      }),
+      runtime.resolveToolApproval(session.sessionId, approvalId, {
+        decision: "allow",
+        decidedBy: harness.operatorId,
+      }),
+    ])
+
+    expect(harness.getApprovalToolExecutionCount()).toBe(1)
+    expect(r1.receipt.receiptId).toBe(r2.receipt.receiptId)
+    expect([r1.replayed, r2.replayed].sort()).toEqual([false, true])
+
+    const { events } = await harness.storage.listEventsSince(
+      session.sessionId,
+      0,
+    )
+    const seqs = events.map((ev) => ev.sequence)
+    expect(seqs).toEqual(Array.from({ length: seqs.length }, (_, i) => i + 1))
+  })
+
+  it("B4: fails closed with MODEL_TOOLS_UNSUPPORTED if rogue driver emits toolCalls on supportsTools: false model and restores idle status", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const driver = new MockModelDriver()
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+    })
+
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.textOnlyNoReasoningModel,
+    })
+
+    driver.enqueueResponse({
+      assistantText: "Attempting rogue tool call.",
+      toolCalls: [
+        {
+          callId: "rogue-1",
+          name: harness.readToolCall.name,
+          arguments: harness.readToolCall.arguments,
+          idempotencyKey: "rogue-key-1",
+        },
+      ],
+    })
+
+    await expect(
+      runtime.submitTurn(session.sessionId, {
+        message: "Pure text turn on non-tool model",
+      }),
+    ).rejects.toMatchObject({ code: "MODEL_TOOLS_UNSUPPORTED" })
+
+    expect(harness.getReadToolExecutionCount()).toBe(0)
+    const afterFailure = await runtime.getSession(session.sessionId)
+    expect(afterFailure.status).toBe("idle")
+  })
+
+  it("B5: SSE gap resync emits strictly monotonic unique frame IDs with zero duplicates and detects lastSeenSequence === 0 eviction", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const driver = new MockModelDriver()
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+    })
+
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+    })
+    await runtime.submitTurn(session.sessionId, { message: "Turn 1" })
+    await runtime.submitTurn(session.sessionId, { message: "Turn 2" })
+    await runtime.submitTurn(session.sessionId, { message: "Turn 3" })
+
+    const current = await runtime.getSession(session.sessionId)
+    expect(current.sequence).toBeGreaterThanOrEqual(10)
+
+    // Prune events 1..5 so oldestRetainedSequence === 6
+    harness.storage.pruneEventsBefore(session.sessionId, 6)
+
+    for (const lastSeen of [0, 2]) {
+      const resumed = await runtime.resumeFromSequence(
+        session.sessionId,
+        lastSeen,
+      )
+      expect(resumed.resyncRequired).toBe(true)
+      expect(resumed.snapshot?.sequence).toBe(current.sequence)
+      expect(resumed.sseFrames[0]).toContain("event: session.snapshot")
+
+      // Parse all SSE frame IDs -> strictly monotonic & zero duplicates!
+      const frameIds = resumed.sseFrames.map((frame) => {
+        const match = /^id: (\d+)/m.exec(frame)
+        expect(match).not.toBeNull()
+        return Number(match![1])
+      })
+      expect(new Set(frameIds).size).toBe(frameIds.length)
+      for (let i = 1; i < frameIds.length; i += 1) {
+        expect(frameIds[i]!).toBeGreaterThan(frameIds[i - 1]!)
+      }
+      // Snapshot is already at current.sequence, so no stale events <= current.sequence follow it
+      expect(resumed.events).toEqual([])
+      expect(frameIds).toEqual([current.sequence])
+    }
+  })
+
+  it("B6: keeps awaiting_rebind sticky even if refreshScope transiently returns active until rebindScope succeeds", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    let transientlyRevived = false
+    const flakyIdentity = {
+      ...harness.identity,
+      async refreshScope(session: Parameters<typeof harness.identity.refreshScope>[0]) {
+        if (transientlyRevived) {
+          return { status: "active" as const, scope: session.scope }
+        }
+        return harness.identity.refreshScope(session)
+      },
+    }
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const driver = new MockModelDriver()
+    const runtime = new AgentSessionRuntime({
+      identity: flakyIdentity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+    })
+
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+    })
+    await runtime.submitTurn(session.sessionId, { message: "Turn before expiry" })
+
+    // Trigger awaiting_rebind
+    harness.expireAuthorization()
+    await expect(
+      runtime.submitTurn(session.sessionId, { message: "Triggers expiry" }),
+    ).rejects.toMatchObject({ code: "SESSION_AWAITING_REBIND" })
+
+    const seqAfterExpiry = (await runtime.getSession(session.sessionId)).sequence
+    const callsAfterExpiry = driver.callCount
+
+    // Now refreshScope transiently reports active WITHOUT calling rebindScope
+    transientlyRevived = true
+
+    await expect(
+      runtime.submitTurn(session.sessionId, { message: "Bypass attempt" }),
+    ).rejects.toMatchObject({ code: "SESSION_AWAITING_REBIND" })
+    await expect(
+      runtime.compactSession(session.sessionId),
+    ).rejects.toMatchObject({ code: "SESSION_AWAITING_REBIND" })
+    await expect(
+      runtime.resolveToolApproval(session.sessionId, "appr-any", {
+        decision: "allow",
+        decidedBy: harness.operatorId,
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_AWAITING_REBIND" })
+
+    // Zero model calls, zero redundant scope.rebind_required event spam
+    expect(driver.callCount).toBe(callsAfterExpiry)
+    const afterBypassAttempts = await runtime.getSession(session.sessionId)
+    expect(afterBypassAttempts.status).toBe("awaiting_rebind")
+    expect(afterBypassAttempts.sequence).toBe(seqAfterExpiry)
+
+    // Explicit rebindScope restores session cleanly
+    const rebound = await runtime.rebindScope(
+      session.sessionId,
+      harness.createFreshRebindGrant(),
+    )
+    expect(rebound.status).toBe("idle")
+    const resumedTurn = await runtime.submitTurn(session.sessionId, {
+      message: "Allowed after explicit rebindScope",
+    })
+    expect(resumedTurn.status).toBe("completed")
+  })
 })

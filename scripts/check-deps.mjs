@@ -92,7 +92,7 @@ const FORBIDDEN_RULES = {
     /^@earendil-works\//,
     /^@ui-sdk\//,
     /^shadcn(\/|$)/,
-    /^@medical-spatial\/agent-sdk$/,
+    /^@medical-spatial\/agent-sdk(\/|$)/,
     /^@medical-spatial\/studio$/,
     /^@medical-spatial\/imaging$/,
     /^@medical-spatial\/annotation$/,

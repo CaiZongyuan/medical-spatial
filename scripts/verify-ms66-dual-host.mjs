@@ -86,6 +86,18 @@ function createStudioHostFixture() {
               },
             }
           },
+          async authorizeSessionAccess({ session, actorId, action }) {
+            if (actorId === session.scope.principalId) {
+              return { allowed: true }
+            }
+            if (
+              action === "resolve_tool_approval" &&
+              actorId === "clinician-reviewer-01"
+            ) {
+              return { allowed: true, reason: "delegated_clinical_reviewer" }
+            }
+            return { allowed: false, reason: "cross_actor_access_denied" }
+          },
         },
         tools: {
           async listTools() {
@@ -350,6 +362,11 @@ function createClinMeshHostFixture() {
                 pinnedRevisions: { ...revisions },
               },
             }
+          },
+          async authorizeSessionAccess({ session, actorId }) {
+            return actorId === session.scope.principalId
+              ? { allowed: true }
+              : { allowed: false, reason: "his_session_owner_mismatch" }
           },
         },
         tools: {

@@ -80,6 +80,91 @@ export function sanitizeEndpointHost(
   }
 }
 
+const DESTINATION_EXPOSURE_RANK: Record<InferenceDestinationClass, number> = {
+  local_loopback: 0,
+  private_lan: 1,
+  external_cloud: 2,
+}
+
+function maxDestinationClass(
+  left: InferenceDestinationClass,
+  right: InferenceDestinationClass,
+): InferenceDestinationClass {
+  return DESTINATION_EXPOSURE_RANK[left] >= DESTINATION_EXPOSURE_RANK[right]
+    ? left
+    : right
+}
+
+function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
+  const parts = hostname.split(".")
+  if (parts.length !== 4) return null
+  const nums: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const val = Number(part)
+    if (!Number.isInteger(val) || val < 0 || val > 255) return null
+    nums.push(val)
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!]
+}
+
+/**
+ * Deterministically classifies an actual inference endpoint host or URL:
+ * - `local_loopback`: strictly `localhost`, `127.0.0.0/8`, or `::1`
+ * - `private_lan`: strictly RFC1918 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA (`fc00::/7`)
+ * - `external_cloud`: `0.0.0.0`, `::`, `169.254/16` (IMDS/link-local), `fe80::/10`,
+ *   `localhost.evil.com`, public hosts, and any missing/unparseable host.
+ */
+export function classifyEndpointHost(
+  rawHostOrUrl: string | null | undefined,
+): InferenceDestinationClass {
+  if (!rawHostOrUrl || rawHostOrUrl.trim().length === 0) {
+    return "external_cloud"
+  }
+  const trimmed = rawHostOrUrl.trim()
+  let parsed: URL
+  try {
+    parsed = trimmed.includes("://")
+      ? new URL(trimmed)
+      : new URL(`http://${trimmed}`)
+  } catch {
+    return "external_cloud"
+  }
+
+  const rawHostname = parsed.hostname.toLowerCase().replace(/\.+$/, "")
+  const bare =
+    rawHostname.startsWith("[") && rawHostname.endsWith("]")
+      ? rawHostname.slice(1, -1)
+      : rawHostname
+
+  if (bare.length === 0) return "external_cloud"
+  if (bare === "localhost" || bare === "::1") {
+    return "local_loopback"
+  }
+  if (bare === "::") {
+    return "external_cloud"
+  }
+
+  const ipv4 = parseIpv4Octets(bare)
+  if (ipv4 !== null) {
+    const [a, b] = ipv4
+    if (a === 0) return "external_cloud" // 0.0.0.0/8 (wildcard bind, non-loopback)
+    if (a === 127) return "local_loopback" // 127.0.0.0/8
+    if (a === 169 && b === 254) return "external_cloud" // 169.254.0.0/16 IMDS / link-local
+    if (a === 10) return "private_lan" // 10.0.0.0/8
+    if (a === 172 && b >= 16 && b <= 31) return "private_lan" // 172.16.0.0/12
+    if (a === 192 && b === 168) return "private_lan" // 192.168.0.0/16
+    return "external_cloud"
+  }
+
+  // IPv6 ULA fc00::/7 (strictly excludes fe80::/10 link-local and global unicast)
+  if (bare.includes(":") && /^f[cd][0-9a-f]{2}:/i.test(bare)) {
+    return "private_lan"
+  }
+
+  return "external_cloud"
+}
+
 function normalizeSupportedLevels(
   reasoning: boolean,
   levels: readonly ThinkingLevel[] | undefined,
@@ -110,14 +195,25 @@ function normalizeModelEntry(
         ? (supportedThinkingLevels.find((level) => level !== "off") ?? "off")
         : "off"
 
+  const endpointHost = sanitizeEndpointHost(input.endpointUrl)
+  const actualClass: InferenceDestinationClass =
+    sourceKind === "explicit_mock" &&
+    (!input.endpointUrl || input.endpointUrl.trim().length === 0)
+      ? "local_loopback"
+      : classifyEndpointHost(input.endpointUrl)
+  const effectiveDestinationClass = maxDestinationClass(
+    input.destinationClass,
+    actualClass,
+  )
+
   return modelCatalogEntrySchema.parse({
     providerId: input.providerId,
     modelId: input.modelId,
     displayName: input.displayName,
     sourceKind,
     api: input.api,
-    destinationClass: input.destinationClass,
-    endpointHost: sanitizeEndpointHost(input.endpointUrl),
+    destinationClass: effectiveDestinationClass,
+    endpointHost,
     contextWindow: input.contextWindow ?? 128_000,
     maxOutputTokens: input.maxOutputTokens ?? 8_192,
     supportsImages: input.supportsImages,
@@ -236,21 +332,49 @@ export function evaluateEgressPolicy(
     )
   }
 
-  if (!policy.allowedDestinations.includes(model.destinationClass)) {
+  const actualHostClass: InferenceDestinationClass =
+    model.sourceKind === "explicit_mock" && model.endpointHost === null
+      ? "local_loopback"
+      : classifyEndpointHost(model.endpointHost)
+
+  if (
+    DESTINATION_EXPOSURE_RANK[actualHostClass] >
+    DESTINATION_EXPOSURE_RANK[model.destinationClass]
+  ) {
     throw new AgentRuntimeError(
       "EGRESS_DESTINATION_DENIED",
-      `Inference destination "${model.destinationClass}" for model "${model.providerId}/${model.modelId}" is not authorized by host egress policy.`,
+      `Endpoint host "${model.endpointHost ?? "(missing)"}" resolves to "${actualHostClass}", which exceeds declared destinationClass "${model.destinationClass}" for model "${model.providerId}/${model.modelId}".`,
+      {
+        reason: "ENDPOINT_DESTINATION_MISMATCH",
+        providerId: model.providerId,
+        modelId: model.modelId,
+        endpointHost: model.endpointHost,
+        declaredDestinationClass: model.destinationClass,
+        actualDestinationClass: actualHostClass,
+      },
+    )
+  }
+
+  const effectiveDestination = maxDestinationClass(
+    model.destinationClass,
+    actualHostClass,
+  )
+
+  if (!policy.allowedDestinations.includes(effectiveDestination)) {
+    throw new AgentRuntimeError(
+      "EGRESS_DESTINATION_DENIED",
+      `Inference destination "${effectiveDestination}" for model "${model.providerId}/${model.modelId}" is not authorized by host egress policy.`,
       {
         reason: "DESTINATION_CLASS_NOT_ALLOWED",
         providerId: model.providerId,
         modelId: model.modelId,
-        destinationClass: model.destinationClass,
+        destinationClass: effectiveDestination,
         allowedDestinations: policy.allowedDestinations,
       },
     )
   }
 
-  if (model.destinationClass === "external_cloud") {
+  if (effectiveDestination === "external_cloud") {
     if (!policy.allowCloudText) {
       throw new AgentRuntimeError(
         "EGRESS_DESTINATION_DENIED",
@@ -259,7 +383,7 @@ export function evaluateEgressPolicy(
           reason: "CLOUD_TEXT_EGRESS_DENIED",
           providerId: model.providerId,
           modelId: model.modelId,
-          destinationClass: model.destinationClass,
+          destinationClass: effectiveDestination,
         },
       )
     }
@@ -271,7 +395,7 @@ export function evaluateEgressPolicy(
           reason: "CLOUD_IMAGE_EGRESS_DENIED",
           providerId: model.providerId,
           modelId: model.modelId,
-          destinationClass: model.destinationClass,
+          destinationClass: effectiveDestination,
         },
       )
     }
@@ -336,8 +460,15 @@ export class ModelCatalogService {
       if (approvedIds !== null && !approvedIds.has(entry.providerId)) {
         continue
       }
-      if (entry.destinationClass === "external_cloud") {
-        // Approved local CLI providers must target loopback or private LAN, never external cloud.
+      const actualClass = classifyEndpointHost(entry.endpointUrl)
+      if (
+        entry.destinationClass === "external_cloud" ||
+        actualClass === "external_cloud" ||
+        DESTINATION_EXPOSURE_RANK[actualClass] >
+          DESTINATION_EXPOSURE_RANK[entry.destinationClass]
+      ) {
+        // Approved local CLI providers must target a verified loopback or private LAN host
+        // and cannot spoof a lower-exposure destinationClass.
         continue
       }
       this.#register(normalizeModelEntry(entry, "approved_local_cli"))

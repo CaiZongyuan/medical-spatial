@@ -69,6 +69,7 @@ export {
 
 export {
   ModelCatalogService,
+  classifyEndpointHost,
   evaluateEgressPolicy,
   resolveThinkingLevelFallback,
   sanitizeEndpointHost,
@@ -92,6 +93,8 @@ export type {
   CreateSessionRequest,
   HostIdentityPort,
   HostRebindGrant,
+  HostSessionAccessCheck,
+  HostSessionAccessDecision,
   HostStoragePort,
   HostToolDefinition,
   HostToolExecutionContext,
@@ -102,6 +105,7 @@ export type {
   ModelToolCallProposal,
   ModelTurnRequest,
   ModelTurnResponse,
+  SessionAccessAction,
   ToolDescriptor,
 } from "./ports.js"
 
@@ -114,6 +118,7 @@ export {
   type ResolveToolApprovalInput,
   type ResolveToolApprovalResult,
   type SelectModelInput,
+  type SessionActorOptions,
   type SseResumeResult,
   type SubmitTurnInput,
 } from "./session-runtime.js"

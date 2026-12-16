@@ -93,6 +93,18 @@ export function createStudioMedicalHostFixture(): DualHostContractFixture {
             },
           }
         },
+        async authorizeSessionAccess({ session, actorId, action }) {
+          if (actorId === session.scope.principalId) {
+            return { allowed: true }
+          }
+          if (
+            action === "resolve_tool_approval" &&
+            actorId === "clinician-reviewer-01"
+          ) {
+            return { allowed: true, reason: "delegated_clinical_reviewer" }
+          }
+          return { allowed: false, reason: "cross_actor_access_denied" }
+        },
       }
 
       const observationBundleTool: HostToolDefinition = {
