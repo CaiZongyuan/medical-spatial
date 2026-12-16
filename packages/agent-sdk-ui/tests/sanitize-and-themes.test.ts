@@ -61,6 +61,25 @@ describe("MS-67 diagnostic sanitization (including B1 adversarial probes)", () =
     ).toBe(false)
   })
 
+  it("B1-rem: redacts multiple adjacent numeric DICOM PHI tags without consuming across tag boundaries", () => {
+    const sampleA = "Tag (0010,0010) DOE^JANE and 0010,0020=MRN-998877"
+    const cleanA = sanitizeDiagnosticText(sampleA)
+    expect(cleanA).not.toContain("DOE^JANE")
+    expect(cleanA).not.toContain("0010,0020")
+    expect(cleanA).not.toContain(",0020")
+    expect(cleanA).not.toContain("MRN-998877")
+    expect(hasSensitiveLeak(cleanA)).toBe(false)
+
+    const sampleB =
+      "(0010,0010) DOE^JANE (0010,0020) MRN-998877 (0010,0030) 19800101"
+    const cleanB = sanitizeDiagnosticText(sampleB)
+    expect(cleanB).not.toContain("DOE^JANE")
+    expect(cleanB).not.toContain("MRN-998877")
+    expect(cleanB).not.toContain("19800101")
+    expect(cleanB).not.toContain("0010,")
+    expect(hasSensitiveLeak(cleanB)).toBe(false)
+  })
+
   it("redacts sensitive PHI, path, auth, and header keys in structured diagnostic details while preserving safe operation metadata", () => {
     const cleanMap = sanitizeDiagnosticDetails({
       operationId: "medical.observation.bundle",

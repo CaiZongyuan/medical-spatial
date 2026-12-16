@@ -43,7 +43,7 @@ const SENSITIVE_PATTERNS: ReadonlyArray<{
   // Numeric DICOM PHI / study tags e.g. (0010,0010) DOE^JANE or 0008,0050=ACC-123
   {
     label: "dicom-numeric-tag",
-    re: /\(?(?:0010|0008),[0-9A-Fa-f]{4}\)?(?:\s*[:=]?\s*(?!\[DICOM_REDACTED\])[^\r\n,;}|"]+)?/g,
+    re: /\(?(?:0010|0008),[0-9A-Fa-f]{4}\)?(?:\s*[:=]?\s*(?!\[DICOM_REDACTED\])(?:(?!\(?(?:0010|0008),[0-9A-Fa-f]{4}\b)[^\r\n,;}|"])+)?/g,
     replacement: "[DICOM_REDACTED]",
   },
   // JSON-quoted or plain named DICOM / PHI tags
