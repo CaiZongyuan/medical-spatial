@@ -21,6 +21,11 @@
       "types": "./dist/embed-editor.d.ts",
       "import": "./dist/embed-editor.js",
       "default": "./dist/embed-editor.js"
+    },
+    "./stroke-commit-queue": {
+      "types": "./dist/stroke-commit-queue.d.ts",
+      "import": "./dist/stroke-commit-queue.js",
+      "default": "./dist/stroke-commit-queue.js"
     }
   },
   "files": [

@@ -12,6 +12,10 @@ import {
   CtSliceRescaleEntrySchema,
   CtVolumePayloadSchema,
   type DraftRecord,
+  type ExportApprovalStatus,
+  type ExportBundleRecord,
+  type ExportFileEntry,
+  type ExportFormat,
   type JobRecord,
   type OperationDescriptor,
   OperationDescriptorSchema,
@@ -69,6 +73,10 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
+  type AlgorithmGatewayWorkerAdapter,
+  registerBuiltinAlgorithmOperations,
+} from "./algorithm-operations.js"
+import {
   type AnnotationWorkerAdapter,
   registerBuiltinAnnotationOperations,
 } from "./annotation-operations.js"
@@ -81,6 +89,10 @@ import {
   type SpatialDistanceWorkerAdapter,
   registerBuiltinDistanceOperations,
 } from "./distance-operations.js"
+import {
+  type ExportWorkerAdapter,
+  registerBuiltinExportOperations,
+} from "./export-operations.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -129,6 +141,7 @@ import type {
   StagedCasFileInput,
   StagedDraftAdvanceSpec,
   StagedDraftCreateSpec,
+  StagedExportFileInput,
   StagedMultiArtifactEntry,
   StoreFaultHooks,
   WorkspaceStore,
@@ -205,6 +218,29 @@ export interface StagedMultiArtifactCommitSpec<
   }) => TOutput
 }
 
+export interface StagedExportCommitSpec<
+  TOutput extends Record<string, unknown>,
+> {
+  readonly kind: "staged-export"
+  readonly exportId: string
+  readonly format: ExportFormat
+  readonly sourceArtifact: ArtifactRef
+  readonly sourceSegmentation: ArtifactRef
+  readonly segmentIds: readonly string[]
+  readonly manifestFileName: string
+  readonly approvalStatus: ExportApprovalStatus
+  readonly nonClinicalNotice: string
+  readonly manifest: Record<string, unknown>
+  readonly files: readonly StagedExportFileInput[]
+  readonly faults?: StoreFaultHooks
+  readonly buildOutput: (published: {
+    readonly exportRecord: ExportBundleRecord
+    readonly files: readonly ExportFileEntry[]
+    readonly manifestAsset: AssetRef
+    readonly exportedAt: string
+  }) => TOutput
+}
+
 export interface OperationDefinition<
   TInput = unknown,
   TOutput = unknown,
@@ -249,6 +285,7 @@ export interface OperationDefinition<
     | SyncOperationWithReceiptResult<TOutput>
     | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
     | StagedMultiArtifactCommitSpec<TOutput & Record<string, unknown>>
+    | StagedExportCommitSpec<TOutput & Record<string, unknown>>
   >
 }
 
@@ -355,7 +392,9 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialBooleanWorkerAdapter>,
     Partial<SpatialSplitWorkerAdapter>,
     Partial<SpatialDistanceWorkerAdapter>,
-    Partial<SpatialTransformWorkerAdapter> {}
+    Partial<SpatialTransformWorkerAdapter>,
+    Partial<AlgorithmGatewayWorkerAdapter>,
+    Partial<ExportWorkerAdapter> {}
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
 export const DEFAULT_RESERVED_INTERACTIVE_BYTES = 512 * 1024 * 1024
@@ -530,6 +569,16 @@ function isStagedMultiArtifactCommitSpec(
     value !== null &&
     typeof value === "object" &&
     (value as { kind?: unknown }).kind === "staged-artifacts"
+  )
+}
+
+function isStagedExportCommitSpec(
+  value: unknown,
+): value is StagedExportCommitSpec<Record<string, unknown>> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "staged-export"
   )
 }
 
@@ -1364,6 +1413,31 @@ export class OperationRegistry {
             expectedRevisionArtifactKey: outcome.expectedRevisionArtifactKey,
             draftAdvance: outcome.draftAdvance,
             draftCreate: outcome.draftCreate,
+            assertPublishAuthorized,
+            faults: outcome.faults,
+            buildResult: (published) => {
+              const built = outcome.buildOutput(published)
+              return definition.outputSchema.parse(built) as Record<
+                string,
+                unknown
+              >
+            },
+          })
+        } else if (isStagedExportCommitSpec(outcome)) {
+          store.completeJobWithStagedExport({
+            jobId: job.jobId,
+            actorId: principal.actorId,
+            stagingOpId,
+            exportId: outcome.exportId,
+            format: outcome.format,
+            sourceArtifact: outcome.sourceArtifact,
+            sourceSegmentation: outcome.sourceSegmentation,
+            segmentIds: outcome.segmentIds,
+            manifestFileName: outcome.manifestFileName,
+            approvalStatus: outcome.approvalStatus,
+            nonClinicalNotice: outcome.nonClinicalNotice,
+            manifest: outcome.manifest,
+            files: outcome.files,
             assertPublishAuthorized,
             faults: outcome.faults,
             buildResult: (published) => {
@@ -2517,6 +2591,30 @@ export function registerDefaultCoreOperations(
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinAlgorithmOperations(registry, {
+    algorithmGatewayWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeAlgorithmReadRoi === "function" &&
+      typeof options.workerAdapter.executeAlgorithmApplyMask === "function"
+        ? (options.workerAdapter as AlgorithmGatewayWorkerAdapter)
+        : undefined,
+    nowMs: options?.nowMs,
+    now: options?.now,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinExportOperations(registry, {
+    exportWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeExportNifti === "function" &&
+      typeof options.workerAdapter.executeExportSeg === "function" &&
+      typeof options.workerAdapter.executeExportMesh === "function"
+        ? (options.workerAdapter as ExportWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+    now: options?.now,
   })
   return registry
 }

@@ -419,9 +419,70 @@ import {
   SpatialCommentRecordSchema,
 } from "./comments.js"
 
+import {
+  AlgorithmInspectResultInputSchema,
+  AlgorithmInspectResultOutputSchema,
+  AlgorithmMaskDeltaSummarySchema,
+  AlgorithmMaskFormatSchema,
+  AlgorithmMeasurementPayloadSchema,
+  AlgorithmReadRoiInputOutputSchema,
+  AlgorithmReadRoiInputSchema,
+  AlgorithmResultTypeSchema,
+  AlgorithmSubmitMaskPayloadSchema,
+  AlgorithmSubmitMeasurementPayloadSchema,
+  AlgorithmSubmitResultInputSchema,
+  AlgorithmSubmitResultOutputSchema,
+  AlgorithmSubmitUploadRefSchema,
+  CallerDeclaredAlgorithmProvenanceSchema,
+  CoreMeasuredAlgorithmProvenanceSchema,
+  DeclaredAlgorithmInputsSchema,
+  DeclaredAlgorithmMetadataSchema,
+  ExternalAlgorithmProvenanceSchema,
+  WorkerAlgorithmApplyMaskDataSchema,
+  WorkerAlgorithmApplyMaskPayloadSchema,
+  WorkerAlgorithmApplyMaskRequestSchema,
+  WorkerAlgorithmApplyMaskResponseSchema,
+  WorkerAlgorithmReadRoiDataSchema,
+  WorkerAlgorithmReadRoiPayloadSchema,
+  WorkerAlgorithmReadRoiRequestSchema,
+  WorkerAlgorithmReadRoiResponseSchema,
+} from "./algorithm-gateway.js"
+import {
+  DicomSegExportManifestSchema,
+  ExportApprovalStatusSchema,
+  ExportBundleRecordSchema,
+  ExportFileEntrySchema,
+  ExportFormatSchema,
+  ExportInspectInputSchema,
+  ExportInspectOutputSchema,
+  ExportMeshInputSchema,
+  ExportMeshOutputSchema,
+  ExportNiftiInputSchema,
+  ExportNiftiOutputSchema,
+  ExportSegInputSchema,
+  ExportSegOutputSchema,
+  FormalSurfaceExportManifestSchema,
+  FormalSurfaceSimplificationMetricsSchema,
+  NiftiLabelManifestSchema,
+  WorkerExportMeshDataSchema,
+  WorkerExportMeshPayloadSchema,
+  WorkerExportMeshRequestSchema,
+  WorkerExportMeshResponseSchema,
+  WorkerExportNiftiDataSchema,
+  WorkerExportNiftiPayloadSchema,
+  WorkerExportNiftiRequestSchema,
+  WorkerExportNiftiResponseSchema,
+  WorkerExportSegDataSchema,
+  WorkerExportSegPayloadSchema,
+  WorkerExportSegRequestSchema,
+  WorkerExportSegResponseSchema,
+} from "./export.js"
+
+export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
 export * from "./comments.js"
 export * from "./dicom-decode.js"
+export * from "./export.js"
 export * from "./history.js"
 export * from "./io-ct.js"
 export * from "./io-nifti.js"
@@ -973,6 +1034,60 @@ export interface ContractJsonSchemas {
     CommentReplyOutput: Record<string, unknown>
     CommentResolveInput: Record<string, unknown>
     CommentResolveOutput: Record<string, unknown>
+    AlgorithmResultType: Record<string, unknown>
+    AlgorithmMaskFormat: Record<string, unknown>
+    DeclaredAlgorithmMetadata: Record<string, unknown>
+    DeclaredAlgorithmInputs: Record<string, unknown>
+    CallerDeclaredAlgorithmProvenance: Record<string, unknown>
+    CoreMeasuredAlgorithmProvenance: Record<string, unknown>
+    ExternalAlgorithmProvenance: Record<string, unknown>
+    AlgorithmReadRoiInput: Record<string, unknown>
+    AlgorithmReadRoiInputOutput: Record<string, unknown>
+    AlgorithmSubmitUploadRef: Record<string, unknown>
+    AlgorithmSubmitMaskPayload: Record<string, unknown>
+    AlgorithmSubmitMeasurementPayload: Record<string, unknown>
+    AlgorithmSubmitResultInput: Record<string, unknown>
+    AlgorithmMaskDeltaSummary: Record<string, unknown>
+    AlgorithmMeasurementPayload: Record<string, unknown>
+    AlgorithmSubmitResultOutput: Record<string, unknown>
+    AlgorithmInspectResultInput: Record<string, unknown>
+    AlgorithmInspectResultOutput: Record<string, unknown>
+    WorkerAlgorithmReadRoiPayload: Record<string, unknown>
+    WorkerAlgorithmReadRoiData: Record<string, unknown>
+    WorkerAlgorithmReadRoiRequest: Record<string, unknown>
+    WorkerAlgorithmReadRoiResponse: Record<string, unknown>
+    WorkerAlgorithmApplyMaskPayload: Record<string, unknown>
+    WorkerAlgorithmApplyMaskData: Record<string, unknown>
+    WorkerAlgorithmApplyMaskRequest: Record<string, unknown>
+    WorkerAlgorithmApplyMaskResponse: Record<string, unknown>
+    ExportFormat: Record<string, unknown>
+    ExportApprovalStatus: Record<string, unknown>
+    ExportFileEntry: Record<string, unknown>
+    ExportNiftiInput: Record<string, unknown>
+    NiftiLabelManifest: Record<string, unknown>
+    ExportNiftiOutput: Record<string, unknown>
+    ExportSegInput: Record<string, unknown>
+    DicomSegExportManifest: Record<string, unknown>
+    ExportSegOutput: Record<string, unknown>
+    ExportMeshInput: Record<string, unknown>
+    FormalSurfaceSimplificationMetrics: Record<string, unknown>
+    FormalSurfaceExportManifest: Record<string, unknown>
+    ExportMeshOutput: Record<string, unknown>
+    ExportBundleRecord: Record<string, unknown>
+    ExportInspectInput: Record<string, unknown>
+    ExportInspectOutput: Record<string, unknown>
+    WorkerExportNiftiPayload: Record<string, unknown>
+    WorkerExportNiftiData: Record<string, unknown>
+    WorkerExportNiftiRequest: Record<string, unknown>
+    WorkerExportNiftiResponse: Record<string, unknown>
+    WorkerExportSegPayload: Record<string, unknown>
+    WorkerExportSegData: Record<string, unknown>
+    WorkerExportSegRequest: Record<string, unknown>
+    WorkerExportSegResponse: Record<string, unknown>
+    WorkerExportMeshPayload: Record<string, unknown>
+    WorkerExportMeshData: Record<string, unknown>
+    WorkerExportMeshRequest: Record<string, unknown>
+    WorkerExportMeshResponse: Record<string, unknown>
   }
 }
 
@@ -2183,6 +2298,181 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      AlgorithmResultType: z.toJSONSchema(AlgorithmResultTypeSchema) as Record<
+        string,
+        unknown
+      >,
+      AlgorithmMaskFormat: z.toJSONSchema(AlgorithmMaskFormatSchema) as Record<
+        string,
+        unknown
+      >,
+      DeclaredAlgorithmMetadata: z.toJSONSchema(
+        DeclaredAlgorithmMetadataSchema,
+      ) as Record<string, unknown>,
+      DeclaredAlgorithmInputs: z.toJSONSchema(
+        DeclaredAlgorithmInputsSchema,
+      ) as Record<string, unknown>,
+      CallerDeclaredAlgorithmProvenance: z.toJSONSchema(
+        CallerDeclaredAlgorithmProvenanceSchema,
+      ) as Record<string, unknown>,
+      CoreMeasuredAlgorithmProvenance: z.toJSONSchema(
+        CoreMeasuredAlgorithmProvenanceSchema,
+      ) as Record<string, unknown>,
+      ExternalAlgorithmProvenance: z.toJSONSchema(
+        ExternalAlgorithmProvenanceSchema,
+      ) as Record<string, unknown>,
+      AlgorithmReadRoiInput: z.toJSONSchema(
+        AlgorithmReadRoiInputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmReadRoiInputOutput: z.toJSONSchema(
+        AlgorithmReadRoiInputOutputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitUploadRef: z.toJSONSchema(
+        AlgorithmSubmitUploadRefSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitMaskPayload: z.toJSONSchema(
+        AlgorithmSubmitMaskPayloadSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitMeasurementPayload: z.toJSONSchema(
+        AlgorithmSubmitMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitResultInput: z.toJSONSchema(
+        AlgorithmSubmitResultInputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmMaskDeltaSummary: z.toJSONSchema(
+        AlgorithmMaskDeltaSummarySchema,
+      ) as Record<string, unknown>,
+      AlgorithmMeasurementPayload: z.toJSONSchema(
+        AlgorithmMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      AlgorithmSubmitResultOutput: z.toJSONSchema(
+        AlgorithmSubmitResultOutputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmInspectResultInput: z.toJSONSchema(
+        AlgorithmInspectResultInputSchema,
+      ) as Record<string, unknown>,
+      AlgorithmInspectResultOutput: z.toJSONSchema(
+        AlgorithmInspectResultOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiPayload: z.toJSONSchema(
+        WorkerAlgorithmReadRoiPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiData: z.toJSONSchema(
+        WorkerAlgorithmReadRoiDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiRequest: z.toJSONSchema(
+        WorkerAlgorithmReadRoiRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmReadRoiResponse: z.toJSONSchema(
+        WorkerAlgorithmReadRoiResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskPayload: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskData: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskDataSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskRequest: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerAlgorithmApplyMaskResponse: z.toJSONSchema(
+        WorkerAlgorithmApplyMaskResponseSchema,
+      ) as Record<string, unknown>,
+      ExportFormat: z.toJSONSchema(ExportFormatSchema) as Record<string, unknown>,
+      ExportApprovalStatus: z.toJSONSchema(ExportApprovalStatusSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportFileEntry: z.toJSONSchema(ExportFileEntrySchema) as Record<
+        string,
+        unknown
+      >,
+      ExportNiftiInput: z.toJSONSchema(ExportNiftiInputSchema) as Record<
+        string,
+        unknown
+      >,
+      NiftiLabelManifest: z.toJSONSchema(NiftiLabelManifestSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportNiftiOutput: z.toJSONSchema(ExportNiftiOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportSegInput: z.toJSONSchema(ExportSegInputSchema) as Record<
+        string,
+        unknown
+      >,
+      DicomSegExportManifest: z.toJSONSchema(
+        DicomSegExportManifestSchema,
+      ) as Record<string, unknown>,
+      ExportSegOutput: z.toJSONSchema(ExportSegOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportMeshInput: z.toJSONSchema(ExportMeshInputSchema) as Record<
+        string,
+        unknown
+      >,
+      FormalSurfaceSimplificationMetrics: z.toJSONSchema(
+        FormalSurfaceSimplificationMetricsSchema,
+      ) as Record<string, unknown>,
+      FormalSurfaceExportManifest: z.toJSONSchema(
+        FormalSurfaceExportManifestSchema,
+      ) as Record<string, unknown>,
+      ExportMeshOutput: z.toJSONSchema(ExportMeshOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportBundleRecord: z.toJSONSchema(ExportBundleRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportInspectInput: z.toJSONSchema(ExportInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExportInspectOutput: z.toJSONSchema(ExportInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerExportNiftiPayload: z.toJSONSchema(
+        WorkerExportNiftiPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerExportNiftiData: z.toJSONSchema(
+        WorkerExportNiftiDataSchema,
+      ) as Record<string, unknown>,
+      WorkerExportNiftiRequest: z.toJSONSchema(
+        WorkerExportNiftiRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerExportNiftiResponse: z.toJSONSchema(
+        WorkerExportNiftiResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerExportSegPayload: z.toJSONSchema(
+        WorkerExportSegPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerExportSegData: z.toJSONSchema(WorkerExportSegDataSchema) as Record<
+        string,
+        unknown
+      >,
+      WorkerExportSegRequest: z.toJSONSchema(
+        WorkerExportSegRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerExportSegResponse: z.toJSONSchema(
+        WorkerExportSegResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerExportMeshPayload: z.toJSONSchema(
+        WorkerExportMeshPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerExportMeshData: z.toJSONSchema(
+        WorkerExportMeshDataSchema,
+      ) as Record<string, unknown>,
+      WorkerExportMeshRequest: z.toJSONSchema(
+        WorkerExportMeshRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerExportMeshResponse: z.toJSONSchema(
+        WorkerExportMeshResponseSchema,
+      ) as Record<string, unknown>,
     },
   }
 }

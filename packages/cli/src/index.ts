@@ -2,10 +2,14 @@
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import {
+  type AlgorithmMaskFormat,
+  AlgorithmMaskFormatSchema,
+  type AlgorithmResultType,
+  AlgorithmResultTypeSchema,
   type AnnotationPlane,
   AnnotationPlaneSchema,
   ArtifactKindSchema,
@@ -35,6 +39,10 @@ import {
   type ErrorCode,
   type JobRecord,
   LocalCoordinateSystemSchema,
+  type NiftiExportCompression,
+  NiftiExportCompressionSchema,
+  type NiftiExportVersion,
+  NiftiExportVersionSchema,
   type NiftiImportSource,
   type NiftiMaskSegmentInput,
   type ObservationPlane,
@@ -123,6 +131,9 @@ Commands:
   spatial distance                      Measure Euclidean point-to-point or continuous triangle-mesh minimum surface distance (mm)
   spatial inspect-distance              Inspect a pinned spatial.distance measurement artifact and live staleness diagnostics
   annotation create-point               Save a named patient-LPS 3D point landmark annotation for reproducible measurements
+  algorithm read-roi                    Read an authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests
+  algorithm submit-result               Validate and atomically publish an externally computed uploaded mask or JSON measurement
+  algorithm inspect-result              Inspect a published external algorithm result and its declared vs Core-measured provenance
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
   image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
@@ -130,6 +141,10 @@ Commands:
   nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
   nifti import-volume                   Import a NIfTI (.nii/.nii.gz) volume via nifti.importVolume
   nifti import-mask                     Import NIfTI reference label mask(s) bound to a pinned reference volume
+  export nifti                          Export a pinned segmentation revision as per-object NIfTI masks + label manifest
+  export seg                            Export a pinned segmentation revision as a verified multi-frame DICOM BINARY SEG
+  export mesh                           Export a pinned formal 3D VTP surface with spatial, algorithm & simplification error metadata
+  export inspect                        Inspect a committed export bundle, manifest, approval status & downloadable asset refs
   volume slice                          Read a single axial volume slice via authorized HTTP Range with on-demand rescale
   artifacts list                        List authorized artifacts with pagination and optional kind/project filter
   artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
@@ -1047,6 +1062,32 @@ export async function runMedicalCli(
         "edit-base": { type: "string" },
         observations: { type: "string" },
         "no-change-needed": { type: "boolean" },
+        "no-volume-data": { type: "boolean" },
+        "result-type": { type: "string" },
+        "algorithm-name": { type: "string" },
+        "algorithm-version": { type: "string" },
+        environment: { type: "string" },
+        params: { type: "string" },
+        "source-volume": { type: "string" },
+        "source-volume-digest": { type: "string" },
+        "source-segmentation": { type: "string" },
+        "source-segmentation-digest": { type: "string" },
+        "authorized-roi": { type: "string" },
+        offset: { type: "string" },
+        dimensions: { type: "string" },
+        dtype: { type: "string" },
+        format: { type: "string" },
+        "measurement-kind": { type: "string" },
+        unit: { type: "string" },
+        "expected-sha256": { type: "string" },
+        "out-dir": { type: "string" },
+        compression: { type: "string" },
+        "nifti-version": { type: "string" },
+        "omit-empty-frames": { type: "boolean" },
+        "include-empty-frames": { type: "boolean" },
+        "series-description": { type: "string" },
+        "export-id": { type: "string" },
+        export: { type: "string" },
       },
     })
 
@@ -6264,6 +6305,727 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", or "resolve".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "algorithm") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      const parseIntTuple = (
+        raw: string,
+        expectedLen: number,
+        flagName: string,
+      ): number[] => {
+        const parts = raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0)
+        if (parts.length !== expectedLen) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Flag "--${flagName}" must have exactly ${expectedLen} comma-separated integers.`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        return parts.map((p) => parseIntArg(p, flagName))
+      }
+
+      if (sub === "read-roi") {
+        const volRaw = (values.volume ?? values["source-volume"])?.trim()
+        const roiRaw = values.roi?.trim()
+        if (!volRaw || !roiRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--volume <volId>@<rev>" and "--roi <x0,x1,y0,y1,z0,z1>" are required for "medical algorithm read-roi".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const sourceVolume = parsePinnedArtifactRef(volRaw)
+        const roiIjk = parseIntTuple(roiRaw, 6, "roi") as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ]
+        const segRaw = (
+          values.segmentation ?? values["source-segmentation"]
+        )?.trim()
+        const sourceSegmentation = segRaw
+          ? parsePinnedArtifactRef(segRaw)
+          : undefined
+        const segmentId = values.segment?.[0]?.trim() || undefined
+        const encodingRaw = values.encoding?.trim()
+        const maskEncoding =
+          encodingRaw === "packed-lsb" || encodingRaw === "u8-base64"
+            ? encodingRaw
+            : undefined
+
+        const out = await projectClient.algorithm.readRoiInput({
+          sourceVolume,
+          ...(sourceSegmentation ? { sourceSegmentation } : {}),
+          ...(segmentId ? { segmentId } : {}),
+          roiIjk,
+          includeVolumeData: !values["no-volume-data"],
+          ...(maskEncoding ? { maskEncoding } : {}),
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "algorithm.readRoiInput",
+                data: out,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Algorithm ROI ${out.sourceVolume.id}@${out.sourceVolume.revision} roi=[${out.roiIjk.join(",")}] offset=[${out.roiOffsetIjk.join(",")}] dims=[${out.roiDimensionsXYZ.join(",")}] digest=${out.verifiedInputDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-result") {
+        const artRaw = (values.artifact ?? positionals[2])?.trim()
+        if (!artRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--artifact <artifactId>@<rev>" is required for "medical algorithm inspect-result".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const artifact = parsePinnedArtifactRef(artRaw)
+        const inspected = await projectClient.algorithm.inspectResult(artifact)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "algorithm.inspectResult",
+                data: inspected,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          const decl = inspected.externalAlgorithmProvenance.callerDeclared
+          const meas = inspected.externalAlgorithmProvenance.coreMeasured
+          io.stdout(
+            `Algorithm Result ${inspected.artifact.id}@${inspected.artifact.revision} (${inspected.resultType}, ${inspected.artifactKind}) alg=${decl.algorithmName}@${decl.algorithmVersion} actor=${meas.actorId} (${meas.actorType}) approved=${inspected.isApproved}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "submit-result") {
+        let submitPayload: Record<string, unknown>
+        if (values.input?.trim()) {
+          const rawInputStr = values.input.trim()
+          const jsonText = rawInputStr.startsWith("@")
+            ? readFileSync(rawInputStr.slice(1), "utf8")
+            : rawInputStr
+          const parsedObj = JSON.parse(jsonText) as unknown
+          if (
+            parsedObj === null ||
+            typeof parsedObj !== "object" ||
+            Array.isArray(parsedObj)
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: "--input must be a JSON object for algorithm submit-result.",
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          submitPayload = parsedObj as Record<string, unknown>
+        } else {
+          const uploadSessionId = values.upload?.trim()
+          const fileName = values["file-name"]?.trim()
+          const resultTypeRaw = values["result-type"]?.trim()
+          const algName = values["algorithm-name"]?.trim()
+          const algVersion = values["algorithm-version"]?.trim()
+          const environment = values.environment?.trim()
+          const srcVolRaw = (values["source-volume"] ?? values.volume)?.trim()
+          const srcVolDigest = values["source-volume-digest"]?.trim()
+          if (
+            !uploadSessionId ||
+            !fileName ||
+            !resultTypeRaw ||
+            !algName ||
+            !algVersion ||
+            !environment ||
+            !srcVolRaw ||
+            !srcVolDigest
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flags "--upload", "--file-name", "--result-type", "--algorithm-name", "--algorithm-version", "--environment", "--source-volume", and "--source-volume-digest" (or "--input <json|@file>") are required for "medical algorithm submit-result".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const parsedRt = AlgorithmResultTypeSchema.safeParse(resultTypeRaw)
+          if (!parsedRt.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Invalid --result-type "${resultTypeRaw}". Expected local-mask-draft, derived-segmentation, or derived-measurement.`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const resultType: AlgorithmResultType = parsedRt.data
+          const sourceVolume = parsePinnedArtifactRef(srcVolRaw)
+          const srcSegRaw = (
+            values["source-segmentation"] ?? values.segmentation
+          )?.trim()
+          const sourceSegmentation = srcSegRaw
+            ? parsePinnedArtifactRef(srcSegRaw)
+            : undefined
+          let targetGrid: unknown
+          if (values["target-grid-json"]?.trim()) {
+            targetGrid = JSON.parse(values["target-grid-json"].trim()) as unknown
+          } else {
+            const volDetail = await projectClient.artifacts.getRevision(
+              sourceVolume.id,
+              sourceVolume.revision,
+            )
+            targetGrid =
+              volDetail.revision.payload.regularGrid ??
+              volDetail.revision.payload.grid
+          }
+          const parameters = values.params?.trim()
+            ? (JSON.parse(values.params.trim()) as Record<string, unknown>)
+            : {}
+          const authorizedRoiIjk = values["authorized-roi"]?.trim()
+            ? parseIntTuple(values["authorized-roi"].trim(), 6, "authorized-roi")
+            : undefined
+
+          submitPayload = {
+            upload: {
+              uploadSessionId,
+              fileName,
+              ...(values["expected-sha256"]?.trim()
+                ? { expectedSha256: values["expected-sha256"].trim() }
+                : {}),
+            },
+            resultType,
+            declaredAlgorithm: {
+              algorithmName: algName,
+              algorithmVersion: algVersion,
+              environment,
+              parameters,
+            },
+            declaredInputs: {
+              sourceVolume,
+              sourceVolumeDigestSha256: srcVolDigest,
+              ...(sourceSegmentation ? { sourceSegmentation } : {}),
+              ...(values["source-segmentation-digest"]?.trim()
+                ? {
+                    sourceSegmentationContentDigestSha256:
+                      values["source-segmentation-digest"].trim(),
+                  }
+                : {}),
+            },
+            targetGrid,
+            ...(authorizedRoiIjk ? { authorizedRoiIjk } : {}),
+            ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          }
+
+          if (resultType === "derived-measurement") {
+            const measurementKind = values["measurement-kind"]?.trim()
+            if (!measurementKind) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--measurement-kind" is required when --result-type is "derived-measurement".',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            submitPayload.measurementPayload = {
+              format: "json",
+              measurementKind,
+              ...(values.unit?.trim() ? { unit: values.unit.trim() } : {}),
+              ...(values.segment?.[0]?.trim()
+                ? { segmentId: values.segment[0].trim() }
+                : {}),
+              ...(values["artifact-id"]?.trim()
+                ? { measurementArtifactId: values["artifact-id"].trim() }
+                : {}),
+            }
+          } else {
+            const dimsRaw = values.dimensions?.trim()
+            const segId = values.segment?.[0]?.trim()
+            if (!dimsRaw || !segId) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flags "--dimensions <nx,ny,nz>" and "--segment <segmentId>" are required for mask submissions.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            const dimensionsXYZ = parseIntTuple(dimsRaw, 3, "dimensions")
+            const offsetIjk = values.offset?.trim()
+              ? parseIntTuple(values.offset.trim(), 3, "offset")
+              : [0, 0, 0]
+            const fmtRaw = values.format?.trim() || "raw-u8"
+            const parsedFmt = AlgorithmMaskFormatSchema.safeParse(fmtRaw)
+            if (!parsedFmt.success) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: `Invalid --format "${fmtRaw}". Expected raw-u8 or packed-lsb.`,
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            const maskFormat: AlgorithmMaskFormat = parsedFmt.data
+            submitPayload.maskPayload = {
+              format: maskFormat,
+              dtype: values.dtype?.trim() || "uint8",
+              dimensionsXYZ,
+              offsetIjk,
+              storageOrder: "x-fastest",
+              targetSegmentId: segId,
+              ...(values.label?.trim()
+                ? { targetSegmentLabel: values.label.trim() }
+                : {}),
+              ...(values.draft?.trim() ? { draftId: values.draft.trim() } : {}),
+              ...(values["expected-head"]?.trim()
+                ? {
+                    expectedHead: parsePinnedArtifactRef(
+                      values["expected-head"].trim(),
+                    ),
+                  }
+                : {}),
+              ...(values["artifact-id"]?.trim()
+                ? { segmentationArtifactId: values["artifact-id"].trim() }
+                : {}),
+            }
+          }
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-alg-submit-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const handle = await projectClient.algorithm.submitResult({
+          ...(submitPayload as unknown as Parameters<
+            typeof projectClient.algorithm.submitResult
+          >[0]),
+          idempotencyKey,
+        })
+
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "algorithm.submitResult",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Submitted algorithm.submitResult job=${handle.jobId} status=${handle.status}${handle.replayed ? " [replayed]" : ""}\n`,
+            )
+          }
+          return 0
+        }
+
+        const completed = await handle.waitForResult()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "algorithm.submitResult",
+                jobId: handle.jobId,
+                replayed: completed.replayed,
+                data: completed.data,
+                receipt: completed.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Published ${completed.data.resultType} ${completed.data.publishedArtifact.id}@${completed.data.publishedArtifact.revision} (${completed.data.publishedArtifactKind})${completed.replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown algorithm subcommand "${sub ?? ""}". Expected "read-roi", "submit-result", or "inspect-result".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "export") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+
+      const materializeExportFiles = async (
+        files: ReadonlyArray<{ fileName: string; asset: { assetId: string; sha256: string; byteLength: number } }>,
+        outDirRaw: string | undefined,
+      ): Promise<Array<{ fileName: string; sha256: string; byteLength: number }>> => {
+        if (!outDirRaw) return []
+        const outDir = resolve(outDirRaw)
+        mkdirSync(outDir, { recursive: true })
+        const written: Array<{ fileName: string; sha256: string; byteLength: number }> = []
+        for (const f of files) {
+          const destPath = resolve(outDir, f.fileName)
+          const rel = relative(outDir, destPath)
+          if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Refusing to write export file "${f.fileName}" outside the requested output directory.`,
+              httpStatus: 400,
+              retryable: false,
+              operationId: `export.${sub ?? "unknown"}`,
+            })
+          }
+          const readRes = await projectClient.assets.read(f.asset.assetId)
+          const actualSha = createHash("sha256").update(readRes.bytes).digest("hex")
+          if (actualSha !== f.asset.sha256 || readRes.bytes.byteLength !== f.asset.byteLength) {
+            throw new MedicalSpatialApiError({
+              code: "CORRUPT_ASSET",
+              message: `Downloaded export file "${f.fileName}" failed SHA-256 verification.`,
+              httpStatus: 422,
+              retryable: false,
+              operationId: `export.${sub ?? "unknown"}`,
+            })
+          }
+          writeFileSync(destPath, readRes.bytes)
+          written.push({
+            fileName: f.fileName,
+            sha256: actualSha,
+            byteLength: readRes.bytes.byteLength,
+          })
+        }
+        return written
+      }
+
+      if (sub === "nifti") {
+        const segRaw = values.segmentation?.trim()
+        if (!segRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--segmentation <segId>@<rev>" is required for "medical export nifti".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.nifti",
+          })
+        }
+        const segmentation = parsePinnedArtifactRef(segRaw)
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        let compression: NiftiExportCompression | undefined
+        if (values.compression?.trim()) {
+          const parsed = NiftiExportCompressionSchema.safeParse(values.compression.trim())
+          if (!parsed.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--compression" must be "gzip" or "none".',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "export.nifti",
+            })
+          }
+          compression = parsed.data
+        }
+        let niftiVersion: NiftiExportVersion | undefined
+        if (values["nifti-version"]?.trim()) {
+          const parsed = NiftiExportVersionSchema.safeParse(values["nifti-version"].trim())
+          if (!parsed.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--nifti-version" must be "nifti-1" or "nifti-2".',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "export.nifti",
+            })
+          }
+          niftiVersion = parsed.data
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-export-nifti-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const handle = await projectClient.exports.nifti({
+          segmentation,
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          ...(compression ? { compression } : {}),
+          ...(niftiVersion ? { niftiVersion } : {}),
+          ...(values["export-id"]?.trim() ? { exportId: values["export-id"].trim() } : {}),
+          idempotencyKey,
+        })
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "export.nifti",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(`Export NIfTI job ${handle.jobId} submitted (status=${handle.status})\n`)
+          }
+          return 0
+        }
+        const result = await handle.waitForResult()
+        const downloadedFiles = await materializeExportFiles(
+          result.output.files,
+          values["out-dir"]?.trim(),
+        )
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "export.nifti",
+                jobId: result.jobId,
+                replayed: result.replayed,
+                data: result.output,
+                receipt: result.receipt,
+                ...(downloadedFiles.length > 0 ? { downloadedFiles } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Exported NIfTI bundle ${result.output.exportId} (${result.output.manifest.segmentCount} segments, approval=${result.output.approvalStatus.status})\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "seg") {
+        const segRaw = values.segmentation?.trim()
+        if (!segRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--segmentation <segId>@<rev>" is required for "medical export seg".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.seg",
+          })
+        }
+        const segmentation = parsePinnedArtifactRef(segRaw)
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const omitEmptyFrames = values["include-empty-frames"] ? false : true
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-export-seg-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const handle = await projectClient.exports.seg({
+          segmentation,
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          omitEmptyFrames,
+          ...(values["series-description"]?.trim()
+            ? { seriesDescription: values["series-description"].trim() }
+            : {}),
+          ...(values["export-id"]?.trim() ? { exportId: values["export-id"].trim() } : {}),
+          idempotencyKey,
+        })
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "export.seg",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(`Export DICOM SEG job ${handle.jobId} submitted (status=${handle.status})\n`)
+          }
+          return 0
+        }
+        const result = await handle.waitForResult()
+        const downloadedFiles = await materializeExportFiles(
+          result.output.files,
+          values["out-dir"]?.trim(),
+        )
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "export.seg",
+                jobId: result.jobId,
+                replayed: result.replayed,
+                data: result.output,
+                receipt: result.receipt,
+                ...(downloadedFiles.length > 0 ? { downloadedFiles } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Exported DICOM SEG bundle ${result.output.exportId} (${result.output.manifest.dicom.numberOfFrames} frames, approval=${result.output.approvalStatus.status})\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "mesh") {
+        const meshRaw = values.mesh?.trim()
+        if (!meshRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--mesh <meshId>@<rev>" is required for "medical export mesh".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.mesh",
+          })
+        }
+        const mesh = parsePinnedArtifactRef(meshRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-export-mesh-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const handle = await projectClient.exports.mesh({
+          mesh,
+          ...(values["export-id"]?.trim() ? { exportId: values["export-id"].trim() } : {}),
+          idempotencyKey,
+        })
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "export.mesh",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(`Export formal mesh job ${handle.jobId} submitted (status=${handle.status})\n`)
+          }
+          return 0
+        }
+        const result = await handle.waitForResult()
+        const downloadedFiles = await materializeExportFiles(
+          result.output.files,
+          values["out-dir"]?.trim(),
+        )
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "export.mesh",
+                jobId: result.jobId,
+                replayed: result.replayed,
+                data: result.output,
+                receipt: result.receipt,
+                ...(downloadedFiles.length > 0 ? { downloadedFiles } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Exported formal VTP bundle ${result.output.exportId} (${result.output.manifest.geometry.triangleCount} triangles, approval=${result.output.approvalStatus.status})\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect") {
+        const exportId = values.export?.trim() || values["export-id"]?.trim() || positionals[2]?.trim()
+        if (!exportId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--export <exportId>" is required for "medical export inspect".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.inspect",
+          })
+        }
+        const record = await projectClient.exports.inspect(exportId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "export.inspect",
+                data: record,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Export ${record.exportId} format=${record.format} files=${record.files.length} approval=${record.approvalStatus.status}\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown export subcommand "${sub ?? ""}". Expected "nifti", "seg", "mesh", or "inspect".`,
         httpStatus: 400,
         retryable: false,
       })

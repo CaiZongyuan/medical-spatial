@@ -14,6 +14,7 @@ export const SERVICE_PERMISSIONS = {
   PROJECT_WRITE: "project.write",
   ARTIFACT_READ: "artifact.read",
   ARTIFACT_WRITE: "artifact.write",
+  ARTIFACT_EXPORT: "artifact.export",
   ASSET_READ: "asset.read",
   EVENTS_READ: "events.read",
   HOSTS_MANAGE: "hosts.manage",

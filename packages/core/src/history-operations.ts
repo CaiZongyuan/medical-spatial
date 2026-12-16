@@ -43,6 +43,7 @@ import {
   HistoryRestoreOutputSchema,
   type RevisionRecord,
   SCHEMA_VERSION,
+  SegmentPatchEntrySchema,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
   type SegmentationPatchRecord,
@@ -213,6 +214,7 @@ export function extractRevisionPatches(
     historyPatches?: unknown
     restorePatches?: unknown
     lastPatch?: unknown
+    segmentPatches?: unknown
   }
   const rawList = Array.isArray(payload.historyPatches)
     ? payload.historyPatches
@@ -229,6 +231,58 @@ export function extractRevisionPatches(
       patches.push(parsed.data)
     }
   }
+
+  if (patches.length === 0 && Array.isArray(payload.segmentPatches)) {
+    for (const item of payload.segmentPatches) {
+      const parsed = SegmentPatchEntrySchema.safeParse(item)
+      if (!parsed.success || parsed.data.noChange) continue
+      const entry = parsed.data
+      const normalized = SegmentationPatchRecordSchema.safeParse({
+        schemaVersion: SCHEMA_VERSION,
+        commandId: entry.commandId,
+        draftId: entry.draftId,
+        segmentId: entry.segmentId,
+        operation:
+          entry.operation.includes("erase") || entry.operation.includes("cut")
+            ? "erase"
+            : "paint",
+        plane: entry.plane ?? "axial",
+        sliceIndex: entry.sliceIndex ?? 0,
+        radiusMm: 1,
+        unit: "mm",
+        sourceRevision: entry.sourceRevision,
+        resultingRevision: entry.resultingRevision,
+        bboxIjk: entry.bboxIjk,
+        beforeDigestSha256: entry.beforeDigestSha256,
+        afterDigestSha256: entry.afterDigestSha256,
+        beforeObjectDigestSha256: entry.beforeObjectDigestSha256,
+        afterObjectDigestSha256: entry.afterObjectDigestSha256,
+        changedSlices: entry.changedSlices,
+        recomputedSlices: entry.recomputedSlices,
+        encoding: entry.encoding,
+        patchByteLength: entry.patchByteLength,
+        rleXorByteLength: entry.rleXorByteLength,
+        bitmapXorByteLength: entry.bitmapXorByteLength,
+        patchAssetRef: entry.patchAssetRef,
+        addedVoxels: entry.addedVoxels,
+        removedVoxels: entry.removedVoxels,
+        netDeltaVoxels: entry.netDeltaVoxels,
+        voxelCountBefore: entry.voxelCountBefore,
+        voxelCountAfter: entry.voxelCountAfter,
+        noChange: false,
+        authoritativeAppliedOnce: true,
+        clientPatchSuperseded: false,
+        inputDigestSha256: entry.afterDigestSha256,
+        roiIjk: entry.roiIjk,
+        actorId: entry.actorId,
+        createdAt: entry.createdAt,
+      })
+      if (normalized.success) {
+        patches.push(normalized.data)
+      }
+    }
+  }
+
   return patches
 }
 

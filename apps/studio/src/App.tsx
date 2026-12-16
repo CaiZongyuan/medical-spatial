@@ -25,7 +25,11 @@ import { ConnectionDialog } from "@/components/ConnectionDialog"
 import { CreateProjectDialog } from "@/components/CreateProjectDialog"
 import { GlobalSearchDialog } from "@/components/GlobalSearchDialog"
 import { ImportDialog } from "@/components/ImportDialog"
-import { StudyWorkspaceView } from "@/components/StudyWorkspaceView"
+import {
+  StudyWorkspaceView,
+  type StudyUnsavedGuardState,
+} from "@/components/StudyWorkspaceView"
+import { UnsavedLeaveDialog } from "@/components/UnsavedLeaveDialog"
 import {
   ThemeProvider,
   useOptionalTheme,
@@ -198,10 +202,55 @@ function StudioWorkbenchShell({
   const hasRestoredInitialStateRef = React.useRef(false)
   const activeStudyTargetRef = React.useRef<typeof activeStudyTarget>(null)
 
+  // Unsaved-leave guard state for active Study edits (MS-25 AC2).
+  const unsavedGuardRef = React.useRef<StudyUnsavedGuardState>({
+    dirty: false,
+    unconfirmedCount: 0,
+    commitLifecycle: "idle",
+    discardPending: () => {},
+  })
+  const [pendingLeaveConfirm, setPendingLeaveConfirm] = React.useState<{
+    readonly destinationLabel: string
+    readonly unconfirmedCount: number
+    readonly commitLifecycle: StudyUnsavedGuardState["commitLifecycle"]
+    readonly proceed: () => void
+  } | null>(null)
+
+  const handleStudyUnsavedStateChange = React.useCallback(
+    (next: StudyUnsavedGuardState) => {
+      unsavedGuardRef.current = next
+    },
+    [],
+  )
+
+  const runWithUnsavedGuard = React.useCallback(
+    (destinationLabel: string, proceed: () => void) => {
+      const guard = unsavedGuardRef.current
+      if (guard.dirty) {
+        setPendingLeaveConfirm({
+          destinationLabel,
+          unconfirmedCount: guard.unconfirmedCount,
+          commitLifecycle: guard.commitLifecycle,
+          proceed,
+        })
+        return
+      }
+      proceed()
+    },
+    [],
+  )
+
   const clearAuthenticatedScope = React.useCallback(() => {
     projectGenRef.current += 1
     projectAbortRef.current?.abort()
     activeStudyTargetRef.current = null
+    unsavedGuardRef.current = {
+      dirty: false,
+      unconfirmedCount: 0,
+      commitLifecycle: "idle",
+      discardPending: () => {},
+    }
+    setPendingLeaveConfirm(null)
     setSnapshot(null)
     setActiveView("workbench")
     setActiveProjectId(null)
@@ -552,62 +601,73 @@ function StudioWorkbenchShell({
     [client, connection.workspaceId, snapshot?.projects, snapshot?.workspaceId],
   )
 
-  // Navigation helpers (cancel stale project/study loads immediately)
+  // Navigation helpers (cancel stale project/study loads immediately & guard unconfirmed edits)
   const navigateToTopView = React.useCallback(
     (view: "workbench" | "projects" | "library") => {
-      projectGenRef.current += 1
-      projectAbortRef.current?.abort()
-      activeStudyTargetRef.current = null
-      setIsLoadingProjectDetail(false)
-      setProjectDetailError(null)
-      setStudyRailOverride(null)
-      setActiveView(view)
-      setActiveStudyTarget(null)
-      if (resolvedWorkspaceId) {
-        persistState(resolvedWorkspaceId, {
-          activeView: view,
-          activeProjectId,
-          activeStudy: null,
-          recentStudies,
-          sidebarCollapsed: userSidebarCollapsed,
-        })
-      }
+      const label =
+        view === "workbench" ? "工作台" : view === "projects" ? "研究项目" : "影像库"
+      runWithUnsavedGuard(label, () => {
+        projectGenRef.current += 1
+        projectAbortRef.current?.abort()
+        activeStudyTargetRef.current = null
+        setIsLoadingProjectDetail(false)
+        setProjectDetailError(null)
+        setStudyRailOverride(null)
+        setActiveView(view)
+        setActiveStudyTarget(null)
+        if (resolvedWorkspaceId) {
+          persistState(resolvedWorkspaceId, {
+            activeView: view,
+            activeProjectId,
+            activeStudy: null,
+            recentStudies,
+            sidebarCollapsed: userSidebarCollapsed,
+          })
+        }
+      })
     },
     [
       activeProjectId,
       persistState,
       recentStudies,
       resolvedWorkspaceId,
+      runWithUnsavedGuard,
       userSidebarCollapsed,
     ],
   )
 
   const navigateToProject = React.useCallback(
     (projectId: string, summaryOverride?: ProjectSummary) => {
-      projectGenRef.current += 1
-      projectAbortRef.current?.abort()
-      activeStudyTargetRef.current = null
-      setStudyRailOverride(null)
-      setActiveProjectId(projectId)
-      setActiveStudyTarget(null)
-      setActiveView("project")
-      setProjectDetailError(null)
-      if (resolvedWorkspaceId) {
-        persistState(resolvedWorkspaceId, {
-          activeView: "project",
-          activeProjectId: projectId,
-          activeStudy: null,
-          recentStudies,
-          sidebarCollapsed: userSidebarCollapsed,
-        })
-      }
-      void refreshSingleProject(projectId, summaryOverride)
+      const destLabel = summaryOverride?.name
+        ? `项目「${summaryOverride.name}」`
+        : `项目 (${projectId})`
+      runWithUnsavedGuard(destLabel, () => {
+        projectGenRef.current += 1
+        projectAbortRef.current?.abort()
+        activeStudyTargetRef.current = null
+        setStudyRailOverride(null)
+        setActiveProjectId(projectId)
+        setActiveStudyTarget(null)
+        setActiveView("project")
+        setProjectDetailError(null)
+        if (resolvedWorkspaceId) {
+          persistState(resolvedWorkspaceId, {
+            activeView: "project",
+            activeProjectId: projectId,
+            activeStudy: null,
+            recentStudies,
+            sidebarCollapsed: userSidebarCollapsed,
+          })
+        }
+        void refreshSingleProject(projectId, summaryOverride)
+      })
     },
     [
       persistState,
       recentStudies,
       refreshSingleProject,
       resolvedWorkspaceId,
+      runWithUnsavedGuard,
       userSidebarCollapsed,
     ],
   )
@@ -617,76 +677,95 @@ function StudioWorkbenchShell({
       study: StudioStudyItem,
       options?: { readonly sliceIndex?: number; readonly draftId?: string | null },
     ) => {
-      projectGenRef.current += 1
-      projectAbortRef.current?.abort()
-      setIsLoadingProjectDetail(false)
-      setProjectDetailError(null)
+      const current = activeStudyTargetRef.current
+      const isSwitchingAway =
+        current !== null &&
+        (current.projectId !== study.projectId || current.volumeId !== study.volumeRef.id)
 
-      const existingRecent = recentStudies.find(
-        (r) =>
-          r.projectId === study.projectId && r.volumeId === study.volumeRef.id,
-      )
-      const resolvedSlice = Math.min(
-        Math.max(
-          0,
-          options?.sliceIndex ??
-            existingRecent?.sliceIndex ??
-            Math.floor(study.sliceCount / 2),
-        ),
-        Math.max(0, study.sliceCount - 1),
-      )
-      const primarySeg = study.segmentations[0] ?? null
-      const resolvedDraftId =
-        options?.draftId !== undefined
-          ? options.draftId
-          : (existingRecent?.draftId ?? study.drafts[0]?.draftId ?? null)
+      const performOpen = () => {
+        projectGenRef.current += 1
+        projectAbortRef.current?.abort()
+        setIsLoadingProjectDetail(false)
+        setProjectDetailError(null)
 
-      const nextTarget = {
-        projectId: study.projectId,
-        volumeId: study.volumeRef.id,
-        volumeRevision: study.volumeRef.revision,
-        segmentationId: primarySeg?.ref.id ?? null,
-        segmentationRevision: primarySeg?.ref.revision ?? null,
-        draftId: resolvedDraftId,
-        sliceIndex: resolvedSlice,
+        const existingRecent = recentStudies.find(
+          (r) =>
+            r.projectId === study.projectId && r.volumeId === study.volumeRef.id,
+        )
+        const resolvedSlice = Math.min(
+          Math.max(
+            0,
+            options?.sliceIndex ??
+              existingRecent?.sliceIndex ??
+              Math.floor(study.sliceCount / 2),
+          ),
+          Math.max(0, study.sliceCount - 1),
+        )
+        const primarySeg = study.segmentations[0] ?? null
+        const resolvedDraftId =
+          options?.draftId !== undefined
+            ? options.draftId
+            : (existingRecent?.draftId ?? study.drafts[0]?.draftId ?? null)
+
+        const nextTarget = {
+          projectId: study.projectId,
+          volumeId: study.volumeRef.id,
+          volumeRevision: study.volumeRef.revision,
+          segmentationId: primarySeg?.ref.id ?? null,
+          segmentationRevision: primarySeg?.ref.revision ?? null,
+          draftId: resolvedDraftId,
+          sliceIndex: resolvedSlice,
+        }
+
+        const recentEntry: StudioRecentPosition = {
+          workspaceId: resolvedWorkspaceId,
+          projectId: study.projectId,
+          projectName: study.projectName,
+          volumeId: study.volumeRef.id,
+          volumeRevision: study.volumeRef.revision,
+          volumeName: study.name,
+          segmentationId: primarySeg?.ref.id ?? null,
+          segmentationRevision: primarySeg?.ref.revision ?? null,
+          draftId: resolvedDraftId,
+          sliceIndex: resolvedSlice,
+          sliceCount: study.sliceCount,
+          spacingMm: study.spacingMm,
+          status: study.status,
+          visitedAt: new Date().toISOString(),
+        }
+        const nextRecents = upsertRecentPosition(recentStudies, recentEntry)
+
+        activeStudyTargetRef.current = nextTarget
+        setStudyRailOverride(null)
+        setActiveProjectId(study.projectId)
+        setActiveStudyTarget(nextTarget)
+        setActiveView("study")
+        setRecentStudies(nextRecents)
+
+        if (resolvedWorkspaceId) {
+          persistState(resolvedWorkspaceId, {
+            activeView: "study",
+            activeProjectId: study.projectId,
+            activeStudy: nextTarget,
+            recentStudies: nextRecents,
+            sidebarCollapsed: userSidebarCollapsed,
+          })
+        }
       }
 
-      const recentEntry: StudioRecentPosition = {
-        workspaceId: resolvedWorkspaceId,
-        projectId: study.projectId,
-        projectName: study.projectName,
-        volumeId: study.volumeRef.id,
-        volumeRevision: study.volumeRef.revision,
-        volumeName: study.name,
-        segmentationId: primarySeg?.ref.id ?? null,
-        segmentationRevision: primarySeg?.ref.revision ?? null,
-        draftId: resolvedDraftId,
-        sliceIndex: resolvedSlice,
-        sliceCount: study.sliceCount,
-        spacingMm: study.spacingMm,
-        status: study.status,
-        visitedAt: new Date().toISOString(),
-      }
-      const nextRecents = upsertRecentPosition(recentStudies, recentEntry)
-
-      activeStudyTargetRef.current = nextTarget
-      setStudyRailOverride(null)
-      setActiveProjectId(study.projectId)
-      setActiveStudyTarget(nextTarget)
-      setActiveView("study")
-      setRecentStudies(nextRecents)
-
-      if (resolvedWorkspaceId) {
-        persistState(resolvedWorkspaceId, {
-          activeView: "study",
-          activeProjectId: study.projectId,
-          activeStudy: nextTarget,
-          recentStudies: nextRecents,
-          sidebarCollapsed: userSidebarCollapsed,
-        })
+      if (isSwitchingAway) {
+        runWithUnsavedGuard(`检查「${study.name}」`, performOpen)
+      } else {
+        performOpen()
       }
     },
-    [persistState, recentStudies, resolvedWorkspaceId, userSidebarCollapsed],
+    [
+      persistState,
+      recentStudies,
+      resolvedWorkspaceId,
+      runWithUnsavedGuard,
+      userSidebarCollapsed,
+    ],
   )
 
   const handleOpenRecent = React.useCallback(
@@ -868,6 +947,59 @@ function StudioWorkbenchShell({
       return created.draft
     },
     [client, resolvedWorkspaceId, snapshot?.projects],
+  )
+
+  const handleDraftHeadUpdated = React.useCallback(
+    (info: {
+      readonly projectId: string
+      readonly volumeId: string
+      readonly draftId: string
+      readonly head: ArtifactRef
+      readonly approvedHead: ArtifactRef | null
+    }) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev
+        const detail = prev.projectDetails[info.projectId]
+        if (!detail) return prev
+        const nextStudies = detail.studies.map((st) => {
+          if (st.volumeRef.id !== info.volumeId) return st
+          const hasDraft = st.drafts.some((d) => d.draftId === info.draftId)
+          const nextDrafts = hasDraft
+            ? st.drafts.map((d) =>
+                d.draftId === info.draftId
+                  ? {
+                      ...d,
+                      head: info.head,
+                      baseApproved: info.approvedHead,
+                      updatedAt: new Date().toISOString(),
+                    }
+                  : d,
+              )
+            : st.drafts
+          return {
+            ...st,
+            drafts: nextDrafts,
+            status: "draft" as const,
+          }
+        })
+        const nextProjectDetails = {
+          ...prev.projectDetails,
+          [info.projectId]: {
+            ...detail,
+            studies: nextStudies,
+          },
+        }
+        const nextAllStudies = Object.values(nextProjectDetails)
+          .flatMap((d) => d.studies)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        return {
+          ...prev,
+          projectDetails: nextProjectDetails,
+          allStudies: nextAllStudies,
+        }
+      })
+    },
+    [],
   )
 
   const handleImportSuccess = React.useCallback(
@@ -2131,7 +2263,7 @@ function StudioWorkbenchShell({
             </div>
           ) : null}
 
-          {/* VIEW 5: STUDY WORKSPACE (中性深色医学画布 + 检查详情与独立开稿) */}
+          {/* VIEW 5: STUDY WORKSPACE (中性深色医学画布 + 三平面 MPR 与单层精修) */}
           {snapshot && effectiveView === "study" && activeStudy && activeStudyTarget ? (
             <StudyWorkspaceView
               key={activeStudy.key}
@@ -2143,6 +2275,8 @@ function StudioWorkbenchShell({
               onSliceChange={handleStudySliceChange}
               onSelectDraft={handleSelectDraft}
               onCreateDraft={handleCreateDraft}
+              onDraftHeadUpdated={handleDraftHeadUpdated}
+              onUnsavedStateChange={handleStudyUnsavedStateChange}
               onOpenImportSeg={(study) =>
                 setImportDialogState({
                   open: true,
@@ -2159,6 +2293,25 @@ function StudioWorkbenchShell({
       </div>
 
       {/* Dialogs */}
+      <UnsavedLeaveDialog
+        open={pendingLeaveConfirm !== null}
+        unconfirmedCount={pendingLeaveConfirm?.unconfirmedCount ?? 0}
+        commitLifecycle={pendingLeaveConfirm?.commitLifecycle ?? "submitting"}
+        destinationLabel={pendingLeaveConfirm?.destinationLabel ?? ""}
+        onStay={() => setPendingLeaveConfirm(null)}
+        onDiscardAndLeave={() => {
+          const pending = pendingLeaveConfirm
+          setPendingLeaveConfirm(null)
+          unsavedGuardRef.current.discardPending()
+          unsavedGuardRef.current = {
+            dirty: false,
+            unconfirmedCount: 0,
+            commitLifecycle: "idle",
+            discardPending: () => {},
+          }
+          pending?.proceed()
+        }}
+      />
       <CreateProjectDialog
         open={createProjectOpen}
         onOpenChange={setCreateProjectOpen}
