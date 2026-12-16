@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 6 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 7 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -405,6 +405,99 @@ CREATE INDEX IF NOT EXISTS idx_comment_replies_delivery
   ON comment_replies(delivery_id, created_at, reply_id);
 `
 
+const V7_RESEARCH_RUNS_SQL = `
+CREATE TABLE IF NOT EXISTS research_runs (
+  run_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  title TEXT NOT NULL,
+  question TEXT,
+  initiator_actor_id TEXT NOT NULL,
+  initiator_actor_type TEXT NOT NULL CHECK (initiator_actor_type IN ('human', 'agent', 'service')),
+  status TEXT NOT NULL CHECK (status IN ('running', 'cancelling', 'completed', 'completed_no_changes', 'partial_failure', 'cancelled', 'failed')),
+  terminal_reason TEXT,
+  input_revisions_json TEXT NOT NULL DEFAULT '[]',
+  comment_id TEXT REFERENCES comments(comment_id),
+  delivery_id TEXT REFERENCES comment_grants(delivery_id),
+  comment_grant_id TEXT REFERENCES comment_grants(grant_id),
+  budget_json TEXT NOT NULL,
+  latest_seq INTEGER NOT NULL DEFAULT 0 CHECK (latest_seq >= 0),
+  steps_used INTEGER NOT NULL DEFAULT 0 CHECK (steps_used >= 0),
+  observations_used INTEGER NOT NULL DEFAULT 0 CHECK (observations_used >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  cancelled_at TEXT,
+  cancelled_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS research_run_events (
+  event_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  workspace_event_seq INTEGER,
+  event_kind TEXT NOT NULL CHECK (event_kind IN (
+    'run.started', 'step.recorded', 'observation.recorded', 'job.linked', 'job.updated',
+    'review.linked', 'review.verdict_linked', 'run.cancelling', 'run.completed', 'run.cancelled', 'run.failed'
+  )),
+  step_id TEXT NOT NULL,
+  parent_step_id TEXT,
+  operation_id TEXT NOT NULL,
+  operation_version TEXT,
+  step_status TEXT NOT NULL CHECK (step_status IN ('started', 'succeeded', 'partial', 'failed', 'cancelled', 'skipped')),
+  actor_id TEXT NOT NULL,
+  params_json TEXT NOT NULL DEFAULT '{}',
+  inputs_json TEXT NOT NULL DEFAULT '[]',
+  outputs_json TEXT NOT NULL DEFAULT '[]',
+  receipt_operation_id TEXT,
+  job_id TEXT REFERENCES jobs(job_id),
+  review_id TEXT REFERENCES review_requests(review_id),
+  observation_ref_json TEXT,
+  duration_ms INTEGER,
+  error_code TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (run_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS research_run_jobs (
+  run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  job_id TEXT NOT NULL REFERENCES jobs(job_id),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  linked_at_seq INTEGER NOT NULL CHECK (linked_at_seq >= 1),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, job_id)
+);
+
+CREATE TABLE IF NOT EXISTS research_run_reviews (
+  run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  review_id TEXT NOT NULL REFERENCES review_requests(review_id),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  linked_at_seq INTEGER NOT NULL CHECK (linked_at_seq >= 1),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, review_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_runs_project_order
+  ON research_runs(project_id, created_at DESC, run_id);
+CREATE INDEX IF NOT EXISTS idx_research_runs_comment
+  ON research_runs(project_id, comment_id);
+CREATE INDEX IF NOT EXISTS idx_research_runs_grant
+  ON research_runs(project_id, comment_grant_id);
+CREATE INDEX IF NOT EXISTS idx_research_run_events_run_seq
+  ON research_run_events(run_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_research_run_events_run_step
+  ON research_run_events(run_id, step_id);
+CREATE INDEX IF NOT EXISTS idx_research_run_jobs_job
+  ON research_run_jobs(job_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_research_run_reviews_review
+  ON research_run_reviews(review_id, run_id);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -435,6 +528,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 6,
     name: "v6_comment_delivery_lifecycle",
     sql: V6_COMMENT_DELIVERY_LIFECYCLE_SQL,
+  },
+  {
+    version: 7,
+    name: "v7_research_runs",
+    sql: V7_RESEARCH_RUNS_SQL,
   },
 ]
 

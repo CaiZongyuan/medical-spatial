@@ -1,5 +1,4 @@
 import {
-  AlgorithmMeasurementPayloadSchema,
   type ArtifactRef,
   ArtifactRefSchema,
   type AuthPrincipal,
@@ -62,26 +61,18 @@ import {
   CommentSendOutputSchema,
   type CommentTargetBaselineStatus,
   CommentTargetBaselineStatusSchema,
-  ComponentsMeasurementPayloadSchema,
   CtVolumePayloadSchema,
   DEFAULT_GEOMETRY_TOLERANCE_MM,
-  DistanceMeasurementPayloadSchema,
   type MaskBboxXYZHalfOpen,
-  MeasurementPayloadSchema,
-  MeshPayloadSchema,
   NiftiVolumePayloadSchema,
   type PhysicalBoundsLPS,
   type RegularGrid,
-  type ReviewRequestRecord,
-  type RevisionRecord,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
-  SegmentationPayloadSchema,
   type SpatialAnchor,
   type SpatialAnchorInput,
   type SpatialCommentRecord,
-  SplitByPlaneMeasurementPayloadSchema,
   type Vec2,
   type Vec3,
   VolumePayloadSchema,
@@ -105,6 +96,12 @@ import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { loadPinnedSegmentationForProject } from "./seg-operations.js"
+import {
+  assertReviewSegmentsAuthorizedForPrincipal,
+  assertRevisionSegmentsAuthorizedForPrincipal,
+  assertSegmentsAllowedForPrincipal,
+  getPrincipalAllowedSegments,
+} from "./segment-scope.js"
 import type { WorkspaceStore } from "./store.js"
 
 const ASK_ALLOWED_OPERATIONS: readonly string[] = [
@@ -120,6 +117,13 @@ const ASK_ALLOWED_OPERATIONS: readonly string[] = [
   "comment.claimDelivery",
   "comment.inspectDelivery",
   "comment.listDeliveries",
+  "run.create",
+  "run.recordStep",
+  "run.complete",
+  "run.cancel",
+  "run.inspect",
+  "run.list",
+  "run.listEvents",
 ]
 
 const EDIT_ALLOWED_OPERATIONS: readonly string[] = [
@@ -140,37 +144,6 @@ const EDIT_ALLOWED_OPERATIONS: readonly string[] = [
 
 function normZero(value: number): number {
   return Object.is(value, -0) || value === 0 ? 0 : value
-}
-
-function getPrincipalAllowedSegments(principal: AuthPrincipal): string[] | null {
-  const raw = principal.allowedSegments
-  if (Array.isArray(raw)) {
-    return raw.filter((v): v is string => typeof v === "string")
-  }
-  return null
-}
-
-function assertSegmentsAllowedForPrincipal(
-  principal: AuthPrincipal,
-  segmentIds: readonly string[],
-  actionVerb = "access",
-): void {
-  const allowed = getPrincipalAllowedSegments(principal)
-  if (allowed === null) return
-  for (const segId of segmentIds) {
-    if (!allowed.includes(segId)) {
-      throw new CoreStoreError(
-        "PERMISSION_DENIED",
-        `Principal "${principal.actorId}" is not authorized to ${actionVerb} segment "${segId}".`,
-        {
-          details: {
-            reason: "SEGMENT_NOT_AUTHORIZED",
-            segmentId: segId,
-          },
-        },
-      )
-    }
-  }
 }
 
 function rethrowSpatialAsCoreError(err: unknown): never {
@@ -1276,179 +1249,6 @@ function assertDeliveryAuthorizedInAuthHook(params: {
     }
   }
   return grant
-}
-
-function assertRevisionSegmentsAuthorizedForPrincipal(params: {
-  readonly principal: AuthPrincipal
-  readonly store: WorkspaceStore
-  readonly rev: RevisionRecord
-  readonly actionVerb: string
-}): void {
-  const { principal, store, rev, actionVerb } = params
-  if (getPrincipalAllowedSegments(principal) === null) return
-
-  const failClosed = () => {
-    throw new CoreStoreError(
-      "PERMISSION_DENIED",
-      `Principal "${principal.actorId}" cannot ${actionVerb} ${rev.kind} ${rev.id}@${rev.revision} because its segment scope could not be verified.`,
-      {
-        details: {
-          reason: "UNRECOGNIZED_SEGMENT_SCOPE",
-          artifactId: rev.id,
-          revision: rev.revision,
-          kind: rev.kind,
-        },
-      },
-    )
-  }
-
-  if (rev.kind === "segmentation") {
-    const parsed = SegmentationPayloadSchema.safeParse(rev.payload)
-    if (!parsed.success) {
-      failClosed()
-      return
-    }
-    assertSegmentsAllowedForPrincipal(
-      principal,
-      parsed.data.segments.map((s) => s.segmentId),
-      actionVerb,
-    )
-    return
-  }
-
-  if (rev.kind === "mesh") {
-    const parsed = MeshPayloadSchema.safeParse(rev.payload)
-    if (!parsed.success) {
-      failClosed()
-      return
-    }
-    assertSegmentsAllowedForPrincipal(
-      principal,
-      [parsed.data.segmentId],
-      actionVerb,
-    )
-    return
-  }
-
-  if (rev.kind === "measurement") {
-    const volMeas = MeasurementPayloadSchema.safeParse(rev.payload)
-    if (volMeas.success) {
-      assertSegmentsAllowedForPrincipal(
-        principal,
-        volMeas.data.segments.map((s) => s.segmentId),
-        actionVerb,
-      )
-      return
-    }
-
-    const compMeas = ComponentsMeasurementPayloadSchema.safeParse(rev.payload)
-    if (compMeas.success) {
-      assertSegmentsAllowedForPrincipal(
-        principal,
-        [compMeas.data.sourceSegmentId],
-        actionVerb,
-      )
-      return
-    }
-
-    const distMeas = DistanceMeasurementPayloadSchema.safeParse(rev.payload)
-    if (distMeas.success) {
-      const segIds = new Set<string>()
-      for (const ep of [distMeas.data.endpointA, distMeas.data.endpointB]) {
-        if (ep.segmentId) segIds.add(ep.segmentId)
-        if (ep.sourceKind === "mesh" && ep.sourceArtifact) {
-          const meshRev = store.getRevision(ep.sourceArtifact)
-          if (meshRev && meshRev.kind === "mesh") {
-            const mp = MeshPayloadSchema.safeParse(meshRev.payload)
-            if (!mp.success) {
-              failClosed()
-              return
-            }
-            segIds.add(mp.data.segmentId)
-          }
-        }
-      }
-      for (const src of distMeas.data.sourceProvenance) {
-        if (src.segmentId) segIds.add(src.segmentId)
-      }
-      if (segIds.size > 0) {
-        assertSegmentsAllowedForPrincipal(principal, [...segIds], actionVerb)
-      }
-      return
-    }
-
-    const splitMeas = SplitByPlaneMeasurementPayloadSchema.safeParse(rev.payload)
-    if (splitMeas.success) {
-      const segIds = [
-        ...new Set([
-          splitMeas.data.sourceSegmentId,
-          splitMeas.data.positiveOutput.segmentId,
-          splitMeas.data.negativeOutput.segmentId,
-        ]),
-      ]
-      assertSegmentsAllowedForPrincipal(principal, segIds, actionVerb)
-      return
-    }
-
-    const algMeas = AlgorithmMeasurementPayloadSchema.safeParse(rev.payload)
-    if (algMeas.success) {
-      if (algMeas.data.segmentId) {
-        assertSegmentsAllowedForPrincipal(
-          principal,
-          [algMeas.data.segmentId],
-          actionVerb,
-        )
-        return
-      }
-      if (algMeas.data.sourceSegmentation !== null) {
-        const srcRev = store.getRevision(algMeas.data.sourceSegmentation)
-        if (!srcRev) {
-          failClosed()
-          return
-        }
-        assertRevisionSegmentsAuthorizedForPrincipal({
-          principal,
-          store,
-          rev: srcRev,
-          actionVerb,
-        })
-      }
-      return
-    }
-
-    // Fail closed on unrecognized measurement payload when principal.allowedSegments is restricted
-    failClosed()
-  }
-}
-
-function assertReviewSegmentsAuthorizedForPrincipal(params: {
-  readonly principal: AuthPrincipal
-  readonly store: WorkspaceStore
-  readonly review: ReviewRequestRecord
-  readonly actionVerb: string
-}): void {
-  if (getPrincipalAllowedSegments(params.principal) === null) return
-  const candRev = params.store.getRevision(params.review.candidate)
-  if (!candRev) {
-    throw new CoreStoreError(
-      "PERMISSION_DENIED",
-      `Principal "${params.principal.actorId}" cannot ${params.actionVerb} review "${params.review.reviewId}" because its candidate segment scope could not be verified.`,
-      {
-        details: {
-          reason: "UNRECOGNIZED_SEGMENT_SCOPE",
-          reviewId: params.review.reviewId,
-          artifactId: params.review.candidate.id,
-          revision: params.review.candidate.revision,
-        },
-      },
-    )
-  }
-  assertRevisionSegmentsAuthorizedForPrincipal({
-    principal: params.principal,
-    store: params.store,
-    rev: candRev,
-    actionVerb: params.actionVerb,
-  })
 }
 
 function validateSingleEvidenceRef(params: {

@@ -156,6 +156,40 @@ import {
   ProjectListOutputSchema,
   type ProjectRecord,
   type RegularGrid,
+  type ResearchRunBudget,
+  type ResearchRunBudgetUsage,
+  type ResearchRunCompleteStatus,
+  type ResearchRunEventKind,
+  type ResearchRunEventRecord,
+  type ResearchRunInputRevision,
+  type ResearchRunInputRevisionInput,
+  type ResearchRunLinkedJob,
+  type ResearchRunObservationRef,
+  type ResearchRunPreservedOutputs,
+  type ResearchRunRecord,
+  type ResearchRunReviewSummary,
+  type ResearchRunSnapshotData,
+  type ResearchRunStatus,
+  type ResearchRunStepStatus,
+  type ResearchRunToolAuthorization,
+  type RunCancelOutput,
+  RunCancelOutputSchema,
+  type RunCompleteOutput,
+  RunCompleteOutputSchema,
+  type RunCreateOutput,
+  RunCreateOutputSchema,
+  type RunInspectOutput,
+  RunInspectOutputSchema,
+  type RunListEventsOutput,
+  RunListEventsOutputSchema,
+  type RunListOutput,
+  RunListOutputSchema,
+  type RunRecordStepOutput,
+  RunRecordStepOutputSchema,
+  type RunSseEventEnvelope,
+  RunSseEventEnvelopeSchema,
+  type RunSseResyncSnapshot,
+  RunSseResyncSnapshotSchema,
   type ApprovedHeadRecord,
   type ReviewAdoptToDraftOutput,
   ReviewAdoptToDraftOutputSchema,
@@ -406,6 +440,31 @@ export {
   type SceneInspectOutput,
   type SceneListItem,
   type SceneListOutput,
+  type ResearchRunBudget,
+  type ResearchRunBudgetUsage,
+  type ResearchRunCompleteStatus,
+  type ResearchRunEventKind,
+  type ResearchRunEventRecord,
+  type ResearchRunInputRevision,
+  type ResearchRunInputRevisionInput,
+  type ResearchRunLinkedJob,
+  type ResearchRunObservationRef,
+  type ResearchRunPreservedOutputs,
+  type ResearchRunRecord,
+  type ResearchRunReviewSummary,
+  type ResearchRunSnapshotData,
+  type ResearchRunStatus,
+  type ResearchRunStepStatus,
+  type ResearchRunToolAuthorization,
+  type RunCreateOutput,
+  type RunRecordStepOutput,
+  type RunCompleteOutput,
+  type RunCancelOutput,
+  type RunInspectOutput,
+  type RunListOutput,
+  type RunListEventsOutput,
+  type RunSseEventEnvelope,
+  type RunSseResyncSnapshot,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -572,6 +631,7 @@ export type SseStreamItem =
 export interface ReadEventsSnapshotOptions {
   readonly workspaceId?: string
   readonly projectId?: string
+  readonly runId?: string
   readonly afterSeq?: number
   readonly lastEventId?: number
   readonly maxEvents?: number
@@ -581,6 +641,7 @@ export interface ReadEventsSnapshotOptions {
 export interface SubscribeEventsOptions {
   readonly workspaceId?: string
   readonly projectId?: string
+  readonly runId?: string
   readonly afterSeq?: number
   readonly lastEventId?: number
   readonly maxEvents?: number
@@ -597,6 +658,150 @@ export interface EventsSnapshotResult {
   readonly events: SseEventEnvelope[]
   readonly resyncs: SseResyncSnapshot[]
   readonly lastEventId: number | null
+}
+
+export type RunSseStreamItem =
+  | {
+      readonly kind: "event"
+      readonly id: number
+      readonly event: RunSseEventEnvelope
+    }
+  | {
+      readonly kind: "resync_required"
+      readonly id: number
+      readonly snapshot: RunSseResyncSnapshot
+    }
+
+export interface SubscribeRunEventsOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly afterSeq?: number
+  readonly lastEventId?: number
+  readonly maxEvents?: number
+  readonly retentionLimit?: number
+  readonly follow?: boolean
+  readonly reconnect?: boolean
+  readonly reconnectDelayMs?: number
+  readonly maxReconnectAttempts?: number
+  readonly onEvent?: (event: RunSseEventEnvelope) => void
+  readonly onResync?: (snapshot: RunSseResyncSnapshot) => void
+  readonly signal?: AbortSignal
+}
+
+export interface ReadRunEventsSnapshotOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly afterSeq?: number
+  readonly lastEventId?: number
+  readonly maxEvents?: number
+  readonly retentionLimit?: number
+  readonly signal?: AbortSignal
+}
+
+export interface RunEventsSnapshotResult {
+  readonly events: RunSseEventEnvelope[]
+  readonly resyncs: RunSseResyncSnapshot[]
+  readonly lastEventId: number | null
+}
+
+export interface RunCreateOptions {
+  readonly runId?: string
+  readonly title: string
+  readonly question?: string
+  readonly inputRevisions: readonly ResearchRunInputRevisionInput[]
+  readonly commentId?: string
+  readonly deliveryId?: string
+  readonly commentGrantId?: string
+  readonly budget?: Partial<ResearchRunBudget>
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunCreateResult extends RunCreateOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface RunRecordStepOptions {
+  readonly runId: string
+  readonly stepId?: string
+  readonly parentStepId?: string | null
+  readonly eventKind?:
+    | "step.recorded"
+    | "observation.recorded"
+    | "job.linked"
+    | "job.updated"
+    | "review.linked"
+    | "review.verdict_linked"
+  readonly operationId: string
+  readonly operationVersion?: string
+  readonly stepStatus?: ResearchRunStepStatus
+  readonly params?: Record<string, unknown>
+  readonly inputs?: readonly ArtifactRef[]
+  readonly outputs?: readonly ArtifactRef[]
+  readonly receiptOperationId?: string
+  readonly jobId?: string
+  readonly reviewId?: string
+  readonly observationRef?: ResearchRunObservationRef
+  readonly durationMs?: number
+  readonly errorCode?: string
+  readonly errorMessage?: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunRecordStepResult extends RunRecordStepOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface RunCompleteOptions {
+  readonly runId: string
+  readonly status?: ResearchRunCompleteStatus
+  readonly terminalReason: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunCompleteResult extends RunCompleteOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface RunCancelOptions {
+  readonly runId: string
+  readonly reason: string
+  readonly idempotencyKey: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunCancelResult extends RunCancelOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
+}
+
+export interface RunInspectOptions {
+  readonly includeEvents?: boolean
+  readonly afterSeq?: number
+  readonly limit?: number
+  readonly signal?: AbortSignal
+}
+
+export interface RunListOptions {
+  readonly status?: ResearchRunStatus
+  readonly commentId?: string
+  readonly deliveryId?: string
+  readonly initiatorActorId?: string
+  readonly limit?: number
+  readonly cursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface RunListEventsOptions {
+  readonly afterSeq?: number
+  readonly limit?: number
+  readonly retentionLimit?: number
+  readonly signal?: AbortSignal
 }
 
 export interface CreateUploadSessionOptions {
@@ -2426,6 +2631,30 @@ export class ProjectClient {
     ) => Promise<CommentCancelDeliveryResult>
   }
 
+  readonly runs: {
+    create: (options: RunCreateOptions) => Promise<RunCreateResult>
+    recordStep: (options: RunRecordStepOptions) => Promise<RunRecordStepResult>
+    complete: (options: RunCompleteOptions) => Promise<RunCompleteResult>
+    cancel: (options: RunCancelOptions) => Promise<RunCancelResult>
+    inspect: (
+      runId: string,
+      options?: RunInspectOptions,
+    ) => Promise<RunInspectOutput>
+    list: (options?: RunListOptions) => Promise<RunListOutput>
+    listEvents: (
+      runId: string,
+      options?: RunListEventsOptions,
+    ) => Promise<RunListEventsOutput>
+    subscribeEvents: (
+      runId: string,
+      options?: Omit<SubscribeRunEventsOptions, "workspaceId" | "projectId">,
+    ) => AsyncGenerator<RunSseStreamItem, void, unknown>
+    readEventsSnapshot: (
+      runId: string,
+      options?: Omit<ReadRunEventsSnapshotOptions, "workspaceId" | "projectId">,
+    ) => Promise<RunEventsSnapshotResult>
+  }
+
   readonly history: {
     diff: (options: HistoryDiffOptions) => Promise<HistoryDiffOutput>
     restore: (options: HistoryRestoreOptions) => Promise<HistoryRestoreResult>
@@ -2705,6 +2934,36 @@ export class ProjectClient {
         this.listCommentDeliveries(options),
       cancelDelivery: (options: CommentCancelDeliveryOptions) =>
         this.cancelCommentDelivery(options),
+    })
+
+    this.runs = Object.freeze({
+      create: (options: RunCreateOptions) => this.createRun(options),
+      recordStep: (options: RunRecordStepOptions) => this.recordRunStep(options),
+      complete: (options: RunCompleteOptions) => this.completeRun(options),
+      cancel: (options: RunCancelOptions) => this.cancelRun(options),
+      inspect: (runId: string, options?: RunInspectOptions) =>
+        this.inspectRun(runId, options),
+      list: (options?: RunListOptions) => this.listRuns(options),
+      listEvents: (runId: string, options?: RunListEventsOptions) =>
+        this.listRunEvents(runId, options),
+      subscribeEvents: (
+        runId: string,
+        options?: Omit<SubscribeRunEventsOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.subscribeRunEvents(runId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      readEventsSnapshot: (
+        runId: string,
+        options?: Omit<ReadRunEventsSnapshotOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.readRunEventsSnapshot(runId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
     })
 
     this.history = Object.freeze({
@@ -4903,6 +5162,243 @@ export class ProjectClient {
     }
   }
 
+  async createRun(options: RunCreateOptions): Promise<RunCreateResult> {
+    const res = await this.executeOperation<RunCreateOutput>(
+      "run.create",
+      {
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        title: options.title,
+        ...(options.question !== undefined ? { question: options.question } : {}),
+        inputRevisions: [...options.inputRevisions],
+        ...(options.commentId !== undefined
+          ? { commentId: options.commentId }
+          : {}),
+        ...(options.deliveryId !== undefined
+          ? { deliveryId: options.deliveryId }
+          : {}),
+        ...(options.commentGrantId !== undefined
+          ? { commentGrantId: options.commentGrantId }
+          : {}),
+        ...(options.budget !== undefined ? { budget: options.budget } : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.create")
+    const data = RunCreateOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in run.create response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "run.create",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async recordRunStep(
+    options: RunRecordStepOptions,
+  ): Promise<RunRecordStepResult> {
+    const res = await this.executeOperation<RunRecordStepOutput>(
+      "run.recordStep",
+      {
+        runId: options.runId,
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.eventKind !== undefined
+          ? { eventKind: options.eventKind }
+          : {}),
+        operationId: options.operationId,
+        ...(options.operationVersion !== undefined
+          ? { operationVersion: options.operationVersion }
+          : {}),
+        ...(options.stepStatus !== undefined
+          ? { stepStatus: options.stepStatus }
+          : {}),
+        ...(options.params !== undefined ? { params: options.params } : {}),
+        ...(options.inputs !== undefined ? { inputs: [...options.inputs] } : {}),
+        ...(options.outputs !== undefined
+          ? { outputs: [...options.outputs] }
+          : {}),
+        ...(options.receiptOperationId !== undefined
+          ? { receiptOperationId: options.receiptOperationId }
+          : {}),
+        ...(options.jobId !== undefined ? { jobId: options.jobId } : {}),
+        ...(options.reviewId !== undefined ? { reviewId: options.reviewId } : {}),
+        ...(options.observationRef !== undefined
+          ? { observationRef: options.observationRef }
+          : {}),
+        ...(options.durationMs !== undefined
+          ? { durationMs: options.durationMs }
+          : {}),
+        ...(options.errorCode !== undefined
+          ? { errorCode: options.errorCode }
+          : {}),
+        ...(options.errorMessage !== undefined
+          ? { errorMessage: options.errorMessage }
+          : {}),
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.recordStep")
+    const data = RunRecordStepOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in run.recordStep response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "run.recordStep",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async completeRun(options: RunCompleteOptions): Promise<RunCompleteResult> {
+    const res = await this.executeOperation<RunCompleteOutput>(
+      "run.complete",
+      {
+        runId: options.runId,
+        ...(options.status !== undefined ? { status: options.status } : {}),
+        terminalReason: options.terminalReason,
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.complete")
+    const data = RunCompleteOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in run.complete response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "run.complete",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async cancelRun(options: RunCancelOptions): Promise<RunCancelResult> {
+    const res = await this.executeOperation<RunCancelOutput>(
+      "run.cancel",
+      {
+        runId: options.runId,
+        reason: options.reason,
+      },
+      {
+        idempotencyKey: options.idempotencyKey,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.cancel")
+    const data = RunCancelOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in run.cancel response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "run.cancel",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
+  }
+
+  async inspectRun(
+    runId: string,
+    options?: RunInspectOptions,
+  ): Promise<RunInspectOutput> {
+    const res = await this.executeOperation<RunInspectOutput>(
+      "run.inspect",
+      {
+        runId,
+        ...(options?.includeEvents !== undefined
+          ? { includeEvents: options.includeEvents }
+          : {}),
+        ...(options?.afterSeq !== undefined
+          ? { afterSeq: options.afterSeq }
+          : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.inspect")
+    return RunInspectOutputSchema.parse(syncRes.data)
+  }
+
+  async listRuns(options?: RunListOptions): Promise<RunListOutput> {
+    const res = await this.executeOperation<RunListOutput>(
+      "run.list",
+      {
+        ...(options?.status !== undefined ? { status: options.status } : {}),
+        ...(options?.commentId !== undefined
+          ? { commentId: options.commentId }
+          : {}),
+        ...(options?.deliveryId !== undefined
+          ? { deliveryId: options.deliveryId }
+          : {}),
+        ...(options?.initiatorActorId !== undefined
+          ? { initiatorActorId: options.initiatorActorId }
+          : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.cursor !== undefined ? { cursor: options.cursor } : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.list")
+    return RunListOutputSchema.parse(syncRes.data)
+  }
+
+  async listRunEvents(
+    runId: string,
+    options?: RunListEventsOptions,
+  ): Promise<RunListEventsOutput> {
+    const res = await this.executeOperation<RunListEventsOutput>(
+      "run.listEvents",
+      {
+        runId,
+        ...(options?.afterSeq !== undefined
+          ? { afterSeq: options.afterSeq }
+          : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.retentionLimit !== undefined
+          ? { retentionLimit: options.retentionLimit }
+          : {}),
+      },
+      { signal: options?.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "run.listEvents")
+    return RunListEventsOutputSchema.parse(syncRes.data)
+  }
+
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
     const res = await this.executeOperation<ApplyStrokeOutput>(
       "annotation.applyStroke",
@@ -7062,6 +7558,7 @@ export class MedicalSpatialClient {
     for await (const item of this.subscribeEvents({
       workspaceId: options?.workspaceId,
       projectId: options?.projectId,
+      runId: options?.runId,
       afterSeq: options?.afterSeq,
       lastEventId: options?.lastEventId,
       maxEvents: options?.maxEvents,
@@ -7123,6 +7620,7 @@ export class MedicalSpatialClient {
       const params = new URLSearchParams()
       params.set("workspaceId", workspaceId)
       if (projectId) params.set("projectId", projectId)
+      if (options?.runId) params.set("runId", options.runId)
       if (!follow) params.set("follow", "0")
       if (options?.maxEvents !== undefined) {
         const remaining = options.maxEvents - yieldedCount
@@ -7218,6 +7716,241 @@ export class MedicalSpatialClient {
           }
         }
       } catch (err) {
+        if (options?.signal?.aborted) return
+        if (!reconnect || reconnectAttempt >= maxReconnectAttempts) {
+          throw err
+        }
+      } finally {
+        reader.releaseLock()
+      }
+
+      if (!follow || !reconnect) {
+        return
+      }
+      if (
+        options?.maxEvents !== undefined &&
+        yieldedCount >= options.maxEvents
+      ) {
+        return
+      }
+      reconnectAttempt += 1
+      if (reconnectAttempt > maxReconnectAttempts) {
+        return
+      }
+      await sleep(reconnectDelayMs, options?.signal)
+    }
+  }
+
+  async readRunEventsSnapshot(
+    runId: string,
+    options?: ReadRunEventsSnapshotOptions,
+  ): Promise<RunEventsSnapshotResult> {
+    const events: RunSseEventEnvelope[] = []
+    const resyncs: RunSseResyncSnapshot[] = []
+    let lastEventId: number | null = null
+
+    for await (const item of this.subscribeRunEvents(runId, {
+      workspaceId: options?.workspaceId,
+      projectId: options?.projectId,
+      afterSeq: options?.afterSeq,
+      lastEventId: options?.lastEventId,
+      maxEvents: options?.maxEvents,
+      retentionLimit: options?.retentionLimit,
+      follow: false,
+      reconnect: false,
+      signal: options?.signal,
+    })) {
+      lastEventId = item.id
+      if (item.kind === "event") {
+        events.push(item.event)
+      } else {
+        resyncs.push(item.snapshot)
+      }
+    }
+
+    return { events, resyncs, lastEventId }
+  }
+
+  async *subscribeRunEvents(
+    runId: string,
+    options?: SubscribeRunEventsOptions,
+  ): AsyncGenerator<RunSseStreamItem, void, unknown> {
+    const workspaceId = options?.workspaceId ?? this.defaultWorkspaceId
+    if (!workspaceId) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message:
+          "workspaceId must be provided either in client options or subscribeRunEvents options.",
+        httpStatus: 400,
+        retryable: false,
+        operationId: "runs.events.stream",
+      })
+    }
+
+    const projectId =
+      options && "projectId" in options
+        ? options.projectId
+        : this.defaultProjectId
+    const follow = options?.follow ?? true
+    const reconnect = options?.reconnect ?? false
+    const reconnectDelayMs = options?.reconnectDelayMs ?? 150
+    const maxReconnectAttempts = options?.maxReconnectAttempts ?? 5
+
+    let cursorLastEventId: number | undefined = options?.lastEventId
+    let initialAfterSeq: number | undefined = options?.afterSeq
+    let lastDeliveredSeq = 0
+    let yieldedCount = 0
+    let reconnectAttempt = 0
+
+    while (true) {
+      if (options?.signal?.aborted) {
+        return
+      }
+      if (
+        options?.maxEvents !== undefined &&
+        yieldedCount >= options.maxEvents
+      ) {
+        return
+      }
+
+      const params = new URLSearchParams()
+      params.set("workspaceId", workspaceId)
+      if (projectId) params.set("projectId", projectId)
+      if (!follow) params.set("follow", "0")
+      if (options?.retentionLimit !== undefined) {
+        params.set("retentionLimit", String(options.retentionLimit))
+      }
+      if (options?.maxEvents !== undefined) {
+        const remaining = options.maxEvents - yieldedCount
+        params.set("maxEvents", String(Math.max(1, remaining)))
+      }
+      if (cursorLastEventId === undefined && initialAfterSeq !== undefined) {
+        params.set("afterSeq", String(initialAfterSeq))
+      }
+
+      const headers = this.buildHeaders({
+        Accept: "text/event-stream",
+        ...(cursorLastEventId !== undefined
+          ? { "Last-Event-ID": String(cursorLastEventId) }
+          : {}),
+      })
+
+      let res: Response
+      try {
+        res = await this.fetchImpl(
+          `${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/events?${params.toString()}`,
+          {
+            method: "GET",
+            headers,
+            signal: options?.signal,
+          },
+        )
+      } catch (err) {
+        if (options?.signal?.aborted) return
+        if (reconnect && reconnectAttempt < maxReconnectAttempts) {
+          reconnectAttempt += 1
+          await sleep(reconnectDelayMs, options?.signal)
+          continue
+        }
+        throw err
+      }
+
+      if (!res.ok) {
+        await this.throwForErrorResponse(res, "runs.events.stream")
+      }
+      if (!res.body) {
+        return
+      }
+
+      reconnectAttempt = 0
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ""
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+
+          let boundaryMatch = /\r?\n\r?\n/.exec(buffer)
+          while (boundaryMatch) {
+            const rawBlock = buffer.slice(0, boundaryMatch.index)
+            buffer = buffer.slice(
+              boundaryMatch.index + boundaryMatch[0].length,
+            )
+            const frame = parseSseFrame(rawBlock)
+            if (frame) {
+              const parsedJson = JSON.parse(frame.data) as Record<
+                string,
+                unknown
+              >
+              if (frame.event === "error") {
+                const rawCode =
+                  typeof parsedJson.code === "string"
+                    ? parsedJson.code
+                    : "UNAUTHORIZED"
+                const parsedCode = ErrorCodeSchema.safeParse(rawCode)
+                const code = parsedCode.success
+                  ? parsedCode.data
+                  : "UNAUTHORIZED"
+                const message =
+                  typeof parsedJson.message === "string"
+                    ? parsedJson.message
+                    : "Run SSE stream terminated by server authorization error."
+                await reader.cancel().catch(() => {})
+                throw new MedicalSpatialApiError({
+                  code,
+                  message,
+                  httpStatus: code === "UNAUTHORIZED" ? 401 : 403,
+                  retryable: false,
+                  operationId: "runs.events.stream",
+                })
+              }
+              if (frame.event === "resync_required") {
+                const snapshot = RunSseResyncSnapshotSchema.parse(parsedJson)
+                const frameId =
+                  frame.id !== undefined
+                    ? Number(frame.id)
+                    : snapshot.latestSeq
+                cursorLastEventId = frameId
+                lastDeliveredSeq = Math.max(lastDeliveredSeq, snapshot.latestSeq)
+                initialAfterSeq = undefined
+                options?.onResync?.(snapshot)
+                yieldedCount += 1
+                yield { kind: "resync_required", id: frameId, snapshot }
+              } else {
+                const event = RunSseEventEnvelopeSchema.parse(parsedJson)
+                const frameId =
+                  frame.id !== undefined ? Number(frame.id) : event.seq
+                if (event.seq <= lastDeliveredSeq) {
+                  // Strictly deduplicate across reconnects
+                  boundaryMatch = /\r?\n\r?\n/.exec(buffer)
+                  continue
+                }
+                cursorLastEventId = frameId
+                lastDeliveredSeq = event.seq
+                initialAfterSeq = undefined
+                options?.onEvent?.(event)
+                yieldedCount += 1
+                yield { kind: "event", id: frameId, event }
+              }
+
+              if (
+                options?.maxEvents !== undefined &&
+                yieldedCount >= options.maxEvents
+              ) {
+                await reader.cancel().catch(() => {})
+                return
+              }
+            }
+            boundaryMatch = /\r?\n\r?\n/.exec(buffer)
+          }
+        }
+      } catch (err) {
+        if (err instanceof MedicalSpatialApiError) {
+          throw err
+        }
         if (options?.signal?.aborted) return
         if (!reconnect || reconnectAttempt >= maxReconnectAttempts) {
           throw err
