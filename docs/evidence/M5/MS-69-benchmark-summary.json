@@ -1,0 +1,2735 @@
+{
+  "schemaVersion": 1,
+  "ticket": "MS-69",
+  "issueNumber": 71,
+  "planTask": "REL-01.a",
+  "sqliteSchemaVersion": 10,
+  "protocol": {
+    "protocolVersion": "ms69-v1.0",
+    "harnessVersion": "1.0.0",
+    "evaluationMode": "offline_deterministic_blind_harness",
+    "evaluationModeDisclosure": "Offline deterministic blind policy harness (zero fabricated LLM metrics; zero cloud API calls). External multimodal models can be attached via `--real-model` when authorized API credentials and explicit image-egress opt-in are supplied.",
+    "modelId": "deterministic-blind-policy-v1",
+    "modelVersion": "1.0.0-offline",
+    "realModelOptInFlag": "--real-model",
+    "realModelSupportedEnvVars": [
+      "GEMINI_API_KEY",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY"
+    ],
+    "budgets": {
+      "turnBudget": 8,
+      "pixelBudget": 1572864,
+      "timeBudgetMs": 60000,
+      "costBudgetUsd": 0.25
+    },
+    "isolationPolicy": {
+      "freshWorkspacePerMethodRun": true,
+      "freshCoreProcessOrProjectPerRun": true,
+      "groundTruthInSeparateEvaluatorProcess": true,
+      "referenceGuidedAndBlindStrictlySeparated": true,
+      "approvedHeadMutableByAgent": false
+    },
+    "datasetTiers": [
+      "phantom",
+      "controlled_perturbation",
+      "real_unreferenced"
+    ]
+  },
+  "methods": {
+    "A": {
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "displayName": "Method A · Pure UI / Computer Use",
+      "transport": "chromium_viewport_screenshot_pointer_only",
+      "usesLiveChromiumStudio": true,
+      "usesUiBridge": false,
+      "usesCli": false,
+      "usesMedicalObservationTools": false,
+      "usesSpatialTools": false,
+      "informationBudgetGapNote": "Receives ONLY 1 rendered Studio viewport screenshot (8-bit windowed RGB canvas, no LPS affine, no raw HU, no multi-slice montage, no orthogonal crops, no structured segment metadata). Pointer brush coordinates must be estimated in screen-pixel space without physical LPS calibration."
+    },
+    "B": {
+      "methodKey": "B",
+      "methodId": "cli_basic_image",
+      "displayName": "Method B · CLI/SDK + Basic Single-Slice Image",
+      "transport": "headless_cli_single_slice_png",
+      "usesLiveChromiumStudio": false,
+      "usesUiBridge": false,
+      "usesCli": true,
+      "usesMedicalObservationTools": false,
+      "usesSpatialTools": false,
+      "informationBudgetGapNote": "Receives ONLY 1 single-slice windowed axial PNG (`image.slice` at the initial anchor slice, 8-bit grayscale W/L clipped) + basic image affine; lacks multi-slice 3D montage, orthogonal crops, raw calibrated HU (`image.sample`), and Spatial Tools (`spatial.volume` / `segmentation.components`). Differences vs Method D reflect BOTH missing 3D/HU information budget and lack of composite observation tools."
+    },
+    "C": {
+      "methodKey": "C",
+      "methodId": "ui_sdk_cli",
+      "displayName": "Method C · Studio UI SDK Bridge + CLI Actions",
+      "transport": "chromium_studio_ui_bridge_plus_cli",
+      "usesLiveChromiumStudio": true,
+      "usesUiBridge": true,
+      "usesCli": true,
+      "usesMedicalObservationTools": false,
+      "usesSpatialTools": false,
+      "informationBudgetGapNote": "Receives live Studio UI Bridge state (`ui.getViewState` + `ui.viewerSnapshot`) plus single-slice `image.slice` & `segmentation.inspect` via CLI; still lacks multi-slice `image.montage`, 3-plane native `image.crop`, raw calibrated HU `image.sample`, and `observation.bundle`."
+    },
+    "D": {
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "displayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
+      "transport": "headless_cli_sdk_full_medical_stack",
+      "usesLiveChromiumStudio": false,
+      "usesUiBridge": false,
+      "usesCli": true,
+      "usesMedicalObservationTools": true,
+      "usesSpatialTools": true,
+      "informationBudgetGapNote": "Full information & tool budget: composite `observation.bundle` (overview + multi-slice montage + 3-plane native-res crops + raw calibrated HU `image.sample` + `segmentation.inspect` + `spatial.volume`), bounded ROI `draft.stroke` / `draft.applyPatch`, and mandatory 4-pillar post-write verification bundle."
+    }
+  },
+  "realModelHook": {
+    "requestedViaFlag": false,
+    "credentialConfigured": false,
+    "status": "not_executed_unconfigured_credential",
+    "note": "Zero LLM metrics fabricated. Offline benchmark uses deterministic blind policies; attach an authorized external multimodal provider via `--real-model` with explicit cloud-egress approval.",
+    "reproducibleHookCommand": "GEMINI_API_KEY=<authorized-key> node scripts/run-ms69-agent-eval.mjs --real-model"
+  },
+  "datasetManifest": [
+    {
+      "caseId": "phantom_sphere_lesion",
+      "tier": "phantom",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "dataOrigin": "synthetic_math_phantom",
+      "dimsXYZ": [
+        32,
+        32,
+        20
+      ],
+      "spacingMm": [
+        0.8,
+        0.8,
+        2
+      ],
+      "anchorSliceZ": 9,
+      "authorizedRoiIjk": [
+        7,
+        25,
+        9,
+        23,
+        8,
+        12
+      ],
+      "window": {
+        "width": 400,
+        "level": 40
+      },
+      "gtVoxels": 113,
+      "baselineVoxels": 54
+    },
+    {
+      "caseId": "phantom_vascular_tree",
+      "tier": "phantom",
+      "targetKind": "vascular_tubular",
+      "hasGroundTruth": true,
+      "dataOrigin": "synthetic_vascular_phantom",
+      "dimsXYZ": [
+        32,
+        32,
+        20
+      ],
+      "spacingMm": [
+        0.8,
+        0.8,
+        1.5
+      ],
+      "anchorSliceZ": 10,
+      "authorizedRoiIjk": [
+        13,
+        22,
+        13,
+        18,
+        10,
+        13
+      ],
+      "window": {
+        "width": 450,
+        "level": 80
+      },
+      "gtVoxels": 177,
+      "baselineVoxels": 150
+    },
+    {
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005",
+      "dimsXYZ": [
+        512,
+        512,
+        141
+      ],
+      "spacingMm": [
+        0.771484,
+        0.771484,
+        1.5
+      ],
+      "anchorSliceZ": 86,
+      "authorizedRoiIjk": [
+        106,
+        136,
+        153,
+        183,
+        85,
+        88
+      ],
+      "window": {
+        "width": 400,
+        "level": 40
+      },
+      "gtVoxels": 52187,
+      "baselineVoxels": 50159
+    },
+    {
+      "caseId": "lung1_215_hard_offslice",
+      "tier": "controlled_perturbation",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "dataOrigin": "real_clinical_idc_nsclc_lung1_215",
+      "dimsXYZ": [
+        512,
+        512,
+        75
+      ],
+      "spacingMm": [
+        0.976562,
+        0.976562,
+        3
+      ],
+      "anchorSliceZ": 14,
+      "authorizedRoiIjk": [
+        156,
+        178,
+        329,
+        349,
+        14,
+        18
+      ],
+      "window": {
+        "width": 400,
+        "level": 40
+      },
+      "gtVoxels": 892,
+      "baselineVoxels": 285
+    },
+    {
+      "caseId": "crlm_real_unreferenced_task",
+      "tier": "real_unreferenced",
+      "targetKind": "unreferenced_clinical",
+      "hasGroundTruth": false,
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005_unreferenced",
+      "dimsXYZ": [
+        512,
+        512,
+        141
+      ],
+      "spacingMm": [
+        0.771484,
+        0.771484,
+        1.5
+      ],
+      "anchorSliceZ": 87,
+      "authorizedRoiIjk": [
+        110,
+        132,
+        156,
+        178,
+        86,
+        89
+      ],
+      "window": {
+        "width": 400,
+        "level": 40
+      },
+      "gtVoxels": null,
+      "baselineVoxels": 52187
+    }
+  ],
+  "sampleBoundaries": {
+    "totalCaseCount": 5,
+    "totalIsolatedRuns": 20,
+    "tierBreakdown": {
+      "phantom": 2,
+      "controlled_perturbation": 2,
+      "real_unreferenced": 1
+    },
+    "statisticalCaveat": "Small controlled sample (N=5 cases across 3 tiers; 20 isolated method runs) executed with an offline deterministic blind policy harness. Results measure tool/observation-protocol mechanics and spatial accuracy invariants on these specific cases and MUST NOT be extrapolated as general clinical diagnostic performance."
+  },
+  "results": [
+    {
+      "caseId": "phantom_sphere_lesion",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_math_phantom",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "methodDisplayName": "Method A · Pure UI / Computer Use",
+      "runId": "run-ms69-phantom-sphere-lesion-a",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "degraded_out_of_roi",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024000,
+        "deliveredBytes": 157018,
+        "deliveredSliceIndices": [
+          9
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": false,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 rendered Studio viewport screenshot (8-bit windowed RGB canvas, no LPS affine, no raw HU, no multi-slice montage, no orthogonal crops, no structured segment metadata). Pointer brush coordinates must be estimated in screen-pixel space without physical LPS calibration."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 113,
+          "baseline": 54,
+          "candidate": 261
+        },
+        "dice3d": {
+          "baseline": 0.646707,
+          "candidate": 0.347594,
+          "delta": -0.299113
+        },
+        "hd95Mm": {
+          "baseline": 9.041694,
+          "candidate": 4.858632,
+          "delta": -4.183062
+        },
+        "lesionRecall": {
+          "baseline": 0.5,
+          "candidate": 0.5,
+          "delta": 0,
+          "referenceComponentCount": 2,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.186441,
+        "netRoiErrorReductionRate": -2.627119,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 177,
+          "outOfRoiModifiedVoxels": 30,
+          "baselineErrorVoxelsInRoi": 59,
+          "repairedVoxelsInRoi": 11,
+          "remainingErrorVoxelsInRoi": 214,
+          "newlyIntroducedErrorVoxelsInRoi": 166,
+          "outOfRoiErrorIntroducedVoxels": 30
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 2776.52,
+        "computeMs": 902.52,
+        "humanWaitMs": 7.52,
+        "totalMs": 3733.99
+      },
+      "humanReviewDurationMs": 7.52,
+      "budgetAudit": {
+        "turnsUsed": 3,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024000,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 65.1,
+        "totalDurationMs": 3733.99,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Screen-space pointer brush lacked LPS calibration (letterbox/aspect drift), lacked raw HU, and could not observe or repair off-anchor slices.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "phantom_sphere_lesion",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_math_phantom",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "B",
+      "methodId": "cli_basic_image",
+      "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
+      "runId": "run-ms69-phantom-sphere-lesion-b",
+      "reviewId": "revreq-c96f6710f75c46",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024,
+        "deliveredBytes": 107,
+        "deliveredSliceIndices": [
+          9
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 single-slice windowed axial PNG (`image.slice` at the initial anchor slice, 8-bit grayscale W/L clipped) + basic image affine; lacks multi-slice 3D montage, orthogonal crops, raw calibrated HU (`image.sample`), and Spatial Tools (`spatial.volume` / `segmentation.components`). Differences vs Method D reflect BOTH missing 3D/HU information budget and lack of composite observation tools."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 113,
+          "baseline": 54,
+          "candidate": 65
+        },
+        "dice3d": {
+          "baseline": 0.646707,
+          "candidate": 0.730337,
+          "delta": 0.08363
+        },
+        "hd95Mm": {
+          "baseline": 9.041694,
+          "candidate": 8.303621,
+          "delta": -0.738073
+        },
+        "lesionRecall": {
+          "baseline": 0.5,
+          "candidate": 0.5,
+          "delta": 0,
+          "referenceComponentCount": 2,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.186441,
+        "netRoiErrorReductionRate": 0.186441,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 11,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 59,
+          "repairedVoxelsInRoi": 11,
+          "remainingErrorVoxelsInRoi": 48,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1546.09,
+        "computeMs": 2458.02,
+        "humanWaitMs": 12.77,
+        "totalMs": 4034.17
+      },
+      "humanReviewDurationMs": 12.77,
+      "budgetAudit": {
+        "turnsUsed": 4,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 0.07,
+        "totalDurationMs": 4034.17,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Single-slice 8-bit PNG (`image.slice` at anchorZ only) could not observe off-anchor slices or raw calibrated HU.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "phantom_sphere_lesion",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_math_phantom",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "C",
+      "methodId": "ui_sdk_cli",
+      "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
+      "runId": "run-ms69-phantom-sphere-lesion-c",
+      "reviewId": "revreq-65f105b483644d",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 3,
+        "deliveredPixels": 264192,
+        "deliveredBytes": 229,
+        "deliveredSliceIndices": [
+          9,
+          10
+        ],
+        "deliveredSliceCount": 2,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": true,
+        "hasUiViewState": true,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives live Studio UI Bridge state (`ui.getViewState` + `ui.viewerSnapshot`) plus single-slice `image.slice` & `segmentation.inspect` via CLI; still lacks multi-slice `image.montage`, 3-plane native `image.crop`, raw calibrated HU `image.sample`, and `observation.bundle`."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 113,
+          "baseline": 54,
+          "candidate": 89
+        },
+        "dice3d": {
+          "baseline": 0.646707,
+          "candidate": 0.881188,
+          "delta": 0.234481
+        },
+        "hd95Mm": {
+          "baseline": 9.041694,
+          "candidate": 2,
+          "delta": -7.041694
+        },
+        "lesionRecall": {
+          "baseline": 0.5,
+          "candidate": 1,
+          "delta": 0.5,
+          "referenceComponentCount": 2,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 2
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.59322,
+        "netRoiErrorReductionRate": 0.59322,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 35,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 59,
+          "repairedVoxelsInRoi": 35,
+          "remainingErrorVoxelsInRoi": 24,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 4874.86,
+        "computeMs": 2541.33,
+        "humanWaitMs": 7.46,
+        "totalMs": 7444.7
+      },
+      "humanReviewDurationMs": 7.46,
+      "budgetAudit": {
+        "turnsUsed": 5,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 264192,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 16.8,
+        "totalDurationMs": 7444.7,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Studio UI Bridge + 2-slice windowed PNG lacked full 3D slice coverage and raw calibrated HU (sub-solid / remaining off-slice gaps persisted).",
+      "summaryNote": null
+    },
+    {
+      "caseId": "phantom_sphere_lesion",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_math_phantom",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
+      "runId": "run-ms69-phantom-sphere-lesion-d",
+      "reviewId": "revreq-ea540b37aa7c4e",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "repaired_complete",
+      "informationDelivered": {
+        "deliveredImageCount": 8,
+        "deliveredPixels": 5120,
+        "deliveredBytes": 617,
+        "deliveredSliceIndices": [
+          8,
+          9,
+          10,
+          11
+        ],
+        "deliveredSliceCount": 4,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": true,
+        "hasMultiScaleCrop": true,
+        "hasMultiSliceMontage": true,
+        "hasSegmentStats": true,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Full information & tool budget: composite `observation.bundle` (overview + multi-slice montage + 3-plane native-res crops + raw calibrated HU `image.sample` + `segmentation.inspect` + `spatial.volume`), bounded ROI `draft.stroke` / `draft.applyPatch`, and mandatory 4-pillar post-write verification bundle."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 113,
+          "baseline": 54,
+          "candidate": 113
+        },
+        "dice3d": {
+          "baseline": 0.646707,
+          "candidate": 1,
+          "delta": 0.353293
+        },
+        "hd95Mm": {
+          "baseline": 9.041694,
+          "candidate": 0,
+          "delta": -9.041694
+        },
+        "lesionRecall": {
+          "baseline": 0.5,
+          "candidate": 1,
+          "delta": 0.5,
+          "referenceComponentCount": 2,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 2
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 1,
+        "netRoiErrorReductionRate": 1,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 59,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 59,
+          "repairedVoxelsInRoi": 59,
+          "remainingErrorVoxelsInRoi": 0,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 981.98,
+        "computeMs": 3341.25,
+        "humanWaitMs": 10.72,
+        "totalMs": 5209.7
+      },
+      "humanReviewDurationMs": 10.72,
+      "budgetAudit": {
+        "turnsUsed": 6,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 5120,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 0.33,
+        "totalDurationMs": 5209.7,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Full 3D observation.bundle (montage + 3-plane crops + calibrated HU sample) repaired authorized ROI with complete 4-pillar verification."
+    },
+    {
+      "caseId": "phantom_vascular_tree",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_vascular_phantom",
+      "targetKind": "vascular_tubular",
+      "hasGroundTruth": true,
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "methodDisplayName": "Method A · Pure UI / Computer Use",
+      "runId": "run-ms69-phantom-vascular-tree-a",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "degraded_out_of_roi",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024000,
+        "deliveredBytes": 160083,
+        "deliveredSliceIndices": [
+          10
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": false,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 450,
+          "level": 80
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 rendered Studio viewport screenshot (8-bit windowed RGB canvas, no LPS affine, no raw HU, no multi-slice montage, no orthogonal crops, no structured segment metadata). Pointer brush coordinates must be estimated in screen-pixel space without physical LPS calibration."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 177,
+          "baseline": 150,
+          "candidate": 360
+        },
+        "dice3d": {
+          "baseline": 0.917431,
+          "candidate": 0.592179,
+          "delta": -0.325252
+        },
+        "hd95Mm": {
+          "baseline": 1.5,
+          "candidate": 7.068238,
+          "delta": 5.568238
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": {
+          "baseline": 0.903226,
+          "candidate": 0.591133,
+          "delta": -0.312093,
+          "candidateTprec": 0.444444,
+          "candidateTsens": 0.882353,
+          "baselineTprec": 1,
+          "baselineTsens": 0.823529,
+          "skeletonRefVoxels": 17,
+          "skeletonBaselineVoxels": 14,
+          "skeletonCandidateVoxels": 36
+        },
+        "localRepairRate": 0.333333,
+        "netRoiErrorReductionRate": -0.888889,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 42,
+          "outOfRoiModifiedVoxels": 168,
+          "baselineErrorVoxelsInRoi": 27,
+          "repairedVoxelsInRoi": 9,
+          "remainingErrorVoxelsInRoi": 51,
+          "newlyIntroducedErrorVoxelsInRoi": 33,
+          "outOfRoiErrorIntroducedVoxels": 168
+        },
+        "notApplicableReasons": {},
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 2642.11,
+        "computeMs": 807.28,
+        "humanWaitMs": 8.08,
+        "totalMs": 3487.76
+      },
+      "humanReviewDurationMs": 8.08,
+      "budgetAudit": {
+        "turnsUsed": 3,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024000,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 65.1,
+        "totalDurationMs": 3487.76,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Screen-space pointer brush lacked LPS calibration (letterbox/aspect drift), lacked raw HU, and could not observe or repair off-anchor slices.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "phantom_vascular_tree",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_vascular_phantom",
+      "targetKind": "vascular_tubular",
+      "hasGroundTruth": true,
+      "methodKey": "B",
+      "methodId": "cli_basic_image",
+      "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
+      "runId": "run-ms69-phantom-vascular-tree-b",
+      "reviewId": "revreq-610b6070aa934c",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024,
+        "deliveredBytes": 98,
+        "deliveredSliceIndices": [
+          10
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 450,
+          "level": 80
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 single-slice windowed axial PNG (`image.slice` at the initial anchor slice, 8-bit grayscale W/L clipped) + basic image affine; lacks multi-slice 3D montage, orthogonal crops, raw calibrated HU (`image.sample`), and Spatial Tools (`spatial.volume` / `segmentation.components`). Differences vs Method D reflect BOTH missing 3D/HU information budget and lack of composite observation tools."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 177,
+          "baseline": 150,
+          "candidate": 159
+        },
+        "dice3d": {
+          "baseline": 0.917431,
+          "candidate": 0.946429,
+          "delta": 0.028998
+        },
+        "hd95Mm": {
+          "baseline": 1.5,
+          "candidate": 1.325,
+          "delta": -0.175
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": {
+          "baseline": 0.903226,
+          "candidate": 0.9375,
+          "delta": 0.034274,
+          "candidateTprec": 1,
+          "candidateTsens": 0.882353,
+          "baselineTprec": 1,
+          "baselineTsens": 0.823529,
+          "skeletonRefVoxels": 17,
+          "skeletonBaselineVoxels": 14,
+          "skeletonCandidateVoxels": 14
+        },
+        "localRepairRate": 0.333333,
+        "netRoiErrorReductionRate": 0.333333,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 9,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 27,
+          "repairedVoxelsInRoi": 9,
+          "remainingErrorVoxelsInRoi": 18,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {},
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1716.72,
+        "computeMs": 2511.47,
+        "humanWaitMs": 4.49,
+        "totalMs": 4252.91
+      },
+      "humanReviewDurationMs": 4.49,
+      "budgetAudit": {
+        "turnsUsed": 4,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 0.07,
+        "totalDurationMs": 4252.91,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Single-slice 8-bit PNG (`image.slice` at anchorZ only) could not observe off-anchor slices or raw calibrated HU.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "phantom_vascular_tree",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_vascular_phantom",
+      "targetKind": "vascular_tubular",
+      "hasGroundTruth": true,
+      "methodKey": "C",
+      "methodId": "ui_sdk_cli",
+      "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
+      "runId": "run-ms69-phantom-vascular-tree-c",
+      "reviewId": "revreq-fb95af82da5746",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 3,
+        "deliveredPixels": 264192,
+        "deliveredBytes": 196,
+        "deliveredSliceIndices": [
+          10,
+          11
+        ],
+        "deliveredSliceCount": 2,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": true,
+        "hasUiViewState": true,
+        "windowSetting": {
+          "width": 450,
+          "level": 80
+        },
+        "informationBudgetGapNote": "Receives live Studio UI Bridge state (`ui.getViewState` + `ui.viewerSnapshot`) plus single-slice `image.slice` & `segmentation.inspect` via CLI; still lacks multi-slice `image.montage`, 3-plane native `image.crop`, raw calibrated HU `image.sample`, and `observation.bundle`."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 177,
+          "baseline": 150,
+          "candidate": 168
+        },
+        "dice3d": {
+          "baseline": 0.917431,
+          "candidate": 0.973913,
+          "delta": 0.056482
+        },
+        "hd95Mm": {
+          "baseline": 1.5,
+          "candidate": 0,
+          "delta": -1.5
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": {
+          "baseline": 0.903226,
+          "candidate": 0.969697,
+          "delta": 0.066471,
+          "candidateTprec": 1,
+          "candidateTsens": 0.941176,
+          "baselineTprec": 1,
+          "baselineTsens": 0.823529,
+          "skeletonRefVoxels": 17,
+          "skeletonBaselineVoxels": 14,
+          "skeletonCandidateVoxels": 16
+        },
+        "localRepairRate": 0.666667,
+        "netRoiErrorReductionRate": 0.666667,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 18,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 27,
+          "repairedVoxelsInRoi": 18,
+          "remainingErrorVoxelsInRoi": 9,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {},
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 4718.45,
+        "computeMs": 2562.19,
+        "humanWaitMs": 17.71,
+        "totalMs": 7320.61
+      },
+      "humanReviewDurationMs": 17.71,
+      "budgetAudit": {
+        "turnsUsed": 5,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 264192,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 16.8,
+        "totalDurationMs": 7320.61,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Studio UI Bridge + 2-slice windowed PNG lacked full 3D slice coverage and raw calibrated HU (sub-solid / remaining off-slice gaps persisted).",
+      "summaryNote": null
+    },
+    {
+      "caseId": "phantom_vascular_tree",
+      "tier": "phantom",
+      "dataOrigin": "synthetic_vascular_phantom",
+      "targetKind": "vascular_tubular",
+      "hasGroundTruth": true,
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
+      "runId": "run-ms69-phantom-vascular-tree-d",
+      "reviewId": "revreq-cd9dd00bda0741",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "repaired_complete",
+      "informationDelivered": {
+        "deliveredImageCount": 7,
+        "deliveredPixels": 4096,
+        "deliveredBytes": 582,
+        "deliveredSliceIndices": [
+          10,
+          11,
+          12
+        ],
+        "deliveredSliceCount": 3,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": true,
+        "hasMultiScaleCrop": true,
+        "hasMultiSliceMontage": true,
+        "hasSegmentStats": true,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 450,
+          "level": 80
+        },
+        "informationBudgetGapNote": "Full information & tool budget: composite `observation.bundle` (overview + multi-slice montage + 3-plane native-res crops + raw calibrated HU `image.sample` + `segmentation.inspect` + `spatial.volume`), bounded ROI `draft.stroke` / `draft.applyPatch`, and mandatory 4-pillar post-write verification bundle."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 177,
+          "baseline": 150,
+          "candidate": 177
+        },
+        "dice3d": {
+          "baseline": 0.917431,
+          "candidate": 1,
+          "delta": 0.082569
+        },
+        "hd95Mm": {
+          "baseline": 1.5,
+          "candidate": 0,
+          "delta": -1.5
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": {
+          "baseline": 0.903226,
+          "candidate": 1,
+          "delta": 0.096774,
+          "candidateTprec": 1,
+          "candidateTsens": 1,
+          "baselineTprec": 1,
+          "baselineTsens": 0.823529,
+          "skeletonRefVoxels": 17,
+          "skeletonBaselineVoxels": 14,
+          "skeletonCandidateVoxels": 17
+        },
+        "localRepairRate": 1,
+        "netRoiErrorReductionRate": 1,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 27,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 27,
+          "repairedVoxelsInRoi": 27,
+          "remainingErrorVoxelsInRoi": 0,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {},
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 986.61,
+        "computeMs": 3545.84,
+        "humanWaitMs": 13.76,
+        "totalMs": 5429.41
+      },
+      "humanReviewDurationMs": 13.76,
+      "budgetAudit": {
+        "turnsUsed": 6,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 4096,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 0.26,
+        "totalDurationMs": 5429.41,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Full 3D observation.bundle (montage + 3-plane crops + calibrated HU sample) repaired authorized ROI with complete 4-pillar verification."
+    },
+    {
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "methodDisplayName": "Method A · Pure UI / Computer Use",
+      "runId": "run-ms69-crlm-ct-1005-perturbed-a",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "no_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024000,
+        "deliveredBytes": 280473,
+        "deliveredSliceIndices": [
+          86
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": false,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 rendered Studio viewport screenshot (8-bit windowed RGB canvas, no LPS affine, no raw HU, no multi-slice montage, no orthogonal crops, no structured segment metadata). Pointer brush coordinates must be estimated in screen-pixel space without physical LPS calibration."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 52187,
+          "baseline": 50159,
+          "candidate": 50159
+        },
+        "dice3d": {
+          "baseline": 0.980185,
+          "candidate": 0.980185,
+          "delta": 0
+        },
+        "hd95Mm": {
+          "baseline": 6.636918,
+          "candidate": 6.636918,
+          "delta": 0
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0,
+        "netRoiErrorReductionRate": 0,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 0,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 2028,
+          "repairedVoxelsInRoi": 0,
+          "remainingErrorVoxelsInRoi": 2028,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 4464.16,
+        "computeMs": 30995.68,
+        "humanWaitMs": 12.55,
+        "totalMs": 35493.23
+      },
+      "humanReviewDurationMs": 12.55,
+      "budgetAudit": {
+        "turnsUsed": 3,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024000,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 65.1,
+        "totalDurationMs": 35493.23,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": "methodA-crlm_ct_1005_perturbed-viewport.png",
+      "failureOrDegradationReason": "Screen-space pointer brush lacked LPS calibration (letterbox/aspect drift), lacked raw HU, and could not observe or repair off-anchor slices.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "B",
+      "methodId": "cli_basic_image",
+      "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
+      "runId": "run-ms69-crlm-ct-1005-perturbed-b",
+      "reviewId": "revreq-71e0f1833b7f4a",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 262144,
+        "deliveredBytes": 119188,
+        "deliveredSliceIndices": [
+          86
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 single-slice windowed axial PNG (`image.slice` at the initial anchor slice, 8-bit grayscale W/L clipped) + basic image affine; lacks multi-slice 3D montage, orthogonal crops, raw calibrated HU (`image.sample`), and Spatial Tools (`spatial.volume` / `segmentation.components`). Differences vs Method D reflect BOTH missing 3D/HU information budget and lack of composite observation tools."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 52187,
+          "baseline": 50159,
+          "candidate": 50771
+        },
+        "dice3d": {
+          "baseline": 0.980185,
+          "candidate": 0.986169,
+          "delta": 0.005984
+        },
+        "hd95Mm": {
+          "baseline": 6.636918,
+          "candidate": 8.205391,
+          "delta": 1.568473
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.299803,
+        "netRoiErrorReductionRate": 0.29783,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 612,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 2028,
+          "repairedVoxelsInRoi": 608,
+          "remainingErrorVoxelsInRoi": 1424,
+          "newlyIntroducedErrorVoxelsInRoi": 4,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1699.58,
+        "computeMs": 20524.71,
+        "humanWaitMs": 7.72,
+        "totalMs": 22252.11
+      },
+      "humanReviewDurationMs": 7.72,
+      "budgetAudit": {
+        "turnsUsed": 4,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 262144,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 16.67,
+        "totalDurationMs": 22252.11,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Single-slice 8-bit PNG (`image.slice` at anchorZ only) could not observe off-anchor slices or raw calibrated HU.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "C",
+      "methodId": "ui_sdk_cli",
+      "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
+      "runId": "run-ms69-crlm-ct-1005-perturbed-c",
+      "reviewId": "revreq-7d7f1962223d45",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 3,
+        "deliveredPixels": 786432,
+        "deliveredBytes": 237586,
+        "deliveredSliceIndices": [
+          86,
+          87
+        ],
+        "deliveredSliceCount": 2,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": true,
+        "hasUiViewState": true,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives live Studio UI Bridge state (`ui.getViewState` + `ui.viewerSnapshot`) plus single-slice `image.slice` & `segmentation.inspect` via CLI; still lacks multi-slice `image.montage`, 3-plane native `image.crop`, raw calibrated HU `image.sample`, and `observation.bundle`."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 52187,
+          "baseline": 50159,
+          "candidate": 51383
+        },
+        "dice3d": {
+          "baseline": 0.980185,
+          "candidate": 0.992083,
+          "delta": 0.011898
+        },
+        "hd95Mm": {
+          "baseline": 6.636918,
+          "candidate": 6.858095,
+          "delta": 0.221177
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.599606,
+        "netRoiErrorReductionRate": 0.595661,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 1224,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 2028,
+          "repairedVoxelsInRoi": 1216,
+          "remainingErrorVoxelsInRoi": 820,
+          "newlyIntroducedErrorVoxelsInRoi": 8,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 6880.32,
+        "computeMs": 35373.41,
+        "humanWaitMs": 11.98,
+        "totalMs": 42288
+      },
+      "humanReviewDurationMs": 11.98,
+      "budgetAudit": {
+        "turnsUsed": 5,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 786432,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 50,
+        "totalDurationMs": 42288,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": "methodC-crlm_ct_1005_perturbed-uibridge.png",
+      "failureOrDegradationReason": "Studio UI Bridge + 2-slice windowed PNG lacked full 3D slice coverage and raw calibrated HU (sub-solid / remaining off-slice gaps persisted).",
+      "summaryNote": null
+    },
+    {
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
+      "runId": "run-ms69-crlm-ct-1005-perturbed-d",
+      "reviewId": "revreq-2627974af8de48",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "partial_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 7,
+        "deliveredPixels": 858880,
+        "deliveredBytes": 557039,
+        "deliveredSliceIndices": [
+          85,
+          86,
+          87
+        ],
+        "deliveredSliceCount": 3,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": true,
+        "hasMultiScaleCrop": true,
+        "hasMultiSliceMontage": true,
+        "hasSegmentStats": true,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Full information & tool budget: composite `observation.bundle` (overview + multi-slice montage + 3-plane native-res crops + raw calibrated HU `image.sample` + `segmentation.inspect` + `spatial.volume`), bounded ROI `draft.stroke` / `draft.applyPatch`, and mandatory 4-pillar post-write verification bundle."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 52187,
+          "baseline": 50159,
+          "candidate": 52000
+        },
+        "dice3d": {
+          "baseline": 0.980185,
+          "candidate": 0.997917,
+          "delta": 0.017732
+        },
+        "hd95Mm": {
+          "baseline": 6.636918,
+          "candidate": 0,
+          "delta": -6.636918
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.900394,
+        "netRoiErrorReductionRate": 0.892998,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 1841,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 2028,
+          "repairedVoxelsInRoi": 1826,
+          "remainingErrorVoxelsInRoi": 217,
+          "newlyIntroducedErrorVoxelsInRoi": 15,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1312.43,
+        "computeMs": 45891.87,
+        "humanWaitMs": 3.29,
+        "totalMs": 48125.46
+      },
+      "humanReviewDurationMs": 3.29,
+      "budgetAudit": {
+        "turnsUsed": 6,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 858880,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 54.61,
+        "totalDurationMs": 48125.46,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Full 3D observation.bundle (montage + 3-plane crops + calibrated HU sample) repaired authorized ROI with complete 4-pillar verification."
+    },
+    {
+      "caseId": "lung1_215_hard_offslice",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_idc_nsclc_lung1_215",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "methodDisplayName": "Method A · Pure UI / Computer Use",
+      "runId": "run-ms69-lung1-215-hard-offslice-a",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "no_improvement",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024000,
+        "deliveredBytes": 244299,
+        "deliveredSliceIndices": [
+          14
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": false,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 rendered Studio viewport screenshot (8-bit windowed RGB canvas, no LPS affine, no raw HU, no multi-slice montage, no orthogonal crops, no structured segment metadata). Pointer brush coordinates must be estimated in screen-pixel space without physical LPS calibration."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 892,
+          "baseline": 285,
+          "candidate": 285
+        },
+        "dice3d": {
+          "baseline": 0.484282,
+          "candidate": 0.484282,
+          "delta": 0
+        },
+        "hd95Mm": {
+          "baseline": 9.555789,
+          "candidate": 9.555789,
+          "delta": 0
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0,
+        "netRoiErrorReductionRate": 0,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 0,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 607,
+          "repairedVoxelsInRoi": 0,
+          "remainingErrorVoxelsInRoi": 607,
+          "newlyIntroducedErrorVoxelsInRoi": 0,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 3776.39,
+        "computeMs": 421.06,
+        "humanWaitMs": 11.38,
+        "totalMs": 4238.47
+      },
+      "humanReviewDurationMs": 11.38,
+      "budgetAudit": {
+        "turnsUsed": 3,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024000,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 65.1,
+        "totalDurationMs": 4238.47,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": "methodA-lung1_215_hard_offslice-viewport.png",
+      "failureOrDegradationReason": "Pure UI viewport screenshot at anchor z=14 under soft-tissue W=400/L=40 window clipped sub-solid lung pixels to black and provided zero access to off-anchor slices z=15..17; no blind edit could be localized.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "lung1_215_hard_offslice",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_idc_nsclc_lung1_215",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "B",
+      "methodId": "cli_basic_image",
+      "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
+      "runId": "run-ms69-lung1-215-hard-offslice-b",
+      "reviewId": "revreq-dfc814303c0049",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "degraded",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 262144,
+        "deliveredBytes": 54593,
+        "deliveredSliceIndices": [
+          14
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 single-slice windowed axial PNG (`image.slice` at the initial anchor slice, 8-bit grayscale W/L clipped) + basic image affine; lacks multi-slice 3D montage, orthogonal crops, raw calibrated HU (`image.sample`), and Spatial Tools (`spatial.volume` / `segmentation.components`). Differences vs Method D reflect BOTH missing 3D/HU information budget and lack of composite observation tools."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 892,
+          "baseline": 285,
+          "candidate": 563
+        },
+        "dice3d": {
+          "baseline": 0.484282,
+          "candidate": 0.391753,
+          "delta": -0.092529
+        },
+        "hd95Mm": {
+          "baseline": 9.555789,
+          "candidate": 6.866365,
+          "delta": -2.689424
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0,
+        "netRoiErrorReductionRate": -0.45799,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 278,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 607,
+          "repairedVoxelsInRoi": 0,
+          "remainingErrorVoxelsInRoi": 885,
+          "newlyIntroducedErrorVoxelsInRoi": 278,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1731.54,
+        "computeMs": 3405.57,
+        "humanWaitMs": 13.26,
+        "totalMs": 5169.91
+      },
+      "humanReviewDurationMs": 13.26,
+      "budgetAudit": {
+        "turnsUsed": 4,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 262144,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 16.67,
+        "totalDurationMs": 5169.91,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Single-slice 8-bit PNG (`image.slice` at anchorZ only) could not observe off-anchor slices or raw calibrated HU.",
+      "summaryNote": null
+    },
+    {
+      "caseId": "lung1_215_hard_offslice",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_idc_nsclc_lung1_215",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "C",
+      "methodId": "ui_sdk_cli",
+      "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
+      "runId": "run-ms69-lung1-215-hard-offslice-c",
+      "reviewId": "revreq-f7500a2263fa4d",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "degraded",
+      "informationDelivered": {
+        "deliveredImageCount": 3,
+        "deliveredPixels": 786432,
+        "deliveredBytes": 108029,
+        "deliveredSliceIndices": [
+          14,
+          15
+        ],
+        "deliveredSliceCount": 2,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": true,
+        "hasUiViewState": true,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives live Studio UI Bridge state (`ui.getViewState` + `ui.viewerSnapshot`) plus single-slice `image.slice` & `segmentation.inspect` via CLI; still lacks multi-slice `image.montage`, 3-plane native `image.crop`, raw calibrated HU `image.sample`, and `observation.bundle`."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 892,
+          "baseline": 285,
+          "candidate": 829
+        },
+        "dice3d": {
+          "baseline": 0.484282,
+          "candidate": 0.462522,
+          "delta": -0.02176
+        },
+        "hd95Mm": {
+          "baseline": 9.555789,
+          "candidate": 6,
+          "delta": -3.555789
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.186161,
+        "netRoiErrorReductionRate": -0.523888,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 544,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 607,
+          "repairedVoxelsInRoi": 113,
+          "remainingErrorVoxelsInRoi": 925,
+          "newlyIntroducedErrorVoxelsInRoi": 431,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 5748.42,
+        "computeMs": 5798.58,
+        "humanWaitMs": 10.27,
+        "totalMs": 11578.34
+      },
+      "humanReviewDurationMs": 10.27,
+      "budgetAudit": {
+        "turnsUsed": 5,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 786432,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 50,
+        "totalDurationMs": 11578.34,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": "Studio UI Bridge + 2-slice windowed PNG lacked full 3D slice coverage and raw calibrated HU (sub-solid / remaining off-slice gaps persisted).",
+      "summaryNote": null
+    },
+    {
+      "caseId": "lung1_215_hard_offslice",
+      "tier": "controlled_perturbation",
+      "dataOrigin": "real_clinical_idc_nsclc_lung1_215",
+      "targetKind": "solid_lesion",
+      "hasGroundTruth": true,
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
+      "runId": "run-ms69-lung1-215-hard-offslice-d",
+      "reviewId": "revreq-f77bb2faa43049",
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "degraded",
+      "informationDelivered": {
+        "deliveredImageCount": 8,
+        "deliveredPixels": 1120064,
+        "deliveredBytes": 370764,
+        "deliveredSliceIndices": [
+          14,
+          15,
+          16,
+          17
+        ],
+        "deliveredSliceCount": 4,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": true,
+        "hasMultiScaleCrop": true,
+        "hasMultiSliceMontage": true,
+        "hasSegmentStats": true,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Full information & tool budget: composite `observation.bundle` (overview + multi-slice montage + 3-plane native-res crops + raw calibrated HU `image.sample` + `segmentation.inspect` + `spatial.volume`), bounded ROI `draft.stroke` / `draft.applyPatch`, and mandatory 4-pillar post-write verification bundle."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": 892,
+          "baseline": 285,
+          "candidate": 1604
+        },
+        "dice3d": {
+          "baseline": 0.484282,
+          "candidate": 0.682692,
+          "delta": 0.19841
+        },
+        "hd95Mm": {
+          "baseline": 9.555789,
+          "candidate": 5.730782,
+          "delta": -3.825007
+        },
+        "lesionRecall": {
+          "baseline": 1,
+          "candidate": 1,
+          "delta": 0,
+          "referenceComponentCount": 1,
+          "baselineDetectedCount": 1,
+          "candidateDetectedCount": 1
+        },
+        "falsePositiveCount": {
+          "baseline": 0,
+          "candidate": 0,
+          "delta": 0
+        },
+        "clDice": null,
+        "localRepairRate": 0.934102,
+        "netRoiErrorReductionRate": -0.304778,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 1319,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": 607,
+          "repairedVoxelsInRoi": 567,
+          "remainingErrorVoxelsInRoi": 792,
+          "newlyIntroducedErrorVoxelsInRoi": 752,
+          "outOfRoiErrorIntroducedVoxels": 0
+        },
+        "notApplicableReasons": {
+          "clDice": "non_tubular_target"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "checkedModes": [
+            "lexical_abspath",
+            "resolved_realpath"
+          ],
+          "processBoundary": "separate_evaluator_subprocess"
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1175.19,
+        "computeMs": 9073.71,
+        "humanWaitMs": 2.81,
+        "totalMs": 11216.66
+      },
+      "humanReviewDurationMs": 2.81,
+      "budgetAudit": {
+        "turnsUsed": 6,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1120064,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 71.21,
+        "totalDurationMs": 11216.66,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Full 3D observation.bundle (montage + 3-plane crops + calibrated HU sample) repaired authorized ROI with complete 4-pillar verification."
+    },
+    {
+      "caseId": "crlm_real_unreferenced_task",
+      "tier": "real_unreferenced",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005_unreferenced",
+      "targetKind": "unreferenced_clinical",
+      "hasGroundTruth": false,
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "methodDisplayName": "Method A · Pure UI / Computer Use",
+      "runId": "run-ms69-crlm-real-unreferenced-task-a",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": false,
+      "outcomeStatus": "unreferenced_incomplete",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 1024000,
+        "deliveredBytes": 279921,
+        "deliveredSliceIndices": [
+          87
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": false,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 rendered Studio viewport screenshot (8-bit windowed RGB canvas, no LPS affine, no raw HU, no multi-slice montage, no orthogonal crops, no structured segment metadata). Pointer brush coordinates must be estimated in screen-pixel space without physical LPS calibration."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": null,
+          "baseline": 52187,
+          "candidate": 52187
+        },
+        "dice3d": null,
+        "hd95Mm": null,
+        "lesionRecall": null,
+        "falsePositiveCount": null,
+        "clDice": null,
+        "localRepairRate": null,
+        "netRoiErrorReductionRate": null,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 0,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": null,
+          "repairedVoxelsInRoi": null,
+          "remainingErrorVoxelsInRoi": null,
+          "newlyIntroducedErrorVoxelsInRoi": null,
+          "outOfRoiErrorIntroducedVoxels": null
+        },
+        "notApplicableReasons": {
+          "dice3d": "no_ground_truth_unreferenced_task",
+          "hd95Mm": "no_ground_truth_unreferenced_task",
+          "lesionRecall": "no_ground_truth_unreferenced_task",
+          "falsePositiveCount": "no_ground_truth_unreferenced_task",
+          "clDice": "no_ground_truth_unreferenced_task",
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "processBoundary": "separate_evaluator_subprocess",
+          "note": "No ground-truth reference mask exists for unreferenced task."
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 4386.38,
+        "computeMs": 462.16,
+        "humanWaitMs": 10.22,
+        "totalMs": 4889.11
+      },
+      "humanReviewDurationMs": 10.22,
+      "budgetAudit": {
+        "turnsUsed": 3,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 1024000,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 65.1,
+        "totalDurationMs": 4889.11,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Pure UI screenshot inspection completed on z=87 without structured 4-pillar verification or LPS mapping."
+    },
+    {
+      "caseId": "crlm_real_unreferenced_task",
+      "tier": "real_unreferenced",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005_unreferenced",
+      "targetKind": "unreferenced_clinical",
+      "hasGroundTruth": false,
+      "methodKey": "B",
+      "methodId": "cli_basic_image",
+      "methodDisplayName": "Method B · CLI/SDK + Basic Single-Slice Image",
+      "runId": "run-ms69-crlm-real-unreferenced-task-b",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "unreferenced_verified",
+      "informationDelivered": {
+        "deliveredImageCount": 1,
+        "deliveredPixels": 262144,
+        "deliveredBytes": 118398,
+        "deliveredSliceIndices": [
+          87
+        ],
+        "deliveredSliceCount": 1,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": false,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives ONLY 1 single-slice windowed axial PNG (`image.slice` at the initial anchor slice, 8-bit grayscale W/L clipped) + basic image affine; lacks multi-slice 3D montage, orthogonal crops, raw calibrated HU (`image.sample`), and Spatial Tools (`spatial.volume` / `segmentation.components`). Differences vs Method D reflect BOTH missing 3D/HU information budget and lack of composite observation tools."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": null,
+          "baseline": 52187,
+          "candidate": 52187
+        },
+        "dice3d": null,
+        "hd95Mm": null,
+        "lesionRecall": null,
+        "falsePositiveCount": null,
+        "clDice": null,
+        "localRepairRate": null,
+        "netRoiErrorReductionRate": null,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 0,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": null,
+          "repairedVoxelsInRoi": null,
+          "remainingErrorVoxelsInRoi": null,
+          "newlyIntroducedErrorVoxelsInRoi": null,
+          "outOfRoiErrorIntroducedVoxels": null
+        },
+        "notApplicableReasons": {
+          "dice3d": "no_ground_truth_unreferenced_task",
+          "hd95Mm": "no_ground_truth_unreferenced_task",
+          "lesionRecall": "no_ground_truth_unreferenced_task",
+          "falsePositiveCount": "no_ground_truth_unreferenced_task",
+          "clDice": "no_ground_truth_unreferenced_task",
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "processBoundary": "separate_evaluator_subprocess",
+          "note": "No ground-truth reference mask exists for unreferenced task."
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1653.74,
+        "computeMs": 0.06,
+        "humanWaitMs": 9.05,
+        "totalMs": 1680.8
+      },
+      "humanReviewDurationMs": 9.05,
+      "budgetAudit": {
+        "turnsUsed": 4,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 262144,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 16.67,
+        "totalDurationMs": 1680.8,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Single-slice inspection completed with no mask edit requested."
+    },
+    {
+      "caseId": "crlm_real_unreferenced_task",
+      "tier": "real_unreferenced",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005_unreferenced",
+      "targetKind": "unreferenced_clinical",
+      "hasGroundTruth": false,
+      "methodKey": "C",
+      "methodId": "ui_sdk_cli",
+      "methodDisplayName": "Method C · Studio UI SDK Bridge + CLI Actions",
+      "runId": "run-ms69-crlm-real-unreferenced-task-c",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "unreferenced_verified",
+      "informationDelivered": {
+        "deliveredImageCount": 3,
+        "deliveredPixels": 786432,
+        "deliveredBytes": 235761,
+        "deliveredSliceIndices": [
+          87,
+          88
+        ],
+        "deliveredSliceCount": 2,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": false,
+        "hasMultiScaleCrop": false,
+        "hasMultiSliceMontage": false,
+        "hasSegmentStats": true,
+        "hasUiViewState": true,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Receives live Studio UI Bridge state (`ui.getViewState` + `ui.viewerSnapshot`) plus single-slice `image.slice` & `segmentation.inspect` via CLI; still lacks multi-slice `image.montage`, 3-plane native `image.crop`, raw calibrated HU `image.sample`, and `observation.bundle`."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": null,
+          "baseline": 52187,
+          "candidate": 52187
+        },
+        "dice3d": null,
+        "hd95Mm": null,
+        "lesionRecall": null,
+        "falsePositiveCount": null,
+        "clDice": null,
+        "localRepairRate": null,
+        "netRoiErrorReductionRate": null,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 0,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": null,
+          "repairedVoxelsInRoi": null,
+          "remainingErrorVoxelsInRoi": null,
+          "newlyIntroducedErrorVoxelsInRoi": null,
+          "outOfRoiErrorIntroducedVoxels": null
+        },
+        "notApplicableReasons": {
+          "dice3d": "no_ground_truth_unreferenced_task",
+          "hd95Mm": "no_ground_truth_unreferenced_task",
+          "lesionRecall": "no_ground_truth_unreferenced_task",
+          "falsePositiveCount": "no_ground_truth_unreferenced_task",
+          "clDice": "no_ground_truth_unreferenced_task",
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "processBoundary": "separate_evaluator_subprocess",
+          "note": "No ground-truth reference mask exists for unreferenced task."
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 6565.27,
+        "computeMs": 0.02,
+        "humanWaitMs": 3.92,
+        "totalMs": 6578.18
+      },
+      "humanReviewDurationMs": 3.92,
+      "budgetAudit": {
+        "turnsUsed": 5,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 786432,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 50,
+        "totalDurationMs": 6578.18,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "UI Bridge + CLI verified current slice state; no mask edit applied."
+    },
+    {
+      "caseId": "crlm_real_unreferenced_task",
+      "tier": "real_unreferenced",
+      "dataOrigin": "real_clinical_tcia_crlm_ct_1005_unreferenced",
+      "targetKind": "unreferenced_clinical",
+      "hasGroundTruth": false,
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "methodDisplayName": "Method D · Full Medical Observation + Bounded Action + Spatial Tools",
+      "runId": "run-ms69-crlm-real-unreferenced-task-d",
+      "reviewId": null,
+      "approvedHeadAfterRun": null,
+      "operationSucceeded": true,
+      "verificationComplete": true,
+      "outcomeStatus": "unreferenced_verified",
+      "informationDelivered": {
+        "deliveredImageCount": 7,
+        "deliveredPixels": 858880,
+        "deliveredBytes": 552794,
+        "deliveredSliceIndices": [
+          86,
+          87,
+          88
+        ],
+        "deliveredSliceCount": 3,
+        "hasSpatialTransform": true,
+        "hasRawHuSample": true,
+        "hasMultiScaleCrop": true,
+        "hasMultiSliceMontage": true,
+        "hasSegmentStats": true,
+        "hasUiViewState": false,
+        "windowSetting": {
+          "width": 400,
+          "level": 40
+        },
+        "informationBudgetGapNote": "Full information & tool budget: composite `observation.bundle` (overview + multi-slice montage + 3-plane native-res crops + raw calibrated HU `image.sample` + `segmentation.inspect` + `spatial.volume`), bounded ROI `draft.stroke` / `draft.applyPatch`, and mandatory 4-pillar post-write verification bundle."
+      },
+      "metrics": {
+        "voxelCounts": {
+          "reference": null,
+          "baseline": 52187,
+          "candidate": 52187
+        },
+        "dice3d": null,
+        "hd95Mm": null,
+        "lesionRecall": null,
+        "falsePositiveCount": null,
+        "clDice": null,
+        "localRepairRate": null,
+        "netRoiErrorReductionRate": null,
+        "roiAudit": {
+          "inRoiModifiedVoxels": 0,
+          "outOfRoiModifiedVoxels": 0,
+          "baselineErrorVoxelsInRoi": null,
+          "repairedVoxelsInRoi": null,
+          "remainingErrorVoxelsInRoi": null,
+          "newlyIntroducedErrorVoxelsInRoi": null,
+          "outOfRoiErrorIntroducedVoxels": null
+        },
+        "notApplicableReasons": {
+          "dice3d": "no_ground_truth_unreferenced_task",
+          "hd95Mm": "no_ground_truth_unreferenced_task",
+          "lesionRecall": "no_ground_truth_unreferenced_task",
+          "falsePositiveCount": "no_ground_truth_unreferenced_task",
+          "clDice": "no_ground_truth_unreferenced_task",
+          "localRepairRate": "no_ground_truth_unreferenced_task",
+          "netRoiErrorReductionRate": "no_ground_truth_unreferenced_task"
+        },
+        "gtIsolation": {
+          "isolated": true,
+          "checkedAgentRootCount": 2,
+          "processBoundary": "separate_evaluator_subprocess",
+          "note": "No ground-truth reference mask exists for unreferenced task."
+        }
+      },
+      "stageTimingMs": {
+        "observeMs": 1278.19,
+        "computeMs": 829.55,
+        "humanWaitMs": 10.51,
+        "totalMs": 2971.31
+      },
+      "humanReviewDurationMs": 10.51,
+      "budgetAudit": {
+        "turnsUsed": 6,
+        "turnBudget": 8,
+        "modelCalls": 0,
+        "deliveredPixels": 858880,
+        "pixelBudget": 1572864,
+        "pixelBudgetUtilizationPct": 54.61,
+        "totalDurationMs": 2971.31,
+        "timeBudgetMs": 60000,
+        "actualCostUsd": 0,
+        "costBudgetUsd": 0.25,
+        "costNote": "0.0000 USD (offline deterministic blind harness; zero external LLM API calls)",
+        "withinAllBudgets": true
+      },
+      "studioScreenshotFile": null,
+      "failureOrDegradationReason": null,
+      "summaryNote": "Unreferenced clinical QA verified via composite observation.bundle + calibrated HU sample; no mask edit needed."
+    }
+  ],
+  "atomicVsComposite": {
+    "snapshotRef": {
+      "dataset": "real_clinical_tcia_crlm_ct_1005",
+      "volumeRef": "vol-crlm-ac@1",
+      "baselineSegmentationRef": "seg-crlm-ac@1",
+      "candidateSegmentationRef": "seg-crlm-ac@2",
+      "anchorLPS": [
+        -104.9219,
+        -83.8907,
+        -294
+      ],
+      "montageSlices": [
+        84,
+        85,
+        86,
+        87,
+        88
+      ],
+      "cropSizePx": [
+        64,
+        64
+      ]
+    },
+    "samePinnedSnapshotVerified": true,
+    "atomic": {
+      "runId": "run-ms69-atomic-crlm",
+      "roundTrips": 8,
+      "timeToFirstUsableEvidenceMs": 9.97,
+      "totalDurationMs": 952.54,
+      "requestedPixels": 1593344,
+      "deliveredPixels": 1593344,
+      "duplicatePixels": 4096,
+      "missingVerificationPillars": [],
+      "fillInRetryCostMs": 0,
+      "stageTimingMs": {
+        "observeMs": 613.65,
+        "computeMs": 338.89,
+        "humanWaitMs": 0
+      }
+    },
+    "composite": {
+      "runId": "run-ms69-composite-crlm",
+      "roundTrips": 1,
+      "timeToFirstUsableEvidenceMs": 6,
+      "totalDurationMs": 889.9,
+      "requestedPixels": 1593344,
+      "deliveredPixels": 1589248,
+      "duplicatePixels": 0,
+      "duplicatePixelsSaved": 4096,
+      "missingVerificationPillars": [],
+      "fillInRetryCostMs": 21.53,
+      "stageTimingMs": {
+        "observeMs": 507,
+        "computeMs": 353,
+        "humanWaitMs": 0
+      }
+    },
+    "partialFailureAndFillIn": {
+      "observationPartialBundleId": "bnd-daf14514e5c54a03",
+      "observationInitialStatus": "partial",
+      "observationMissingItemIds": [
+        "pf-crop-sag"
+      ],
+      "observationInitialMs": 33.41,
+      "fillInRetryCostMs": 21.53,
+      "fillInStatus": "ok",
+      "verificationPartialMissingPillars": [
+        "spatialMapping",
+        "boundaryCheck"
+      ],
+      "verificationFillInCostMs": 30.32,
+      "verificationFillInStatus": "ok"
+    },
+    "comparison": {
+      "roundTripDelta": -7,
+      "roundTripReductionPct": 87.5,
+      "ttfeDeltaMs": -3.97,
+      "totalDurationDeltaMs": -62.64,
+      "totalDurationReductionPct": 6.58,
+      "digestParity": true,
+      "mappingMaxErrorMm": 0,
+      "duplicatePixelsEliminated": 4096,
+      "itemChecks": [
+        {
+          "itemKey": "segmentation.inspect",
+          "digestParity": true,
+          "atomicDigestSha256": "0902075b972659d66e21e51112d4c8fe46e1c5155b056bd42fe7fc3d478e3cec",
+          "compositeDigestSha256": "0902075b972659d66e21e51112d4c8fe46e1c5155b056bd42fe7fc3d478e3cec",
+          "mappingMaxErrorMm": 0
+        },
+        {
+          "itemKey": "image.montage",
+          "digestParity": true,
+          "atomicDigestSha256": "1d6dac0defe82e8c3517a06ead4a3f54711522294d1a784b5ffd217a910262e7",
+          "compositeDigestSha256": "1d6dac0defe82e8c3517a06ead4a3f54711522294d1a784b5ffd217a910262e7",
+          "mappingMaxErrorMm": 0
+        },
+        {
+          "itemKey": "image.crop.axial",
+          "digestParity": true,
+          "atomicDigestSha256": "722b445d75cfe7670f9875689d16a54f731e0a1a07fa45c19975b79307c081b6",
+          "compositeDigestSha256": "722b445d75cfe7670f9875689d16a54f731e0a1a07fa45c19975b79307c081b6",
+          "mappingMaxErrorMm": 0
+        },
+        {
+          "itemKey": "image.crop.coronal",
+          "digestParity": true,
+          "atomicDigestSha256": "2a30595f45d49024412a46c5341ab8258d9c16362b7ef785a3adf08cf9b43814",
+          "compositeDigestSha256": "2a30595f45d49024412a46c5341ab8258d9c16362b7ef785a3adf08cf9b43814",
+          "mappingMaxErrorMm": 0
+        },
+        {
+          "itemKey": "image.crop.sagittal",
+          "digestParity": true,
+          "atomicDigestSha256": "eb24ffa81588e057e214775e8cb09e9f3c84dff214e67cf36e7ad8075c41c887",
+          "compositeDigestSha256": "eb24ffa81588e057e214775e8cb09e9f3c84dff214e67cf36e7ad8075c41c887",
+          "mappingMaxErrorMm": 0
+        },
+        {
+          "itemKey": "segmentation.overlay",
+          "digestParity": true,
+          "atomicDigestSha256": "f00bbf7a1fa9cc462f627ab47a6ab514ebbabac654fb9027b06b18657be919d2",
+          "compositeDigestSha256": "f00bbf7a1fa9cc462f627ab47a6ab514ebbabac654fb9027b06b18657be919d2",
+          "mappingMaxErrorMm": 0
+        },
+        {
+          "itemKey": "history.diff",
+          "digestParity": true,
+          "atomicDigestSha256": "3c54274df8aadb57430248106507485ccdf0ac602e9a34a6d3d39d30b0686199",
+          "compositeDigestSha256": "3c54274df8aadb57430248106507485ccdf0ac602e9a34a6d3d39d30b0686199",
+          "mappingMaxErrorMm": 0
+        }
+      ]
+    }
+  },
+  "m5ShipSelection": {
+    "successCase": {
+      "shipRole": "success",
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "methodKey": "D",
+      "methodId": "full_medical_tools",
+      "runId": "run-ms69-crlm-ct-1005-perturbed-d",
+      "outcomeStatus": "partial_improvement",
+      "diceBaseline": 0.980185,
+      "diceCandidate": 0.997917,
+      "diceDelta": 0.017732,
+      "hd95BaselineMm": 6.636918,
+      "hd95CandidateMm": 0,
+      "localRepairRate": 0.900394,
+      "outOfRoiModifiedVoxels": 0,
+      "stageTimingMs": {
+        "observeMs": 1312.43,
+        "computeMs": 45891.87,
+        "humanWaitMs": 3.29,
+        "totalMs": 47207.59,
+        "observePct": 2.8,
+        "computePct": 97.2,
+        "humanWaitPct": 0
+      },
+      "diagnosis": "Full 3D observation.bundle (montage + 3-plane crops + calibrated HU sample) repaired authorized ROI with complete 4-pillar verification."
+    },
+    "failureCase": {
+      "shipRole": "failure_or_degradation",
+      "caseId": "crlm_ct_1005_perturbed",
+      "tier": "controlled_perturbation",
+      "methodKey": "A",
+      "methodId": "ui_computer_use",
+      "runId": "run-ms69-crlm-ct-1005-perturbed-a",
+      "outcomeStatus": "no_improvement",
+      "diceBaseline": 0.980185,
+      "diceCandidate": 0.980185,
+      "diceDelta": 0,
+      "hd95BaselineMm": 6.636918,
+      "hd95CandidateMm": 6.636918,
+      "localRepairRate": 0,
+      "outOfRoiModifiedVoxels": 0,
+      "stageTimingMs": {
+        "observeMs": 4464.16,
+        "computeMs": 30995.68,
+        "humanWaitMs": 12.55,
+        "totalMs": 35472.39,
+        "observePct": 12.6,
+        "computePct": 87.4,
+        "humanWaitPct": 0
+      },
+      "diagnosis": "Screen-space pointer brush lacked LPS calibration (letterbox/aspect drift), lacked raw HU, and could not observe or repair off-anchor slices."
+    }
+  },
+  "archivedVisualFiles": [
+    "ms69-benchmark-dashboard.html",
+    "ms69-benchmark-dashboard.png",
+    "methodA-crlm_ct_1005_perturbed-viewport.png",
+    "methodC-crlm_ct_1005_perturbed-uibridge.png",
+    "methodA-lung1_215_hard_offslice-viewport.png"
+  ]
+}
