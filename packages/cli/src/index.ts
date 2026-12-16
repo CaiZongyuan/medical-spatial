@@ -35,6 +35,8 @@ import {
   type PartitionPolicy,
   type PatchEncoding,
   PatchEncodingSchema,
+  type ReviewMode,
+  ReviewModeSchema,
   type ReviewStatus,
   ReviewStatusSchema,
   SCHEMA_VERSION,
@@ -88,6 +90,11 @@ Commands:
   review validate                       Run independent spatial/asset/mask/job validation on a pinned candidate revision
   review inspect                        Inspect an immutable ReviewRequest, its validation report, and per-object/per-slice diffs
   review list                           List review requests in a project (filterable by status, artifact, or draft)
+  review approve                        Atomically approve a pending ReviewRequest (human-only, CAS on approvedHead)
+  review reject                         Reject a pending ReviewRequest with mandatory reason (leaves approvedHead unchanged)
+  review adopt-to-draft                 Open a new draft from current approvedHead recording adoptedFromReviewId provenance
+  review approved-head                  Query live approvedHead, project review policy, and historical approval audit trail
+  review set-policy                     Configure project review policy ('multi-reviewer' or 'solo-research', human admin only)
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
   segmentation overlay                  Render headless volume + segmentation RGB PNG overlay with LPS mapping
@@ -97,6 +104,7 @@ Commands:
   spatial compare-grids                 Compare two pinned resources' spatial frames and regular grids with explainable diffs
   spatial transform-point               Explicitly transform 3D LPS mm points with declared direction, order, and inverse check
   spatial resample                      Resample a pinned volume or binary segmentation onto a target grid as a new revision
+  spatial split-by-plane                Split a pinned binary mask along an LPS plane into complementary halves and recompute volumes
   spatial distance                      Measure Euclidean point-to-point or continuous triangle-mesh minimum surface distance (mm)
   spatial inspect-distance              Inspect a pinned spatial.distance measurement artifact and live staleness diagnostics
   annotation create-point               Save a named patient-LPS 3D point landmark annotation for reproducible measurements
@@ -160,9 +168,14 @@ Project & Query Options:
   --candidate <segId>@<rev>             Pinned candidate segmentation ref (for 'review validate', 'draft submit-review')
   --validation <validationId>           Passed validationId from 'review validate' (for 'draft submit-review')
   --content-hash <sha256>               Optional expected collection contentHash (for 'draft submit-review')
-  --review <reviewId>                   Review request identifier (for 'review inspect')
+  --review <reviewId>                   Review request identifier (for 'review inspect/approve/reject/adopt-to-draft')
   --review-id <reviewId>                Optional explicit review request identifier (for 'draft submit-review')
-  --note <text>                         Optional submission note (for 'draft submit-review')
+  --base-approved <segId>@<rev>|null    Expected current approvedHead for CAS check (for 'review approve')
+  --explicit-self-review                Explicit self-review confirmation in solo-research mode (for 'review approve')
+  --reason <text>                       Approval note or mandatory rejection rationale (for 'review approve/reject')
+  --mode <multi-reviewer|solo-research> Project review policy mode (for 'review set-policy')
+  --adopted-from-review <reviewId>      Optional source reviewId provenance (for 'draft create')
+  --note <text>                         Optional submission or partial-adoption note
   --per-slice / --no-per-slice          Include or omit per-slice diff breakdown (for 'review inspect')
   --artifact <segId>                    Optional artifactId filter (for 'draft list')
   --status <open|submitted|closed>      Optional status filter (for 'draft list')
@@ -813,6 +826,7 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--point-lps",
   "--points",
   "--polygon",
+  "--origin",
   "--normal",
   "--voxel",
   "--scale",
@@ -959,6 +973,11 @@ export async function runMedicalCli(
         "content-hash": { type: "string" },
         review: { type: "string" },
         "review-id": { type: "string" },
+        "base-approved": { type: "string" },
+        "explicit-self-review": { type: "boolean" },
+        reason: { type: "string" },
+        mode: { type: "string" },
+        "adopted-from-review": { type: "string" },
         note: { type: "string" },
         "per-slice": { type: "boolean" },
         "no-per-slice": { type: "boolean" },
@@ -981,6 +1000,14 @@ export async function runMedicalCli(
         "outside-value": { type: "string" },
         "tolerance-mm": { type: "string" },
         "output-dtype": { type: "string" },
+        origin: { type: "string" },
+        "frame-id": { type: "string" },
+        "on-plane-side": { type: "string" },
+        "positive-label": { type: "string" },
+        "negative-label": { type: "string" },
+        "positive-segment-id": { type: "string" },
+        "negative-segment-id": { type: "string" },
+        "measurement-id": { type: "string" },
         definition: { type: "string" },
         "point-a": { type: "string" },
         "point-b": { type: "string" },
@@ -989,7 +1016,6 @@ export async function runMedicalCli(
         "approximation-mode": { type: "string" },
         "reject-stale": { type: "boolean" },
         measurement: { type: "string" },
-        "frame-id": { type: "string" },
         reference: { type: "string" },
         "local-point": { type: "string" },
         "local-cs": { type: "string" },
@@ -3436,6 +3462,226 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "split-by-plane") {
+        const segArg = values.segmentation?.trim() || positionals[2]?.trim()
+        if (!segArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--segmentation <artifactId>@<revision>" is required for "medical spatial split-by-plane".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segIds = (values.segment ?? []).map((s) => s.trim()).filter(Boolean)
+        if (segIds.length !== 1) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Exactly one "--segment <segmentId>" flag is required for "medical spatial split-by-plane".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const originRaw = values.origin?.trim()
+        const normalRaw = values.normal?.trim()
+        if (!originRaw || !normalRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--origin <x,y,z>" and "--normal <nx,ny,nz>" are required for "medical spatial split-by-plane".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const segRef = parsePinnedArtifactRef(segArg)
+        const planeOriginLPS = parseFloatTupleArg(originRaw, 3, "origin") as Vec3
+        const planeNormalLPS = parseFloatTupleArg(normalRaw, 3, "normal") as Vec3
+
+        const frameIdArg =
+          values["frame-id"]?.trim() ||
+          values["expected-frame-id"]?.trim() ||
+          undefined
+        const toleranceMm =
+          values["tolerance-mm"] !== undefined
+            ? parseFiniteNumArg(values["tolerance-mm"], "tolerance-mm")
+            : undefined
+        const onPlaneSide = values["on-plane-side"]?.trim() || undefined
+        if (
+          onPlaneSide !== undefined &&
+          onPlaneSide !== "positive" &&
+          onPlaneSide !== "negative"
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--on-plane-side" must be "positive" or "negative".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const outputMode = values["output-mode"]?.trim() || undefined
+        if (
+          outputMode !== undefined &&
+          outputMode !== "derived-segmentation" &&
+          outputMode !== "draft-segment"
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--output-mode" must be "derived-segmentation" or "draft-segment".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const draftId = values.draft?.trim() || undefined
+        const expectedHead = values["expected-head"]?.trim()
+          ? parsePinnedArtifactRef(values["expected-head"].trim())
+          : undefined
+        const positiveSegmentLabel = values["positive-label"]?.trim() || undefined
+        const negativeSegmentLabel = values["negative-label"]?.trim() || undefined
+        const positiveSegmentId =
+          values["positive-segment-id"]?.trim() || undefined
+        const negativeSegmentId =
+          values["negative-segment-id"]?.trim() || undefined
+        const name = values.name?.trim() || undefined
+        const segmentationArtifactId = values["artifact-id"]?.trim() || undefined
+        const measurementArtifactId =
+          values["measurement-id"]?.trim() || undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-spatial-split-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const expectedLatestRevision =
+          values["expected-latest-revision"] !== undefined
+            ? parseIntArg(
+                values["expected-latest-revision"],
+                "expected-latest-revision",
+              )
+            : undefined
+
+        const inputPayload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: segRef,
+          segmentId: segIds[0],
+          planeOriginLPS,
+          planeNormalLPS,
+          ...(frameIdArg ? { frameId: frameIdArg } : {}),
+          ...(toleranceMm !== undefined
+            ? { planeToleranceMm: toleranceMm }
+            : {}),
+          ...(onPlaneSide ? { onPlaneSide } : {}),
+          ...(outputMode ? { outputMode } : {}),
+          ...(positiveSegmentLabel ? { positiveSegmentLabel } : {}),
+          ...(negativeSegmentLabel ? { negativeSegmentLabel } : {}),
+          ...(positiveSegmentId ? { positiveSegmentId } : {}),
+          ...(negativeSegmentId ? { negativeSegmentId } : {}),
+          ...(name ? { name } : {}),
+          ...(segmentationArtifactId ? { segmentationArtifactId } : {}),
+          ...(measurementArtifactId ? { measurementArtifactId } : {}),
+          ...(draftId ? { draftId } : {}),
+          ...(expectedHead ? { expectedHead } : {}),
+        }
+
+        const submitRes = await client.executeOperation(
+          "spatial.splitByPlane",
+          inputPayload,
+          {
+            workspaceId: wsId,
+            projectId: projId,
+            idempotencyKey,
+            expectedLatestRevision,
+          },
+        )
+
+        const shouldWait = !values["no-wait"]
+        if (isAsyncOperationResponse(submitRes) && shouldWait) {
+          io.stderr(
+            `[medical] waiting for spatial.splitByPlane job ${submitRes.jobId}...\n`,
+          )
+          const finalJob = await client.waitForJob(submitRes.jobId, {
+            workspaceId: wsId,
+            timeoutMs: 180_000,
+            onProgress: (job) => {
+              if (job.progress) {
+                io.stderr(
+                  `[medical] job=${job.jobId} status=${job.status} progress=${job.progress.percent}% (${job.progress.phase})\n`,
+                )
+              }
+            },
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: finalJob.status === "succeeded",
+                  operationId: finalJob.operationId,
+                  jobId: finalJob.jobId,
+                  replayed: submitRes.replayed ?? false,
+                  data: finalJob,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(formatJobSummary(finalJob))
+            const resObj = finalJob.result as
+              | {
+                  segmentation?: { id: string; revision: number }
+                  measurement?: { id: string; revision: number }
+                  positive?: {
+                    segmentId: string
+                    voxelCount: number
+                    volumeMl: number
+                    geometricPercent: number | null
+                  }
+                  negative?: {
+                    segmentId: string
+                    voxelCount: number
+                    volumeMl: number
+                    geometricPercent: number | null
+                  }
+                }
+              | null
+            if (resObj?.segmentation && resObj.positive && resObj.negative) {
+              io.stdout(
+                `Split output: ${resObj.segmentation.id}@${resObj.segmentation.revision} (report ${resObj.measurement?.id}@${resObj.measurement?.revision})\n` +
+                  `  (+) ${resObj.positive.segmentId}: ${resObj.positive.voxelCount} voxels, ${resObj.positive.volumeMl.toFixed(6)} mL` +
+                  (resObj.positive.geometricPercent !== null
+                    ? ` (${resObj.positive.geometricPercent.toFixed(2)}% research-only geometric)`
+                    : "") +
+                  `\n` +
+                  `  (-) ${resObj.negative.segmentId}: ${resObj.negative.voxelCount} voxels, ${resObj.negative.volumeMl.toFixed(6)} mL` +
+                  (resObj.negative.geometricPercent !== null
+                    ? ` (${resObj.negative.geometricPercent.toFixed(2)}% research-only geometric)`
+                    : "") +
+                  `\n`,
+              )
+            }
+          }
+
+          if (finalJob.status === "succeeded") {
+            return 0
+          }
+          const errCode =
+            finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED")
+          return exitCodeForErrorCode(errCode)
+        }
+
+        if (jsonMode) {
+          io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+        } else if (isAsyncOperationResponse(submitRes)) {
+          io.stdout(
+            `Accepted spatial.splitByPlane job ${submitRes.jobId} status=${submitRes.status}${submitRes.replayed ? " [replayed]" : ""}\n`,
+          )
+        } else {
+          io.stdout(`Completed spatial.splitByPlane\n`)
+        }
+        return 0
+      }
+
       if (sub === "distance") {
         const defRaw = values.definition?.trim()
         const parsedDef = DistanceDefinitionSchema.safeParse(defRaw)
@@ -3664,7 +3910,7 @@ export async function runMedicalCli(
 
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "distance", or "inspect-distance".`,
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "split-by-plane", "distance", or "inspect-distance".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -4071,9 +4317,18 @@ export async function runMedicalCli(
         const idempotencyKey =
           values["idempotency-key"]?.trim() ||
           `cli-draft-create-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const adoptedSegmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0)
+          : undefined
         const created = await projectClient.drafts.create({
           base,
           draftId: values["draft-id"]?.trim() || undefined,
+          adoptedFromReviewId: values["adopted-from-review"]?.trim() || undefined,
+          adoptedSegmentIds,
+          adoptionNote: values.note?.trim() || undefined,
           idempotencyKey,
         })
         if (jsonMode) {
@@ -5115,9 +5370,247 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "approve") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        const candidateRaw = values.candidate?.trim()
+        const baseApprovedRaw = values["base-approved"]?.trim()
+        const contentHash = values["content-hash"]?.trim()
+        const validationId = values.validation?.trim()
+        if (
+          !reviewId ||
+          !candidateRaw ||
+          baseApprovedRaw === undefined ||
+          !contentHash ||
+          !validationId
+        ) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--review <reviewId>", "--candidate <segId>@<rev>", "--base-approved <segId>@<rev>|null", "--content-hash <sha256>", and "--validation <validationId>" are required for "medical review approve".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedCandidate = parsePinnedArtifactRef(candidateRaw)
+        const expectedBaseApproved =
+          baseApprovedRaw.toLowerCase() === "null"
+            ? null
+            : parsePinnedArtifactRef(baseApprovedRaw)
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-approve-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const approved = await projectClient.reviews.approve({
+          reviewId,
+          expectedCandidate,
+          expectedBaseApproved,
+          expectedContentHash: contentHash,
+          validationId,
+          explicitSelfReview: Boolean(values["explicit-self-review"]),
+          reason: values.reason?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = approved
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.approve",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Approved: ${data.reviewId} approvedHead=${data.approvedHead.id}@${data.approvedHead.revision} (prev=${data.previousApprovedHead ? `${data.previousApprovedHead.id}@${data.previousApprovedHead.revision}` : "null"}) decidedBy=${data.decidedBy} selfReviewed=${data.selfReviewed} mode=${data.reviewMode} policyV=${data.policyVersion}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "reject") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        const reason = values.reason?.trim()
+        if (!reviewId || !reason) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--review <reviewId>" and "--reason <text>" are required for "medical review reject".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const expectedCandidate = values.candidate?.trim()
+          ? parsePinnedArtifactRef(values.candidate.trim())
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-reject-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const rejected = await projectClient.reviews.reject({
+          reviewId,
+          reason,
+          expectedCandidate,
+          expectedContentHash: values["content-hash"]?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = rejected
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.reject",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Rejected: ${data.reviewId} decidedBy=${data.decidedBy} currentApprovedHead=${data.currentApprovedHead ? `${data.currentApprovedHead.id}@${data.currentApprovedHead.revision}` : "null"} reason=${data.reason}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "adopt-to-draft") {
+        const reviewId = values.review?.trim() || positionals[2]?.trim()
+        if (!reviewId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--review <reviewId>" is required for "medical review adopt-to-draft".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const base = values.from?.trim()
+          ? parsePinnedArtifactRef(values.from.trim())
+          : undefined
+        const adoptedSegmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0)
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-adopt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const adopted = await projectClient.reviews.adoptToDraft({
+          reviewId,
+          base,
+          draftId: values["draft-id"]?.trim() || undefined,
+          adoptedSegmentIds,
+          note: values.note?.trim() || undefined,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = adopted
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.adoptToDraft",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Adopted Draft: ${data.draft.draftId} fromReview=${data.sourceReviewId} base=${data.base.id}@${data.base.revision} baseApproved=${data.baseApproved ? `${data.baseApproved.id}@${data.baseApproved.revision}` : "null"} author=${data.authorId}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "approved-head") {
+        const artifactId = values.artifact?.trim() || positionals[2]?.trim()
+        if (!artifactId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--artifact <segId>" is required for "medical review approved-head".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const headInfo = await projectClient.reviews.getApprovedHead(artifactId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.getApprovedHead",
+                data: headInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Artifact: ${headInfo.artifactId} status=${headInfo.status} approvedHead=${headInfo.approvedHead ? `${headInfo.approvedHead.id}@${headInfo.approvedHead.revision}` : "null"} latestRevision=${headInfo.latestRevision} mode=${headInfo.policy.mode} (v${headInfo.policy.policyVersion}) historyCount=${headInfo.approvalHistory.length}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "set-policy") {
+        const modeRaw = values.mode?.trim() || positionals[2]?.trim()
+        const parsedMode = ReviewModeSchema.safeParse(modeRaw)
+        if (!parsedMode.success) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--mode <multi-reviewer|solo-research>" is required for "medical review set-policy".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-review-set-policy-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const updated = await projectClient.reviews.setPolicy({
+          mode: parsedMode.data as ReviewMode,
+          idempotencyKey,
+        })
+        const { receipt, replayed, ...data } = updated
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "review.setPolicy",
+                replayed,
+                data,
+                receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Policy: project=${data.projectId} mode=${data.policy.mode} version=${data.policy.policyVersion} allowSelfReview=${data.policy.allowSelfReviewWithExplicitFlag}${replayed ? " [replayed]" : ""}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown review subcommand "${sub ?? ""}". Expected "validate", "inspect", or "list".`,
+        message: `Unknown review subcommand "${sub ?? ""}". Expected "validate", "inspect", "list", "approve", "reject", "adopt-to-draft", "approved-head", or "set-policy".`,
         httpStatus: 400,
         retryable: false,
       })

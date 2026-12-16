@@ -269,16 +269,30 @@ import {
   WorkerThreadBudgetSchema,
 } from "./scheduler.js"
 import {
+  ApprovedHeadRecordSchema,
   DraftSubmitReviewInputSchema,
   DraftSubmitReviewOutputSchema,
+  ReviewAdoptToDraftInputSchema,
+  ReviewAdoptToDraftOutputSchema,
+  ReviewApprovalHistoryEntrySchema,
+  ReviewApproveInputSchema,
+  ReviewApproveOutputSchema,
   ReviewDiffSummarySchema,
   ReviewEventRecordSchema,
+  ReviewGetApprovedHeadInputSchema,
+  ReviewGetApprovedHeadOutputSchema,
   ReviewInspectInputSchema,
   ReviewInspectOutputSchema,
   ReviewListInputSchema,
   ReviewListOutputSchema,
+  ReviewModeSchema,
+  ReviewPolicySchema,
+  ReviewRejectInputSchema,
+  ReviewRejectOutputSchema,
   ReviewRequestRecordSchema,
   ReviewSegmentDiffEntrySchema,
+  ReviewSetPolicyInputSchema,
+  ReviewSetPolicyOutputSchema,
   ReviewSliceDiffEntrySchema,
   ReviewStatusSchema,
   ReviewValidateCandidateInputSchema,
@@ -329,6 +343,22 @@ import {
   WorkerSpatialTransformPointRequestSchema,
   WorkerSpatialTransformPointResponseSchema,
 } from "./spatial-transform.js"
+import {
+  PlaneOnPlaneSideSchema,
+  PlaneSplitSemanticsSchema,
+  SpatialSplitByPlaneInputSchema,
+  SpatialSplitByPlaneOutputSchema,
+  SplitByPlaneMeasurementPayloadSchema,
+  SplitByPlaneOutputModeSchema,
+  SplitConservationReportSchema,
+  SplitHalfOutputRefSchema,
+  SplitHalfSummarySchema,
+  SplitPlaneDefinitionSchema,
+  WorkerSpatialSplitByPlaneDataSchema,
+  WorkerSpatialSplitByPlanePayloadSchema,
+  WorkerSpatialSplitByPlaneRequestSchema,
+  WorkerSpatialSplitByPlaneResponseSchema,
+} from "./spatial-split.js"
 import {
   AnnotationCreatePointInputSchema,
   AnnotationCreatePointOutputSchema,
@@ -406,6 +436,7 @@ export * from "./service.js"
 export * from "./spatial-boolean.js"
 export * from "./spatial-compute.js"
 export * from "./spatial-distance.js"
+export * from "./spatial-split.js"
 export * from "./spatial-transform.js"
 export * from "./spatial.js"
 export * from "./store.js"
@@ -806,6 +837,10 @@ export interface ContractJsonSchemas {
     ValidationCheckItem: Record<string, unknown>
     ValidationReport: Record<string, unknown>
     ReviewStatus: Record<string, unknown>
+    ReviewMode: Record<string, unknown>
+    ReviewPolicy: Record<string, unknown>
+    ApprovedHeadRecord: Record<string, unknown>
+    ReviewApprovalHistoryEntry: Record<string, unknown>
     ReviewEventRecord: Record<string, unknown>
     ReviewSliceDiffEntry: Record<string, unknown>
     ReviewSegmentDiffEntry: Record<string, unknown>
@@ -819,6 +854,16 @@ export interface ContractJsonSchemas {
     ReviewInspectOutput: Record<string, unknown>
     ReviewListInput: Record<string, unknown>
     ReviewListOutput: Record<string, unknown>
+    ReviewApproveInput: Record<string, unknown>
+    ReviewApproveOutput: Record<string, unknown>
+    ReviewRejectInput: Record<string, unknown>
+    ReviewRejectOutput: Record<string, unknown>
+    ReviewAdoptToDraftInput: Record<string, unknown>
+    ReviewAdoptToDraftOutput: Record<string, unknown>
+    ReviewGetApprovedHeadInput: Record<string, unknown>
+    ReviewGetApprovedHeadOutput: Record<string, unknown>
+    ReviewSetPolicyInput: Record<string, unknown>
+    ReviewSetPolicyOutput: Record<string, unknown>
     BooleanOperationKind: Record<string, unknown>
     BooleanOutputMode: Record<string, unknown>
     ConnectivityRule: Record<string, unknown>
@@ -857,6 +902,20 @@ export interface ContractJsonSchemas {
     WorkerSpatialResampleData: Record<string, unknown>
     WorkerSpatialResampleRequest: Record<string, unknown>
     WorkerSpatialResampleResponse: Record<string, unknown>
+    PlaneOnPlaneSide: Record<string, unknown>
+    SplitByPlaneOutputMode: Record<string, unknown>
+    PlaneSplitSemantics: Record<string, unknown>
+    SplitPlaneDefinition: Record<string, unknown>
+    SplitHalfOutputRef: Record<string, unknown>
+    SplitHalfSummary: Record<string, unknown>
+    SplitConservationReport: Record<string, unknown>
+    SplitByPlaneMeasurementPayload: Record<string, unknown>
+    SpatialSplitByPlaneInput: Record<string, unknown>
+    SpatialSplitByPlaneOutput: Record<string, unknown>
+    WorkerSpatialSplitByPlanePayload: Record<string, unknown>
+    WorkerSpatialSplitByPlaneData: Record<string, unknown>
+    WorkerSpatialSplitByPlaneRequest: Record<string, unknown>
+    WorkerSpatialSplitByPlaneResponse: Record<string, unknown>
     DistanceDefinition: Record<string, unknown>
     SurfaceDistanceApproximationMode: Record<string, unknown>
     AnnotationCreatePointInput: Record<string, unknown>
@@ -1681,6 +1740,18 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ReviewMode: z.toJSONSchema(ReviewModeSchema) as Record<string, unknown>,
+      ReviewPolicy: z.toJSONSchema(ReviewPolicySchema) as Record<
+        string,
+        unknown
+      >,
+      ApprovedHeadRecord: z.toJSONSchema(ApprovedHeadRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewApprovalHistoryEntry: z.toJSONSchema(
+        ReviewApprovalHistoryEntrySchema,
+      ) as Record<string, unknown>,
       ReviewEventRecord: z.toJSONSchema(ReviewEventRecordSchema) as Record<
         string,
         unknown
@@ -1726,6 +1797,40 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ReviewApproveInput: z.toJSONSchema(ReviewApproveInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewApproveOutput: z.toJSONSchema(ReviewApproveOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewRejectInput: z.toJSONSchema(ReviewRejectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewRejectOutput: z.toJSONSchema(ReviewRejectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewAdoptToDraftInput: z.toJSONSchema(
+        ReviewAdoptToDraftInputSchema,
+      ) as Record<string, unknown>,
+      ReviewAdoptToDraftOutput: z.toJSONSchema(
+        ReviewAdoptToDraftOutputSchema,
+      ) as Record<string, unknown>,
+      ReviewGetApprovedHeadInput: z.toJSONSchema(
+        ReviewGetApprovedHeadInputSchema,
+      ) as Record<string, unknown>,
+      ReviewGetApprovedHeadOutput: z.toJSONSchema(
+        ReviewGetApprovedHeadOutputSchema,
+      ) as Record<string, unknown>,
+      ReviewSetPolicyInput: z.toJSONSchema(
+        ReviewSetPolicyInputSchema,
+      ) as Record<string, unknown>,
+      ReviewSetPolicyOutput: z.toJSONSchema(
+        ReviewSetPolicyOutputSchema,
+      ) as Record<string, unknown>,
       BooleanOperationKind: z.toJSONSchema(
         BooleanOperationKindSchema,
       ) as Record<string, unknown>,
@@ -1844,6 +1949,52 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSpatialResampleResponse: z.toJSONSchema(
         WorkerSpatialResampleResponseSchema,
+      ) as Record<string, unknown>,
+      PlaneOnPlaneSide: z.toJSONSchema(PlaneOnPlaneSideSchema) as Record<
+        string,
+        unknown
+      >,
+      SplitByPlaneOutputMode: z.toJSONSchema(
+        SplitByPlaneOutputModeSchema,
+      ) as Record<string, unknown>,
+      PlaneSplitSemantics: z.toJSONSchema(PlaneSplitSemanticsSchema) as Record<
+        string,
+        unknown
+      >,
+      SplitPlaneDefinition: z.toJSONSchema(
+        SplitPlaneDefinitionSchema,
+      ) as Record<string, unknown>,
+      SplitHalfOutputRef: z.toJSONSchema(SplitHalfOutputRefSchema) as Record<
+        string,
+        unknown
+      >,
+      SplitHalfSummary: z.toJSONSchema(SplitHalfSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      SplitConservationReport: z.toJSONSchema(
+        SplitConservationReportSchema,
+      ) as Record<string, unknown>,
+      SplitByPlaneMeasurementPayload: z.toJSONSchema(
+        SplitByPlaneMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      SpatialSplitByPlaneInput: z.toJSONSchema(
+        SpatialSplitByPlaneInputSchema,
+      ) as Record<string, unknown>,
+      SpatialSplitByPlaneOutput: z.toJSONSchema(
+        SpatialSplitByPlaneOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlanePayload: z.toJSONSchema(
+        WorkerSpatialSplitByPlanePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlaneData: z.toJSONSchema(
+        WorkerSpatialSplitByPlaneDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlaneRequest: z.toJSONSchema(
+        WorkerSpatialSplitByPlaneRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlaneResponse: z.toJSONSchema(
+        WorkerSpatialSplitByPlaneResponseSchema,
       ) as Record<string, unknown>,
       DistanceDefinition: z.toJSONSchema(DistanceDefinitionSchema) as Record<
         string,

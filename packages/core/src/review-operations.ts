@@ -9,8 +9,20 @@ import {
   type DraftSubmitReviewOutput,
   DraftSubmitReviewOutputSchema,
   type RegularGrid,
+  type ReviewAdoptToDraftInput,
+  ReviewAdoptToDraftInputSchema,
+  type ReviewAdoptToDraftOutput,
+  ReviewAdoptToDraftOutputSchema,
+  type ReviewApproveInput,
+  ReviewApproveInputSchema,
+  type ReviewApproveOutput,
+  ReviewApproveOutputSchema,
   type ReviewDiffSummary,
   ReviewDiffSummarySchema,
+  type ReviewGetApprovedHeadInput,
+  ReviewGetApprovedHeadInputSchema,
+  type ReviewGetApprovedHeadOutput,
+  ReviewGetApprovedHeadOutputSchema,
   type ReviewInspectInput,
   ReviewInspectInputSchema,
   type ReviewInspectOutput,
@@ -19,9 +31,17 @@ import {
   ReviewListInputSchema,
   type ReviewListOutput,
   ReviewListOutputSchema,
+  type ReviewRejectInput,
+  ReviewRejectInputSchema,
+  type ReviewRejectOutput,
+  ReviewRejectOutputSchema,
   type ReviewRequestRecord,
   type ReviewSegmentDiffEntry,
   ReviewSegmentDiffEntrySchema,
+  type ReviewSetPolicyInput,
+  ReviewSetPolicyInputSchema,
+  type ReviewSetPolicyOutput,
+  ReviewSetPolicyOutputSchema,
   type ReviewValidateCandidateInput,
   ReviewValidateCandidateInputSchema,
   type ReviewValidateCandidateOutput,
@@ -33,6 +53,7 @@ import {
   type ValidationCheckItem,
   ValidationReportSchema,
   type WorkerHistorySegmentInput,
+  isHumanPrincipal,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { validateRegularGrid } from "@medical-spatial/spatial"
@@ -136,6 +157,29 @@ function computeAffineDeterminant(voxelToWorld: readonly number[]): number {
     a01 * (a10 * a22 - a12 * a20) +
     a02 * (a10 * a21 - a11 * a20)
   )
+}
+
+function assertHumanReviewerPrincipal(
+  principal: AuthPrincipal,
+  operationId: string,
+): void {
+  if (!isHumanPrincipal(principal)) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Operation "${operationId}" requires an authenticated human principal (actorType="${principal.actorType ?? "unspecified"}"). Agents and service principals are never permitted to adjudicate reviews or weaken review policy.`,
+      {
+        details: {
+          reason: "HUMAN_REVIEWER_REQUIRED",
+          actorId: principal.actorId,
+          actorType: principal.actorType ?? "unspecified",
+          operationId,
+        },
+        suggestions: [
+          "Authenticate as an authorized human reviewer (actorType='human') with the required review permission.",
+        ],
+      },
+    )
+  }
 }
 
 function getPrincipalAllowedSegments(
@@ -1538,6 +1582,11 @@ export function registerBuiltinReviewOperations(
         review.baseApproved,
         currentApprovedHead,
       )
+      const isCurrentApprovedHead =
+        review.status === "approved" &&
+        currentApprovedHead !== null &&
+        currentApprovedHead.id === review.candidate.id &&
+        currentApprovedHead.revision === review.candidate.revision
       const events = ctx.store.listReviewEvents(review.reviewId)
       const projectedReview = projectReviewSliceBreakdown(
         review,
@@ -1551,6 +1600,7 @@ export function registerBuiltinReviewOperations(
         review: projectedReview,
         currentApprovedHead,
         isBaselineStale,
+        isCurrentApprovedHead,
         events,
       })
     },
@@ -1600,8 +1650,8 @@ export function registerBuiltinReviewOperations(
           if (artifact && artifact.projectId !== projectId) {
             throw new CoreStoreError(
               "PERMISSION_DENIED",
-              `Artifact "${artifact.artifactId}" does not belong to project "${projectId}".`,
-              { details: { artifactId: artifact.artifactId, projectId } },
+              `Artifact "${artifact.id}" does not belong to project "${projectId}".`,
+              { details: { artifactId: artifact.id, projectId } },
             )
           }
         }
@@ -1653,6 +1703,554 @@ export function registerBuiltinReviewOperations(
         totalCount: items.length,
         items,
       })
+    },
+  })
+
+  // --- 5. review.approve (MS-35 / REV-01.b) ---
+  registry.register<ReviewApproveInput, ReviewApproveOutput>({
+    id: "review.approve",
+    version: "1.0.0",
+    description:
+      "Atomically validates human reviewer identity, self-review policy, pending status, candidate revision, canonical contentHash, passed validation report, and expectedBaseApproved CAS against approved_heads (including null for first approval), advancing approvedHead and recording an immutable verdict.",
+    inputSchema: ReviewApproveInputSchema,
+    outputSchema: ReviewApproveOutputSchema,
+    mode: "sync",
+    effect: "review",
+    permissions: [SERVICE_PERMISSIONS.REVIEW_APPROVE],
+    idempotencyRequired: true,
+    projectScoped: true,
+    isAdvertisedForPrincipal: (principal) => isHumanPrincipal(principal),
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      // D06 & D03 Step 1: Strictly block non-human principals BEFORE idempotency replay!
+      assertHumanReviewerPrincipal(principal, "review.approve")
+
+      if (rawInput === null || typeof rawInput !== "object") return
+      const rawObj = rawInput as {
+        reviewId?: unknown
+        expectedCandidate?: unknown
+        expectedBaseApproved?: unknown
+        validationId?: unknown
+        explicitSelfReview?: unknown
+      }
+      const store = resolveStore(workspaceId)
+
+      assertRevisionOwnedByProject(
+        resolveStore,
+        workspaceId,
+        projectId,
+        rawObj.expectedCandidate,
+        "Expected candidate segmentation",
+      )
+      if (
+        rawObj.expectedBaseApproved !== null &&
+        rawObj.expectedBaseApproved !== undefined
+      ) {
+        assertRevisionOwnedByProject(
+          resolveStore,
+          workspaceId,
+          projectId,
+          rawObj.expectedBaseApproved,
+          "Expected baseApproved segmentation",
+        )
+      }
+      if (typeof rawObj.validationId === "string" && projectId !== undefined) {
+        const parsedVal = SafeIdSchema.safeParse(rawObj.validationId)
+        if (parsedVal.success) {
+          const report = store.getValidationReport(parsedVal.data)
+          if (report && report.projectId !== projectId) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Validation report "${report.validationId}" does not belong to project "${projectId}".`,
+              { details: { validationId: report.validationId, projectId } },
+            )
+          }
+        }
+      }
+
+      if (typeof rawObj.reviewId === "string" && projectId !== undefined) {
+        const parsedId = SafeIdSchema.safeParse(rawObj.reviewId)
+        if (parsedId.success) {
+          const review = store.getReviewRequest(parsedId.data)
+          if (review) {
+            if (review.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
+                { details: { reviewId: review.reviewId, projectId } },
+              )
+            }
+            assertPrincipalSegmentsAuthorized(
+              principal,
+              review.perSegmentDiffs.map((s) => s.segmentId),
+            )
+            assertCandidateSegmentsAuthorized(
+              principal,
+              store,
+              projectId,
+              review.candidate,
+            )
+
+            // D03/D06: Enforce self-review authorization BEFORE idempotency replay
+            const draft = store.getDraft(review.draftId)
+            const isSelfReview =
+              principal.actorId === review.submittedBy ||
+              (draft !== null && principal.actorId === draft.authorId)
+            if (isSelfReview) {
+              const policy = store.getReviewPolicy(projectId)
+              if (
+                policy.mode !== "solo-research" ||
+                !policy.allowSelfReviewWithExplicitFlag
+              ) {
+                throw new CoreStoreError(
+                  "PERMISSION_DENIED",
+                  `Author "${principal.actorId}" cannot self-approve review "${review.reviewId}" while project "${projectId}" is in "${policy.mode}" mode.`,
+                  {
+                    details: {
+                      reason: "SELF_REVIEW_FORBIDDEN",
+                      reviewId: review.reviewId,
+                      actorId: principal.actorId,
+                      submittedBy: review.submittedBy,
+                      draftAuthorId: draft?.authorId ?? null,
+                      reviewMode: policy.mode,
+                      policyVersion: policy.policyVersion,
+                    },
+                  },
+                )
+              }
+              if (rawObj.explicitSelfReview !== true) {
+                throw new CoreStoreError(
+                  "PERMISSION_DENIED",
+                  `Self-approval of review "${review.reviewId}" in solo-research mode requires explicitSelfReview=true.`,
+                  {
+                    details: {
+                      reason: "EXPLICIT_SELF_REVIEW_REQUIRED",
+                      reviewId: review.reviewId,
+                      actorId: principal.actorId,
+                      reviewMode: policy.mode,
+                      policyVersion: policy.policyVersion,
+                    },
+                  },
+                )
+              }
+            }
+          }
+        }
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.approve" requires a projectId.',
+        )
+      }
+      if (!ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.approve" requires an idempotencyKey.',
+        )
+      }
+      assertHumanReviewerPrincipal(ctx.principal, "review.approve")
+
+      const review = ctx.store.getReviewRequest(input.reviewId)
+      if (!review) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Review request "${input.reviewId}" does not exist.`,
+          { details: { reason: "REVIEW_NOT_FOUND", reviewId: input.reviewId } },
+        )
+      }
+      if (review.projectId !== ctx.projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Review request "${input.reviewId}" does not belong to project "${ctx.projectId}".`,
+          { details: { reviewId: input.reviewId, projectId: ctx.projectId } },
+        )
+      }
+
+      // Independently recompute canonical contentHash of the frozen candidate revision
+      const candidateLoaded = loadPinnedSegmentationForProject(
+        ctx.store,
+        ctx.projectId,
+        review.candidate,
+      )
+      const { contentHash: liveContentHash } = computeSegmentationContentHash(
+        candidateLoaded.segPayload,
+      )
+
+      // decidedBy / actorId ALWAYS derived from authenticated ctx.principal.actorId
+      const approved = ctx.store.approveReviewRequest({
+        projectId: ctx.projectId,
+        reviewId: input.reviewId,
+        expectedCandidate: input.expectedCandidate,
+        expectedBaseApproved: input.expectedBaseApproved,
+        expectedContentHash: input.expectedContentHash,
+        liveContentHash,
+        validationId: input.validationId,
+        explicitSelfReview: input.explicitSelfReview ?? false,
+        reason: input.reason,
+        actorId: ctx.principal.actorId,
+        actorType: ctx.principal.actorType,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+      })
+
+      const parsedOutput = ReviewApproveOutputSchema.parse(approved.output)
+      return {
+        kind: "sync-with-receipt",
+        output: parsedOutput,
+        receipt: approved.receipt,
+        replayed: approved.replayed,
+      }
+    },
+  })
+
+  // --- 6. review.reject (MS-35 / REV-01.b) ---
+  registry.register<ReviewRejectInput, ReviewRejectOutput>({
+    id: "review.reject",
+    version: "1.0.0",
+    description:
+      "Atomically rejects a pending ReviewRequest with a mandatory human-readable rationale, appending an immutable review_event while leaving approved_heads completely unchanged.",
+    inputSchema: ReviewRejectInputSchema,
+    outputSchema: ReviewRejectOutputSchema,
+    mode: "sync",
+    effect: "review",
+    permissions: [SERVICE_PERMISSIONS.REVIEW_REJECT],
+    idempotencyRequired: true,
+    projectScoped: true,
+    isAdvertisedForPrincipal: (principal) => isHumanPrincipal(principal),
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      assertHumanReviewerPrincipal(principal, "review.reject")
+
+      if (rawInput === null || typeof rawInput !== "object") return
+      const rawObj = rawInput as {
+        reviewId?: unknown
+        expectedCandidate?: unknown
+      }
+      const store = resolveStore(workspaceId)
+      assertRevisionOwnedByProject(
+        resolveStore,
+        workspaceId,
+        projectId,
+        rawObj.expectedCandidate,
+        "Expected candidate segmentation",
+      )
+      if (typeof rawObj.reviewId === "string" && projectId !== undefined) {
+        const parsedId = SafeIdSchema.safeParse(rawObj.reviewId)
+        if (parsedId.success) {
+          const review = store.getReviewRequest(parsedId.data)
+          if (review) {
+            if (review.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
+                { details: { reviewId: review.reviewId, projectId } },
+              )
+            }
+            assertPrincipalSegmentsAuthorized(
+              principal,
+              review.perSegmentDiffs.map((s) => s.segmentId),
+            )
+            assertCandidateSegmentsAuthorized(
+              principal,
+              store,
+              projectId,
+              review.candidate,
+            )
+          }
+        }
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.reject" requires a projectId.',
+        )
+      }
+      if (!ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.reject" requires an idempotencyKey.',
+        )
+      }
+      assertHumanReviewerPrincipal(ctx.principal, "review.reject")
+
+      const rejected = ctx.store.rejectReviewRequest({
+        projectId: ctx.projectId,
+        reviewId: input.reviewId,
+        reason: input.reason,
+        expectedCandidate: input.expectedCandidate,
+        expectedContentHash: input.expectedContentHash,
+        actorId: ctx.principal.actorId,
+        actorType: ctx.principal.actorType,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+      })
+
+      const parsedOutput = ReviewRejectOutputSchema.parse(rejected.output)
+      return {
+        kind: "sync-with-receipt",
+        output: parsedOutput,
+        receipt: rejected.receipt,
+        replayed: rejected.replayed,
+      }
+    },
+  })
+
+  // --- 7. review.adoptToDraft (MS-35 / REV-01.b) ---
+  registry.register<ReviewAdoptToDraftInput, ReviewAdoptToDraftOutput>({
+    id: "review.adoptToDraft",
+    version: "1.0.0",
+    description:
+      "Opens a new open draft from the live approvedHead (or specified base) recording adoptedFromReviewId provenance so a researcher can selectively adopt edits and submit a brand-new complete candidate for review without mutating approved_heads.",
+    inputSchema: ReviewAdoptToDraftInputSchema,
+    outputSchema: ReviewAdoptToDraftOutputSchema,
+    mode: "sync",
+    effect: "draft-write",
+    permissions: [
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+    ],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (rawInput === null || typeof rawInput !== "object") return
+      const rawObj = rawInput as {
+        reviewId?: unknown
+        base?: unknown
+        adoptedSegmentIds?: unknown
+      }
+      const store = resolveStore(workspaceId)
+      assertRevisionOwnedByProject(
+        resolveStore,
+        workspaceId,
+        projectId,
+        rawObj.base,
+        "Base segmentation",
+      )
+      if (typeof rawObj.reviewId === "string" && projectId !== undefined) {
+        const parsedId = SafeIdSchema.safeParse(rawObj.reviewId)
+        if (parsedId.success) {
+          const review = store.getReviewRequest(parsedId.data)
+          if (review) {
+            if (review.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Review request "${review.reviewId}" does not belong to project "${projectId}".`,
+                { details: { reviewId: review.reviewId, projectId } },
+              )
+            }
+            const segsToCheck = Array.isArray(rawObj.adoptedSegmentIds)
+              ? rawObj.adoptedSegmentIds.filter(
+                  (v): v is string => typeof v === "string",
+                )
+              : review.perSegmentDiffs.map((s) => s.segmentId)
+            assertPrincipalSegmentsAuthorized(principal, segsToCheck)
+          }
+        }
+      }
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.adoptToDraft" requires a projectId.',
+        )
+      }
+      if (!ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.adoptToDraft" requires an idempotencyKey.',
+        )
+      }
+
+      const adopted = ctx.store.adoptReviewToDraft({
+        projectId: ctx.projectId,
+        reviewId: input.reviewId,
+        base: input.base,
+        draftId: input.draftId,
+        adoptedSegmentIds: input.adoptedSegmentIds,
+        note: input.note,
+        actorId: ctx.principal.actorId,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+      })
+
+      const parsedOutput = ReviewAdoptToDraftOutputSchema.parse(adopted.output)
+      return {
+        kind: "sync-with-receipt",
+        output: parsedOutput,
+        receipt: adopted.receipt,
+        replayed: adopted.replayed,
+      }
+    },
+  })
+
+  // --- 8. review.getApprovedHead (MS-35 / REV-01.b) ---
+  registry.register<ReviewGetApprovedHeadInput, ReviewGetApprovedHeadOutput>({
+    id: "review.getApprovedHead",
+    version: "1.0.0",
+    description:
+      "Queries the live approvedHead pointer (null when unapproved reference), project review policy, and full chronological approval history distinguishing past verdicts from the current approved revision.",
+    inputSchema: ReviewGetApprovedHeadInputSchema,
+    outputSchema: ReviewGetApprovedHeadOutputSchema,
+    mode: "sync",
+    effect: "read",
+    permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
+    idempotencyRequired: false,
+    projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      if (rawInput === null || typeof rawInput !== "object") return
+      const rawObj = rawInput as { artifactId?: unknown }
+      if (typeof rawObj.artifactId !== "string" || projectId === undefined) {
+        return
+      }
+      const parsedId = SafeIdSchema.safeParse(rawObj.artifactId)
+      if (!parsedId.success) return
+      const store = resolveStore(workspaceId)
+      const artifact = store.getArtifact(parsedId.data)
+      if (!artifact) return
+      if (artifact.projectId !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Artifact "${artifact.id}" does not belong to project "${projectId}".`,
+          { details: { artifactId: artifact.id, projectId } },
+        )
+      }
+      const approvedHead = store.getApprovedHead(artifact.id)
+      const refToCheck: ArtifactRef = approvedHead ?? {
+        id: artifact.id,
+        revision: artifact.latestRevision,
+      }
+      assertCandidateSegmentsAuthorized(
+        principal,
+        store,
+        projectId,
+        refToCheck,
+      )
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.getApprovedHead" requires a projectId.',
+        )
+      }
+      const artifact = ctx.store.getArtifact(input.artifactId)
+      if (!artifact) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Artifact "${input.artifactId}" does not exist.`,
+          { details: { artifactId: input.artifactId } },
+        )
+      }
+      if (artifact.projectId !== ctx.projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Artifact "${artifact.id}" does not belong to project "${ctx.projectId}".`,
+          { details: { artifactId: artifact.id, projectId: ctx.projectId } },
+        )
+      }
+      const approvedRecord = ctx.store.getApprovedHeadRecord(artifact.id)
+      const approvedHead = approvedRecord?.artifactRef ?? null
+      const policy = ctx.store.getReviewPolicy(ctx.projectId)
+      const approvalHistory = ctx.store.listApprovalHistory(
+        ctx.projectId,
+        artifact.id,
+      )
+
+      return ReviewGetApprovedHeadOutputSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: ctx.workspaceId,
+        projectId: ctx.projectId,
+        artifactId: artifact.id,
+        status: approvedHead !== null ? "approved" : "unapproved-reference",
+        approvedHead,
+        approvedRecord,
+        latestRevision: artifact.latestRevision,
+        policy,
+        approvalHistory,
+      })
+    },
+  })
+
+  // --- 9. review.setPolicy (MS-35 / REV-01.b) ---
+  registry.register<ReviewSetPolicyInput, ReviewSetPolicyOutput>({
+    id: "review.setPolicy",
+    version: "1.0.0",
+    description:
+      "Configures the project's review policy ('multi-reviewer' default vs 'solo-research' explicit self-review mode), bumping policyVersion monotonically and recording an audit event. Strictly restricted to human workspace administrators.",
+    inputSchema: ReviewSetPolicyInputSchema,
+    outputSchema: ReviewSetPolicyOutputSchema,
+    mode: "sync",
+    effect: "workspace-admin",
+    permissions: [SERVICE_PERMISSIONS.WORKSPACE_ADMIN],
+    idempotencyRequired: true,
+    projectScoped: true,
+    isAdvertisedForPrincipal: (principal) => isHumanPrincipal(principal),
+    assertAuthorized: ({ principal }) => {
+      assertHumanReviewerPrincipal(principal, "review.setPolicy")
+    },
+    async execute(input, ctx) {
+      if (!ctx.projectId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.setPolicy" requires a projectId.',
+        )
+      }
+      if (!ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          'Operation "review.setPolicy" requires an idempotencyKey.',
+        )
+      }
+      assertHumanReviewerPrincipal(ctx.principal, "review.setPolicy")
+
+      const updated = ctx.store.setReviewPolicy({
+        projectId: ctx.projectId,
+        mode: input.mode,
+        actorId: ctx.principal.actorId,
+        actorType: ctx.principal.actorType,
+        idempotencyKey: ctx.idempotencyKey,
+        inputHash: ctx.inputHash,
+        operationVersion: "1.0.0",
+      })
+
+      const parsedOutput = ReviewSetPolicyOutputSchema.parse(updated.output)
+      return {
+        kind: "sync-with-receipt",
+        output: parsedOutput,
+        receipt: updated.receipt,
+        replayed: updated.replayed,
+      }
     },
   })
 

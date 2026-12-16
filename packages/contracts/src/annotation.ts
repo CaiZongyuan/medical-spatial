@@ -58,6 +58,10 @@ export const DraftRecordSchema = z.looseObject({
   status: DraftStatusSchema,
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
+  adoptedFromReviewId: SafeIdSchema.optional(),
+  adoptedFromCandidate: ArtifactRefSchema.optional(),
+  adoptedSegmentIds: z.array(SafeIdSchema).optional(),
+  adoptionNote: SafePublicStringSchema.optional(),
 })
 
 export type DraftRecord = z.infer<typeof DraftRecordSchema>
@@ -149,6 +153,19 @@ export const DraftCreateInputSchema = z.looseObject({
   ),
   draftId: SafeIdSchema.optional().describe(
     "Optional explicit draft identifier.",
+  ),
+  adoptedFromReviewId: SafeIdSchema.optional().describe(
+    "Optional reviewId provenance when opening a new draft to partially adopt changes from a prior review.",
+  ),
+  adoptedSegmentIds: z
+    .array(SafeIdSchema)
+    .min(1)
+    .optional()
+    .describe(
+      "Optional segment identifiers intended for selective adoption from adoptedFromReviewId.",
+    ),
+  adoptionNote: SafePublicStringSchema.optional().describe(
+    "Optional human-readable note explaining partial adoption provenance.",
   ),
 })
 

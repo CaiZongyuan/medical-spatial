@@ -1,157 +1,2217 @@
-import { useCallback, useState } from "react"
-import { RefreshCwIcon } from "lucide-react"
+import * as React from "react"
 import {
-  HealthResponseSchema,
-  type HealthResponse,
-} from "@medical-spatial/contracts"
+  AlertTriangleIcon,
+  ArrowRightIcon,
+  ChevronRightIcon,
+  ClockIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  FolderPlusIcon,
+  HomeIcon,
+  LayersIcon,
+  MoonIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  ScanIcon,
+  SearchIcon,
+  ServerIcon,
+  SunIcon,
+  UploadIcon,
+} from "lucide-react"
+import type { ArtifactRef, DraftRecord, ProjectSummary } from "@medical-spatial/contracts"
+import { ConnectionDialog } from "@/components/ConnectionDialog"
+import { CreateProjectDialog } from "@/components/CreateProjectDialog"
+import { GlobalSearchDialog } from "@/components/GlobalSearchDialog"
+import { ImportDialog } from "@/components/ImportDialog"
+import { StudyWorkspaceView } from "@/components/StudyWorkspaceView"
+import {
+  ThemeProvider,
+  useOptionalTheme,
+  useTheme,
+} from "@/components/theme-provider"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Separator } from "@/components/ui/separator"
+import { Skeleton } from "@/components/ui/skeleton"
+import {
+  createStudioClient,
+  formatArtifactRef,
+  formatSpacingMm,
+  isAbortError,
+  loadAuthorizedWorkspaceSnapshot,
+  loadProjectDetail,
+  studyStatusLabel,
+  toStudioDiagnosticError,
+  type StreamingImportOutcome,
+} from "@/lib/studio-core"
+import {
+  createEmptyWorkspaceState,
+  loadPersistedWorkspaceState,
+  pruneRecentPositionsByAuthorization,
+  resolveAndScrubBootstrap,
+  savePersistedWorkspaceState,
+  saveSessionConnection,
+  upsertRecentPosition,
+} from "@/lib/studio-storage"
+import type {
+  StudioConnectionConfig,
+  StudioDiagnosticError,
+  StudioProjectDetail,
+  StudioRecentPosition,
+  StudioStudyItem,
+  StudioStudyStatus,
+  StudioView,
+  StudioWorkspaceSnapshot,
+} from "@/lib/studio-types"
 
 export interface StudioAppProps {
-  apiBaseUrl?: string
-  fetchImpl?: typeof fetch
+  readonly apiBaseUrl?: string
+  readonly initialWorkspaceId?: string
+  readonly initialToken?: string
+  readonly initialSessionToken?: string
+  readonly fetchImpl?: typeof globalThis.fetch
 }
 
-export function App({ apiBaseUrl = "", fetchImpl }: StudioAppProps = {}) {
-  const [probeCount, setProbeCount] = useState(0)
-  const [activeTab, setActiveTab] = useState("health")
-  const [health, setHealth] = useState<HealthResponse | null>(null)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [isChecking, setIsChecking] = useState(false)
+function statusBadgeVariant(
+  status: StudioStudyStatus,
+): "default" | "secondary" | "outline" {
+  if (status === "approved") return "default"
+  if (status === "draft") return "secondary"
+  return "outline"
+}
 
-  const checkHealth = useCallback(async () => {
-    setIsChecking(true)
-    setErrorMessage(null)
-    try {
-      const fn = fetchImpl ?? globalThis.fetch.bind(globalThis)
-      const res = await fn(`${apiBaseUrl.replace(/\/+$/, "")}/v1/health`)
-      if (!res.ok) {
-        throw new Error(`Core Service HTTP ${res.status}`)
+function formatShortTimestamp(iso: string): string {
+  try {
+    const dt = new Date(iso)
+    if (Number.isNaN(dt.getTime())) return iso
+    return dt.toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+  } catch {
+    return iso
+  }
+}
+
+function generateClientKey(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  return `${prefix}-${rand}`
+}
+
+function StudioWorkbenchShell({
+  apiBaseUrl,
+  initialWorkspaceId,
+  initialToken,
+  initialSessionToken,
+  fetchImpl,
+}: StudioAppProps) {
+  const { theme, setTheme } = useTheme()
+
+  // Resolve URL bootstrap & scrub bearer/session tokens immediately before first paint.
+  const [bootstrap] = React.useState(() =>
+    resolveAndScrubBootstrap({
+      apiBaseUrl,
+      initialWorkspaceId,
+      initialToken,
+      initialSessionToken,
+    }),
+  )
+
+  const [connection, setConnection] = React.useState<StudioConnectionConfig>(
+    bootstrap.connection,
+  )
+  const [snapshot, setSnapshot] = React.useState<StudioWorkspaceSnapshot | null>(
+    null,
+  )
+  const [isLoadingWorkspace, setIsLoadingWorkspace] = React.useState(true)
+  const [workspaceError, setWorkspaceError] =
+    React.useState<StudioDiagnosticError | null>(null)
+  const [isLoadingProjectDetail, setIsLoadingProjectDetail] =
+    React.useState(false)
+  const [projectDetailError, setProjectDetailError] =
+    React.useState<StudioDiagnosticError | null>(null)
+
+  const [activeView, setActiveView] = React.useState<StudioView>("workbench")
+  const [activeProjectId, setActiveProjectId] = React.useState<string | null>(
+    null,
+  )
+  const [activeStudyTarget, setActiveStudyTarget] = React.useState<{
+    readonly projectId: string
+    readonly volumeId: string
+    readonly volumeRevision: number
+    readonly segmentationId: string | null
+    readonly segmentationRevision: number | null
+    readonly draftId: string | null
+    readonly sliceIndex: number
+  } | null>(null)
+  const [recentStudies, setRecentStudies] = React.useState<
+    StudioRecentPosition[]
+  >([])
+  const [userSidebarCollapsed, setUserSidebarCollapsed] = React.useState(false)
+  const [studyRailOverride, setStudyRailOverride] = React.useState<
+    boolean | null
+  >(null)
+
+  // Filter states for Research Projects & Imaging Library
+  const [projectsFilter, setProjectsFilter] = React.useState("")
+  const [libraryFilter, setLibraryFilter] = React.useState("")
+  const [libraryProjectFilter, setLibraryProjectFilter] = React.useState("all")
+
+  // Dialog states
+  const [createProjectOpen, setCreateProjectOpen] = React.useState(false)
+  const [searchOpen, setSearchOpen] = React.useState(false)
+  const [connectionOpen, setConnectionOpen] = React.useState(false)
+  const [importDialogState, setImportDialogState] = React.useState<{
+    readonly open: boolean
+    readonly projectId: string | null
+    readonly targetVolumeRef: ArtifactRef | null
+    readonly targetVolumeName: string | null
+  }>({
+    open: false,
+    projectId: null,
+    targetVolumeRef: null,
+    targetVolumeName: null,
+  })
+
+  // Monotonic generation counters + AbortControllers for race safety (AC3).
+  const workspaceGenRef = React.useRef(0)
+  const workspaceAbortRef = React.useRef<AbortController | null>(null)
+  const projectGenRef = React.useRef(0)
+  const projectAbortRef = React.useRef<AbortController | null>(null)
+  const hasRestoredInitialStateRef = React.useRef(false)
+  const activeStudyTargetRef = React.useRef<typeof activeStudyTarget>(null)
+
+  const clearAuthenticatedScope = React.useCallback(() => {
+    projectGenRef.current += 1
+    projectAbortRef.current?.abort()
+    activeStudyTargetRef.current = null
+    setSnapshot(null)
+    setActiveView("workbench")
+    setActiveProjectId(null)
+    setActiveStudyTarget(null)
+    setRecentStudies([])
+    setProjectDetailError(null)
+    setIsLoadingProjectDetail(false)
+    setStudyRailOverride(null)
+  }, [])
+
+  const client = React.useMemo(
+    () => createStudioClient(connection, fetchImpl),
+    [connection, fetchImpl],
+  )
+
+  const resolvedWorkspaceId =
+    snapshot?.workspaceId || connection.workspaceId || ""
+
+  // Persist workspace navigation & recent studies per workspaceId cleanly.
+  const persistState = React.useCallback(
+    (
+      wsId: string,
+      next: {
+        activeView: StudioView
+        activeProjectId: string | null
+        activeStudy: typeof activeStudyTarget
+        recentStudies: readonly StudioRecentPosition[]
+        sidebarCollapsed: boolean
+      },
+    ) => {
+      if (!wsId) return
+      savePersistedWorkspaceState(wsId, {
+        schemaVersion: 1,
+        activeView: next.activeView,
+        activeProjectId: next.activeProjectId,
+        activeStudy: next.activeStudy,
+        recentStudies: next.recentStudies,
+        sidebarCollapsed: next.sidebarCollapsed,
+      })
+    },
+    [],
+  )
+
+  // Live Core workspace refresh
+  const refreshWorkspace = React.useCallback(
+    async (
+      connOverride?: StudioConnectionConfig,
+      options?: { readonly preserveCurrentRoute?: boolean },
+    ): Promise<StudioWorkspaceSnapshot | null> => {
+      const effectiveConn = connOverride ?? connection
+      const effectiveClient = connOverride
+        ? createStudioClient(connOverride, fetchImpl)
+        : client
+
+      const gen = ++workspaceGenRef.current
+      workspaceAbortRef.current?.abort()
+      const controller = new AbortController()
+      workspaceAbortRef.current = controller
+
+      setIsLoadingWorkspace(true)
+      setWorkspaceError(null)
+
+      try {
+        const nextSnap = await loadAuthorizedWorkspaceSnapshot(
+          effectiveClient,
+          effectiveConn.workspaceId,
+          controller.signal,
+        )
+
+        if (gen !== workspaceGenRef.current || controller.signal.aborted) {
+          return null
+        }
+
+        if (nextSnap.workspaceId && nextSnap.workspaceId !== effectiveConn.workspaceId) {
+          const updatedConn: StudioConnectionConfig = {
+            ...effectiveConn,
+            workspaceId: nextSnap.workspaceId,
+          }
+          setConnection(updatedConn)
+          saveSessionConnection(updatedConn)
+        }
+
+        const authorizedProjectIds = new Set(
+          nextSnap.projects.map((p) => p.projectId),
+        )
+        const studiesByKey = new Map(nextSnap.allStudies.map((s) => [s.key, s]))
+
+        setSnapshot(nextSnap)
+        setIsLoadingWorkspace(false)
+
+        if (!hasRestoredInitialStateRef.current) {
+          hasRestoredInitialStateRef.current = true
+          const persisted = nextSnap.workspaceId
+            ? loadPersistedWorkspaceState(nextSnap.workspaceId)
+            : createEmptyWorkspaceState()
+
+          const prunedRecents = pruneRecentPositionsByAuthorization(
+            persisted.recentStudies,
+            authorizedProjectIds,
+            studiesByKey,
+          )
+          setRecentStudies(prunedRecents)
+          setUserSidebarCollapsed(persisted.sidebarCollapsed)
+
+          // Resolve initial route from URL hint or persisted authorized scope.
+          const hint = bootstrap.initialRouteHint
+          let nextView: StudioView = "workbench"
+          let nextProjId: string | null = null
+          let nextStudy: typeof activeStudyTarget = null
+
+          if (hint?.projectId && authorizedProjectIds.has(hint.projectId)) {
+            nextProjId = hint.projectId
+            if (hint.volumeId) {
+              const matched = studiesByKey.get(`${hint.projectId}:${hint.volumeId}`)
+              if (matched) {
+                nextView = "study"
+                const defaultSlice = Math.min(
+                  hint.sliceIndex ?? Math.floor(matched.sliceCount / 2),
+                  Math.max(0, matched.sliceCount - 1),
+                )
+                nextStudy = {
+                  projectId: matched.projectId,
+                  volumeId: matched.volumeRef.id,
+                  volumeRevision: matched.volumeRef.revision,
+                  segmentationId: matched.segmentations[0]?.ref.id ?? null,
+                  segmentationRevision:
+                    matched.segmentations[0]?.ref.revision ?? null,
+                  draftId: matched.drafts[0]?.draftId ?? null,
+                  sliceIndex: defaultSlice,
+                }
+              } else {
+                nextView = "project"
+              }
+            } else {
+              nextView = hint.view === "library" || hint.view === "projects" ? hint.view : "project"
+            }
+          } else if (hint?.view && (hint.view === "workbench" || hint.view === "projects" || hint.view === "library")) {
+            nextView = hint.view
+          } else if (
+            persisted.activeView === "study" &&
+            persisted.activeStudy &&
+            authorizedProjectIds.has(persisted.activeStudy.projectId)
+          ) {
+            const matched = studiesByKey.get(
+              `${persisted.activeStudy.projectId}:${persisted.activeStudy.volumeId}`,
+            )
+            if (matched) {
+              nextView = "study"
+              nextProjId = matched.projectId
+              nextStudy = {
+                projectId: matched.projectId,
+                volumeId: matched.volumeRef.id,
+                volumeRevision: matched.volumeRef.revision,
+                segmentationId:
+                  persisted.activeStudy.segmentationId ??
+                  matched.segmentations[0]?.ref.id ??
+                  null,
+                segmentationRevision:
+                  persisted.activeStudy.segmentationRevision ??
+                  matched.segmentations[0]?.ref.revision ??
+                  null,
+                draftId:
+                  persisted.activeStudy.draftId ??
+                  matched.drafts[0]?.draftId ??
+                  null,
+                sliceIndex: Math.min(
+                  Math.max(0, persisted.activeStudy.sliceIndex),
+                  Math.max(0, matched.sliceCount - 1),
+                ),
+              }
+            } else {
+              nextView = "project"
+              nextProjId = persisted.activeStudy.projectId
+            }
+          } else if (
+            persisted.activeView === "project" &&
+            persisted.activeProjectId &&
+            authorizedProjectIds.has(persisted.activeProjectId)
+          ) {
+            nextView = "project"
+            nextProjId = persisted.activeProjectId
+          } else if (
+            persisted.activeView === "projects" ||
+            persisted.activeView === "library"
+          ) {
+            nextView = persisted.activeView
+          }
+
+          activeStudyTargetRef.current = nextStudy
+          setActiveView(nextView)
+          setActiveProjectId(nextProjId)
+          setActiveStudyTarget(nextStudy)
+
+          if (nextSnap.workspaceId) {
+            persistState(nextSnap.workspaceId, {
+              activeView: nextView,
+              activeProjectId: nextProjId,
+              activeStudy: nextStudy,
+              recentStudies: prunedRecents,
+              sidebarCollapsed: persisted.sidebarCollapsed,
+            })
+          }
+        } else if (!options?.preserveCurrentRoute) {
+          setRecentStudies((prev) =>
+            pruneRecentPositionsByAuthorization(
+              prev,
+              authorizedProjectIds,
+              studiesByKey,
+            ),
+          )
+        } else {
+          // Prune recent studies & verify active scope remains authorized.
+          setRecentStudies((prev) => {
+            const pruned = pruneRecentPositionsByAuthorization(
+              prev,
+              authorizedProjectIds,
+              studiesByKey,
+            )
+            if (nextSnap.workspaceId) {
+              persistState(nextSnap.workspaceId, {
+                activeView,
+                activeProjectId,
+                activeStudy: activeStudyTarget,
+                recentStudies: pruned,
+                sidebarCollapsed: userSidebarCollapsed,
+              })
+            }
+            return pruned
+          })
+        }
+
+        return nextSnap
+      } catch (err) {
+        if (gen !== workspaceGenRef.current || controller.signal.aborted || isAbortError(err)) {
+          return null
+        }
+        const diag = toStudioDiagnosticError(
+          err,
+          "无法连接到 Medical Spatial Core 服务。",
+        )
+        if (
+          diag.code === "UNAUTHORIZED" ||
+          diag.code === "PERMISSION_DENIED"
+        ) {
+          clearAuthenticatedScope()
+        }
+        setWorkspaceError(diag)
+        setIsLoadingWorkspace(false)
+        return null
       }
-      const parsed = HealthResponseSchema.parse(await res.json())
-      setHealth(parsed)
-      setProbeCount((count) => count + 1)
-    } catch (err) {
-      setHealth(null)
-      setErrorMessage(
-        err instanceof Error ? err.message : "Unable to reach Core Service",
-      )
-      setProbeCount((count) => count + 1)
-    } finally {
-      setIsChecking(false)
+    },
+    [
+      connection,
+      client,
+      fetchImpl,
+      bootstrap.initialRouteHint,
+      clearAuthenticatedScope,
+      persistState,
+      activeView,
+      activeProjectId,
+      activeStudyTarget,
+      userSidebarCollapsed,
+    ],
+  )
+
+  // Initial load on mount
+  React.useEffect(() => {
+    let active = true
+    queueMicrotask(() => {
+      if (active) {
+        void refreshWorkspace()
+      }
+    })
+    return () => {
+      active = false
+      workspaceAbortRef.current?.abort()
+      projectAbortRef.current?.abort()
     }
-  }, [apiBaseUrl, fetchImpl])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
-  const statusLabel = health
-    ? health.data.status
-    : errorMessage
+  // Global Ctrl+K / Cmd+K shortcut for permission-scoped search
+  React.useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault()
+        setSearchOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [])
+
+  // Fetch live project detail with monotonic guard + AbortController so late Project A never overwrites Project B
+  const refreshSingleProject = React.useCallback(
+    async (projectId: string, summaryOverride?: ProjectSummary) => {
+      const wsId = snapshot?.workspaceId || connection.workspaceId
+      if (!wsId) return
+      const summary =
+        summaryOverride ??
+        snapshot?.projects.find((p) => p.projectId === projectId)
+      if (!summary) return
+
+      const gen = ++projectGenRef.current
+      projectAbortRef.current?.abort()
+      const controller = new AbortController()
+      projectAbortRef.current = controller
+
+      setIsLoadingProjectDetail(true)
+      setProjectDetailError(null)
+
+      try {
+        const detail: StudioProjectDetail = await loadProjectDetail(
+          client,
+          wsId,
+          summary,
+          controller.signal,
+        )
+        if (gen !== projectGenRef.current || controller.signal.aborted) {
+          return
+        }
+        setSnapshot((prev) => {
+          if (!prev) return prev
+          const nextProjectDetails = {
+            ...prev.projectDetails,
+            [projectId]: detail,
+          }
+          const nextAllStudies = Object.values(nextProjectDetails)
+            .flatMap((d) => d.studies)
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+          return {
+            ...prev,
+            projectDetails: nextProjectDetails,
+            allStudies: nextAllStudies,
+          }
+        })
+        setIsLoadingProjectDetail(false)
+      } catch (err) {
+        if (gen !== projectGenRef.current || controller.signal.aborted || isAbortError(err)) {
+          return
+        }
+        setProjectDetailError(
+          toStudioDiagnosticError(err, "加载项目详情失败，请重试。"),
+        )
+        setIsLoadingProjectDetail(false)
+      }
+    },
+    [client, connection.workspaceId, snapshot?.projects, snapshot?.workspaceId],
+  )
+
+  // Navigation helpers (cancel stale project/study loads immediately)
+  const navigateToTopView = React.useCallback(
+    (view: "workbench" | "projects" | "library") => {
+      projectGenRef.current += 1
+      projectAbortRef.current?.abort()
+      activeStudyTargetRef.current = null
+      setIsLoadingProjectDetail(false)
+      setProjectDetailError(null)
+      setStudyRailOverride(null)
+      setActiveView(view)
+      setActiveStudyTarget(null)
+      if (resolvedWorkspaceId) {
+        persistState(resolvedWorkspaceId, {
+          activeView: view,
+          activeProjectId,
+          activeStudy: null,
+          recentStudies,
+          sidebarCollapsed: userSidebarCollapsed,
+        })
+      }
+    },
+    [
+      activeProjectId,
+      persistState,
+      recentStudies,
+      resolvedWorkspaceId,
+      userSidebarCollapsed,
+    ],
+  )
+
+  const navigateToProject = React.useCallback(
+    (projectId: string, summaryOverride?: ProjectSummary) => {
+      projectGenRef.current += 1
+      projectAbortRef.current?.abort()
+      activeStudyTargetRef.current = null
+      setStudyRailOverride(null)
+      setActiveProjectId(projectId)
+      setActiveStudyTarget(null)
+      setActiveView("project")
+      setProjectDetailError(null)
+      if (resolvedWorkspaceId) {
+        persistState(resolvedWorkspaceId, {
+          activeView: "project",
+          activeProjectId: projectId,
+          activeStudy: null,
+          recentStudies,
+          sidebarCollapsed: userSidebarCollapsed,
+        })
+      }
+      void refreshSingleProject(projectId, summaryOverride)
+    },
+    [
+      persistState,
+      recentStudies,
+      refreshSingleProject,
+      resolvedWorkspaceId,
+      userSidebarCollapsed,
+    ],
+  )
+
+  const openStudy = React.useCallback(
+    (
+      study: StudioStudyItem,
+      options?: { readonly sliceIndex?: number; readonly draftId?: string | null },
+    ) => {
+      projectGenRef.current += 1
+      projectAbortRef.current?.abort()
+      setIsLoadingProjectDetail(false)
+      setProjectDetailError(null)
+
+      const existingRecent = recentStudies.find(
+        (r) =>
+          r.projectId === study.projectId && r.volumeId === study.volumeRef.id,
+      )
+      const resolvedSlice = Math.min(
+        Math.max(
+          0,
+          options?.sliceIndex ??
+            existingRecent?.sliceIndex ??
+            Math.floor(study.sliceCount / 2),
+        ),
+        Math.max(0, study.sliceCount - 1),
+      )
+      const primarySeg = study.segmentations[0] ?? null
+      const resolvedDraftId =
+        options?.draftId !== undefined
+          ? options.draftId
+          : (existingRecent?.draftId ?? study.drafts[0]?.draftId ?? null)
+
+      const nextTarget = {
+        projectId: study.projectId,
+        volumeId: study.volumeRef.id,
+        volumeRevision: study.volumeRef.revision,
+        segmentationId: primarySeg?.ref.id ?? null,
+        segmentationRevision: primarySeg?.ref.revision ?? null,
+        draftId: resolvedDraftId,
+        sliceIndex: resolvedSlice,
+      }
+
+      const recentEntry: StudioRecentPosition = {
+        workspaceId: resolvedWorkspaceId,
+        projectId: study.projectId,
+        projectName: study.projectName,
+        volumeId: study.volumeRef.id,
+        volumeRevision: study.volumeRef.revision,
+        volumeName: study.name,
+        segmentationId: primarySeg?.ref.id ?? null,
+        segmentationRevision: primarySeg?.ref.revision ?? null,
+        draftId: resolvedDraftId,
+        sliceIndex: resolvedSlice,
+        sliceCount: study.sliceCount,
+        spacingMm: study.spacingMm,
+        status: study.status,
+        visitedAt: new Date().toISOString(),
+      }
+      const nextRecents = upsertRecentPosition(recentStudies, recentEntry)
+
+      activeStudyTargetRef.current = nextTarget
+      setStudyRailOverride(null)
+      setActiveProjectId(study.projectId)
+      setActiveStudyTarget(nextTarget)
+      setActiveView("study")
+      setRecentStudies(nextRecents)
+
+      if (resolvedWorkspaceId) {
+        persistState(resolvedWorkspaceId, {
+          activeView: "study",
+          activeProjectId: study.projectId,
+          activeStudy: nextTarget,
+          recentStudies: nextRecents,
+          sidebarCollapsed: userSidebarCollapsed,
+        })
+      }
+    },
+    [persistState, recentStudies, resolvedWorkspaceId, userSidebarCollapsed],
+  )
+
+  const handleOpenRecent = React.useCallback(
+    (recent: StudioRecentPosition) => {
+      const liveStudy = snapshot?.allStudies.find(
+        (s) =>
+          s.projectId === recent.projectId &&
+          s.volumeRef.id === recent.volumeId,
+      )
+      if (liveStudy) {
+        openStudy(liveStudy, {
+          sliceIndex: recent.sliceIndex,
+          draftId: recent.draftId,
+        })
+      } else if (
+        snapshot?.projects.some((p) => p.projectId === recent.projectId)
+      ) {
+        navigateToProject(recent.projectId)
+      }
+    },
+    [navigateToProject, openStudy, snapshot?.allStudies, snapshot?.projects],
+  )
+
+  const handleStudySliceChange = React.useCallback(
+    (projectId: string, volumeId: string, nextSlice: number) => {
+      const current = activeStudyTargetRef.current
+      if (
+        !current ||
+        current.projectId !== projectId ||
+        current.volumeId !== volumeId
+      ) {
+        return
+      }
+      const updatedTarget = { ...current, sliceIndex: nextSlice }
+      activeStudyTargetRef.current = updatedTarget
+      setActiveStudyTarget((prev) =>
+        prev && prev.projectId === projectId && prev.volumeId === volumeId
+          ? { ...prev, sliceIndex: nextSlice }
+          : prev,
+      )
+      setRecentStudies((prev) => {
+        const nextRecents = prev.map((item) =>
+          item.projectId === projectId && item.volumeId === volumeId
+            ? {
+                ...item,
+                sliceIndex: nextSlice,
+                visitedAt: new Date().toISOString(),
+              }
+            : item,
+        )
+        if (resolvedWorkspaceId) {
+          persistState(resolvedWorkspaceId, {
+            activeView: "study",
+            activeProjectId: projectId,
+            activeStudy: updatedTarget,
+            recentStudies: nextRecents,
+            sidebarCollapsed: userSidebarCollapsed,
+          })
+        }
+        return nextRecents
+      })
+    },
+    [persistState, resolvedWorkspaceId, userSidebarCollapsed],
+  )
+
+  const handleSelectDraft = React.useCallback(
+    (projectId: string, volumeId: string, draftId: string | null) => {
+      const current = activeStudyTargetRef.current
+      if (
+        !current ||
+        current.projectId !== projectId ||
+        current.volumeId !== volumeId
+      ) {
+        return
+      }
+      const updatedTarget = { ...current, draftId }
+      activeStudyTargetRef.current = updatedTarget
+      setActiveStudyTarget((prev) =>
+        prev && prev.projectId === projectId && prev.volumeId === volumeId
+          ? { ...prev, draftId }
+          : prev,
+      )
+      setRecentStudies((prev) => {
+        const nextRecents = prev.map((item) =>
+          item.projectId === projectId && item.volumeId === volumeId
+            ? { ...item, draftId }
+            : item,
+        )
+        if (resolvedWorkspaceId) {
+          persistState(resolvedWorkspaceId, {
+            activeView: "study",
+            activeProjectId: projectId,
+            activeStudy: updatedTarget,
+            recentStudies: nextRecents,
+            sidebarCollapsed: userSidebarCollapsed,
+          })
+        }
+        return nextRecents
+      })
+    },
+    [persistState, resolvedWorkspaceId, userSidebarCollapsed],
+  )
+
+  const handleCreateProject = React.useCallback(
+    async (params: { readonly name: string; readonly projectId?: string }) => {
+      if (!resolvedWorkspaceId) {
+        throw {
+          code: "SERVICE_UNREACHABLE",
+          message: "尚未连接到 Core 工作空间，请先配置或重试连接。",
+          retryable: true,
+        } satisfies StudioDiagnosticError
+      }
+      try {
+        const created = await client.projects.create({
+          workspaceId: resolvedWorkspaceId,
+          name: params.name,
+          ...(params.projectId ? { projectId: params.projectId } : {}),
+          idempotencyKey: generateClientKey("studio-project-create"),
+        })
+        const refreshed = await refreshWorkspace(undefined, {
+          preserveCurrentRoute: true,
+        })
+        const summary = refreshed?.projects.find(
+          (p) => p.projectId === created.projectId,
+        )
+        navigateToProject(created.projectId, summary)
+      } catch (err) {
+        throw toStudioDiagnosticError(err, "创建研究项目失败。")
+      }
+    },
+    [client, navigateToProject, refreshWorkspace, resolvedWorkspaceId],
+  )
+
+  const handleCreateDraft = React.useCallback(
+    async (
+      study: StudioStudyItem,
+      segId: string,
+      segRevision: number,
+    ): Promise<DraftRecord> => {
+      const wsId = resolvedWorkspaceId
+      const capturedWsGen = workspaceGenRef.current
+      const summary = snapshot?.projects.find(
+        (p) => p.projectId === study.projectId,
+      )
+      const projectClient = client.projects.open(study.projectId, {
+        workspaceId: wsId,
+      })
+      const created = await projectClient.drafts.create({
+        base: { id: segId, revision: segRevision },
+        idempotencyKey: generateClientKey(`studio-draft-${study.projectId}`),
+      })
+
+      // Refresh ONLY the owning project in the background without touching active navigation
+      // or aborting another project's in-flight load.
+      if (summary && wsId) {
+        try {
+          const detail = await loadProjectDetail(client, wsId, summary)
+          if (capturedWsGen === workspaceGenRef.current) {
+            setSnapshot((prev) => {
+              if (!prev || prev.workspaceId !== wsId) return prev
+              const nextProjectDetails = {
+                ...prev.projectDetails,
+                [study.projectId]: detail,
+              }
+              const nextAllStudies = Object.values(nextProjectDetails)
+                .flatMap((d) => d.studies)
+                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+              return {
+                ...prev,
+                projectDetails: nextProjectDetails,
+                allStudies: nextAllStudies,
+              }
+            })
+          }
+        } catch {
+          // Non-fatal background refresh error; draft was already persisted in Core.
+        }
+      }
+      return created.draft
+    },
+    [client, resolvedWorkspaceId, snapshot?.projects],
+  )
+
+  const handleImportSuccess = React.useCallback(
+    async (outcome: StreamingImportOutcome) => {
+      const refreshed = await refreshWorkspace(undefined, {
+        preserveCurrentRoute: true,
+      })
+      const liveStudy = refreshed?.allStudies.find(
+        (s) =>
+          s.projectId === outcome.projectId &&
+          s.volumeRef.id === outcome.volumeRef.id,
+      )
+      if (liveStudy) {
+        openStudy(liveStudy)
+      } else {
+        navigateToProject(outcome.projectId)
+      }
+    },
+    [navigateToProject, openStudy, refreshWorkspace],
+  )
+
+  const handleApplyConnection = React.useCallback(
+    async (next: StudioConnectionConfig) => {
+      hasRestoredInitialStateRef.current = false
+      clearAuthenticatedScope()
+      setWorkspaceError(null)
+      saveSessionConnection(next)
+      setConnection(next)
+      await refreshWorkspace(next)
+    },
+    [clearAuthenticatedScope, refreshWorkspace],
+  )
+
+  const authorizedProjects = React.useMemo(
+    () => snapshot?.projects ?? [],
+    [snapshot],
+  )
+  const authorizedStudies = React.useMemo(
+    () => snapshot?.allStudies ?? [],
+    [snapshot],
+  )
+  const authorizedProjectIds = React.useMemo(
+    () => new Set(authorizedProjects.map((p) => p.projectId)),
+    [authorizedProjects],
+  )
+  const authorizedRecents = React.useMemo(
+    () =>
+      recentStudies.filter((r) => authorizedProjectIds.has(r.projectId)),
+    [recentStudies, authorizedProjectIds],
+  )
+
+  const activeProjectDetail: StudioProjectDetail | null =
+    activeProjectId && snapshot?.projectDetails[activeProjectId]
+      ? snapshot.projectDetails[activeProjectId]
+      : null
+
+  const activeStudy: StudioStudyItem | null = React.useMemo(() => {
+    if (!activeStudyTarget) return null
+    return (
+      authorizedStudies.find(
+        (s) =>
+          s.projectId === activeStudyTarget.projectId &&
+          s.volumeRef.id === activeStudyTarget.volumeId,
+      ) ?? null
+    )
+  }, [activeStudyTarget, authorizedStudies])
+
+  const effectiveView: StudioView =
+    activeView === "study" && (!activeStudy || !activeStudyTarget)
+      ? activeProjectId && activeProjectDetail
+        ? "project"
+        : "workbench"
+      : activeView
+
+  const railCollapsed =
+    effectiveView === "study"
+      ? (studyRailOverride ?? true)
+      : userSidebarCollapsed
+
+  const toggleRail = () => {
+    if (effectiveView === "study") {
+      setStudyRailOverride((prev) => !(prev ?? true))
+      return
+    }
+    const next = !userSidebarCollapsed
+    setUserSidebarCollapsed(next)
+    if (resolvedWorkspaceId) {
+      persistState(resolvedWorkspaceId, {
+        activeView,
+        activeProjectId,
+        activeStudy: activeStudyTarget,
+        recentStudies,
+        sidebarCollapsed: next,
+      })
+    }
+  }
+
+  const isDark =
+    theme === "dark" ||
+    (theme === "system" &&
+      typeof document !== "undefined" &&
+      document.documentElement.classList.contains("dark"))
+
+  const toggleTheme = () => {
+    setTheme(isDark ? "light" : "dark")
+  }
+
+  const filteredProjects = React.useMemo(() => {
+    const q = projectsFilter.trim().toLowerCase()
+    if (!q) return authorizedProjects
+    return authorizedProjects.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.projectId.toLowerCase().includes(q),
+    )
+  }, [authorizedProjects, projectsFilter])
+
+  const filteredLibraryStudies = React.useMemo(() => {
+    const q = libraryFilter.trim().toLowerCase()
+    return authorizedStudies.filter((study) => {
+      if (
+        libraryProjectFilter !== "all" &&
+        study.projectId !== libraryProjectFilter
+      ) {
+        return false
+      }
+      if (!q) return true
+      const hay = [
+        study.name,
+        study.projectName,
+        study.projectId,
+        formatArtifactRef(study.volumeRef),
+        studyStatusLabel(study.status),
+        ...study.segmentations.map((s) => `${s.name} ${formatArtifactRef(s.ref)}`),
+      ]
+        .join(" ")
+        .toLowerCase()
+      return hay.includes(q)
+    })
+  }, [authorizedStudies, libraryFilter, libraryProjectFilter])
+
+  const healthStatus = snapshot?.health?.data.status
+    ? snapshot.health.data.status
+    : workspaceError
       ? "unreachable"
-      : "idle"
-
-  const statusVariant =
-    statusLabel === "ok"
-      ? "default"
-      : statusLabel === "degraded"
-        ? "secondary"
-        : statusLabel === "unreachable"
-          ? "destructive"
-          : "outline"
+      : isLoadingWorkspace
+        ? "connecting"
+        : "idle"
 
   return (
-    <main className="mx-auto flex min-h-svh max-w-2xl flex-col gap-6 p-6">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
-        <div className="flex flex-col gap-1">
-          <h1 className="text-lg font-semibold text-foreground">
-            Medical Spatial Studio
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            M0 bootstrap shell · React 19 + Vite + shadcn UI SDK base
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge variant={statusVariant} data-testid="studio-health-badge">
-            {statusLabel}
-          </Badge>
-          <Button
-            type="button"
-            size="sm"
-            disabled={isChecking}
-            onClick={() => void checkHealth()}
-            data-testid="studio-probe-btn"
-          >
-            <RefreshCwIcon data-icon="inline-start" />
-            Check Core Health
-          </Button>
-        </div>
-      </header>
-
-      <Tabs
-        value={activeTab}
-        onValueChange={(value) => {
-          if (typeof value === "string") setActiveTab(value)
-        }}
-        className="w-full"
+    <div
+      className="flex h-dvh min-h-[600px] w-full overflow-hidden bg-sidebar text-foreground"
+      data-testid="studio-shell"
+      data-theme-mode={isDark ? "dark" : "light"}
+    >
+      {/* Collapsible Left Navigation Rail (Prototype #1 Warm Atelier) */}
+      <nav
+        aria-label="主导航"
+        data-testid="studio-rail"
+        data-collapsed={railCollapsed ? "true" : "false"}
+        className={`flex shrink-0 flex-col gap-1 overflow-hidden py-3 transition-[width] duration-150 ${
+          railCollapsed ? "w-[60px] px-2" : "w-[228px] px-3"
+        }`}
       >
-        <TabsList>
-          <TabsTrigger value="health" data-testid="tab-health">
-            Core Health
-          </TabsTrigger>
-          <TabsTrigger value="coordinates" data-testid="tab-coordinates">
-            Coordinate Rules
-          </TabsTrigger>
-          <TabsTrigger value="components" data-testid="tab-components">
-            UI SDK Components
-          </TabsTrigger>
-        </TabsList>
+        {/* Brand */}
+        <button
+          type="button"
+          onClick={() => navigateToTopView("workbench")}
+          title="Medical Spatial · 工作台"
+          className={`mb-3 flex h-9 items-center gap-2.5 rounded-lg text-left font-semibold tracking-tight transition-colors hover:bg-sidebar-accent/70 ${
+            railCollapsed ? "justify-center px-0" : "px-2"
+          }`}
+        >
+          <span className="studio-logo-mark" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+          {!railCollapsed ? (
+            <span className="truncate text-[15px]">Medical Spatial</span>
+          ) : null}
+        </button>
 
-        <TabsContent value="health" className="pt-2">
-          <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 text-card-foreground">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Probes run: <strong data-testid="studio-probe-count">{probeCount}</strong></span>
-              <span>Active tab: {activeTab}</span>
-            </div>
-            {health ? (
-              <pre
-                className="overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs"
-                data-testid="studio-health-json"
+        {/* Global Ctrl+K Search Trigger */}
+        <button
+          type="button"
+          data-testid="rail-search-btn"
+          title="搜索授权项目与检查 (Ctrl+K)"
+          onClick={() => setSearchOpen(true)}
+          className={`mb-2 flex h-9 items-center gap-2.5 rounded-lg border border-sidebar-border bg-background text-sm text-muted-foreground transition-colors hover:text-foreground ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          }`}
+        >
+          <SearchIcon className="size-4 shrink-0" />
+          {!railCollapsed ? (
+            <>
+              <span className="truncate">搜索</span>
+              <kbd className="ml-auto rounded border border-border px-1.5 py-0.5 font-sans text-[11px] text-muted-foreground">
+                Ctrl K
+              </kbd>
+            </>
+          ) : null}
+        </button>
+
+        {/* Primary Navigation Links */}
+        <button
+          type="button"
+          data-testid="nav-workbench"
+          title="工作台"
+          onClick={() => navigateToTopView("workbench")}
+          className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          } ${
+            effectiveView === "workbench"
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+              : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+          }`}
+        >
+          <HomeIcon className="size-4 shrink-0" />
+          {!railCollapsed ? <span className="truncate">工作台</span> : null}
+        </button>
+
+        <button
+          type="button"
+          data-testid="nav-projects"
+          title="研究项目"
+          onClick={() => navigateToTopView("projects")}
+          className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          } ${
+            effectiveView === "projects"
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+              : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+          }`}
+        >
+          <FolderOpenIcon className="size-4 shrink-0" />
+          {!railCollapsed ? (
+            <>
+              <span className="truncate">研究项目</span>
+              <span className="ml-auto text-xs text-muted-foreground">
+                {authorizedProjects.length}
+              </span>
+            </>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          data-testid="nav-library"
+          title="影像库"
+          onClick={() => navigateToTopView("library")}
+          className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          } ${
+            effectiveView === "library"
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+              : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+          }`}
+        >
+          <LayersIcon className="size-4 shrink-0" />
+          {!railCollapsed ? (
+            <>
+              <span className="truncate">影像库</span>
+              <span className="ml-auto text-xs text-muted-foreground">
+                {authorizedStudies.length}
+              </span>
+            </>
+          ) : null}
+        </button>
+
+        {/* Authorized Research Projects Quick Rail */}
+        {!railCollapsed ? (
+          <section className="mt-4 flex min-h-0 flex-1 flex-col gap-1 border-t border-sidebar-border pt-3">
+            <div className="flex items-center justify-between px-2.5 pb-1">
+              <span className="text-xs font-medium text-muted-foreground">
+                研究项目
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                title="新建研究项目"
+                aria-label="新建研究项目"
+                data-testid="rail-create-project-btn"
+                onClick={() => setCreateProjectOpen(true)}
               >
-                {JSON.stringify(health, null, 2)}
-              </pre>
-            ) : errorMessage ? (
-              <p className="text-sm text-destructive" data-testid="studio-health-error">
-                {errorMessage}
-              </p>
+                <PlusIcon />
+              </Button>
+            </div>
+            <div
+              className="flex flex-1 flex-col gap-0.5 overflow-y-auto"
+              data-testid="rail-projects-list"
+            >
+              {authorizedProjects.map((proj) => {
+                const isSelected =
+                  (effectiveView === "project" || effectiveView === "study") &&
+                  activeProjectId === proj.projectId
+                return (
+                  <button
+                    key={proj.projectId}
+                    type="button"
+                    title={proj.name}
+                    data-testid={`rail-project-${proj.projectId}`}
+                    onClick={() => navigateToProject(proj.projectId, proj)}
+                    className={`flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] transition-colors ${
+                      isSelected
+                        ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+                        : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+                    }`}
+                  >
+                    <FolderIcon className="size-3.5 shrink-0 text-warm-clay" />
+                    <span className="truncate">{proj.name}</span>
+                  </button>
+                )
+              })}
+              {authorizedProjects.length === 0 && !isLoadingWorkspace ? (
+                <span className="px-2.5 py-2 text-xs text-muted-foreground">
+                  暂无项目
+                </span>
+              ) : null}
+            </div>
+          </section>
+        ) : (
+          <div className="flex-1" />
+        )}
+
+        {/* Rail Footer: Theme Toggle & Core Connection */}
+        <div className="flex flex-col gap-1 border-t border-sidebar-border pt-2">
+          <button
+            type="button"
+            data-testid="theme-toggle"
+            title={isDark ? "切换为浅色模式" : "切换为深色模式"}
+            onClick={toggleTheme}
+            className={`flex h-9 items-center gap-2.5 rounded-lg text-sm text-sidebar-foreground transition-colors hover:bg-sidebar-accent/70 ${
+              railCollapsed ? "justify-center px-0" : "px-3"
+            }`}
+          >
+            {isDark ? (
+              <SunIcon className="size-4 shrink-0 text-warm-clay" />
             ) : (
-              <p className="text-sm text-muted-foreground">
-                Click &ldquo;Check Core Health&rdquo; to query GET /v1/health via public contracts.
-              </p>
+              <MoonIcon className="size-4 shrink-0" />
             )}
-          </div>
-        </TabsContent>
+            {!railCollapsed ? (
+              <span className="truncate">
+                {isDark ? "浅色模式" : "深色模式"}
+              </span>
+            ) : null}
+          </button>
 
-        <TabsContent value="coordinates" className="pt-2">
-          <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4 text-sm text-card-foreground">
-            <p className="font-medium">Canonical Spatial Invariants</p>
-            <ul className="list-disc pl-5 text-muted-foreground">
-              <li>Zero-based voxel center indexing</li>
-              <li>Patient LPS coordinates in millimeters (mm)</li>
-              <li>Logical grid dimensions in XYZ order; memory arrays in ZYX (X-fastest)</li>
-              <li>Row-major invertible 4x4 affine matrices (voxelToWorld)</li>
-            </ul>
-          </div>
-        </TabsContent>
+          <button
+            type="button"
+            data-testid="connection-btn"
+            title="Core 服务连接设置"
+            onClick={() => setConnectionOpen(true)}
+            className={`flex h-9 items-center gap-2.5 rounded-lg text-sm text-sidebar-foreground transition-colors hover:bg-sidebar-accent/70 ${
+              railCollapsed ? "justify-center px-0" : "px-3"
+            }`}
+          >
+            <ServerIcon className="size-4 shrink-0" />
+            {!railCollapsed ? (
+              <span className="truncate">Core 连接</span>
+            ) : null}
+          </button>
+        </div>
+      </nav>
 
-        <TabsContent value="components" className="pt-2">
-          <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4 text-sm text-card-foreground">
-            <p className="font-medium">Generated shadcn UI SDK Components</p>
-            <p className="text-muted-foreground">
-              Generated with shadcn CLI (--base ui-sdk, style ui-sdk-nova): Button, Tabs, Badge.
-            </p>
+      {/* Main Elevated Warm Atelier Paper Shell */}
+      <div className="m-1.5 ml-0 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-border bg-background shadow-xs">
+        {/* Top Sticky Header */}
+        <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="收起或展开导航栏"
+              aria-expanded={!railCollapsed}
+              data-testid="sidebar-toggle"
+              onClick={toggleRail}
+            >
+              {railCollapsed ? <PanelLeftOpenIcon /> : <PanelLeftCloseIcon />}
+            </Button>
+
+            <Separator orientation="vertical" className="h-4" />
+
+            {/* Breadcrumb */}
+            <nav
+              aria-label="当前位置"
+              data-testid="studio-breadcrumb"
+              className="flex min-w-0 items-center gap-1.5 text-sm font-medium"
+            >
+              <button
+                type="button"
+                onClick={() => navigateToTopView("workbench")}
+                className="truncate text-muted-foreground transition-colors hover:text-warm-clay"
+              >
+                工作台
+              </button>
+              {effectiveView === "projects" ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">研究项目</span>
+                </>
+              ) : null}
+              {effectiveView === "library" ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">影像库</span>
+                </>
+              ) : null}
+              {(effectiveView === "project" || effectiveView === "study") &&
+              activeProjectDetail ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigateToProject(activeProjectDetail.summary.projectId)
+                    }
+                    className={`max-w-[200px] truncate transition-colors hover:text-warm-clay ${
+                      effectiveView === "study" ? "text-muted-foreground" : "text-foreground"
+                    }`}
+                  >
+                    {activeProjectDetail.summary.name}
+                  </button>
+                </>
+              ) : null}
+              {effectiveView === "study" && activeStudy ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="max-w-[220px] truncate text-foreground">
+                    {activeStudy.name}
+                  </span>
+                </>
+              ) : null}
+            </nav>
           </div>
-        </TabsContent>
-      </Tabs>
-    </main>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <Badge
+              variant={
+                healthStatus === "ok"
+                  ? "secondary"
+                  : healthStatus === "unreachable"
+                    ? "destructive"
+                    : "outline"
+              }
+              data-testid="studio-health-badge"
+              className="gap-1.5"
+            >
+              <span
+                className={`size-2 rounded-full ${
+                  healthStatus === "ok"
+                    ? "bg-emerald-500"
+                    : healthStatus === "unreachable"
+                      ? "bg-destructive"
+                      : "bg-brand-clay"
+                }`}
+              />
+              {healthStatus === "ok"
+                ? `Core · ${resolvedWorkspaceId || "已连接"}`
+                : healthStatus}
+            </Badge>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="刷新工作空间"
+              title="刷新工作空间"
+              disabled={isLoadingWorkspace}
+              data-testid="studio-refresh-btn"
+              onClick={() =>
+                void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+              }
+            >
+              <RefreshCwIcon
+                className={isLoadingWorkspace ? "animate-spin" : undefined}
+              />
+            </Button>
+          </div>
+        </header>
+
+        {/* Main Content Surface */}
+        <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {/* Global Workspace Error Banner */}
+          {workspaceError ? (
+            <div className="mx-auto w-full max-w-5xl px-6 pt-6">
+              <Alert variant="destructive" data-testid="workspace-error-alert">
+                <div className="flex items-center gap-2">
+                  <AlertTriangleIcon className="size-4 shrink-0" />
+                  <AlertTitle>
+                    Core 工作空间连接异常 ({workspaceError.code})
+                  </AlertTitle>
+                </div>
+                <AlertDescription className="mt-1">
+                  {workspaceError.message}
+                </AlertDescription>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="workspace-retry-btn"
+                    onClick={() =>
+                      void refreshWorkspace(undefined, {
+                        preserveCurrentRoute: true,
+                      })
+                    }
+                  >
+                    <RefreshCwIcon data-icon="inline-start" />
+                    重试连接
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConnectionOpen(true)}
+                  >
+                    配置 Core 连接
+                  </Button>
+                </div>
+              </Alert>
+            </div>
+          ) : null}
+
+          {/* Initial Loading State */}
+          {isLoadingWorkspace && !snapshot ? (
+            <div
+              className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
+              data-testid="workspace-loading"
+            >
+              <div className="flex items-center justify-between">
+                <Skeleton className="h-8 w-44" />
+                <Skeleton className="h-8 w-28" />
+              </div>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                <Skeleton className="h-44 rounded-xl" />
+                <Skeleton className="h-44 rounded-xl" />
+                <Skeleton className="h-44 rounded-xl" />
+              </div>
+              <Skeleton className="h-32 rounded-xl" />
+            </div>
+          ) : null}
+
+          {/* VIEW 1: WORKBENCH (首屏工作台) */}
+          {snapshot && effectiveView === "workbench" ? (
+            <div
+              className="mx-auto flex w-full max-w-5xl flex-col gap-8 px-6 py-8"
+              data-testid="workbench-view"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-col gap-1">
+                  <h1 className="text-2xl font-semibold tracking-tight">
+                    研究工作台
+                  </h1>
+                  <p className="text-xs text-muted-foreground">
+                    静雅暖陶 · 本地 Core 权威工作空间 ({snapshot.workspaceName})
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {authorizedProjects.length > 0 ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      data-testid="workbench-import-btn"
+                      onClick={() =>
+                        setImportDialogState({
+                          open: true,
+                          projectId:
+                            activeProjectId ?? authorizedProjects[0].projectId,
+                          targetVolumeRef: null,
+                          targetVolumeName: null,
+                        })
+                      }
+                    >
+                      <UploadIcon data-icon="inline-start" />
+                      流式导入影像
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    data-testid="workbench-create-project-btn"
+                    onClick={() => setCreateProjectOpen(true)}
+                  >
+                    <FolderPlusIcon data-icon="inline-start" />
+                    新建项目
+                  </Button>
+                </div>
+              </div>
+
+              {/* Empty Workbench Onboarding */}
+              {authorizedProjects.length === 0 ? (
+                <Card
+                  className="border-dashed"
+                  data-testid="workbench-empty-state"
+                >
+                  <CardHeader>
+                    <CardTitle>从首个研究项目开始</CardTitle>
+                    <CardDescription>
+                      当前授权工作空间尚无研究项目。新建项目后可直接流式上传并导入真实 DICOM CT 序列与 BINARY SEG（或 NIfTI）开始阅片与独立开稿。
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      data-testid="empty-create-project-btn"
+                      onClick={() => setCreateProjectOpen(true)}
+                    >
+                      <FolderPlusIcon data-icon="inline-start" />
+                      创建首个研究项目
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() =>
+                        void refreshWorkspace(undefined, {
+                          preserveCurrentRoute: true,
+                        })
+                      }
+                    >
+                      <RefreshCwIcon data-icon="inline-start" />
+                      刷新工作空间
+                    </Button>
+                  </CardContent>
+                </Card>
+              ) : (
+                <>
+                  {/* Recent Studies Section */}
+                  <section className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-semibold">最近检查</h2>
+                      <button
+                        type="button"
+                        onClick={() => navigateToTopView("library")}
+                        className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-warm-clay"
+                      >
+                        查看全部影像库
+                        <ArrowRightIcon className="size-3.5" />
+                      </button>
+                    </div>
+
+                    {authorizedRecents.length > 0 ? (
+                      <div
+                        className="grid grid-cols-1 gap-4 md:grid-cols-3"
+                        data-testid="workbench-recent-studies"
+                      >
+                        {authorizedRecents.slice(0, 3).map((item) => (
+                          <button
+                            key={`recent-card-${item.projectId}-${item.volumeId}`}
+                            type="button"
+                            data-testid={`recent-study-card-${item.projectId}-${item.volumeId}`}
+                            onClick={() => handleOpenRecent(item)}
+                            className="group flex flex-col overflow-hidden rounded-xl border border-border bg-card text-left transition-all hover:border-brand-clay hover:shadow-md"
+                          >
+                            {/* Neutral dark medical preview frame */}
+                            <div className="relative flex aspect-[16/9] w-full flex-col items-center justify-center bg-medical-canvas px-4 text-medical-canvas-fg">
+                              <ScanIcon className="size-8 text-brand-clay/80 transition-transform group-hover:scale-105" />
+                              <span className="mt-2 font-mono text-[11px] text-medical-canvas-muted">
+                                {item.volumeId}@{item.volumeRevision}
+                              </span>
+                              <span className="absolute bottom-2.5 left-3 rounded bg-black/70 px-2 py-0.5 font-mono text-[11px] text-white">
+                                第 {item.sliceIndex + 1} / {item.sliceCount} 层
+                              </span>
+                            </div>
+                            <div className="flex items-start justify-between gap-2 p-4">
+                              <div className="flex min-w-0 flex-col gap-0.5">
+                                <span className="truncate text-sm font-semibold">
+                                  {item.volumeName}
+                                </span>
+                                <span className="truncate text-xs text-muted-foreground">
+                                  {item.projectName} ·{" "}
+                                  {formatSpacingMm(item.spacingMm)}
+                                </span>
+                              </div>
+                              <Badge variant={statusBadgeVariant(item.status)}>
+                                {studyStatusLabel(item.status)}
+                              </Badge>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between rounded-xl border border-dashed border-border bg-muted/30 px-4 py-4 text-xs text-muted-foreground">
+                        <span className="flex items-center gap-2">
+                          <ClockIcon className="size-4" />
+                          尚未打开任何检查。进入项目导入 CT 与分割后，这里将记录您的最近阅片位置。
+                        </span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() =>
+                            setImportDialogState({
+                              open: true,
+                              projectId: authorizedProjects[0].projectId,
+                              targetVolumeRef: null,
+                              targetVolumeName: null,
+                            })
+                          }
+                        >
+                          导入检查
+                        </Button>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Research Projects Section */}
+                  <section className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-semibold">
+                        研究项目{" "}
+                        <span className="ml-1 text-xs font-normal text-muted-foreground">
+                          {authorizedProjects.length}
+                        </span>
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => navigateToTopView("projects")}
+                        className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-warm-clay"
+                      >
+                        管理全部项目
+                        <ArrowRightIcon className="size-3.5" />
+                      </button>
+                    </div>
+
+                    <div
+                      className="overflow-hidden rounded-xl border border-border bg-card"
+                      data-testid="workbench-projects-list"
+                    >
+                      {authorizedProjects.map((proj, index) => {
+                        const detail = snapshot.projectDetails[proj.projectId]
+                        const studyCount = detail?.studies.length ?? 0
+                        const draftCount = detail?.openDraftCount ?? 0
+                        return (
+                          <div
+                            key={proj.projectId}
+                            data-testid={`workbench-project-row-${proj.projectId}`}
+                            className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/50 ${
+                              index > 0 ? "border-t border-border" : ""
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => navigateToProject(proj.projectId, proj)}
+                              className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                            >
+                              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent text-accent-foreground">
+                                <FolderIcon className="size-4" />
+                              </span>
+                              <div className="flex min-w-0 flex-col">
+                                <span className="truncate text-sm font-semibold">
+                                  {proj.name}
+                                </span>
+                                <span className="truncate font-mono text-[11px] text-muted-foreground">
+                                  {proj.projectId} · 更新于{" "}
+                                  {formatShortTimestamp(proj.updatedAt)}
+                                </span>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                              <span>{studyCount} 项检查</span>
+                              <span
+                                className={
+                                  draftCount > 0 ? "font-medium text-warm-clay" : ""
+                                }
+                              >
+                                {draftCount} 份草稿
+                              </span>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                onClick={() =>
+                                  navigateToProject(proj.projectId, proj)
+                                }
+                              >
+                                进入项目
+                              </Button>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </section>
+                </>
+              )}
+            </div>
+          ) : null}
+
+          {/* VIEW 2: RESEARCH PROJECTS (研究项目目录) */}
+          {snapshot && effectiveView === "projects" ? (
+            <div
+              className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
+              data-testid="projects-view"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-semibold tracking-tight">
+                    研究项目
+                  </h1>
+                  <p className="text-xs text-muted-foreground">
+                    每个研究项目拥有独立的资源修订与草稿作用域，可安全导入同一源检查。
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  data-testid="projects-create-btn"
+                  onClick={() => setCreateProjectOpen(true)}
+                >
+                  <FolderPlusIcon data-icon="inline-start" />
+                  新建项目
+                </Button>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <Input
+                  type="search"
+                  placeholder="按项目名称或 ID 筛选…"
+                  value={projectsFilter}
+                  onChange={(e) => setProjectsFilter(e.target.value)}
+                  data-testid="projects-filter-input"
+                  className="max-w-sm"
+                />
+                <span className="text-xs text-muted-foreground">
+                  共 {filteredProjects.length} 个授权项目
+                </span>
+              </div>
+
+              {filteredProjects.length > 0 ? (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {filteredProjects.map((proj) => {
+                    const detail = snapshot.projectDetails[proj.projectId]
+                    return (
+                      <Card
+                        key={proj.projectId}
+                        data-testid={`project-card-${proj.projectId}`}
+                      >
+                        <CardHeader>
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent text-accent-foreground">
+                                <FolderIcon className="size-4" />
+                              </span>
+                              <div className="flex min-w-0 flex-col">
+                                <CardTitle className="truncate">
+                                  {proj.name}
+                                </CardTitle>
+                                <CardDescription className="truncate font-mono">
+                                  {proj.projectId}
+                                </CardDescription>
+                              </div>
+                            </div>
+                            <Badge variant="secondary">
+                              {detail?.studies.length ?? 0} 项检查
+                            </Badge>
+                          </div>
+                        </CardHeader>
+                        <CardContent className="flex items-center gap-4 text-xs text-muted-foreground">
+                          <span>总资源：{proj.artifactCount}</span>
+                          <span>
+                            打开草稿：{detail?.openDraftCount ?? 0}
+                          </span>
+                        </CardContent>
+                        <CardFooter>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              setImportDialogState({
+                                open: true,
+                                projectId: proj.projectId,
+                                targetVolumeRef: null,
+                                targetVolumeName: null,
+                              })
+                            }
+                          >
+                            <UploadIcon data-icon="inline-start" />
+                            导入影像
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => navigateToProject(proj.projectId, proj)}
+                            data-testid={`open-project-${proj.projectId}`}
+                          >
+                            打开项目
+                            <ArrowRightIcon data-icon="inline-end" />
+                          </Button>
+                        </CardFooter>
+                      </Card>
+                    )
+                  })}
+                </div>
+              ) : (
+                <Card className="border-dashed">
+                  <CardHeader>
+                    <CardTitle>没有匹配的研究项目</CardTitle>
+                    <CardDescription>
+                      调整筛选关键词或新建一个研究项目。
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <Button
+                      type="button"
+                      onClick={() => setCreateProjectOpen(true)}
+                    >
+                      <FolderPlusIcon data-icon="inline-start" />
+                      新建研究项目
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          ) : null}
+
+          {/* VIEW 3: IMAGING LIBRARY (跨项目影像库) */}
+          {snapshot && effectiveView === "library" ? (
+            <div
+              className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
+              data-testid="library-view"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-semibold tracking-tight">
+                    影像库
+                  </h1>
+                  <p className="text-xs text-muted-foreground">
+                    跨所有已授权项目检索 CT 体数据、实际层数、物理间距、来源修订与分割草稿状态。
+                  </p>
+                </div>
+                {authorizedProjects.length > 0 ? (
+                  <Button
+                    type="button"
+                    onClick={() =>
+                      setImportDialogState({
+                        open: true,
+                        projectId:
+                          libraryProjectFilter !== "all"
+                            ? libraryProjectFilter
+                            : authorizedProjects[0].projectId,
+                        targetVolumeRef: null,
+                        targetVolumeName: null,
+                      })
+                    }
+                  >
+                    <UploadIcon data-icon="inline-start" />
+                    导入检查
+                  </Button>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <Input
+                  type="search"
+                  placeholder="搜索检查名称、项目、修订 ID 或状态…"
+                  value={libraryFilter}
+                  onChange={(e) => setLibraryFilter(e.target.value)}
+                  data-testid="library-filter-input"
+                  className="max-w-sm"
+                />
+                <select
+                  aria-label="按项目筛选"
+                  data-testid="library-project-filter"
+                  value={libraryProjectFilter}
+                  onChange={(e) => setLibraryProjectFilter(e.target.value)}
+                  className="h-9 rounded-lg border border-input bg-background px-3 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/40"
+                >
+                  <option value="all">全部授权项目</option>
+                  {authorizedProjects.map((proj) => (
+                    <option key={proj.projectId} value={proj.projectId}>
+                      {proj.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-xs text-muted-foreground">
+                  {filteredLibraryStudies.length} 项检查
+                </span>
+              </div>
+
+              {filteredLibraryStudies.length > 0 ? (
+                <div
+                  className="overflow-hidden rounded-xl border border-border bg-card"
+                  data-testid="library-studies-list"
+                >
+                  {filteredLibraryStudies.map((study, idx) => (
+                    <div
+                      key={study.key}
+                      data-testid={`library-study-row-${study.projectId}-${study.volumeRef.id}`}
+                      className={`flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/50 ${
+                        idx > 0 ? "border-t border-border" : ""
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <div className="flex h-11 w-14 shrink-0 items-center justify-center rounded-lg bg-medical-canvas text-brand-clay">
+                          <ScanIcon className="size-5" />
+                        </div>
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-semibold">
+                              {study.name}
+                            </span>
+                            <Badge variant="outline" className="text-[11px]">
+                              {study.projectName}
+                            </Badge>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
+                            <span>{study.sliceCount} 层</span>
+                            <span>{formatSpacingMm(study.spacingMm)}</span>
+                            <span>{formatArtifactRef(study.volumeRef)}</span>
+                            {study.segmentations[0] ? (
+                              <span>
+                                SEG {formatArtifactRef(study.segmentations[0].ref)}
+                              </span>
+                            ) : null}
+                            {study.drafts.length > 0 ? (
+                              <span className="text-warm-clay">
+                                {study.drafts.length} 份草稿
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2.5">
+                        <Badge variant={statusBadgeVariant(study.status)}>
+                          {studyStatusLabel(study.status)}
+                        </Badge>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => openStudy(study)}
+                          data-testid={`library-open-study-${study.projectId}-${study.volumeRef.id}`}
+                        >
+                          打开检查
+                          <ArrowRightIcon data-icon="inline-end" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <Card className="border-dashed" data-testid="library-empty">
+                  <CardHeader>
+                    <CardTitle>暂无匹配的检查</CardTitle>
+                    <CardDescription>
+                      {authorizedProjects.length === 0
+                        ? "请先创建研究项目并流式导入 CT 与对应分割。"
+                        : "请调整筛选条件，或向项目导入新的 CT 与分割检查。"}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => navigateToTopView("workbench")}
+                    >
+                      返回工作台
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          ) : null}
+
+          {/* VIEW 4: PROJECT DETAIL (单项目检查列表与导入入口) */}
+          {snapshot && effectiveView === "project" && activeProjectId ? (
+            <div
+              className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
+              data-testid="project-detail-view"
+              data-project-id={activeProjectId}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center gap-2">
+                    <h1
+                      className="text-2xl font-semibold tracking-tight"
+                      data-testid="project-detail-title"
+                    >
+                      {activeProjectDetail?.summary.name ?? activeProjectId}
+                    </h1>
+                    <Badge variant="outline" className="font-mono text-xs">
+                      {activeProjectId}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    项目独立作用域 · 导入的 CT、分割与草稿均与其他项目完全隔离
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={isLoadingProjectDetail}
+                    onClick={() => void refreshSingleProject(activeProjectId)}
+                  >
+                    <RefreshCwIcon
+                      data-icon="inline-start"
+                      className={isLoadingProjectDetail ? "animate-spin" : undefined}
+                    />
+                    刷新项目
+                  </Button>
+                  <Button
+                    type="button"
+                    data-testid="project-import-btn"
+                    onClick={() =>
+                      setImportDialogState({
+                        open: true,
+                        projectId: activeProjectId,
+                        targetVolumeRef: null,
+                        targetVolumeName: null,
+                      })
+                    }
+                  >
+                    <UploadIcon data-icon="inline-start" />
+                    流式上传并导入 CT / 分割
+                  </Button>
+                </div>
+              </div>
+
+              {projectDetailError ? (
+                <Alert variant="destructive" data-testid="project-detail-error">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangleIcon className="size-4 shrink-0" />
+                    <AlertTitle>
+                      加载项目失败 ({projectDetailError.code})
+                    </AlertTitle>
+                  </div>
+                  <AlertDescription>{projectDetailError.message}</AlertDescription>
+                  <div className="mt-3 flex gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => void refreshSingleProject(activeProjectId)}
+                    >
+                      <RefreshCwIcon data-icon="inline-start" />
+                      重试
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => navigateToTopView("workbench")}
+                    >
+                      返回工作台
+                    </Button>
+                  </div>
+                </Alert>
+              ) : null}
+
+              {isLoadingProjectDetail && !activeProjectDetail ? (
+                <div className="flex flex-col gap-3">
+                  <Skeleton className="h-24 rounded-xl" />
+                  <Skeleton className="h-24 rounded-xl" />
+                </div>
+              ) : activeProjectDetail && activeProjectDetail.studies.length > 0 ? (
+                <div
+                  className="flex flex-col gap-3"
+                  data-testid="project-studies-list"
+                >
+                  {activeProjectDetail.studies.map((study) => (
+                    <Card
+                      key={study.key}
+                      data-testid={`project-study-card-${study.volumeRef.id}`}
+                    >
+                      <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-5">
+                        <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                          <div className="flex h-12 w-16 shrink-0 items-center justify-center rounded-lg bg-medical-canvas text-brand-clay">
+                            <ScanIcon className="size-5" />
+                          </div>
+                          <div className="flex min-w-0 flex-col gap-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="truncate text-base font-semibold">
+                                {study.name}
+                              </span>
+                              <Badge variant={statusBadgeVariant(study.status)}>
+                                {studyStatusLabel(study.status)}
+                              </Badge>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                              <span>{study.sliceCount} 层</span>
+                              <span>{formatSpacingMm(study.spacingMm)}</span>
+                              <span>来源 {formatArtifactRef(study.volumeRef)}</span>
+                              {study.segmentations[0] ? (
+                                <span>
+                                  分割 {formatArtifactRef(study.segmentations[0].ref)} (
+                                  {study.segmentations[0].segmentCount} 对象)
+                                </span>
+                              ) : null}
+                              {study.drafts.length > 0 ? (
+                                <span className="font-medium text-warm-clay">
+                                  草稿 {study.drafts[0].draftId}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              setImportDialogState({
+                                open: true,
+                                projectId: activeProjectId,
+                                targetVolumeRef: study.volumeRef,
+                                targetVolumeName: study.name,
+                              })
+                            }
+                          >
+                            <UploadIcon data-icon="inline-start" />
+                            导入 SEG
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            data-testid={`open-study-${study.volumeRef.id}`}
+                            onClick={() => openStudy(study)}
+                          >
+                            打开检查
+                            <ArrowRightIcon data-icon="inline-end" />
+                          </Button>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
+              ) : (
+                <Card
+                  className="border-dashed"
+                  data-testid="project-empty-state"
+                >
+                  <CardHeader>
+                    <CardTitle>该项目尚未导入影像检查</CardTitle>
+                    <CardDescription>
+                      点击下方按钮流式上传并导入 DICOM CT 序列（支持多文件选择）或 NIfTI 体数据，以及匹配的 DICOM SEG 分割。
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <Button
+                      type="button"
+                      data-testid="project-empty-import-btn"
+                      onClick={() =>
+                        setImportDialogState({
+                          open: true,
+                          projectId: activeProjectId,
+                          targetVolumeRef: null,
+                          targetVolumeName: null,
+                        })
+                      }
+                    >
+                      <UploadIcon data-icon="inline-start" />
+                      流式上传并导入 CT 与分割
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          ) : null}
+
+          {/* VIEW 5: STUDY WORKSPACE (中性深色医学画布 + 检查详情与独立开稿) */}
+          {snapshot && effectiveView === "study" && activeStudy && activeStudyTarget ? (
+            <StudyWorkspaceView
+              key={activeStudy.key}
+              client={client}
+              workspaceId={resolvedWorkspaceId}
+              study={activeStudy}
+              sliceIndex={activeStudyTarget.sliceIndex}
+              activeDraftId={activeStudyTarget.draftId}
+              onSliceChange={handleStudySliceChange}
+              onSelectDraft={handleSelectDraft}
+              onCreateDraft={handleCreateDraft}
+              onOpenImportSeg={(study) =>
+                setImportDialogState({
+                  open: true,
+                  projectId: study.projectId,
+                  targetVolumeRef: study.volumeRef,
+                  targetVolumeName: study.name,
+                })
+              }
+              onReturnToProject={() => navigateToProject(activeStudy.projectId)}
+              onRefreshStudy={() => refreshSingleProject(activeStudy.projectId)}
+            />
+          ) : null}
+        </main>
+      </div>
+
+      {/* Dialogs */}
+      <CreateProjectDialog
+        open={createProjectOpen}
+        onOpenChange={setCreateProjectOpen}
+        onCreateProject={handleCreateProject}
+      />
+
+      <ImportDialog
+        open={importDialogState.open}
+        onOpenChange={(open) =>
+          setImportDialogState((prev) => ({ ...prev, open }))
+        }
+        client={client}
+        workspaceId={resolvedWorkspaceId}
+        projects={authorizedProjects}
+        defaultProjectId={importDialogState.projectId ?? activeProjectId}
+        targetVolumeRef={importDialogState.targetVolumeRef}
+        targetVolumeName={importDialogState.targetVolumeName}
+        onImportSuccess={handleImportSuccess}
+        onReturnToProject={(projId) => navigateToProject(projId)}
+      />
+
+      <GlobalSearchDialog
+        open={searchOpen}
+        onOpenChange={setSearchOpen}
+        authorizedProjects={authorizedProjects}
+        authorizedStudies={authorizedStudies}
+        authorizedRecents={authorizedRecents}
+        onSelectProject={(projId) => navigateToProject(projId)}
+        onSelectStudy={(study) => openStudy(study)}
+        onSelectRecent={handleOpenRecent}
+      />
+
+      <ConnectionDialog
+        open={connectionOpen}
+        onOpenChange={setConnectionOpen}
+        connection={connection}
+        health={snapshot?.health ?? null}
+        isConnecting={isLoadingWorkspace}
+        onApplyConnection={handleApplyConnection}
+      />
+    </div>
+  )
+}
+
+export function App(props: StudioAppProps = {}) {
+  const existingTheme = useOptionalTheme()
+  if (existingTheme) {
+    return <StudioWorkbenchShell {...props} />
+  }
+  return (
+    <ThemeProvider defaultTheme="light" storageKey="medical-spatial-studio-theme">
+      <StudioWorkbenchShell {...props} />
+    </ThemeProvider>
   )
 }
 
