@@ -853,7 +853,7 @@ export interface ProjectExportSubmission {
 
 export interface ProjectImportOptions {
   readonly workspaceId?: string
-  readonly bundleBytes?: Uint8Array | ArrayBuffer
+  readonly bundleBytes?: Uint8Array | ArrayBuffer | Blob
   readonly source?: ProjectImportSource
   readonly projectId?: string
   readonly projectName?: string
@@ -8971,9 +8971,9 @@ export class MedicalSpatialClient {
         qs.set("maxImportEntries", String(options.maxImportEntries))
       }
 
-      const rawBytes =
-        options.bundleBytes instanceof Uint8Array
-          ? new Uint8Array(options.bundleBytes)
+      const bodyPayload: BodyInit =
+        options.bundleBytes instanceof Blob
+          ? options.bundleBytes
           : new Uint8Array(options.bundleBytes)
 
       const res = await this.fetchImpl(
@@ -8984,7 +8984,7 @@ export class MedicalSpatialClient {
             "Content-Type": PROJECT_PACKAGE_MEDIA_TYPE,
             "Idempotency-Key": idempotencyKey,
           }),
-          body: rawBytes,
+          body: bodyPayload,
           signal: options.signal,
         },
       )

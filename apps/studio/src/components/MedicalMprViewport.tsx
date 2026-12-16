@@ -18,6 +18,7 @@ import type {
   StudioContourPreview,
   StudioUnconfirmedPreview,
 } from "@/lib/studio-draft-controller"
+import type { GeometryPreviewOverlaySpec } from "@/lib/studio-geometry-controller"
 import {
   type MprPlane,
   PLANE_ACCENT_HEX,
@@ -102,6 +103,7 @@ export interface MedicalMprViewportProps {
   readonly activeCommentRoiPoints?: readonly Vec2[]
   readonly relocatedCommentAnchor?: ActiveRelocatedAnchorState | null
   readonly reviewDiffOverlay?: ReviewDiffOverlaySpec | null
+  readonly geometryPreviewOverlay?: GeometryPreviewOverlaySpec | null
   readonly storeRevision: number
   readonly viewportRevision: number
   readonly presenceEdgeHighlight?: "none" | "navigate"
@@ -190,6 +192,7 @@ export function MedicalMprViewport({
   activeCommentRoiPoints = [],
   relocatedCommentAnchor = null,
   reviewDiffOverlay = null,
+  geometryPreviewOverlay = null,
   storeRevision,
   viewportRevision,
   presenceEdgeHighlight = "none",
@@ -863,6 +866,177 @@ export function MedicalMprViewport({
       ctx.restore()
     }
 
+    // Draw MS-62 display-only Geometry Workbench spatial previews (STRICTLY canvasRef only, NEVER offscreenRef!)
+    if (geometryPreviewOverlay && geometryPreviewOverlay.kind !== "none") {
+      ctx.save()
+      const accentColor =
+        geometryPreviewOverlay.badgeKind === "formal" ? "#34d399" : "#f59e0b"
+      ctx.strokeStyle = accentColor
+      ctx.fillStyle = accentColor
+
+      if (
+        geometryPreviewOverlay.kind === "distance" &&
+        geometryPreviewOverlay.distance
+      ) {
+        const { pointALps, pointBLps, distanceMm } =
+          geometryPreviewOverlay.distance
+        const voxA = worldLPSToVoxel(store.grid, pointALps)
+        const voxB = worldLPSToVoxel(store.grid, pointBLps)
+        const pxA = voxelToPlanePixel(store.grid, plane, voxA)
+        const pxB = voxelToPlanePixel(store.grid, plane, voxB)
+        const [ax, ay] = mapImagePixelToLocalPoint(
+          pxA[0],
+          pxA[1],
+          drawRect,
+          planeDesc,
+        )
+        const [bx, by] = mapImagePixelToLocalPoint(
+          pxB[0],
+          pxB[1],
+          drawRect,
+          planeDesc,
+        )
+        ctx.lineWidth = 2
+        ctx.setLineDash(
+          geometryPreviewOverlay.badgeKind === "formal" ? [] : [6, 4],
+        )
+        ctx.beginPath()
+        ctx.moveTo(ax, ay)
+        ctx.lineTo(bx, by)
+        ctx.stroke()
+        ctx.setLineDash([])
+        for (const [px, py] of [
+          [ax, ay],
+          [bx, by],
+        ] as const) {
+          ctx.beginPath()
+          ctx.arc(px, py, 4, 0, Math.PI * 2)
+          ctx.fill()
+        }
+        ctx.font = "11px ui-monospace, monospace"
+        ctx.fillText(
+          `${geometryPreviewOverlay.badgeKind === "formal" ? "正式" : "预览"} ${distanceMm.toFixed(2)} mm`,
+          (ax + bx) / 2 + 6,
+          (ay + by) / 2 - 6,
+        )
+      } else if (
+        geometryPreviewOverlay.kind === "components" &&
+        geometryPreviewOverlay.component
+      ) {
+        const comp = geometryPreviewOverlay.component
+        const voxC = worldLPSToVoxel(store.grid, comp.centroidLPS)
+        const pxC = voxelToPlanePixel(store.grid, plane, voxC)
+        const [cxC, cyC] = mapImagePixelToLocalPoint(
+          pxC[0],
+          pxC[1],
+          drawRect,
+          planeDesc,
+        )
+        const [x0, y0, z0, x1, y1, z1] = comp.bboxIjk
+        const pxMin = voxelToPlanePixel(store.grid, plane, [x0, y0, z0])
+        const pxMax = voxelToPlanePixel(store.grid, plane, [
+          Math.max(x0, x1 - 1),
+          Math.max(y0, y1 - 1),
+          Math.max(z0, z1 - 1),
+        ])
+        const [rx0, ry0] = mapImagePixelToLocalPoint(
+          pxMin[0],
+          pxMin[1],
+          drawRect,
+          planeDesc,
+        )
+        const [rx1, ry1] = mapImagePixelToLocalPoint(
+          pxMax[0],
+          pxMax[1],
+          drawRect,
+          planeDesc,
+        )
+        ctx.lineWidth = 1.75
+        ctx.setLineDash([4, 3])
+        ctx.strokeRect(
+          Math.min(rx0, rx1),
+          Math.min(ry0, ry1),
+          Math.max(4, Math.abs(rx1 - rx0)),
+          Math.max(4, Math.abs(ry1 - ry0)),
+        )
+        ctx.setLineDash([])
+        ctx.beginPath()
+        ctx.arc(cxC, cyC, 4.5, 0, Math.PI * 2)
+        ctx.stroke()
+      } else if (
+        geometryPreviewOverlay.kind === "split-plane" &&
+        geometryPreviewOverlay.splitPlane
+      ) {
+        const { originLPS, normalLPS } = geometryPreviewOverlay.splitPlane
+        const mapping = computePlaneObservationMapping(
+          store.grid,
+          plane,
+          sliceIndex,
+          viewportRevision,
+          segmentationRef,
+        )
+        const sU = mapping.stepULPS
+        const sV = mapping.stepVLPS
+        const oS = mapping.originLPS
+        // Plane equation on this slice: a*u + b*v + c = 0
+        const a =
+          sU[0] * normalLPS[0] + sU[1] * normalLPS[1] + sU[2] * normalLPS[2]
+        const b =
+          sV[0] * normalLPS[0] + sV[1] * normalLPS[1] + sV[2] * normalLPS[2]
+        const c =
+          (oS[0] - originLPS[0]) * normalLPS[0] +
+          (oS[1] - originLPS[1]) * normalLPS[1] +
+          (oS[2] - originLPS[2]) * normalLPS[2]
+        const w = planeDesc.width
+        const h = planeDesc.height
+        const pts: Array<[number, number]> = []
+        if (Math.abs(b) > 1e-6) {
+          const vAt0 = -c / b
+          if (vAt0 >= 0 && vAt0 <= h) pts.push([0, vAt0])
+          const vAtW = -(a * w + c) / b
+          if (vAtW >= 0 && vAtW <= h) pts.push([w, vAtW])
+        }
+        if (Math.abs(a) > 1e-6) {
+          const uAt0 = -c / a
+          if (uAt0 >= 0 && uAt0 <= w) pts.push([uAt0, 0])
+          const uAtH = -(b * h + c) / a
+          if (uAtH >= 0 && uAtH <= w) pts.push([uAtH, h])
+        }
+        if (pts.length >= 2) {
+          const [p0x, p0y] = mapImagePixelToLocalPoint(
+            pts[0][0],
+            pts[0][1],
+            drawRect,
+            planeDesc,
+          )
+          const [p1x, p1y] = mapImagePixelToLocalPoint(
+            pts[1][0],
+            pts[1][1],
+            drawRect,
+            planeDesc,
+          )
+          ctx.lineWidth = 2
+          ctx.setLineDash(
+            geometryPreviewOverlay.badgeKind === "formal" ? [] : [7, 4],
+          )
+          ctx.beginPath()
+          ctx.moveTo(p0x, p0y)
+          ctx.lineTo(p1x, p1y)
+          ctx.stroke()
+          ctx.setLineDash([])
+          ctx.font = "11px ui-monospace, monospace"
+          ctx.fillText(
+            geometryPreviewOverlay.badgeKind === "formal"
+              ? "正式切面"
+              : "预览切面（非正式）",
+            (p0x + p1x) / 2 + 6,
+            (p0y + p1y) / 2 - 6,
+          )
+        }
+      }
+      ctx.restore()
+    }
+
     // Draw physical-mm brush / erase cursor ring on canvas (never occludes edge markers)
     if (
       hoverPixel &&
@@ -907,6 +1081,7 @@ export function MedicalMprViewport({
     activeCommentRoiPoints,
     relocatedCommentAnchor,
     reviewDiffOverlay,
+    geometryPreviewOverlay,
     activeTool,
     hoverPixel,
     brushRadiusMm,

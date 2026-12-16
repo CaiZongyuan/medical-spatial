@@ -2,6 +2,7 @@ import type {
   ArtifactRef,
   DraftRecord,
   HealthResponse,
+  ProjectImportProvenanceRecord,
   ProjectSummary,
   RegularGrid,
 } from "@medical-spatial/contracts"
@@ -80,6 +81,7 @@ export interface StudioProjectDetail {
   readonly totalArtifactCount: number
   readonly openDraftCount: number
   readonly availableOperationIds: readonly string[]
+  readonly importProvenance?: ProjectImportProvenanceRecord | null
 }
 
 export interface StudioRecentPosition {

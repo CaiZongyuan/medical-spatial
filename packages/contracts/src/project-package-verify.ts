@@ -1475,13 +1475,26 @@ export function verifyProjectBundleManifest(params: {
         rev.payload.targetVolume ?? rev.payload.volumeRef,
       )
       if (segGrid && targetVolRef.success) {
+        const resampleMeta =
+          rev.payload.resampleMetadata !== null &&
+          typeof rev.payload.resampleMetadata === "object"
+            ? (rev.payload.resampleMetadata as Record<string, unknown>)
+            : null
+        const isExplicitlyResampledSegmentation =
+          resampleMeta !== null &&
+          typeof resampleMeta.algorithmId === "string" &&
+          resampleMeta.algorithmId.startsWith("spatial.resample.")
         const targetVolRev = revBySourceKey.get(
           `${targetVolRef.data.id}@${targetVolRef.data.revision}`,
         )
         const targetVolGrid = targetVolRev
           ? validatedGridByRevPkgRef.get(targetVolRev.pkgRef)
           : undefined
-        if (targetVolGrid && !gridsAlign(segGrid, targetVolGrid)) {
+        if (
+          !isExplicitlyResampledSegmentation &&
+          targetVolGrid &&
+          !gridsAlign(segGrid, targetVolGrid)
+        ) {
           issues.push({
             code: "INVALID_SPATIAL_GRID",
             severity: "error",

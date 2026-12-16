@@ -33,6 +33,10 @@ import { ConnectionDialog } from "@/components/ConnectionDialog"
 import { CreateProjectDialog } from "@/components/CreateProjectDialog"
 import { GlobalSearchDialog } from "@/components/GlobalSearchDialog"
 import { ImportDialog } from "@/components/ImportDialog"
+import {
+  ProjectExchangePanel,
+  ProjectImportDialog,
+} from "@/components/ProjectExchangePanel"
 import { ResearchHistoryView } from "@/components/ResearchHistoryView"
 import {
   StudyWorkspaceView,
@@ -212,6 +216,7 @@ function StudioWorkbenchShell({
 
   // Dialog states
   const [createProjectOpen, setCreateProjectOpen] = React.useState(false)
+  const [projectImportOpen, setProjectImportOpen] = React.useState(false)
   const [searchOpen, setSearchOpen] = React.useState(false)
   const [connectionOpen, setConnectionOpen] = React.useState(false)
   const [importDialogState, setImportDialogState] = React.useState<{
@@ -1847,6 +1852,15 @@ function StudioWorkbenchShell({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="workbench-import-bundle-btn"
+                    onClick={() => setProjectImportOpen(true)}
+                  >
+                    <UploadIcon data-icon="inline-start" />
+                    导入项目包
+                  </Button>
                   {authorizedProjects.length > 0 ? (
                     <Button
                       type="button"
@@ -1897,6 +1911,15 @@ function StudioWorkbenchShell({
                     >
                       <FolderPlusIcon data-icon="inline-start" />
                       创建首个研究项目
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      data-testid="empty-import-bundle-btn"
+                      onClick={() => setProjectImportOpen(true)}
+                    >
+                      <UploadIcon data-icon="inline-start" />
+                      导入项目包 (.msproj.tar)
                     </Button>
                     <Button
                       type="button"
@@ -2091,14 +2114,25 @@ function StudioWorkbenchShell({
                     每个研究项目拥有独立的资源修订与草稿作用域，可安全导入同一源检查。
                   </p>
                 </div>
-                <Button
-                  type="button"
-                  data-testid="projects-create-btn"
-                  onClick={() => setCreateProjectOpen(true)}
-                >
-                  <FolderPlusIcon data-icon="inline-start" />
-                  新建项目
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="projects-import-bundle-btn"
+                    onClick={() => setProjectImportOpen(true)}
+                  >
+                    <UploadIcon data-icon="inline-start" />
+                    导入项目包 (.msproj.tar)
+                  </Button>
+                  <Button
+                    type="button"
+                    data-testid="projects-create-btn"
+                    onClick={() => setCreateProjectOpen(true)}
+                  >
+                    <FolderPlusIcon data-icon="inline-start" />
+                    新建项目
+                  </Button>
+                </div>
               </div>
 
               <div className="flex items-center gap-3">
@@ -2547,6 +2581,40 @@ function StudioWorkbenchShell({
                   </CardContent>
                 </Card>
               )}
+
+              {/* MS-62 (WEB-01.a) Project Migration, Provenance & Restricted Exchange */}
+              {activeProjectDetail ? (
+                <ProjectExchangePanel
+                  mode="project"
+                  client={client}
+                  workspaceId={resolvedWorkspaceId}
+                  projectId={activeProjectId}
+                  projectName={activeProjectDetail.summary.name}
+                  initialProvenance={activeProjectDetail.importProvenance ?? null}
+                  segmentations={activeProjectDetail.studies.flatMap(
+                    (s) => s.segmentations,
+                  )}
+                  onOpenRestrictedImport={() =>
+                    setImportDialogState({
+                      open: true,
+                      projectId: activeProjectId,
+                      targetVolumeRef: null,
+                      targetVolumeName: null,
+                    })
+                  }
+                  onOpenProject={(pid) => navigateToProject(pid)}
+                  onProjectImported={async (out) => {
+                    await refreshWorkspace(undefined, {
+                      preserveCurrentRoute: true,
+                    })
+                    await refreshSingleProject(out.projectId)
+                  }}
+                  onSubmittedAsIsReview={async () => {
+                    await refreshSingleProject(activeProjectId)
+                    await refreshProjectReviewQueue(activeProjectId)
+                  }}
+                />
+              ) : null}
             </div>
           ) : null}
 
@@ -2813,6 +2881,8 @@ function StudioWorkbenchShell({
               onReturnToProject={() => navigateToProject(activeStudy.projectId)}
               onRefreshStudy={() => refreshSingleProject(activeStudy.projectId)}
               onUnauthorized={() => setConnectionOpen(true)}
+              projectImportProvenance={activeProjectDetail?.importProvenance ?? null}
+              onOpenProject={(pid) => navigateToProject(pid)}
             />
           ) : null}
         </main>
@@ -2842,6 +2912,17 @@ function StudioWorkbenchShell({
         open={createProjectOpen}
         onOpenChange={setCreateProjectOpen}
         onCreateProject={handleCreateProject}
+      />
+
+      <ProjectImportDialog
+        open={projectImportOpen}
+        onOpenChange={setProjectImportOpen}
+        client={client}
+        workspaceId={resolvedWorkspaceId}
+        onOpenProject={(pid) => navigateToProject(pid)}
+        onProjectImported={async () => {
+          await refreshWorkspace(undefined, { preserveCurrentRoute: true })
+        }}
       />
 
       <ImportDialog
