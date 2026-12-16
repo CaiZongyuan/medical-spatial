@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from .exceptions import ValidationError
+from .exceptions import PermissionDeniedError, ValidationError
 
 SCHEMA_VERSION: int = 1
 SERVICE_PROTOCOL_VERSION: int = 1
@@ -151,9 +151,10 @@ class ServiceDiscovery:
 
 def format_loopback_base_url(host: str, port: int) -> str:
     if host not in LOOPBACK_HOSTS:
-        raise ValidationError(
-            f'Core service host must be a loopback address ("127.0.0.1", "localhost", or "::1").',
+        raise PermissionDeniedError(
+            'Core service host must be a loopback address ("127.0.0.1", "localhost", or "::1").',
             code="PERMISSION_DENIED",
+            http_status=403,
             details={"host": host},
         )
     if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
@@ -445,3 +446,173 @@ def world_lps_to_pixel(
         "planeDistanceMm": plane_distance_mm,
         "projectedLPS": list(projected),
     }
+
+
+def voxel_xyz_to_world_lps(
+    voxel_to_world: Sequence[float],
+    x: float,
+    y: float,
+    z: float,
+) -> tuple[float, float, float]:
+    """
+    Map a 3D voxel center coordinate `(x, y, z)` into patient LPS millimeters using
+    a row-major 4x4 `voxelToWorld` affine matrix (pure Python, zero NumPy).
+    """
+    if len(voxel_to_world) != 16:
+        raise ValidationError(
+            "voxel_to_world must contain exactly 16 numbers.",
+            code="INVALID_ARGUMENT",
+            details={"field": "voxelToWorld"},
+        )
+    if not (_is_finite_number(x) and _is_finite_number(y) and _is_finite_number(z)):
+        raise ValidationError(
+            "Voxel coordinates (x, y, z) must be finite numbers.",
+            code="INVALID_ARGUMENT",
+        )
+    m = [float(v) for v in voxel_to_world]
+    fx, fy, fz = float(x), float(y), float(z)
+    wx = m[0] * fx + m[1] * fy + m[2] * fz + m[3]
+    wy = m[4] * fx + m[5] * fy + m[6] * fz + m[7]
+    wz = m[8] * fx + m[9] * fy + m[10] * fz + m[11]
+    return (_normalize_zero(wx), _normalize_zero(wy), _normalize_zero(wz))
+
+
+def validate_roi_ijk(
+    roi_ijk: Sequence[int],
+    dimensions_xyz: Sequence[int],
+    *,
+    field_name: str = "roiIjk",
+) -> tuple[int, int, int, int, int, int]:
+    """Validate a half-open 3D voxel ROI `[x0, x1, y0, y1, z0, z1]` within `[nx, ny, nz]`."""
+    if not isinstance(roi_ijk, (list, tuple)) or len(roi_ijk) != 6 or not all(_is_int(v) for v in roi_ijk):
+        raise ValidationError(
+            f"{field_name} must be a 6-element integer sequence [x0, x1, y0, y1, z0, z1].",
+            code="INVALID_ARGUMENT",
+            details={"field": field_name},
+        )
+    x0, x1, y0, y1, z0, z1 = (int(v) for v in roi_ijk)
+    nx, ny, nz = (int(v) for v in dimensions_xyz)
+    if not (0 <= x0 < x1 <= nx and 0 <= y0 < y1 <= ny and 0 <= z0 < z1 <= nz):
+        raise ValidationError(
+            f"{field_name} {[x0, x1, y0, y1, z0, z1]} must satisfy 0 <= start < end within grid {[nx, ny, nz]}.",
+            code="INVALID_ARGUMENT",
+            details={
+                "field": field_name,
+                "roiIjk": [x0, x1, y0, y1, z0, z1],
+                "dimensionsXYZ": [nx, ny, nz],
+                "reason": "OUT_OF_GRID_BOUNDS",
+            },
+        )
+    return (x0, x1, y0, y1, z0, z1)
+
+
+def compute_roi_grid(
+    source_grid: Mapping[str, Any],
+    roi_ijk: Sequence[int],
+) -> tuple[dict[str, Any], list[float]]:
+    """
+    Compute the exact local `RegularGrid` and `cropToSourceAffine` for a half-open
+    ROI `[x0, x1, y0, y1, z0, z1]` inside `source_grid`:
+        local_voxel_to_world = source_voxel_to_world @ T(x0, y0, z0)
+    Matches Core's `algorithm.readRoiInput` and `segmentation.readMask` exact float64 arithmetic.
+    """
+    validated = validate_regular_grid(source_grid)
+    dims = validated["dimensionsXYZ"]
+    x0, x1, y0, y1, z0, z1 = validate_roi_ijk(roi_ijk, dims)
+    rx, ry, rz = x1 - x0, y1 - y0, z1 - z0
+    m = [float(v) for v in validated["voxelToWorld"]]
+    ox, oy, oz = voxel_xyz_to_world_lps(m, x0, y0, z0)
+
+    roi_mat = [
+        _normalize_zero(m[0]),
+        _normalize_zero(m[1]),
+        _normalize_zero(m[2]),
+        ox,
+        _normalize_zero(m[4]),
+        _normalize_zero(m[5]),
+        _normalize_zero(m[6]),
+        oy,
+        _normalize_zero(m[8]),
+        _normalize_zero(m[9]),
+        _normalize_zero(m[10]),
+        oz,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+    crop_to_source_affine = [
+        1.0, 0.0, 0.0, _normalize_zero(float(x0)),
+        0.0, 1.0, 0.0, _normalize_zero(float(y0)),
+        0.0, 0.0, 1.0, _normalize_zero(float(z0)),
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    roi_grid = {
+        "schemaVersion": SCHEMA_VERSION,
+        "spatial": dict(validated["spatial"]),
+        "dimensionsXYZ": [rx, ry, rz],
+        "voxelToWorld": roi_mat,
+        "storageOrder": str(validated["storageOrder"]),
+        "dtype": str(validated["dtype"]),
+    }
+    return roi_grid, crop_to_source_affine
+
+
+def assert_grids_match(
+    actual_grid: Mapping[str, Any],
+    expected_grid: Mapping[str, Any],
+    *,
+    atol: float = 1e-9,
+    operation_id: str | None = None,
+) -> None:
+    """Verify two RegularGrid definitions share identical spatial frame, dimensions, storage order, and affine."""
+    left = validate_regular_grid(actual_grid)
+    right = validate_regular_grid(expected_grid)
+
+    if left["spatial"]["frameId"] != right["spatial"]["frameId"]:
+        raise ValidationError(
+            "Spatial frameId mismatch between local grid and target segmentation grid.",
+            code="SPATIAL_MISMATCH",
+            http_status=422,
+            details={
+                "reason": "FRAME_ID_MISMATCH",
+                "actualFrameId": left["spatial"]["frameId"],
+                "expectedFrameId": right["spatial"]["frameId"],
+            },
+            operation_id=operation_id,
+        )
+    if list(left["dimensionsXYZ"]) != list(right["dimensionsXYZ"]):
+        raise ValidationError(
+            f"Grid dimensionsXYZ mismatch: {list(left['dimensionsXYZ'])} != {list(right['dimensionsXYZ'])}.",
+            code="SPATIAL_MISMATCH",
+            http_status=422,
+            details={
+                "reason": "DIMENSIONS_MISMATCH",
+                "actualDimensionsXYZ": list(left["dimensionsXYZ"]),
+                "expectedDimensionsXYZ": list(right["dimensionsXYZ"]),
+            },
+            operation_id=operation_id,
+        )
+    if left["storageOrder"] != right["storageOrder"]:
+        raise ValidationError(
+            f"Grid storageOrder mismatch: {left['storageOrder']!r} != {right['storageOrder']!r}.",
+            code="SPATIAL_MISMATCH",
+            http_status=422,
+            details={"reason": "STORAGE_ORDER_MISMATCH"},
+            operation_id=operation_id,
+        )
+    left_m = [float(v) for v in left["voxelToWorld"]]
+    right_m = [float(v) for v in right["voxelToWorld"]]
+    max_diff = max(abs(a - b) for a, b in zip(left_m, right_m, strict=True))
+    if max_diff > atol:
+        raise ValidationError(
+            f"Grid voxelToWorld affine mismatch (max entry delta {max_diff:.3e} > {atol:.1e}).",
+            code="SPATIAL_MISMATCH",
+            http_status=422,
+            details={
+                "reason": "AFFINE_MISMATCH",
+                "maxEntryDelta": max_diff,
+                "tolerance": atol,
+            },
+            operation_id=operation_id,
+        )

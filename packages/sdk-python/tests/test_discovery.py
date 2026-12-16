@@ -8,6 +8,7 @@ import pytest
 
 from medical_spatial import (
     MedicalSpatialClient,
+    PermissionDeniedError,
     ServiceUnreachableError,
     UpgradeRequiredError,
     ValidationError,
@@ -145,9 +146,30 @@ def test_discover_service_rejects_secret_fields_and_non_loopback_host(tmp_path: 
             "workspaceId": "ws-disc-01",
         },
     )
-    with pytest.raises(ValidationError) as exc_info:
+    with pytest.raises(PermissionDeniedError) as exc_info:
         discover_service(tmp_path, verify_health=False)
     assert exc_info.value.code == "PERMISSION_DENIED"
+    assert exc_info.value.http_status == 403
+
+    # Nested secret fields must also be rejected recursively
+    _write_discovery(
+        tmp_path,
+        {
+            "schemaVersion": 1,
+            "protocolVersion": 1,
+            "serviceId": "svc-nested-leak",
+            "pid": 2222,
+            "host": "127.0.0.1",
+            "port": 45813,
+            "workspaceId": "ws-disc-01",
+            "metadata": {"nested": [{"sessionCookie": "must-not-exist"}]},
+        },
+    )
+    with pytest.raises(ValidationError) as nested_exc:
+        discover_service(tmp_path, verify_health=False)
+    assert nested_exc.value.code == "INVALID_ARGUMENT"
+    assert nested_exc.value.details is not None
+    assert "sessionCookie" in nested_exc.value.details["field"]
 
 
 def test_discover_service_missing_file_never_leaks_local_paths(tmp_path: Path) -> None:
