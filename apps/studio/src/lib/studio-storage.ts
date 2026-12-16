@@ -18,6 +18,7 @@ const VALID_VIEWS = new Set<StudioView>([
   "workbench",
   "projects",
   "library",
+  "reviews",
   "project",
   "study",
 ])

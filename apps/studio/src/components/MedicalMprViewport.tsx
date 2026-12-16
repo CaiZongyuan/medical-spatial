@@ -7,6 +7,13 @@ import type {
   Vec2,
   Vec3,
 } from "@medical-spatial/contracts"
+import { worldLPSToVoxel } from "@medical-spatial/spatial"
+import type {
+  ActiveRelocatedAnchorState,
+  ReviewDiffOverlayMode,
+  StagedPointSpatialAnchor,
+  StagedSpatialAnchor,
+} from "@/lib/studio-comment-review-controller"
 import type {
   StudioContourPreview,
   StudioUnconfirmedPreview,
@@ -16,11 +23,14 @@ import {
   PLANE_ACCENT_HEX,
   PLANE_LABEL_ZH,
   type StudioToolId,
+  clampVoxel,
   computePhysicalScaleBar,
   computePlaneObservationMapping,
+  computePointRoiBoundsLPS,
   computeViewportDrawRect,
   describePlaneGeometry,
   getSliceIndexForPlane,
+  isCommentAnchorTool,
   isContourTool,
   mapImagePixelToLocalPoint,
   mapLocalPointToImagePixel,
@@ -62,6 +72,13 @@ export interface ContourCommitPayload {
   readonly normalLPS: Vec3
 }
 
+export interface ReviewDiffOverlaySpec {
+  readonly baselineRef: ArtifactRef
+  readonly candidateRef: ArtifactRef
+  readonly segmentIds: readonly string[]
+  readonly mode: ReviewDiffOverlayMode
+}
+
 export interface MedicalMprViewportProps {
   readonly store: StudioVolumeStore
   readonly plane: MprPlane
@@ -81,6 +98,10 @@ export interface MedicalMprViewportProps {
   readonly unconfirmedPreviews: readonly StudioUnconfirmedPreview[]
   readonly pendingContour: StudioContourPreview | null
   readonly activeContourPoints: readonly Vec2[]
+  readonly stagedCommentAnchor?: StagedSpatialAnchor | null
+  readonly activeCommentRoiPoints?: readonly Vec2[]
+  readonly relocatedCommentAnchor?: ActiveRelocatedAnchorState | null
+  readonly reviewDiffOverlay?: ReviewDiffOverlaySpec | null
   readonly storeRevision: number
   readonly viewportRevision: number
   readonly presenceEdgeHighlight?: "none" | "navigate"
@@ -94,6 +115,13 @@ export interface MedicalMprViewportProps {
   readonly onCommitStroke?: (payload: StrokeCommitPayload) => void
   readonly onAddContourPoint?: (plane: MprPlane, pointPixel: Vec2) => void
   readonly onCommitContour?: (payload: ContourCommitPayload) => void
+  readonly onPlaceCommentPoint?: (payload: StagedPointSpatialAnchor) => void
+  readonly onAddCommentRoiPoint?: (
+    plane: MprPlane,
+    sliceIndex: number,
+    pointPixel: Vec2,
+  ) => void
+  readonly onFinalizeCommentRoi?: (plane: MprPlane, sliceIndex: number) => void
   readonly onRegisterRenderLayerCapture?: (
     plane: MprPlane,
     capture:
@@ -154,6 +182,10 @@ export function MedicalMprViewport({
   unconfirmedPreviews,
   pendingContour,
   activeContourPoints,
+  stagedCommentAnchor = null,
+  activeCommentRoiPoints = [],
+  relocatedCommentAnchor = null,
+  reviewDiffOverlay = null,
   storeRevision,
   viewportRevision,
   presenceEdgeHighlight = "none",
@@ -167,11 +199,15 @@ export function MedicalMprViewport({
   onCommitStroke,
   onAddContourPoint,
   onCommitContour,
+  onPlaceCommentPoint,
+  onAddCommentRoiPoint,
+  onFinalizeCommentRoi,
   onRegisterRenderLayerCapture,
 }: MedicalMprViewportProps) {
   const stageRef = React.useRef<HTMLDivElement | null>(null)
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const offscreenRef = React.useRef<HTMLCanvasElement | null>(null)
+  const diffOffscreenRef = React.useRef<HTMLCanvasElement | null>(null)
 
   const [stageSize, setStageSize] = React.useState<{ width: number; height: number }>({
     width: isPrimary ? 640 : 420,
@@ -249,7 +285,12 @@ export function MedicalMprViewport({
   React.useEffect(() => {
     if (plane === "axial") {
       void store.ensureAxialSlice(sliceIndex)
-      if (showOverlay && segmentationRef) {
+      if (reviewDiffOverlay) {
+        for (const segId of reviewDiffOverlay.segmentIds) {
+          void store.ensureAxialMaskSlice(reviewDiffOverlay.baselineRef, segId, sliceIndex)
+          void store.ensureAxialMaskSlice(reviewDiffOverlay.candidateRef, segId, sliceIndex)
+        }
+      } else if (showOverlay && segmentationRef) {
         for (const layer of segmentLayers) {
           if (layer.visible) {
             void store.ensureAxialMaskSlice(segmentationRef, layer.segmentId, sliceIndex)
@@ -257,7 +298,7 @@ export function MedicalMprViewport({
         }
       }
     }
-  }, [store, plane, sliceIndex, showOverlay, segmentationRef, segmentLayers])
+  }, [store, plane, sliceIndex, showOverlay, segmentationRef, segmentLayers, reviewDiffOverlay])
 
   const drawRect = React.useMemo(
     () => computeViewportDrawRect(stageSize.width, stageSize.height, planeDesc, zoom, pan, 28),
@@ -324,7 +365,7 @@ export function MedicalMprViewport({
           rgba[p + 3] = 255
         }
 
-        // Blend visible authoritative segment masks
+        // Keep offscreenRef strictly pure CT + authoritative segmentLayers (NEVER mutated by reviewDiffOverlay -> bit-exact viewer.snapshot parity!)
         if (showOverlay && segmentationRef) {
           for (const layer of segmentLayers) {
             if (!layer.visible || layer.opacity <= 0) continue
@@ -387,9 +428,93 @@ export function MedicalMprViewport({
         }
 
         offCtx.putImageData(img, 0, 0)
+
+        // Display-only review diff overlay canvas (Cyan=Added, Orange=Removed, Yellow=Retained) composited onto canvasRef without touching offscreenRef
+        let displaySource: HTMLCanvasElement = off
+        if (reviewDiffOverlay && showOverlay) {
+          let diffOff = diffOffscreenRef.current
+          if (!diffOff) {
+            diffOff = document.createElement("canvas")
+            diffOffscreenRef.current = diffOff
+          }
+          if (diffOff.width !== planeDesc.width || diffOff.height !== planeDesc.height) {
+            diffOff.width = planeDesc.width
+            diffOff.height = planeDesc.height
+          }
+          const diffCtx = diffOff.getContext("2d")
+          if (diffCtx) {
+            const diffImg = diffCtx.createImageData(planeDesc.width, planeDesc.height)
+            const drgba = diffImg.data
+            for (let i = 0; i < hu.length; i += 1) {
+              const raw = (hu[i] - low) * invW
+              const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
+              const p = i * 4
+              drgba[p] = v
+              drgba[p + 1] = v
+              drgba[p + 2] = v
+              drgba[p + 3] = 255
+            }
+            const blendDiff = (
+              baseMask: Uint8Array | null,
+              candMask: Uint8Array | null,
+            ) => {
+              const len = hu.length
+              for (let i = 0; i < len; i += 1) {
+                const b = baseMask ? baseMask[i] !== 0 : false
+                const c = candMask ? candMask[i] !== 0 : false
+                if (reviewDiffOverlay.mode === "baseline") {
+                  if (!b) continue
+                  const p = i * 4
+                  drgba[p] = Math.round(drgba[p] * 0.45 + 234 * 0.55)
+                  drgba[p + 1] = Math.round(drgba[p + 1] * 0.45 + 179 * 0.55)
+                  drgba[p + 2] = Math.round(drgba[p + 2] * 0.45 + 8 * 0.55)
+                } else if (reviewDiffOverlay.mode === "candidate") {
+                  if (!c) continue
+                  const p = i * 4
+                  drgba[p] = Math.round(drgba[p] * 0.45 + 6 * 0.55)
+                  drgba[p + 1] = Math.round(drgba[p + 1] * 0.45 + 182 * 0.55)
+                  drgba[p + 2] = Math.round(drgba[p + 2] * 0.45 + 212 * 0.55)
+                } else {
+                  if (!b && !c) continue
+                  const p = i * 4
+                  const [r, g, bl, alpha] =
+                    c && !b
+                      ? [6, 182, 212, 0.72]
+                      : b && !c
+                        ? [249, 115, 22, 0.72]
+                        : [234, 179, 8, 0.35]
+                  const invAlpha = 1 - alpha
+                  drgba[p] = Math.round(drgba[p] * invAlpha + r * alpha)
+                  drgba[p + 1] = Math.round(drgba[p + 1] * invAlpha + g * alpha)
+                  drgba[p + 2] = Math.round(drgba[p + 2] * invAlpha + bl * alpha)
+                }
+              }
+            }
+            for (const segId of reviewDiffOverlay.segmentIds) {
+              const baseMask = store.extractPlaneMask(
+                reviewDiffOverlay.baselineRef,
+                segId,
+                plane,
+                sliceIndex,
+              )
+              const candMask = store.extractPlaneMask(
+                reviewDiffOverlay.candidateRef,
+                segId,
+                plane,
+                sliceIndex,
+              )
+              if (baseMask || candMask) {
+                blendDiff(baseMask, candMask)
+              }
+            }
+            diffCtx.putImageData(diffImg, 0, 0)
+            displaySource = diffOff
+          }
+        }
+
         ctx.imageSmoothingEnabled = zoom < 2.5
         ctx.drawImage(
-          off,
+          displaySource,
           drawRect.drawX,
           drawRect.drawY,
           drawRect.drawW,
@@ -514,6 +639,156 @@ export function MedicalMprViewport({
       ctx.restore()
     }
 
+    // Draw in-progress spatial comment ROI polygon vertices (canvasRef only, never offscreenRef)
+    if (activeTool === "comment-roi" && activeCommentRoiPoints.length > 0) {
+      ctx.save()
+      ctx.strokeStyle = "#f59e0b"
+      ctx.fillStyle = "rgba(245, 158, 11, 0.16)"
+      ctx.lineWidth = 2
+      ctx.setLineDash([5, 3])
+      ctx.beginPath()
+      activeCommentRoiPoints.forEach((pt, idx) => {
+        const [px, py] = mapImagePixelToLocalPoint(pt[0], pt[1], drawRect, planeDesc)
+        if (idx === 0) ctx.moveTo(px, py)
+        else ctx.lineTo(px, py)
+      })
+      if (hoverPixel) {
+        const [hx, hy] = mapImagePixelToLocalPoint(
+          hoverPixel[0],
+          hoverPixel[1],
+          drawRect,
+          planeDesc,
+        )
+        ctx.lineTo(hx, hy)
+      }
+      if (activeCommentRoiPoints.length >= 3) {
+        ctx.closePath()
+        ctx.fill()
+      }
+      ctx.stroke()
+      ctx.setLineDash([])
+      for (let i = 0; i < activeCommentRoiPoints.length; i += 1) {
+        const [px, py] = mapImagePixelToLocalPoint(
+          activeCommentRoiPoints[i][0],
+          activeCommentRoiPoints[i][1],
+          drawRect,
+          planeDesc,
+        )
+        ctx.fillStyle = i === 0 ? "#ffffff" : "#f59e0b"
+        ctx.beginPath()
+        ctx.arc(px, py, i === 0 ? 4.5 : 3, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+    }
+
+    // Draw staged spatial comment anchor (point corner-brackets or sliceROI polygon)
+    if (
+      stagedCommentAnchor &&
+      stagedCommentAnchor.plane === plane &&
+      stagedCommentAnchor.sliceIndex === sliceIndex
+    ) {
+      ctx.save()
+      ctx.strokeStyle = "#d97757"
+      ctx.lineWidth = 2
+      if (stagedCommentAnchor.kind === "point") {
+        const [px, py] = mapImagePixelToLocalPoint(
+          stagedCommentAnchor.pointPixel[0],
+          stagedCommentAnchor.pointPixel[1],
+          drawRect,
+          planeDesc,
+        )
+        const s = 10
+        const k = 4
+        ctx.beginPath()
+        // 4-corner reticle frame (plan.md §11.4)
+        ctx.moveTo(px - s, py - s + k)
+        ctx.lineTo(px - s, py - s)
+        ctx.lineTo(px - s + k, py - s)
+        ctx.moveTo(px + s - k, py - s)
+        ctx.lineTo(px + s, py - s)
+        ctx.lineTo(px + s, py - s + k)
+        ctx.moveTo(px + s, py + s - k)
+        ctx.lineTo(px + s, py + s)
+        ctx.lineTo(px + s - k, py + s)
+        ctx.moveTo(px - s + k, py + s)
+        ctx.lineTo(px - s, py + s)
+        ctx.lineTo(px - s, py + s - k)
+        ctx.stroke()
+      } else if (stagedCommentAnchor.polygonPixel.length >= 3) {
+        ctx.fillStyle = "rgba(217, 119, 87, 0.2)"
+        ctx.beginPath()
+        stagedCommentAnchor.polygonPixel.forEach((pt, idx) => {
+          const [px, py] = mapImagePixelToLocalPoint(pt[0], pt[1], drawRect, planeDesc)
+          if (idx === 0) ctx.moveTo(px, py)
+          else ctx.lineTo(px, py)
+        })
+        ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
+
+    // Draw relocated persisted comment anchor on matching slice
+    if (
+      relocatedCommentAnchor &&
+      relocatedCommentAnchor.targetPlane === plane &&
+      relocatedCommentAnchor.targetSlice === sliceIndex
+    ) {
+      ctx.save()
+      ctx.strokeStyle = "#38bdf8"
+      ctx.lineWidth = 2
+      if (relocatedCommentAnchor.anchor.kind === "point") {
+        const pxCoord = voxelToPlanePixel(
+          store.grid,
+          plane,
+          relocatedCommentAnchor.anchor.voxelIjk,
+        )
+        const [px, py] = mapImagePixelToLocalPoint(
+          pxCoord[0],
+          pxCoord[1],
+          drawRect,
+          planeDesc,
+        )
+        const s = 12
+        const k = 5
+        ctx.beginPath()
+        ctx.moveTo(px - s, py - s + k)
+        ctx.lineTo(px - s, py - s)
+        ctx.lineTo(px - s + k, py - s)
+        ctx.moveTo(px + s - k, py - s)
+        ctx.lineTo(px + s, py - s)
+        ctx.lineTo(px + s, py - s + k)
+        ctx.moveTo(px + s, py + s - k)
+        ctx.lineTo(px + s, py + s)
+        ctx.lineTo(px + s - k, py + s)
+        ctx.moveTo(px - s + k, py + s)
+        ctx.lineTo(px - s, py + s)
+        ctx.lineTo(px - s, py + s - k)
+        ctx.stroke()
+      } else if (relocatedCommentAnchor.anchor.polygonLPS.length >= 3) {
+        ctx.fillStyle = "rgba(56, 189, 248, 0.16)"
+        ctx.beginPath()
+        relocatedCommentAnchor.anchor.polygonLPS.forEach((ptLps, idx) => {
+          const vox = worldLPSToVoxel(store.grid, ptLps)
+          const pxCoord = voxelToPlanePixel(store.grid, plane, vox)
+          const [px, py] = mapImagePixelToLocalPoint(
+            pxCoord[0],
+            pxCoord[1],
+            drawRect,
+            planeDesc,
+          )
+          if (idx === 0) ctx.moveTo(px, py)
+          else ctx.lineTo(px, py)
+        })
+        ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
+
     // Draw physical-mm brush / erase cursor ring on canvas (never occludes edge markers)
     if (
       hoverPixel &&
@@ -554,6 +829,10 @@ export function MedicalMprViewport({
     unconfirmedPreviews,
     pendingContour,
     activeContourPoints,
+    stagedCommentAnchor,
+    activeCommentRoiPoints,
+    relocatedCommentAnchor,
+    reviewDiffOverlay,
     activeTool,
     hoverPixel,
     brushRadiusMm,
@@ -648,6 +927,73 @@ export function MedicalMprViewport({
         startWL: windowLevel,
       }
       event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if (activeTool === "comment-point") {
+      const obs = computePlaneObservationMapping(
+        store.grid,
+        plane,
+        sliceIndex,
+        viewportRevision,
+        segmentationRef,
+      )
+      const pointLPS = planePixelToWorldLPS(
+        store.grid,
+        plane,
+        sliceIndex,
+        pixel[0],
+        pixel[1],
+      )
+      const rawVox = planePixelToVoxel(store.grid, plane, sliceIndex, pixel[0], pixel[1])
+      const voxelIjk = clampVoxel(store.grid, rawVox)
+      onPlaceCommentPoint?.({
+        kind: "point",
+        plane,
+        sliceIndex,
+        pointPixel: pixel,
+        pointLPS,
+        voxelIjk,
+        observation: {
+          observationId: obs.observationId,
+          plane,
+          sliceIndex,
+          widthPx: planeDesc.width,
+          heightPx: planeDesc.height,
+          pixelConvention: "zero-based pixel center",
+          originLPS: obs.originLPS,
+          stepULPS: obs.stepULPS,
+          stepVLPS: obs.stepVLPS,
+          frameId: obs.frameId,
+          sourceViewportRevision: viewportRevision,
+          windowWidth,
+          windowLevel,
+        },
+        derivedRoiBoundsLPS: computePointRoiBoundsLPS(store.grid, voxelIjk, 2),
+      })
+      return
+    }
+
+    if (activeTool === "comment-roi") {
+      if (activeCommentRoiPoints.length >= 3) {
+        const [firstX, firstY] = mapImagePixelToLocalPoint(
+          activeCommentRoiPoints[0][0],
+          activeCommentRoiPoints[0][1],
+          drawRect,
+          planeDesc,
+        )
+        const [curX, curY] = mapImagePixelToLocalPoint(
+          pixel[0],
+          pixel[1],
+          drawRect,
+          planeDesc,
+        )
+        if (Math.hypot(curX - firstX, curY - firstY) <= 10) {
+          onFinalizeCommentRoi?.(plane, sliceIndex)
+          return
+        }
+      }
+      onAddCommentRoiPoint?.(plane, sliceIndex, pixel)
       return
     }
 
@@ -800,6 +1146,10 @@ export function MedicalMprViewport({
   }
 
   const handleDoubleClick = () => {
+    if (activeTool === "comment-roi" && activeCommentRoiPoints.length >= 3) {
+      onFinalizeCommentRoi?.(plane, sliceIndex)
+      return
+    }
     if (!isContourTool(activeTool) || !canEdit || activeContourPoints.length < 3) return
     const polygonLPS = activeContourPoints.map((pt) =>
       planePixelToWorldLPS(store.grid, plane, sliceIndex, pt[0], pt[1]),
@@ -915,7 +1265,11 @@ export function MedicalMprViewport({
       </div>
 
       {/* Non-occluding Bottom-Left Compact Tool Hint (kept clear of bottom-center orient & bottom-right scale bar) */}
-      {isPrimary && (activeTool === "brush" || activeTool === "erase" || isContourTool(activeTool)) ? (
+      {isPrimary &&
+      (activeTool === "brush" ||
+        activeTool === "erase" ||
+        isContourTool(activeTool) ||
+        isCommentAnchorTool(activeTool)) ? (
         <div
           className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/65 px-2 py-1 font-mono text-[10px] text-medical-canvas-fg"
           data-testid={`hud-tool-feedback-${plane}`}
@@ -924,11 +1278,15 @@ export function MedicalMprViewport({
             ? `画笔 · R=${brushRadiusMm.toFixed(1)}mm`
             : activeTool === "erase"
               ? `擦除 · R=${brushRadiusMm.toFixed(1)}mm`
-              : activeTool === "contour-fill"
-                ? `轮廓填充 · ${activeContourPoints.length} 点`
-                : activeTool === "scissors-keep"
-                  ? `剪切保留 · ${activeContourPoints.length} 点`
-                  : `剪切移除 · ${activeContourPoints.length} 点`}
+              : activeTool === "comment-point"
+                ? "空间评论 · 点击放置点锚点"
+                : activeTool === "comment-roi"
+                  ? `空间评论 ROI · ${activeCommentRoiPoints.length} 点`
+                  : activeTool === "contour-fill"
+                    ? `轮廓填充 · ${activeContourPoints.length} 点`
+                    : activeTool === "scissors-keep"
+                      ? `剪切保留 · ${activeContourPoints.length} 点`
+                      : `剪切移除 · ${activeContourPoints.length} 点`}
         </div>
       ) : null}
 

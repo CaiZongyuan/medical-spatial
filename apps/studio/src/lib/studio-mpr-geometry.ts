@@ -1,6 +1,7 @@
 import type {
   AnnotationPlane,
   ArtifactRef,
+  PhysicalBoundsLPS,
   RegularGrid,
   StrokeObservationMapping,
   Vec2,
@@ -22,6 +23,8 @@ export type StudioToolId =
   | "contour-fill"
   | "scissors-cut"
   | "scissors-keep"
+  | "comment-point"
+  | "comment-roi"
 
 export interface WindowLevelPreset {
   readonly id: string
@@ -110,6 +113,139 @@ export function isContourTool(tool: StudioToolId): boolean {
     tool === "scissors-cut" ||
     tool === "scissors-keep"
   )
+}
+
+export function isCommentAnchorTool(tool: StudioToolId): boolean {
+  return tool === "comment-point" || tool === "comment-roi"
+}
+
+export function computePolygonArea2D(points: readonly Vec2[]): number {
+  if (points.length < 3) return 0
+  let sum = 0
+  for (let i = 0; i < points.length; i += 1) {
+    const [x1, y1] = points[i]
+    const [x2, y2] = points[(i + 1) % points.length]
+    sum += x1 * y2 - x2 * y1
+  }
+  return Math.abs(sum) * 0.5
+}
+
+export function validateSliceRoiPolygonPixels(
+  points: readonly Vec2[],
+): { readonly ok: true; readonly areaPx2: number } | { readonly ok: false; readonly message: string } {
+  if (points.length < 3) {
+    return {
+      ok: false,
+      message: "ROI 多边形至少需要 3 个不共线的顶点，请继续在切片上点选。",
+    }
+  }
+  const areaPx2 = computePolygonArea2D(points)
+  if (!Number.isFinite(areaPx2) || areaPx2 < 1e-4) {
+    return {
+      ok: false,
+      message:
+        "所选 ROI 顶点共线或面积为零，无法形成有效平面区域；请重新圈选至少 3 个不共线顶点。",
+    }
+  }
+  return { ok: true, areaPx2 }
+}
+
+export function validateSliceRoiPolygonLPS(
+  polygonLPS: readonly Vec3[],
+): { readonly ok: true; readonly areaMm2: number } | { readonly ok: false; readonly message: string } {
+  if (polygonLPS.length < 3) {
+    return {
+      ok: false,
+      message: "ROI 多边形至少需要 3 个不共线的物理顶点。",
+    }
+  }
+  const origin = polygonLPS[0]
+  let cx = 0
+  let cy = 0
+  let cz = 0
+  for (let i = 1; i < polygonLPS.length - 1; i += 1) {
+    const ax = polygonLPS[i][0] - origin[0]
+    const ay = polygonLPS[i][1] - origin[1]
+    const az = polygonLPS[i][2] - origin[2]
+    const bx = polygonLPS[i + 1][0] - origin[0]
+    const by = polygonLPS[i + 1][1] - origin[1]
+    const bz = polygonLPS[i + 1][2] - origin[2]
+    cx += ay * bz - az * by
+    cy += az * bx - ax * bz
+    cz += ax * by - ay * bx
+  }
+  const areaMm2 = 0.5 * Math.hypot(cx, cy, cz)
+  if (!Number.isFinite(areaMm2) || areaMm2 < 1e-4) {
+    return {
+      ok: false,
+      message:
+        "ROI 多边形顶点共线或物理面积为零，请重新圈选至少 3 个不共线顶点后再提交。",
+    }
+  }
+  return { ok: true, areaMm2 }
+}
+
+export function computePhysicalBoundsFromPolygonLPS(
+  polygonLPS: readonly Vec3[],
+): PhysicalBoundsLPS | null {
+  if (polygonLPS.length < 3) return null
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let minZ = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  let maxZ = Number.NEGATIVE_INFINITY
+  for (const pt of polygonLPS) {
+    if (pt[0] < minX) minX = pt[0]
+    if (pt[1] < minY) minY = pt[1]
+    if (pt[2] < minZ) minZ = pt[2]
+    if (pt[0] > maxX) maxX = pt[0]
+    if (pt[1] > maxY) maxY = pt[1]
+    if (pt[2] > maxZ) maxZ = pt[2]
+  }
+  return {
+    minLPS: [roundCoord(minX), roundCoord(minY), roundCoord(minZ)],
+    maxLPS: [roundCoord(maxX), roundCoord(maxY), roundCoord(maxZ)],
+  }
+}
+
+export function computePointRoiBoundsLPS(
+  grid: RegularGrid,
+  voxel: readonly [number, number, number],
+  radiusVoxels = 2,
+): PhysicalBoundsLPS {
+  const [nx, ny, nz] = grid.dimensionsXYZ
+  const r = Math.max(0, Math.trunc(radiusVoxels))
+  const x0 = Math.max(0, Math.min(nx - 1, Math.round(voxel[0]) - r))
+  const x1 = Math.max(0, Math.min(nx - 1, Math.round(voxel[0]) + r))
+  const y0 = Math.max(0, Math.min(ny - 1, Math.round(voxel[1]) - r))
+  const y1 = Math.max(0, Math.min(ny - 1, Math.round(voxel[1]) + r))
+  const z0 = Math.max(0, Math.min(nz - 1, Math.round(voxel[2])))
+  const z1 = z0
+
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let minZ = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  let maxZ = Number.NEGATIVE_INFINITY
+  for (const vx of [x0, x1]) {
+    for (const vy of [y0, y1]) {
+      for (const vz of [z0, z1]) {
+        const lps = voxelToWorldLPS(grid, [vx, vy, vz])
+        if (lps[0] < minX) minX = lps[0]
+        if (lps[1] < minY) minY = lps[1]
+        if (lps[2] < minZ) minZ = lps[2]
+        if (lps[0] > maxX) maxX = lps[0]
+        if (lps[1] > maxY) maxY = lps[1]
+        if (lps[2] > maxZ) maxZ = lps[2]
+      }
+    }
+  }
+  return {
+    minLPS: [roundCoord(minX), roundCoord(minY), roundCoord(minZ)],
+    maxLPS: [roundCoord(maxX), roundCoord(maxY), roundCoord(maxZ)],
+  }
 }
 
 export function roundCoord(value: number): number {

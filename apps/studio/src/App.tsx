@@ -4,6 +4,8 @@ import {
   ArrowRightIcon,
   ChevronRightIcon,
   ClockIcon,
+  EyeIcon,
+  FileCheck2Icon,
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
@@ -20,7 +22,12 @@ import {
   SunIcon,
   UploadIcon,
 } from "lucide-react"
-import type { ArtifactRef, DraftRecord, ProjectSummary } from "@medical-spatial/contracts"
+import type {
+  ArtifactRef,
+  DraftRecord,
+  ProjectSummary,
+  ReviewRequestRecord,
+} from "@medical-spatial/contracts"
 import { ConnectionDialog } from "@/components/ConnectionDialog"
 import { CreateProjectDialog } from "@/components/CreateProjectDialog"
 import { GlobalSearchDialog } from "@/components/GlobalSearchDialog"
@@ -164,7 +171,29 @@ function StudioWorkbenchShell({
     readonly segmentationRevision: number | null
     readonly draftId: string | null
     readonly sliceIndex: number
+    readonly initialReviewId?: string | null
   } | null>(null)
+  const [projectPendingReviews, setProjectPendingReviews] = React.useState<
+    Readonly<Record<string, number>>
+  >({})
+  const [projectReviewItems, setProjectReviewItems] = React.useState<
+    ReadonlyArray<{
+      readonly projectId: string
+      readonly projectName: string
+      readonly review: ReviewRequestRecord
+      readonly isBaselineStale: boolean
+      readonly currentApprovedHead: ArtifactRef | null
+      readonly firstChangedSlice: number | null
+    }>
+  >([])
+  const [isLoadingReviewQueue, setIsLoadingReviewQueue] = React.useState(false)
+  const [reviewQueueError, setReviewQueueError] =
+    React.useState<StudioDiagnosticError | null>(null)
+  const [reviewQueueProjectId, setReviewQueueProjectId] = React.useState<
+    string | null
+  >(null)
+  const reviewQueueGenRef = React.useRef(0)
+  const reviewQueueAbortRef = React.useRef<AbortController | null>(null)
   const [recentStudies, setRecentStudies] = React.useState<
     StudioRecentPosition[]
   >([])
@@ -243,6 +272,8 @@ function StudioWorkbenchShell({
   const clearAuthenticatedScope = React.useCallback(() => {
     projectGenRef.current += 1
     projectAbortRef.current?.abort()
+    reviewQueueGenRef.current += 1
+    reviewQueueAbortRef.current?.abort()
     activeStudyTargetRef.current = null
     unsavedGuardRef.current = {
       dirty: false,
@@ -259,6 +290,11 @@ function StudioWorkbenchShell({
     setProjectDetailError(null)
     setIsLoadingProjectDetail(false)
     setStudyRailOverride(null)
+    setProjectPendingReviews({})
+    setProjectReviewItems([])
+    setReviewQueueProjectId(null)
+    setReviewQueueError(null)
+    setIsLoadingReviewQueue(false)
   }, [])
 
   const client = React.useMemo(
@@ -528,6 +564,7 @@ function StudioWorkbenchShell({
       active = false
       workspaceAbortRef.current?.abort()
       projectAbortRef.current?.abort()
+      reviewQueueAbortRef.current?.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -601,11 +638,148 @@ function StudioWorkbenchShell({
     [client, connection.workspaceId, snapshot?.projects, snapshot?.workspaceId],
   )
 
+  // Strictly project-isolated Review Queue loader (AC3: monotonic generation + AbortController)
+  const refreshProjectReviewQueue = React.useCallback(
+    async (targetProjectId: string | null) => {
+      const wsId = snapshot?.workspaceId || connection.workspaceId
+      const gen = ++reviewQueueGenRef.current
+      reviewQueueAbortRef.current?.abort()
+      const controller = new AbortController()
+      reviewQueueAbortRef.current = controller
+
+      // Immediately clear prior project's list & error so Project A items NEVER flash under Project B!
+      setProjectReviewItems([])
+      setReviewQueueProjectId(targetProjectId)
+      setReviewQueueError(null)
+
+      if (!wsId || !targetProjectId) {
+        setIsLoadingReviewQueue(false)
+        return
+      }
+      const proj = snapshot?.projects.find((p) => p.projectId === targetProjectId)
+      if (!proj) {
+        setIsLoadingReviewQueue(false)
+        return
+      }
+
+      setIsLoadingReviewQueue(true)
+      try {
+        const pc = client.projects.open(targetProjectId, { workspaceId: wsId })
+        const listRes = await pc.reviews.list({ signal: controller.signal })
+        if (
+          gen !== reviewQueueGenRef.current ||
+          controller.signal.aborted ||
+          listRes.projectId !== targetProjectId
+        ) {
+          return
+        }
+        const inspectedList = await Promise.all(
+          listRes.items.map(async (rev) => {
+            try {
+              return await pc.reviews.inspect(rev.reviewId, {
+                includeSliceBreakdown: true,
+                signal: controller.signal,
+              })
+            } catch {
+              return null
+            }
+          }),
+        )
+        if (gen !== reviewQueueGenRef.current || controller.signal.aborted) {
+          return
+        }
+        const items = listRes.items
+          .filter((rev) => rev.projectId === targetProjectId)
+          .map((rev, idx) => {
+            const inspected = inspectedList[idx]
+            const resolved = inspected?.review ?? rev
+            const slices = [...resolved.summary.changedSlices].sort(
+              (a, b) => a - b,
+            )
+            return {
+              projectId: targetProjectId,
+              projectName: proj.name,
+              review: resolved,
+              isBaselineStale: inspected?.isBaselineStale ?? false,
+              currentApprovedHead: inspected?.currentApprovedHead ?? null,
+              firstChangedSlice: slices.length > 0 ? slices[0] : null,
+            }
+          })
+        const pendingCount = items.filter(
+          (i) => i.review.status === "pending",
+        ).length
+        setProjectReviewItems(items)
+        setProjectPendingReviews((prev) => ({
+          ...prev,
+          [targetProjectId]: pendingCount,
+        }))
+        setReviewQueueError(null)
+        setIsLoadingReviewQueue(false)
+      } catch (err) {
+        if (
+          gen !== reviewQueueGenRef.current ||
+          controller.signal.aborted ||
+          isAbortError(err)
+        ) {
+          return
+        }
+        setReviewQueueError(
+          toStudioDiagnosticError(err, "加载项目审核队列失败，请检查权限或重试。"),
+        )
+        setIsLoadingReviewQueue(false)
+      }
+    },
+    [client, connection.workspaceId, snapshot?.projects, snapshot?.workspaceId],
+  )
+
+  const handlePendingReviewCountChange = React.useCallback(
+    (projId: string, count: number) => {
+      setProjectPendingReviews((prev) => {
+        const cur = prev[projId] ?? 0
+        if (cur === count) return prev
+        return { ...prev, [projId]: count }
+      })
+    },
+    [],
+  )
+
+  const projectDetailsRef = React.useRef(snapshot?.projectDetails)
+  projectDetailsRef.current = snapshot?.projectDetails
+
+  // Strictly project-isolated top-level Review Queue hydration ONLY when on "reviews" view (B1)
+  React.useEffect(() => {
+    if (activeView !== "reviews" || !snapshot?.workspaceId || !activeProjectId) {
+      reviewQueueGenRef.current += 1
+      reviewQueueAbortRef.current?.abort()
+      setProjectReviewItems((prev) => (prev.length === 0 ? prev : []))
+      setReviewQueueProjectId((prev) => (prev === null ? prev : null))
+      setReviewQueueError((prev) => (prev === null ? prev : null))
+      setIsLoadingReviewQueue((prev) => (prev ? false : prev))
+      return
+    }
+    void refreshProjectReviewQueue(activeProjectId)
+    if (!projectDetailsRef.current?.[activeProjectId]) {
+      void refreshSingleProject(activeProjectId)
+    }
+  }, [
+    snapshot?.workspaceId,
+    activeProjectId,
+    activeView,
+    refreshProjectReviewQueue,
+    refreshSingleProject,
+  ])
+
   // Navigation helpers (cancel stale project/study loads immediately & guard unconfirmed edits)
   const navigateToTopView = React.useCallback(
-    (view: "workbench" | "projects" | "library") => {
+    (view: "workbench" | "projects" | "library" | "reviews") => {
       const label =
-        view === "workbench" ? "工作台" : view === "projects" ? "研究项目" : "影像库"
+        view === "workbench"
+          ? "工作台"
+          : view === "projects"
+            ? "研究项目"
+            : view === "library"
+              ? "影像库"
+              : "审核队列"
       runWithUnsavedGuard(label, () => {
         projectGenRef.current += 1
         projectAbortRef.current?.abort()
@@ -615,10 +789,17 @@ function StudioWorkbenchShell({
         setStudyRailOverride(null)
         setActiveView(view)
         setActiveStudyTarget(null)
+        const queueProj =
+          view === "reviews"
+            ? activeProjectId ?? snapshot?.projects[0]?.projectId ?? null
+            : activeProjectId
+        if (view === "reviews" && queueProj) {
+          setActiveProjectId(queueProj)
+        }
         if (resolvedWorkspaceId) {
           persistState(resolvedWorkspaceId, {
             activeView: view,
-            activeProjectId,
+            activeProjectId: queueProj,
             activeStudy: null,
             recentStudies,
             sidebarCollapsed: userSidebarCollapsed,
@@ -632,6 +813,7 @@ function StudioWorkbenchShell({
       recentStudies,
       resolvedWorkspaceId,
       runWithUnsavedGuard,
+      snapshot?.projects,
       userSidebarCollapsed,
     ],
   )
@@ -675,7 +857,11 @@ function StudioWorkbenchShell({
   const openStudy = React.useCallback(
     (
       study: StudioStudyItem,
-      options?: { readonly sliceIndex?: number; readonly draftId?: string | null },
+      options?: {
+        readonly sliceIndex?: number
+        readonly draftId?: string | null
+        readonly initialReviewId?: string | null
+      },
     ) => {
       const current = activeStudyTargetRef.current
       const isSwitchingAway =
@@ -715,6 +901,7 @@ function StudioWorkbenchShell({
           segmentationRevision: primarySeg?.ref.revision ?? null,
           draftId: resolvedDraftId,
           sliceIndex: resolvedSlice,
+          initialReviewId: options?.initialReviewId ?? null,
         }
 
         const recentEntry: StudioRecentPosition = {
@@ -1270,6 +1457,36 @@ function StudioWorkbenchShell({
           ) : null}
         </button>
 
+        <button
+          type="button"
+          data-testid="nav-reviews"
+          title="审核队列"
+          onClick={() => navigateToTopView("reviews")}
+          className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          } ${
+            effectiveView === "reviews"
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+              : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+          }`}
+        >
+          <FileCheck2Icon className="size-4 shrink-0" />
+          {!railCollapsed ? (
+            <>
+              <span className="truncate">审核队列</span>
+              <span
+                data-testid="nav-reviews-badge"
+                data-project-id={activeProjectId ?? ""}
+                className="ml-auto font-mono text-xs text-warm-clay"
+              >
+                {activeProjectId
+                  ? (projectPendingReviews[activeProjectId] ?? 0)
+                  : 0}
+              </span>
+            </>
+          ) : null}
+        </button>
+
         {/* Authorized Research Projects Quick Rail */}
         {!railCollapsed ? (
           <section className="mt-4 flex min-h-0 flex-1 flex-col gap-1 border-t border-sidebar-border pt-3">
@@ -1408,6 +1625,12 @@ function StudioWorkbenchShell({
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">影像库</span>
+                </>
+              ) : null}
+              {effectiveView === "reviews" ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">审核队列</span>
                 </>
               ) : null}
               {(effectiveView === "project" || effectiveView === "study") &&
@@ -2263,6 +2486,191 @@ function StudioWorkbenchShell({
             </div>
           ) : null}
 
+          {/* VIEW 4B: PROJECT-ISOLATED REVIEW QUEUE (MS-45 AC2 & AC3) */}
+          {snapshot && effectiveView === "reviews" ? (
+            <div
+              className="mx-auto flex w-full max-w-5xl flex-col gap-5 p-6"
+              data-testid="top-review-queue-view"
+              data-project-id={activeProjectId ?? ""}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-semibold tracking-tight">
+                    审核队列（项目隔离）
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    仅展示当前选定项目的待审核候选修订；点击“查看差异”直接定位首个变化层。
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="选择审核队列所属项目"
+                    data-testid="review-queue-project-select"
+                    value={activeProjectId ?? ""}
+                    onChange={(e) => {
+                      const nextPid = e.target.value || null
+                      setActiveProjectId(nextPid)
+                      if (nextPid && !snapshot.projectDetails[nextPid]) {
+                        void refreshSingleProject(nextPid)
+                      }
+                    }}
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-sm"
+                  >
+                    {authorizedProjects.map((proj) => (
+                      <option key={proj.projectId} value={proj.projectId}>
+                        {proj.name} ({proj.projectId})
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={isLoadingReviewQueue || !activeProjectId}
+                    onClick={() => void refreshProjectReviewQueue(activeProjectId)}
+                    data-testid="top-review-queue-refresh-btn"
+                  >
+                    <RefreshCwIcon
+                      data-icon="inline-start"
+                      className={isLoadingReviewQueue ? "animate-spin" : undefined}
+                    />
+                    刷新队列
+                  </Button>
+                </div>
+              </div>
+
+              {reviewQueueError ? (
+                <Alert variant="destructive" data-testid="top-review-queue-error">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangleIcon className="size-4 shrink-0" />
+                    <AlertTitle>
+                      加载审核队列失败 ({reviewQueueError.code})
+                    </AlertTitle>
+                  </div>
+                  <AlertDescription>{reviewQueueError.message}</AlertDescription>
+                  <div className="mt-3">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isLoadingReviewQueue || !activeProjectId}
+                      onClick={() => void refreshProjectReviewQueue(activeProjectId)}
+                      data-testid="top-review-queue-retry-btn"
+                    >
+                      <RefreshCwIcon data-icon="inline-start" />
+                      重试加载
+                    </Button>
+                  </div>
+                </Alert>
+              ) : projectReviewItems.filter(
+                (i) => i.projectId === (activeProjectId ?? reviewQueueProjectId),
+              ).length === 0 ? (
+                <Card className="border-dashed" data-testid="top-review-queue-empty">
+                  <CardHeader>
+                    <CardTitle>当前项目暂无审核候选</CardTitle>
+                    <CardDescription>
+                      纯留言与无修改回复不会生成待审项；仅提交真实候选修订后进入队列。
+                    </CardDescription>
+                  </CardHeader>
+                </Card>
+              ) : (
+                <div className="flex flex-col gap-3" data-testid="top-review-queue-list">
+                  {projectReviewItems
+                    .filter(
+                      (i) =>
+                        i.projectId === (activeProjectId ?? reviewQueueProjectId),
+                    )
+                    .map((entry) => {
+                      const matchedStudy =
+                        snapshot.projectDetails[entry.projectId]?.studies.find((s) =>
+                          s.segmentations.some(
+                            (seg) => seg.ref.id === entry.review.artifactId,
+                          ),
+                        ) ??
+                        snapshot.projectDetails[entry.projectId]?.studies[0] ??
+                        null
+                      return (
+                        <Card
+                          key={entry.review.reviewId}
+                          data-testid={`top-review-card-${entry.review.reviewId}`}
+                          data-project-id={entry.projectId}
+                          data-stale={entry.isBaselineStale ? "true" : "false"}
+                        >
+                          <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-5">
+                            <div className="flex min-w-0 flex-1 flex-col gap-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-sm font-semibold">
+                                  {entry.review.reviewId}
+                                </span>
+                                <Badge variant="secondary">{entry.projectName}</Badge>
+                                <Badge
+                                  variant={
+                                    entry.review.status === "pending"
+                                      ? "default"
+                                      : "outline"
+                                  }
+                                >
+                                  {entry.review.status === "pending"
+                                    ? "待审核"
+                                    : entry.review.status === "approved"
+                                      ? "已批准"
+                                      : "已拒绝"}
+                                </Badge>
+                                {entry.isBaselineStale ? (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-amber-500/60 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                                  >
+                                    基线已过期 · 需重新比较
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                                <span>
+                                  {formatArtifactRef(entry.review.comparisonBaseline)} →{" "}
+                                  {formatArtifactRef(entry.review.candidate)}
+                                </span>
+                                <span>
+                                  +{entry.review.summary.totalAddedVoxels}/-
+                                  {entry.review.summary.totalRemovedVoxels} 体素 (
+                                  {entry.review.summary.netVolumeDeltaMl >= 0 ? "+" : ""}
+                                  {entry.review.summary.netVolumeDeltaMl.toFixed(3)} mL)
+                                </span>
+                                <span className="font-semibold text-warm-clay">
+                                  首个变化层:{" "}
+                                  {entry.firstChangedSlice !== null
+                                    ? `第 ${entry.firstChangedSlice + 1} 层 (z=${entry.firstChangedSlice})`
+                                    : "无变化"}
+                                </span>
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={!matchedStudy}
+                              data-testid={`top-review-open-${entry.review.reviewId}`}
+                              onClick={() => {
+                                if (!matchedStudy) return
+                                openStudy(matchedStudy, {
+                                  sliceIndex:
+                                    entry.firstChangedSlice ??
+                                    Math.floor(matchedStudy.sliceCount / 2),
+                                  initialReviewId: entry.review.reviewId,
+                                })
+                              }}
+                            >
+                              <EyeIcon data-icon="inline-start" />
+                              {entry.isBaselineStale ? "重新比较与查看" : "查看差异"}
+                            </Button>
+                          </CardContent>
+                        </Card>
+                      )
+                    })}
+                </div>
+              )}
+            </div>
+          ) : null}
+
           {/* VIEW 5: STUDY WORKSPACE (中性深色医学画布 + 三平面 MPR 与单层精修) */}
           {snapshot && effectiveView === "study" && activeStudy && activeStudyTarget ? (
             <StudyWorkspaceView
@@ -2272,6 +2680,8 @@ function StudioWorkbenchShell({
               study={activeStudy}
               sliceIndex={activeStudyTarget.sliceIndex}
               activeDraftId={activeStudyTarget.draftId}
+              initialReviewId={activeStudyTarget.initialReviewId ?? null}
+              onPendingReviewCountChange={handlePendingReviewCountChange}
               onSliceChange={handleStudySliceChange}
               onSelectDraft={handleSelectDraft}
               onCreateDraft={handleCreateDraft}
