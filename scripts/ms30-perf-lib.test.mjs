@@ -301,7 +301,7 @@ test("scanForLocalPathsOrSecrets catches Windows paths, POSIX paths, and tokens"
     false,
   )
   assert.equal(
-    scanForLocalPathsOrSecrets({ bad: "owned by zongy" }, ["zongy"]).clean,
+    scanForLocalPathsOrSecrets({ bad: "owned by testuser" }, ["testuser"]).clean,
     false,
   )
 })

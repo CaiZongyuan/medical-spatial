@@ -1265,6 +1265,7 @@ export function mountMprHostView(
     const binRead = await project.assets.read(
       meshPayload.binaryGeometryAssetRef.assetId,
     )
+    if (disposed) return getSurfaceTelemetry()
     const decoded = decodeSurfaceBinaryGeometry(binRead.bytes)
 
     if (!surfacePaneEl) {
