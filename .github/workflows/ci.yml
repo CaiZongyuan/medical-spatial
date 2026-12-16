@@ -71,13 +71,21 @@ jobs:
           # Matrix 1: Base install (ZERO NumPy, ZERO VTK, ZERO SimpleITK)
           uv venv "$CLEAN_BASE" --python 3.12 --no-config
           uv pip install --python "$CLEAN_BASE/bin/python" --no-config "$WHEEL_PATH"
-          "$CLEAN_BASE/bin/python" -c "import sys, medical_spatial; heavy = [m for m in ('vtk','vtkmodules','SimpleITK','numpy','scipy') if m in sys.modules]; assert not heavy, heavy; assert not medical_spatial.has_numpy(); err_code = None
-try:
-    medical_spatial.require_numpy()
-except medical_spatial.OptionalDependencyError as exc:
-    err_code = exc.code
-assert err_code == 'OPTIONAL_DEPENDENCY_MISSING', err_code
-print('clean-venv base ok:', medical_spatial.__version__)"
+          "$CLEAN_BASE/bin/python" - <<'PY'
+          import sys
+          import medical_spatial
+
+          heavy = [m for m in ("vtk", "vtkmodules", "SimpleITK", "numpy", "scipy") if m in sys.modules]
+          assert not heavy, heavy
+          assert not medical_spatial.has_numpy()
+          err_code = None
+          try:
+              medical_spatial.require_numpy()
+          except medical_spatial.OptionalDependencyError as exc:
+              err_code = exc.code
+          assert err_code == "OPTIONAL_DEPENDENCY_MISSING", err_code
+          print("clean-venv base ok:", medical_spatial.__version__)
+          PY
 
           # Matrix 2: Optional [numpy] extra install (lazy NumPy import, ZERO VTK/SimpleITK)
           uv venv "$CLEAN_NUMPY" --python 3.12 --no-config

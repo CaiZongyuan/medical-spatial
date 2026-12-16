@@ -577,6 +577,19 @@ def decode_algorithm_roi_arrays(
             )
         encoding = str(mask_data["encoding"])
         if encoding == "u8-base64":
+            expected_mask_len = dx * dy * dz
+            if len(mask_bytes) != expected_mask_len:
+                raise ValidationError(
+                    f"Decoded algorithm.readRoiInput maskRoi byte length {len(mask_bytes)} does not match expected {expected_mask_len} bytes.",
+                    code="CORRUPT_ASSET",
+                    http_status=422,
+                    details={
+                        "actualByteLength": len(mask_bytes),
+                        "expectedByteLength": expected_mask_len,
+                        "dimensionsXYZ": [dx, dy, dz],
+                    },
+                    operation_id=operation_id,
+                )
             mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((dz, dy, dx)).copy()
             validate_binary_mask_array(mask_arr, expected_dimensions_xyz=(dx, dy, dz), operation_id=operation_id)
             before_packed_sha = compute_packed_mask_sha256(mask_arr, operation_id=operation_id)

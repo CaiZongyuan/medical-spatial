@@ -1527,7 +1527,11 @@ class AlgorithmAPI(_ScopedNamespace):
             operation_id="algorithm.submitResult",
         )
         rz, ry, rx = (int(v) for v in arr.shape)
-        if not isinstance(offset_ijk, (list, tuple)) or len(offset_ijk) != 3:
+        if (
+            not isinstance(offset_ijk, (list, tuple))
+            or len(offset_ijk) != 3
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in offset_ijk)
+        ):
             raise ValidationError(
                 "offset_ijk must be a 3-element non-negative integer sequence [x0, y0, z0].",
                 code="INVALID_ARGUMENT",
