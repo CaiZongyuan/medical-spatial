@@ -14,6 +14,8 @@
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
+    "@medical-spatial/agent-sdk": "workspace:*",
+    "@medical-spatial/agent-sdk-ui": "workspace:*",
     "@medical-spatial/contracts": "workspace:*",
     "@medical-spatial/imaging": "workspace:*",
     "@medical-spatial/sdk": "workspace:*",

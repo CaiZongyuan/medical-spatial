@@ -170,8 +170,8 @@
       "sha256": "7594c0b9fc42dd98bc650fda5ccef61e0e1a03c73a366d0d7e99450d28247e28"
     },
     "pnpm-lock.yaml": {
-      "byteLength": 163566,
-      "sha256": "605397a3740f8dedd8f6c7b5e97f85523c4db23dcc61e9ae6afd681d1254a070"
+      "byteLength": 164614,
+      "sha256": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
     }
   },
   "releaseArtifacts": [
@@ -228,8 +228,8 @@
       "packageName": "@medical-spatial/imaging",
       "relativePath": "npm/medical-spatial-imaging-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 169856,
-      "sha256": "b1114d64417d264d7015cca9c0fd2b3b7f0a133b78c090cc356342e3b21bc1e2"
+      "byteLength": 169858,
+      "sha256": "96629f83a933579f9f3f9f7a39ac6fe00a1d5a4b5f843acc2e90ca82b46c8649"
     },
     {
       "kind": "npm-tarball",
@@ -245,7 +245,7 @@
       "relativePath": "npm/medical-spatial-server-0.1.0.tgz",
       "mediaType": "application/gzip",
       "byteLength": 95304,
-      "sha256": "9cf67eb3855e5a83f7db2c2ff679542f0032181df0f855cd7cb26e5fd7d78c3d"
+      "sha256": "6dd6ebaab3b2a3baca221c947b003ccaac934d94fa310497c576de0bd48ba633"
     },
     {
       "kind": "npm-tarball",
@@ -284,8 +284,8 @@
       "packageName": "medical-spatial-engine",
       "relativePath": "python/worker/medical_spatial_engine-0.1.0.tar.gz",
       "mediaType": "application/gzip",
-      "byteLength": 1115506,
-      "sha256": "16e1e8d04f3d77623140059248e303d49120fdbdfe304feb9b2c50aaa644105f"
+      "byteLength": 410248,
+      "sha256": "4bb72303f4462dd7190f7df6f7fd4b51085ad33b7c49b35b01ec5fb6ee4ee554"
     },
     {
       "kind": "skill-file",

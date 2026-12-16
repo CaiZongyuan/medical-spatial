@@ -100,6 +100,7 @@ export const FORBIDDEN_CORE_SERVER_PATTERNS = Object.freeze([
   /^@medical-spatial\/studio$/,
   /^@medical-spatial\/imaging$/,
   /^@medical-spatial\/agent-sdk$/,
+  /^@medical-spatial\/agent-sdk-ui$/,
   /^@earendil-works\//,
   /^playwright$/,
   /^playwright-core$/,
@@ -1418,6 +1419,7 @@ export function validateSbomDocument(sbom) {
     if (
       /^@medical-spatial\/studio$/.test(comp.name) ||
       /^@medical-spatial\/agent-sdk$/.test(comp.name) ||
+      /^@medical-spatial\/agent-sdk-ui$/.test(comp.name) ||
       /^@earendil-works\//.test(comp.name) ||
       /^react$/.test(comp.name) ||
       /^react-dom$/.test(comp.name) ||

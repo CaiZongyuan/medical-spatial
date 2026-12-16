@@ -69,6 +69,7 @@ const FORBIDDEN_MINIMAL_HOST_PATTERNS = Object.freeze([
   /^@medical-spatial\/studio$/,
   /^@medical-spatial\/server$/,
   /^@medical-spatial\/agent-sdk$/,
+  /^@medical-spatial\/agent-sdk-ui$/,
   /^@earendil-works\//,
   /^hono$/,
   /^@hono\//,
