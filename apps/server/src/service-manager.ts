@@ -14,6 +14,7 @@ import {
   type CheckpointPolicyOptions,
   type CoreResourceBudget,
   CoreStoreError,
+  type ObservationBundleFaultHooks,
   type ProjectExportFaultHooks,
   type ProjectImportFaultHooks,
   type ResearchExecutorAdapter,
@@ -56,6 +57,7 @@ export interface EnsureWorkspaceServiceOptions {
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
+  getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
   getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
@@ -119,6 +121,7 @@ export interface StartMultiWorkspaceServiceOptions {
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
   getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
+  getObservationBundleFaultHooks?: () => ObservationBundleFaultHooks | undefined
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
   getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
@@ -315,6 +318,7 @@ export async function ensureWorkspaceService(
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
+    getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
     getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
     getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
@@ -448,6 +452,7 @@ export async function startMultiWorkspaceService(
     nowMs: options.nowMs,
     getFaultHooks: options.getFaultHooks,
     getProjectExportFaultHooks: options.getProjectExportFaultHooks,
+    getObservationBundleFaultHooks: options.getObservationBundleFaultHooks,
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
     getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
     getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,

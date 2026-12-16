@@ -48,6 +48,7 @@ import {
   resolveAndEnforceEditGrantScope,
 } from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
+import { buildAndPersistAutoPostWriteVerification } from "./obs-bundle-operations.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
 import { loadPinnedSegmentationForProject } from "./seg-operations.js"
@@ -1687,9 +1688,36 @@ export function registerBuiltinAnnotationOperations(
         })
       }
 
+      const parsedStrokeOutput = ApplyStrokeOutputSchema.parse(committed.output)
+      const storedVer = committed.replayed
+        ? ctx.store.getLatestVerificationBundleForDraftCandidate(
+            draft.draftId,
+            parsedStrokeOutput.head,
+          )?.evidence
+        : buildAndPersistAutoPostWriteVerification({
+            store: ctx.store,
+            projectId,
+            draftId: draft.draftId,
+            baseline: draft.baseApproved ?? draft.base,
+            candidate: parsedStrokeOutput.head,
+            volume: segPayload.targetVolume,
+            plane: input.plane,
+            sliceIndex: input.sliceIndex,
+            addedVoxels: wr.addedVoxels,
+            removedVoxels: wr.removedVoxels,
+            changedSlices: wr.changedSlices,
+            changedSegmentIds: [targetSegment.segmentId],
+            changedBboxIjk: wr.patchBboxIjk ?? null,
+            roiIjk: effectiveRoiIjk ?? null,
+            allowedSegmentIds: input.allowedSegmentIds ?? null,
+          })
+
       return {
         kind: "sync-with-receipt",
-        output: ApplyStrokeOutputSchema.parse(committed.output),
+        output: ApplyStrokeOutputSchema.parse({
+          ...parsedStrokeOutput,
+          ...(storedVer ? { verificationEvidence: storedVer } : {}),
+        }),
         receipt: committed.receipt,
         replayed: committed.replayed,
       }

@@ -20,6 +20,7 @@ import {
   SafePublicStringSchema,
 } from "./mask-checkpoint.js"
 import { ObservationWriteGroundingSchema } from "./obs.js"
+import { VerificationEvidenceBundleSchema } from "./obs-bundle.js"
 import {
   ArtifactRefSchema,
   AssetRefSchema,
@@ -303,6 +304,7 @@ export const ApplyContourOutputSchema = z.looseObject({
   sources: z.array(ArtifactRefSchema),
   recomputedSlices: z.array(z.number().int().nonnegative()),
   regularGrid: RegularGridSchema,
+  verificationEvidence: VerificationEvidenceBundleSchema.optional(),
 })
 
 export type ApplyContourOutput = z.infer<typeof ApplyContourOutputSchema>
@@ -538,6 +540,7 @@ export const ApplyPatchOutputSchema = z.looseObject({
   sources: z.array(ArtifactRefSchema),
   recomputedSlices: z.array(z.number().int().nonnegative()),
   regularGrid: RegularGridSchema,
+  verificationEvidence: VerificationEvidenceBundleSchema.optional(),
 })
 
 export type ApplyPatchOutput = z.infer<typeof ApplyPatchOutputSchema>

@@ -169,10 +169,26 @@ import {
   type MontageTile,
   type MontageTileMappingLike,
   type MontagePixelToLpsResult,
+  type MaskBboxXYZHalfOpen,
   type ObservationBudgetCounters,
   type ObservationBudgetExceededDetails,
   type ObservationBudgetRemaining,
+  type ObservationBundleBudget,
+  type ObservationBundleFillInSpec,
+  type ObservationBundleInput,
+  type ObservationBundleItemInput,
+  type ObservationBundleItemRequest,
+  type ObservationBundleItemResult,
+  type ObservationBundleMetrics,
+  type ObservationBundleMissingItem,
+  type ObservationBundleMode,
+  type ObservationBundleOutput,
+  ObservationBundleOutputSchema,
   type ObservationCrop2D,
+  type VerificationEvidenceBundle,
+  type VerificationGateEvaluation,
+  type VerificationPillarName,
+  evaluateVerificationEvidenceGate,
   type ObservationNarrowingOption,
   type ObservationPlane,
   type ObservationRotateDeg,
@@ -464,11 +480,25 @@ import {
 export {
   applyProviderDownsampleMapping,
   checkObservationWriteEligibility,
+  evaluateVerificationEvidenceGate,
   montagePixelToLps,
   pixelToLps,
   pixelToWorldLPS,
   validate3DScreenshotPointPromotion,
   worldLPSToPixel,
+  type ObservationBundleBudget,
+  type ObservationBundleFillInSpec,
+  type ObservationBundleInput,
+  type ObservationBundleItemInput,
+  type ObservationBundleItemRequest,
+  type ObservationBundleItemResult,
+  type ObservationBundleMetrics,
+  type ObservationBundleMissingItem,
+  type ObservationBundleMode,
+  type ObservationBundleOutput,
+  type VerificationEvidenceBundle,
+  type VerificationGateEvaluation,
+  type VerificationPillarName,
   type SliceObservation,
   type SliceObservationPlaneMapping,
   type WorldToPixelProjection,
@@ -481,6 +511,7 @@ export {
   type ObservationWriteEligibilityResult,
   type ObservationViewState,
   type ObservationSamplingScale,
+  type MaskBboxXYZHalfOpen,
   type ObservationBudgetCounters,
   type ObservationBudgetRemaining,
   type ObservationRunAccounting,
@@ -1418,6 +1449,9 @@ export interface DraftSubmitReviewOptions {
   readonly reviewId?: string
   readonly note?: string
   readonly commentGrantId?: string
+  readonly verificationId?: string
+  readonly verificationEvidence?: VerificationEvidenceBundle
+  readonly requireVerificationEvidence?: boolean
   readonly idempotencyKey: string
   readonly signal?: AbortSignal
 }
@@ -1831,6 +1865,28 @@ export interface UpdateSegmentSemanticsResult
   extends UpdateSegmentSemanticsOutput {
   readonly receipt: OperationReceipt
   readonly replayed: boolean
+}
+
+export interface ObservationBundleOptions {
+  readonly volume: ArtifactRef
+  readonly segmentation?: ArtifactRef
+  readonly baselineSegmentation?: ArtifactRef
+  readonly draftId?: string
+  readonly frameId?: string
+  readonly anchorLPS?: Vec3
+  readonly commentId?: string
+  readonly roiIjk?: MaskBboxXYZHalfOpen
+  readonly mode?: ObservationBundleMode
+  readonly verificationPillars?: readonly VerificationPillarName[]
+  readonly windowWidth?: number
+  readonly windowLevel?: number
+  readonly bundleBudget?: ObservationBundleBudget
+  readonly fillInForBundleId?: string
+  readonly runId?: string
+  readonly parentStepId?: string | null
+  readonly stepId?: string
+  readonly items?: readonly ObservationBundleItemRequest[]
+  readonly signal?: AbortSignal
 }
 
 export interface ImageOverviewOptions {
@@ -3109,6 +3165,9 @@ export class ProjectClient {
     overlay: (
       options: SegmentationOverlayOptions,
     ) => Promise<SegmentationOverlayOutput>
+    bundle: (
+      options: ObservationBundleOptions,
+    ) => Promise<ObservationBundleOutput>
     viewerSnapshot: (
       options?: ViewerSnapshotOptions,
     ) => Promise<ViewerSnapshotOutput>
@@ -3445,6 +3504,8 @@ export class ProjectClient {
       sample: (options: ImageSampleOptions) => this.imageSample(options),
       overlay: (options: SegmentationOverlayOptions) =>
         this.segmentationOverlay(options),
+      bundle: (options: ObservationBundleOptions) =>
+        this.observationBundle(options),
       viewerSnapshot: (options?: ViewerSnapshotOptions) =>
         this.viewerSnapshot(options),
     })
@@ -5030,6 +5091,17 @@ export class ProjectClient {
         ...(options.note !== undefined ? { note: options.note } : {}),
         ...(options.commentGrantId !== undefined
           ? { commentGrantId: options.commentGrantId }
+          : {}),
+        ...(options.verificationId !== undefined
+          ? { verificationId: options.verificationId }
+          : {}),
+        ...(options.verificationEvidence !== undefined
+          ? { verificationEvidence: options.verificationEvidence }
+          : {}),
+        ...(options.requireVerificationEvidence !== undefined
+          ? {
+              requireVerificationEvidence: options.requireVerificationEvidence,
+            }
           : {}),
       },
       {
@@ -7300,6 +7372,57 @@ export class ProjectClient {
       unpackSlice: (localZ = 0) =>
         unpackMaskSliceFromOutput(output, rawBytes, localZ),
     }
+  }
+
+  async observationBundle(
+    options: ObservationBundleOptions,
+  ): Promise<ObservationBundleOutput> {
+    const res = await this.executeOperation<ObservationBundleOutput>(
+      "observation.bundle",
+      {
+        volume: options.volume,
+        ...(options.segmentation !== undefined
+          ? { segmentation: options.segmentation }
+          : {}),
+        ...(options.baselineSegmentation !== undefined
+          ? { baselineSegmentation: options.baselineSegmentation }
+          : {}),
+        ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+        ...(options.frameId !== undefined ? { frameId: options.frameId } : {}),
+        ...(options.anchorLPS !== undefined
+          ? { anchorLPS: options.anchorLPS }
+          : {}),
+        ...(options.commentId !== undefined
+          ? { commentId: options.commentId }
+          : {}),
+        ...(options.roiIjk !== undefined ? { roiIjk: options.roiIjk } : {}),
+        ...(options.mode !== undefined ? { mode: options.mode } : {}),
+        ...(options.verificationPillars !== undefined
+          ? { verificationPillars: [...options.verificationPillars] }
+          : {}),
+        ...(options.windowWidth !== undefined
+          ? { windowWidth: options.windowWidth }
+          : {}),
+        ...(options.windowLevel !== undefined
+          ? { windowLevel: options.windowLevel }
+          : {}),
+        ...(options.bundleBudget !== undefined
+          ? { bundleBudget: options.bundleBudget }
+          : {}),
+        ...(options.fillInForBundleId !== undefined
+          ? { fillInForBundleId: options.fillInForBundleId }
+          : {}),
+        ...(options.runId !== undefined ? { runId: options.runId } : {}),
+        ...(options.parentStepId !== undefined
+          ? { parentStepId: options.parentStepId }
+          : {}),
+        ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+        ...(options.items !== undefined ? { items: [...options.items] } : {}),
+      },
+      { signal: options.signal },
+    )
+    const syncRes = assertSyncOperationResponse(res, "observation.bundle")
+    return ObservationBundleOutputSchema.parse(syncRes.data)
   }
 
   async imageOverview(

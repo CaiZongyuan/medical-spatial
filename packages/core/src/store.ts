@@ -216,6 +216,8 @@ import {
   StoreVerifyReportSchema,
   type ValidationReport,
   ValidationReportSchema,
+  type VerificationEvidenceBundle,
+  VerificationEvidenceBundleSchema,
   type VolumePayload,
   VolumePayloadSchema,
   WORKSPACE_BACKUP_FORMAT_ID,
@@ -1090,6 +1092,7 @@ export interface SubmitReviewRequestInput {
   readonly comparisonBaseline: ArtifactRef
   readonly summary: ReviewDiffSummary
   readonly perSegmentDiffs: readonly ReviewSegmentDiffEntry[]
+  readonly verificationEvidence?: VerificationEvidenceBundle
   readonly reviewId?: string
   readonly note?: string
   readonly actorId: string
@@ -1154,6 +1157,17 @@ interface StoredReviewDetailBlob {
   readonly adoptedFromReviewId?: string
   readonly adoptedFromCandidate?: ArtifactRef
   readonly adoptedSegmentIds?: string[]
+  readonly verificationEvidence?: VerificationEvidenceBundle
+}
+
+export interface StoredVerificationBundleRecord {
+  readonly workspaceId: string
+  readonly projectId: string
+  readonly verificationId: string
+  readonly bundleId?: string
+  readonly draftId?: string
+  readonly evidence: VerificationEvidenceBundle
+  readonly createdAt: string
 }
 
 interface StoredDraftProvenanceBlob {
@@ -12464,6 +12478,99 @@ export class WorkspaceStore {
     return `review.request_detail.${reviewId}`
   }
 
+  private verificationBundleMetaKey(verificationId: string): string {
+    return `obs.verification_bundle.${verificationId}`
+  }
+
+  private verificationByBundleIdMetaKey(bundleId: string): string {
+    return `obs.verification_by_bundle.${bundleId}`
+  }
+
+  private draftVerificationMetaKey(
+    draftId: string,
+    candidate: ArtifactRef,
+  ): string {
+    return `obs.draft_verification.${draftId}.${candidate.id}@${candidate.revision}`
+  }
+
+  saveVerificationBundle(
+    record: StoredVerificationBundleRecord,
+  ): StoredVerificationBundleRecord {
+    this.assertOpen()
+    const parsedEvidence = VerificationEvidenceBundleSchema.parse(record.evidence)
+    const safeVerId = assertSafeSegment(record.verificationId, "verificationId")
+    const safeProjectId = assertSafeSegment(record.projectId, "projectId")
+    const stored: StoredVerificationBundleRecord = {
+      workspaceId: this.workspaceId,
+      projectId: safeProjectId,
+      verificationId: safeVerId,
+      ...(record.bundleId
+        ? { bundleId: assertSafeSegment(record.bundleId, "bundleId") }
+        : {}),
+      ...(record.draftId
+        ? { draftId: assertSafeSegment(record.draftId, "draftId") }
+        : {}),
+      evidence: parsedEvidence,
+      createdAt: record.createdAt || this.nowFn(),
+    }
+    this.setWorkspaceMetaJson(this.verificationBundleMetaKey(safeVerId), stored)
+    if (stored.bundleId) {
+      this.setWorkspaceMetaJson(
+        this.verificationByBundleIdMetaKey(stored.bundleId),
+        { verificationId: safeVerId },
+      )
+    }
+    if (stored.draftId) {
+      this.setWorkspaceMetaJson(
+        this.draftVerificationMetaKey(stored.draftId, parsedEvidence.candidate),
+        { verificationId: safeVerId },
+      )
+    }
+    return stored
+  }
+
+  getVerificationBundle(
+    verificationId: string,
+  ): StoredVerificationBundleRecord | null {
+    this.assertOpen()
+    const safeId = assertSafeSegment(verificationId, "verificationId")
+    const raw = this.getWorkspaceMetaJson<StoredVerificationBundleRecord>(
+      this.verificationBundleMetaKey(safeId),
+    )
+    if (!raw || typeof raw !== "object") return null
+    const parsed = VerificationEvidenceBundleSchema.safeParse(raw.evidence)
+    if (!parsed.success) return null
+    return {
+      ...raw,
+      evidence: parsed.data,
+    }
+  }
+
+  getVerificationBundleByBundleId(
+    bundleId: string,
+  ): StoredVerificationBundleRecord | null {
+    this.assertOpen()
+    const safeId = assertSafeSegment(bundleId, "bundleId")
+    const ptr = this.getWorkspaceMetaJson<{ verificationId?: string }>(
+      this.verificationByBundleIdMetaKey(safeId),
+    )
+    if (!ptr || typeof ptr.verificationId !== "string") return null
+    return this.getVerificationBundle(ptr.verificationId)
+  }
+
+  getLatestVerificationBundleForDraftCandidate(
+    draftId: string,
+    candidate: ArtifactRef,
+  ): StoredVerificationBundleRecord | null {
+    this.assertOpen()
+    const safeDraftId = assertSafeSegment(draftId, "draftId")
+    const ptr = this.getWorkspaceMetaJson<{ verificationId?: string }>(
+      this.draftVerificationMetaKey(safeDraftId, candidate),
+    )
+    if (!ptr || typeof ptr.verificationId !== "string") return null
+    return this.getVerificationBundle(ptr.verificationId)
+  }
+
   saveValidationReport(report: ValidationReport): ValidationReport {
     this.assertOpen()
     const parsed = ValidationReportSchema.parse(report)
@@ -12563,6 +12670,9 @@ export class WorkspaceStore {
         : {}),
       ...(detail.adoptedSegmentIds !== undefined
         ? { adoptedSegmentIds: detail.adoptedSegmentIds }
+        : {}),
+      ...(detail.verificationEvidence !== undefined
+        ? { verificationEvidence: detail.verificationEvidence }
         : {}),
     })
   }
@@ -13049,6 +13159,9 @@ export class WorkspaceStore {
         submittedBy: actorId,
         summary: input.summary,
         perSegmentDiffs: [...input.perSegmentDiffs],
+        ...(input.verificationEvidence !== undefined
+          ? { verificationEvidence: input.verificationEvidence }
+          : {}),
         ...(input.note !== undefined ? { note: input.note } : {}),
         ...(draftProv
           ? {
@@ -13145,6 +13258,9 @@ export class WorkspaceStore {
         updatedAt: now,
         summary: input.summary,
         perSegmentDiffs: [...input.perSegmentDiffs],
+        ...(input.verificationEvidence !== undefined
+          ? { verificationEvidence: input.verificationEvidence }
+          : {}),
         ...(input.note !== undefined ? { note: input.note } : {}),
         ...(draftProv
           ? {

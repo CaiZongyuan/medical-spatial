@@ -56,6 +56,7 @@ import {
   resolveAndEnforceEditGrantScope,
 } from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
+import { buildAndPersistAutoPostWriteVerification } from "./obs-bundle-operations.js"
 import type { OperationRegistry } from "./operation-registry.js"
 import { stagingDirPath } from "./paths.js"
 import {
@@ -1601,9 +1602,57 @@ export function registerBuiltinSegmentOpsOperations(
         },
       })
 
+      const parsedContourOutput = ApplyContourOutputSchema.parse(
+        committed.output,
+      )
+      const contourVer = committed.replayed
+        ? ctx.store.getLatestVerificationBundleForDraftCandidate(
+            draft.draftId,
+            parsedContourOutput.head,
+          )?.evidence
+        : buildAndPersistAutoPostWriteVerification({
+            store: ctx.store,
+            projectId,
+            draftId: draft.draftId,
+            baseline: draft.baseApproved ?? draft.base,
+            candidate: parsedContourOutput.head,
+            volume: segPayload.targetVolume,
+            plane: input.plane,
+            sliceIndex: input.sliceIndex,
+            addedVoxels: parsedContourOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.addedVoxels,
+              0,
+            ),
+            removedVoxels: parsedContourOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.removedVoxels,
+              0,
+            ),
+            changedSlices: parsedContourOutput.recomputedSlices,
+            changedSegmentIds: parsedContourOutput.affectedSegmentIds,
+            changedBboxIjk: parsedContourOutput.segmentPatches.reduce<
+              [number, number, number, number, number, number] | null
+            >((acc, p) => {
+              if (!p.bboxIjk) return acc
+              if (!acc) return [...p.bboxIjk]
+              return [
+                Math.min(acc[0], p.bboxIjk[0]),
+                Math.max(acc[1], p.bboxIjk[1]),
+                Math.min(acc[2], p.bboxIjk[2]),
+                Math.max(acc[3], p.bboxIjk[3]),
+                Math.min(acc[4], p.bboxIjk[4]),
+                Math.max(acc[5], p.bboxIjk[5]),
+              ]
+            }, null),
+            roiIjk: effectiveRoiIjk ?? null,
+            allowedSegmentIds: input.allowedSegmentIds ?? null,
+          })
+
       return {
         kind: "sync-with-receipt",
-        output: ApplyContourOutputSchema.parse(committed.output),
+        output: ApplyContourOutputSchema.parse({
+          ...parsedContourOutput,
+          ...(contourVer ? { verificationEvidence: contourVer } : {}),
+        }),
         receipt: committed.receipt,
         replayed: committed.replayed,
       }
@@ -2354,9 +2403,57 @@ export function registerBuiltinSegmentOpsOperations(
         },
       })
 
+      const parsedPatchOutput = ApplyPatchOutputSchema.parse(committed.output)
+      const patchVer = committed.replayed
+        ? ctx.store.getLatestVerificationBundleForDraftCandidate(
+            draft.draftId,
+            parsedPatchOutput.head,
+          )?.evidence
+        : buildAndPersistAutoPostWriteVerification({
+            store: ctx.store,
+            projectId,
+            draftId: draft.draftId,
+            baseline: draft.baseApproved ?? draft.base,
+            candidate: parsedPatchOutput.head,
+            volume: segPayload.targetVolume,
+            plane: "axial",
+            sliceIndex:
+              parsedPatchOutput.recomputedSlices[0] ??
+              Math.floor(grid.dimensionsXYZ[2] / 2),
+            addedVoxels: parsedPatchOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.addedVoxels,
+              0,
+            ),
+            removedVoxels: parsedPatchOutput.segmentPatches.reduce(
+              (acc, p) => acc + p.removedVoxels,
+              0,
+            ),
+            changedSlices: parsedPatchOutput.recomputedSlices,
+            changedSegmentIds: parsedPatchOutput.affectedSegmentIds,
+            changedBboxIjk: parsedPatchOutput.segmentPatches.reduce<
+              [number, number, number, number, number, number] | null
+            >((acc, p) => {
+              if (!p.bboxIjk) return acc
+              if (!acc) return [...p.bboxIjk]
+              return [
+                Math.min(acc[0], p.bboxIjk[0]),
+                Math.max(acc[1], p.bboxIjk[1]),
+                Math.min(acc[2], p.bboxIjk[2]),
+                Math.max(acc[3], p.bboxIjk[3]),
+                Math.min(acc[4], p.bboxIjk[4]),
+                Math.max(acc[5], p.bboxIjk[5]),
+              ]
+            }, null),
+            roiIjk: effectiveRoiIjk ?? null,
+            allowedSegmentIds: input.allowedSegmentIds ?? null,
+          })
+
       return {
         kind: "sync-with-receipt",
-        output: ApplyPatchOutputSchema.parse(committed.output),
+        output: ApplyPatchOutputSchema.parse({
+          ...parsedPatchOutput,
+          ...(patchVer ? { verificationEvidence: patchVer } : {}),
+        }),
         receipt: committed.receipt,
         replayed: committed.replayed,
       }
