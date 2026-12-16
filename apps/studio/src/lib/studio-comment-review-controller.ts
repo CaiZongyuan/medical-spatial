@@ -12,6 +12,7 @@ import type {
   PhysicalBoundsLPS,
   RegularGrid,
   ResearchRunRecord,
+  ReviewAdoptToDraftOutput,
   ReviewEventRecord,
   ReviewRequestRecord,
   SpatialAnchor,
@@ -83,14 +84,22 @@ export interface ReviewValidationSummary {
     readonly message: string
   }[]
   readonly missingPillars: readonly string[]
+  readonly failedPillars: readonly string[]
 }
 
 export interface ReviewTargetSegmentSummary {
   readonly segmentId: string
+  readonly segmentNumber: number
   readonly label: string
+  readonly unchanged: boolean
   readonly addedVoxels: number
   readonly removedVoxels: number
+  readonly retainedVoxels: number
   readonly netDeltaVoxels: number
+  readonly voxelCountBefore: number
+  readonly voxelCountAfter: number
+  readonly volumeBeforeMl: number
+  readonly volumeAfterMl: number
   readonly volumeDeltaMm3: number
   readonly volumeDeltaMl: number
   readonly changedSlices: readonly number[]
@@ -125,6 +134,8 @@ export interface StudioReviewQueueItem {
   readonly firstChangedSlice: number | null
   readonly changedSlices: readonly number[]
   readonly targetSegments: readonly ReviewTargetSegmentSummary[]
+  readonly allSegments: readonly ReviewTargetSegmentSummary[]
+  readonly totalRetainedVoxels: number
   readonly validationSummary: ReviewValidationSummary
   readonly citationChain: StudioCitationChain
   readonly liveRecompareDiff: HistoryDiffOutput | null
@@ -141,11 +152,23 @@ export interface SavedReturnViewportSnapshot {
 }
 
 export type ReviewDiffOverlayMode = "candidate" | "baseline" | "diff"
+export type ReviewDiffViewLayout = "overlay" | "side-by-side"
+
+export interface ReviewActionDiagnostic {
+  readonly kind: "permission_denied" | "revision_conflict" | "error"
+  readonly reviewId: string
+  readonly code: string
+  readonly reason: string | null
+  readonly message: string
+  readonly recoveryHint: string
+}
 
 export interface ActiveReviewDiffState {
   readonly reviewId: string
   readonly item: StudioReviewQueueItem
+  readonly viewLayout: ReviewDiffViewLayout
   readonly overlayMode: ReviewDiffOverlayMode
+  readonly spacePeekingBaseline: boolean
   readonly activeChangedSlice: number | null
   readonly savedReturnView: SavedReturnViewportSnapshot | null
 }
@@ -170,6 +193,7 @@ export interface StudioCommentReviewState {
   readonly submitting: boolean
   readonly busyActionKey: string | null
   readonly error: StudioDiagnosticError | null
+  readonly reviewActionDiagnostic: ReviewActionDiagnostic | null
   readonly feedbackMessage: string | null
   readonly comments: readonly StudioCommentThreadItem[]
   readonly reviews: readonly StudioReviewQueueItem[]
@@ -202,6 +226,7 @@ export interface StudioCommentReviewControllerOptions {
     status: "approved" | "rejected",
   ) => void
   readonly onReviewMarkedStale?: (reviewId: string, reason: string) => void
+  readonly onDraftAdopted?: (output: ReviewAdoptToDraftOutput) => void
 }
 
 function genKey(prefix: string): string {
@@ -274,6 +299,12 @@ export function extractReviewValidationSummary(
     if (integrity === "missing") missingPillars.push("integrity")
     if (boundaryCheck === "missing") missingPillars.push("boundaryCheck")
 
+    const failedPillars: string[] = []
+    if (changeScope === "failed") failedPillars.push("changeScope")
+    if (spatialMapping === "failed") failedPillars.push("spatialMapping")
+    if (integrity === "failed") failedPillars.push("integrity")
+    if (boundaryCheck === "failed") failedPillars.push("boundaryCheck")
+
     const outOfRoiRaw = evidence.pillars.boundaryCheck?.outOfRoiVoxelCount
     return {
       passed:
@@ -302,6 +333,7 @@ export function extractReviewValidationSummary(
       totalCheckCount,
       checks,
       missingPillars,
+      failedPillars,
     }
   }
 
@@ -336,10 +368,15 @@ export function extractReviewValidationSummary(
   if (integrity === "missing") missingPillars.push("integrity")
   if (boundaryCheck === "missing") missingPillars.push("boundaryCheck")
 
+  const failedPillars: string[] = []
+  if (spatialMapping === "failed") failedPillars.push("spatialMapping")
+  if (integrity === "failed") failedPillars.push("integrity")
+  if (boundaryCheck === "failed") failedPillars.push("boundaryCheck")
+
   return {
-    passed: review.validationReport.passed,
+    passed: review.validationReport.passed && missingPillars.length === 0 && failedPillars.length === 0,
     verificationStatus:
-      missingPillars.length === 0 && review.validationReport.passed
+      missingPillars.length === 0 && failedPillars.length === 0 && review.validationReport.passed
         ? "complete"
         : "incomplete",
     pillars: {
@@ -353,6 +390,7 @@ export function extractReviewValidationSummary(
     totalCheckCount,
     checks,
     missingPillars,
+    failedPillars,
   }
 }
 
@@ -362,42 +400,52 @@ export function extractChangedSlicesAndFirstSlice(
   readonly changedSlices: readonly number[]
   readonly firstChangedSlice: number | null
   readonly targetSegments: readonly ReviewTargetSegmentSummary[]
+  readonly allSegments: readonly ReviewTargetSegmentSummary[]
+  readonly totalRetainedVoxels: number
 } {
   const sliceSet = new Set<number>()
   for (const z of review.summary.changedSlices) {
     sliceSet.add(z)
   }
 
-  const changedSegs = review.perSegmentDiffs.filter((seg) => !seg.unchanged)
-  const segListSource =
-    changedSegs.length > 0 ? changedSegs : review.perSegmentDiffs
-  const targetSegments: ReviewTargetSegmentSummary[] = segListSource.map(
-    (seg) => {
-      for (const z of seg.changedSlices) {
-        sliceSet.add(z)
-      }
-      return {
-        segmentId: seg.segmentId,
-        label: seg.label,
-        addedVoxels: seg.addedVoxels,
-        removedVoxels: seg.removedVoxels,
-        netDeltaVoxels: seg.netDeltaVoxels,
-        volumeDeltaMm3: seg.volumeDeltaMm3,
-        volumeDeltaMl: seg.volumeDeltaMl,
-        changedSlices: [...seg.changedSlices].sort((a, b) => a - b),
-        changedBboxIjk: seg.changedBboxIjk
-          ? ([...seg.changedBboxIjk] as [
-              number,
-              number,
-              number,
-              number,
-              number,
-              number,
-            ])
-          : null,
-      }
-    },
-  )
+  const mapSeg = (seg: ReviewRequestRecord["perSegmentDiffs"][number]): ReviewTargetSegmentSummary => {
+    for (const z of seg.changedSlices) {
+      sliceSet.add(z)
+    }
+    const retainedVoxels = Math.max(0, seg.voxelCountBefore - seg.removedVoxels)
+    return {
+      segmentId: seg.segmentId,
+      segmentNumber: seg.segmentNumber,
+      label: seg.label,
+      unchanged: seg.unchanged,
+      addedVoxels: seg.addedVoxels,
+      removedVoxels: seg.removedVoxels,
+      retainedVoxels,
+      netDeltaVoxels: seg.netDeltaVoxels,
+      voxelCountBefore: seg.voxelCountBefore,
+      voxelCountAfter: seg.voxelCountAfter,
+      volumeBeforeMl: seg.volumeBeforeMm3 / 1000,
+      volumeAfterMl: seg.volumeAfterMm3 / 1000,
+      volumeDeltaMm3: seg.volumeDeltaMm3,
+      volumeDeltaMl: seg.volumeDeltaMl,
+      changedSlices: [...seg.changedSlices].sort((a, b) => a - b),
+      changedBboxIjk: seg.changedBboxIjk
+        ? ([...seg.changedBboxIjk] as [
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+          ])
+        : null,
+    }
+  }
+
+  const allSegments = review.perSegmentDiffs.map(mapSeg)
+  const changedSegs = allSegments.filter((seg) => !seg.unchanged)
+  const targetSegments = changedSegs.length > 0 ? changedSegs : allSegments
+  const totalRetainedVoxels = allSegments.reduce((acc, s) => acc + s.retainedVoxels, 0)
 
   const changedSlices = [...sliceSet].sort((a, b) => a - b)
   const firstChangedSlice =
@@ -407,6 +455,71 @@ export function extractChangedSlicesAndFirstSlice(
     changedSlices,
     firstChangedSlice,
     targetSegments,
+    allSegments,
+    totalRetainedVoxels,
+  }
+}
+
+export function classifyReviewActionDiagnostic(
+  reviewId: string,
+  err: unknown,
+  fallbackMessage: string,
+): ReviewActionDiagnostic {
+  const diag = toStudioDiagnosticError(err, fallbackMessage)
+  const rawReason =
+    err instanceof MedicalSpatialApiError &&
+    err.details &&
+    typeof err.details.reason === "string"
+      ? err.details.reason
+      : null
+
+  if (
+    (err instanceof MedicalSpatialApiError && err.httpStatus === 403) ||
+    diag.code === "PERMISSION_DENIED"
+  ) {
+    let recoveryHint =
+      "当前账号缺少审核裁决权限（review.approve / review.reject）；请切换为具备审核权限的审核者账号，或返回阅片继续只读核对。"
+    if (rawReason === "SELF_REVIEW_FORBIDDEN") {
+      recoveryHint =
+        "当前项目处于多人审核模式（multi-reviewer），提交者或草稿作者不可自审批准。请由其他具备审核权限的审核者完成批准，或联系项目管理员调整审核策略。"
+    } else if (rawReason === "EXPLICIT_SELF_REVIEW_REQUIRED") {
+      recoveryHint =
+        "当前项目处于单人研究模式（solo-research），自审批准需显式确认自审声明后再提交。"
+    }
+    return {
+      kind: "permission_denied",
+      reviewId,
+      code: diag.code,
+      reason: rawReason,
+      message: diag.message,
+      recoveryHint,
+    }
+  }
+
+  if (
+    (err instanceof MedicalSpatialApiError && err.httpStatus === 409) ||
+    diag.code === "REVISION_CONFLICT"
+  ) {
+    return {
+      kind: "revision_conflict",
+      reviewId,
+      code: diag.code,
+      reason: rawReason ?? "APPROVED_HEAD_MISMATCH",
+      message: diag.message,
+      recoveryHint:
+        "项目认可基线已推进，已阻止盲目批准。请点击「重新比较」核对最新认可版本差异，或点击「部分采纳新开稿」基于最新基线另开草稿。",
+    }
+  }
+
+  return {
+    kind: "error",
+    reviewId,
+    code: diag.code,
+    reason: rawReason,
+    message: diag.message,
+    recoveryHint: diag.retryable
+      ? "请检查 Core 服务连接后重试；您输入的裁决说明已保留。"
+      : "请核对审核状态并刷新队列后重试。",
   }
 }
 
@@ -495,6 +608,7 @@ export class StudioCommentReviewController {
     status: "approved" | "rejected",
   ) => void
   private readonly onReviewMarkedStale?: (reviewId: string, reason: string) => void
+  private readonly onDraftAdopted?: (output: ReviewAdoptToDraftOutput) => void
 
   private state: StudioCommentReviewState
   private readonly listeners = new Set<() => void>()
@@ -518,6 +632,7 @@ export class StudioCommentReviewController {
     this.onApprovedHeadAdvanced = options.onApprovedHeadAdvanced
     this.onReviewResolved = options.onReviewResolved
     this.onReviewMarkedStale = options.onReviewMarkedStale
+    this.onDraftAdopted = options.onDraftAdopted
 
     this.state = {
       workspaceId: options.workspaceId,
@@ -527,6 +642,7 @@ export class StudioCommentReviewController {
       submitting: false,
       busyActionKey: null,
       error: null,
+      reviewActionDiagnostic: null,
       feedbackMessage: null,
       comments: [],
       reviews: [],
@@ -597,10 +713,11 @@ export class StudioCommentReviewController {
   }
 
   clearFeedback(): void {
-    if (!this.state.feedbackMessage && !this.state.error) return
+    if (!this.state.feedbackMessage && !this.state.error && !this.state.reviewActionDiagnostic) return
     this.emit({
       ...this.state,
       error: null,
+      reviewActionDiagnostic: null,
       feedbackMessage: null,
     })
   }
@@ -859,8 +976,13 @@ export class StudioCommentReviewController {
         const review = inspected?.review ?? rawRev
         if (review.projectId !== this.projectId) continue
 
-        const { changedSlices, firstChangedSlice, targetSegments } =
-          extractChangedSlicesAndFirstSlice(review)
+        const {
+          changedSlices,
+          firstChangedSlice,
+          targetSegments,
+          allSegments,
+          totalRetainedVoxels,
+        } = extractChangedSlicesAndFirstSlice(review)
         const validationSummary = extractReviewValidationSummary(review)
 
         const commentLink = reviewLinkByReviewId.get(review.reviewId) ?? null
@@ -884,6 +1006,8 @@ export class StudioCommentReviewController {
           firstChangedSlice,
           changedSlices,
           targetSegments,
+          allSegments,
+          totalRetainedVoxels,
           validationSummary,
           citationChain: {
             commentId: commentLink?.commentId ?? matchedRun?.commentId ?? null,
@@ -1520,8 +1644,13 @@ export class StudioCommentReviewController {
       const existing = this.state.reviews.find(
         (r) => r.review.reviewId === params.reviewId,
       )
-      const { changedSlices, firstChangedSlice, targetSegments } =
-        extractChangedSlicesAndFirstSlice(inspected.review)
+      const {
+        changedSlices,
+        firstChangedSlice,
+        targetSegments,
+        allSegments,
+        totalRetainedVoxels,
+      } = extractChangedSlicesAndFirstSlice(inspected.review)
       const validationSummary = extractReviewValidationSummary(inspected.review)
 
       const item: StudioReviewQueueItem = {
@@ -1533,6 +1662,8 @@ export class StudioCommentReviewController {
         firstChangedSlice,
         changedSlices,
         targetSegments,
+        allSegments,
+        totalRetainedVoxels,
         validationSummary,
         citationChain: existing?.citationChain ?? {
           commentId: null,
@@ -1562,7 +1693,9 @@ export class StudioCommentReviewController {
       const nextActiveDiff: ActiveReviewDiffState = {
         reviewId: item.review.reviewId,
         item,
+        viewLayout: "overlay",
         overlayMode: "diff",
+        spacePeekingBaseline: false,
         activeChangedSlice: firstChangedSlice,
         savedReturnView,
       }
@@ -1576,6 +1709,8 @@ export class StudioCommentReviewController {
       this.emit({
         ...this.state,
         busyActionKey: null,
+        error: null,
+        reviewActionDiagnostic: null,
         reviews: nextReviews,
         pendingReviewCount: nextReviews.filter(
           (r) => r.review.status === "pending",
@@ -1606,6 +1741,7 @@ export class StudioCommentReviewController {
 
   setDiffOverlayMode(mode: ReviewDiffOverlayMode): void {
     if (!this.state.activeReviewDiff) return
+    if (this.state.activeReviewDiff.overlayMode === mode) return
     this.emit({
       ...this.state,
       activeReviewDiff: {
@@ -1615,8 +1751,54 @@ export class StudioCommentReviewController {
     })
   }
 
+  setDiffViewLayout(layout: ReviewDiffViewLayout): void {
+    if (!this.state.activeReviewDiff) return
+    if (this.state.activeReviewDiff.viewLayout === layout) return
+    this.emit({
+      ...this.state,
+      activeReviewDiff: {
+        ...this.state.activeReviewDiff,
+        viewLayout: layout,
+        spacePeekingBaseline: false,
+      },
+    })
+  }
+
+  setSpacePeekingBaseline(peeking: boolean): void {
+    if (!this.state.activeReviewDiff) return
+    if (this.state.activeReviewDiff.spacePeekingBaseline === peeking) return
+    this.emit({
+      ...this.state,
+      activeReviewDiff: {
+        ...this.state.activeReviewDiff,
+        spacePeekingBaseline: peeking,
+      },
+    })
+  }
+
+  stepChangedSlice(delta: -1 | 1): number | null {
+    const active = this.state.activeReviewDiff
+    if (!active) return null
+    const slices = active.item.changedSlices
+    if (slices.length === 0) return null
+    const curIdx =
+      active.activeChangedSlice !== null
+        ? slices.indexOf(active.activeChangedSlice)
+        : -1
+    let nextIdx: number
+    if (curIdx < 0) {
+      nextIdx = delta > 0 ? 0 : slices.length - 1
+    } else {
+      nextIdx = Math.max(0, Math.min(slices.length - 1, curIdx + delta))
+    }
+    const targetSlice = slices[nextIdx]
+    this.setActiveDiffSlice(targetSlice)
+    return targetSlice
+  }
+
   setActiveDiffSlice(sliceIndex: number): void {
     if (!this.state.activeReviewDiff) return
+    if (this.state.activeReviewDiff.activeChangedSlice === sliceIndex) return
     this.emit({
       ...this.state,
       activeReviewDiff: {
@@ -1626,15 +1808,20 @@ export class StudioCommentReviewController {
     })
   }
 
-  closeReviewDiff(): SavedReturnViewportSnapshot | null {
+  closeReviewDiff(options?: { readonly silent?: boolean }): SavedReturnViewportSnapshot | null {
     const ret = this.state.activeReviewDiff?.savedReturnView ?? null
     if (!this.state.activeReviewDiff) return null
+    const wasPending = this.state.activeReviewDiff.item.review.status === "pending"
+    const reviewId = this.state.activeReviewDiff.reviewId
     this.emit({
       ...this.state,
       activeReviewDiff: null,
-      feedbackMessage: ret
-        ? `已返回原视图（${ret.plane} z=${ret.sliceIndex}）。`
-        : "已退出差异核对视图。",
+      reviewActionDiagnostic: null,
+      feedbackMessage: options?.silent
+        ? this.state.feedbackMessage
+        : ret
+          ? `已返回原阅片位置（${ret.plane} z=${ret.sliceIndex}）${wasPending ? `，未决审核 ${reviewId} 已保留在队列中` : ""}。`
+          : "已退出差异核对视图。",
     })
     return ret
   }
@@ -1659,10 +1846,14 @@ export class StudioCommentReviewController {
     this.inFlightActions.add(busyKey)
     this.inFlightReviewOps.add(reviewId)
     const preservedError = options?.preserveError ? this.state.error : null
+    const preservedDiagnostic = options?.preserveError
+      ? this.state.reviewActionDiagnostic
+      : null
     this.emit({
       ...this.state,
       busyActionKey: busyKey,
       error: preservedError,
+      reviewActionDiagnostic: preservedDiagnostic,
       feedbackMessage: null,
     })
     try {
@@ -1685,8 +1876,13 @@ export class StudioCommentReviewController {
       const existing = this.state.reviews.find(
         (r) => r.review.reviewId === reviewId,
       )
-      const { changedSlices, firstChangedSlice, targetSegments } =
-        extractChangedSlicesAndFirstSlice(inspected.review)
+      const {
+        changedSlices,
+        firstChangedSlice,
+        targetSegments,
+        allSegments,
+        totalRetainedVoxels,
+      } = extractChangedSlicesAndFirstSlice(inspected.review)
       const validationSummary = extractReviewValidationSummary(inspected.review)
 
       const updated: StudioReviewQueueItem = {
@@ -1698,6 +1894,8 @@ export class StudioCommentReviewController {
         firstChangedSlice,
         changedSlices,
         targetSegments,
+        allSegments,
+        totalRetainedVoxels,
         validationSummary,
         citationChain: existing?.citationChain ?? {
           commentId: null,
@@ -1734,6 +1932,7 @@ export class StudioCommentReviewController {
         ...this.state,
         busyActionKey: null,
         error: preservedError,
+        reviewActionDiagnostic: preservedDiagnostic,
         reviews: nextReviews,
         pendingReviewCount: nextReviews.filter(
           (r) => r.review.status === "pending",
@@ -1784,14 +1983,24 @@ export class StudioCommentReviewController {
       : options?.fallbackTarget ?? null
     if (!target) return false
     if (target.isBaselineStale) {
+      const diag: ReviewActionDiagnostic = {
+        kind: "revision_conflict",
+        reviewId,
+        code: "REVISION_CONFLICT",
+        reason: "APPROVED_HEAD_MISMATCH",
+        message:
+          "该候选基于较早基线，禁止盲目直接批准。请先点击「重新比较」核对最新认可版本差异。",
+        recoveryHint:
+          "请先点击「重新比较」查看最新差异，或点击「部分采纳新开稿」基于最新认可基线另开草稿。",
+      }
       this.emit({
         ...this.state,
         error: {
           code: "REVISION_CONFLICT",
-          message:
-            "该候选基于较早基线，禁止盲目直接批准。请先点击「重新比较」核对最新认可版本差异。",
+          message: diag.message,
           retryable: false,
         },
+        reviewActionDiagnostic: diag,
       })
       return false
     }
@@ -1802,7 +2011,12 @@ export class StudioCommentReviewController {
     }
     this.inFlightActions.add(busyKey)
     this.inFlightReviewOps.add(reviewId)
-    this.emit({ ...this.state, busyActionKey: busyKey, error: null })
+    this.emit({
+      ...this.state,
+      busyActionKey: busyKey,
+      error: null,
+      reviewActionDiagnostic: null,
+    })
     let shouldRecompareAfterConflict = false
     try {
       const res = await this.projectClient().reviews.approve({
@@ -1812,7 +2026,7 @@ export class StudioCommentReviewController {
         expectedContentHash: target.contentHash,
         validationId: target.validationId,
         explicitSelfReview: true,
-        ...(reason ? { reason } : {}),
+        ...(reason?.trim() ? { reason: reason.trim() } : {}),
         idempotencyKey: genKey(`studio-rev-approve-${reviewId}`),
       })
       if (this.disposed) return false
@@ -1821,34 +2035,45 @@ export class StudioCommentReviewController {
       this.emit({
         ...this.state,
         busyActionKey: null,
-        feedbackMessage: `已批准候选修订 ${res.approvedHead.id}@${res.approvedHead.revision}（审核 ${reviewId}）。`,
+        error: null,
+        reviewActionDiagnostic: null,
+        feedbackMessage: `已批准候选修订 ${res.approvedHead.id}@${res.approvedHead.revision}（审核 ${reviewId}，审核者 ${res.decidedBy}）。`,
       })
       await this.refresh({ silent: true })
       return true
     } catch (err) {
       if (this.disposed) return false
-      if (
-        err instanceof MedicalSpatialApiError &&
-        (err.httpStatus === 409 || err.code === "REVISION_CONFLICT")
-      ) {
+      const actionDiag = classifyReviewActionDiagnostic(
+        reviewId,
+        err,
+        "批准医学修订失败。",
+      )
+      if (actionDiag.kind === "revision_conflict") {
         shouldRecompareAfterConflict = true
         this.emit({
           ...this.state,
           busyActionKey: null,
           feedbackMessage: null,
-          error: toStudioDiagnosticError(
-            err,
-            "认可版本已推进，无法直接批准，请点击「重新比较」。",
-          ),
+          error: {
+            code: actionDiag.code,
+            message: actionDiag.message,
+            retryable: false,
+          },
+          reviewActionDiagnostic: actionDiag,
         })
-        options?.onConflict?.(err)
-        this.onReviewMarkedStale?.(reviewId, err.message)
+        if (err instanceof MedicalSpatialApiError) {
+          options?.onConflict?.(err)
+        }
+        this.onReviewMarkedStale?.(reviewId, actionDiag.message)
       } else {
+        // NOTE: 403 PERMISSION_DENIED (e.g. SELF_REVIEW_FORBIDDEN or viewer role) MUST NOT mark review stale!
         options?.onError?.(err)
         this.emit({
           ...this.state,
           busyActionKey: null,
+          feedbackMessage: null,
           error: toStudioDiagnosticError(err, "批准医学修订失败。"),
+          reviewActionDiagnostic: actionDiag,
         })
       }
       return false
@@ -1888,9 +2113,14 @@ export class StudioCommentReviewController {
     }
     this.inFlightActions.add(busyKey)
     this.inFlightReviewOps.add(reviewId)
-    this.emit({ ...this.state, busyActionKey: busyKey, error: null })
+    this.emit({
+      ...this.state,
+      busyActionKey: busyKey,
+      error: null,
+      reviewActionDiagnostic: null,
+    })
     try {
-      await this.projectClient().reviews.reject({
+      const res = await this.projectClient().reviews.reject({
         reviewId,
         reason: trimmed,
         expectedCandidate: target.candidateRef,
@@ -1902,17 +2132,26 @@ export class StudioCommentReviewController {
       this.emit({
         ...this.state,
         busyActionKey: null,
-        feedbackMessage: `已拒绝候选修订 ${target.candidateRef.id}@${target.candidateRef.revision}（审核 ${reviewId}）。`,
+        error: null,
+        reviewActionDiagnostic: null,
+        feedbackMessage: `已拒绝候选修订 ${target.candidateRef.id}@${target.candidateRef.revision}（审核 ${reviewId}，原认可头保持不变${res.currentApprovedHead ? `：${res.currentApprovedHead.id}@${res.currentApprovedHead.revision}` : "：null"}）。`,
       })
       await this.refresh({ silent: true })
       return true
     } catch (err) {
       if (this.disposed) return false
+      const actionDiag = classifyReviewActionDiagnostic(
+        reviewId,
+        err,
+        "拒绝医学修订失败。",
+      )
       options?.onError?.(err)
       this.emit({
         ...this.state,
         busyActionKey: null,
+        feedbackMessage: null,
         error: toStudioDiagnosticError(err, "拒绝医学修订失败。"),
+        reviewActionDiagnostic: actionDiag,
       })
       return false
     } finally {
@@ -1921,7 +2160,13 @@ export class StudioCommentReviewController {
     }
   }
 
-  async adoptReviewToDraft(reviewId: string): Promise<ArtifactRef | null> {
+  async adoptReviewToDraft(
+    reviewId: string,
+    options?: {
+      readonly adoptedSegmentIds?: readonly string[]
+      readonly note?: string
+    },
+  ): Promise<ReviewAdoptToDraftOutput | null> {
     if (this.disposed) return null
     const busyKey = `adopt:${reviewId}`
     if (this.inFlightActions.has(busyKey) || this.inFlightReviewOps.has(reviewId)) {
@@ -1929,27 +2174,50 @@ export class StudioCommentReviewController {
     }
     this.inFlightActions.add(busyKey)
     this.inFlightReviewOps.add(reviewId)
-    this.emit({ ...this.state, busyActionKey: busyKey, error: null })
+    this.emit({
+      ...this.state,
+      busyActionKey: busyKey,
+      error: null,
+      reviewActionDiagnostic: null,
+    })
     try {
+      const adoptedSegmentIds =
+        options?.adoptedSegmentIds && options.adoptedSegmentIds.length > 0
+          ? [...options.adoptedSegmentIds]
+          : undefined
+      const note =
+        options?.note?.trim() ||
+        `部分采纳新开稿（来源审核 ${reviewId}${adoptedSegmentIds ? `，对象：${adoptedSegmentIds.join(", ")}` : ""}）`
       const res = await this.projectClient().reviews.adoptToDraft({
         reviewId,
-        note: `基于最新基线重新开稿并采纳来源审核 ${reviewId}`,
+        ...(adoptedSegmentIds ? { adoptedSegmentIds } : {}),
+        note,
         idempotencyKey: genKey(`studio-adopt-${reviewId}`),
       })
       if (this.disposed) return null
       this.emit({
         ...this.state,
         busyActionKey: null,
-        feedbackMessage: `已基于最新基线 ${res.base.id}@${res.base.revision} 开立新草稿 ${res.draft.draftId}。`,
+        error: null,
+        reviewActionDiagnostic: null,
+        feedbackMessage: `已部分采纳并基于 ${res.base.id}@${res.base.revision} 开立新草稿 ${res.draft.draftId}（认可版本未变动）。`,
       })
+      this.onDraftAdopted?.(res)
       await this.refresh({ silent: true })
-      return res.head
+      return res
     } catch (err) {
       if (this.disposed) return null
+      const actionDiag = classifyReviewActionDiagnostic(
+        reviewId,
+        err,
+        "部分采纳新开稿失败。",
+      )
       this.emit({
         ...this.state,
         busyActionKey: null,
-        error: toStudioDiagnosticError(err, "基于最新基线另开草稿失败。"),
+        feedbackMessage: null,
+        error: toStudioDiagnosticError(err, "部分采纳新开稿失败。"),
+        reviewActionDiagnostic: actionDiag,
       })
       return null
     } finally {
