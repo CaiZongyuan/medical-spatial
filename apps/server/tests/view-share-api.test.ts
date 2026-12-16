@@ -254,6 +254,23 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
           },
         },
         {
+          // Same-project Clinician B (human, proj-a) -> must NOT hijack Clinician A's session (B1)
+          token: "ms_cli_clinician_b_ms43",
+          principal: {
+            actorId: "clinician-b",
+            actorType: "human",
+            principalKind: "cli",
+            allowedWorkspaces: [workspaceId],
+            allowedProjects: ["proj-a"],
+            permissions: [
+              SERVICE_PERMISSIONS.WORKSPACE_READ,
+              SERVICE_PERMISSIONS.PROJECT_READ,
+              SERVICE_PERMISSIONS.ARTIFACT_READ,
+              SERVICE_PERMISSIONS.ASSET_READ,
+            ],
+          },
+        },
+        {
           // Segment-restricted agent principal (ONLY allowed to see seg-liver, NOT seg-tumor!)
           token: "ms_cli_agent_seg_scoped_ms43",
           principal: {
@@ -263,6 +280,23 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
             allowedWorkspaces: [workspaceId],
             allowedProjects: ["proj-a"],
             allowedSegments: ["seg-liver"],
+            permissions: [
+              SERVICE_PERMISSIONS.WORKSPACE_READ,
+              SERVICE_PERMISSIONS.PROJECT_READ,
+              SERVICE_PERMISSIONS.ARTIFACT_READ,
+              SERVICE_PERMISSIONS.ASSET_READ,
+            ],
+          },
+        },
+        {
+          // Unrestricted same-project agent -> still CANNOT register/share/mutate human UI sessions (B1)
+          token: "ms_cli_agent_full_ms43",
+          principal: {
+            actorId: "agent-full-proj-a",
+            actorType: "agent",
+            principalKind: "cli",
+            allowedWorkspaces: [workspaceId],
+            allowedProjects: ["proj-a"],
             permissions: [
               SERVICE_PERMISSIONS.WORKSPACE_READ,
               SERVICE_PERMISSIONS.PROJECT_READ,
@@ -304,10 +338,20 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
       workspaceId,
       token: "ms_cli_readonly_viewer_ms43",
     })
+    const clinicianBClient = createClient({
+      baseUrl: svc.baseUrl,
+      workspaceId,
+      token: "ms_cli_clinician_b_ms43",
+    })
     const scopedAgentClient = createClient({
       baseUrl: svc.baseUrl,
       workspaceId,
       token: "ms_cli_agent_seg_scoped_ms43",
+    })
+    const fullAgentClient = createClient({
+      baseUrl: svc.baseUrl,
+      workspaceId,
+      token: "ms_cli_agent_full_ms43",
     })
     const projBClient = createClient({
       baseUrl: svc.baseUrl,
@@ -328,7 +372,9 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
 
     const projAAdmin = adminClient.projects.open("proj-a")
     const projAViewer = readOnlyViewerClient.projects.open("proj-a")
+    const projAClinicianB = clinicianBClient.projects.open("proj-a")
     const projAAgent = scopedAgentClient.projects.open("proj-a")
+    const projAFullAgent = fullAgentClient.projects.open("proj-a")
     const projB = projBClient.projects.open("proj-b")
 
     // Import real NIfTI CT + Segmentation
@@ -492,9 +538,29 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
       "MODEL_PIXEL_ACCESS_DENIED",
     )
 
-    // 3d. Authorized single capture succeeds ONCE, filters visibleSegmentIds to principal's allowedSegments ("seg-liver"),
-    //     and IMMEDIATELY consumes the one-shot grant!
-    const snapOut = await projAAgent.observations.viewerSnapshot({
+    // 3d. B3 FAIL-CLOSED segment authorization: snapshot rendered with ["seg-liver", "seg-tumor"]
+    //     MUST reject allowedSegments=["seg-liver"] caller with 403 PERMISSION_DENIED (SEGMENT_NOT_AUTHORIZED)
+    //     WITHOUT consuming the share_once grant!
+    let segLeakErr: unknown
+    try {
+      await projAAgent.observations.viewerSnapshot({
+        sessionId,
+        viewportId: "main-axial",
+        expectedViewportRevision: 7,
+      })
+    } catch (err) {
+      segLeakErr = err
+    }
+    expect(segLeakErr).toBeInstanceOf(MedicalSpatialApiError)
+    expect((segLeakErr as MedicalSpatialApiError).httpStatus).toBe(403)
+    expect((segLeakErr as MedicalSpatialApiError).code).toBe("PERMISSION_DENIED")
+    expect(
+      ((segLeakErr as MedicalSpatialApiError).details as { reason?: string } | undefined)
+        ?.reason,
+    ).toBe("SEGMENT_NOT_AUTHORIZED")
+
+    // Grant was NOT consumed by the rejected caller: unrestricted agent captures ONCE with TRUE rendered segments!
+    const snapOut = await projAFullAgent.observations.viewerSnapshot({
       sessionId,
       viewportId: "main-axial",
       expectedViewportRevision: 7,
@@ -507,15 +573,32 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
     expect(snapOut.originLPS).toEqual([0, 0, 55])
     expect(snapOut.stepULPS).toEqual([1, 0, 0])
     expect(snapOut.stepVLPS).toEqual([0, 1, 0])
-    // D03 allowedSegments filtering: seg-tumor MUST be stripped for agent-scoped!
-    expect(snapOut.visibleSegmentIds).toEqual(["seg-liver"])
+    expect(snapOut.visibleSegmentIds).toEqual(["seg-liver", "seg-tumor"])
     expect(snapOut.image.sha256).toBe(REAL_RENDER_LAYER_PNG_SHA256)
     expect(hasLeakedPathInJson(snapOut)).toBe(false)
+
+    // B3 asset-level isolation: downloading raw snapshot PNG via GET /v1/assets/:assetId
+    // MUST return 403 for allowedSegments=["seg-liver"] caller (zero seg-tumor pixel leak!),
+    // while unrestricted caller receives 200 OK!
+    const deniedAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(snapOut.image.assetId)}?workspaceId=${encodeURIComponent(workspaceId)}&projectId=proj-a`,
+      {
+        headers: { Authorization: "Bearer ms_cli_agent_seg_scoped_ms43" },
+      },
+    )
+    expect(deniedAssetRes.status).toBe(403)
+    const allowedAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(snapOut.image.assetId)}?workspaceId=${encodeURIComponent(workspaceId)}&projectId=proj-a`,
+      {
+        headers: { Authorization: "Bearer ms_cli_agent_full_ms43" },
+      },
+    )
+    expect(allowedAssetRes.status).toBe(200)
 
     // 3e. 2nd viewer.snapshot call MUST FAIL with 403 VIEW_SHARE_EXPIRED_OR_CONSUMED
     let secondCallErr: unknown
     try {
-      await projAAgent.observations.viewerSnapshot({
+      await projAFullAgent.observations.viewerSnapshot({
         sessionId,
         viewportId: "main-axial",
       })
@@ -545,7 +628,7 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
     })
     let afterScrollErr: unknown
     try {
-      await projAAgent.observations.viewerSnapshot({
+      await projAFullAgent.observations.viewerSnapshot({
         sessionId,
         viewportId: "main-axial",
       })
@@ -558,7 +641,8 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
       "VIEW_SHARE_EXPIRED_OR_CONSUMED",
     )
 
-    // 4. Re-grant WITH modelPixelAccessAuthorized=true + destination allowlist
+    // 4. Re-grant WITH modelPixelAccessAuthorized=true + destination allowlist + ONLY ["seg-liver"] rendered
+    //    -> proves allowedSegments=["seg-liver"] caller succeeds ONLY when all rendered segments are authorized!
     await projAViewer.viewSessions.share(sessionId, {
       studyId,
       viewportId: "main-axial",
@@ -576,6 +660,7 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
         volume: volImported.volume,
         segmentation: segImported.segmentation,
         frameId,
+        visibleSegmentIds: ["seg-liver"],
       }),
     })
 
@@ -597,7 +682,7 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
       "MODEL_PIXEL_ACCESS_DENIED",
     )
 
-    // Allowed destination -> succeeds & consumes grant
+    // Allowed destination + matching rendered segments ["seg-liver"] -> succeeds & consumes grant
     const modelOkOut = await projAAgent.observations.viewerSnapshot({
       sessionId,
       viewportId: "main-axial",
@@ -607,6 +692,243 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
     expect(modelOkOut.modelPixelAccessAuthorized).toBe(true)
     expect(modelOkOut.sourceViewportRevision).toBe(8)
     expect(modelOkOut.grantConsumed).toBe(true)
+    expect(modelOkOut.visibleSegmentIds).toEqual(["seg-liver"])
+
+    // Scoped agent CAN download the ["seg-liver"]-only snapshot asset
+    const liverOnlyAssetRes = await fetch(
+      `${svc.baseUrl}/v1/assets/${encodeURIComponent(modelOkOut.image.assetId)}?workspaceId=${encodeURIComponent(workspaceId)}&projectId=proj-a`,
+      {
+        headers: { Authorization: "Bearer ms_cli_agent_seg_scoped_ms43" },
+      },
+    )
+    expect(liverOnlyAssetRes.status).toBe(200)
+
+    // 4b. B1 Regression: Same-project agent AND same-project Clinician B CANNOT hijack Clinician A's session
+    //     or self-grant view shares across ALL 5 mutating endpoints!
+    const hijackSnap = makeSnapshot({
+      sessionId,
+      workspaceId,
+      projectId: "proj-a",
+      studyId,
+      viewportId: "main-axial",
+      viewportRevision: 99,
+      sliceIndex: 22,
+      volume: volImported.volume,
+      segmentation: segImported.segmentation,
+      frameId,
+      visibleSegmentIds: ["seg-liver"],
+    })
+
+    const expectForbiddenWithReason = async (
+      fn: () => Promise<unknown>,
+      expectedReason: string,
+    ) => {
+      let caught: unknown
+      try {
+        await fn()
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(MedicalSpatialApiError)
+      const apiErr = caught as MedicalSpatialApiError
+      expect(apiErr.httpStatus).toBe(403)
+      expect(apiErr.code).toBe("PERMISSION_DENIED")
+      expect((apiErr.details as { reason?: string } | undefined)?.reason).toBe(
+        expectedReason,
+      )
+    }
+
+    // Same-project agent-a blocked on all 5 mutating endpoints + new session registration (HUMAN_SESSION_REQUIRED)
+    await expectForbiddenWithReason(
+      () =>
+        projAFullAgent.viewSessions.register(sessionId, {
+          studyId,
+          viewportIds: ["main-axial"],
+        }),
+      "HUMAN_SESSION_REQUIRED",
+    )
+    await expectForbiddenWithReason(
+      () =>
+        projAFullAgent.viewSessions.register("agent-forged-session", {
+          studyId,
+          viewportIds: ["main-axial"],
+        }),
+      "HUMAN_SESSION_REQUIRED",
+    )
+    await expectForbiddenWithReason(
+      () => projAFullAgent.viewSessions.heartbeat(sessionId, { snapshot: hijackSnap }),
+      "HUMAN_SESSION_REQUIRED",
+    )
+    await expectForbiddenWithReason(
+      () =>
+        projAFullAgent.viewSessions.share(sessionId, {
+          studyId,
+          viewportId: "main-axial",
+          mode: "share_once",
+          modelPixelAccessAuthorized: true,
+          snapshot: hijackSnap,
+        }),
+      "HUMAN_SESSION_REQUIRED",
+    )
+    await expectForbiddenWithReason(
+      () => projAFullAgent.viewSessions.revoke(sessionId),
+      "HUMAN_SESSION_REQUIRED",
+    )
+    await expectForbiddenWithReason(
+      () => projAFullAgent.viewSessions.disconnect(sessionId),
+      "HUMAN_SESSION_REQUIRED",
+    )
+
+    // Same-project Clinician B (human non-owner) blocked on all 5 mutating endpoints (SESSION_OWNER_MISMATCH)
+    await expectForbiddenWithReason(
+      () =>
+        projAClinicianB.viewSessions.register(sessionId, {
+          studyId,
+          viewportIds: ["main-axial"],
+        }),
+      "SESSION_OWNER_MISMATCH",
+    )
+    await expectForbiddenWithReason(
+      () => projAClinicianB.viewSessions.heartbeat(sessionId, { snapshot: hijackSnap }),
+      "SESSION_OWNER_MISMATCH",
+    )
+    await expectForbiddenWithReason(
+      () =>
+        projAClinicianB.viewSessions.share(sessionId, {
+          studyId,
+          viewportId: "main-axial",
+          mode: "share_once",
+          modelPixelAccessAuthorized: true,
+          snapshot: hijackSnap,
+        }),
+      "SESSION_OWNER_MISMATCH",
+    )
+    await expectForbiddenWithReason(
+      () => projAClinicianB.viewSessions.revoke(sessionId),
+      "SESSION_OWNER_MISMATCH",
+    )
+    await expectForbiddenWithReason(
+      () => projAClinicianB.viewSessions.disconnect(sessionId),
+      "SESSION_OWNER_MISMATCH",
+    )
+
+    // 4c. B2 Regression: commentGrant-scoped callers (BOTH ask and edit) are forbidden from ALL 6 /v1/view-sessions/* routes
+    //     AND cannot download unauthorized-segment snapshot PNGs via GET /v1/assets/:assetId!
+    const createdComment = await projAAdmin.comments.create({
+      volume: volImported.volume,
+      target: segImported.segmentation,
+      segmentId: "seg-liver",
+      frameId,
+      anchor: { kind: "point", pointLPS: [8, 8, 35] },
+      message: "Check liver boundary on z=14",
+      idempotencyKey: "ms43-comment-1",
+    })
+    const sentAsk = await projAAdmin.comments.send({
+      commentId: createdComment.comment.commentId,
+      intent: "ask",
+      targetSessionId: "agent-sess-ask-43",
+      idempotencyKey: "ms43-comment-send-ask",
+    })
+    const sentEdit = await projAAdmin.comments.send({
+      commentId: createdComment.comment.commentId,
+      intent: "edit",
+      targetSessionId: "agent-sess-edit-43",
+      allowedSegments: ["seg-liver"],
+      roi: {
+        roiIjk: [3, 12, 3, 12, 12, 17],
+      },
+      idempotencyKey: "ms43-comment-send-edit",
+    })
+
+    if (!("authManager" in svc)) {
+      throw new Error("Expected started workspace service with authManager")
+    }
+    const askCred = svc.authManager.issueCredential({
+      principal: {
+        actorId: "ask-grant-actor",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: [workspaceId],
+        allowedProjects: ["proj-a"],
+        commentGrantId: sentAsk.grant.grantId,
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.PROJECT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ASSET_READ,
+        ],
+      },
+    })
+    const editCred = svc.authManager.issueCredential({
+      principal: {
+        actorId: "edit-grant-actor",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: [workspaceId],
+        allowedProjects: ["proj-a"],
+        commentGrantId: sentEdit.grant.grantId,
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.PROJECT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+          SERVICE_PERMISSIONS.ASSET_READ,
+        ],
+      },
+    })
+
+    for (const grantCred of [askCred, editCred]) {
+      const grantClient = createClient({
+        baseUrl: svc.baseUrl,
+        workspaceId,
+        token: grantCred.token,
+      }).projects.open("proj-a")
+
+      await expectForbiddenWithReason(
+        () =>
+          grantClient.viewSessions.register(sessionId, {
+            studyId,
+            viewportIds: ["main-axial"],
+          }),
+        "COMMENT_GRANT_OPERATION_FORBIDDEN",
+      )
+      await expectForbiddenWithReason(
+        () => grantClient.viewSessions.heartbeat(sessionId, { snapshot: hijackSnap }),
+        "COMMENT_GRANT_OPERATION_FORBIDDEN",
+      )
+      await expectForbiddenWithReason(
+        () =>
+          grantClient.viewSessions.share(sessionId, {
+            studyId,
+            viewportId: "main-axial",
+            mode: "share_once",
+            modelPixelAccessAuthorized: true,
+            snapshot: hijackSnap,
+          }),
+        "COMMENT_GRANT_OPERATION_FORBIDDEN",
+      )
+      await expectForbiddenWithReason(
+        () => grantClient.viewSessions.revoke(sessionId),
+        "COMMENT_GRANT_OPERATION_FORBIDDEN",
+      )
+      await expectForbiddenWithReason(
+        () => grantClient.viewSessions.disconnect(sessionId),
+        "COMMENT_GRANT_OPERATION_FORBIDDEN",
+      )
+      await expectForbiddenWithReason(
+        () => grantClient.viewSessions.inspect(sessionId),
+        "COMMENT_GRANT_OPERATION_FORBIDDEN",
+      )
+
+      // B3: seg-liver-scoped commentGrant MUST get 403 downloading the ["seg-liver", "seg-tumor"] snapshot PNG!
+      const grantAssetRes = await fetch(
+        `${svc.baseUrl}/v1/assets/${encodeURIComponent(snapOut.image.assetId)}?workspaceId=${encodeURIComponent(workspaceId)}&projectId=proj-a`,
+        {
+          headers: { Authorization: `Bearer ${grantCred.token}` },
+        },
+      )
+      expect(grantAssetRes.status).toBe(403)
+    }
 
     // 5. Disconnect live UI session -> viewer.snapshot returns 503 UI_SESSION_UNAVAILABLE,
     //    while headless image.slice / image.montage STILL work 100% unaffected!
@@ -666,7 +988,7 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
     expect(followShare.grant.allowEditWrite).toBe(false)
 
     // Follow-bound allows multiple captures while active, updating with heartbeat
-    const f1 = await projAAgent.observations.viewerSnapshot({
+    const f1 = await projAFullAgent.observations.viewerSnapshot({
       sessionId,
       viewportId: "main-axial",
     })
@@ -687,7 +1009,7 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
         frameId,
       }),
     })
-    const f2 = await projAAgent.observations.viewerSnapshot({
+    const f2 = await projAFullAgent.observations.viewerSnapshot({
       sessionId,
       viewportId: "main-axial",
     })

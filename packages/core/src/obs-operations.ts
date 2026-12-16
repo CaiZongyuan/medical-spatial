@@ -3249,18 +3249,20 @@ export function registerBuiltinObservationOperations(
         )
       }
       const projectId = ctx.projectId
-      const { effectivePrincipal } = resolveEffectiveObservationPrincipal({
-        principal: ctx.principal,
-        store: ctx.store,
-        projectId,
-        operationId: "viewer.snapshot",
-      })
+      const { effectivePrincipal, effectiveGrantId } =
+        resolveEffectiveObservationPrincipal({
+          principal: ctx.principal,
+          store: ctx.store,
+          projectId,
+          operationId: "viewer.snapshot",
+        })
 
       if (options?.viewSessionRegistry) {
         const observationId = makeObservationId()
         return withEphemeralObsOutputDir(ctx.store, async (tmpDir) =>
           options.viewSessionRegistry!.captureAuthorizedSnapshot({
             principal: effectivePrincipal,
+            effectiveGrantId,
             store: ctx.store,
             workspaceId: ctx.workspaceId,
             projectId,

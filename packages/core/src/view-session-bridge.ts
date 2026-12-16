@@ -22,7 +22,7 @@ import {
 } from "@medical-spatial/contracts"
 import { sha256Bytes } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
-import { getPrincipalAllowedSegments } from "./segment-scope.js"
+import { assertSegmentsAllowedForPrincipal } from "./segment-scope.js"
 import type { WorkspaceStore } from "./store.js"
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -252,6 +252,24 @@ export class LiveViewSessionRegistry {
     }
   }
 
+  private assertSessionOwner(
+    entry: StoredSessionEntry,
+    actorId: string,
+  ): void {
+    if (entry.actorId !== actorId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${actorId}" does not own live view session "${entry.sessionId}".`,
+        {
+          details: {
+            reason: "SESSION_OWNER_MISMATCH",
+            sessionId: entry.sessionId,
+          },
+        },
+      )
+    }
+  }
+
   /**
    * Pre-idempotency D03 check for `viewer.snapshot` operation hook.
    * Rejects cross-project sessionId/grantId references with 403 PERMISSION_DENIED immediately.
@@ -347,12 +365,12 @@ export class LiveViewSessionRegistry {
     const existing = this.sessions.get(sessionId)
     if (existing) {
       this.assertSessionScope(existing, params.workspaceId, params.projectId)
+      this.assertSessionOwner(existing, params.actorId)
       // Re-registering or switching study immediately invalidates prior grants
       if (existing.studyId !== params.studyId || !existing.connected) {
         this.revokeAllActiveGrants(existing, now)
       }
       existing.studyId = params.studyId
-      existing.actorId = params.actorId
       existing.connected = true
       existing.viewportIds = viewportIds
       existing.activeViewportId = activeViewportId
@@ -412,6 +430,7 @@ export class LiveViewSessionRegistry {
     readonly sessionId: string
     readonly workspaceId: string
     readonly projectId: string
+    readonly actorId: string
     readonly studyId?: string
     readonly activeViewportId?: string
     readonly snapshot?: LiveViewportSnapshot
@@ -428,6 +447,7 @@ export class LiveViewSessionRegistry {
       )
     }
     this.assertSessionScope(entry, params.workspaceId, params.projectId)
+    this.assertSessionOwner(entry, params.actorId)
     this.refreshSessionState(entry)
     if (!entry.connected) {
       throw new CoreStoreError(
@@ -491,6 +511,7 @@ export class LiveViewSessionRegistry {
     readonly sessionId: string
     readonly workspaceId: string
     readonly projectId: string
+    readonly actorId: string
     readonly reason?: FollowUnbindReason
   }): LiveViewSessionRecord {
     const entry = this.sessions.get(params.sessionId)
@@ -502,6 +523,7 @@ export class LiveViewSessionRegistry {
       )
     }
     this.assertSessionScope(entry, params.workspaceId, params.projectId)
+    this.assertSessionOwner(entry, params.actorId)
     const now = this.nowMsFn()
     entry.connected = false
     entry.disconnectedAtMs = now
@@ -552,6 +574,7 @@ export class LiveViewSessionRegistry {
       )
     }
     this.assertSessionScope(entry, params.workspaceId, params.projectId)
+    this.assertSessionOwner(entry, params.grantedByActorId)
     this.refreshSessionState(entry)
     if (!entry.connected) {
       throw new CoreStoreError(
@@ -666,6 +689,7 @@ export class LiveViewSessionRegistry {
     readonly sessionId: string
     readonly workspaceId: string
     readonly projectId: string
+    readonly actorId: string
     readonly grantId?: string
     readonly viewportId?: string
   }): LiveViewSessionRecord {
@@ -678,6 +702,7 @@ export class LiveViewSessionRegistry {
       )
     }
     this.assertSessionScope(entry, params.workspaceId, params.projectId)
+    this.assertSessionOwner(entry, params.actorId)
     this.refreshSessionState(entry)
 
     const nowIso = this.nowIso()
@@ -716,6 +741,7 @@ export class LiveViewSessionRegistry {
    */
   captureAuthorizedSnapshot(params: {
     readonly principal: AuthPrincipal
+    readonly effectiveGrantId?: string | null
     readonly store: WorkspaceStore
     readonly workspaceId: string
     readonly projectId: string
@@ -725,6 +751,7 @@ export class LiveViewSessionRegistry {
   }): ViewerSnapshotOutput {
     const {
       principal,
+      effectiveGrantId = null,
       store,
       workspaceId,
       projectId,
@@ -1040,15 +1067,20 @@ export class LiveViewSessionRegistry {
       }
     }
 
-    const allowedSegments = getPrincipalAllowedSegments(principal)
-    const filteredVisibleSegmentIds =
-      allowedSegments !== null
-        ? activeSnap.visibleSegmentIds.filter((segId) =>
-            allowedSegments.includes(segId),
-          )
-        : [...activeSnap.visibleSegmentIds]
+    // Fail-closed segment authorization against the ACTUAL rendered segments BEFORE
+    // persisting the derived PNG asset or consuming a one-shot grant (prevents pixel leak!).
+    const renderedSegmentIds = [...activeSnap.visibleSegmentIds]
+    if (renderedSegmentIds.length > 0) {
+      assertSegmentsAllowedForPrincipal(
+        principal,
+        renderedSegmentIds,
+        "capture viewer snapshot for",
+      )
+    }
 
-    // 6. Store render-layer PNG into derived observation asset storage
+    // 6. Store render-layer PNG into derived observation asset storage with TRUE rendered segmentIds
+    //    and strict grant isolation (commentGrantId = effectiveGrantId ?? grant.grantId so unrelated
+    //    commentGrant callers cannot siphon another principal's live viewport snapshot bytes).
     const stagedPngPath = resolve(tmpDir, `${observationId}.png`)
     writeFileSync(stagedPngPath, pngBytes)
     const imageAsset = store.putDerivedObservationAsset({
@@ -1057,9 +1089,8 @@ export class LiveViewSessionRegistry {
       expectedSha256: pngSha256,
       expectedByteLength: pngBytes.byteLength,
       mediaType: "image/png",
-      ...(filteredVisibleSegmentIds.length > 0
-        ? { segmentIds: filteredVisibleSegmentIds }
-        : {}),
+      ...(renderedSegmentIds.length > 0 ? { segmentIds: renderedSegmentIds } : {}),
+      commentGrantId: effectiveGrantId ?? grant.grantId,
     })
 
     // 7. Immediately consume one-shot grant BEFORE returning!
@@ -1131,7 +1162,7 @@ export class LiveViewSessionRegistry {
         activeSnap.excludedUiChrome.length > 0
           ? activeSnap.excludedUiChrome
           : [...DEFAULT_EXCLUDED_UI_CHROME],
-      visibleSegmentIds: filteredVisibleSegmentIds,
+      visibleSegmentIds: renderedSegmentIds,
       worldCrosshairLPS: activeSnap.worldCrosshairLPS,
       zoom: activeSnap.zoom,
       panPx: activeSnap.panPx,

@@ -800,14 +800,29 @@ export function StudyWorkspaceView({
     })
   }, [collabController, study.volumeRef])
 
+  // B4: Centralized transition watcher — whenever Follow mode exits for ANY reason
+  // (manual takeover via scroll/drag/draw/pan/WL/zoom, returnToPreviousView, stopFollow,
+  // run_stopped, authorization_revoked, authorization_expired, disconnect), immediately
+  // revoke Core's active follow_bound grant!
+  React.useEffect(() => {
+    let prevMode = collabController.getState().mode
+    const projectClient = client.projects.open(study.projectId, { workspaceId })
+    return collabController.subscribe((next) => {
+      if (prevMode === "following" && next.mode !== "following") {
+        const reason = next.lastUnbindReason ?? "user_stopped"
+        void projectClient.viewSessions
+          .revoke(viewSessionId, { reason })
+          .catch(() => {})
+      }
+      prevMode = next.mode
+    })
+  }, [collabController, client, study.projectId, workspaceId, viewSessionId])
+
   const handleToggleFollow = React.useCallback(() => {
     const cur = collabController.getState()
     const projectClient = client.projects.open(study.projectId, { workspaceId })
     if (cur.mode === "following") {
       collabController.stopFollow("user_stopped")
-      void projectClient.viewSessions
-        .revoke(viewSessionId, { reason: "user_stopped" })
-        .catch(() => {})
       return
     }
     const started = collabController.startFollow({
@@ -842,12 +857,17 @@ export function StudyWorkspaceView({
   }, [collabController])
 
   const handleRevokeViewAuthorization = React.useCallback(() => {
+    const wasFollowing = collabController.getState().mode === "following"
     collabController.revokeAuthorization()
     setShareFeedback("已撤回当前视图共享授权。")
-    const projectClient = client.projects.open(study.projectId, { workspaceId })
-    void projectClient.viewSessions
-      .revoke(viewSessionId, { reason: "authorization_revoked" })
-      .catch(() => {})
+    // Follow-mode revocation is dispatched automatically by the transition watcher above;
+    // when revoking a share_once grant in independent mode, revoke on Core directly here.
+    if (!wasFollowing) {
+      const projectClient = client.projects.open(study.projectId, { workspaceId })
+      void projectClient.viewSessions
+        .revoke(viewSessionId, { reason: "authorization_revoked" })
+        .catch(() => {})
+    }
   }, [collabController, client, study.projectId, workspaceId, viewSessionId])
 
   const updateCrosshair = React.useCallback(

@@ -506,13 +506,19 @@ describe("MS-43 Studio Workbench View Collaboration UI (User z=22 vs Agent z=12.
     })
     expect(userStatus().getAttribute("data-slice-index")).toBe("15")
 
-    // User manually steps slice via keyboard ArrowUp (outside input) -> IMMEDIATE manual takeover!
+    // User manually steps slice via keyboard ArrowUp (outside input) -> IMMEDIATE manual takeover
+    // AND B4: immediately revokes Core's active follow_bound grant!
+    const revokesBeforeTakeover = mock.revokeRequests.length
     sceneInput.blur()
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }))
     })
     expect(authBadge().getAttribute("data-auth-state")).toBe("manual_takeover")
     expect(userStatus().getAttribute("data-slice-index")).toBe("16")
+    expect(mock.revokeRequests.length).toBe(revokesBeforeTakeover + 1)
+    expect(mock.revokeRequests[mock.revokeRequests.length - 1]?.reason).toBe(
+      "manual_takeover",
+    )
 
     // Late frame from old follow epoch MUST be ignored!
     await act(async () => {
@@ -544,6 +550,22 @@ describe("MS-43 Studio Workbench View Collaboration UI (User z=22 vs Agent z=12.
     })
     expect(userStatus().getAttribute("data-slice-index")).toBe("22")
     expect(authBadge().getAttribute("data-auth-state")).toBe("independent")
+
+    // B4: Re-enter Follow mode and exit directly via "Return to Previous View" -> MUST revoke Core's follow_bound grant!
+    await act(async () => {
+      followBtn.click()
+    })
+    expect(authBadge().getAttribute("data-auth-state")).toBe("following_agent")
+    const revokesBeforeReturn = mock.revokeRequests.length
+    await act(async () => {
+      returnBtn().click()
+    })
+    expect(authBadge().getAttribute("data-auth-state")).toBe("independent")
+    expect(userStatus().getAttribute("data-slice-index")).toBe("22")
+    expect(mock.revokeRequests.length).toBe(revokesBeforeReturn + 1)
+    expect(mock.revokeRequests[mock.revokeRequests.length - 1]?.reason).toBe(
+      "user_stopped",
+    )
     expect(sliceHistory.length).toBeGreaterThan(0)
   })
 })

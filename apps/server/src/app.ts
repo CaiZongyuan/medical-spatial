@@ -3824,9 +3824,51 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   // --- MS-43 Live View-Session & Ephemeral View-Share Authorization Routes ---
   // Strictly ephemeral session-scoped state (never bumps SQLite schema; never grants edit/write permissions).
 
+  const assertViewSessionPrincipalAllowed = (
+    principal: AuthPrincipal,
+    mode: "mutate" | "inspect",
+  ) => {
+    // B2: commentGrant-scoped callers (ask & edit) are strictly forbidden from mutating or inspecting live view-sessions
+    if (
+      typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+    ) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Comment-grant-scoped principal "${principal.actorId}" is forbidden from accessing live view-session controls.`,
+        {
+          details: {
+            reason: "COMMENT_GRANT_OPERATION_FORBIDDEN",
+            commentGrantId: principal.commentGrantId.trim(),
+          },
+        },
+      )
+    }
+    // B1: Agents (and service principals) cannot register human UI sessions or mint/mutate view-share grants
+    if (
+      mode === "mutate" &&
+      principal.actorType !== undefined &&
+      principal.actorType !== "human"
+    ) {
+      throw new AuthError(
+        403,
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" (actorType="${principal.actorType}") cannot manage human UI view sessions or mint view-share grants.`,
+        {
+          details: {
+            reason: "HUMAN_SESSION_REQUIRED",
+            actorType: principal.actorType,
+          },
+        },
+      )
+    }
+  }
+
   app.post("/v1/view-sessions/:sessionId/register", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
       const sessionId = c.req.param("sessionId")
       const parsed = await parseJsonBody(
         c,
@@ -3871,6 +3913,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/view-sessions/:sessionId/heartbeat", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
       const sessionId = c.req.param("sessionId")
       const parsed = await parseJsonBody(
         c,
@@ -3890,6 +3933,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         sessionId,
         workspaceId: parsed.data.workspaceId,
         projectId: parsed.data.projectId,
+        actorId: principal.actorId,
         studyId: parsed.data.studyId,
         activeViewportId: parsed.data.activeViewportId,
         snapshot: parsed.data.snapshot,
@@ -3911,6 +3955,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/view-sessions/:sessionId/disconnect", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
       const sessionId = c.req.param("sessionId")
       const parsed = await parseJsonBody(
         c,
@@ -3930,6 +3975,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         sessionId,
         workspaceId: parsed.data.workspaceId,
         projectId: parsed.data.projectId,
+        actorId: principal.actorId,
         reason: parsed.data.reason,
       })
 
@@ -3949,6 +3995,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/view-sessions/:sessionId/share", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
       const sessionId = c.req.param("sessionId")
       const parsed = await parseJsonBody(
         c,
@@ -3996,6 +4043,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.post("/v1/view-sessions/:sessionId/revoke", async (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "mutate")
       const sessionId = c.req.param("sessionId")
       const parsed = await parseJsonBody(
         c,
@@ -4015,6 +4063,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         sessionId,
         workspaceId: parsed.data.workspaceId,
         projectId: parsed.data.projectId,
+        actorId: principal.actorId,
         grantId: parsed.data.grantId,
         viewportId: parsed.data.viewportId,
       })
@@ -4035,6 +4084,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   app.get("/v1/view-sessions/:sessionId", (c) => {
     try {
       const principal = authenticate(c, authManager)
+      assertViewSessionPrincipalAllowed(principal, "inspect")
       const sessionId = c.req.param("sessionId")
       const workspaceId = c.req.query("workspaceId")?.trim()
       const projectId = c.req.query("projectId")?.trim()
