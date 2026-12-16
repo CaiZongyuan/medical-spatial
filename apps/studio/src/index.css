@@ -196,3 +196,36 @@
   z-index: 1;
   background: var(--brand-clay);
 }
+
+/* MS-44 Agent Presence: subtle edge & sidebar thumbnail feedback only; zero canvas occlusion */
+@keyframes agentPresencePulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.agent-presence-pulse {
+  animation: agentPresencePulse 1.6s ease-in-out infinite;
+}
+
+.agent-presence-thumb-active {
+  box-shadow: 0 0 0 1.5px var(--brand-clay);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-presence-pulse {
+    animation: none !important;
+  }
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
