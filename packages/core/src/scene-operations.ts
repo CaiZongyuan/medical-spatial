@@ -1,6 +1,9 @@
 import {
+  AlgorithmMeasurementPayloadSchema,
   type ArtifactRef,
   type AuthPrincipal,
+  ComponentsMeasurementPayloadSchema,
+  DistanceMeasurementPayloadSchema,
   MeasurementPayloadSchema,
   MeshPayloadSchema,
   NiftiSegmentationPayloadSchema,
@@ -24,6 +27,7 @@ import {
   type SceneSaveOutput,
   SceneSaveOutputSchema,
   SegmentationPayloadSchema,
+  SplitByPlaneMeasurementPayloadSchema,
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 import type { OperationRegistry } from "./operation-registry.js"
@@ -121,13 +125,35 @@ function getPrincipalAllowedSegments(
   )
 }
 
-function assertPrincipalSegmentsAllowed(
+interface ExtractedSegmentScope {
+  readonly segmentIds: string[]
+  readonly unrecognizedRestricted: boolean
+}
+
+function assertPrincipalSegmentScope(
   principal: AuthPrincipal,
-  segmentIds: readonly (string | null | undefined)[],
+  scope: {
+    readonly segmentIds: readonly (string | null | undefined)[]
+    readonly unrecognizedRestricted?: boolean
+  },
 ): void {
   const allowed = getPrincipalAllowedSegments(principal)
   if (!allowed) return
-  for (const rawSegId of segmentIds) {
+  if (scope.unrecognizedRestricted) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Principal "${principal.actorId}" is restricted by allowedSegments and cannot access a referenced mesh or measurement artifact with an unrecognized segment scope.`,
+      {
+        details: {
+          reason: "UNRECOGNIZED_SEGMENT_SCOPE",
+        },
+        suggestions: [
+          "Use a principal without segment restrictions or reference artifacts with verified segment provenance.",
+        ],
+      },
+    )
+  }
+  for (const rawSegId of scope.segmentIds) {
     if (!rawSegId) continue
     const segId = rawSegId.trim()
     if (!segId) continue
@@ -149,24 +175,78 @@ function assertPrincipalSegmentsAllowed(
   }
 }
 
-function extractSegmentIdsFromRevision(rev: RevisionRecord | null): string[] {
-  if (!rev) return []
+function extractSegmentScopeFromRevision(
+  rev: RevisionRecord | null,
+): ExtractedSegmentScope {
+  if (!rev) return { segmentIds: [], unrecognizedRestricted: false }
   if (rev.kind === "mesh") {
     const parsed = MeshPayloadSchema.safeParse(rev.payload)
-    return parsed.success ? [parsed.data.segmentId] : []
+    if (parsed.success) {
+      return { segmentIds: [parsed.data.segmentId], unrecognizedRestricted: false }
+    }
+    return { segmentIds: [], unrecognizedRestricted: true }
   }
   if (rev.kind === "measurement") {
-    const parsed = MeasurementPayloadSchema.safeParse(rev.payload)
-    return parsed.success ? parsed.data.segments.map((s) => s.segmentId) : []
+    const volParsed = MeasurementPayloadSchema.safeParse(rev.payload)
+    if (volParsed.success) {
+      return {
+        segmentIds: volParsed.data.segments.map((s) => s.segmentId),
+        unrecognizedRestricted: false,
+      }
+    }
+    const compParsed = ComponentsMeasurementPayloadSchema.safeParse(rev.payload)
+    if (compParsed.success) {
+      return {
+        segmentIds: [compParsed.data.sourceSegmentId],
+        unrecognizedRestricted: false,
+      }
+    }
+    const distParsed = DistanceMeasurementPayloadSchema.safeParse(rev.payload)
+    if (distParsed.success) {
+      const ids: string[] = []
+      if (distParsed.data.endpointA.segmentId) {
+        ids.push(distParsed.data.endpointA.segmentId)
+      }
+      if (distParsed.data.endpointB.segmentId) {
+        ids.push(distParsed.data.endpointB.segmentId)
+      }
+      for (const sp of distParsed.data.sourceProvenance) {
+        if (sp.segmentId) {
+          ids.push(sp.segmentId)
+        }
+      }
+      return { segmentIds: ids, unrecognizedRestricted: false }
+    }
+    const splitParsed = SplitByPlaneMeasurementPayloadSchema.safeParse(rev.payload)
+    if (splitParsed.success) {
+      return {
+        segmentIds: [
+          splitParsed.data.sourceSegmentId,
+          splitParsed.data.positiveOutput.segmentId,
+          splitParsed.data.negativeOutput.segmentId,
+        ],
+        unrecognizedRestricted: false,
+      }
+    }
+    const algParsed = AlgorithmMeasurementPayloadSchema.safeParse(rev.payload)
+    if (algParsed.success) {
+      return {
+        segmentIds: algParsed.data.segmentId ? [algParsed.data.segmentId] : [],
+        unrecognizedRestricted: false,
+      }
+    }
+    // Fail closed for unrecognized measurement payloads under restricted allowedSegments
+    return { segmentIds: [], unrecognizedRestricted: true }
   }
-  return []
+  return { segmentIds: [], unrecognizedRestricted: false }
 }
 
-function extractSegmentIdsFromScenePayload(
+function extractSegmentScopeFromScenePayload(
   store: WorkspaceStore,
   payload: ScenePayload,
-): string[] {
+): ExtractedSegmentScope {
   const ids: string[] = []
+  let unrecognizedRestricted = false
   if (payload.viewport.selectedSegmentId) {
     ids.push(payload.viewport.selectedSegmentId)
   }
@@ -175,13 +255,17 @@ function extractSegmentIdsFromScenePayload(
   }
   for (const meshRef of payload.meshRefs) {
     const rev = store.getRevision(meshRef)
-    ids.push(...extractSegmentIdsFromRevision(rev))
+    const scope = extractSegmentScopeFromRevision(rev)
+    ids.push(...scope.segmentIds)
+    if (scope.unrecognizedRestricted) unrecognizedRestricted = true
   }
   for (const measRef of payload.measurementRefs) {
     const rev = store.getRevision(measRef)
-    ids.push(...extractSegmentIdsFromRevision(rev))
+    const scope = extractSegmentScopeFromRevision(rev)
+    ids.push(...scope.segmentIds)
+    if (scope.unrecognizedRestricted) unrecognizedRestricted = true
   }
-  return ids
+  return { segmentIds: ids, unrecognizedRestricted }
 }
 
 function extractSegmentationLogicalDigest(
@@ -189,7 +273,7 @@ function extractSegmentationLogicalDigest(
 ): string | null {
   const segParsed = SegmentationPayloadSchema.safeParse(rev.payload)
   if (segParsed.success) {
-    return segParsed.data.contentDigestSha256 ?? null
+    return segParsed.data.segmentationLogicalDigestSha256
   }
   const niftiParsed = NiftiSegmentationPayloadSchema.safeParse(rev.payload)
   if (niftiParsed.success) {
@@ -369,6 +453,7 @@ export function registerBuiltinSceneOperations(
       )
 
       const segmentIds: string[] = []
+      let unrecognizedRestricted = false
       if (Array.isArray(body.meshRefs)) {
         for (const rawMesh of body.meshRefs) {
           const rev = assertRawArtifactRefOwnedByProject(
@@ -377,7 +462,9 @@ export function registerBuiltinSceneOperations(
             rawMesh,
             "Mesh artifact",
           )
-          segmentIds.push(...extractSegmentIdsFromRevision(rev))
+          const scope = extractSegmentScopeFromRevision(rev)
+          segmentIds.push(...scope.segmentIds)
+          if (scope.unrecognizedRestricted) unrecognizedRestricted = true
         }
       }
       if (Array.isArray(body.measurementRefs)) {
@@ -388,7 +475,9 @@ export function registerBuiltinSceneOperations(
             rawMeas,
             "Measurement artifact",
           )
-          segmentIds.push(...extractSegmentIdsFromRevision(rev))
+          const scope = extractSegmentScopeFromRevision(rev)
+          segmentIds.push(...scope.segmentIds)
+          if (scope.unrecognizedRestricted) unrecognizedRestricted = true
         }
       }
       if (typeof body.draftId === "string" && body.draftId.trim().length > 0) {
@@ -426,7 +515,10 @@ export function registerBuiltinSceneOperations(
           }
         }
       }
-      assertPrincipalSegmentsAllowed(principal, segmentIds)
+      assertPrincipalSegmentScope(principal, {
+        segmentIds,
+        unrecognizedRestricted,
+      })
     },
     async execute(input, ctx) {
       const projectId = ctx.projectId
@@ -464,6 +556,7 @@ export function registerBuiltinSceneOperations(
         : null
 
       const segmentIdsToCheck: string[] = []
+      let unrecognizedRestricted = false
       if (input.viewport.selectedSegmentId) {
         segmentIdsToCheck.push(input.viewport.selectedSegmentId)
       }
@@ -479,7 +572,9 @@ export function registerBuiltinSceneOperations(
           "mesh",
           "Mesh",
         )
-        segmentIdsToCheck.push(...extractSegmentIdsFromRevision(meshRev))
+        const scope = extractSegmentScopeFromRevision(meshRev)
+        segmentIdsToCheck.push(...scope.segmentIds)
+        if (scope.unrecognizedRestricted) unrecognizedRestricted = true
       }
 
       for (const measRef of input.measurementRefs) {
@@ -490,7 +585,9 @@ export function registerBuiltinSceneOperations(
           "measurement",
           "Measurement",
         )
-        segmentIdsToCheck.push(...extractSegmentIdsFromRevision(measRev))
+        const scope = extractSegmentScopeFromRevision(measRev)
+        segmentIdsToCheck.push(...scope.segmentIds)
+        if (scope.unrecognizedRestricted) unrecognizedRestricted = true
       }
 
       if (input.draftId) {
@@ -511,7 +608,10 @@ export function registerBuiltinSceneOperations(
         }
       }
 
-      assertPrincipalSegmentsAllowed(ctx.principal, segmentIdsToCheck)
+      assertPrincipalSegmentScope(ctx.principal, {
+        segmentIds: segmentIdsToCheck,
+        unrecognizedRestricted,
+      })
 
       const savedAt = new Date().toISOString()
       const payload: ScenePayload = ScenePayloadSchema.parse({
@@ -639,9 +739,9 @@ export function registerBuiltinSceneOperations(
       if (rev && rev.kind === "scene") {
         const parsed = ScenePayloadSchema.safeParse(rev.payload)
         if (parsed.success) {
-          assertPrincipalSegmentsAllowed(
+          assertPrincipalSegmentScope(
             principal,
-            extractSegmentIdsFromScenePayload(store, parsed.data),
+            extractSegmentScopeFromScenePayload(store, parsed.data),
           )
         }
       }
@@ -671,9 +771,9 @@ export function registerBuiltinSceneOperations(
         )
       }
       const payload = parsed.data
-      assertPrincipalSegmentsAllowed(
+      assertPrincipalSegmentScope(
         ctx.principal,
-        extractSegmentIdsFromScenePayload(ctx.store, payload),
+        extractSegmentScopeFromScenePayload(ctx.store, payload),
       )
 
       const liveStatus = computeSceneLiveStatus(
@@ -769,8 +869,11 @@ export function registerBuiltinSceneOperations(
           continue
         }
         if (allowedSegments) {
-          const segIds = extractSegmentIdsFromScenePayload(ctx.store, payload)
-          if (segIds.some((sid) => !allowedSegments.has(sid))) {
+          const scope = extractSegmentScopeFromScenePayload(ctx.store, payload)
+          if (
+            scope.unrecognizedRestricted ||
+            scope.segmentIds.some((sid) => !allowedSegments.has(sid))
+          ) {
             continue
           }
         }

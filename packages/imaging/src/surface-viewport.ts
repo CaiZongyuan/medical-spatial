@@ -647,9 +647,11 @@ export class Surface3DViewport {
       const stateText = mesh.visible
         ? `ON α=${mesh.opacity.toFixed(2)}`
         : "HIDDEN"
+      const displayLabel =
+        width < 360 ? mesh.label.replace(/\s*\(mes-[^)]+\)\s*$/, "") : mesh.label
       ctx.fillStyle = `rgb(${mesh.colorRgb[0]}, ${mesh.colorRgb[1]}, ${mesh.colorRgb[2]})`
       ctx.fillText(
-        `■ #${mesh.segmentNumber} ${mesh.label}: ${mesh.triangleCount.toLocaleString()} tris [${stateText}]`,
+        `■ #${mesh.segmentNumber} ${displayLabel}: ${mesh.triangleCount.toLocaleString()} tris [${stateText}]`,
         10,
         y,
       )
