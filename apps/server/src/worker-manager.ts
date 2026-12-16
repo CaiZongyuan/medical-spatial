@@ -70,6 +70,8 @@ import {
   type WorkerSpatialResamplePayload,
   WorkerSpatialResampleRequestSchema,
   WorkerSpatialResampleResponseSchema,
+  WorkerSpatialSplitByPlaneRequestSchema,
+  WorkerSpatialSplitByPlaneResponseSchema,
   type WorkerSpatialTransformPointPayload,
   WorkerSpatialTransformPointRequestSchema,
   WorkerSpatialTransformPointResponseSchema,
@@ -129,6 +131,9 @@ import type {
   SpatialReconstructWorkerRequest,
   SpatialReconstructWorkerResult,
   SpatialResampleWorkerResult,
+  SpatialSplitByPlaneWorkerRequest,
+  SpatialSplitByPlaneWorkerResult,
+  SpatialSplitWorkerAdapter,
   SpatialTransformPointWorkerResult,
   SpatialTransformWorkerAdapter,
   SpatialVolumeWorkerAdapter,
@@ -340,6 +345,7 @@ export class WorkerManager
     SpatialVolumeWorkerAdapter,
     SpatialReconstructWorkerAdapter,
     SpatialBooleanWorkerAdapter,
+    SpatialSplitWorkerAdapter,
     SpatialDistanceWorkerAdapter,
     SpatialTransformWorkerAdapter
 {
@@ -2013,6 +2019,33 @@ export class WorkerManager
       pool: "background",
       request,
       responseSchema: WorkerSpatialResampleResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSpatialSplitByPlane(
+    payload: SpatialSplitByPlaneWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SpatialSplitByPlaneWorkerResult> {
+    const request = WorkerSpatialSplitByPlaneRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-split-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.splitByPlane",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.splitByPlane",
+      pool: "background",
+      request,
+      responseSchema: WorkerSpatialSplitByPlaneResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })

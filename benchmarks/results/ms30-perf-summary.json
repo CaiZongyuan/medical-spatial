@@ -1,0 +1,1209 @@
+{
+  "schemaVersion": 1,
+  "ticket": "MS-30",
+  "taskId": "PERF-02",
+  "recordingActive": false,
+  "environment": {
+    "osPlatform": "win32",
+    "osRelease": "10.0.26300",
+    "osArch": "x64",
+    "cpuModel": "12th Gen Intel(R) Core(TM) i7-12700H",
+    "physicalCores": 14,
+    "logicalCores": 20,
+    "totalRamBytes": 34070847488,
+    "totalRamGiB": 31.73,
+    "gpuAdapters": [
+      {
+        "adapterRamBytes": null,
+        "name": "GameViewer Virtual Display Adapter",
+        "driverVersion": "15.6.5.199"
+      },
+      {
+        "adapterRamBytes": 4293918720,
+        "name": "NVIDIA GeForce RTX 3070 Ti Laptop GPU",
+        "driverVersion": "32.0.16.2147"
+      },
+      {
+        "adapterRamBytes": 1073741824,
+        "name": "Intel(R) Iris(R) Xe Graphics",
+        "driverVersion": "31.0.101.4502"
+      }
+    ],
+    "referenceBaselineSpec": {
+      "cpuCores": 8,
+      "ramGiB": 16,
+      "vramGiB": 4,
+      "viewport": "1920x1080",
+      "deviceScaleFactor": 1
+    },
+    "nodeVersion": "v24.18.0",
+    "chromiumVersion": "156.0.8078.4",
+    "pythonVersion": "3.12.13",
+    "numpyVersion": "2.5.5",
+    "simpleItkVersion": "2.5.8",
+    "vtkVersion": "9.7.2",
+    "zstandardVersion": "0.26.0",
+    "git": {
+      "headSha": "6240515f78c128c93cad11acd97223249db10b74",
+      "branch": "work/ms-30-perf-bench",
+      "baselineMainSha": "6240515f78c128c93cad11acd97223249db10b74"
+    },
+    "viewport": {
+      "width": 1920,
+      "height": 1080,
+      "deviceScaleFactor": 1
+    },
+    "webgl2": {
+      "webgl2Available": true,
+      "renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Ti Laptop GPU (0x000024E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "vendor": "Google Inc. (NVIDIA)",
+      "max3DTextureSize": 2048,
+      "maxTextureSize": 16384,
+      "extTextureNorm16": true,
+      "textureFloatLinear": true,
+      "bytesPerVoxelEstimate": 2,
+      "textureFormatLabel": "R16_NORM (16-bit normalized)"
+    },
+    "schedulerPolicy": {
+      "totalLogicalCores": 20,
+      "reservedInteractiveCores": 2,
+      "maxNativeThreads": 18,
+      "maxBackgroundConcurrency": 1,
+      "interactivePoolLazyModulesLoaded": []
+    },
+    "serviceBootMs": 97.89
+  },
+  "datasets": {
+    "basic": {
+      "tier": "basic-300x5",
+      "syntheticData": true,
+      "dataOrigin": "synthetic-supplement",
+      "seed": 20261216,
+      "dimensionsXYZ": [
+        512,
+        512,
+        300
+      ],
+      "dtype": "int16",
+      "spacingMm": [
+        0.75,
+        0.75,
+        1.5
+      ],
+      "rawVolumeByteLength": 157286400,
+      "segmentCount": 5,
+      "visibleSegmentCount": 5,
+      "activeEditSegmentId": "seg-02-tumor-1",
+      "reconstructSegmentId": "seg-01-liver",
+      "overlapVoxelCount": 78330,
+      "unionForegroundVoxelCount": 2376341,
+      "overlapRatio": 0.032962,
+      "files": {
+        "ct": {
+          "fileName": "ct.nii",
+          "byteLength": 157286752,
+          "sha256": "4df384befa640094c0465beecad8dc7280191b4af8d9e04f472b68c2117d5d31"
+        },
+        "labelsPrimary": {
+          "fileName": "labels_primary.nii.gz",
+          "byteLength": 131353,
+          "sha256": "d421d88934e87db1cea60b4134700ad6bee3011d4573118e6d1aec5f2e463e63"
+        },
+        "labelsOverlap": {
+          "fileName": "labels_overlap.nii.gz",
+          "byteLength": 85586,
+          "sha256": "89e2531ff73f9e547293c9b550e53a158fd70882eb2af1c20ac8393f8130683f"
+        }
+      },
+      "importDurationMs": 6777.82,
+      "baselineMesh": {
+        "vertexCount": 122342,
+        "triangleCount": 244680,
+        "surfaceGpuBytes": 5872368
+      }
+    },
+    "standard": {
+      "tier": "standard-600x20",
+      "syntheticData": true,
+      "dataOrigin": "synthetic-supplement",
+      "seed": 20261216,
+      "dimensionsXYZ": [
+        512,
+        512,
+        600
+      ],
+      "dtype": "int16",
+      "spacingMm": [
+        0.75,
+        0.75,
+        1
+      ],
+      "rawVolumeByteLength": 314572800,
+      "segmentCount": 20,
+      "visibleSegmentCount": 10,
+      "activeEditSegmentId": "seg-02-tumor-1",
+      "reconstructSegmentId": "seg-01-liver",
+      "overlapVoxelCount": 136434,
+      "unionForegroundVoxelCount": 6055184,
+      "overlapRatio": 0.022532,
+      "files": {
+        "ct": {
+          "fileName": "ct.nii",
+          "byteLength": 314573152,
+          "sha256": "6d3873f2bf40c330c496a841542a24b110dec4509eb26cc2a85f8f36623a61d2"
+        },
+        "labelsPrimary": {
+          "fileName": "labels_primary.nii.gz",
+          "byteLength": 395466,
+          "sha256": "66e2b5530e21ea141ffe1f75198294d4f8ab1098eb1c8a5116fdfbb0214baad7"
+        },
+        "labelsOverlap": {
+          "fileName": "labels_overlap.nii.gz",
+          "byteLength": 171038,
+          "sha256": "377a568d749bc75e6e8f7be3d94cf8744d2427a44505c8601e7eab00a210b18e"
+        }
+      },
+      "importDurationMs": 62898.13,
+      "baselineMesh": {
+        "vertexCount": 195098,
+        "triangleCount": 390188,
+        "surfaceGpuBytes": 9364608
+      }
+    }
+  },
+  "trajectories": {
+    "stroke64x64": {
+      "originX": 200,
+      "originY": 200,
+      "regionSize": 64,
+      "count": 100,
+      "seed": 20261216,
+      "radiusMm": 2.5,
+      "canonicalDigestSha256": "ac8d806af9f8fdaf4bf7d3f653cad7921f8534cbdb4d086543a4c42745709c2c"
+    },
+    "scrollRotate30s": {
+      "description": "Continuous rAF 3-plane linked MPR slice sweep (axial/coronal/sagittal) + periodic W/L & zoom + continuous WebGL2 3D VTK Flying Edges surface orbit rotation + periodic live Core HTTP axial slice fetch probes.",
+      "roundsPerCondition": 3,
+      "secondsPerRound": 30
+    }
+  },
+  "basic": {
+    "startupCold": {
+      "runCount": 20,
+      "cacheState": "cold-app-cache-fresh-browser-context",
+      "osPageCacheState": "retained-unprivileged-windows-standby-list",
+      "firstFrameMs": {
+        "count": 20,
+        "min": 124.9,
+        "p50": 150.75,
+        "p95": 173.225,
+        "max": 187,
+        "mean": 151.42
+      },
+      "mprReadyMs": {
+        "count": 20,
+        "min": 1940.3,
+        "p50": 2056.65,
+        "p95": 2173.28,
+        "max": 2343.9,
+        "mean": 2066.965
+      },
+      "totalPageLoadMs": {
+        "count": 20,
+        "min": 2605.2,
+        "p50": 2757.705,
+        "p95": 2879.955,
+        "max": 3052,
+        "mean": 2758.238
+      }
+    },
+    "startupWarm": {
+      "runCount": 20,
+      "cacheState": "warm-app-cache-primed-context-and-worker",
+      "osPageCacheState": "warm",
+      "firstFrameMs": {
+        "count": 20,
+        "min": 24.4,
+        "p50": 39.5,
+        "p95": 54.855,
+        "max": 73,
+        "mean": 40.645
+      },
+      "mprReadyMs": {
+        "count": 20,
+        "min": 1506.3,
+        "p50": 1783.8,
+        "p95": 1891.51,
+        "max": 1929.7,
+        "mean": 1766.25
+      },
+      "totalPageLoadMs": {
+        "count": 20,
+        "min": 1710.68,
+        "p50": 2056.395,
+        "p95": 2225.164,
+        "max": 2261.52,
+        "mean": 2037.414
+      }
+    },
+    "scrollRotateIdle": {
+      "roundCount": 3,
+      "totalDurationMs": 90763.8,
+      "combinedEffectiveFps": 9,
+      "combinedFrameTimeMs": {
+        "count": 817,
+        "min": 54.7,
+        "p50": 102.8,
+        "p95": 200.1,
+        "max": 339.7,
+        "mean": 110.39
+      },
+      "combinedFrameWorkMs": {
+        "count": 820,
+        "min": 51.1,
+        "p50": 93.85,
+        "p95": 191.13,
+        "max": 330.8,
+        "mean": 104.397
+      },
+      "combinedSliceFetchLatencyMs": {
+        "count": 75,
+        "min": 25.44,
+        "p50": 39.37,
+        "p95": 52.46,
+        "max": 63.18,
+        "mean": 39.444
+      },
+      "totalLongFramesOver16_7ms": 817,
+      "totalDroppedFramesOver33_3ms": 817,
+      "maxInFlightFetches": 0,
+      "totalBackgroundJobsCompleted": 0,
+      "rounds": [
+        {
+          "roundIndex": 1,
+          "durationMs": 30279,
+          "frameCount": 271,
+          "effectiveFps": 8.95,
+          "frameTimeMs": {
+            "count": 271,
+            "min": 78.8,
+            "p50": 97.3,
+            "p95": 203.05,
+            "max": 315.2,
+            "mean": 111.016
+          },
+          "frameWorkMs": {
+            "count": 272,
+            "min": 78.4,
+            "p50": 93.6,
+            "p95": 194.6,
+            "max": 312,
+            "mean": 104.855
+          },
+          "longFramesOver16_7ms": 271,
+          "droppedFramesOver33_3ms": 271,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 25.96,
+            "p50": 39.37,
+            "p95": 51.342,
+            "max": 53.79,
+            "mean": 38.185
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 272,
+          "backgroundJobsCompletedDuringRound": 0
+        },
+        {
+          "roundIndex": 2,
+          "durationMs": 30267.6,
+          "frameCount": 274,
+          "effectiveFps": 9.05,
+          "frameTimeMs": {
+            "count": 274,
+            "min": 54.7,
+            "p50": 97.2,
+            "p95": 205.9,
+            "max": 315.2,
+            "mean": 109.8
+          },
+          "frameWorkMs": {
+            "count": 275,
+            "min": 51.1,
+            "p50": 93.8,
+            "p95": 193.8,
+            "max": 308.4,
+            "mean": 103.901
+          },
+          "longFramesOver16_7ms": 274,
+          "droppedFramesOver33_3ms": 274,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 25.44,
+            "p50": 39.04,
+            "p95": 49.012,
+            "max": 49.56,
+            "mean": 38.585
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 275,
+          "backgroundJobsCompletedDuringRound": 0
+        },
+        {
+          "roundIndex": 3,
+          "durationMs": 30217.2,
+          "frameCount": 272,
+          "effectiveFps": 9,
+          "frameTimeMs": {
+            "count": 272,
+            "min": 72.8,
+            "p50": 102.9,
+            "p95": 190.61,
+            "max": 339.7,
+            "mean": 110.361
+          },
+          "frameWorkMs": {
+            "count": 273,
+            "min": 71.2,
+            "p50": 94.8,
+            "p95": 185.82,
+            "max": 330.8,
+            "mean": 104.44
+          },
+          "longFramesOver16_7ms": 272,
+          "droppedFramesOver33_3ms": 272,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 29.3,
+            "p50": 40.86,
+            "p95": 59.678,
+            "max": 63.18,
+            "mean": 41.561
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 273,
+          "backgroundJobsCompletedDuringRound": 0
+        }
+      ]
+    },
+    "strokesIdle": {
+      "strokeCount": 100,
+      "succeededCount": 100,
+      "failedCount": 0,
+      "conflictCount": 0,
+      "conflictRatePct": 0,
+      "previewLatencyMs": {
+        "count": 100,
+        "min": 18.3,
+        "p50": 85.8,
+        "p95": 105.865,
+        "max": 109.7,
+        "mean": 82.651
+      },
+      "receiptLatencyMs": {
+        "count": 100,
+        "min": 912,
+        "p50": 6487.1,
+        "p95": 9666.925,
+        "max": 10108.7,
+        "mean": 6844.144
+      },
+      "serverCommitExecMs": {
+        "count": 100,
+        "min": 677.4,
+        "p50": 799.35,
+        "p95": 2004.04,
+        "max": 2597.6,
+        "mean": 884.884
+      },
+      "maxUnconfirmedBacklog": 8,
+      "backpressurePauseCount": 92,
+      "totalBacklogWaitMs": 67239.2,
+      "totalElapsedMs": 91800.3,
+      "totalAddedVoxels": 3500,
+      "totalRemovedVoxels": 3500,
+      "verifiedDraftEditCount": 100,
+      "finalDraftHeadRevision": 101,
+      "finalDigestSha256": "c46999abd0a9fdfaa7172dc22d52fadcddf7eaf287044e328437a854bb528fc2",
+      "backgroundJobsCompletedDuringStrokes": 0
+    }
+  },
+  "standard": {
+    "startupCold": {
+      "runCount": 20,
+      "cacheState": "cold-app-cache-fresh-browser-context",
+      "osPageCacheState": "retained-unprivileged-windows-standby-list",
+      "firstFrameMs": {
+        "count": 20,
+        "min": 137.1,
+        "p50": 153.3,
+        "p95": 174.61,
+        "max": 174.8,
+        "mean": 155.845
+      },
+      "mprReadyMs": {
+        "count": 20,
+        "min": 5225.6,
+        "p50": 5395.45,
+        "p95": 5693.855,
+        "max": 5755.7,
+        "mean": 5420.535
+      },
+      "totalPageLoadMs": {
+        "count": 20,
+        "min": 6163.44,
+        "p50": 6363.68,
+        "p95": 6697.078,
+        "max": 6778.16,
+        "mean": 6387.345
+      }
+    },
+    "startupWarm": {
+      "runCount": 20,
+      "cacheState": "warm-app-cache-primed-context-and-worker",
+      "osPageCacheState": "warm",
+      "firstFrameMs": {
+        "count": 20,
+        "min": 21.7,
+        "p50": 33.35,
+        "p95": 61.325,
+        "max": 61.8,
+        "mean": 37.46
+      },
+      "mprReadyMs": {
+        "count": 20,
+        "min": 4923.1,
+        "p50": 4985.55,
+        "p95": 5115.265,
+        "max": 5355.9,
+        "mean": 5009.055
+      },
+      "totalPageLoadMs": {
+        "count": 20,
+        "min": 5495.94,
+        "p50": 5629.345,
+        "p95": 5940.121,
+        "max": 6130.51,
+        "mean": 5683.691
+      }
+    },
+    "scrollRotateIdle": {
+      "roundCount": 3,
+      "totalDurationMs": 92675.3,
+      "combinedEffectiveFps": 3.09,
+      "combinedFrameTimeMs": {
+        "count": 286,
+        "min": 230.3,
+        "p50": 285,
+        "p95": 592.6,
+        "max": 963.5,
+        "mean": 317.865
+      },
+      "combinedFrameWorkMs": {
+        "count": 289,
+        "min": 221,
+        "p50": 276.6,
+        "p95": 583.7,
+        "max": 954.1,
+        "mean": 308.815
+      },
+      "combinedSliceFetchLatencyMs": {
+        "count": 76,
+        "min": 13.75,
+        "p50": 39.275,
+        "p95": 60.128,
+        "max": 68.86,
+        "mean": 38.586
+      },
+      "totalLongFramesOver16_7ms": 286,
+      "totalDroppedFramesOver33_3ms": 286,
+      "maxInFlightFetches": 0,
+      "totalBackgroundJobsCompleted": 0,
+      "rounds": [
+        {
+          "roundIndex": 1,
+          "durationMs": 30560.8,
+          "frameCount": 101,
+          "effectiveFps": 3.3,
+          "frameTimeMs": {
+            "count": 101,
+            "min": 230.3,
+            "p50": 272.7,
+            "p95": 539.3,
+            "max": 818.2,
+            "mean": 297.391
+          },
+          "frameWorkMs": {
+            "count": 102,
+            "min": 223.8,
+            "p50": 262.25,
+            "p95": 531.085,
+            "max": 813.9,
+            "mean": 288.49
+          },
+          "longFramesOver16_7ms": 101,
+          "droppedFramesOver33_3ms": 101,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 13.75,
+            "p50": 38.69,
+            "p95": 48.278,
+            "max": 48.59,
+            "mean": 35.115
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 102,
+          "backgroundJobsCompletedDuringRound": 0
+        },
+        {
+          "roundIndex": 2,
+          "durationMs": 30675.5,
+          "frameCount": 94,
+          "effectiveFps": 3.06,
+          "frameTimeMs": {
+            "count": 94,
+            "min": 236.3,
+            "p50": 290.8,
+            "p95": 590.04,
+            "max": 884.8,
+            "mean": 319.664
+          },
+          "frameWorkMs": {
+            "count": 95,
+            "min": 221,
+            "p50": 283.5,
+            "p95": 581.45,
+            "max": 875.5,
+            "mean": 310.757
+          },
+          "longFramesOver16_7ms": 94,
+          "droppedFramesOver33_3ms": 94,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 19.81,
+            "p50": 39.58,
+            "p95": 61.134,
+            "max": 68.62,
+            "mean": 41.152
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 95,
+          "backgroundJobsCompletedDuringRound": 0
+        },
+        {
+          "roundIndex": 3,
+          "durationMs": 31439,
+          "frameCount": 91,
+          "effectiveFps": 2.89,
+          "frameTimeMs": {
+            "count": 91,
+            "min": 248.4,
+            "p50": 309.1,
+            "p95": 615.05,
+            "max": 963.5,
+            "mean": 338.732
+          },
+          "frameWorkMs": {
+            "count": 92,
+            "min": 241.1,
+            "p50": 300.15,
+            "p95": 608.28,
+            "max": 954.1,
+            "mean": 329.343
+          },
+          "longFramesOver16_7ms": 91,
+          "droppedFramesOver33_3ms": 91,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 26,
+            "min": 19.37,
+            "p50": 39.29,
+            "p95": 61.11,
+            "max": 68.86,
+            "mean": 39.457
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 92,
+          "backgroundJobsCompletedDuringRound": 0
+        }
+      ]
+    },
+    "scrollRotateConcurrentReconstruct": {
+      "roundCount": 3,
+      "totalDurationMs": 92536.3,
+      "combinedEffectiveFps": 3.05,
+      "combinedFrameTimeMs": {
+        "count": 282,
+        "min": 236.2,
+        "p50": 284.9,
+        "p95": 593.77,
+        "max": 933.3,
+        "mean": 321.859
+      },
+      "combinedFrameWorkMs": {
+        "count": 285,
+        "min": 226.8,
+        "p50": 275.8,
+        "p95": 585.78,
+        "max": 923.9,
+        "mean": 312.863
+      },
+      "combinedSliceFetchLatencyMs": {
+        "count": 75,
+        "min": 7.34,
+        "p50": 38.99,
+        "p95": 54.53,
+        "max": 72.37,
+        "mean": 37.843
+      },
+      "totalLongFramesOver16_7ms": 282,
+      "totalDroppedFramesOver33_3ms": 282,
+      "maxInFlightFetches": 0,
+      "totalBackgroundJobsCompleted": 23,
+      "rounds": [
+        {
+          "roundIndex": 1,
+          "durationMs": 30906.9,
+          "frameCount": 91,
+          "effectiveFps": 2.94,
+          "frameTimeMs": {
+            "count": 91,
+            "min": 236.5,
+            "p50": 303,
+            "p95": 603.05,
+            "max": 933.3,
+            "mean": 333.669
+          },
+          "frameWorkMs": {
+            "count": 92,
+            "min": 226.8,
+            "p50": 291.85,
+            "p95": 593.865,
+            "max": 915.7,
+            "mean": 323.529
+          },
+          "longFramesOver16_7ms": 91,
+          "droppedFramesOver33_3ms": 91,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 14.2,
+            "p50": 38.16,
+            "p95": 53.51,
+            "max": 54.67,
+            "mean": 37.284
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 92,
+          "backgroundJobsCompletedDuringRound": 7
+        },
+        {
+          "roundIndex": 2,
+          "durationMs": 30828.6,
+          "frameCount": 96,
+          "effectiveFps": 3.11,
+          "frameTimeMs": {
+            "count": 96,
+            "min": 236.2,
+            "p50": 279,
+            "p95": 559.125,
+            "max": 933.3,
+            "mean": 314.775
+          },
+          "frameWorkMs": {
+            "count": 97,
+            "min": 232.6,
+            "p50": 272.3,
+            "p95": 545.72,
+            "max": 923.9,
+            "mean": 306.287
+          },
+          "longFramesOver16_7ms": 96,
+          "droppedFramesOver33_3ms": 96,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 8.1,
+            "p50": 39.12,
+            "p95": 63.552,
+            "max": 72.37,
+            "mean": 38.4
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 97,
+          "backgroundJobsCompletedDuringRound": 8
+        },
+        {
+          "roundIndex": 3,
+          "durationMs": 30800.8,
+          "frameCount": 95,
+          "effectiveFps": 3.08,
+          "frameTimeMs": {
+            "count": 95,
+            "min": 254.4,
+            "p50": 284.8,
+            "p95": 588.52,
+            "max": 860.6,
+            "mean": 317.705
+          },
+          "frameWorkMs": {
+            "count": 96,
+            "min": 247.1,
+            "p50": 274.5,
+            "p95": 576,
+            "max": 847.3,
+            "mean": 309.285
+          },
+          "longFramesOver16_7ms": 95,
+          "droppedFramesOver33_3ms": 95,
+          "droppedFrameRatioPct": 100,
+          "sliceFetchLatencyMs": {
+            "count": 25,
+            "min": 7.34,
+            "p50": 41.08,
+            "p95": 53.84,
+            "max": 69.02,
+            "mean": 37.845
+          },
+          "maxInFlightFetches": 0,
+          "abortedFetches": 0,
+          "surfaceOrbitRenderCount": 96,
+          "backgroundJobsCompletedDuringRound": 8
+        }
+      ]
+    },
+    "strokesIdle": {
+      "strokeCount": 100,
+      "succeededCount": 100,
+      "failedCount": 0,
+      "conflictCount": 0,
+      "conflictRatePct": 0,
+      "previewLatencyMs": {
+        "count": 100,
+        "min": 22.5,
+        "p50": 83.45,
+        "p95": 89.39,
+        "max": 116,
+        "mean": 79.42
+      },
+      "receiptLatencyMs": {
+        "count": 100,
+        "min": 1634.8,
+        "p50": 12160.45,
+        "p95": 36252.165,
+        "max": 37992,
+        "mean": 15016.064
+      },
+      "serverCommitExecMs": {
+        "count": 100,
+        "min": 1263.8,
+        "p50": 1472.45,
+        "p95": 2742.24,
+        "max": 20916.9,
+        "mean": 2042.073
+      },
+      "maxUnconfirmedBacklog": 8,
+      "backpressurePauseCount": 92,
+      "totalBacklogWaitMs": 166728.4,
+      "totalElapsedMs": 207299.9,
+      "totalAddedVoxels": 3500,
+      "totalRemovedVoxels": 3500,
+      "verifiedDraftEditCount": 100,
+      "finalDraftHeadRevision": 101,
+      "finalDigestSha256": "82a001fda374d3d80e9e3ed9335a7c46774e7ca4d9dcc906e63895f5502f8387",
+      "backgroundJobsCompletedDuringStrokes": 0
+    },
+    "strokesConcurrentReconstruct": {
+      "strokeCount": 100,
+      "succeededCount": 100,
+      "failedCount": 0,
+      "conflictCount": 0,
+      "conflictRatePct": 0,
+      "previewLatencyMs": {
+        "count": 100,
+        "min": 24.2,
+        "p50": 81.1,
+        "p95": 88.12,
+        "max": 100.1,
+        "mean": 77.532
+      },
+      "receiptLatencyMs": {
+        "count": 100,
+        "min": 1587.5,
+        "p50": 11415.9,
+        "p95": 22585.4,
+        "max": 23143.8,
+        "mean": 12676.123
+      },
+      "serverCommitExecMs": {
+        "count": 100,
+        "min": 1281.3,
+        "p50": 1403.2,
+        "p95": 1568.71,
+        "max": 13025.7,
+        "mean": 1624.503
+      },
+      "maxUnconfirmedBacklog": 8,
+      "backpressurePauseCount": 92,
+      "totalBacklogWaitMs": 139761.9,
+      "totalElapsedMs": 165501.2,
+      "totalAddedVoxels": 3500,
+      "totalRemovedVoxels": 3500,
+      "verifiedDraftEditCount": 100,
+      "finalDraftHeadRevision": 201,
+      "finalDigestSha256": "82a001fda374d3d80e9e3ed9335a7c46774e7ca4d9dcc906e63895f5502f8387",
+      "backgroundJobsCompletedDuringStrokes": 18
+    }
+  },
+  "reconstruct": {
+    "basicBaseline": {
+      "totalJobs": 1,
+      "succeededCount": 1,
+      "failedCount": 0,
+      "failureRatePct": 0,
+      "durationMs": {
+        "count": 1,
+        "min": 2624.37,
+        "p50": 2624.37,
+        "p95": 2624.37,
+        "max": 2624.37,
+        "mean": 2624.37
+      },
+      "vertexCount": 122342,
+      "triangleCount": 244680,
+      "sourceMaskVoxelCount": 2094097,
+      "distinctWorkerPidsVerified": true
+    },
+    "standardBaseline": {
+      "totalJobs": 1,
+      "succeededCount": 1,
+      "failedCount": 0,
+      "failureRatePct": 0,
+      "durationMs": {
+        "count": 1,
+        "min": 2563.44,
+        "p50": 2563.44,
+        "p95": 2563.44,
+        "max": 2563.44,
+        "mean": 2563.44
+      },
+      "vertexCount": 195098,
+      "triangleCount": 390188,
+      "sourceMaskVoxelCount": 2923181,
+      "distinctWorkerPidsVerified": true
+    },
+    "standardConcurrent": {
+      "totalJobs": 44,
+      "succeededCount": 44,
+      "failedCount": 0,
+      "failureRatePct": 0,
+      "durationMs": {
+        "count": 44,
+        "min": 3583.89,
+        "p50": 4139.64,
+        "p95": 21371.387,
+        "max": 45372.99,
+        "mean": 6168.059
+      },
+      "vertexCount": 195098,
+      "triangleCount": 390188,
+      "sourceMaskVoxelCount": 2923181,
+      "distinctWorkerPidsVerified": true
+    },
+    "cancelProbe": {
+      "jobId": "job-5e6c410ce5c24955",
+      "finalStatus": "cancelled",
+      "cancelToConfirmedMs": 379.19,
+      "staleStagingCount": 0
+    }
+  },
+  "budgetBreakdown": {
+    "sampleCount": 21,
+    "coreHotCache": {
+      "peakDerivedCacheDiskBytes": 0,
+      "peakNodeRssBytes": 637210624
+    },
+    "jsTypedArraysAndHeap": {
+      "peakImageCacheBytes": 314572800,
+      "peakSharedVolumeBytes": 314572800,
+      "peakMaskBufferBytes": 13839633,
+      "peakViewerCpuTotalBytes": 650273299,
+      "peakJsHeapUsedBytes": 735799200
+    },
+    "webglGpuAndVramEstimate": {
+      "peakGpuTextureBytes": 315588972,
+      "peakPreviewMeshBytes": 6239490,
+      "peakSurfaceGpuBytes": 9364608,
+      "peakGpuTotalEstimatedBytes": 331193070,
+      "contextLossCount": 0
+    },
+    "transientAndStagingScratch": {
+      "peakBrowserStagingArrayBytes": 1048576,
+      "peakCoreStagingDiskBytes": 10797917
+    },
+    "pythonWorkerMmapAndRss": {
+      "peakInteractiveWorkerWorkingSetBytes": 996204544,
+      "peakBackgroundWorkerWorkingSetBytes": 348495872,
+      "peakBackgroundWorkerPrivateBytes": 880185344,
+      "peakMappedVolumeBytes": 314572800
+    },
+    "realOsProcessPeaks": {
+      "peakNodeCoreRssBytes": 637210624,
+      "peakInteractiveWorkerWorkingSetBytes": 996204544,
+      "peakBackgroundWorkerWorkingSetBytes": 348495872,
+      "peakCoreAndWorkersCombinedBytes": 1981911040,
+      "peakChromiumTreeWorkingSetBytes": 2063351808,
+      "peakChromiumTreePrivateBytes": 2091986944,
+      "minSystemFreeMemoryBytes": 12656017408
+    }
+  },
+  "studySwitch20Rounds": {
+    "roundCount": 20,
+    "studyALabel": "basic-300x5",
+    "studyBLabel": "standard-600x20",
+    "finalUnmountZeroVerified": true,
+    "viewerCpuTotalGrowth": {
+      "sampleCount": 20,
+      "windowSize": 5,
+      "firstWindowMedian": 650273299,
+      "lastWindowMedian": 650273299,
+      "deltaBytes": 0,
+      "growthPct": 0,
+      "maxAllowedPct": 10,
+      "status": "PASS"
+    },
+    "jsHeapGrowth": {
+      "sampleCount": 20,
+      "windowSize": 5,
+      "firstWindowMedian": 672250979,
+      "lastWindowMedian": 677357895,
+      "deltaBytes": 5106916,
+      "growthPct": 0.76,
+      "maxAllowedPct": 10,
+      "status": "PASS"
+    },
+    "gpuTextureGrowth": {
+      "sampleCount": 20,
+      "windowSize": 5,
+      "firstWindowMedian": 315588972,
+      "lastWindowMedian": 315588972,
+      "deltaBytes": 0,
+      "growthPct": 0,
+      "maxAllowedPct": 10,
+      "status": "PASS"
+    },
+    "chromiumWorkingSetGrowth": {
+      "sampleCount": 20,
+      "windowSize": 5,
+      "firstWindowMedian": 2162515968,
+      "lastWindowMedian": 2145533952,
+      "deltaBytes": -16982016,
+      "growthPct": -0.785,
+      "maxAllowedPct": 10,
+      "status": "PASS"
+    },
+    "nodeRssGrowth": {
+      "sampleCount": 20,
+      "windowSize": 5,
+      "firstWindowMedian": 630702080,
+      "lastWindowMedian": 631205888,
+      "deltaBytes": 503808,
+      "growthPct": 0.08,
+      "maxAllowedPct": 10,
+      "status": "PASS"
+    },
+    "interactiveWorkerGrowth": {
+      "sampleCount": 20,
+      "windowSize": 5,
+      "firstWindowMedian": 55103488,
+      "lastWindowMedian": 54046720,
+      "deltaBytes": -1056768,
+      "growthPct": -1.918,
+      "maxAllowedPct": 10,
+      "status": "PASS"
+    }
+  },
+  "targets": {
+    "startupColdFirstFrameP95Ms": 3000,
+    "scrollRotateTargetFps": 60,
+    "scrollRotateFrameP95Ms": 33,
+    "longFrameThresholdMs": 16.67,
+    "droppedFrameThresholdMs": 33.33,
+    "brushPreviewP95Ms": 50,
+    "strokeReceiptP95Ms": 250,
+    "studySwitchGrowthMaxPct": 10,
+    "workbenchCpuBudgetBytes": 1610612736,
+    "workbenchSliceCacheBudgetBytes": 805306368,
+    "workbenchGpuBudgetBytes": 1610612736,
+    "coreAndWorkerBudgetBytes": 4294967296,
+    "coreInteractiveReserveBytes": 536870912,
+    "systemFreeMemoryFloorBytes": 2147483648
+  },
+  "targetComparison": {
+    "basicColdFirstFrameP95Ms": {
+      "actual": 173.225,
+      "target": 3000,
+      "delta": -2826.775,
+      "ratio": 0.0577,
+      "unit": "ms",
+      "status": "PASS"
+    },
+    "standardColdFirstFrameP95Ms": {
+      "actual": 174.61,
+      "target": 3000,
+      "delta": -2825.39,
+      "ratio": 0.0582,
+      "unit": "ms",
+      "status": "PASS"
+    },
+    "basicScrollIdleFrameP95Ms": {
+      "actual": 200.1,
+      "target": 33,
+      "delta": 167.1,
+      "ratio": 6.0636,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "standardScrollIdleFrameP95Ms": {
+      "actual": 592.6,
+      "target": 33,
+      "delta": 559.6,
+      "ratio": 17.9576,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "standardScrollConcurrentFrameP95Ms": {
+      "actual": 593.77,
+      "target": 33,
+      "delta": 560.77,
+      "ratio": 17.993,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "basicBrushPreviewP95Ms": {
+      "actual": 105.865,
+      "target": 50,
+      "delta": 55.865,
+      "ratio": 2.1173,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "standardBrushPreviewIdleP95Ms": {
+      "actual": 89.39,
+      "target": 50,
+      "delta": 39.39,
+      "ratio": 1.7878,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "standardBrushPreviewConcurrentP95Ms": {
+      "actual": 88.12,
+      "target": 50,
+      "delta": 38.12,
+      "ratio": 1.7624,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "basicStrokeReceiptP95Ms": {
+      "actual": 9666.925,
+      "target": 250,
+      "delta": 9416.925,
+      "ratio": 38.6677,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "standardStrokeReceiptIdleP95Ms": {
+      "actual": 36252.165,
+      "target": 250,
+      "delta": 36002.165,
+      "ratio": 145.0087,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "standardStrokeReceiptConcurrentP95Ms": {
+      "actual": 22585.4,
+      "target": 250,
+      "delta": 22335.4,
+      "ratio": 90.3416,
+      "unit": "ms",
+      "status": "EXCEEDS_TARGET"
+    },
+    "studySwitchViewerCpuGrowthPct": {
+      "actual": 0,
+      "target": 10,
+      "delta": -10,
+      "ratio": 0,
+      "unit": "%",
+      "status": "PASS"
+    },
+    "studySwitchJsHeapGrowthPct": {
+      "actual": 0.76,
+      "target": 10,
+      "delta": -9.24,
+      "ratio": 0.076,
+      "unit": "%",
+      "status": "PASS"
+    },
+    "studySwitchChromiumWsGrowthPct": {
+      "actual": -0.785,
+      "target": 10,
+      "delta": -10.785,
+      "ratio": -0.0785,
+      "unit": "%",
+      "status": "PASS"
+    },
+    "workbenchCpuBudgetBytes": {
+      "actual": 650273299,
+      "target": 1610612736,
+      "delta": -960339437,
+      "ratio": 0.4037,
+      "unit": "bytes",
+      "status": "PASS"
+    },
+    "workbenchSliceCacheBudgetBytes": {
+      "actual": 314572800,
+      "target": 805306368,
+      "delta": -490733568,
+      "ratio": 0.3906,
+      "unit": "bytes",
+      "status": "PASS"
+    },
+    "workbenchGpuBudgetBytes": {
+      "actual": 331193070,
+      "target": 1610612736,
+      "delta": -1279419666,
+      "ratio": 0.2056,
+      "unit": "bytes",
+      "status": "PASS"
+    },
+    "coreAndWorkerBudgetBytes": {
+      "actual": 1981911040,
+      "target": 4294967296,
+      "delta": -2313056256,
+      "ratio": 0.4614,
+      "unit": "bytes",
+      "status": "PASS"
+    },
+    "systemFreeMemoryFloorBytes": {
+      "actual": 12656017408,
+      "target": 2147483648,
+      "delta": 10508533760,
+      "ratio": 5.8934,
+      "unit": "bytes",
+      "status": "PASS"
+    }
+  }
+}
