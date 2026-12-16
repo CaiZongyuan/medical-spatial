@@ -33,6 +33,7 @@ import {
   type ValidationCheckItem,
   ValidationReportSchema,
   type WorkerHistorySegmentInput,
+  sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { validateRegularGrid } from "@medical-spatial/spatial"
 import { CoreStoreError } from "./errors.js"
@@ -602,10 +603,12 @@ export function registerBuiltinReviewOperations(
         }
       } catch (err) {
         gridValid = false
-        gridMessage =
+        gridMessage = sanitizePublicMessage(
           err instanceof Error
             ? err.message
-            : "RegularGrid failed spatial validation."
+            : "RegularGrid failed spatial validation.",
+          "RegularGrid failed spatial validation.",
+        )
         gridDetails.reason = "INVALID_REGULAR_GRID"
       }
       checks.push({
@@ -889,7 +892,10 @@ export function registerBuiltinReviewOperations(
           digestIssues.push({
             reason: "WORKER_RECOUNT_FAILED",
             code: workerRes.error.code,
-            message: workerRes.error.message,
+            message: sanitizePublicMessage(
+              workerRes.error.message,
+              "Worker mask recount verification failed.",
+            ),
           })
         } else {
           independentWorkerRecountVerified = true
@@ -1043,12 +1049,12 @@ export function registerBuiltinReviewOperations(
         "Expected candidate segmentation",
       )
 
-      let candidateRefForSegAuth: ArtifactRef | null = null
+      const candidateRefsToCheck: ArtifactRef[] = []
       const parsedCandidate = ArtifactRefSchema.safeParse(
         rawObj.expectedCandidate,
       )
       if (parsedCandidate.success) {
-        candidateRefForSegAuth = parsedCandidate.data
+        candidateRefsToCheck.push(parsedCandidate.data)
       }
 
       if (typeof rawObj.draftId === "string" && projectId !== undefined) {
@@ -1063,7 +1069,13 @@ export function registerBuiltinReviewOperations(
                 { details: { draftId: draft.draftId, projectId } },
               )
             }
-            candidateRefForSegAuth = draft.head
+            const alreadyQueued = candidateRefsToCheck.some(
+              (ref) =>
+                ref.id === draft.head.id && ref.revision === draft.head.revision,
+            )
+            if (!alreadyQueued) {
+              candidateRefsToCheck.push(draft.head)
+            }
           }
         }
       }
@@ -1082,12 +1094,12 @@ export function registerBuiltinReviewOperations(
         }
       }
 
-      if (candidateRefForSegAuth) {
+      for (const candidateRef of candidateRefsToCheck) {
         assertCandidateSegmentsAuthorized(
           principal,
           store,
           projectId,
-          candidateRefForSegAuth,
+          candidateRef,
         )
       }
     },
