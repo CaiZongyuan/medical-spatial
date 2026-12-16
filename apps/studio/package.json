@@ -15,6 +15,7 @@
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
     "@medical-spatial/contracts": "workspace:*",
+    "@medical-spatial/sdk": "workspace:*",
     "@tailwindcss/vite": "^4",
     "@ui-sdk/core": "0.1.0-beta.25",
     "@ui-sdk/react": "0.1.0-beta.25",
