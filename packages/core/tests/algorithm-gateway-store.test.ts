@@ -364,6 +364,16 @@ describe("MS-57 Core Upload Hardening, Auth-Before-Idempotency, Provenance & Ato
         mediaType: "application/octet-stream",
         bytes: new TextEncoder().encode("#!/usr/bin/env python3\nprint(1)\n"),
       },
+      {
+        name: "disguised_shebang_sh.raw",
+        mediaType: "application/octet-stream",
+        bytes: new TextEncoder().encode("#!/bin/sh\necho pwn\n"),
+      },
+      {
+        name: "disguised_shebang_space.raw",
+        mediaType: "application/octet-stream",
+        bytes: new TextEncoder().encode("#! /bin/bash\necho pwn\n"),
+      },
     ]
 
     for (const tc of forbiddenCases) {
@@ -382,6 +392,29 @@ describe("MS-57 Core Upload Hardening, Auth-Before-Idempotency, Provenance & Ato
       })
     }
 
+    // Valid packed-lsb binary masks starting with [0x23, 0x21, 0x00, 0x00] or [0x4d, 0x5a, 0x00, 0x01] MUST NOT false-positive!
+    const packed2321 = new Uint8Array([0x23, 0x21, 0x00, 0x00])
+    const staged2321 = await stageUploadFileFromStream(h.store, {
+      uploadSessionId: sess.uploadSessionId,
+      fileName: "packed-2321.mask.bin",
+      mediaType: "application/octet-stream",
+      stream: bytesToStream(packed2321),
+      expectedContentLength: packed2321.byteLength,
+      nowMs: h.getNowMs,
+    })
+    expect(staged2321.file.byteLength).toBe(4)
+
+    const packed4d5a = new Uint8Array([0x4d, 0x5a, 0x00, 0x01])
+    const staged4d5a = await stageUploadFileFromStream(h.store, {
+      uploadSessionId: sess.uploadSessionId,
+      fileName: "packed-4d5a.mask.bin",
+      mediaType: "application/octet-stream",
+      stream: bytesToStream(packed4d5a),
+      expectedContentLength: packed4d5a.byteLength,
+      nowMs: h.getNowMs,
+    })
+    expect(staged4d5a.file.byteLength).toBe(4)
+
     // Legitimate passive JSON upload succeeds and identical re-upload deduplicates cleanly
     const jsonBytes = new TextEncoder().encode(JSON.stringify({ score: 0.91 }))
     const first = await stageUploadFileFromStream(h.store, {
@@ -393,7 +426,7 @@ describe("MS-57 Core Upload Hardening, Auth-Before-Idempotency, Provenance & Ato
       nowMs: h.getNowMs,
     })
     expect(first.duplicate).toBe(false)
-    expect(first.fileCount).toBe(1)
+    expect(first.fileCount).toBe(3)
 
     const dup = await stageUploadFileFromStream(h.store, {
       uploadSessionId: sess.uploadSessionId,
@@ -405,8 +438,8 @@ describe("MS-57 Core Upload Hardening, Auth-Before-Idempotency, Provenance & Ato
     })
     expect(dup.duplicate).toBe(true)
     expect(dup.file.sha256).toBe(first.file.sha256)
-    expect(dup.fileCount).toBe(1)
-    expect(dup.totalBytes).toBe(jsonBytes.byteLength)
+    expect(dup.fileCount).toBe(3)
+    expect(dup.totalBytes).toBe(jsonBytes.byteLength + 8)
 
     // Interrupted partial upload rejected with INCOMPLETE_UPLOAD
     await expect(
@@ -515,6 +548,59 @@ describe("MS-57 Core Upload Hardening, Auth-Before-Idempotency, Provenance & Ato
         input: validInput,
       }),
     ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+    // 1b. Tampered sourceSegmentLogicalMaskSha256 on derived-measurement MUST fail synchronously with INPUT_DIGEST_MISMATCH
+    await expect(
+      h.registry.execute({
+        operationId: "algorithm.submitResult",
+        principal: h.writerA,
+        workspaceId: "ws-ms57-core",
+        projectId: "proj-a",
+        idempotencyKey: "k-meas-tampered-seg-digest",
+        input: {
+          ...validInput,
+          declaredInputs: {
+            ...validInput.declaredInputs,
+            sourceSegmentLogicalMaskSha256: "f".repeat(64),
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      details: {
+        reason: "INPUT_DIGEST_MISMATCH",
+        field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+      },
+    })
+
+    // 1c. sourceSegmentLogicalMaskSha256 without measurementPayload.segmentId or without sourceSegmentation also fails with INPUT_DIGEST_MISMATCH
+    await expect(
+      h.registry.execute({
+        operationId: "algorithm.submitResult",
+        principal: h.writerA,
+        workspaceId: "ws-ms57-core",
+        projectId: "proj-a",
+        idempotencyKey: "k-meas-missing-seg-id",
+        input: {
+          ...validInput,
+          declaredInputs: {
+            ...validInput.declaredInputs,
+            sourceSegmentLogicalMaskSha256: "a".repeat(64),
+          },
+          measurementPayload: {
+            format: "json" as const,
+            measurementKind: "radiomics-summary",
+            unit: "HU",
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      details: {
+        reason: "INPUT_DIGEST_MISMATCH",
+        field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+      },
+    })
 
     // 2. Commit valid derived-measurement
     const execRes = await h.registry.execute({

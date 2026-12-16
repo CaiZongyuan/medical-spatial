@@ -718,36 +718,83 @@ function validateDeclaredInputsAndGrid(params: {
       }
     }
 
-    if (
-      input.declaredInputs.sourceSegmentLogicalMaskSha256 &&
-      input.maskPayload
-    ) {
-      const seg = loaded.segPayload.segments.find(
-        (s) => s.segmentId === input.maskPayload!.targetSegmentId,
-      )
-      if (
-        seg &&
-        seg.logicalMaskSha256 !==
-          input.declaredInputs.sourceSegmentLogicalMaskSha256
-      ) {
-        throw new CoreStoreError(
-          "INVALID_ARGUMENT",
-          `Declared sourceSegmentLogicalMaskSha256 does not match segment "${seg.segmentId}" in ${segRef.id}@${segRef.revision}.`,
-          {
-            details: {
-              reason: "INPUT_DIGEST_MISMATCH",
-              field: "declaredInputs.sourceSegmentLogicalMaskSha256",
-              segmentId: seg.segmentId,
-              declaredDigest:
-                input.declaredInputs.sourceSegmentLogicalMaskSha256,
-              verifiedDigest: seg.logicalMaskSha256,
-            },
-          },
-        )
-      }
-    }
-
     loadedSegmentation = loaded
+  } else if (input.declaredInputs.sourceSegmentationContentDigestSha256) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Declared sourceSegmentationContentDigestSha256 requires declaredInputs.sourceSegmentation to be specified.",
+      {
+        details: {
+          reason: "INPUT_DIGEST_MISMATCH",
+          field: "declaredInputs.sourceSegmentationContentDigestSha256",
+        },
+      },
+    )
+  }
+
+  if (input.declaredInputs.sourceSegmentLogicalMaskSha256) {
+    const declMaskDigest = input.declaredInputs.sourceSegmentLogicalMaskSha256
+    const targetSegId =
+      input.maskPayload?.targetSegmentId ?? input.measurementPayload?.segmentId
+    if (!loadedSegmentation || !input.declaredInputs.sourceSegmentation) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Declared sourceSegmentLogicalMaskSha256 requires declaredInputs.sourceSegmentation to be specified.",
+        {
+          details: {
+            reason: "INPUT_DIGEST_MISMATCH",
+            field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+            declaredDigest: declMaskDigest,
+          },
+        },
+      )
+    }
+    if (!targetSegId) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Declared sourceSegmentLogicalMaskSha256 requires a target segmentId (maskPayload.targetSegmentId or measurementPayload.segmentId).",
+        {
+          details: {
+            reason: "INPUT_DIGEST_MISMATCH",
+            field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+            declaredDigest: declMaskDigest,
+          },
+        },
+      )
+    }
+    const segRef = input.declaredInputs.sourceSegmentation
+    const seg = loadedSegmentation.segPayload.segments.find(
+      (s) => s.segmentId === targetSegId,
+    )
+    if (!seg) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Declared sourceSegmentLogicalMaskSha256 cannot be verified because segment "${targetSegId}" does not exist in ${segRef.id}@${segRef.revision}.`,
+        {
+          details: {
+            reason: "INPUT_DIGEST_MISMATCH",
+            field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+            segmentId: targetSegId,
+            declaredDigest: declMaskDigest,
+          },
+        },
+      )
+    }
+    if (seg.logicalMaskSha256 !== declMaskDigest) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Declared sourceSegmentLogicalMaskSha256 does not match segment "${seg.segmentId}" in ${segRef.id}@${segRef.revision}.`,
+        {
+          details: {
+            reason: "INPUT_DIGEST_MISMATCH",
+            field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+            segmentId: seg.segmentId,
+            declaredDigest: declMaskDigest,
+            verifiedDigest: seg.logicalMaskSha256,
+          },
+        },
+      )
+    }
   }
 
   const verifiedInputDigestSha256 = sha256CanonicalJson({

@@ -685,6 +685,8 @@ describe("MS-57 External Algorithm Result Gateway (HTTP, SDK, CLI & Standalone E
       { fileName: "disguised.mask.u8", mediaType: "application/octet-stream", bytes: new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]) },
       { fileName: "disguised_pe.mask.u8", mediaType: "application/octet-stream", bytes: new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 3, 0, 0, 0, 0x50, 0x45, 0, 0]) },
       { fileName: "disguised_shebang.json", mediaType: "application/json", bytes: new TextEncoder().encode("#!/bin/sh\necho hi\n") },
+      { fileName: "disguised_shebang_env.bin", mediaType: "application/octet-stream", bytes: new TextEncoder().encode("#!/usr/bin/env python3\nprint(1)\n") },
+      { fileName: "disguised_shebang_sp.bin", mediaType: "application/octet-stream", bytes: new TextEncoder().encode("#! /bin/bash\necho hi\n") },
     ]) {
       await expect(
         h.algClient.uploads.uploadFile(secSess.uploadSessionId, {
@@ -903,5 +905,102 @@ describe("MS-57 External Algorithm Result Gateway (HTTP, SDK, CLI & Standalone E
       httpStatus: 400,
       details: { reason: "UPLOAD_EXPIRED" },
     })
+
+    // 12. Regression: tampered sourceSegmentLogicalMaskSha256 on derived-measurement MUST fail 400 INPUT_DIGEST_MISMATCH
+    const freshSess = await h.algClient.uploads.createSession({
+      projectId: "proj-liver",
+      ttlSeconds: 300,
+    })
+    const measBytes = new TextEncoder().encode(JSON.stringify({ meanHu: 55.0 }))
+    const stagedMeas = await h.algClient.uploads.uploadFile(freshSess.uploadSessionId, {
+      fileName: "meas-check.json",
+      mediaType: "application/json",
+      data: measBytes,
+    })
+    await expect(
+      h.algProj.algorithm.submitResult({
+        upload: {
+          uploadSessionId: freshSess.uploadSessionId,
+          fileName: "meas-check.json",
+          expectedSha256: stagedMeas.file.sha256,
+        },
+        resultType: "derived-measurement",
+        declaredAlgorithm: {
+          algorithmName: "meas-digest-check",
+          algorithmVersion: "1.0.0",
+          environment: "external-test",
+          parameters: {},
+        },
+        declaredInputs: {
+          sourceVolume: h.volRef,
+          sourceVolumeDigestSha256: h.volDigest,
+          sourceSegmentation: h.segRef,
+          sourceSegmentationContentDigestSha256: h.segContentDigest,
+          sourceSegmentLogicalMaskSha256: "e".repeat(64),
+        },
+        targetGrid: h.grid,
+        measurementPayload: {
+          format: "json",
+          measurementKind: "radiomics-summary",
+          segmentId: "seg-1-liver",
+        },
+        idempotencyKey: "neg-meas-tampered-seg-digest",
+      }),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      httpStatus: 400,
+      details: {
+        reason: "INPUT_DIGEST_MISMATCH",
+        field: "declaredInputs.sourceSegmentLogicalMaskSha256",
+      },
+    })
+
+    // 13. Regression: valid packed-lsb binary masks starting with [0x23, 0x21, 0x00, 0x00] and [0x4d, 0x5a, 0x00, 0x01] upload & publish cleanly!
+    for (const [label, bytes, expectedCount] of [
+      ["packed-2321", new Uint8Array([0x23, 0x21, 0x00, 0x00]), 5],
+      ["packed-4d5a", new Uint8Array([0x4d, 0x5a, 0x00, 0x01]), 9],
+    ] as const) {
+      const stagedEdge = await h.algClient.uploads.uploadFile(
+        freshSess.uploadSessionId,
+        {
+          fileName: `${label}.mask.bin`,
+          mediaType: "application/octet-stream",
+          data: bytes,
+        },
+      )
+      const edgeHandle = await h.algProj.algorithm.submitResult({
+        upload: {
+          uploadSessionId: freshSess.uploadSessionId,
+          fileName: `${label}.mask.bin`,
+          expectedSha256: stagedEdge.file.sha256,
+          expectedByteLength: bytes.byteLength,
+        },
+        resultType: "derived-segmentation",
+        declaredAlgorithm: {
+          algorithmName: "packed-edge-verifier",
+          algorithmVersion: "1.0.0",
+          environment: "external-test",
+          parameters: { label },
+        },
+        declaredInputs: {
+          sourceVolume: h.volRef,
+          sourceVolumeDigestSha256: h.volDigest,
+        },
+        targetGrid: h.grid,
+        authorizedRoiIjk: [0, 8, 0, 2, 0, 2],
+        maskPayload: {
+          format: "packed-lsb",
+          dtype: "uint8",
+          dimensionsXYZ: [8, 2, 2],
+          offsetIjk: [0, 0, 0],
+          storageOrder: "x-fastest",
+          targetSegmentId: `seg-${label}`,
+          targetSegmentLabel: label,
+        },
+        idempotencyKey: `ok-${label}`,
+      })
+      const edgeDone = await edgeHandle.waitForResult()
+      expect(edgeDone.data.maskDelta?.afterVoxelCount).toBe(expectedCount)
+    }
   }, 60_000)
 })

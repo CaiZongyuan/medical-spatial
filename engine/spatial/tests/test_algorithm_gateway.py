@@ -326,6 +326,8 @@ def test_apply_mask_rejects_out_of_roi_changes_atomically(tmp_path: pathlib.Path
         ("win.bin", b"MZ\x90\x00\x03\x00\x00\x00PE\x00\x00\x00\x00\x00\x00", "UNSUPPORTED_FORMAT", "EXECUTABLE_PLUGIN_FORBIDDEN"),
         ("mod.bin", b"\x00asm\x01\x00\x00\x00" + b"\x00" * 8, "UNSUPPORTED_FORMAT", "EXECUTABLE_PLUGIN_FORBIDDEN"),
         ("script.bin", b"#!/usr/bin/env p", "UNSUPPORTED_FORMAT", "EXECUTABLE_PLUGIN_FORBIDDEN"),
+        ("script_sh.bin", b"#!/bin/sh\necho 1", "UNSUPPORTED_FORMAT", "EXECUTABLE_PLUGIN_FORBIDDEN"),
+        ("script_sp.bin", b"#! /bin/bash\n#12", "UNSUPPORTED_FORMAT", "EXECUTABLE_PLUGIN_FORBIDDEN"),
         ("nonbin.mask.u8", bytes([0, 1, 2, 0] * 4), "INVALID_ARGUMENT", "NON_BINARY_MASK_VALUES"),
     ],
 )
@@ -442,3 +444,55 @@ def test_apply_mask_rejects_wrong_dtype_and_budget_and_cancellation(tmp_path: pa
     assert should_exit is False
     assert resp["ok"] is False
     assert resp["error"]["code"] == "CANCELLED"
+
+
+@pytest.mark.parametrize(
+    "packed_bytes,expected_voxels",
+    [
+        # Starts with 0x23 0x21 ('#!') followed by NUL binary bytes (valid packed-lsb!)
+        (bytes([0x23, 0x21, 0x00, 0x00]), bin(0x23).count("1") + bin(0x21).count("1")),
+        # Starts with 0x4D 0x5A ('MZ') followed by 0x00 0x01 (valid packed-lsb, not PE!)
+        (bytes([0x4D, 0x5A, 0x00, 0x01]), bin(0x4D).count("1") + bin(0x5A).count("1") + 1),
+    ],
+)
+def test_apply_mask_accepts_valid_packed_lsb_starting_with_2321_or_4d5a(
+    tmp_path: pathlib.Path,
+    packed_bytes: bytes,
+    expected_voxels: int,
+) -> None:
+    fx = _write_volume_and_mask(tmp_path)
+    upload_dir = tmp_path / "uploads"
+    out_dir = tmp_path / "out"
+    upload_dir.mkdir()
+    out_dir.mkdir()
+
+    upload_path = upload_dir / "packed-edge.mask.bin"
+    upload_path.write_bytes(packed_bytes)
+
+    # dimsXYZ=[8, 2, 2] -> rowStride=1 byte, total = 2 * 2 * 1 = 4 bytes
+    res = run_algorithm_apply_mask_operation(
+        {
+            "resultType": "derived-segmentation",
+            "targetGrid": fx["grid"],
+            "stagedUploadFilePath": str(upload_path),
+            "uploadFileName": "packed-edge.mask.bin",
+            "expectedUploadSha256": hashlib.sha256(packed_bytes).hexdigest(),
+            "expectedUploadByteLength": len(packed_bytes),
+            "maskFormat": "packed-lsb",
+            "maskDtype": "uint8",
+            "dimensionsXYZ": [8, 2, 2],
+            "offsetIjk": [0, 0, 0],
+            "authorizedRoiIjk": [0, 8, 0, 2, 0, 2],
+            "targetSegmentId": "seg-packed-edge",
+            "targetSegmentNumber": 1,
+            "targetSegmentLabel": "PackedEdge",
+            "existingTargetSegment": None,
+            "outputDir": str(out_dir),
+            "allowedInputRoot": str(tmp_path),
+            "allowedUploadRoot": str(upload_dir),
+            "allowedOutputRoot": str(out_dir),
+        }
+    )
+    assert res["delta"]["afterVoxelCount"] == expected_voxels
+    assert res["delta"]["outOfRoiChangedVoxelCount"] == 0
+

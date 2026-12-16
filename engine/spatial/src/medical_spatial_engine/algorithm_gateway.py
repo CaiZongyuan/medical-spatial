@@ -25,6 +25,7 @@ import hashlib
 import json
 import mmap
 import pathlib
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -184,6 +185,29 @@ def _classify_overlap_relation(ov_count: int, cnt_a: int, cnt_b: int) -> str:
     return "partial_overlap"
 
 
+_SHEBANG_LINE_RE = re.compile(
+    r"^#![ \t]*(?:/[\x21-\x7e]+|[A-Za-z0-9._-]+(?:/[\x21-\x7e]+)*)(?:[ \t]+[\x20-\x7e]*)?$"
+)
+
+
+def _is_plausible_shebang_header(header: bytes) -> bool:
+    if len(header) < 3 or header[:2] != b"#!":
+        return False
+    line_end = len(header)
+    for i in range(2, len(header)):
+        b = header[i]
+        if b in (0x0A, 0x0D):
+            line_end = i
+            break
+        if b == 0x00 or (b < 0x20 and b != 0x09) or b > 0x7E:
+            return False
+    try:
+        first_line = header[:line_end].decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    return bool(_SHEBANG_LINE_RE.match(first_line))
+
+
 def _detect_executable_magic(header: bytes) -> str | None:
     if len(header) >= 4:
         if header[:4] == b"\x7fELF":
@@ -200,7 +224,7 @@ def _detect_executable_magic(header: bytes) -> str | None:
         ):
             return "MACHO_BINARY"
     if len(header) >= 2:
-        if header[:2] == b"#!":
+        if _is_plausible_shebang_header(header):
             return "SHEBANG_SCRIPT"
         if header[:2] == b"MZ":
             if (len(header) >= 4 and header[2:4] == b"\x90\x00") or (

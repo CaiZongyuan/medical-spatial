@@ -97,6 +97,27 @@ const FORBIDDEN_EXECUTABLE_MEDIA_TYPES = new Set([
   "application/x-plugin",
 ])
 
+function isPlausibleShebangHeader(header: Uint8Array): boolean {
+  if (header.byteLength < 3 || header[0] !== 0x23 || header[1] !== 0x21) {
+    return false
+  }
+  let lineEnd = header.byteLength
+  for (let i = 2; i < header.byteLength; i += 1) {
+    const b = header[i]
+    if (b === 0x0a || b === 0x0d) {
+      lineEnd = i
+      break
+    }
+    if (b === 0x00 || (b < 0x20 && b !== 0x09) || b > 0x7e) {
+      return false
+    }
+  }
+  const firstLine = Buffer.from(header.subarray(0, lineEnd)).toString("ascii")
+  return /^#![ \t]*(?:\/[\x21-\x7e]+|[A-Za-z0-9._-]+(?:\/[\x21-\x7e]+)*)(?:[ \t]+[\x20-\x7e]*)?$/.test(
+    firstLine,
+  )
+}
+
 function detectExecutableMagicBytes(header: Uint8Array): string | null {
   if (header.byteLength >= 4) {
     // ELF: 0x7F 'E' 'L' 'F'
@@ -132,8 +153,8 @@ function detectExecutableMagicBytes(header: Uint8Array): string | null {
     }
   }
   if (header.byteLength >= 2) {
-    // Shebang script: "#!"
-    if (header[0] === 0x23 && header[1] === 0x21) {
+    // Shebang script: "#!" followed by a plausible ASCII interpreter line (avoids false positives on packed-lsb binary masks)
+    if (isPlausibleShebangHeader(header)) {
       return "SHEBANG_SCRIPT"
     }
     // Windows PE / DLL / EXE: "MZ" followed by standard DOS stub (0x90 0x00) or "PE\0\0" signature
