@@ -98,6 +98,7 @@ import {
   registerBuiltinObservationOperations,
 } from "./obs-operations.js"
 import { stagingDirPath } from "./paths.js"
+import { registerBuiltinReviewOperations } from "./review-operations.js"
 import {
   type SegImportWorkerAdapter,
   type SegReadMaskWorkerAdapter,
@@ -2302,6 +2303,10 @@ export function registerDefaultCoreOperations(
   registerBuiltinHistoryOperations(registry, checkpointCoordinator, {
     historyWorkerAdapter,
     checkpointPolicy: options?.checkpointPolicy,
+    now: options?.now,
+  })
+  registerBuiltinReviewOperations(registry, {
+    historyWorkerAdapter,
     now: options?.now,
   })
   registerBuiltinSegmentOpsOperations(registry, {

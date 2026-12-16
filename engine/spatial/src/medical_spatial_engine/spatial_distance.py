@@ -1064,7 +1064,7 @@ def _compute_exact_continuous_surface_distance(
         lb_a = _aabb_array_to_single_aabb_dist_sq(
             tri_min_a, tri_max_a, global_min_b, global_max_b
         )
-        keep_a = np.nonzero(lb_a <= best_dist_sq + 1e-12)[0]
+        keep_a = np.nonzero(lb_a <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12)[0]
         if keep_a.size == 0:
             keep_a = np.array([best_triA], dtype=np.int64)
 
@@ -1073,7 +1073,7 @@ def _compute_exact_continuous_surface_distance(
         lb_b = _aabb_array_to_single_aabb_dist_sq(
             tri_min_b, tri_max_b, reduced_min_a, reduced_max_a
         )
-        keep_b = np.nonzero(lb_b <= best_dist_sq + 1e-12)[0]
+        keep_b = np.nonzero(lb_b <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12)[0]
         if keep_b.size == 0:
             keep_b = np.array([best_triB], dtype=np.int64)
     else:
@@ -1128,7 +1128,7 @@ def _compute_exact_continuous_surface_distance(
                 )
 
             lb_sq, _tie, idx_a, idx_b = heapq.heappop(heap)
-            if lb_sq > best_dist_sq + 1e-18:
+            if lb_sq > best_dist_sq + best_dist_sq * 1e-12 + 1e-12:
                 break
 
             node_a = bvh_a.nodes[idx_a]
@@ -1151,7 +1151,9 @@ def _compute_exact_continuous_surface_distance(
                 )
                 d_pair = np.maximum(d_lo, d_hi)
                 pair_lb = np.einsum("ijk,ijk->ij", d_pair, d_pair)
-                loc_a, loc_b = np.nonzero(pair_lb <= best_dist_sq + 1e-12)
+                loc_a, loc_b = np.nonzero(
+                    pair_lb <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12
+                )
                 if loc_a.size == 0:
                     continue
 
@@ -1199,7 +1201,7 @@ def _compute_exact_continuous_surface_distance(
                         c_lb = _aabb_to_aabb_dist_sq(
                             ca.bbox_min, ca.bbox_max, node_b.bbox_min, node_b.bbox_max
                         )
-                        if c_lb <= best_dist_sq + 1e-18:
+                        if c_lb <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12:
                             heapq.heappush(heap, (c_lb, tie_counter, child_a, idx_b))
                             tie_counter += 1
                 else:
@@ -1208,7 +1210,7 @@ def _compute_exact_continuous_surface_distance(
                         c_lb = _aabb_to_aabb_dist_sq(
                             node_a.bbox_min, node_a.bbox_max, cb.bbox_min, cb.bbox_max
                         )
-                        if c_lb <= best_dist_sq + 1e-18:
+                        if c_lb <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12:
                             heapq.heappush(heap, (c_lb, tie_counter, idx_a, child_b))
                             tie_counter += 1
 
@@ -1319,14 +1321,14 @@ def _compute_vertex_sampled_surface_distance(
         min_b = np.min(pts_b, axis=0)
         max_b = np.max(pts_b, axis=0)
         lb_a = _aabb_array_to_single_aabb_dist_sq(pts_a, pts_a, min_b, max_b)
-        ka = np.nonzero(lb_a <= best_dist_sq + 1e-12)[0]
+        ka = np.nonzero(lb_a <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12)[0]
         if ka.size == 0:
             ka = np.array([sa[bi_s]], dtype=np.int64)
 
         min_a = np.min(pts_a[ka], axis=0)
         max_a = np.max(pts_a[ka], axis=0)
         lb_b = _aabb_array_to_single_aabb_dist_sq(pts_b, pts_b, min_a, max_a)
-        kb = np.nonzero(lb_b <= best_dist_sq + 1e-12)[0]
+        kb = np.nonzero(lb_b <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12)[0]
         if kb.size == 0:
             kb = np.array([sb[bj_s]], dtype=np.int64)
 
@@ -1349,7 +1351,7 @@ def _compute_vertex_sampled_surface_distance(
                     retryable=False,
                 )
             lb_sq, _t, ia, ib = heapq.heappop(heap)
-            if lb_sq > best_dist_sq + 1e-18:
+            if lb_sq > best_dist_sq + best_dist_sq * 1e-12 + 1e-12:
                 break
             na = nodes_a[ia]
             nb = nodes_b[ib]
@@ -1382,7 +1384,7 @@ def _compute_vertex_sampled_surface_distance(
                             nb.bbox_min,
                             nb.bbox_max,
                         )
-                        if c_lb <= best_dist_sq + 1e-18:
+                        if c_lb <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12:
                             heapq.heappush(heap, (c_lb, tie, ca, ib))
                             tie += 1
                 else:
@@ -1393,7 +1395,7 @@ def _compute_vertex_sampled_surface_distance(
                             nodes_b[cb].bbox_min,
                             nodes_b[cb].bbox_max,
                         )
-                        if c_lb <= best_dist_sq + 1e-18:
+                        if c_lb <= best_dist_sq + best_dist_sq * 1e-12 + 1e-12:
                             heapq.heappush(heap, (c_lb, tie, ia, cb))
                             tie += 1
 
