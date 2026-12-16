@@ -31,6 +31,12 @@ export interface AssistantStatusBarProps {
   readonly onToggleCollapsed?: () => void
 }
 
+function normalizeNonNegativeInt(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0
+}
+
 /**
  * Shared Assistant Status Bar (`@medical-spatial/agent-sdk-ui`).
  * Works both in expanded sidebars and collapsed top/bottom strips, exposing:
@@ -67,7 +73,15 @@ export function AssistantStatusBar({
     onToggleReducedMotion ?? themeCtx.toggleReducedMotion
 
   const isDisconnected = connectionState !== "connected"
-  const totalPending = pendingToolApprovalCount + pendingDomainApprovalCount
+  const safePendingTool = normalizeNonNegativeInt(pendingToolApprovalCount)
+  const safePendingDomain = normalizeNonNegativeInt(pendingDomainApprovalCount)
+  const safeCompactionCount = normalizeNonNegativeInt(compactionCount)
+  const safeResyncCount = normalizeNonNegativeInt(resyncCount)
+  const safeElapsedMs =
+    typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs > 0
+      ? elapsedMs
+      : 0
+  const totalPending = safePendingTool + safePendingDomain
   const isHumanWait =
     phase === "awaiting_approval" || phase === "awaiting_rebind"
   const isActiveWork =
@@ -186,7 +200,7 @@ export function AssistantStatusBar({
           {destMeta.tierTag}
         </span>
 
-        {elapsedMs >= 3_000 && isActiveWork ? (
+        {safeElapsedMs >= 3_000 && isActiveWork ? (
           <span
             data-testid={`${testIdPrefix}-elapsed`}
             style={{
@@ -195,11 +209,11 @@ export function AssistantStatusBar({
               color: "var(--ms-asst-fg-muted, #64748b)",
             }}
           >
-            {formatElapsedCompact(elapsedMs)}
+            {formatElapsedCompact(safeElapsedMs)}
           </span>
         ) : null}
 
-        {compactionCount > 0 ? (
+        {safeCompactionCount > 0 ? (
           <span
             data-testid={`${testIdPrefix}-compaction-badge`}
             style={{
@@ -212,11 +226,11 @@ export function AssistantStatusBar({
               color: "var(--ms-asst-info, #1d4ed8)",
             }}
           >
-            已压缩 ×{compactionCount}
+            已压缩 ×{safeCompactionCount}
           </span>
         ) : null}
 
-        {resyncCount > 0 ? (
+        {safeResyncCount > 0 ? (
           <span
             data-testid={`${testIdPrefix}-resync-badge`}
             style={{
@@ -229,7 +243,7 @@ export function AssistantStatusBar({
               color: "var(--ms-asst-success, #15803d)",
             }}
           >
-            已恢复 ×{resyncCount}
+            已恢复 ×{safeResyncCount}
           </span>
         ) : null}
 
@@ -262,8 +276,8 @@ export function AssistantStatusBar({
       >
         <span
           data-testid={`${testIdPrefix}-pending-badge`}
-          data-tool-count={String(pendingToolApprovalCount)}
-          data-domain-count={String(pendingDomainApprovalCount)}
+          data-tool-count={String(safePendingTool)}
+          data-domain-count={String(safePendingDomain)}
           style={{
             padding: "2px 7px",
             borderRadius: "6px",
@@ -285,7 +299,7 @@ export function AssistantStatusBar({
         >
           待确认 {totalPending}
           {totalPending > 0
-            ? ` (工具${pendingToolApprovalCount}/领域${pendingDomainApprovalCount})`
+            ? ` (工具${safePendingTool}/领域${safePendingDomain})`
             : ""}
         </span>
 

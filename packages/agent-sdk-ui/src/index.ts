@@ -1,5 +1,6 @@
 export {
   AssistantApprovalCard,
+  type AssistantApprovalCallback,
   type AssistantApprovalCardProps,
 } from "./components/AssistantApprovalCard.js"
 

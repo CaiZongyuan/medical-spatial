@@ -1,20 +1,26 @@
+import * as React from "react"
 import { sanitizeDiagnosticText } from "../sanitize.js"
 import type {
   AssistantApprovalViewModel,
   AssistantConnectionState,
 } from "../view-model.js"
 
+export type AssistantApprovalCallback = (
+  approval: AssistantApprovalViewModel,
+) => void | Promise<void>
+
 export interface AssistantApprovalCardProps {
   readonly approval: AssistantApprovalViewModel
   readonly connectionState?: AssistantConnectionState
   readonly busy?: boolean
   readonly disabled?: boolean
+  readonly knownSecrets?: readonly string[]
   readonly testIdPrefix?: string
-  readonly onApprove?: (approval: AssistantApprovalViewModel) => void
-  readonly onDeny?: (approval: AssistantApprovalViewModel) => void
-  readonly onSecondaryAction?: (approval: AssistantApprovalViewModel) => void
-  readonly onInspect?: (approval: AssistantApprovalViewModel) => void
-  readonly onRefreshStale?: (approval: AssistantApprovalViewModel) => void
+  readonly onApprove?: AssistantApprovalCallback
+  readonly onDeny?: AssistantApprovalCallback
+  readonly onSecondaryAction?: AssistantApprovalCallback
+  readonly onInspect?: AssistantApprovalCallback
+  readonly onRefreshStale?: AssistantApprovalCallback
 }
 
 /**
@@ -22,7 +28,8 @@ export interface AssistantApprovalCardProps {
  * - Accepts ONLY host-permitted sanitized `AssistantApprovalViewModel` fields.
  * - Explicitly distinguishes single tool/compute permission (`tool_execution_approval`)
  *   from host-owned domain approval (`host_domain_approval`).
- * - Disables mutating controls while disconnected/reconnecting/resyncing.
+ * - Disables mutating controls while disconnected/resyncing or while an async decision is in flight.
+ * - Guards concurrent clicks via an in-flight ref + `try/finally` recovery on async rejection.
  * - Handles expired/stale approvals by replacing Approve/Deny with a safe refresh/recompare CTA.
  * - Keyboard operable with zero focus theft and polite `role="status"` announcements.
  */
@@ -31,6 +38,7 @@ export function AssistantApprovalCard({
   connectionState = "connected",
   busy = false,
   disabled = false,
+  knownSecrets = [],
   testIdPrefix = "assistant-approval-card",
   onApprove,
   onDeny,
@@ -38,32 +46,107 @@ export function AssistantApprovalCard({
   onInspect,
   onRefreshStale,
 }: AssistantApprovalCardProps) {
+  const [internalBusy, setInternalBusy] = React.useState(false)
+  const [actionError, setActionError] = React.useState<string | null>(null)
+  const inFlightRef = React.useRef(false)
+  const mountedRef = React.useRef(true)
+
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const isDisconnected = connectionState !== "connected"
   const isExpiredOrStale =
     approval.status === "expired" || approval.isStale === true
   const isResolved =
     approval.status === "allowed" || approval.status === "denied"
-  const mutatingDisabled = disabled || busy || isDisconnected || isResolved
+  const effectiveBusy = busy || internalBusy
+  const mutatingDisabled =
+    disabled || effectiveBusy || isDisconnected || isResolved
+
+  const runMutatingAction = React.useCallback(
+    async (handler: AssistantApprovalCallback | undefined) => {
+      if (!handler || inFlightRef.current || mutatingDisabled) return
+      inFlightRef.current = true
+      if (mountedRef.current) {
+        setInternalBusy(true)
+        setActionError(null)
+      }
+      try {
+        await handler(approval)
+      } catch (err) {
+        if (mountedRef.current) {
+          const msg = err instanceof Error ? err.message : String(err)
+          setActionError(
+            sanitizeDiagnosticText(
+              `操作未完成：${msg || "请检查连接状态后重试"}`,
+              knownSecrets,
+            ),
+          )
+        }
+      } finally {
+        inFlightRef.current = false
+        if (mountedRef.current) {
+          setInternalBusy(false)
+        }
+      }
+    },
+    [approval, knownSecrets, mutatingDisabled],
+  )
 
   const isToolApproval = approval.domainKind === "tool_execution_approval"
-  const safeTitle = sanitizeDiagnosticText(approval.title)
-  const safeSummary = sanitizeDiagnosticText(approval.summary)
-  const safeBoundary = sanitizeDiagnosticText(approval.boundaryNotice)
-  const safeRequestedBy = sanitizeDiagnosticText(approval.requestedBy)
+  const safeBadgeLabel = sanitizeDiagnosticText(
+    approval.badgeLabel,
+    knownSecrets,
+  )
+  const safeTitle = sanitizeDiagnosticText(approval.title, knownSecrets)
+  const safeSummary = sanitizeDiagnosticText(approval.summary, knownSecrets)
+  const safeBoundary = sanitizeDiagnosticText(
+    approval.boundaryNotice,
+    knownSecrets,
+  )
+  const safeRequestedBy = sanitizeDiagnosticText(
+    approval.requestedBy,
+    knownSecrets,
+  )
   const safeStaleReason = sanitizeDiagnosticText(
     approval.staleReason ??
       "该待确认项已过期或基线发生变化，请先重新比较或刷新授权后再裁决。",
+    knownSecrets,
   )
+  const safeStaleActionLabel = sanitizeDiagnosticText(
+    approval.staleActionLabel ?? "重新比较 / 刷新授权",
+    knownSecrets,
+  )
+  const safeInspectLabel = sanitizeDiagnosticText(
+    approval.inspectActionLabel ?? "查看详情",
+    knownSecrets,
+  )
+  const safeApproveLabel = sanitizeDiagnosticText(
+    approval.approveLabel ?? (isToolApproval ? "允许本次调用" : "批准"),
+    knownSecrets,
+  )
+  const safeDenyLabel = sanitizeDiagnosticText(
+    approval.denyLabel ?? (isToolApproval ? "拒绝调用" : "拒绝"),
+    knownSecrets,
+  )
+  const safeSecondaryLabel = approval.secondaryActionLabel
+    ? sanitizeDiagnosticText(approval.secondaryActionLabel, knownSecrets)
+    : ""
 
   return (
     <article
       role="region"
-      aria-label={`${approval.badgeLabel}：${safeTitle}`}
+      aria-label={`${safeBadgeLabel}：${safeTitle}`}
       data-testid={`${testIdPrefix}-${approval.id}`}
       data-approval-id={approval.id}
       data-approval-domain-kind={approval.domainKind}
       data-approval-status={approval.status}
       data-stale={isExpiredOrStale ? "true" : "false"}
+      data-busy={effectiveBusy ? "true" : "false"}
       data-connection-state={connectionState}
       data-mutating-disabled={mutatingDisabled ? "true" : "false"}
       style={{
@@ -120,7 +203,7 @@ export function AssistantApprovalCard({
               : "var(--ms-asst-accent, #ae5132)",
           }}
         >
-          {sanitizeDiagnosticText(approval.badgeLabel)}
+          {safeBadgeLabel}
         </span>
       </div>
 
@@ -188,10 +271,10 @@ export function AssistantApprovalCard({
                 color: "var(--ms-asst-fg-muted, #64748b)",
               }}
             >
-              {sanitizeDiagnosticText(row.label)}：
+              {sanitizeDiagnosticText(row.label, knownSecrets)}：
             </dt>
             <dd style={{ display: "inline", margin: 0 }}>
-              {sanitizeDiagnosticText(row.value)}
+              {sanitizeDiagnosticText(row.value, knownSecrets)}
             </dd>
           </div>
         ))}
@@ -214,6 +297,25 @@ export function AssistantApprovalCard({
         >
           连接尚未恢复（{connectionState === "resyncing" ? "正在校正快照" : "正在重连"}
           ），已锁定审批操作按钮。
+        </div>
+      ) : null}
+
+      {/* Sanitized rejection feedback (recovers cleanly without wedging card) */}
+      {actionError ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid={`${testIdPrefix}-error-${approval.id}`}
+          style={{
+            padding: "5px 8px",
+            borderRadius: "6px",
+            fontSize: "11px",
+            border: "1px solid var(--ms-asst-danger-border, #fca5a5)",
+            background: "var(--ms-asst-danger-soft, #fef2f2)",
+            color: "var(--ms-asst-danger, #b91c1c)",
+          }}
+        >
+          {actionError}
         </div>
       ) : null}
 
@@ -268,7 +370,7 @@ export function AssistantApprovalCard({
                 type="button"
                 className="ms-asst-focusable"
                 disabled={mutatingDisabled}
-                onClick={() => onRefreshStale(approval)}
+                onClick={() => void runMutatingAction(onRefreshStale)}
                 data-testid={`${testIdPrefix}-refresh-${approval.id}`}
                 style={{
                   padding: "4px 10px",
@@ -282,7 +384,7 @@ export function AssistantApprovalCard({
                   cursor: mutatingDisabled ? "not-allowed" : "pointer",
                 }}
               >
-                {approval.staleActionLabel ?? "重新比较 / 刷新授权"}
+                {safeStaleActionLabel}
               </button>
             </div>
           ) : null}
@@ -301,7 +403,9 @@ export function AssistantApprovalCard({
             <button
               type="button"
               className="ms-asst-focusable"
-              onClick={() => onInspect(approval)}
+              onClick={() => {
+                void onInspect(approval)
+              }}
               data-testid={`${testIdPrefix}-inspect-${approval.id}`}
               style={{
                 padding: "4px 10px",
@@ -314,7 +418,7 @@ export function AssistantApprovalCard({
                 cursor: "pointer",
               }}
             >
-              {approval.inspectActionLabel ?? "查看详情"}
+              {safeInspectLabel}
             </button>
           ) : null}
 
@@ -323,7 +427,7 @@ export function AssistantApprovalCard({
               type="button"
               className="ms-asst-focusable"
               disabled={mutatingDisabled}
-              onClick={() => onApprove(approval)}
+              onClick={() => void runMutatingAction(onApprove)}
               data-testid={`${testIdPrefix}-approve-${approval.id}`}
               style={{
                 padding: "4px 10px",
@@ -337,8 +441,7 @@ export function AssistantApprovalCard({
                 cursor: mutatingDisabled ? "not-allowed" : "pointer",
               }}
             >
-              {approval.approveLabel ??
-                (isToolApproval ? "允许本次调用" : "批准")}
+              {safeApproveLabel}
             </button>
           ) : null}
 
@@ -347,7 +450,7 @@ export function AssistantApprovalCard({
               type="button"
               className="ms-asst-focusable"
               disabled={mutatingDisabled}
-              onClick={() => onDeny(approval)}
+              onClick={() => void runMutatingAction(onDeny)}
               data-testid={`${testIdPrefix}-deny-${approval.id}`}
               style={{
                 padding: "4px 10px",
@@ -361,16 +464,16 @@ export function AssistantApprovalCard({
                 cursor: mutatingDisabled ? "not-allowed" : "pointer",
               }}
             >
-              {approval.denyLabel ?? (isToolApproval ? "拒绝调用" : "拒绝")}
+              {safeDenyLabel}
             </button>
           ) : null}
 
-          {onSecondaryAction && approval.secondaryActionLabel ? (
+          {onSecondaryAction && safeSecondaryLabel ? (
             <button
               type="button"
               className="ms-asst-focusable"
               disabled={mutatingDisabled}
-              onClick={() => onSecondaryAction(approval)}
+              onClick={() => void runMutatingAction(onSecondaryAction)}
               data-testid={`${testIdPrefix}-secondary-${approval.id}`}
               style={{
                 padding: "4px 10px",
@@ -384,7 +487,7 @@ export function AssistantApprovalCard({
                 cursor: mutatingDisabled ? "not-allowed" : "pointer",
               }}
             >
-              {approval.secondaryActionLabel}
+              {safeSecondaryLabel}
             </button>
           ) : null}
         </div>

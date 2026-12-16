@@ -84,13 +84,23 @@ export function AssistantModelPicker({
     [models, selection.providerId, selection.modelId],
   )
 
-  const egressCheck = React.useMemo(
-    () =>
-      activeEntry
-        ? checkModelEgressStatus(activeEntry, egressPolicy, explicitMockEnabled)
-        : { allowed: true, reason: null },
-    [activeEntry, egressPolicy, explicitMockEnabled],
-  )
+  const egressCheck = React.useMemo(() => {
+    if (!activeEntry) {
+      return {
+        allowed: false,
+        reason: sanitizeDiagnosticText(
+          `所选模型 ${selection.providerId}/${selection.modelId} 不在当前可用目录中（已失效或已移除），请重新选择目录中的模型。`,
+        ),
+      }
+    }
+    return checkModelEgressStatus(activeEntry, egressPolicy, explicitMockEnabled)
+  }, [
+    activeEntry,
+    egressPolicy,
+    explicitMockEnabled,
+    selection.providerId,
+    selection.modelId,
+  ])
 
   const destMeta = DESTINATION_CLASS_LABELS[selection.destinationClass]
   const thinkingSummary = activeEntry
@@ -118,6 +128,7 @@ export function AssistantModelPicker({
       data-destination-tier={destMeta.tierTag}
       data-supports-images={selection.supportsImages ? "true" : "false"}
       data-supports-tools={selection.supportsTools ? "true" : "false"}
+      data-stale-selection={activeEntry === null ? "true" : "false"}
       data-egress-allowed={egressCheck.allowed ? "true" : "false"}
       style={{
         display: "flex",
@@ -206,6 +217,16 @@ export function AssistantModelPicker({
           cursor: disabled ? "not-allowed" : "pointer",
         }}
       >
+        {activeEntry === null ? (
+          <option
+            key={selectedKey}
+            value={selectedKey}
+            disabled
+            data-testid={`${testIdPrefix}-stale-option`}
+          >
+            {`模型不可用（不在目录）：${sanitizeDiagnosticText(selection.providerId)}/${sanitizeDiagnosticText(selection.modelId)}`}
+          </option>
+        ) : null}
         {models.map((entry) => {
           const entryKey = modelKey(entry.providerId, entry.modelId)
           const entryDest = DESTINATION_CLASS_LABELS[entry.destinationClass]
@@ -224,7 +245,7 @@ export function AssistantModelPicker({
             .join(" · ")
           return (
             <option key={entryKey} value={entryKey}>
-              {entry.displayName} [{caps}]
+              {sanitizeDiagnosticText(entry.displayName)} [{caps}]
             </option>
           )
         })}
@@ -318,7 +339,9 @@ export function AssistantModelPicker({
             color: "var(--ms-asst-danger, #b91c1c)",
           }}
         >
-          外发策略拦截：当前宿主策略禁止向外部云端发送会话或影像数据。请切换至本地回环或私有内网模型。
+          {activeEntry === null
+            ? `模型不可用：${egressCheck.reason}`
+            : `外发策略拦截（${destMeta.shortLabel} / ${destMeta.tierTag}）：${egressCheck.reason ?? "当前宿主策略不允许使用该推理目的地，请切换至获准模型。"}`}
         </div>
       ) : null}
     </div>

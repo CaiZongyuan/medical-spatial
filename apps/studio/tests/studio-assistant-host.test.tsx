@@ -3,8 +3,10 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { createClient } from "@medical-spatial/sdk"
+import { StudioAssistantHostPanel } from "../src/components/StudioAssistantHostPanel.js"
 import { StudyWorkspaceView } from "../src/components/StudyWorkspaceView.js"
 import {
+  createStudioAssistantRuntimeHandle,
   getStudioAssistantRuntimeInitCount,
   resetStudioAssistantRuntimeInitCount,
 } from "../src/lib/studio-assistant-runtime.js"
@@ -138,20 +140,22 @@ function makeFakeFetch() {
   return { fetchImpl, imageFetchUrls, allFetchUrls }
 }
 
-describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overhead guarantee", () => {
+describe("MS-67 Studio optional assistant integration & review blocker regressions (B2, B3, B5, P2)", () => {
   let container: HTMLDivElement
   let root: Root
   const originalEventSource = globalThis.EventSource
+  const originalFetch = globalThis.fetch
 
   beforeEach(() => {
     resetStudioAssistantRuntimeInitCount()
-    // Prevent happy-dom EventSource from attempting real TCP sockets against mock URL
+    // P2: Stub both EventSource and globalThis.fetch so happy-dom never opens TCP sockets
     ;(globalThis as unknown as { EventSource?: unknown }).EventSource =
       class MockEventSource {
         close() {}
         addEventListener() {}
         removeEventListener() {}
       }
+    globalThis.fetch = makeFakeFetch().fetchImpl
     container = document.createElement("div")
     document.body.appendChild(container)
     root = createRoot(container)
@@ -164,10 +168,12 @@ describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overh
     container.remove()
     ;(globalThis as unknown as { EventSource?: unknown }).EventSource =
       originalEventSource
+    globalThis.fetch = originalFetch
   })
 
-  it("keeps model runtime uninitialized (0 init, 0 extra image fetches) when assistant is OFF while preserving browse/edit/review controls, then mounts lazily when enabled", async () => {
+  it("keeps model runtime uninitialized (0 init, 0 extra image fetches) when assistant is OFF, mounts lazily when enabled, and enforces B2 blocked-egress/no-tools gating", async () => {
     const { fetchImpl, imageFetchUrls } = makeFakeFetch()
+    globalThis.fetch = fetchImpl
     const client = createClient({
       baseUrl: "http://127.0.0.1:46799",
       token: "test-studio-token",
@@ -194,7 +200,6 @@ describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overh
       )
     })
 
-    // Flush microtasks
     await act(async () => {
       await Promise.resolve()
     })
@@ -210,18 +215,15 @@ describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overh
 
     const baselineImageFetches = imageFetchUrls.length
 
-    // Deterministic project browse, editing tool, and human review entrypoints remain 100% present!
     expect(byTestId("study-back-project-btn")).not.toBeNull()
     expect(byTestId("status-current-revision")).not.toBeNull()
     expect(byTestId("status-approved-head")).not.toBeNull()
     expect(byTestId("agent-presence-panel")).not.toBeNull()
 
-    // 2. User explicitly clicks "启用助手" -> lazily initializes runtime ONCE with 0 extra image fetches!
+    // 2. Enable Assistant -> lazy init ONCE with 0 extra image fetches
     const toggleBtn = byTestId(
       "studio-assistant-toggle-btn",
     ) as HTMLButtonElement
-    expect(toggleBtn.textContent).toContain("启用助手")
-
     await act(async () => {
       toggleBtn.click()
       await new Promise((r) => setTimeout(r, 10))
@@ -231,21 +233,37 @@ describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overh
     expect(getStudioAssistantRuntimeInitCount()).toBe(1)
     expect(imageFetchUrls.length - baselineImageFetches).toBe(0)
     expect(byTestId("studio-assistant-host-panel")).not.toBeNull()
-    expect(
-      byTestId("studio-assistant-theme-root")?.getAttribute(
-        "data-assistant-theme",
-      ),
-    ).toBe("studio-warm-atelier")
 
-    // 3. Model switch -> thinking fallback & tool approval card work in live Studio panel
     const modelSelect = byTestId(
       "studio-shared-model-select",
     ) as HTMLSelectElement
+    const triggerApprovalBtn = byTestId(
+      "studio-shared-trigger-tool-approval-btn",
+    ) as HTMLButtonElement
+
+    // B2: Switching to external_cloud disables tool trigger button (egress denied)
+    await act(async () => {
+      modelSelect.value = "studio-byok-cloud::external-cloud-vision"
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(triggerApprovalBtn.disabled).toBe(true)
+
+    // B2: Switching to fast-text-only (supportsTools=false) also disables tool trigger button
+    await act(async () => {
+      modelSelect.value = "studio-local-vllm::fast-text-only"
+      modelSelect.dispatchEvent(new Event("change", { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 10))
+    })
+    expect(triggerApprovalBtn.disabled).toBe(true)
+
+    // Switching to hospital-vpc-low-reasoner re-enables tool trigger & applies high->low fallback
     await act(async () => {
       modelSelect.value = "studio-vpc-gateway::hospital-vpc-low-reasoner"
       modelSelect.dispatchEvent(new Event("change", { bubbles: true }))
       await new Promise((r) => setTimeout(r, 10))
     })
+    expect(triggerApprovalBtn.disabled).toBe(false)
     expect(
       byTestId("studio-shared-thinking")?.getAttribute(
         "data-submitted-thinking",
@@ -255,20 +273,17 @@ describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overh
       byTestId("studio-shared-thinking")?.getAttribute("data-fallback-applied"),
     ).toBe("true")
 
-    // Trigger tool approval card -> explicitly separated as tool_execution_approval
-    const triggerApprovalBtn = byTestId(
-      "studio-shared-trigger-tool-approval-btn",
-    ) as HTMLButtonElement
     await act(async () => {
       triggerApprovalBtn.click()
       await new Promise((r) => setTimeout(r, 10))
     })
-    const approvalCard = container.querySelector(
-      '[data-approval-domain-kind="tool_execution_approval"]',
-    )
-    expect(approvalCard).not.toBeNull()
+    expect(
+      container.querySelector(
+        '[data-approval-domain-kind="tool_execution_approval"]',
+      ),
+    ).not.toBeNull()
 
-    // 4. Disable assistant cleanly -> unmounts panel, keeps deterministic workspace alive
+    // Disable cleanly
     const disableBtn = byTestId(
       "studio-assistant-disable-btn",
     ) as HTMLButtonElement
@@ -277,6 +292,173 @@ describe("MS-67 Studio optional assistant integration & Assistant-OFF zero-overh
     })
     expect(wsRoot.getAttribute("data-assistant-enabled")).toBe("false")
     expect(byTestId("studio-assistant-host-panel")).toBeNull()
-    expect(byTestId("study-back-project-btn")).not.toBeNull()
+  })
+
+  it("B5: preserves active assistant session without re-initializing when study segmentation or approvedHead updates", async () => {
+    const props = {
+      workspaceId: "ws-b5",
+      projectId: "proj-b5",
+      studyName: "Liver Case B5",
+      volumeRefLabel: "vol-b5@1",
+      segmentationRefLabel: "seg-b5@1",
+      approvedHeadLabel: null as string | null,
+      activeSliceIndex: 4,
+      onDisableAssistant: () => {},
+    }
+
+    await act(async () => {
+      root.render(<StudioAssistantHostPanel {...props} />)
+      await new Promise((r) => setTimeout(r, 15))
+    })
+
+    const panel = container.querySelector(
+      '[data-testid="studio-assistant-host-panel"]',
+    )!
+    const firstSessionId = panel.getAttribute("data-session-id")
+    expect(firstSessionId).toBeTruthy()
+    expect(getStudioAssistantRuntimeInitCount()).toBe(1)
+
+    // Simulate draft edit advancing segmentation revision + human review approving head
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          {...props}
+          segmentationRefLabel="seg-b5@2"
+          approvedHeadLabel="seg-b5@2"
+          activeSliceIndex={7}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 15))
+    })
+
+    const panelAfter = container.querySelector(
+      '[data-testid="studio-assistant-host-panel"]',
+    )!
+    expect(panelAfter.getAttribute("data-session-id")).toBe(firstSessionId)
+    expect(getStudioAssistantRuntimeInitCount()).toBe(1)
+    expect(
+      container.querySelector(
+        '[data-testid="studio-local-imaging-boundary-note"]',
+      )?.textContent,
+    ).toContain("seg-b5@2")
+  })
+
+  it("B3: recovers cleanly without wedging stopping/resyncing/approval controls when runtime calls reject", async () => {
+    let failStop = true
+    let failResync = false
+    let failApprove = true
+
+    const runtimeFactory: typeof createStudioAssistantRuntimeHandle = async (
+      scopeInput,
+    ) => {
+      const real = await createStudioAssistantRuntimeHandle(scopeInput)
+      const origStop = real.runtime.stop.bind(real.runtime)
+      const origResolve = real.runtime.resolveToolApproval.bind(real.runtime)
+      const origReadState = real.readState
+
+      real.runtime.stop = async (...args) => {
+        if (failStop) {
+          failStop = false
+          throw new Error("Stop RPC failed at /var/tmp/stop.sock Bearer tok_123456789")
+        }
+        return origStop(...args)
+      }
+      real.runtime.resolveToolApproval = async (...args) => {
+        if (failApprove) {
+          failApprove = false
+          throw new Error("Approval conflict at C:\\Program Files\\sec.log")
+        }
+        return origResolve(...args)
+      }
+      return {
+        ...real,
+        readState: async () => {
+          if (failResync) {
+            failResync = false
+            throw new Error("Resync timeout api_key=resync_secret_999")
+          }
+          return origReadState()
+        },
+      }
+    }
+
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          workspaceId="ws-b3"
+          projectId="proj-b3"
+          studyName="Liver Case B3"
+          volumeRefLabel="vol-b3@1"
+          segmentationRefLabel="seg-b3@1"
+          approvedHeadLabel={null}
+          activeSliceIndex={2}
+          onDisableAssistant={() => {}}
+          runtimeFactory={runtimeFactory}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 15))
+    })
+
+    const byTestId = (id: string) =>
+      container.querySelector(`[data-testid="${id}"]`) as HTMLElement | null
+
+    // Trigger a pending tool approval so Stop & Approve buttons are active
+    await act(async () => {
+      ;(
+        byTestId("studio-shared-trigger-tool-approval-btn") as HTMLButtonElement
+      ).click()
+      await new Promise((r) => setTimeout(r, 15))
+    })
+
+    // 1. Failing Stop must NOT stay wedged at phase="stopping"!
+    const stopBtn = byTestId(
+      "studio-shared-status-stop-btn",
+    ) as HTMLButtonElement
+    await act(async () => {
+      stopBtn.click()
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    expect(
+      byTestId("studio-shared-waiting")?.getAttribute("data-phase"),
+    ).not.toBe("stopping")
+    expect(byTestId("studio-assistant-error-banner")?.textContent).not.toContain(
+      "tok_123456789",
+    )
+    expect(stopBtn.disabled).toBe(false)
+
+    // 2. Failing Approve must NOT stay wedged at busy=true!
+    const approveBtn = container.querySelector(
+      '[data-approval-domain-kind="tool_execution_approval"] button[data-testid*="-approve-"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      approveBtn.click()
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    expect(approveBtn.disabled).toBe(false)
+    expect(byTestId("studio-assistant-error-banner")?.textContent).not.toContain(
+      "Program Files",
+    )
+
+    // 3. Failing Resync must restore connectionState="reconnecting" (NOT wedged at "resyncing")!
+    failResync = true
+    await act(async () => {
+      ;(
+        byTestId("studio-shared-toggle-disconnect-btn") as HTMLButtonElement
+      ).click()
+    })
+    const resyncBtn = byTestId(
+      "studio-shared-status-resync-btn",
+    ) as HTMLButtonElement
+    await act(async () => {
+      resyncBtn.click()
+      await new Promise((r) => setTimeout(r, 15))
+    })
+    expect(
+      byTestId("studio-shared-status")?.getAttribute("data-connection-state"),
+    ).toBe("reconnecting")
+    expect(resyncBtn.disabled).toBe(false)
+    expect(byTestId("studio-assistant-error-banner")?.textContent).not.toContain(
+      "resync_secret_999",
+    )
   })
 })

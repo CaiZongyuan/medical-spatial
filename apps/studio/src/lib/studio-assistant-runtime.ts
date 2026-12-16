@@ -54,6 +54,15 @@ export interface StudioAssistantScopeInput {
   readonly volumeRefLabel: string
   readonly segmentationRefLabel: string | null
   readonly approvedHeadLabel: string | null
+  /**
+   * Optional live scope reader so study revision/approval updates refresh scope
+   * metadata in place without tearing down the active assistant session.
+   */
+  readonly getLiveScope?: () => {
+    readonly studyName: string
+    readonly segmentationRefLabel: string | null
+    readonly approvedHeadLabel: string | null
+  }
 }
 
 export interface StudioAssistantRuntimeHandle {
@@ -90,35 +99,52 @@ export async function createStudioAssistantRuntimeHandle(
   const operatorId = "clinician-reviewer-01"
   const principalId = "researcher-studio-01"
   let currentEpoch = "studio-grant-epoch-1"
-  const pinnedRevisions: Record<string, string> = {
-    volume: scopeInput.volumeRefLabel,
-    ...(scopeInput.segmentationRefLabel
-      ? { segmentation: scopeInput.segmentationRefLabel }
-      : {}),
+  const readLiveScope = () =>
+    scopeInput.getLiveScope?.() ?? {
+      studyName: scopeInput.studyName,
+      segmentationRefLabel: scopeInput.segmentationRefLabel,
+      approvedHeadLabel: scopeInput.approvedHeadLabel,
+    }
+
+  const buildPinnedRevisions = (): Record<string, string> => {
+    const live = readLiveScope()
+    return {
+      volume: scopeInput.volumeRefLabel,
+      ...(live.segmentationRefLabel
+        ? { segmentation: live.segmentationRefLabel }
+        : {}),
+    }
   }
 
   const identity: HostIdentityPort = {
     async resolveInitialScope(request) {
+      const live = readLiveScope()
       return {
         workspaceId: request.workspaceId,
         principalId: request.principalId ?? principalId,
         actorRole: "imaging-researcher",
         authorizationEpoch: currentEpoch,
-        pinnedRevisions: { ...pinnedRevisions },
+        pinnedRevisions: buildPinnedRevisions(),
         domainAttributes: {
           projectId: scopeInput.projectId,
-          studyName: scopeInput.studyName,
-          approvedHead: scopeInput.approvedHeadLabel ?? "none",
+          studyName: live.studyName,
+          approvedHead: live.approvedHeadLabel ?? "none",
         },
       }
     },
     async refreshScope(session) {
+      const live = readLiveScope()
       return {
         status: "active",
         scope: {
           ...session.scope,
           authorizationEpoch: currentEpoch,
-          pinnedRevisions: { ...pinnedRevisions },
+          pinnedRevisions: buildPinnedRevisions(),
+          domainAttributes: {
+            ...session.scope.domainAttributes,
+            studyName: live.studyName,
+            approvedHead: live.approvedHeadLabel ?? "none",
+          },
         },
       }
     },
@@ -130,7 +156,7 @@ export async function createStudioAssistantRuntimeHandle(
           ...session.scope,
           authorizationEpoch: currentEpoch,
           pinnedRevisions: {
-            ...pinnedRevisions,
+            ...buildPinnedRevisions(),
             ...(grant.pinnedRevisions ?? {}),
           },
         },

@@ -154,7 +154,7 @@ export function AssistantEventTimeline({
         >
           {latestCompaction ? (
             <span data-testid={`${testIdPrefix}-compaction-pill`}>
-              上下文压缩 {sanitizeDiagnosticText(latestCompaction.snapshotId)}：
+              上下文压缩 {sanitizeDiagnosticText(latestCompaction.snapshotId, knownSecrets)}：
               回收 {latestCompaction.reclaimedTokens} tokens · 保留{" "}
               {Object.keys(latestCompaction.pinnedRevisions).length} 项固定修订 ·{" "}
               {latestCompaction.preservedToolReceiptIds.length} 项回执
@@ -177,7 +177,7 @@ export function AssistantEventTimeline({
               }}
             >
               作用域状态：{recoveryState.scopeStatus}（纪元{" "}
-              {sanitizeDiagnosticText(recoveryState.authorizationEpoch)}）
+              {sanitizeDiagnosticText(recoveryState.authorizationEpoch, knownSecrets)}）
             </span>
           ) : null}
         </div>

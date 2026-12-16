@@ -5,6 +5,7 @@ import {
   type ThinkingFallbackResolution,
   type ThinkingLevel,
 } from "@medical-spatial/agent-sdk"
+import { sanitizeDiagnosticText } from "../sanitize.js"
 import { THINKING_LEVEL_LABELS } from "../view-model.js"
 
 const CORE_THINKING_OPTIONS: readonly ThinkingLevel[] = [
@@ -79,6 +80,8 @@ export function AssistantThinkingPicker({
 
   const visibleLevels = React.useMemo(() => {
     const merged = new Set<ThinkingLevel>(CORE_THINKING_OPTIONS)
+    merged.add(requestedLevel)
+    merged.add(effectiveSubmitted)
     for (const lvl of model.supportedThinkingLevels) {
       merged.add(lvl)
     }
@@ -92,7 +95,7 @@ export function AssistantThinkingPicker({
       "max",
     ]
     return order.filter((lvl) => merged.has(lvl))
-  }, [model.supportedThinkingLevels])
+  }, [model.supportedThinkingLevels, requestedLevel, effectiveSubmitted])
 
   return (
     <div
@@ -156,10 +159,9 @@ export function AssistantThinkingPicker({
         }}
       >
         {visibleLevels.map((level) => {
-          const isSupported =
-            model.reasoning && model.supportedThinkingLevels.includes(level)
-          const isOffAllowed = level === "off"
-          const isSelectable = isSupported || isOffAllowed
+          const isSelectable = model.reasoning
+            ? model.supportedThinkingLevels.includes(level)
+            : level === "off"
           const isSubmittedActive = effectiveSubmitted === level
           const isRequestedOnly =
             requestedLevel === level && effectiveSubmitted !== level
@@ -175,6 +177,7 @@ export function AssistantThinkingPicker({
               data-thinking-level={level}
               data-supported={isSelectable ? "true" : "false"}
               data-active-submitted={isSubmittedActive ? "true" : "false"}
+              data-requested-fallback={isRequestedOnly ? "true" : "false"}
               onClick={() => {
                 const nextRes = resolveThinkingLevelFallback(level, model)
                 onSelectLevel(level, nextRes)
@@ -182,7 +185,7 @@ export function AssistantThinkingPicker({
               title={
                 isSelectable
                   ? `切换思考档位为 ${THINKING_LEVEL_LABELS[level]}`
-                  : `当前模型 ${model.displayName} 不支持 ${level}`
+                  : `当前模型 ${sanitizeDiagnosticText(model.displayName)} 不支持 ${level}`
               }
               style={{
                 padding: "4px 9px",

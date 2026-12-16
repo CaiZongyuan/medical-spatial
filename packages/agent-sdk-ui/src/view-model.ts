@@ -290,7 +290,27 @@ export function projectSessionEventsToActivityItems(
     const id = `${ev.sessionId}:${ev.sequence}:${ev.type}`
 
     switch (ev.type) {
-      case "session.created":
+      case "session.created": {
+        const ms =
+          payload.modelSelection &&
+          typeof payload.modelSelection === "object"
+            ? (payload.modelSelection as Record<string, unknown>)
+            : null
+        const providerId = String(
+          ms?.providerId ?? payload.providerId ?? "",
+        ).trim()
+        const modelId = String(ms?.modelId ?? payload.modelId ?? "").trim()
+        const modelLabel =
+          providerId && modelId
+            ? `${providerId}/${modelId}`
+            : modelId || providerId || "未指定"
+        const scopeObj =
+          payload.scope && typeof payload.scope === "object"
+            ? (payload.scope as Record<string, unknown>)
+            : null
+        const wsId = String(
+          payload.workspaceId ?? scopeObj?.workspaceId ?? "-",
+        )
         return {
           id,
           sequence: ev.sequence,
@@ -299,13 +319,14 @@ export function projectSessionEventsToActivityItems(
           eventType: ev.type,
           title: "建立助手持久会话",
           detail: sanitizeDiagnosticText(
-            `工作空间 ${String(payload.workspaceId ?? "-")} · 模型 ${String(payload.providerId ?? "")}/${String(payload.modelId ?? "")}`,
+            `工作空间 ${wsId} · 模型 ${modelLabel}`,
             knownSecrets,
           ),
           status: "succeeded",
           badges: ["持久会话"],
           diagnosticDetails: sanitizedDetails,
         }
+      }
       case "model.selected": {
         const requested = String(payload.requestedThinkingLevel ?? "off")
         const submitted = String(payload.submittedThinkingLevel ?? "off")

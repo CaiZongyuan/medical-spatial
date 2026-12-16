@@ -66,10 +66,17 @@ export function AssistantWaitingLine({
     !isDisconnected &&
     isActiveWork
 
+  const safeElapsedMs =
+    typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs > 0
+      ? elapsedMs
+      : 0
+
   const hasReliableProgress =
     typeof progressTotal === "number" &&
+    Number.isFinite(progressTotal) &&
     progressTotal > 0 &&
     typeof progressCompleted === "number" &&
+    Number.isFinite(progressCompleted) &&
     progressCompleted >= 0 &&
     progressCompleted <= progressTotal
 
@@ -77,12 +84,13 @@ export function AssistantWaitingLine({
     ? Math.round((progressCompleted / progressTotal) * 100)
     : null
 
-  const showElapsed = isActiveWork && elapsedMs >= WAITING_ELAPSED_THRESHOLD_MS
+  const showElapsed =
+    isActiveWork && safeElapsedMs >= WAITING_ELAPSED_THRESHOLD_MS
   const showSlowPrompt =
     isActiveWork &&
     !isHumanWait &&
     !isStopping &&
-    elapsedMs >= WAITING_SLOW_STEP_THRESHOLD_MS
+    safeElapsedMs >= WAITING_SLOW_STEP_THRESHOLD_MS
 
   const phaseText = isDisconnected
     ? connectionState === "resyncing"
@@ -206,7 +214,7 @@ export function AssistantWaitingLine({
                 fontSize: "11px",
               }}
             >
-              已耗时 {formatElapsedCompact(elapsedMs)}
+              已耗时 {formatElapsedCompact(safeElapsedMs)}
             </span>
           ) : null}
 

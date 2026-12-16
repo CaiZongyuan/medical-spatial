@@ -1,10 +1,11 @@
 import * as React from "react"
-import type {
-  AgentSessionEvent,
-  ContextCompactionSnapshot,
-  DurableSessionRecord,
-  ModelCatalogEntry,
-  ThinkingLevel,
+import {
+  evaluateEgressPolicy,
+  type AgentSessionEvent,
+  type ContextCompactionSnapshot,
+  type DurableSessionRecord,
+  type ModelCatalogEntry,
+  type ThinkingLevel,
 } from "@medical-spatial/agent-sdk"
 import {
   AssistantApprovalCard,
@@ -21,6 +22,7 @@ import {
   extractRecoveryStateFromSession,
   findSelectedCatalogModel,
   projectSessionEventsToActivityItems,
+  sanitizeDiagnosticText,
   type AssistantConnectionState,
 } from "@medical-spatial/agent-sdk-ui"
 import { useOptionalTheme } from "@/components/theme-provider"
@@ -28,6 +30,7 @@ import { Button } from "@/components/ui/button"
 import {
   createStudioAssistantRuntimeHandle,
   type StudioAssistantRuntimeHandle,
+  type StudioAssistantScopeInput,
 } from "@/lib/studio-assistant-runtime"
 
 export interface StudioAssistantHostPanelProps {
@@ -41,12 +44,21 @@ export interface StudioAssistantHostPanelProps {
   readonly reducedMotion?: boolean
   readonly onDisableAssistant: () => void
   readonly onToggleReducedMotion?: () => void
+  /**
+   * Optional runtime factory override for deterministic error/recovery testing.
+   */
+  readonly runtimeFactory?: (
+    scopeInput: StudioAssistantScopeInput,
+  ) => Promise<StudioAssistantRuntimeHandle>
 }
 
 /**
  * Optional Medical Spatial Studio Assistant Host Panel (MS-67 / SDK-01.b).
  *
  * - Mounted ONLY when the user explicitly clicks "启用助手".
+ * - Keyed strictly on study identity (`[workspaceId, projectId, volumeRefLabel]`) so
+ *   study draft edits or review approvals refresh scope metadata in place without
+ *   wiping the active assistant session.
  * - Consumes shared UI primitives from `@medical-spatial/agent-sdk-ui` styled with
  *   Studio's `warm-atelier` / `clay` theme tokens.
  * - Keeps ALL medical spatial projections, slice thumbnails, and candidate diff
@@ -63,6 +75,7 @@ export function StudioAssistantHostPanel({
   reducedMotion,
   onDisableAssistant,
   onToggleReducedMotion,
+  runtimeFactory = createStudioAssistantRuntimeHandle,
 }: StudioAssistantHostPanelProps) {
   const studioTheme = useOptionalTheme()
   const isDark =
@@ -91,40 +104,88 @@ export function StudioAssistantHostPanel({
   const [lastSubmittedInfo, setLastSubmittedInfo] = React.useState<string | null>(
     null,
   )
+  const [actionError, setActionError] = React.useState<string | null>(null)
+  const [busyApprovalIds, setBusyApprovalIds] = React.useState<
+    readonly string[]
+  >([])
+  const [isMutating, setIsMutating] = React.useState(false)
+
+  // Live study revision ref — prevents session teardown on draft edits/approvals (B5)
+  const liveScopeRef = React.useRef({
+    studyName,
+    segmentationRefLabel,
+    approvedHeadLabel,
+  })
+  liveScopeRef.current = {
+    studyName,
+    segmentationRefLabel,
+    approvedHeadLabel,
+  }
+
+  const mountedRef = React.useRef(true)
+  const sessionGenRef = React.useRef(0)
+  const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
 
   React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Key initialization strictly on study identity [workspaceId, projectId, volumeRefLabel]
+  React.useEffect(() => {
+    const gen = sessionGenRef.current + 1
+    sessionGenRef.current = gen
     let cancelled = false
-    void createStudioAssistantRuntimeHandle({
+    setActionError(null)
+
+    void runtimeFactory({
       workspaceId,
       projectId,
-      studyName,
+      studyName: liveScopeRef.current.studyName,
       volumeRefLabel,
-      segmentationRefLabel,
-      approvedHeadLabel,
-    }).then(async (created) => {
-      if (cancelled) return
-      const snap = await created.readState()
-      if (cancelled) return
-      setHandle(created)
-      setSession(snap.session)
-      setEvents(snap.events)
-      setCompactions(snap.compactions)
+      segmentationRefLabel: liveScopeRef.current.segmentationRefLabel,
+      approvedHeadLabel: liveScopeRef.current.approvedHeadLabel,
+      getLiveScope: () => liveScopeRef.current,
     })
+      .then(async (created) => {
+        if (cancelled || !mountedRef.current || sessionGenRef.current !== gen) {
+          return
+        }
+        const snap = await created.readState()
+        if (cancelled || !mountedRef.current || sessionGenRef.current !== gen) {
+          return
+        }
+        setHandle(created)
+        setSession(snap.session)
+        setEvents(snap.events)
+        setCompactions(snap.compactions)
+        setStopLifecycle("none")
+        setConnectionState("connected")
+      })
+      .catch((err) => {
+        if (cancelled || !mountedRef.current || sessionGenRef.current !== gen) {
+          return
+        }
+        const msg = err instanceof Error ? err.message : String(err)
+        setActionError(
+          sanitizeDiagnosticText(`助手初始化失败：${msg || "未知错误"}`),
+        )
+      })
+
     return () => {
       cancelled = true
     }
-  }, [
-    workspaceId,
-    projectId,
-    studyName,
-    volumeRefLabel,
-    segmentationRefLabel,
-    approvedHeadLabel,
-  ])
+  }, [workspaceId, projectId, volumeRefLabel, runtimeFactory])
+
+  const isCurrentGeneration = (gen: number) =>
+    mountedRef.current && sessionGenRef.current === gen
 
   const refreshHandleState = React.useCallback(
-    async (target: StudioAssistantRuntimeHandle) => {
+    async (target: StudioAssistantRuntimeHandle, gen: number) => {
       const snap = await target.readState()
+      if (!isCurrentGeneration(gen)) return null
       setSession(snap.session)
       setEvents(snap.events)
       setCompactions(snap.compactions)
@@ -133,132 +194,308 @@ export function StudioAssistantHostPanel({
     [],
   )
 
+  const reportSanitizedError = React.useCallback(
+    (prefix: string, err: unknown, gen: number) => {
+      if (!isCurrentGeneration(gen)) return
+      const msg = err instanceof Error ? err.message : String(err)
+      setActionError(
+        sanitizeDiagnosticText(`${prefix}：${msg || "操作失败，请重试"}`),
+      )
+    },
+    [],
+  )
+
   const handleSelectModel = React.useCallback(
     async (model: ModelCatalogEntry) => {
       if (!handle || !session) return
-      await handle.runtime.selectModel(handle.sessionId, {
-        providerId: model.providerId,
-        modelId: model.modelId,
-        requestedThinkingLevel: session.modelSelection.requestedThinkingLevel,
-      })
-      const next = await refreshHandleState(handle)
-      setLastSubmittedInfo(
-        `已切换至 ${next.modelSelection.modelId}（实际提交档位：${next.modelSelection.submittedThinkingLevel}）`,
-      )
+      const gen = sessionGenRef.current
+      setIsMutating(true)
+      setActionError(null)
+      try {
+        await handle.runtime.selectModel(handle.sessionId, {
+          providerId: model.providerId,
+          modelId: model.modelId,
+          requestedThinkingLevel: session.modelSelection.requestedThinkingLevel,
+        })
+        const next = await refreshHandleState(handle, gen)
+        if (next && isCurrentGeneration(gen)) {
+          setLastSubmittedInfo(
+            `已切换至 ${next.modelSelection.modelId}（实际提交档位：${next.modelSelection.submittedThinkingLevel}）`,
+          )
+        }
+      } catch (err) {
+        reportSanitizedError("切换模型失败", err, gen)
+      } finally {
+        if (isCurrentGeneration(gen)) setIsMutating(false)
+      }
     },
-    [handle, session, refreshHandleState],
+    [handle, session, refreshHandleState, reportSanitizedError],
   )
 
   const handleSelectThinking = React.useCallback(
     async (level: ThinkingLevel) => {
       if (!handle || !session) return
-      await handle.runtime.selectModel(handle.sessionId, {
-        providerId: session.modelSelection.providerId,
-        modelId: session.modelSelection.modelId,
-        requestedThinkingLevel: level,
-      })
-      const next = await refreshHandleState(handle)
-      setLastSubmittedInfo(
-        `请求档位 ${level} → 实际提交 ${next.modelSelection.submittedThinkingLevel}`,
-      )
+      const gen = sessionGenRef.current
+      setIsMutating(true)
+      setActionError(null)
+      try {
+        await handle.runtime.selectModel(handle.sessionId, {
+          providerId: session.modelSelection.providerId,
+          modelId: session.modelSelection.modelId,
+          requestedThinkingLevel: level,
+        })
+        const next = await refreshHandleState(handle, gen)
+        if (next && isCurrentGeneration(gen)) {
+          setLastSubmittedInfo(
+            `请求档位 ${level} → 实际提交 ${next.modelSelection.submittedThinkingLevel}`,
+          )
+        }
+      } catch (err) {
+        reportSanitizedError("切换思考档位失败", err, gen)
+      } finally {
+        if (isCurrentGeneration(gen)) setIsMutating(false)
+      }
     },
-    [handle, session, refreshHandleState],
+    [handle, session, refreshHandleState, reportSanitizedError],
   )
+
+  const activeModel =
+    handle && session
+      ? findSelectedCatalogModel(handle.models, session.modelSelection)
+      : null
+
+  const activeEgressCheck = React.useMemo(() => {
+    if (!handle || !session) return { allowed: false, reason: null as string | null }
+    if (!activeModel) {
+      return {
+        allowed: false,
+        reason: "当前选中模型不在可用目录中，已阻止发起工具请求。",
+      }
+    }
+    try {
+      evaluateEgressPolicy({
+        model: activeModel,
+        policy: handle.egressPolicy,
+        hasImagePayload: false,
+        hasTools: true,
+        requireTools: true,
+        explicitMockEnabled: handle.catalog.explicitMockEnabled,
+      })
+      return { allowed: true, reason: null as string | null }
+    } catch (err) {
+      return {
+        allowed: false,
+        reason: sanitizeDiagnosticText(
+          err instanceof Error ? err.message : String(err),
+        ),
+      }
+    }
+  }, [handle, session, activeModel])
+
+  const canTriggerToolApproval =
+    Boolean(handle && session) &&
+    connectionState === "connected" &&
+    session?.status !== "stopped" &&
+    !isMutating &&
+    activeEgressCheck.allowed &&
+    session?.modelSelection.supportsTools === true
 
   const handleRequestToolApprovalDemo = React.useCallback(async () => {
     if (!handle || !session) return
-    if (session.status === "stopped") return
-    handle.driver.enqueueResponse({
-      assistantText: "请求单次 ROI 候选编辑工具许可。",
-      toolCalls: [
-        {
-          callId: `call-studio-${Date.now()}`,
-          name: "medical.draft.propose_roi_refinement",
-          arguments: { sliceIndex: activeSliceIndex, segmentation: segmentationRefLabel ?? "none" },
-          idempotencyKey: `studio-ui-tool-${session.sequence + 1}`,
-        },
-      ],
-    })
-    const receipt = await handle.runtime.submitTurn(handle.sessionId, {
-      message: `在当前第 ${activeSliceIndex + 1} 层申请一次受控工具调用（非医学批准）。`,
-    })
-    await refreshHandleState(handle)
-    setLastSubmittedInfo(
-      `已提交回合：submittedThinkingLevel=${receipt.submittedThinkingLevel}`,
-    )
+    const gen = sessionGenRef.current
+    if (!canTriggerToolApproval) {
+      setActionError(
+        sanitizeDiagnosticText(
+          activeEgressCheck.reason ??
+            "当前模型不支持工具调用或外发策略未放行，无法发起工具许可请求。",
+        ),
+      )
+      return
+    }
+    setIsMutating(true)
+    setActionError(null)
+    try {
+      // Strictly re-verify egress & tool support BEFORE enqueueing any driver response (B2)
+      if (!activeModel) {
+        throw new Error("MODEL_NOT_FOUND")
+      }
+      evaluateEgressPolicy({
+        model: activeModel,
+        policy: handle.egressPolicy,
+        hasImagePayload: false,
+        hasTools: true,
+        requireTools: true,
+        explicitMockEnabled: handle.catalog.explicitMockEnabled,
+      })
+      handle.driver.enqueueResponse({
+        assistantText: "请求单次 ROI 候选编辑工具许可。",
+        toolCalls: [
+          {
+            callId: `call-studio-${Date.now()}`,
+            name: "medical.draft.propose_roi_refinement",
+            arguments: {
+              sliceIndex: activeSliceIndex,
+              segmentation:
+                liveScopeRef.current.segmentationRefLabel ?? "none",
+            },
+            idempotencyKey: `studio-ui-tool-${session.sequence + 1}`,
+          },
+        ],
+      })
+      const receipt = await handle.runtime.submitTurn(handle.sessionId, {
+        message: `在当前第 ${activeSliceIndex + 1} 层申请一次受控工具调用（非医学批准）。`,
+        requireTools: true,
+      })
+      await refreshHandleState(handle, gen)
+      if (isCurrentGeneration(gen)) {
+        setLastSubmittedInfo(
+          `已提交回合：submittedThinkingLevel=${receipt.submittedThinkingLevel}`,
+        )
+      }
+    } catch (err) {
+      reportSanitizedError("发起工具许可请求失败", err, gen)
+      await refreshHandleState(handle, gen).catch(() => {})
+    } finally {
+      if (isCurrentGeneration(gen)) setIsMutating(false)
+    }
   }, [
     handle,
     session,
+    canTriggerToolApproval,
+    activeEgressCheck.reason,
+    activeModel,
     activeSliceIndex,
-    segmentationRefLabel,
     refreshHandleState,
+    reportSanitizedError,
   ])
 
   const handleCompactContext = React.useCallback(async () => {
     if (!handle) return
-    await handle.runtime.compactSession(handle.sessionId, {
-      trigger: "manual",
-      keepRecentMessages: 1,
-    })
-    await refreshHandleState(handle)
-  }, [handle, refreshHandleState])
-
-  const handleApproveTool = React.useCallback(
-    async (approvalId: string) => {
-      if (!handle) return
-      await handle.runtime.resolveToolApproval(handle.sessionId, approvalId, {
-        decision: "allow",
-        decidedBy: handle.operatorId,
-        reason: "Studio 操作员批准单次工具执行",
+    const gen = sessionGenRef.current
+    setIsMutating(true)
+    setActionError(null)
+    try {
+      await handle.runtime.compactSession(handle.sessionId, {
+        trigger: "manual",
+        keepRecentMessages: 1,
       })
-      await refreshHandleState(handle)
-    },
-    [handle, refreshHandleState],
-  )
+      await refreshHandleState(handle, gen)
+    } catch (err) {
+      reportSanitizedError("上下文压缩失败", err, gen)
+    } finally {
+      if (isCurrentGeneration(gen)) setIsMutating(false)
+    }
+  }, [handle, refreshHandleState, reportSanitizedError])
 
-  const handleDenyTool = React.useCallback(
-    async (approvalId: string) => {
+  const resolveApprovalDecision = React.useCallback(
+    async (approvalId: string, decision: "allow" | "deny") => {
       if (!handle) return
-      await handle.runtime.resolveToolApproval(handle.sessionId, approvalId, {
-        decision: "deny",
-        decidedBy: handle.operatorId,
-        reason: "Studio 操作员拒绝本次工具执行",
-      })
-      await refreshHandleState(handle)
+      if (inFlightApprovalsRef.current.has(approvalId)) return
+      const gen = sessionGenRef.current
+      inFlightApprovalsRef.current.add(approvalId)
+      setBusyApprovalIds((prev) =>
+        prev.includes(approvalId) ? prev : [...prev, approvalId],
+      )
+      setActionError(null)
+      try {
+        await handle.runtime.resolveToolApproval(handle.sessionId, approvalId, {
+          decision,
+          decidedBy: handle.operatorId,
+          reason:
+            decision === "allow"
+              ? "Studio 操作员批准单次工具执行"
+              : "Studio 操作员拒绝本次工具执行",
+        })
+        await refreshHandleState(handle, gen)
+      } catch (err) {
+        reportSanitizedError(
+          decision === "allow" ? "批准工具调用失败" : "拒绝工具调用失败",
+          err,
+          gen,
+        )
+        await refreshHandleState(handle, gen).catch(() => {})
+      } finally {
+        inFlightApprovalsRef.current.delete(approvalId)
+        if (isCurrentGeneration(gen)) {
+          setBusyApprovalIds((prev) => prev.filter((id) => id !== approvalId))
+        }
+      }
     },
-    [handle, refreshHandleState],
+    [handle, refreshHandleState, reportSanitizedError],
   )
 
   const handleStop = React.useCallback(async () => {
     if (!handle) return
+    const gen = sessionGenRef.current
     setStopLifecycle("stopping")
-    await handle.runtime.stop(handle.sessionId, "studio_operator_stopped")
-    await refreshHandleState(handle)
-    setStopLifecycle("stopped")
-  }, [handle, refreshHandleState])
+    setActionError(null)
+    try {
+      await handle.runtime.stop(handle.sessionId, "studio_operator_stopped")
+      await refreshHandleState(handle, gen)
+      if (isCurrentGeneration(gen)) {
+        setStopLifecycle("stopped")
+      }
+    } catch (err) {
+      if (isCurrentGeneration(gen)) {
+        setStopLifecycle("none")
+      }
+      reportSanitizedError("停止助手运行失败", err, gen)
+    }
+  }, [handle, refreshHandleState, reportSanitizedError])
 
   const handleResync = React.useCallback(async () => {
     if (!handle) return
+    const gen = sessionGenRef.current
     setConnectionState("resyncing")
-    await refreshHandleState(handle)
-    setResyncCount((c) => c + 1)
-    setConnectionState("connected")
-  }, [handle, refreshHandleState])
+    setActionError(null)
+    try {
+      await refreshHandleState(handle, gen)
+      if (isCurrentGeneration(gen)) {
+        setResyncCount((c) => c + 1)
+        setConnectionState("connected")
+      }
+    } catch (err) {
+      if (isCurrentGeneration(gen)) {
+        setConnectionState("reconnecting")
+      }
+      reportSanitizedError("快照校正失败，请重试重连", err, gen)
+    }
+  }, [handle, refreshHandleState, reportSanitizedError])
 
   if (!handle || !session) {
     return (
       <section
         data-testid="studio-assistant-host-loading"
-        className="rounded-xl border border-border bg-card p-3 text-xs text-muted-foreground"
+        className="flex flex-col gap-2 rounded-xl border border-border bg-card p-3 text-xs text-muted-foreground"
       >
-        正在按需初始化共享助手运行时…
+        <span>
+          {actionError ?? "正在按需初始化共享助手运行时…"}
+        </span>
+        {actionError ? (
+          <div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={onDisableAssistant}
+              data-testid="studio-assistant-disable-btn"
+            >
+              关闭助手
+            </Button>
+          </div>
+        ) : null}
       </section>
     )
   }
 
-  const activeModel =
-    findSelectedCatalogModel(handle.models, session.modelSelection) ??
-    handle.models[0]!
+  const thinkingModel = activeModel ?? {
+    providerId: session.modelSelection.providerId,
+    modelId: session.modelSelection.modelId,
+    displayName: `${session.modelSelection.providerId}/${session.modelSelection.modelId}`,
+    reasoning: false,
+    supportedThinkingLevels: ["off"] as const,
+    defaultThinkingLevel: "off" as const,
+  }
   const phase = deriveWaitingPhaseFromSession(
     session.status,
     connectionState,
@@ -319,6 +556,17 @@ export function StudioAssistantHostPanel({
           </Button>
         </div>
 
+        {actionError ? (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="studio-assistant-error-banner"
+            className="rounded-lg border border-destructive/50 bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive"
+          >
+            {actionError}
+          </div>
+        ) : null}
+
         <AssistantStatusBar
           hostLabel="Studio"
           phase={phase}
@@ -352,16 +600,16 @@ export function StudioAssistantHostPanel({
           models={handle.models}
           selection={session.modelSelection}
           egressPolicy={handle.egressPolicy}
-          disabled={connectionState !== "connected"}
+          disabled={connectionState !== "connected" || isMutating}
           testIdPrefix="studio-shared-model"
           onSelectModel={(model) => void handleSelectModel(model)}
         />
 
         <AssistantThinkingPicker
-          model={activeModel}
+          model={thinkingModel}
           requestedLevel={session.modelSelection.requestedThinkingLevel}
           submittedLevel={session.modelSelection.submittedThinkingLevel}
-          disabled={connectionState !== "connected"}
+          disabled={connectionState !== "connected" || isMutating}
           testIdPrefix="studio-shared-thinking"
           onSelectLevel={(level) => void handleSelectThinking(level)}
         />
@@ -371,8 +619,14 @@ export function StudioAssistantHostPanel({
             type="button"
             size="xs"
             variant="secondary"
-            disabled={
-              connectionState !== "connected" || session.status === "stopped"
+            disabled={!canTriggerToolApproval}
+            title={
+              !canTriggerToolApproval
+                ? (activeEgressCheck.reason ??
+                  (!session.modelSelection.supportsTools
+                    ? "当前模型不支持工具调用"
+                    : "当前状态不可发起工具请求"))
+                : "发起单次受控工具许可请求"
             }
             onClick={() => void handleRequestToolApprovalDemo()}
             data-testid="studio-shared-trigger-tool-approval-btn"
@@ -383,7 +637,7 @@ export function StudioAssistantHostPanel({
             type="button"
             size="xs"
             variant="outline"
-            disabled={connectionState !== "connected"}
+            disabled={connectionState !== "connected" || isMutating}
             onClick={() => void handleCompactContext()}
             data-testid="studio-shared-compact-btn"
           >
@@ -409,9 +663,10 @@ export function StudioAssistantHostPanel({
             key={approval.id}
             approval={approval}
             connectionState={connectionState}
+            busy={busyApprovalIds.includes(approval.id)}
             testIdPrefix="studio-shared-approval"
-            onApprove={(item) => void handleApproveTool(item.id)}
-            onDeny={(item) => void handleDenyTool(item.id)}
+            onApprove={(item) => resolveApprovalDecision(item.id, "allow")}
+            onDeny={(item) => resolveApprovalDecision(item.id, "deny")}
           />
         ))}
 

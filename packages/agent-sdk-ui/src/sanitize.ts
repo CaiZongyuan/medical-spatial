@@ -2,50 +2,72 @@ import { redactSecrets } from "@medical-spatial/agent-sdk"
 
 const MAX_DIAGNOSTIC_LENGTH = 360
 
+const ALREADY_REDACTED =
+  "(?!\\[(?:REDACTED|DICOM_REDACTED|PROMPT_REDACTED|PATH_REDACTED|BINARY_PAYLOAD_REDACTED)\\])"
+
 const SENSITIVE_PATTERNS: ReadonlyArray<{
   readonly label: string
   readonly re: RegExp
   readonly replacement: string
 }> = [
-  // Inline base64 / data-URI image or DICOM blobs (run BEFORE header scrubbing!)
+  // Parameterized or plain inline base64 / data-URI image or DICOM blobs (run BEFORE header scrubbing!)
   {
     label: "data-uri",
-    re: /data:(?:image|application)\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}/gi,
+    re: /data:(?:image|application)\/[A-Za-z0-9.+-]+(?:;[^;,\s"'<>|]+)*;base64,[A-Za-z0-9+/=]{8,}/gi,
     replacement: "[BINARY_PAYLOAD_REDACTED]",
   },
-  // Query-string tokens / secrets
+  // Query-string & inline secret assignments (api_key=, token=, session_token=, secret=, password=, etc.)
   {
-    label: "query-secret",
-    re: /([?&](?:token|session_token|api_key|apikey|access_token|secret|password|key)=)(?!\[REDACTED\])[^&\s"'<>|]+/gi,
+    label: "inline-secret-assignment",
+    re: new RegExp(
+      `((?:^|[\\s?&;,|({"'])(?:token|session_token|api_key|apikey|access_token|refresh_token|secret|password|passwd|auth_token)["']?\\s*[:=][ \\t]*["']?)${ALREADY_REDACTED}[^\\s&"'<>|,;)}\\r\\n]+`,
+      "gi",
+    ),
     replacement: "$1[REDACTED]",
   },
-  // Authorization / Cookie / API key HTTP headers
+  // JSON-quoted or plain HTTP authorization / API key / cookie headers
   {
     label: "auth-header",
-    re: /\b(Authorization|Proxy-Authorization|X-API-Key|X-Auth-Token|Cookie|Set-Cookie)\s*:[ \t]*(?!\[REDACTED\])\S[^\r\n;,|]*/gi,
-    replacement: "$1: [REDACTED]",
+    re: new RegExp(
+      `(["']?(?:Authorization|Proxy-Authorization|X-API-Key|X-Auth-Token|Cookie|Set-Cookie)["']?\\s*[:=][ \\t]*["']?)${ALREADY_REDACTED}[^\\s"'|,;}\\r\\n][^\\r\\n;,|}"']*`,
+      "gi",
+    ),
+    replacement: "$1[REDACTED]",
   },
-  // GitHub / provider tokens
+  // GitHub / Slack / HuggingFace / OpenAI / Google provider tokens
   {
     label: "provider-token",
     re: /\b(?:ghp|gho|ghu|ghs|ghr|xoxb|xoxp|hf)_[A-Za-z0-9_-]{12,}\b/g,
     replacement: "[REDACTED]",
   },
-  // Raw DICOM / PHI / prompt dump markers
+  // Numeric DICOM PHI / study tags e.g. (0010,0010) DOE^JANE or 0008,0050=ACC-123
+  {
+    label: "dicom-numeric-tag",
+    re: /\(?(?:0010|0008),[0-9A-Fa-f]{4}\)?(?:\s*[:=]?\s*(?!\[DICOM_REDACTED\])[^\r\n,;}|"]+)?/g,
+    replacement: "[DICOM_REDACTED]",
+  },
+  // JSON-quoted or plain named DICOM / PHI tags
   {
     label: "dicom-phi-tag",
-    re: /\b(PatientName|PatientID|PatientBirthDate|AccessionNumber|InstitutionName|StudyInstanceUID|SeriesInstanceUID)\s*[:=][ \t]*(?!\[DICOM_REDACTED\])\S[^\r\n,;}|]*/gi,
-    replacement: "$1=[DICOM_REDACTED]",
+    re: new RegExp(
+      `(["']?(?:PatientName|PatientID|PatientBirthDate|AccessionNumber|InstitutionName|StudyInstanceUID|SeriesInstanceUID|MedicalRecordNumber|MRN)["']?\\s*[:=][ \\t]*["']?)${ALREADY_REDACTED}[^\\s"'|,;}\\r\\n][^\\r\\n,;}|"']*`,
+      "gi",
+    ),
+    replacement: "$1[DICOM_REDACTED]",
   },
+  // JSON-quoted or plain raw prompt / DICOM header dumps
   {
     label: "raw-prompt-dump",
-    re: /\b(system_prompt|raw_prompt|full_prompt|dicom_header)\s*[:=][ \t]*(?!\[PROMPT_REDACTED\])\S[^\r\n|]*/gi,
-    replacement: "$1=[PROMPT_REDACTED]",
+    re: new RegExp(
+      `(["']?(?:system_prompt|raw_prompt|full_prompt|dicom_header)["']?\\s*[:=][ \\t]*["']?)${ALREADY_REDACTED}[^\\s"'|,;}\\r\\n][^\\r\\n|"']*`,
+      "gi",
+    ),
+    replacement: "$1[PROMPT_REDACTED]",
   },
-  // Windows drive paths (backslash or forward-slash)
+  // Windows drive paths with backslash OR forward slash, including spaces in directory segments
   {
     label: "windows-path",
-    re: /(?:[A-Za-z]:\\(?:[^\s"'<>|]+))|(?:[A-Za-z]:\/(?:Users|Windows|Projects|Program Files|DevStorage|tmp|var|home|opt|etc)[^\s"'<>|]*)/gi,
+    re: /\b[A-Za-z]:[\\/][^\r\n"'<>|,;{}\[\]]+(?:[\\/][^\r\n"'<>|,;{}\[\]]*)*/g,
     replacement: "[PATH_REDACTED]",
   },
   // UNC paths
@@ -54,19 +76,19 @@ const SENSITIVE_PATTERNS: ReadonlyArray<{
     re: /\\\\[A-Za-z0-9._-]+\\[^\s"'<>|]+/g,
     replacement: "[PATH_REDACTED]",
   },
-  // POSIX local user/system paths
+  // POSIX host/temp/system paths (/Users, /home, /root, /private, /var/tmp, /tmp, /var, /etc, /opt, /srv, /mnt, /Volumes)
   {
     label: "posix-path",
-    re: /(^|[\s"'(=:|])\/(?:Users|home|private\/var|root|etc\/secrets)\/[^\s"'<>|]+/g,
+    re: /(^|[\s"'(=:|{])\/(?:Users|home|private|root|var|tmp|etc|opt|srv|mnt|Volumes)(?:\/[^\s"'<>|,;{}\[\]]*)+/g,
     replacement: "$1[PATH_REDACTED]",
   },
 ]
 
 /**
  * Strictly sanitizes diagnostic strings before rendering in shared assistant UI.
- * Strips local filesystem paths, bearer/API tokens, auth headers, base64 image payloads,
- * DICOM header/PHI tags, and raw prompt dumps while keeping safe operation IDs,
- * error codes, timings, and resource refs readable.
+ * Strips local Windows/POSIX/UNC paths, bearer/API tokens, inline secrets, auth headers,
+ * base64 data URIs (including parameterized MIME types), named & numeric DICOM PHI tags,
+ * and raw prompt dumps while keeping safe operation IDs, error codes, timings, and resource refs readable.
  */
 export function sanitizeDiagnosticText(
   raw: string | null | undefined,
@@ -79,16 +101,23 @@ export function sanitizeDiagnosticText(
   }
   clean = clean.replace(/\s+/g, " ").trim()
   if (clean.length > MAX_DIAGNOSTIC_LENGTH) {
-    return `${clean.slice(0, MAX_DIAGNOSTIC_LENGTH - 1)}…`
+    let truncated = clean.slice(0, MAX_DIAGNOSTIC_LENGTH - 1)
+    // Never slice mid-redaction marker (e.g. "secret=[REDACTED…"): close or strip partial "[..."
+    const lastOpen = truncated.lastIndexOf("[")
+    const lastClose = truncated.lastIndexOf("]")
+    if (lastOpen > lastClose) {
+      truncated = `${truncated.slice(0, lastOpen)}[REDACTED]`
+    }
+    return `${truncated}…`
   }
   return clean
 }
 
 const SENSITIVE_KEY_RE =
-  /(token|secret|password|apikey|api_key|authorization|cookie|prompt|dicom|pixel|imagebase64|rawimage|localpath|filepath|credentials)/i
+  /(token|secret|password|passwd|apikey|api_key|authorization|auth|header|cookie|prompt|dicom|pixel|imagebase64|rawimage|localpath|filepath|path|file|dir|credentials|patient|accession|birth|mrn|institution|studyinstanceuid|seriesinstanceuid)/i
 
 /**
- * Recursively sanitizes a diagnostic metadata record, dropping secret/binary keys
+ * Recursively sanitizes a diagnostic metadata record, redacting secret/PHI/path/header keys
  * and scrubbing values via `sanitizeDiagnosticText`.
  */
 export function sanitizeDiagnosticDetails(
@@ -126,7 +155,7 @@ export function sanitizeDiagnosticDetails(
 
 /**
  * Checks whether a rendered string still contains any forbidden local path,
- * bearer/API secret, auth header, data URI, or DICOM tag leak.
+ * bearer/API secret, inline secret assignment, auth header, data URI, or DICOM PHI leak.
  */
 export function hasSensitiveLeak(text: string): boolean {
   if (/(Bearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/i.test(text)) {

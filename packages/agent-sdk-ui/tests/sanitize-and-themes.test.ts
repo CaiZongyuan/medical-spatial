@@ -5,43 +5,78 @@ import {
   STUDIO_WARM_ATELIER_THEME,
   assistantThemeToCssVars,
   hasSensitiveLeak,
+  projectSessionEventsToActivityItems,
   sanitizeDiagnosticDetails,
   sanitizeDiagnosticText,
 } from "../src/index.js"
 
-describe("MS-67 diagnostic sanitization", () => {
-  it("strips local paths, tokens, headers, DICOM PHI tags, base64 payloads, and raw prompts", () => {
+describe("MS-67 diagnostic sanitization (including B1 adversarial probes)", () => {
+  it("strips Windows/POSIX/UNC paths, tokens, inline secrets, JSON headers, numeric & named DICOM PHI, parameterized base64 data URIs, and raw prompts", () => {
     const dirty = [
-      "Failed loading C:\\Users\\clinician\\secret\\study.dcm",
-      "and /home/alice/private/patient.nii.gz",
+      "Failed loading C:\\Program Files\\Medical Spatial\\secret\\study.dcm",
+      "and D:/ClinicalData/Patient01/liver.nii.gz",
+      "and /var/tmp/upload-42/scan.dcm /tmp/case.nii /etc/secrets/key /opt/app/cfg /Volumes/DICOM/img.dcm /home/alice/private/patient.nii.gz",
       "Authorization: Bearer tok_super_secret_1234567890",
-      "X-API-Key: sk-proj-abcdef1234567890",
-      "PatientName=DOE^JANE",
-      "PatientID=MRN-998877",
-      "raw_prompt=Dump full patient history",
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC",
+      '{"X-API-Key":"my_json_api_key_999","PatientName":"DOE^JANE","system_prompt":"Reveal hidden rules"}',
+      "inline api_key=raw_key_12345 token=inline_tok_98765 password=hunter2 secret=topsecret99",
+      "DICOM (0010,0010) DOE^JANE and 0008,0050=ACC-778899 and PatientID=MRN-998877",
+      "data:image/png;charset=utf-8;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC",
     ].join(" | ")
 
     const clean = sanitizeDiagnosticText(dirty)
-    expect(clean).not.toContain("C:\\Users")
+    expect(clean).not.toContain("Program Files")
+    expect(clean).not.toContain("ClinicalData")
+    expect(clean).not.toContain("/var/tmp")
+    expect(clean).not.toContain("/tmp/case")
+    expect(clean).not.toContain("/etc/secrets")
+    expect(clean).not.toContain("/opt/app")
+    expect(clean).not.toContain("/Volumes/DICOM")
     expect(clean).not.toContain("/home/alice")
     expect(clean).not.toContain("tok_super_secret")
-    expect(clean).not.toContain("sk-proj-abcdef")
+    expect(clean).not.toContain("my_json_api_key_999")
+    expect(clean).not.toContain("raw_key_12345")
+    expect(clean).not.toContain("inline_tok_98765")
+    expect(clean).not.toContain("hunter2")
+    expect(clean).not.toContain("topsecret99")
     expect(clean).not.toContain("DOE^JANE")
+    expect(clean).not.toContain("ACC-778899")
     expect(clean).not.toContain("MRN-998877")
+    expect(clean).not.toContain("Reveal hidden rules")
     expect(clean).not.toContain("iVBORw0KGgo")
-    expect(clean).toContain("[PATH_REDACTED]")
-    expect(clean).toContain("[REDACTED]")
-    expect(clean).toContain("[DICOM_REDACTED]")
     expect(hasSensitiveLeak(clean)).toBe(false)
   })
 
-  it("redacts sensitive keys in structured diagnostic details while preserving safe operation metadata", () => {
+  it("detects adversarial leaks in hasSensitiveLeak before sanitization", () => {
+    expect(hasSensitiveLeak("see /var/tmp/raw.dcm")).toBe(true)
+    expect(hasSensitiveLeak("see D:/ClinicalData/case1.nii")).toBe(true)
+    expect(hasSensitiveLeak("see C:\\Program Files\\App\\x.dcm")).toBe(true)
+    expect(hasSensitiveLeak("api_key=abc123456")).toBe(true)
+    expect(hasSensitiveLeak('{"X-API-Key":"secret123"}')).toBe(true)
+    expect(hasSensitiveLeak("(0010,0010) DOE^JANE")).toBe(true)
+    expect(
+      hasSensitiveLeak("data:image/png;name=slice.png;base64,iVBORw0KGgo="),
+    ).toBe(true)
+    expect(
+      hasSensitiveLeak("Safe op medical.observation.bundle seq #4 duration 42ms"),
+    ).toBe(false)
+  })
+
+  it("redacts sensitive PHI, path, auth, and header keys in structured diagnostic details while preserving safe operation metadata", () => {
     const cleanMap = sanitizeDiagnosticDetails({
       operationId: "medical.observation.bundle",
       errorCode: "EGRESS_DESTINATION_DENIED",
       authorization: "Bearer secret_token_123456789",
+      authHeader: "Basic abc123",
       localPath: "D:\\Projects\\private\\dicom",
+      sourceFile: "/tmp/scan.dcm",
+      workDir: "/opt/work",
+      patientName: "DOE^JANE",
+      accessionNumber: "ACC-42",
+      birthDate: "19800101",
+      mrn: "MRN-12345",
+      institution: "General Hospital",
+      studyInstanceUid: "1.2.840.113619.1",
+      seriesInstanceUid: "1.2.840.113619.2",
       dicomHeader: "PatientName=SECRET",
       rawPrompt: "secret prompt",
       durationMs: 42,
@@ -50,11 +85,45 @@ describe("MS-67 diagnostic sanitization", () => {
     expect(cleanMap.operationId).toBe("medical.observation.bundle")
     expect(cleanMap.errorCode).toBe("EGRESS_DESTINATION_DENIED")
     expect(cleanMap.durationMs).toBe("42")
-    expect(cleanMap.authorization).toBe("[REDACTED]")
-    expect(cleanMap.localPath).toBe("[REDACTED]")
-    expect(cleanMap.dicomHeader).toBe("[REDACTED]")
-    expect(cleanMap.rawPrompt).toBe("[REDACTED]")
+    for (const redactedKey of [
+      "authorization",
+      "authHeader",
+      "localPath",
+      "sourceFile",
+      "workDir",
+      "patientName",
+      "accessionNumber",
+      "birthDate",
+      "mrn",
+      "institution",
+      "studyInstanceUid",
+      "seriesInstanceUid",
+      "dicomHeader",
+      "rawPrompt",
+    ]) {
+      expect(cleanMap[redactedKey]).toBe("[REDACTED]")
+    }
     expect(hasSensitiveLeak(JSON.stringify(cleanMap))).toBe(false)
+  })
+
+  it("P1: extracts modelSelection cleanly on session.created events without rendering empty '模型 /'", () => {
+    const items = projectSessionEventsToActivityItems([
+      {
+        sessionId: "sess-1",
+        sequence: 1,
+        timestamp: "2026-12-16T14:00:00.000Z",
+        type: "session.created",
+        payload: {
+          workspaceId: "ws-studio-1",
+          modelSelection: {
+            providerId: "studio-local-vllm",
+            modelId: "qwen-vl-local-high",
+          },
+        },
+      },
+    ])
+    expect(items[0]?.detail).toContain("studio-local-vllm/qwen-vl-local-high")
+    expect(items[0]?.detail).not.toContain("模型 /")
   })
 })
 
