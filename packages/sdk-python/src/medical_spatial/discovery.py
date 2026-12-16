@@ -80,15 +80,22 @@ def _read_discovery_json(workspace_dir: str | os.PathLike[str]) -> dict[str, Any
     return raw
 
 
-def _assert_no_secret_fields(record: dict[str, Any]) -> None:
-    for key in record:
-        low = str(key).lower()
-        if any(sub in low for sub in _FORBIDDEN_SECRET_SUBSTRINGS):
-            raise ValidationError(
-                f'Discovery record must not contain secret or token field "{key}".',
-                code="INVALID_ARGUMENT",
-                details={"field": key},
-            )
+def _assert_no_secret_fields(record: Any, *, _path: str = "") -> None:
+    if isinstance(record, dict):
+        for key, value in record.items():
+            key_str = str(key)
+            full_path = f"{_path}.{key_str}" if _path else key_str
+            low = key_str.lower()
+            if any(sub in low for sub in _FORBIDDEN_SECRET_SUBSTRINGS):
+                raise ValidationError(
+                    f'Discovery record must not contain secret or token field "{full_path}".',
+                    code="INVALID_ARGUMENT",
+                    details={"field": full_path},
+                )
+            _assert_no_secret_fields(value, _path=full_path)
+    elif isinstance(record, list):
+        for idx, item in enumerate(record):
+            _assert_no_secret_fields(item, _path=f"{_path}[{idx}]")
 
 
 def _probe_health(

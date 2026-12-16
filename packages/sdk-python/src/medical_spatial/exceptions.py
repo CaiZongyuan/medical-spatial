@@ -104,6 +104,10 @@ class ValidationError(MedicalSpatialError):
     """Raised on HTTP 400 / 416 / 422 argument, spatial, format, schema, or budget errors."""
 
 
+class OptionalDependencyError(ValidationError):
+    """Raised when an optional extra (such as `medical-spatial[numpy]`) is required but not installed."""
+
+
 class JobCancelledError(MedicalSpatialError):
     """Raised when a Core job terminates in the CANCELLED state."""
 
@@ -166,6 +170,8 @@ def build_error(
 
     if code == "CANCELLED":
         cls = JobCancelledError
+    elif code == "OPTIONAL_DEPENDENCY_MISSING":
+        cls = OptionalDependencyError
     elif http_status == 426 or code == "SERVICE_PROTOCOL_INCOMPATIBLE":
         cls = UpgradeRequiredError
     elif http_status == 401 or code == "UNAUTHORIZED":
