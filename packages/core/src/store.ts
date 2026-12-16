@@ -92,6 +92,11 @@ import {
   ProjectRecordSchema,
   type ProjectSummary,
   ProjectSummarySchema,
+  type ObservationBudgetCounters,
+  type ObservationBudgetExceededDetails,
+  type ObservationBudgetRemaining,
+  type ObservationRunAccounting,
+  ObservationRunAccountingSchema,
   type Provenance,
   ProvenanceSchema,
   type RegularGrid,
@@ -119,7 +124,11 @@ import {
   ResearchRunManifestPayloadSchema,
   type ResearchRunObservationEvidence,
   ResearchRunObservationEvidenceSchema,
+  type ResearchRunObservationLedger,
+  type ResearchRunObservationLedgerEntry,
+  ResearchRunObservationLedgerSchema,
   type ResearchRunObservationRef,
+  ResearchRunObservationRefSchema,
   type ResearchRunPinnedAsset,
   ResearchRunPinnedAssetSchema,
   type ResearchRunPreservedOutputs,
@@ -15369,17 +15378,27 @@ export class WorkspaceStore {
       0,
       Math.trunc(Date.parse(endReferenceIso) - Date.parse(row.created_at)),
     )
+    const obsLedger = this.computeResearchRunObservationLedgerFromRow(
+      row.run_id,
+      budget,
+      row.observations_used,
+    )
     const exceeded =
       row.steps_used > budget.maxSteps ||
       row.observations_used > budget.maxObservations ||
       linkedJobIds.length > budget.maxJobs ||
-      elapsedMs > budget.maxDurationMs
+      elapsedMs > budget.maxDurationMs ||
+      obsLedger.exceeded
 
     const budgetUsage: ResearchRunBudgetUsage = ResearchRunBudgetUsageSchema.parse({
       stepsUsed: row.steps_used,
       observationsUsed: row.observations_used,
       jobsLinked: linkedJobIds.length,
       elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : 0,
+      observationFramesUsed: obsLedger.totals.frames,
+      observationPixelsUsed: obsLedger.totals.pixels,
+      observationBytesUsed: obsLedger.totals.bytes,
+      observationElapsedMsUsed: obsLedger.totals.elapsedMs,
       exceeded,
     })
 
@@ -15818,10 +15837,428 @@ export class WorkspaceStore {
       reviewSummary: this.buildResearchRunReviewSummary(runId),
       linkedJobs: this.listResearchRunJobs(runId),
       preservedOutputs: this.buildResearchRunPreservedOutputs(runId),
+      observationLedger: this.computeResearchRunObservationLedger(runId) ?? undefined,
       earliestRetainedSeq: windowInfo.earliestRetainedSeq,
       latestSeq: windowInfo.latestSeq,
       events,
     })
+  }
+
+  private computeResearchRunObservationLedgerFromRow(
+    runId: string,
+    budget: ResearchRunBudget,
+    observationsUsedCount: number,
+  ): ResearchRunObservationLedger {
+    const obsRows = this.db
+      .prepare(
+        `SELECT seq, step_id, operation_id, observation_ref_json, duration_ms, created_at
+         FROM research_run_events
+         WHERE run_id = ? AND observation_ref_json IS NOT NULL
+         ORDER BY seq ASC`,
+      )
+      .all(runId) as Array<{
+      seq: number
+      step_id: string
+      operation_id: string
+      observation_ref_json: string
+      duration_ms: number | null
+      created_at: string
+    }>
+
+    let totalFrames = 0
+    let totalPixels = 0
+    let totalBytes = 0
+    let totalElapsedMs = 0
+    const entries: ResearchRunObservationLedgerEntry[] = []
+
+    for (const r of obsRows) {
+      let parsed: ResearchRunObservationRef | null = null
+      try {
+        const res = ResearchRunObservationRefSchema.safeParse(
+          JSON.parse(r.observation_ref_json),
+        )
+        if (res.success) parsed = res.data
+      } catch {
+        parsed = null
+      }
+      if (!parsed) continue
+      const frameCount = parsed.frameCount ?? 1
+      const pixelCount =
+        parsed.pixelCount ??
+        (parsed.widthPx !== undefined && parsed.heightPx !== undefined
+          ? parsed.widthPx * parsed.heightPx
+          : 0)
+      const byteLength = parsed.byteLength ?? 0
+      const durationMs = parsed.durationMs ?? r.duration_ms ?? 0
+
+      totalFrames += frameCount
+      totalPixels += pixelCount
+      totalBytes += byteLength
+      totalElapsedMs += durationMs
+
+      entries.push({
+        seq: r.seq,
+        stepId: r.step_id,
+        observationId: parsed.observationId,
+        operationId: r.operation_id,
+        samplingScale: parsed.samplingScale ?? null,
+        plane: parsed.plane ?? null,
+        sliceIndex: parsed.sliceIndex ?? null,
+        coveredSliceIndices: parsed.coveredSliceIndices ?? [],
+        imageAssetId: parsed.imageAssetId ?? null,
+        widthPx: parsed.widthPx ?? null,
+        heightPx: parsed.heightPx ?? null,
+        frameCount,
+        pixelCount,
+        byteLength,
+        durationMs,
+        suitableForPreciseWrite: parsed.suitableForPreciseWrite ?? null,
+        missingFrameCount: parsed.missingFrameCount ?? 0,
+        createdAt: r.created_at,
+      })
+    }
+
+    const obsCount = Math.max(observationsUsedCount, entries.length)
+    const maxFrames = budget.maxObservationFrames ?? null
+    const maxPixels = budget.maxObservationPixels ?? null
+    const maxBytes = budget.maxObservationBytes ?? budget.maxOutputBytes ?? null
+    const maxElapsedMs = budget.maxObservationElapsedMs ?? null
+
+    const remaining: ObservationBudgetRemaining = {
+      observations: Math.max(0, budget.maxObservations - obsCount),
+      frames: maxFrames !== null ? Math.max(0, maxFrames - totalFrames) : null,
+      pixels: maxPixels !== null ? Math.max(0, maxPixels - totalPixels) : null,
+      bytes: maxBytes !== null ? Math.max(0, maxBytes - totalBytes) : null,
+      elapsedMs:
+        maxElapsedMs !== null ? Math.max(0, maxElapsedMs - totalElapsedMs) : null,
+    }
+
+    const exceeded =
+      obsCount > budget.maxObservations ||
+      (maxFrames !== null && totalFrames > maxFrames) ||
+      (maxPixels !== null && totalPixels > maxPixels) ||
+      (maxBytes !== null && totalBytes > maxBytes) ||
+      (maxElapsedMs !== null && totalElapsedMs > maxElapsedMs)
+
+    return ResearchRunObservationLedgerSchema.parse({
+      runId,
+      totals: {
+        observations: obsCount,
+        frames: totalFrames,
+        pixels: totalPixels,
+        bytes: totalBytes,
+        elapsedMs: totalElapsedMs,
+      },
+      limits: {
+        maxObservations: budget.maxObservations,
+        maxFrames,
+        maxPixels,
+        maxBytes,
+        maxElapsedMs,
+      },
+      remaining,
+      exceeded,
+      entries,
+    })
+  }
+
+  computeResearchRunObservationLedger(
+    runId: string,
+  ): ResearchRunObservationLedger | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 7) return null
+    const row = this.selectResearchRunRow(runId)
+    if (!row) return null
+    const budget = ResearchRunBudgetSchema.parse(JSON.parse(row.budget_json))
+    return this.computeResearchRunObservationLedgerFromRow(
+      row.run_id,
+      budget,
+      row.observations_used,
+    )
+  }
+
+  recordResearchRunObservation(input: {
+    readonly projectId: string
+    readonly runId: string
+    readonly actorId: string
+    readonly stepId?: string
+    readonly parentStepId: string | null
+    readonly operationId: string
+    readonly operationVersion: string
+    readonly params: Record<string, unknown>
+    readonly inputs: readonly ArtifactRef[]
+    readonly observationRef: ResearchRunObservationRef
+    readonly delta: ObservationBudgetCounters
+    readonly buildBudgetExceededError: (ctx: {
+      readonly exceededBudgetField: ObservationBudgetExceededDetails["exceededBudgetField"]
+      readonly currentUsage: ObservationBudgetCounters
+      readonly requestedDelta: ObservationBudgetCounters
+      readonly limits: ResearchRunObservationLedger["limits"]
+      readonly remainingBudget: ObservationBudgetRemaining
+    }) => {
+      readonly message: string
+      readonly details: ObservationBudgetExceededDetails
+      readonly suggestions: string[]
+    }
+  }): ObservationRunAccounting {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const runId = assertSafeSegment(input.runId, "runId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const now = this.nowFn()
+    const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    const stepId = input.stepId
+      ? assertSafeSegment(input.stepId, "stepId")
+      : `step-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+    let emittedRunEvent: ResearchRunEventRecord | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const row = this.selectResearchRunRow(runId)
+      if (!row) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Research run "${runId}" does not exist.`,
+          { details: { reason: "RUN_NOT_FOUND", runId } },
+        )
+      }
+      if (row.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Research run "${runId}" does not belong to project "${projectId}".`,
+          { details: { reason: "CROSS_PROJECT_RUN", runId, projectId } },
+        )
+      }
+      if (row.status !== "running") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Research run "${runId}" has status "${row.status}" and cannot record new observations.`,
+          {
+            details: {
+              reason: "RUN_NOT_ACTIVE",
+              runId,
+              runStatus: row.status,
+              terminalReason: row.terminal_reason,
+            },
+          },
+        )
+      }
+
+      const budget = ResearchRunBudgetSchema.parse(JSON.parse(row.budget_json))
+      const ledger = this.computeResearchRunObservationLedgerFromRow(
+        runId,
+        budget,
+        row.observations_used,
+      )
+      const currentUsage = ledger.totals
+      const limits = ledger.limits
+      const remainingBudget = ledger.remaining
+      const delta = input.delta
+
+      const checkCap = (
+        exceeded: boolean,
+        field: ObservationBudgetExceededDetails["exceededBudgetField"],
+      ) => {
+        if (!exceeded) return
+        const errSpec = input.buildBudgetExceededError({
+          exceededBudgetField: field,
+          currentUsage,
+          requestedDelta: delta,
+          limits,
+          remainingBudget,
+        })
+        throw new CoreStoreError("LIMIT_EXCEEDED", errSpec.message, {
+          details: errSpec.details,
+          suggestions: errSpec.suggestions,
+        })
+      }
+
+      checkCap(row.steps_used + 1 > budget.maxSteps, "maxSteps")
+      checkCap(
+        currentUsage.observations + delta.observations > budget.maxObservations,
+        "maxObservations",
+      )
+      checkCap(
+        limits.maxFrames !== null &&
+          currentUsage.frames + delta.frames > limits.maxFrames,
+        "maxObservationFrames",
+      )
+      checkCap(
+        limits.maxPixels !== null &&
+          currentUsage.pixels + delta.pixels > limits.maxPixels,
+        "maxObservationPixels",
+      )
+      checkCap(
+        limits.maxBytes !== null &&
+          currentUsage.bytes + delta.bytes > limits.maxBytes,
+        "maxObservationBytes",
+      )
+      checkCap(
+        limits.maxElapsedMs !== null &&
+          currentUsage.elapsedMs + delta.elapsedMs > limits.maxElapsedMs,
+        "maxObservationElapsedMs",
+      )
+
+      const runElapsedMs = Math.max(
+        0,
+        Math.trunc(Date.parse(now) - Date.parse(row.created_at)),
+      )
+      checkCap(
+        Number.isFinite(runElapsedMs) && runElapsedMs > budget.maxDurationMs,
+        "maxDurationMs",
+      )
+
+      if (input.parentStepId !== null) {
+        const parentExists = this.db
+          .prepare(
+            "SELECT 1 FROM research_run_events WHERE run_id = ? AND step_id = ? LIMIT 1",
+          )
+          .get(runId, input.parentStepId)
+        if (!parentExists) {
+          throw new CoreStoreError(
+            "RESOURCE_NOT_FOUND",
+            `Parent step "${input.parentStepId}" does not exist in research run "${runId}".`,
+            {
+              details: {
+                reason: "PARENT_STEP_NOT_FOUND",
+                runId,
+                parentStepId: input.parentStepId,
+              },
+            },
+          )
+        }
+      }
+
+      const nextSeq = row.latest_seq + 1
+      const nextStepsUsed = row.steps_used + 1
+      const nextObsUsed = row.observations_used + delta.observations
+
+      this.db
+        .prepare(
+          `UPDATE research_runs
+           SET latest_seq = ?, steps_used = ?, observations_used = ?, updated_at = ?
+           WHERE run_id = ? AND status = 'running'`,
+        )
+        .run(nextSeq, nextStepsUsed, nextObsUsed, now, runId)
+
+      const primaryArtifact: ArtifactRef | null = input.inputs[0] ?? null
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: "run.step.recorded",
+        operationId: null,
+        artifactRef: primaryArtifact,
+        actorId,
+        payload: {
+          runId,
+          seq: nextSeq,
+          eventKind: "observation.recorded",
+          stepId,
+          parentStepId: input.parentStepId,
+          operationId: input.operationId,
+          stepStatus: "succeeded",
+          observationId: input.observationRef.observationId,
+          inputs: input.inputs,
+          outputs: [],
+        },
+        createdAt: now,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_events (
+            event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+            event_kind, step_id, parent_step_id, operation_id, operation_version,
+            step_status, actor_id, params_json, inputs_json, outputs_json,
+            receipt_operation_id, job_id, review_id, observation_ref_json,
+            duration_ms, error_code, error_message, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          eventId,
+          runId,
+          this.workspaceId,
+          projectId,
+          nextSeq,
+          emittedWorkspaceEvent.sequence,
+          "observation.recorded",
+          stepId,
+          input.parentStepId,
+          input.operationId,
+          input.operationVersion,
+          "succeeded",
+          actorId,
+          JSON.stringify(input.params),
+          JSON.stringify(input.inputs),
+          JSON.stringify([]),
+          null,
+          null,
+          null,
+          JSON.stringify(input.observationRef),
+          delta.elapsedMs,
+          null,
+          null,
+          now,
+        )
+
+      emittedRunEvent = this.listResearchRunEvents(runId, {
+        afterSeq: nextSeq - 1,
+        limit: 1,
+      })[0]
+
+      const cumulative: ObservationBudgetCounters = {
+        observations: currentUsage.observations + delta.observations,
+        frames: currentUsage.frames + delta.frames,
+        pixels: currentUsage.pixels + delta.pixels,
+        bytes: currentUsage.bytes + delta.bytes,
+        elapsedMs: currentUsage.elapsedMs + delta.elapsedMs,
+      }
+      const remaining: ObservationBudgetRemaining = {
+        observations: Math.max(0, limits.maxObservations - cumulative.observations),
+        frames:
+          limits.maxFrames !== null
+            ? Math.max(0, limits.maxFrames - cumulative.frames)
+            : null,
+        pixels:
+          limits.maxPixels !== null
+            ? Math.max(0, limits.maxPixels - cumulative.pixels)
+            : null,
+        bytes:
+          limits.maxBytes !== null
+            ? Math.max(0, limits.maxBytes - cumulative.bytes)
+            : null,
+        elapsedMs:
+          limits.maxElapsedMs !== null
+            ? Math.max(0, limits.maxElapsedMs - cumulative.elapsedMs)
+            : null,
+      }
+
+      this.db.exec("COMMIT;")
+      if (emittedWorkspaceEvent) this.emitEventToListeners(emittedWorkspaceEvent)
+      if (emittedRunEvent) this.emitRunEventToListeners(emittedRunEvent)
+
+      return ObservationRunAccountingSchema.parse({
+        runId,
+        seq: nextSeq,
+        stepId,
+        delta,
+        cumulative,
+        remaining,
+      })
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) throw err
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to record observation into research run in SQLite.",
+        { cause: err },
+      )
+    }
   }
 
   createResearchRun<TOutput extends Record<string, unknown>>(input: {

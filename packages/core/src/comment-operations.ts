@@ -76,6 +76,7 @@ import {
   type Vec2,
   type Vec3,
   VolumePayloadSchema,
+  checkObservationWriteEligibility,
   hasPrincipalPermission,
   pixelToWorldLPS,
   worldLPSToPixel,
@@ -105,6 +106,8 @@ import {
 import type { WorkspaceStore } from "./store.js"
 
 const ASK_ALLOWED_OPERATIONS: readonly string[] = [
+  "image.overview",
+  "image.montage",
   "image.slice",
   "image.crop",
   "image.sample",
@@ -1502,6 +1505,25 @@ export function registerBuiltinCommentOperations(
               `Segment "${segId}" does not exist in segmentation ${input.target.id}@${input.target.revision}.`,
               { details: { reason: "SEGMENT_NOT_FOUND", segmentId: segId } },
             )
+          }
+        }
+      }
+
+      // MS-40 AC2: Reject ungrounded 3D screenshots & missing-frame observations as spatial anchor sources
+      if (input.observation) {
+        if (
+          input.observation.sourceKind === "3d-screenshot" ||
+          input.observation.missingFrame === true ||
+          input.observation.missingFrameFlag === true
+        ) {
+          const check = checkObservationWriteEligibility(input.observation)
+          if (!check.ok) {
+            throw new CoreStoreError(check.code, check.message, {
+              details: check.details,
+              suggestions: [
+                "Use a grounded 2D slice/crop observation or a 3D pick ray hit with verified coordinates.",
+              ],
+            })
           }
         }
       }

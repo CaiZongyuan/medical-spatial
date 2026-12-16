@@ -1050,17 +1050,36 @@ def handle_message(
                 False,
             )
 
-        if operation in ("image.slice", "image.crop", "image.sample", "segmentation.overlay"):
+        if operation in (
+            "image.overview",
+            "image.montage",
+            "image.slice",
+            "image.crop",
+            "image.sample",
+            "segmentation.overlay",
+        ):
             from .observation import (
                 ObservationError,
                 run_image_crop_operation,
+                run_image_montage_operation,
+                run_image_overview_operation,
                 run_image_sample_operation,
                 run_image_slice_operation,
                 run_segmentation_overlay_operation,
             )
 
             try:
-                if operation == "image.slice":
+                if operation == "image.overview":
+                    result = run_image_overview_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+                elif operation == "image.montage":
+                    result = run_image_montage_operation(
+                        payload.get("payload"),
+                        emit_stderr=emit_stderr,
+                    )
+                elif operation == "image.slice":
                     result = run_image_slice_operation(
                         payload.get("payload"),
                         emit_stderr=emit_stderr,

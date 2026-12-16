@@ -39,6 +39,12 @@ import {
   type WorkerImageCropPayload,
   WorkerImageCropRequestSchema,
   WorkerImageCropResponseSchema,
+  type WorkerImageMontagePayload,
+  WorkerImageMontageRequestSchema,
+  WorkerImageMontageResponseSchema,
+  type WorkerImageOverviewPayload,
+  WorkerImageOverviewRequestSchema,
+  WorkerImageOverviewResponseSchema,
   type WorkerImageSamplePayload,
   WorkerImageSampleRequestSchema,
   WorkerImageSampleResponseSchema,
@@ -123,7 +129,9 @@ import type {
   NiftiInspectHeaderWorkerRequest,
   NiftiInspectHeaderWorkerResult,
   NiftiWorkerAdapter,
+  ObservationMontageWorkerResult,
   ObservationOverlayWorkerResult,
+  ObservationOverviewWorkerResult,
   ObservationRenderWorkerResult,
   ObservationSampleWorkerResult,
   ObservationWorkerAdapter,
@@ -1793,6 +1801,54 @@ export class WorkerManager
       options,
     })
   }
+  async executeImageOverview(
+    payload: WorkerImageOverviewPayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<ObservationOverviewWorkerResult> {
+    const request = WorkerImageOverviewRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `obs-overview-${++this.sequence}`,
+      type: "operation",
+      operation: "image.overview",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "image.overview",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerImageOverviewResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeImageMontage(
+    payload: WorkerImageMontagePayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<ObservationMontageWorkerResult> {
+    const request = WorkerImageMontageRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `obs-montage-${++this.sequence}`,
+      type: "operation",
+      operation: "image.montage",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "image.montage",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerImageMontageResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
   async executeImageSlice(
     payload: WorkerImageSlicePayload,
     options?: { signal?: AbortSignal },

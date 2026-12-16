@@ -19,6 +19,7 @@ import {
   MaskCheckpointManifestSchema,
   SafePublicStringSchema,
 } from "./mask-checkpoint.js"
+import { ObservationWriteGroundingSchema } from "./obs.js"
 import {
   ArtifactRefSchema,
   AssetRefSchema,
@@ -265,6 +266,9 @@ export const ApplyContourInputSchema = z.looseObject({
   annotationName: SafePublicStringSchema.optional().describe(
     "Optional human-readable name for the recorded vector contour annotation artifact.",
   ),
+  observation: ObservationWriteGroundingSchema.optional().describe(
+    "Optional observation grounding metadata verified for write eligibility.",
+  ),
 })
 
 export type ApplyContourInput = z.infer<typeof ApplyContourInputSchema>
@@ -447,6 +451,9 @@ export const ApplyPatchInputSchema = z
     ),
     displayState: DisplayLayerStateSchema.optional().describe(
       "Optional display-only visibility/source metadata; never alters formal medical edits.",
+    ),
+    observation: ObservationWriteGroundingSchema.optional().describe(
+      "Optional observation grounding metadata verified for write eligibility (rejects missing frames, downsampled/overview images, and ungrounded 3D screenshots).",
     ),
   })
   .superRefine((input, ctx) => {
