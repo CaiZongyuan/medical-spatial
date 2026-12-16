@@ -461,6 +461,8 @@ export function exitCodeForErrorCode(code: string): number {
       return 2
     case "UNAUTHORIZED":
     case "PERMISSION_DENIED":
+    case "VIEW_SHARE_EXPIRED_OR_CONSUMED":
+    case "MODEL_PIXEL_ACCESS_DENIED":
       return 3
     case "RESOURCE_NOT_FOUND":
     case "CORRUPT_ASSET":
