@@ -17,6 +17,8 @@ export const SERVICE_PERMISSIONS = {
   ASSET_READ: "asset.read",
   EVENTS_READ: "events.read",
   HOSTS_MANAGE: "hosts.manage",
+  REVIEW_APPROVE: "review.approve",
+  REVIEW_REJECT: "review.reject",
 } as const
 
 export type StandardServicePermission =
@@ -74,6 +76,9 @@ export type ServiceMode = z.infer<typeof ServiceModeSchema>
 export const PrincipalKindSchema = z.enum(["cli", "browser"])
 export type PrincipalKind = z.infer<typeof PrincipalKindSchema>
 
+export const ActorTypeSchema = z.enum(["human", "agent", "service"])
+export type ActorType = z.infer<typeof ActorTypeSchema>
+
 export const LoopbackHostSchema = z.enum(["127.0.0.1", "localhost", "::1"])
 export type LoopbackHost = z.infer<typeof LoopbackHostSchema>
 
@@ -126,6 +131,7 @@ export const AuthPrincipalSchema = z
   .looseObject({
     schemaVersion: z.literal(SCHEMA_VERSION),
     actorId: SafeIdSchema,
+    actorType: ActorTypeSchema.optional(),
     principalKind: PrincipalKindSchema,
     allowedWorkspaces: z.array(SafeIdSchema),
     allowedProjects: z.array(SafeIdSchema),
@@ -242,6 +248,10 @@ export function hasPrincipalPermission(
   permission: string,
 ): boolean {
   return principal.permissions.includes(permission)
+}
+
+export function isHumanPrincipal(principal: AuthPrincipal): boolean {
+  return principal.actorType === "human"
 }
 
 /**

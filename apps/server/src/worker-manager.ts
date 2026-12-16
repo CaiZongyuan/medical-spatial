@@ -59,11 +59,19 @@ import {
   type WorkerSegmentationOverlayPayload,
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
+  type WorkerSpatialDistancePointPayload,
+  WorkerSpatialDistancePointRequestSchema,
+  WorkerSpatialDistancePointResponseSchema,
+  type WorkerSpatialDistanceSurfacePayload,
+  WorkerSpatialDistanceSurfaceRequestSchema,
+  WorkerSpatialDistanceSurfaceResponseSchema,
   WorkerSpatialReconstructRequestSchema,
   WorkerSpatialReconstructResponseSchema,
   type WorkerSpatialResamplePayload,
   WorkerSpatialResampleRequestSchema,
   WorkerSpatialResampleResponseSchema,
+  WorkerSpatialSplitByPlaneRequestSchema,
+  WorkerSpatialSplitByPlaneResponseSchema,
   type WorkerSpatialTransformPointPayload,
   WorkerSpatialTransformPointRequestSchema,
   WorkerSpatialTransformPointResponseSchema,
@@ -116,10 +124,16 @@ import type {
   SegmentationComponentsWorkerRequest,
   SegmentationComponentsWorkerResult,
   SpatialBooleanWorkerAdapter,
+  SpatialDistancePointWorkerResult,
+  SpatialDistanceSurfaceWorkerResult,
+  SpatialDistanceWorkerAdapter,
   SpatialReconstructWorkerAdapter,
   SpatialReconstructWorkerRequest,
   SpatialReconstructWorkerResult,
   SpatialResampleWorkerResult,
+  SpatialSplitByPlaneWorkerRequest,
+  SpatialSplitByPlaneWorkerResult,
+  SpatialSplitWorkerAdapter,
   SpatialTransformPointWorkerResult,
   SpatialTransformWorkerAdapter,
   SpatialVolumeWorkerAdapter,
@@ -331,6 +345,8 @@ export class WorkerManager
     SpatialVolumeWorkerAdapter,
     SpatialReconstructWorkerAdapter,
     SpatialBooleanWorkerAdapter,
+    SpatialSplitWorkerAdapter,
+    SpatialDistanceWorkerAdapter,
     SpatialTransformWorkerAdapter
 {
   private readonly persistent: boolean
@@ -2003,6 +2019,84 @@ export class WorkerManager
       pool: "background",
       request,
       responseSchema: WorkerSpatialResampleResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSpatialSplitByPlane(
+    payload: SpatialSplitByPlaneWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SpatialSplitByPlaneWorkerResult> {
+    const request = WorkerSpatialSplitByPlaneRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-split-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.splitByPlane",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.splitByPlane",
+      pool: "background",
+      request,
+      responseSchema: WorkerSpatialSplitByPlaneResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSpatialDistancePoint(
+    payload: WorkerSpatialDistancePointPayload,
+    options?: { signal?: AbortSignal },
+  ): Promise<SpatialDistancePointWorkerResult> {
+    const request = WorkerSpatialDistancePointRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-dpt-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.distancePoint",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.distancePoint",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerSpatialDistancePointResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeSpatialDistanceSurface(
+    payload: WorkerSpatialDistanceSurfacePayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<SpatialDistanceSurfaceWorkerResult> {
+    const request = WorkerSpatialDistanceSurfaceRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `spatial-dsurf-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.distanceSurface",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.distanceSurface",
+      pool: "background",
+      request,
+      responseSchema: WorkerSpatialDistanceSurfaceResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })

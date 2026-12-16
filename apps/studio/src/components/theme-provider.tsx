@@ -31,7 +31,11 @@ function isTheme(value: string | null): value is Theme {
 }
 
 function getSystemTheme(): ResolvedTheme {
-  if (window.matchMedia(COLOR_SCHEME_QUERY).matches) {
+  if (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(COLOR_SCHEME_QUERY).matches
+  ) {
     return "dark"
   }
 
@@ -227,3 +231,5 @@ export const useTheme = () => {
 
   return context
 }
+
+export const useOptionalTheme = () => React.useContext(ThemeProviderContext)

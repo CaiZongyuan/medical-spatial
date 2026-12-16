@@ -235,6 +235,25 @@ export const HistoryDiffInputSchema = z.looseObject({
 
 export type HistoryDiffInput = z.infer<typeof HistoryDiffInputSchema>
 
+export const HistoryDiffSliceEntrySchema = z.looseObject({
+  zIndex: z.number().int().nonnegative(),
+  addedVoxels: z.number().int().nonnegative(),
+  removedVoxels: z.number().int().nonnegative(),
+  netDeltaVoxels: z.number().int(),
+  voxelCountBefore: z.number().int().nonnegative(),
+  voxelCountAfter: z.number().int().nonnegative(),
+  changedBbox2d: z
+    .tuple([
+      z.number().int().nonnegative(),
+      z.number().int().min(1),
+      z.number().int().nonnegative(),
+      z.number().int().min(1),
+    ])
+    .nullable(),
+})
+
+export type HistoryDiffSliceEntry = z.infer<typeof HistoryDiffSliceEntrySchema>
+
 export const HistoryDiffSegmentEntrySchema = z.looseObject({
   segmentId: SafeIdSchema,
   segmentNumber: z.number().int().min(1),
@@ -255,6 +274,7 @@ export const HistoryDiffSegmentEntrySchema = z.looseObject({
   afterDigestSha256: Sha256HexSchema,
   beforeObjectDigestSha256: Sha256HexSchema,
   afterObjectDigestSha256: Sha256HexSchema,
+  perSliceDiffs: z.array(HistoryDiffSliceEntrySchema).optional(),
 })
 
 export type HistoryDiffSegmentEntry = z.infer<
@@ -558,6 +578,7 @@ export const WorkerHistoryDiffPayloadSchema = z.looseObject({
   toSegments: z.array(WorkerHistorySegmentInputSchema).min(1),
   segmentIds: z.array(SafeIdSchema).min(1).optional(),
   emitPatches: z.boolean().optional().default(false),
+  verifyMasks: z.boolean().optional(),
   outputDir: z.string().min(1).optional(),
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),

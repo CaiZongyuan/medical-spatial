@@ -76,6 +76,10 @@ import {
   type SpatialBooleanWorkerAdapter,
   registerBuiltinSpatialBooleanOperations,
 } from "./boolean-operations.js"
+import {
+  type SpatialDistanceWorkerAdapter,
+  registerBuiltinDistanceOperations,
+} from "./distance-operations.js"
 import { sha256CanonicalJson } from "./canonical.js"
 import { CoreStoreError } from "./errors.js"
 import {
@@ -94,6 +98,7 @@ import {
   registerBuiltinObservationOperations,
 } from "./obs-operations.js"
 import { stagingDirPath } from "./paths.js"
+import { registerBuiltinReviewOperations } from "./review-operations.js"
 import {
   type SegImportWorkerAdapter,
   type SegReadMaskWorkerAdapter,
@@ -107,6 +112,10 @@ import {
   type SpatialVolumeWorkerAdapter,
   registerBuiltinSpatialComputeOperations,
 } from "./spatial-operations.js"
+import {
+  type SpatialSplitWorkerAdapter,
+  registerBuiltinSplitOperations,
+} from "./split-operations.js"
 import {
   type SpatialReconstructWorkerAdapter,
   registerBuiltinSurfaceOperations,
@@ -343,6 +352,8 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialVolumeWorkerAdapter>,
     Partial<SpatialReconstructWorkerAdapter>,
     Partial<SpatialBooleanWorkerAdapter>,
+    Partial<SpatialSplitWorkerAdapter>,
+    Partial<SpatialDistanceWorkerAdapter>,
     Partial<SpatialTransformWorkerAdapter> {}
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
@@ -2299,6 +2310,10 @@ export function registerDefaultCoreOperations(
     checkpointPolicy: options?.checkpointPolicy,
     now: options?.now,
   })
+  registerBuiltinReviewOperations(registry, {
+    historyWorkerAdapter,
+    now: options?.now,
+  })
   registerBuiltinSegmentOpsOperations(registry, {
     segmentOpsWorkerAdapter:
       options?.workerAdapter &&
@@ -2352,12 +2367,31 @@ export function registerDefaultCoreOperations(
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
   })
+  registerBuiltinSplitOperations(registry, {
+    spatialSplitWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialSplitByPlane === "function"
+        ? (options.workerAdapter as SpatialSplitWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
   registerBuiltinTransformOperations(registry, {
     spatialTransformWorkerAdapter:
       options?.workerAdapter &&
       typeof options.workerAdapter.executeSpatialTransformPoint === "function" &&
       typeof options.workerAdapter.executeSpatialResample === "function"
         ? (options.workerAdapter as SpatialTransformWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinDistanceOperations(registry, {
+    spatialDistanceWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialDistancePoint === "function" &&
+      typeof options.workerAdapter.executeSpatialDistanceSurface === "function"
+        ? (options.workerAdapter as SpatialDistanceWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,

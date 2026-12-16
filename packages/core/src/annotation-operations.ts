@@ -599,26 +599,81 @@ export function registerBuiltinAnnotationOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
-    assertAuthorized: ({ workspaceId, projectId, rawInput, resolveStore }) => {
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
       if (rawInput === null || typeof rawInput !== "object") return
-      const parsedBase = ArtifactRefSchema.safeParse(
-        (rawInput as { base?: unknown }).base,
-      )
-      if (!parsedBase.success || projectId === undefined) return
+      const rawObj = rawInput as {
+        base?: unknown
+        adoptedFromReviewId?: unknown
+        adoptedSegmentIds?: unknown
+      }
+      const parsedBase = ArtifactRefSchema.safeParse(rawObj.base)
       const store = resolveStore(workspaceId)
-      const rev = store.getRevision(parsedBase.data)
-      if (rev && rev.projectId !== projectId) {
-        throw new CoreStoreError(
-          "PERMISSION_DENIED",
-          `Base segmentation ${parsedBase.data.id}@${parsedBase.data.revision} does not belong to project "${projectId}".`,
-          {
-            details: {
-              projectId,
-              artifactId: parsedBase.data.id,
-              revision: parsedBase.data.revision,
+      if (parsedBase.success && projectId !== undefined) {
+        const rev = store.getRevision(parsedBase.data)
+        if (rev && rev.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Base segmentation ${parsedBase.data.id}@${parsedBase.data.revision} does not belong to project "${projectId}".`,
+            {
+              details: {
+                projectId,
+                artifactId: parsedBase.data.id,
+                revision: parsedBase.data.revision,
+              },
             },
-          },
-        )
+          )
+        }
+      }
+      if (
+        typeof rawObj.adoptedFromReviewId === "string" &&
+        projectId !== undefined
+      ) {
+        const parsedRevId = SafeIdSchema.safeParse(rawObj.adoptedFromReviewId)
+        if (parsedRevId.success) {
+          const sourceReview = store.getReviewRequest(parsedRevId.data)
+          if (sourceReview) {
+            if (sourceReview.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Adopted source review request "${sourceReview.reviewId}" does not belong to project "${projectId}".`,
+                { details: { reviewId: sourceReview.reviewId, projectId } },
+              )
+            }
+            const allowedSegs = (
+              principal as { allowedSegments?: unknown }
+            ).allowedSegments
+            if (Array.isArray(allowedSegs)) {
+              const allowedSet = new Set(
+                allowedSegs.filter((v): v is string => typeof v === "string"),
+              )
+              const targetSegs = Array.isArray(rawObj.adoptedSegmentIds)
+                ? rawObj.adoptedSegmentIds.filter(
+                    (v): v is string => typeof v === "string",
+                  )
+                : sourceReview.perSegmentDiffs.map((s) => s.segmentId)
+              for (const segId of targetSegs) {
+                if (!allowedSet.has(segId)) {
+                  throw new CoreStoreError(
+                    "PERMISSION_DENIED",
+                    `Principal "${principal.actorId}" is not authorized to adopt segment "${segId}".`,
+                    {
+                      details: {
+                        reason: "SEGMENT_NOT_AUTHORIZED",
+                        segmentId: segId,
+                      },
+                    },
+                  )
+                }
+              }
+            }
+          }
+        }
       }
     },
     async execute(input, ctx) {
@@ -642,6 +697,9 @@ export function registerBuiltinAnnotationOperations(
         projectId: ctx.projectId,
         base: input.base,
         draftId: input.draftId,
+        adoptedFromReviewId: input.adoptedFromReviewId,
+        adoptedSegmentIds: input.adoptedSegmentIds,
+        adoptionNote: input.adoptionNote,
         actorId: ctx.principal.actorId,
         idempotencyKey: ctx.idempotencyKey,
         inputHash: ctx.inputHash,
