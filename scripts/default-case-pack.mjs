@@ -448,7 +448,16 @@ export function buildDefaultCasePack({
     }
   }
 
-  const licenseDigest = computeFileDigest(resolvedLicense)
+  // Normalize CRLF -> LF on build so Windows core.autocrlf=true checkouts still emit
+  // canonical LF bytes matching the locked manifest, while verify stays raw byte-exact.
+  const canonicalLicenseBuf = Buffer.from(
+    readFileSync(resolvedLicense, "utf8").replace(/\r\n/g, "\n"),
+    "utf8",
+  )
+  const licenseDigest = {
+    byteLength: canonicalLicenseBuf.byteLength,
+    sha256: sha256Buffer(canonicalLicenseBuf),
+  }
   if (
     locked.files?.licenseNotice?.sha256 &&
     (licenseDigest.sha256 !== locked.files.licenseNotice.sha256 ||
@@ -532,7 +541,7 @@ export function buildDefaultCasePack({
     copyFileSync(srcFile, destFile)
   }
 
-  copyFileSync(resolvedLicense, join(resolvedOut, "LICENSE-NOTICE.md"))
+  writeFileSync(join(resolvedOut, "LICENSE-NOTICE.md"), canonicalLicenseBuf)
 
   const sceneJsonText = `${JSON.stringify(locked.initialDisplayScene, null, 2)}\n`
   const sceneBuf = Buffer.from(sceneJsonText, "utf8")

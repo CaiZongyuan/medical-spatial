@@ -1,0 +1,3 @@
+# Keep byte-hashed default clinical case pack text fixtures strictly LF across Windows & POSIX checkouts
+fixtures/default-case-crlm-ct-1005/LICENSE-NOTICE.md text eol=lf
+fixtures/default-case-crlm-ct-1005/manifest.json text eol=lf

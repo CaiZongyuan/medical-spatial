@@ -508,6 +508,36 @@ import {
   SceneSegmentAppearanceSchema,
   SceneViewportStateSchema,
 } from "./scene.js"
+import {
+  ResearchRunBudgetSchema,
+  ResearchRunBudgetUsageSchema,
+  ResearchRunEventRecordSchema,
+  ResearchRunInputRevisionSchema,
+  ResearchRunLinkedJobSchema,
+  ResearchRunObservationRefSchema,
+  ResearchRunPreservedOutputsSchema,
+  ResearchRunRecordSchema,
+  ResearchRunReviewSummarySchema,
+  ResearchRunSnapshotDataSchema,
+  ResearchRunStatusSchema,
+  ResearchRunToolAuthorizationSchema,
+  RunCancelInputSchema,
+  RunCancelOutputSchema,
+  RunCompleteInputSchema,
+  RunCompleteOutputSchema,
+  RunCreateInputSchema,
+  RunCreateOutputSchema,
+  RunInspectInputSchema,
+  RunInspectOutputSchema,
+  RunListEventsInputSchema,
+  RunListEventsOutputSchema,
+  RunListInputSchema,
+  RunListOutputSchema,
+  RunRecordStepInputSchema,
+  RunRecordStepOutputSchema,
+  RunSseEventEnvelopeSchema,
+  RunSseResyncSnapshotSchema,
+} from "./runs.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
@@ -524,6 +554,7 @@ export * from "./operations.js"
 export * from "./paths.js"
 export * from "./projects.js"
 export * from "./review.js"
+export * from "./runs.js"
 export * from "./scene.js"
 export * from "./scheduler.js"
 export * from "./segment-ops.js"
@@ -1149,6 +1180,34 @@ export interface ContractJsonSchemas {
     SceneListInput: Record<string, unknown>
     SceneListItem: Record<string, unknown>
     SceneListOutput: Record<string, unknown>
+    ResearchRunStatus: Record<string, unknown>
+    ResearchRunBudget: Record<string, unknown>
+    ResearchRunBudgetUsage: Record<string, unknown>
+    ResearchRunInputRevision: Record<string, unknown>
+    ResearchRunObservationRef: Record<string, unknown>
+    ResearchRunToolAuthorization: Record<string, unknown>
+    ResearchRunReviewSummary: Record<string, unknown>
+    ResearchRunLinkedJob: Record<string, unknown>
+    ResearchRunPreservedOutputs: Record<string, unknown>
+    ResearchRunRecord: Record<string, unknown>
+    ResearchRunEventRecord: Record<string, unknown>
+    ResearchRunSnapshotData: Record<string, unknown>
+    RunSseEventEnvelope: Record<string, unknown>
+    RunSseResyncSnapshot: Record<string, unknown>
+    RunCreateInput: Record<string, unknown>
+    RunCreateOutput: Record<string, unknown>
+    RunRecordStepInput: Record<string, unknown>
+    RunRecordStepOutput: Record<string, unknown>
+    RunCompleteInput: Record<string, unknown>
+    RunCompleteOutput: Record<string, unknown>
+    RunCancelInput: Record<string, unknown>
+    RunCancelOutput: Record<string, unknown>
+    RunInspectInput: Record<string, unknown>
+    RunInspectOutput: Record<string, unknown>
+    RunListInput: Record<string, unknown>
+    RunListOutput: Record<string, unknown>
+    RunListEventsInput: Record<string, unknown>
+    RunListEventsOutput: Record<string, unknown>
   }
 }
 
@@ -2628,6 +2687,108 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         unknown
       >,
       SceneListOutput: z.toJSONSchema(SceneListOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ResearchRunStatus: z.toJSONSchema(ResearchRunStatusSchema) as Record<
+        string,
+        unknown
+      >,
+      ResearchRunBudget: z.toJSONSchema(ResearchRunBudgetSchema) as Record<
+        string,
+        unknown
+      >,
+      ResearchRunBudgetUsage: z.toJSONSchema(
+        ResearchRunBudgetUsageSchema,
+      ) as Record<string, unknown>,
+      ResearchRunInputRevision: z.toJSONSchema(
+        ResearchRunInputRevisionSchema,
+      ) as Record<string, unknown>,
+      ResearchRunObservationRef: z.toJSONSchema(
+        ResearchRunObservationRefSchema,
+      ) as Record<string, unknown>,
+      ResearchRunToolAuthorization: z.toJSONSchema(
+        ResearchRunToolAuthorizationSchema,
+      ) as Record<string, unknown>,
+      ResearchRunReviewSummary: z.toJSONSchema(
+        ResearchRunReviewSummarySchema,
+      ) as Record<string, unknown>,
+      ResearchRunLinkedJob: z.toJSONSchema(
+        ResearchRunLinkedJobSchema,
+      ) as Record<string, unknown>,
+      ResearchRunPreservedOutputs: z.toJSONSchema(
+        ResearchRunPreservedOutputsSchema,
+      ) as Record<string, unknown>,
+      ResearchRunRecord: z.toJSONSchema(ResearchRunRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      ResearchRunEventRecord: z.toJSONSchema(
+        ResearchRunEventRecordSchema,
+      ) as Record<string, unknown>,
+      ResearchRunSnapshotData: z.toJSONSchema(
+        ResearchRunSnapshotDataSchema,
+      ) as Record<string, unknown>,
+      RunSseEventEnvelope: z.toJSONSchema(RunSseEventEnvelopeSchema) as Record<
+        string,
+        unknown
+      >,
+      RunSseResyncSnapshot: z.toJSONSchema(
+        RunSseResyncSnapshotSchema,
+      ) as Record<string, unknown>,
+      RunCreateInput: z.toJSONSchema(RunCreateInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunCreateOutput: z.toJSONSchema(RunCreateOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunRecordStepInput: z.toJSONSchema(RunRecordStepInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunRecordStepOutput: z.toJSONSchema(RunRecordStepOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunCompleteInput: z.toJSONSchema(RunCompleteInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunCompleteOutput: z.toJSONSchema(RunCompleteOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunCancelInput: z.toJSONSchema(RunCancelInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunCancelOutput: z.toJSONSchema(RunCancelOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunInspectInput: z.toJSONSchema(RunInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunInspectOutput: z.toJSONSchema(RunInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunListInput: z.toJSONSchema(RunListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunListOutput: z.toJSONSchema(RunListOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunListEventsInput: z.toJSONSchema(RunListEventsInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunListEventsOutput: z.toJSONSchema(RunListEventsOutputSchema) as Record<
         string,
         unknown
       >,

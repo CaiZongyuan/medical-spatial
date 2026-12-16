@@ -113,6 +113,7 @@ import {
 } from "./obs-operations.js"
 import { stagingDirPath } from "./paths.js"
 import { registerBuiltinReviewOperations } from "./review-operations.js"
+import { registerBuiltinRunOperations } from "./run-operations.js"
 import { registerBuiltinSceneOperations } from "./scene-operations.js"
 import {
   type SegImportWorkerAdapter,
@@ -2575,6 +2576,7 @@ export function registerDefaultCoreOperations(
     now: options?.now,
   })
   registerBuiltinCommentOperations(registry)
+  registerBuiltinRunOperations(registry)
   registerBuiltinSegmentOpsOperations(registry, {
     segmentOpsWorkerAdapter:
       options?.workerAdapter &&
