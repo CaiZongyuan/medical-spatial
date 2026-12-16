@@ -113,6 +113,10 @@ import {
   registerBuiltinSpatialComputeOperations,
 } from "./spatial-operations.js"
 import {
+  type SpatialSplitWorkerAdapter,
+  registerBuiltinSplitOperations,
+} from "./split-operations.js"
+import {
   type SpatialReconstructWorkerAdapter,
   registerBuiltinSurfaceOperations,
 } from "./surface-operations.js"
@@ -348,6 +352,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialVolumeWorkerAdapter>,
     Partial<SpatialReconstructWorkerAdapter>,
     Partial<SpatialBooleanWorkerAdapter>,
+    Partial<SpatialSplitWorkerAdapter>,
     Partial<SpatialDistanceWorkerAdapter>,
     Partial<SpatialTransformWorkerAdapter> {}
 
@@ -2358,6 +2363,15 @@ export function registerDefaultCoreOperations(
       typeof options.workerAdapter.executeSegmentationBoolean === "function" &&
       typeof options.workerAdapter.executeSegmentationComponents === "function"
         ? (options.workerAdapter as SpatialBooleanWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinSplitOperations(registry, {
+    spatialSplitWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSpatialSplitByPlane === "function"
+        ? (options.workerAdapter as SpatialSplitWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
