@@ -1418,6 +1418,68 @@ def handle_message(
                 False,
             )
 
+        if operation == "spatial.splitByPlane":
+            from .spatial_split import (
+                SpatialSplitError,
+                run_spatial_split_by_plane_operation,
+            )
+
+            def _emit_split_progress(pct: int, phase: str, message: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": pct,
+                            "phase": phase,
+                            "message": message,
+                        }
+                    )
+
+            try:
+                result = run_spatial_split_by_plane_operation(
+                    payload.get("payload"),
+                    emit_progress=_emit_split_progress,
+                    emit_stderr=emit_stderr,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
+                )
+            except SpatialSplitError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.splitByPlane.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.splitByPlane",
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

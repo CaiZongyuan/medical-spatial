@@ -310,6 +310,22 @@ import {
   WorkerSpatialTransformPointRequestSchema,
   WorkerSpatialTransformPointResponseSchema,
 } from "./spatial-transform.js"
+import {
+  PlaneOnPlaneSideSchema,
+  PlaneSplitSemanticsSchema,
+  SpatialSplitByPlaneInputSchema,
+  SpatialSplitByPlaneOutputSchema,
+  SplitByPlaneMeasurementPayloadSchema,
+  SplitByPlaneOutputModeSchema,
+  SplitConservationReportSchema,
+  SplitHalfOutputRefSchema,
+  SplitHalfSummarySchema,
+  SplitPlaneDefinitionSchema,
+  WorkerSpatialSplitByPlaneDataSchema,
+  WorkerSpatialSplitByPlanePayloadSchema,
+  WorkerSpatialSplitByPlaneRequestSchema,
+  WorkerSpatialSplitByPlaneResponseSchema,
+} from "./spatial-split.js"
 
 export * from "./annotation.js"
 export * from "./dicom-decode.js"
@@ -327,6 +343,7 @@ export * from "./segment-ops.js"
 export * from "./service.js"
 export * from "./spatial-boolean.js"
 export * from "./spatial-compute.js"
+export * from "./spatial-split.js"
 export * from "./spatial-transform.js"
 export * from "./spatial.js"
 export * from "./store.js"
@@ -761,6 +778,20 @@ export interface ContractJsonSchemas {
     WorkerSpatialResampleData: Record<string, unknown>
     WorkerSpatialResampleRequest: Record<string, unknown>
     WorkerSpatialResampleResponse: Record<string, unknown>
+    PlaneOnPlaneSide: Record<string, unknown>
+    SplitByPlaneOutputMode: Record<string, unknown>
+    PlaneSplitSemantics: Record<string, unknown>
+    SplitPlaneDefinition: Record<string, unknown>
+    SplitHalfOutputRef: Record<string, unknown>
+    SplitHalfSummary: Record<string, unknown>
+    SplitConservationReport: Record<string, unknown>
+    SplitByPlaneMeasurementPayload: Record<string, unknown>
+    SpatialSplitByPlaneInput: Record<string, unknown>
+    SpatialSplitByPlaneOutput: Record<string, unknown>
+    WorkerSpatialSplitByPlanePayload: Record<string, unknown>
+    WorkerSpatialSplitByPlaneData: Record<string, unknown>
+    WorkerSpatialSplitByPlaneRequest: Record<string, unknown>
+    WorkerSpatialSplitByPlaneResponse: Record<string, unknown>
   }
 }
 
@@ -1637,6 +1668,52 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       WorkerSpatialResampleResponse: z.toJSONSchema(
         WorkerSpatialResampleResponseSchema,
+      ) as Record<string, unknown>,
+      PlaneOnPlaneSide: z.toJSONSchema(PlaneOnPlaneSideSchema) as Record<
+        string,
+        unknown
+      >,
+      SplitByPlaneOutputMode: z.toJSONSchema(
+        SplitByPlaneOutputModeSchema,
+      ) as Record<string, unknown>,
+      PlaneSplitSemantics: z.toJSONSchema(PlaneSplitSemanticsSchema) as Record<
+        string,
+        unknown
+      >,
+      SplitPlaneDefinition: z.toJSONSchema(
+        SplitPlaneDefinitionSchema,
+      ) as Record<string, unknown>,
+      SplitHalfOutputRef: z.toJSONSchema(SplitHalfOutputRefSchema) as Record<
+        string,
+        unknown
+      >,
+      SplitHalfSummary: z.toJSONSchema(SplitHalfSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      SplitConservationReport: z.toJSONSchema(
+        SplitConservationReportSchema,
+      ) as Record<string, unknown>,
+      SplitByPlaneMeasurementPayload: z.toJSONSchema(
+        SplitByPlaneMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      SpatialSplitByPlaneInput: z.toJSONSchema(
+        SpatialSplitByPlaneInputSchema,
+      ) as Record<string, unknown>,
+      SpatialSplitByPlaneOutput: z.toJSONSchema(
+        SpatialSplitByPlaneOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlanePayload: z.toJSONSchema(
+        WorkerSpatialSplitByPlanePayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlaneData: z.toJSONSchema(
+        WorkerSpatialSplitByPlaneDataSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlaneRequest: z.toJSONSchema(
+        WorkerSpatialSplitByPlaneRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerSpatialSplitByPlaneResponse: z.toJSONSchema(
+        WorkerSpatialSplitByPlaneResponseSchema,
       ) as Record<string, unknown>,
     },
   }

@@ -93,6 +93,7 @@ async function runCliSubprocess(
       {
         cwd: REPO_ROOT,
         timeout: 30_000,
+        maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...(env ?? {}) },
       },
     )
@@ -265,6 +266,7 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
       "spatial.inspectMesh",
       "spatial.reconstruct",
       "spatial.resample",
+      "spatial.splitByPlane",
       "spatial.transformPoint",
       "spatial.volume",
       "study.import",

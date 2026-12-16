@@ -123,6 +123,14 @@ import {
   SpatialReconstructOutputSchema,
   type SpatialResampleOutput,
   SpatialResampleOutputSchema,
+  type SpatialSplitByPlaneOutput,
+  SpatialSplitByPlaneOutputSchema,
+  type PlaneOnPlaneSide,
+  type PlaneSplitSemantics,
+  type SplitByPlaneOutputMode,
+  type SplitConservationReport,
+  type SplitHalfSummary,
+  type SplitPlaneDefinition,
   type SpatialTransformPointOutput,
   SpatialTransformPointOutputSchema,
   type SpatialAffineTransformStep,
@@ -187,6 +195,13 @@ export {
   type MeshRole,
   type SpatialInspectMeshOutput,
   type SpatialReconstructOutput,
+  type SpatialSplitByPlaneOutput,
+  type PlaneOnPlaneSide,
+  type PlaneSplitSemantics,
+  type SplitByPlaneOutputMode,
+  type SplitConservationReport,
+  type SplitHalfSummary,
+  type SplitPlaneDefinition,
 }
 
 export class MedicalSpatialApiError extends Error {
@@ -1206,6 +1221,74 @@ export interface SpatialResampleJobHandle {
   ) => Promise<SpatialResampleResult>
 }
 
+export interface SpatialSplitByPlaneOptions {
+  readonly segmentation: ArtifactRef
+  readonly segmentId: string
+  readonly planeOriginLPS: Vec3
+  readonly planeNormalLPS: Vec3
+  readonly frameId?: string
+  readonly planeCoordinateSystem?: string
+  readonly planeUnit?: string
+  readonly planeToleranceMm?: number
+  readonly onPlaneSide?: PlaneOnPlaneSide
+  readonly outputMode?: SplitByPlaneOutputMode
+  readonly positiveSegmentLabel?: string
+  readonly negativeSegmentLabel?: string
+  readonly positiveSegmentId?: string
+  readonly negativeSegmentId?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly measurementArtifactId?: string
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly displayState?: readonly DisplayLayerState[]
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialSplitByPlaneWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialSplitByPlaneResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: SpatialSplitByPlaneOutput
+  readonly outputMode: SplitByPlaneOutputMode
+  readonly segmentation: ArtifactRef
+  readonly measurement: ArtifactRef
+  readonly measurementAsset: AssetRef
+  readonly approvedHead: ArtifactRef | null
+  readonly draft: DraftRecord | null
+  readonly source: SegmentationOperandSummary
+  readonly sources: readonly ArtifactRef[]
+  readonly positive: SplitHalfSummary
+  readonly negative: SplitHalfSummary
+  readonly plane: SplitPlaneDefinition
+  readonly semantics: PlaneSplitSemantics
+  readonly conservation: SplitConservationReport
+  readonly grid: RegularGrid
+  readonly computedAt: string
+}
+
+export interface SpatialSplitByPlaneJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: SpatialSplitByPlaneWaitOptions,
+  ) => Promise<SpatialSplitByPlaneResult>
+}
+
 export interface DecodedSurfaceBinaryGeometry {
   readonly formatVersion: typeof SURFACE_BINARY_FORMAT_VERSION
   readonly vertexCount: number
@@ -1636,6 +1719,9 @@ export class ProjectClient {
     resample: (
       options: SpatialResampleOptions,
     ) => Promise<SpatialResampleJobHandle>
+    splitByPlane: (
+      options: SpatialSplitByPlaneOptions,
+    ) => Promise<SpatialSplitByPlaneJobHandle>
   }
 
   constructor(
@@ -1816,6 +1902,8 @@ export class ProjectClient {
         this.transformPoint(options),
       resample: (options: SpatialResampleOptions) =>
         this.submitSpatialResample(options),
+      splitByPlane: (options: SpatialSplitByPlaneOptions) =>
+        this.submitSpatialSplitByPlane(options),
     })
 
     Object.freeze(this)
@@ -2546,6 +2634,158 @@ export class ProjectClient {
     options: SpatialResampleOptions & SpatialResampleWaitOptions,
   ): Promise<SpatialResampleResult> {
     const handle = await this.submitSpatialResample(options)
+    return handle.waitForResult({
+      pollIntervalMs: options.pollIntervalMs,
+      timeoutMs: options.timeoutMs,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    })
+  }
+
+  async submitSpatialSplitByPlane(
+    options: SpatialSplitByPlaneOptions,
+  ): Promise<SpatialSplitByPlaneJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-split-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      segmentation: options.segmentation,
+      segmentId: options.segmentId,
+      planeOriginLPS: options.planeOriginLPS,
+      planeNormalLPS: options.planeNormalLPS,
+      ...(options.frameId !== undefined ? { frameId: options.frameId } : {}),
+      ...(options.planeCoordinateSystem !== undefined
+        ? { planeCoordinateSystem: options.planeCoordinateSystem }
+        : {}),
+      ...(options.planeUnit !== undefined
+        ? { planeUnit: options.planeUnit }
+        : {}),
+      ...(options.planeToleranceMm !== undefined
+        ? { planeToleranceMm: options.planeToleranceMm }
+        : {}),
+      ...(options.onPlaneSide !== undefined
+        ? { onPlaneSide: options.onPlaneSide }
+        : {}),
+      ...(options.outputMode !== undefined
+        ? { outputMode: options.outputMode }
+        : {}),
+      ...(options.positiveSegmentLabel !== undefined
+        ? { positiveSegmentLabel: options.positiveSegmentLabel }
+        : {}),
+      ...(options.negativeSegmentLabel !== undefined
+        ? { negativeSegmentLabel: options.negativeSegmentLabel }
+        : {}),
+      ...(options.positiveSegmentId !== undefined
+        ? { positiveSegmentId: options.positiveSegmentId }
+        : {}),
+      ...(options.negativeSegmentId !== undefined
+        ? { negativeSegmentId: options.negativeSegmentId }
+        : {}),
+      ...(options.name !== undefined ? { name: options.name } : {}),
+      ...(options.segmentationArtifactId !== undefined
+        ? { segmentationArtifactId: options.segmentationArtifactId }
+        : {}),
+      ...(options.measurementArtifactId !== undefined
+        ? { measurementArtifactId: options.measurementArtifactId }
+        : {}),
+      ...(options.draftId !== undefined ? { draftId: options.draftId } : {}),
+      ...(options.expectedHead !== undefined
+        ? { expectedHead: options.expectedHead }
+        : {}),
+      ...(options.displayState !== undefined
+        ? { displayState: options.displayState }
+        : {}),
+    }
+
+    const res = await this.executeOperation("spatial.splitByPlane", payload, {
+      idempotencyKey,
+      expectedLatestRevision: options.expectedLatestRevision,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message:
+          "Expected asynchronous job response from spatial.splitByPlane.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.splitByPlane",
+      })
+    }
+
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: SpatialSplitByPlaneWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `spatial.splitByPlane job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "spatial.splitByPlane",
+          })
+        }
+        const output = SpatialSplitByPlaneOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+          outputMode: output.outputMode,
+          segmentation: output.segmentation,
+          measurement: output.measurement,
+          measurementAsset: output.measurementAsset,
+          approvedHead: output.approvedHead,
+          draft: output.draft,
+          source: output.source,
+          sources: output.sources,
+          positive: output.positive,
+          negative: output.negative,
+          plane: output.plane,
+          semantics: output.semantics,
+          conservation: output.conservation,
+          grid: output.grid,
+          computedAt: output.computedAt,
+        }
+      },
+    }
+  }
+
+  async splitByPlane(
+    options: SpatialSplitByPlaneOptions & SpatialSplitByPlaneWaitOptions,
+  ): Promise<SpatialSplitByPlaneResult> {
+    const handle = await this.submitSpatialSplitByPlane(options)
     return handle.waitForResult({
       pollIntervalMs: options.pollIntervalMs,
       timeoutMs: options.timeoutMs,
