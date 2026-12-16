@@ -1,9 +1,13 @@
 import type {
   ArtifactRef,
   ExecEnvironmentLock,
+  ExecExecutionOutcome,
   ExecExpectedOutputs,
   ExecInputScope,
   ExecResourceBudget,
+  MaskBboxXYZHalfOpen,
+  RegularGrid,
+  VoxelDtype,
 } from "@medical-spatial/contracts"
 import { canonicalJsonStringify, sha256CanonicalJson } from "./canonical.js"
 
@@ -18,6 +22,10 @@ export interface ExecExecutorAvailabilityResult {
   readonly available: boolean
   readonly sandboxKind: string
   readonly reason?: string
+  readonly platform?: string
+  readonly enforcedControls?: readonly string[]
+  readonly unsupportedControls?: readonly string[]
+  readonly environmentLock?: ExecEnvironmentLock | null
 }
 
 /**
@@ -47,6 +55,84 @@ export interface ValidatedExecRequest {
   readonly expectedOutputs: ExecExpectedOutputs
 }
 
+export interface StagedResearchSegmentInput {
+  readonly segmentId: string
+  readonly segmentNumber: number
+  readonly label: string
+  readonly logicalMaskSha256: string
+  readonly maskBytes: Uint8Array
+  readonly maskSha256: string
+}
+
+export interface StagedResearchInputs {
+  readonly sourceVolume: ArtifactRef | null
+  readonly sourceVolumeDigestSha256: string | null
+  readonly sourceVolumeContentSha256: string | null
+  readonly sourceGrid: RegularGrid | null
+  readonly intensityUnit: string | null
+  readonly volumeDtype: VoxelDtype | null
+  readonly rescaleSlope?: number
+  readonly rescaleIntercept?: number
+  readonly sourceSegmentation: ArtifactRef | null
+  readonly sourceSegmentationContentDigestSha256: string | null
+  readonly roiIjk: MaskBboxXYZHalfOpen | null
+  readonly roiOffsetIjk: readonly [number, number, number] | null
+  readonly roiDimensionsXYZ: readonly [number, number, number] | null
+  readonly roiGrid: RegularGrid | null
+  readonly volumeRoiBytes: Uint8Array | null
+  readonly volumeRoiSha256: string | null
+  readonly segments: readonly StagedResearchSegmentInput[]
+  readonly verifiedInputDigestSha256: string
+}
+
+export interface CollectedResearchMeasurement {
+  readonly measurementKind: string
+  readonly unit?: string
+  readonly segmentId?: string
+  readonly name?: string
+  readonly data: Record<string, unknown>
+}
+
+export interface CollectedResearchMaskCandidate {
+  readonly targetSegmentId: string
+  readonly maskBytes: Uint8Array
+  readonly maskFileName: string
+  readonly format: "raw-u8" | "bitpacked"
+  readonly dtype: "uint8"
+  readonly dimensionsXYZ: readonly [number, number, number]
+  readonly offsetIjk: readonly [number, number, number]
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly targetSegmentNumber?: number
+  readonly targetSegmentLabel?: string
+  readonly name?: string
+}
+
+export interface CollectedResearchOutput {
+  readonly summary: Record<string, unknown>
+  readonly measurement?: CollectedResearchMeasurement | null
+  readonly maskCandidate?: CollectedResearchMaskCandidate | null
+  readonly rawResultBytes: Uint8Array
+  readonly totalOutputBytes: number
+}
+
+export interface ValidatedResearchPublishResult {
+  readonly outputArtifacts: readonly ArtifactRef[]
+  readonly validationSummary: Record<string, unknown>
+}
+
+/**
+ * Host-provided data bridge for controlled read-only input staging and
+ * unified Core result validation (`algorithm.readRoiInput` & `algorithm.submitResult`).
+ */
+export interface ExecDataStageBridge {
+  readonly stagingBaseDir: string
+  readAuthorizedInputs(): Promise<StagedResearchInputs>
+  validateAndPublishOutput(
+    output: CollectedResearchOutput,
+  ): Promise<ValidatedResearchPublishResult>
+}
+
 /**
  * Result returned by a ResearchExecutorAdapter implementation (mock or real MS-65 sandbox).
  * Core validates and persists this into `research_exec_receipts` and appends a step
@@ -54,6 +140,7 @@ export interface ValidatedExecRequest {
  */
 export interface ExecAdapterResult {
   readonly ok: boolean
+  readonly outcome?: ExecExecutionOutcome
   readonly sandboxKind: string
   readonly exitCode: number
   readonly durationMs: number
@@ -69,14 +156,17 @@ export interface ExecAdapterResult {
  * Pluggable research Python execution adapter boundary.
  *
  * - MS-64 supplies `MockResearchExecutorAdapter` to verify accept, reject, and unavailable branches.
- * - MS-65 supplies the real isolated Python executor (`uv` locked environment, read-only mounted
- *   inputs, temp output dir, network disabled, CPU/memory/duration/output enforcement).
+ * - MS-65 supplies `IsolatedPythonResearchExecutorAdapter` (`uv` locked environment, read-only staged
+ *   inputs, temp output dir, network disabled, CPU/memory/duration/output enforcement, Core validation).
  */
 export interface ResearchExecutorAdapter {
   checkAvailability(): Promise<ExecExecutorAvailabilityResult>
   execute(
     request: ValidatedExecRequest,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal
+      readonly dataBridge?: ExecDataStageBridge
+    },
   ): Promise<ExecAdapterResult>
 }
 
@@ -137,11 +227,15 @@ export class MockResearchExecutorAdapter implements ResearchExecutorAdapter {
 
   async execute(
     request: ValidatedExecRequest,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal
+      readonly dataBridge?: ExecDataStageBridge
+    },
   ): Promise<ExecAdapterResult> {
     if (options?.signal?.aborted) {
       return {
         ok: false,
+        outcome: "cancelled",
         sandboxKind: this.sandboxKind,
         exitCode: 130,
         durationMs: 0,
@@ -149,6 +243,7 @@ export class MockResearchExecutorAdapter implements ResearchExecutorAdapter {
         outputByteLength: 0,
         summary: {
           mode: "mock",
+          outcome: "cancelled",
           aborted: true,
           bindingDigestSha256: request.bindingDigestSha256,
         },
@@ -177,6 +272,7 @@ export class MockResearchExecutorAdapter implements ResearchExecutorAdapter {
       }
       return {
         ok: false,
+        outcome: "failed",
         sandboxKind: this.sandboxKind,
         exitCode: 1,
         durationMs: elapsedMs,
@@ -213,6 +309,7 @@ export class MockResearchExecutorAdapter implements ResearchExecutorAdapter {
 
     return {
       ok: true,
+      outcome: "succeeded",
       sandboxKind: this.sandboxKind,
       exitCode: 0,
       durationMs: elapsedMs,
@@ -225,15 +322,4 @@ export class MockResearchExecutorAdapter implements ResearchExecutorAdapter {
       outputArtifacts: [],
     }
   }
-}
-
-export function resolveDefaultResearchExecutorAdapter(): ResearchExecutorAdapter {
-  const envMode = process.env.MS_RESEARCH_EXECUTOR_MODE?.trim().toLowerCase()
-  if (envMode === "unavailable") {
-    return new MockResearchExecutorAdapter({ mode: "unavailable" })
-  }
-  if (envMode === "fail_execution") {
-    return new MockResearchExecutorAdapter({ mode: "fail_execution" })
-  }
-  return new MockResearchExecutorAdapter({ mode: "accept" })
 }
