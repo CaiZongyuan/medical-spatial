@@ -5,6 +5,7 @@ import {
   DistanceMeasurementPayloadSchema,
   MeasurementPayloadSchema,
   MeshPayloadSchema,
+  NiftiSegmentationPayloadSchema,
   type ReviewRequestRecord,
   type RevisionRecord,
   SegmentationPayloadSchema,
@@ -72,15 +73,24 @@ export function assertRevisionSegmentsAuthorizedForPrincipal(params: {
 
   if (rev.kind === "segmentation") {
     const parsed = SegmentationPayloadSchema.safeParse(rev.payload)
-    if (!parsed.success) {
-      failClosed()
+    if (parsed.success) {
+      assertSegmentsAllowedForPrincipal(
+        principal,
+        parsed.data.segments.map((s) => s.segmentId),
+        actionVerb,
+      )
       return
     }
-    assertSegmentsAllowedForPrincipal(
-      principal,
-      parsed.data.segments.map((s) => s.segmentId),
-      actionVerb,
-    )
+    const parsedNifti = NiftiSegmentationPayloadSchema.safeParse(rev.payload)
+    if (parsedNifti.success) {
+      assertSegmentsAllowedForPrincipal(
+        principal,
+        parsedNifti.data.segments.map((s) => s.segmentId),
+        actionVerb,
+      )
+      return
+    }
+    failClosed()
     return
   }
 

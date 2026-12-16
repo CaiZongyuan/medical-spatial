@@ -54,6 +54,51 @@ import {
 } from "./segment-scope.js"
 import type { WorkspaceStore } from "./store.js"
 
+function resolveEffectivePrincipalForGrant(params: {
+  readonly principal: AuthPrincipal
+  readonly grant: CommentGrantRecord | null
+  readonly actionVerb: string
+}): AuthPrincipal {
+  const { principal, grant, actionVerb } = params
+  const principalAllowed = getPrincipalAllowedSegments(principal)
+  const grantAllowed =
+    grant && grant.allowedSegments.length > 0 ? grant.allowedSegments : null
+
+  if (principalAllowed === null && grantAllowed === null) {
+    return principal
+  }
+  if (principalAllowed === null && grantAllowed !== null) {
+    return {
+      ...principal,
+      allowedSegments: [...grantAllowed],
+    }
+  }
+  if (principalAllowed !== null && grantAllowed === null) {
+    return principal
+  }
+
+  // Both principal and bound comment grant restrict segments: enforce strict intersection (fail closed if empty).
+  const grantSet = new Set(grantAllowed!)
+  const intersected = principalAllowed!.filter((segId) => grantSet.has(segId))
+  if (intersected.length === 0) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Principal "${principal.actorId}" has no overlapping segment scope with comment grant "${grant!.grantId}" to ${actionVerb}.`,
+      {
+        details: {
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          grantId: grant!.grantId,
+          allowedSegments: [],
+        },
+      },
+    )
+  }
+  return {
+    ...principal,
+    allowedSegments: intersected,
+  }
+}
+
 function assertArtifactRefAuthorizedForRun(params: {
   readonly principal: AuthPrincipal
   readonly store: WorkspaceStore
@@ -109,6 +154,7 @@ export function assertRunEventAuthorizedForPrincipal(params: {
   readonly projectId: string
   readonly event: ResearchRunEventRecord
   readonly actionVerb?: string
+  readonly boundGrant?: CommentGrantRecord | null
 }): void {
   const { principal, store, projectId, event } = params
   const actionVerb = params.actionVerb ?? "read run event for"
@@ -127,11 +173,28 @@ export function assertRunEventAuthorizedForPrincipal(params: {
     )
   }
 
-  if (getPrincipalAllowedSegments(principal) === null) return
+  let grant: CommentGrantRecord | null = params.boundGrant ?? null
+  if (params.boundGrant === undefined) {
+    const grantId =
+      (typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+        ? principal.commentGrantId.trim()
+        : null) ??
+      store.getResearchRun(event.runId)?.commentGrantId ??
+      null
+    grant = grantId ? store.getCommentGrant(grantId) : null
+  }
+
+  const effectivePrincipal = resolveEffectivePrincipalForGrant({
+    principal,
+    grant,
+    actionVerb,
+  })
+  if (getPrincipalAllowedSegments(effectivePrincipal) === null) return
 
   for (const ref of event.inputs) {
     assertArtifactRefAuthorizedForRun({
-      principal,
+      principal: effectivePrincipal,
       store,
       projectId,
       artifact: ref,
@@ -141,7 +204,7 @@ export function assertRunEventAuthorizedForPrincipal(params: {
   }
   for (const ref of event.outputs) {
     assertArtifactRefAuthorizedForRun({
-      principal,
+      principal: effectivePrincipal,
       store,
       projectId,
       artifact: ref,
@@ -166,7 +229,7 @@ export function assertRunEventAuthorizedForPrincipal(params: {
         )
       }
       assertReviewSegmentsAuthorizedForPrincipal({
-        principal,
+        principal: effectivePrincipal,
         store,
         review,
         actionVerb,
@@ -175,7 +238,7 @@ export function assertRunEventAuthorizedForPrincipal(params: {
   }
   if (event.observationRef?.imageAssetId) {
     assertAssetSegmentsAuthorizedForPrincipal({
-      principal,
+      principal: effectivePrincipal,
       store,
       assetId: event.observationRef.imageAssetId,
       actionVerb,
@@ -206,6 +269,7 @@ export function assertRunAuthorizedForPrincipal(params: {
     )
   }
 
+  let boundGrant: CommentGrantRecord | null = null
   if (
     typeof principal.commentGrantId === "string" &&
     principal.commentGrantId.trim().length > 0
@@ -252,19 +316,28 @@ export function assertRunAuthorizedForPrincipal(params: {
         },
       )
     }
+    boundGrant = grant
+  } else if (run.commentGrantId) {
+    boundGrant = store.getCommentGrant(run.commentGrantId)
   }
 
-  if (getPrincipalAllowedSegments(principal) !== null) {
+  const effectivePrincipal = resolveEffectivePrincipalForGrant({
+    principal,
+    grant: boundGrant,
+    actionVerb,
+  })
+
+  if (getPrincipalAllowedSegments(effectivePrincipal) !== null) {
     for (const pinned of run.inputRevisions) {
       if (pinned.segmentIds.length > 0) {
         assertSegmentsAllowedForPrincipal(
-          principal,
+          effectivePrincipal,
           pinned.segmentIds,
           actionVerb,
         )
       }
       assertArtifactRefAuthorizedForRun({
-        principal,
+        principal: effectivePrincipal,
         store,
         projectId,
         artifact: pinned.artifact,
@@ -277,19 +350,8 @@ export function assertRunAuthorizedForPrincipal(params: {
       const comment = store.getComment(run.commentId)
       if (comment && comment.segmentIds.length > 0) {
         assertSegmentsAllowedForPrincipal(
-          principal,
+          effectivePrincipal,
           comment.segmentIds,
-          actionVerb,
-        )
-      }
-    }
-
-    if (run.commentGrantId) {
-      const grant = store.getCommentGrant(run.commentGrantId)
-      if (grant && grant.allowedSegments.length > 0) {
-        assertSegmentsAllowedForPrincipal(
-          principal,
-          grant.allowedSegments,
           actionVerb,
         )
       }
@@ -299,7 +361,7 @@ export function assertRunAuthorizedForPrincipal(params: {
       const review = store.getReviewRequest(reviewId)
       if (review) {
         assertReviewSegmentsAuthorizedForPrincipal({
-          principal,
+          principal: effectivePrincipal,
           store,
           review,
           actionVerb,
@@ -313,11 +375,12 @@ export function assertRunAuthorizedForPrincipal(params: {
     })
     for (const evt of events) {
       assertRunEventAuthorizedForPrincipal({
-        principal,
+        principal: effectivePrincipal,
         store,
         projectId,
         event: evt,
         actionVerb,
+        boundGrant,
       })
     }
   }
@@ -336,6 +399,7 @@ function resolveCommentBindingForCreate(params: {
   readonly deliveryId: string | null
   readonly commentGrantId: string | null
   readonly grant: CommentGrantRecord | null
+  readonly effectivePrincipal: AuthPrincipal
 } {
   const { principal, store, projectId, requireExists } = params
 
@@ -500,14 +564,13 @@ function resolveCommentBindingForCreate(params: {
     }
     deliveryId = grant.deliveryId
     commentId = grant.commentId
-    if (grant.allowedSegments.length > 0) {
-      assertSegmentsAllowedForPrincipal(
-        principal,
-        grant.allowedSegments,
-        "bind run to",
-      )
-    }
   }
+
+  const effectivePrincipal = resolveEffectivePrincipalForGrant({
+    principal,
+    grant,
+    actionVerb: "bind run to",
+  })
 
   if (commentId) {
     const comment = store.getComment(commentId)
@@ -529,7 +592,7 @@ function resolveCommentBindingForCreate(params: {
       }
       if (comment.segmentIds.length > 0) {
         assertSegmentsAllowedForPrincipal(
-          principal,
+          effectivePrincipal,
           comment.segmentIds,
           "bind run to",
         )
@@ -542,6 +605,7 @@ function resolveCommentBindingForCreate(params: {
     deliveryId,
     commentGrantId: grantId,
     grant,
+    effectivePrincipal,
   }
 }
 
@@ -603,13 +667,32 @@ export function registerBuiltinRunOperations(
       if (rawInput === null || typeof rawInput !== "object") return
       const store = resolveStore(workspaceId)
       const raw = rawInput as {
+        runId?: unknown
         inputRevisions?: unknown
         commentId?: unknown
         deliveryId?: unknown
         commentGrantId?: unknown
       }
 
-      resolveCommentBindingForCreate({
+      // B2: Check existing runId ownership (projectId, commentGrantId, segment scope) strictly BEFORE Step 2 idempotency
+      let existingRun: ResearchRunRecord | null = null
+      if (typeof raw.runId === "string" && raw.runId.trim().length > 0) {
+        const parsedRunId = SafeIdSchema.safeParse(raw.runId.trim())
+        if (parsedRunId.success) {
+          existingRun = store.getResearchRun(parsedRunId.data)
+          if (existingRun) {
+            assertRunAuthorizedForPrincipal({
+              principal,
+              store,
+              projectId,
+              run: existingRun,
+              actionVerb: "create",
+            })
+          }
+        }
+      }
+
+      const commentBinding = resolveCommentBindingForCreate({
         principal,
         store,
         projectId,
@@ -619,19 +702,40 @@ export function registerBuiltinRunOperations(
         requireExists: false,
       })
 
+      if (
+        existingRun &&
+        commentBinding.commentGrantId !== null &&
+        existingRun.commentGrantId !== commentBinding.commentGrantId
+      ) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Run "${existingRun.runId}" is bound to comment grant "${existingRun.commentGrantId ?? "none"}", not "${commentBinding.commentGrantId}".`,
+          {
+            details: {
+              reason: "COMMENT_GRANT_MISMATCH",
+              runId: existingRun.runId,
+              grantId: commentBinding.commentGrantId,
+              runCommentGrantId: existingRun.commentGrantId,
+            },
+          },
+        )
+      }
+
+      // B1: Enforce strict intersection of principal.allowedSegments and bound commentGrant.allowedSegments
+      const effectivePrincipal = commentBinding.effectivePrincipal
       if (Array.isArray(raw.inputRevisions)) {
         for (const item of raw.inputRevisions) {
           const parsed = ResearchRunInputRevisionInputSchema.safeParse(item)
           if (!parsed.success) continue
           if (parsed.data.segmentIds && parsed.data.segmentIds.length > 0) {
             assertSegmentsAllowedForPrincipal(
-              principal,
+              effectivePrincipal,
               parsed.data.segmentIds,
               "pin input revision for",
             )
           }
           assertArtifactRefAuthorizedForRun({
-            principal,
+            principal: effectivePrincipal,
             store,
             projectId,
             artifact: parsed.data.artifact,
@@ -657,6 +761,19 @@ export function registerBuiltinRunOperations(
         )
       }
 
+      if (input.runId) {
+        const existingRun = ctx.store.getResearchRun(input.runId)
+        if (existingRun) {
+          assertRunAuthorizedForPrincipal({
+            principal: ctx.principal,
+            store: ctx.store,
+            projectId: ctx.projectId,
+            run: existingRun,
+            actionVerb: "create",
+          })
+        }
+      }
+
       const commentBinding = resolveCommentBindingForCreate({
         principal: ctx.principal,
         store: ctx.store,
@@ -667,17 +784,18 @@ export function registerBuiltinRunOperations(
         requireExists: true,
       })
 
+      const effectivePrincipal = commentBinding.effectivePrincipal
       const pinnedRevisions: ResearchRunInputRevision[] = []
       for (const entry of input.inputRevisions) {
         if (entry.segmentIds && entry.segmentIds.length > 0) {
           assertSegmentsAllowedForPrincipal(
-            ctx.principal,
+            effectivePrincipal,
             entry.segmentIds,
             "pin input revision for",
           )
         }
         assertArtifactRefAuthorizedForRun({
-          principal: ctx.principal,
+          principal: effectivePrincipal,
           store: ctx.store,
           projectId: ctx.projectId,
           artifact: entry.artifact,
@@ -784,12 +902,49 @@ export function registerBuiltinRunOperations(
         observationRef?: unknown
       }
 
-      // Check ask-intent write/review guard strictly before Step 2 idempotency
-      const boundGrantId =
-        principal.commentGrantId?.trim() || run?.commentGrantId || null
+      // Check principal grant validity and ask-intent write/review guard strictly before Step 2 idempotency
+      const principalGrantId =
+        typeof principal.commentGrantId === "string" &&
+        principal.commentGrantId.trim().length > 0
+          ? principal.commentGrantId.trim()
+          : null
+      if (principalGrantId && !run) {
+        const pGrant = store.getCommentGrant(principalGrantId)
+        if (!pGrant || pGrant.status !== "active") {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment grant "${principalGrantId}" is inactive or missing.`,
+            {
+              details: {
+                reason: "COMMENT_GRANT_INACTIVE",
+                grantId: principalGrantId,
+              },
+            },
+          )
+        }
+        if (pGrant.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment grant "${principalGrantId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_GRANT",
+                grantId: principalGrantId,
+                projectId,
+              },
+            },
+          )
+        }
+      }
+      const boundGrantId = principalGrantId ?? run?.commentGrantId ?? null
       const boundGrant = boundGrantId
         ? store.getCommentGrant(boundGrantId)
         : null
+      const effectivePrincipal = resolveEffectivePrincipalForGrant({
+        principal,
+        grant: boundGrant,
+        actionVerb: "record step on",
+      })
       if (boundGrant && boundGrant.intent === "ask") {
         if (typeof raw.reviewId === "string" && raw.reviewId.trim().length > 0) {
           throw new CoreStoreError(
@@ -832,7 +987,7 @@ export function registerBuiltinRunOperations(
           const parsed = ArtifactRefSchema.safeParse(item)
           if (!parsed.success) continue
           assertArtifactRefAuthorizedForRun({
-            principal,
+            principal: effectivePrincipal,
             store,
             projectId,
             artifact: parsed.data,
@@ -847,7 +1002,7 @@ export function registerBuiltinRunOperations(
           const parsed = ArtifactRefSchema.safeParse(item)
           if (!parsed.success) continue
           assertArtifactRefAuthorizedForRun({
-            principal,
+            principal: effectivePrincipal,
             store,
             projectId,
             artifact: parsed.data,
@@ -896,7 +1051,7 @@ export function registerBuiltinRunOperations(
               )
             }
             assertReviewSegmentsAuthorizedForPrincipal({
-              principal,
+              principal: effectivePrincipal,
               store,
               review,
               actionVerb: "link review on",
@@ -949,7 +1104,7 @@ export function registerBuiltinRunOperations(
             )
           }
           assertAssetSegmentsAuthorizedForPrincipal({
-            principal,
+            principal: effectivePrincipal,
             store,
             assetId,
             actionVerb: "link observation asset on",
@@ -980,10 +1135,22 @@ export function registerBuiltinRunOperations(
         run: existingRun,
         actionVerb: "record step on",
       })
+      const boundGrantId =
+        ctx.principal.commentGrantId?.trim() ||
+        existingRun.commentGrantId ||
+        null
+      const boundGrant = boundGrantId
+        ? ctx.store.getCommentGrant(boundGrantId)
+        : null
+      const effectivePrincipal = resolveEffectivePrincipalForGrant({
+        principal: ctx.principal,
+        grant: boundGrant,
+        actionVerb: "record step on",
+      })
 
       for (const ref of input.inputs) {
         assertArtifactRefAuthorizedForRun({
-          principal: ctx.principal,
+          principal: effectivePrincipal,
           store: ctx.store,
           projectId: ctx.projectId,
           artifact: ref,
@@ -993,7 +1160,7 @@ export function registerBuiltinRunOperations(
       }
       for (const ref of input.outputs) {
         assertArtifactRefAuthorizedForRun({
-          principal: ctx.principal,
+          principal: effectivePrincipal,
           store: ctx.store,
           projectId: ctx.projectId,
           artifact: ref,
@@ -1054,7 +1221,7 @@ export function registerBuiltinRunOperations(
           )
         }
         assertReviewSegmentsAuthorizedForPrincipal({
-          principal: ctx.principal,
+          principal: effectivePrincipal,
           store: ctx.store,
           review,
           actionVerb: "link review on",
@@ -1116,7 +1283,7 @@ export function registerBuiltinRunOperations(
           )
         }
         assertAssetSegmentsAuthorizedForPrincipal({
-          principal: ctx.principal,
+          principal: effectivePrincipal,
           store: ctx.store,
           assetId,
           actionVerb: "link observation asset on",
@@ -1412,31 +1579,75 @@ export function registerBuiltinRunOperations(
     idempotencyRequired: false,
     projectScoped: true,
     assertAuthorized: ({
+      principal,
       workspaceId,
       projectId,
       rawInput,
       resolveStore,
     }) => {
       if (!projectId) return
-      if (rawInput === null || typeof rawInput !== "object") return
       const store = resolveStore(workspaceId)
+      let boundGrant: CommentGrantRecord | null = null
+      if (
+        typeof principal.commentGrantId === "string" &&
+        principal.commentGrantId.trim().length > 0
+      ) {
+        const grantId = principal.commentGrantId.trim()
+        const grant = store.getCommentGrant(grantId)
+        if (!grant || grant.status !== "active") {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment grant "${grantId}" is inactive or missing.`,
+            { details: { reason: "COMMENT_GRANT_INACTIVE", grantId } },
+          )
+        }
+        if (grant.projectId !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Comment grant "${grantId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_GRANT",
+                grantId,
+                projectId,
+              },
+            },
+          )
+        }
+        boundGrant = grant
+      }
+      const effectivePrincipal = resolveEffectivePrincipalForGrant({
+        principal,
+        grant: boundGrant,
+        actionVerb: "list runs in",
+      })
+      if (rawInput === null || typeof rawInput !== "object") return
       const raw = rawInput as { commentId?: unknown; deliveryId?: unknown }
       if (typeof raw.commentId === "string" && raw.commentId.trim().length > 0) {
         const parsed = SafeIdSchema.safeParse(raw.commentId.trim())
         if (parsed.success) {
           const comment = store.getComment(parsed.data)
-          if (comment && comment.projectId !== projectId) {
-            throw new CoreStoreError(
-              "PERMISSION_DENIED",
-              `Comment "${parsed.data}" does not belong to project "${projectId}".`,
-              {
-                details: {
-                  reason: "CROSS_PROJECT_COMMENT",
-                  commentId: parsed.data,
-                  projectId,
+          if (comment) {
+            if (comment.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Comment "${parsed.data}" does not belong to project "${projectId}".`,
+                {
+                  details: {
+                    reason: "CROSS_PROJECT_COMMENT",
+                    commentId: parsed.data,
+                    projectId,
+                  },
                 },
-              },
-            )
+              )
+            }
+            if (comment.segmentIds.length > 0) {
+              assertSegmentsAllowedForPrincipal(
+                effectivePrincipal,
+                comment.segmentIds,
+                "list runs for",
+              )
+            }
           }
         }
       }
@@ -1447,18 +1658,25 @@ export function registerBuiltinRunOperations(
         const parsed = SafeIdSchema.safeParse(raw.deliveryId.trim())
         if (parsed.success) {
           const grant = store.getCommentGrantByDeliveryId(parsed.data)
-          if (grant && grant.projectId !== projectId) {
-            throw new CoreStoreError(
-              "PERMISSION_DENIED",
-              `Delivery "${parsed.data}" does not belong to project "${projectId}".`,
-              {
-                details: {
-                  reason: "CROSS_PROJECT_DELIVERY",
-                  deliveryId: parsed.data,
-                  projectId,
+          if (grant) {
+            if (grant.projectId !== projectId) {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Delivery "${parsed.data}" does not belong to project "${projectId}".`,
+                {
+                  details: {
+                    reason: "CROSS_PROJECT_DELIVERY",
+                    deliveryId: parsed.data,
+                    projectId,
+                  },
                 },
-              },
-            )
+              )
+            }
+            resolveEffectivePrincipalForGrant({
+              principal: effectivePrincipal,
+              grant,
+              actionVerb: "list runs for",
+            })
           }
         }
       }
@@ -1482,10 +1700,14 @@ export function registerBuiltinRunOperations(
         cursor: input.cursor,
       })
 
-      // Filter by principal.allowedSegments if restricted
-      const hasSegmentRestriction =
+      // Filter by effective principal & bound comment grant segment authorization scope
+      const hasPrincipalRestriction =
         getPrincipalAllowedSegments(ctx.principal) !== null
-      const visibleItems = hasSegmentRestriction
+      const needsScopeFilter =
+        hasPrincipalRestriction ||
+        boundGrantId !== undefined ||
+        page.items.some((run) => run.commentGrantId !== null)
+      const visibleItems = needsScopeFilter
         ? page.items.filter((run) => {
             try {
               assertRunAuthorizedForPrincipal({
@@ -1501,15 +1723,15 @@ export function registerBuiltinRunOperations(
             }
           })
         : page.items
+      const filteredOut =
+        hasPrincipalRestriction || visibleItems.length !== page.items.length
 
       return RunListOutputSchema.parse({
         schemaVersion: SCHEMA_VERSION,
         workspaceId: ctx.workspaceId,
         projectId: ctx.projectId,
-        totalCount: hasSegmentRestriction
-          ? visibleItems.length
-          : page.totalCount,
-        nextCursor: hasSegmentRestriction ? null : page.nextCursor,
+        totalCount: filteredOut ? visibleItems.length : page.totalCount,
+        nextCursor: filteredOut ? null : page.nextCursor,
         items: visibleItems,
       })
     },

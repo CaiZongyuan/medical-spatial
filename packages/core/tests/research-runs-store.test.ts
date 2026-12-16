@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -22,6 +22,7 @@ import {
   SPATIAL_DISTANCE_MEASUREMENT_KIND,
   SPATIAL_SPLIT_BY_PLANE_ALGORITHM_ID,
   SPATIAL_SPLIT_BY_PLANE_ALGORITHM_VERSION,
+  SafeRunParamsSchema,
   SplitByPlaneMeasurementPayloadSchema,
   containsLocalFilesystemPath,
 } from "@medical-spatial/contracts"
@@ -1767,5 +1768,510 @@ describe("MS-38 Research Runs — Migration v7, Monotonic Events, D03 Auth & Ato
 
     // Also verify CoreStoreError export works cleanly
     expect(CoreStoreError).toBeDefined()
+  })
+
+  it("enforces B1 (commentGrant.allowedSegments intersection even when principal.allowedSegments is unset/wider), B2 (run.create existing runId ownership BEFORE idempotency -> 403 not 409), and tightened SafeRunParamsSchema", async () => {
+    const dir = makeTempDir("ms38-b1-b2-")
+    const store = WorkspaceStore.open({ workspaceDir: dir, workspaceId: "ws-b12" })
+    openStores.push(store)
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+    )
+
+    const clinicianA = makePrincipal("clinician-a", ALL_PERMS, {
+      actorType: "human",
+      allowedWorkspaces: ["ws-b12"],
+      allowedProjects: ["proj-a"],
+    })
+    const clinicianB = makePrincipal("clinician-b", ALL_PERMS, {
+      actorType: "human",
+      allowedWorkspaces: ["ws-b12"],
+      allowedProjects: ["proj-b"],
+    })
+    store.createProject({ projectId: "proj-a", name: "Project A" })
+    store.createProject({ projectId: "proj-b", name: "Project B" })
+    const fixA = seedProjectFixtures(store, "proj-a", "b12a")
+    const fixB = seedProjectFixtures(store, "proj-b", "b12b")
+
+    // Seed an export asset in proj-a scoped specifically to seg-liver to test observationRef.imageAssetId enforcement
+    const obsBytes = Buffer.from("fake-png-liver-overlay")
+    const obsSha = createHash("sha256").update(obsBytes).digest("hex")
+    const liverObsAssetId = `exp-112233445566-${obsSha}`
+    const exportDir = join(dir, "exports", "exp-liver-obs")
+    const indexDir = join(
+      dir,
+      "exports",
+      "_index",
+      obsSha.slice(0, 2),
+      obsSha.slice(2, 4),
+    )
+    mkdirSync(exportDir, { recursive: true })
+    mkdirSync(indexDir, { recursive: true })
+    writeFileSync(join(exportDir, "slice-liver.png"), obsBytes)
+    writeFileSync(
+      join(indexDir, `${liverObsAssetId}.json`),
+      JSON.stringify({
+        assetId: liverObsAssetId,
+        sha256: obsSha,
+        mediaType: "image/png",
+        byteLength: obsBytes.byteLength,
+        projectId: "proj-a",
+        exportId: "exp-liver-obs",
+        fileName: "slice-liver.png",
+        segmentIds: ["seg-liver"],
+      }),
+      "utf8",
+    )
+
+    // Create comment + two edit grants: cgrant-tumor-only (allowedSegments: ["seg-tumor"]) and cgrant-other (allowedSegments: ["seg-tumor"])
+    await registry.execute({
+      operationId: "comment.create",
+      principal: clinicianA,
+      workspaceId: "ws-b12",
+      projectId: "proj-a",
+      idempotencyKey: "k-cmt-b12",
+      input: {
+        commentId: "cmt-b12",
+        volume: fixA.volumeRef,
+        target: fixA.segTumorOnlyRef,
+        segmentId: "seg-tumor",
+        frameId: "frame-b12a",
+        anchor: { kind: "point", pointLPS: [4, 4, 2] },
+        message: "Restrict edits strictly to seg-tumor.",
+      },
+    })
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinicianA,
+      workspaceId: "ws-b12",
+      projectId: "proj-a",
+      idempotencyKey: "k-send-b12-1",
+      input: {
+        commentId: "cmt-b12",
+        intent: "edit",
+        grantId: "cgrant-tumor-only",
+        deliveryId: "cdeliv-tumor-only",
+        allowedSegments: ["seg-tumor"],
+        roi: { roiIjk: [2, 7, 2, 7, 2, 3] },
+      },
+    })
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinicianA,
+      workspaceId: "ws-b12",
+      projectId: "proj-a",
+      idempotencyKey: "k-send-b12-2",
+      input: {
+        commentId: "cmt-b12",
+        intent: "edit",
+        grantId: "cgrant-other",
+        deliveryId: "cdeliv-other",
+        allowedSegments: ["seg-tumor"],
+        roi: { roiIjk: [2, 7, 2, 7, 2, 3] },
+      },
+    })
+
+    // Principals:
+    // 1. unsetAllowedPrincipal: allowedSegments is UNSET, bound to cgrant-tumor-only
+    const unsetAllowedPrincipal = makePrincipal("agent-unset-seg", ALL_PERMS, {
+      actorType: "agent",
+      allowedWorkspaces: ["ws-b12"],
+      allowedProjects: ["proj-a"],
+      commentGrantId: "cgrant-tumor-only",
+    })
+    // 2. widerAllowedPrincipal: allowedSegments is WIDER (["seg-tumor", "seg-liver"]), bound to cgrant-tumor-only
+    const widerAllowedPrincipal = makePrincipal("agent-wider-seg", ALL_PERMS, {
+      actorType: "agent",
+      allowedWorkspaces: ["ws-b12"],
+      allowedProjects: ["proj-a"],
+      allowedSegments: ["seg-tumor", "seg-liver"],
+      commentGrantId: "cgrant-tumor-only",
+    })
+    // 3. disjointPrincipal: allowedSegments is DISJOINT (["seg-liver"]), bound to cgrant-tumor-only
+    const disjointPrincipal = makePrincipal("agent-disjoint-seg", ALL_PERMS, {
+      actorType: "agent",
+      allowedWorkspaces: ["ws-b12"],
+      allowedProjects: ["proj-a"],
+      allowedSegments: ["seg-liver"],
+      commentGrantId: "cgrant-tumor-only",
+    })
+    // 4. otherGrantPrincipal: bound to cgrant-other
+    const otherGrantPrincipal = makePrincipal("agent-other-grant", ALL_PERMS, {
+      actorType: "agent",
+      allowedWorkspaces: ["ws-b12"],
+      allowedProjects: ["proj-a"],
+      commentGrantId: "cgrant-other",
+    })
+
+    // --- B1.1: Disjoint intersection fails closed immediately even on volume-only run.create ---
+    await expect(
+      registry.execute({
+        operationId: "run.create",
+        principal: disjointPrincipal,
+        workspaceId: "ws-b12",
+        projectId: "proj-a",
+        idempotencyKey: "k-disjoint-create",
+        input: {
+          runId: "run-disjoint",
+          title: "Disjoint scope attempt",
+          inputRevisions: [{ role: "volume", artifact: fixA.volumeRef }],
+          commentGrantId: "cgrant-tumor-only",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+    })
+
+    // --- B1.2: run.create rejects out-of-grant segments (inputRevisions artifact AND explicit segmentIds)
+    //     for BOTH unset principal.allowedSegments AND wider principal.allowedSegments ---
+    for (const [label, actor] of [
+      ["unset", unsetAllowedPrincipal],
+      ["wider", widerAllowedPrincipal],
+    ] as const) {
+      // Out-of-scope artifact (segRef contains seg-liver)
+      await expect(
+        registry.execute({
+          operationId: "run.create",
+          principal: actor,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: `k-b1-create-art-${label}`,
+          input: {
+            runId: `run-b1-art-${label}`,
+            title: "Out-of-grant seg artifact",
+            inputRevisions: [{ role: "segmentation", artifact: fixA.segRef }],
+            commentGrantId: "cgrant-tumor-only",
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          segmentId: "seg-liver",
+        }),
+      })
+
+      // Out-of-scope explicit segmentIds on volume/seg entry
+      await expect(
+        registry.execute({
+          operationId: "run.create",
+          principal: actor,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: `k-b1-create-segid-${label}`,
+          input: {
+            runId: `run-b1-segid-${label}`,
+            title: "Out-of-grant segmentIds",
+            inputRevisions: [
+              {
+                role: "segmentation",
+                artifact: fixA.segTumorOnlyRef,
+                segmentIds: ["seg-liver"],
+              },
+            ],
+            commentGrantId: "cgrant-tumor-only",
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          segmentId: "seg-liver",
+        }),
+      })
+    }
+
+    // Create a legitimate run bound to cgrant-tumor-only (seg-tumor only)
+    const createdOk = await registry.execute({
+      operationId: "run.create",
+      principal: unsetAllowedPrincipal,
+      workspaceId: "ws-b12",
+      projectId: "proj-a",
+      idempotencyKey: "k-b12-valid-create",
+      input: {
+        runId: "run-b12-valid",
+        title: "Valid tumor-scoped run",
+        inputRevisions: [
+          { role: "volume", artifact: fixA.volumeRef },
+          {
+            role: "segmentation",
+            artifact: fixA.segTumorOnlyRef,
+            segmentIds: ["seg-tumor"],
+          },
+        ],
+        commentGrantId: "cgrant-tumor-only",
+      },
+    })
+    expect(createdOk.kind).toBe("sync")
+
+    // Reusing an ALREADY-SUCCEEDED idempotencyKey with out-of-grant seg-liver in run.create MUST still fail 403 BEFORE idempotency (never 409)!
+    await expect(
+      registry.execute({
+        operationId: "run.create",
+        principal: widerAllowedPrincipal,
+        workspaceId: "ws-b12",
+        projectId: "proj-a",
+        idempotencyKey: "k-b12-valid-create",
+        input: {
+          runId: "run-b12-valid-2",
+          title: "Idempotency probe with out-of-grant seg",
+          inputRevisions: [{ role: "segmentation", artifact: fixA.segRef }],
+          commentGrantId: "cgrant-tumor-only",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+    })
+
+    // Record one valid step so we have an existing step idempotencyKey to test D03 auth-before-idempotency
+    const validStepRes = await registry.execute({
+      operationId: "run.recordStep",
+      principal: unsetAllowedPrincipal,
+      workspaceId: "ws-b12",
+      projectId: "proj-a",
+      idempotencyKey: "k-b12-valid-step",
+      input: {
+        runId: "run-b12-valid",
+        stepId: "step-tumor-ok",
+        operationId: "spatial.volume",
+        inputs: [fixA.segTumorOnlyRef],
+        reviewId: fixA.reviewTumorId,
+      },
+    })
+    expect(validStepRes.kind).toBe("sync")
+
+    // --- B1.3: run.recordStep rejects out-of-grant inputs, outputs, reviewId, observationRef.imageAssetId
+    //     even when principal.allowedSegments is UNSET or WIDER, AND strictly BEFORE idempotency! ---
+    for (const [label, actor] of [
+      ["unset", unsetAllowedPrincipal],
+      ["wider", widerAllowedPrincipal],
+    ] as const) {
+      // Out-of-grant inputs (mesh referencing seg-liver), reusing k-b12-valid-step -> 403 NOT 409!
+      await expect(
+        registry.execute({
+          operationId: "run.recordStep",
+          principal: actor,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: "k-b12-valid-step",
+          input: {
+            runId: "run-b12-valid",
+            operationId: "spatial.distance",
+            inputs: [fixA.meshLiverRef],
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          segmentId: "seg-liver",
+        }),
+      })
+
+      // Out-of-grant outputs (measurement referencing seg-liver)
+      await expect(
+        registry.execute({
+          operationId: "run.recordStep",
+          principal: actor,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: `k-b1-step-out-${label}`,
+          input: {
+            runId: "run-b12-valid",
+            operationId: "spatial.volume",
+            outputs: [fixA.volMeasLiverRef],
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          segmentId: "seg-liver",
+        }),
+      })
+
+      // Out-of-grant reviewId (reviewLiverId targets seg-liver)
+      await expect(
+        registry.execute({
+          operationId: "run.recordStep",
+          principal: actor,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: `k-b1-step-rev-${label}`,
+          input: {
+            runId: "run-b12-valid",
+            operationId: "draft.submitReview",
+            reviewId: fixA.reviewLiverId,
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          segmentId: "seg-liver",
+        }),
+      })
+
+      // Out-of-grant observationRef.imageAssetId (export asset scoped to seg-liver)
+      await expect(
+        registry.execute({
+          operationId: "run.recordStep",
+          principal: actor,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: `k-b1-step-obs-${label}`,
+          input: {
+            runId: "run-b12-valid",
+            operationId: "image.slice",
+            observationRef: {
+              observationId: "obs-liver-forbidden",
+              imageAssetId: liverObsAssetId,
+            },
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({
+          reason: "SEGMENT_NOT_AUTHORIZED",
+          segmentId: "seg-liver",
+        }),
+      })
+    }
+
+    // --- B1.4: Disjoint principal cannot inspect, listEvents, complete, cancel, or list the run ---
+    for (const opCheck of [
+      { opId: "run.inspect", input: { runId: "run-b12-valid" } },
+      { opId: "run.listEvents", input: { runId: "run-b12-valid" } },
+      {
+        opId: "run.complete",
+        idempotencyKey: "k-disjoint-complete",
+        input: {
+          runId: "run-b12-valid",
+          status: "completed",
+          terminalReason: "Should be denied",
+        },
+      },
+      {
+        opId: "run.cancel",
+        idempotencyKey: "k-disjoint-cancel",
+        input: { runId: "run-b12-valid", reason: "Should be denied" },
+      },
+      { opId: "run.list", input: {} },
+    ] as const) {
+      await expect(
+        registry.execute({
+          operationId: opCheck.opId,
+          principal: disjointPrincipal,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          ...("idempotencyKey" in opCheck
+            ? { idempotencyKey: opCheck.idempotencyKey }
+            : {}),
+          input: opCheck.input,
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "SEGMENT_NOT_AUTHORIZED" }),
+      })
+    }
+
+    // --- B2: run.create with existing runId belonging to another project OR mismatched commentGrantId
+    //     MUST return 403 PERMISSION_DENIED BEFORE Step 2 idempotency (NEVER 409 IDEMPOTENCY_CONFLICT)! ---
+    // B2.1: Cross-project caller (proj-b) probing existing proj-a runId with BOTH fresh and reused idempotencyKey
+    for (const idemKey of ["k-b12-valid-create", "k-b2-cross-proj-fresh"]) {
+      await expect(
+        registry.execute({
+          operationId: "run.create",
+          principal: clinicianB,
+          workspaceId: "ws-b12",
+          projectId: "proj-b",
+          idempotencyKey: idemKey,
+          input: {
+            runId: "run-b12-valid",
+            title: "Cross-project probe",
+            inputRevisions: [{ role: "volume", artifact: fixB.volumeRef }],
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "CROSS_PROJECT_RUN" }),
+      })
+    }
+
+    // B2.2: Same-project caller bound to DIFFERENT commentGrantId probing existing runId
+    //       with BOTH reused idempotencyKey AND fresh idempotencyKey -> 403 COMMENT_GRANT_MISMATCH (NEVER 409!)
+    for (const idemKey of ["k-b12-valid-create", "k-b2-grant-mismatch-fresh"]) {
+      await expect(
+        registry.execute({
+          operationId: "run.create",
+          principal: otherGrantPrincipal,
+          workspaceId: "ws-b12",
+          projectId: "proj-a",
+          idempotencyKey: idemKey,
+          input: {
+            runId: "run-b12-valid",
+            title: "Mismatched grant probe",
+            inputRevisions: [{ role: "volume", artifact: fixA.volumeRef }],
+            commentGrantId: "cgrant-other",
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "COMMENT_GRANT_MISMATCH" }),
+      })
+    }
+
+    // B2.3: Same-project unrestricted caller passing mismatched raw commentGrantId against existing runId -> 403 COMMENT_GRANT_MISMATCH!
+    await expect(
+      registry.execute({
+        operationId: "run.create",
+        principal: clinicianA,
+        workspaceId: "ws-b12",
+        projectId: "proj-a",
+        idempotencyKey: "k-b12-valid-create",
+        input: {
+          runId: "run-b12-valid",
+          title: "Explicit mismatched grant probe",
+          inputRevisions: [{ role: "volume", artifact: fixA.volumeRef }],
+          commentGrantId: "cgrant-other",
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+      details: expect.objectContaining({ reason: "COMMENT_GRANT_MISMATCH" }),
+    })
+
+    // --- Quick Polish: SafeRunParamsSchema rejects camelCase secret keys & Bearer <token> values ---
+    const forbiddenParamsList: Record<string, unknown>[] = [
+      { apiKey: "sk-123456" },
+      { accessToken: "tok-abc" },
+      { authToken: "tok-xyz" },
+      { clientSecret: "sec-999" },
+      { privateKey: "pem-body" },
+      { refreshToken: "ref-111" },
+      { userPassword: "pw!" },
+      { sessionCookie: "sid=abc" },
+      { nested: { myApiKey: "sk-nested" } },
+      { nested: { oauthClientSecret: "sec-nested" } },
+      { header: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig" },
+      { note: "Authorization: Bearer tok-secret-123" },
+    ]
+    for (const badParams of forbiddenParamsList) {
+      expect(SafeRunParamsSchema.safeParse(badParams).success).toBe(false)
+    }
+
+    // Benign camelCase medical imaging params remain accepted
+    expect(
+      SafeRunParamsSchema.safeParse({
+        sliceIndex: 3,
+        windowWidth: 400,
+        windowCenter: 40,
+        authorId: "clinician-a",
+        idempotencyKey: "k-safe",
+        note: "weight-bearing axial slice 3",
+      }).success,
+    ).toBe(true)
   })
 })

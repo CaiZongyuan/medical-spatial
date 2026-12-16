@@ -29,6 +29,16 @@ export const RUN_PARAMS_MAX_KEYS = 256 as const
 const FORBIDDEN_RUN_PARAM_SECRET_KEY_RE =
   /(?:^|[_-])(?:token|access_?token|refresh_?token|auth_?token|bearer|secret|password|passwd|api_?key|authorization|credential|cookie|private_?key)(?:$|[_-])/i
 
+const FORBIDDEN_RUN_PARAM_BEARER_VALUE_RE = /(?:^|[\s:;,"'=])Bearer\s+\S+/i
+
+function normalizeParamKeyForSecretCheck(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/[.\s]+/g, "_")
+    .toLowerCase()
+}
+
 export function findForbiddenRunParamIssue(
   value: unknown,
   path: string[] = [],
@@ -41,6 +51,9 @@ export function findForbiddenRunParamIssue(
   if (typeof value === "string") {
     if (containsLocalFilesystemPath(value)) {
       return `Field "${path.join(".") || "params"}" must not contain local filesystem paths.`
+    }
+    if (FORBIDDEN_RUN_PARAM_BEARER_VALUE_RE.test(value)) {
+      return `Field "${path.join(".") || "params"}" must not contain Bearer credential tokens.`
     }
     return null
   }
@@ -62,7 +75,12 @@ export function findForbiddenRunParamIssue(
       if (keyCounter.count > RUN_PARAMS_MAX_KEYS) {
         return `Run params exceed maximum key budget (${RUN_PARAMS_MAX_KEYS}).`
       }
-      if (FORBIDDEN_RUN_PARAM_SECRET_KEY_RE.test(key)) {
+      if (
+        FORBIDDEN_RUN_PARAM_SECRET_KEY_RE.test(key) ||
+        FORBIDDEN_RUN_PARAM_SECRET_KEY_RE.test(
+          normalizeParamKeyForSecretCheck(key),
+        )
+      ) {
         return `Run params must not contain secret or credential key "${key}".`
       }
       if (containsLocalFilesystemPath(key)) {

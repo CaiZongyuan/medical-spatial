@@ -16,6 +16,7 @@ import {
   RunRecordStepOutputSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
+  SpatialVolumeOutputSchema,
   containsLocalFilesystemPath,
 } from "@medical-spatial/contracts"
 import {
@@ -463,14 +464,12 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
       })
       expect(step2.event.seq).toBe(2)
 
-      // 4. Step 3: Real Python worker async compute job -> record step via CLI linking jobId + receipt + artifact!
+      // 4. Step 3: Real Python worker async compute job (spatial.volume on seg-tumor) -> record step via CLI linking jobId + receipt + measurement artifact!
       const jobSubmit = await agentClient.executeOperation(
-        "probe.asyncCompute",
+        "spatial.volume",
         {
-          seed: "ms38-e2e-probe",
-          byteCount: 256,
-          delayMs: 20,
-          simulateFailure: false,
+          segmentation: seeded.segRef,
+          segmentId: "seg-tumor",
         },
         {
           workspaceId: "ws-ms38-e2e",
@@ -482,7 +481,7 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
       const jobId = isAsyncOperationResponse(jobSubmit) ? jobSubmit.jobId : ""
       const doneJob = await agentClient.waitForJob(jobId, { pollIntervalMs: 15 })
       expect(doneJob.status).toBe("succeeded")
-      const probeOut = ProbeAsyncComputeOutputSchema.parse(doneJob.result)
+      const volOut = SpatialVolumeOutputSchema.parse(doneJob.result)
       const jobReceiptOpId = doneJob.receipt!.operationId
 
       const cliStep3 = await runCliSubprocess(
@@ -498,7 +497,7 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
           "--event-kind",
           "job.linked",
           "--op",
-          "probe.asyncCompute",
+          "spatial.volume",
           "--step-status",
           "succeeded",
           "--job",
@@ -506,7 +505,7 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
           "--receipt-op",
           jobReceiptOpId,
           "--outputs-json",
-          JSON.stringify([probeOut.artifactRef]),
+          JSON.stringify([volOut.measurement]),
           "--idempotency-key",
           "k-cli-step-3",
           "--json",
@@ -767,6 +766,7 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
       store.createProject({ projectId: "proj-a", name: "Project A" })
       store.createProject({ projectId: "proj-b", name: "Project B" })
       const seededA = seedVolumeAndSeg(store, "proj-a", "ssea")
+      const seededB = seedVolumeAndSeg(store, "proj-b", "sseb")
 
       const tokenA = svc.issuedCredentials[0].token
       const tokenB = svc.issuedCredentials[1].token
@@ -776,6 +776,12 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
         token: tokenA,
         workspaceId: "ws-ms38-sse",
         projectId: "proj-a",
+      })
+      const clientB = createClient({
+        baseUrl: svc.baseUrl,
+        token: tokenB,
+        workspaceId: "ws-ms38-sse",
+        projectId: "proj-b",
       })
       const projA = clientA.projects.open("proj-a")
 
@@ -1089,6 +1095,7 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
           commentGrantId: "cgrant-sse-other",
           permissions: [
             SERVICE_PERMISSIONS.WORKSPACE_READ,
+            SERVICE_PERMISSIONS.WORKSPACE_WRITE,
             SERVICE_PERMISSIONS.EVENTS_READ,
           ],
         },
@@ -1116,6 +1123,39 @@ describe("MS-38 Research Runs E2E — 3-Entrypoint Lifecycle, SSE Resume/Gap/Rev
         },
       )
       expect(mismatchedGrantRes.status).toBe(403)
+
+      // B2 HTTP check: cross-project & mismatched-grant run.create against existing runId + reused idempotencyKey -> 403 (NEVER 409!)
+      const otherGrantClient = createClient({
+        baseUrl: svc.baseUrl,
+        token: otherGrantCred.token,
+        workspaceId: "ws-ms38-sse",
+        projectId: "proj-a",
+      })
+      await expect(
+        otherGrantClient.projects.open("proj-a").runs.create({
+          runId: "run-grant-sse",
+          title: "Mismatched grant HTTP probe",
+          inputRevisions: [{ role: "volume", artifact: seededA.volumeRef }],
+          commentGrantId: "cgrant-sse-other",
+          idempotencyKey: "k-run-grant-sse",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "COMMENT_GRANT_MISMATCH" }),
+      })
+      await expect(
+        clientB.projects.open("proj-b").runs.create({
+          runId: "run-grant-sse",
+          title: "Cross-project HTTP probe",
+          inputRevisions: [{ role: "volume", artifact: seededB.volumeRef }],
+          idempotencyKey: "k-run-grant-sse",
+        }),
+      ).rejects.toMatchObject({
+        httpStatus: 403,
+        code: "PERMISSION_DENIED",
+        details: expect.objectContaining({ reason: "CROSS_PROJECT_RUN" }),
+      })
 
       // Live grant cancellation terminates active SSE stream immediately!
       let liveGrantCancelErr: unknown = null
