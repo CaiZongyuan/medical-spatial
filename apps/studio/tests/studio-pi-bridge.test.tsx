@@ -1,0 +1,1143 @@
+// @vitest-environment happy-dom
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { AgentRuntimeError } from "@medical-spatial/agent-sdk"
+import type {
+  ArtifactRef,
+  ExecAuthorizationCard,
+  ResearchRunEventRecord,
+  ResearchRunRecord,
+  ReviewRequestRecord,
+} from "@medical-spatial/contracts"
+import type { MedicalSpatialClient } from "@medical-spatial/sdk"
+import { StudioAssistantHostPanel } from "../src/components/StudioAssistantHostPanel.js"
+import {
+  SimulatedPiProcessCrashError,
+  StudioAgentSessionStorage,
+  StudioPiAgentOrchestrator,
+} from "../src/lib/studio-pi-orchestrator.js"
+import {
+  STUDIO_PI_STRICTLY_EXCLUDED_TOOLS,
+  StudioLiveUiBridge,
+  StudioUiBridgeError,
+  assertAgentToolNotExcluded,
+  isStrictlyExcludedAgentTool,
+  type StudioLiveUiSessionAdapter,
+} from "../src/ui-bridge/index.js"
+
+;(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true
+
+/**
+ * Stateful in-memory Core SDK stub faithfully modeling Core's durable receipts,
+ * run event ledger, drafts, patches, 4-pillar verification, reviews, replies,
+ * and isolated Python compute authorizations — allowing exact mutation counts
+ * (`applyPatchCalls`, `submitReviewCalls`, `execRunCalls`, `approvedHead`).
+ */
+function createStatefulCoreMock() {
+  const counts = {
+    montageCalls: 0,
+    inspectSegCalls: 0,
+    bundleVerifyCalls: 0,
+    draftCreateCalls: 0,
+    applyPatchCalls: 0,
+    submitReviewCalls: 0,
+    replyCalls: 0,
+    execRequestCalls: 0,
+    execRunCalls: 0,
+    runCancelCalls: 0,
+  }
+
+  let approvedHead: ArtifactRef | null = null
+  const runs = new Map<string, ResearchRunRecord>()
+  const runEvents = new Map<string, ResearchRunEventRecord[]>()
+  const drafts = new Map<
+    string,
+    {
+      draftId: string
+      base: ArtifactRef
+      head: ArtifactRef
+      status: "open" | "submitted" | "closed"
+    }
+  >()
+  const reviews = new Map<string, ReviewRequestRecord>()
+  const replies = new Map<
+    string,
+    Array<{ replyId: string; message: string; reviewId?: string }>
+  >()
+  const execAuths = new Map<string, ExecAuthorizationCard>()
+
+  const makeReceipt = (opId: string) => ({
+    schemaVersion: 1 as const,
+    operationId: opId,
+    workspaceId: "ws-pi-test",
+    projectId: "proj-pi-a",
+    actorId: "researcher-studio-01",
+    completedAt: "2026-12-16T12:00:00.000Z",
+    idempotencyKey: opId,
+  })
+
+  const projectClient = {
+    observations: {
+      montage: async (opts: { sliceIndices?: number[] }) => {
+        counts.montageCalls += 1
+        const slices = opts.sliceIndices ?? [12, 13, 14, 15, 16]
+        return {
+          observationId: `obs-montage-${counts.montageCalls}`,
+          widthPx: 320,
+          heightPx: 64,
+          tiles: slices.map((z, idx) => ({ tileIndex: idx, sliceIndex: z })),
+        }
+      },
+      slice: async (opts: { sliceIndex: number; plane?: string }) => ({
+        observationId: `obs-slice-${opts.sliceIndex}`,
+        plane: opts.plane ?? "axial",
+        widthPx: 64,
+        heightPx: 64,
+      }),
+      crop: async () => ({
+        observationId: "obs-crop-1",
+        widthPx: 64,
+        heightPx: 64,
+      }),
+      bundle: async (opts: {
+        mode?: string
+        segmentation?: ArtifactRef
+        baselineSegmentation?: ArtifactRef
+        draftId?: string
+        roiIjk?: [number, number, number, number, number, number]
+      }) => {
+        counts.bundleVerifyCalls += 1
+        const baseline = opts.baselineSegmentation ?? {
+          id: "seg-tumor",
+          revision: 1,
+        }
+        const candidate = opts.segmentation ?? { id: "seg-tumor", revision: 2 }
+        return {
+          schemaVersion: 1,
+          bundleId: `bundle-${counts.bundleVerifyCalls}`,
+          workspaceId: "ws-pi-test",
+          projectId: "proj-pi-a",
+          mode: opts.mode ?? "verify",
+          status: "complete",
+          readOnly: true,
+          items: [{ itemId: "diff-1", kind: "history.diff", status: "ok" }],
+          missingItems: [],
+          fillInSpec: null,
+          metrics: { actualPixels: 4096 },
+          verificationEvidence: {
+            schemaVersion: 1,
+            verificationId: `verify-${counts.bundleVerifyCalls}`,
+            bundleId: `bundle-${counts.bundleVerifyCalls}`,
+            draftId: opts.draftId,
+            baseline,
+            candidate,
+            candidateContentHash: "a".repeat(64),
+            candidateDigestSha256: "b".repeat(64),
+            status: "complete",
+            generatedAt: "2026-12-16T12:00:00.000Z",
+            pillars: {
+              changeScope: { status: "ok" },
+              spatialMapping: { status: "ok" },
+              integrity: { status: "ok" },
+              boundaryCheck: {
+                status: "ok",
+                outOfRoiVoxelCount: 0,
+                roiIjk: opts.roiIjk ?? null,
+              },
+            },
+            missingPillars: [],
+            failedPillars: [],
+          },
+        }
+      },
+    },
+    segmentations: {
+      inspect: async (id: string, revision: number) => {
+        counts.inspectSegCalls += 1
+        return {
+          segmentation: { id, revision },
+          segments: [
+            { segmentId: "seg-2-tumor", label: "Tumor", voxelCount: 380 },
+          ],
+        }
+      },
+    },
+    history: {
+      diff: async () => ({
+        unchanged: false,
+        addedVoxels: 9,
+        removedVoxels: 0,
+      }),
+    },
+    comments: {
+      claimDelivery: async (opts: { deliveryId: string }) => ({
+        delivery: { deliveryId: opts.deliveryId, status: "claimed" },
+        receipt: makeReceipt(`claim-${opts.deliveryId}`),
+        replayed: false,
+      }),
+      inspect: async (commentId: string) => ({
+        comment: { commentId, message: "Inspect tumor gap on z=14" },
+        replies: replies.get(commentId) ?? [],
+        grants: [],
+      }),
+      reply: async (opts: {
+        commentId: string
+        replyId?: string
+        message: string
+        reviewId?: string
+      }) => {
+        counts.replyCalls += 1
+        const replyId = opts.replyId ?? `reply-${counts.replyCalls}`
+        const list = replies.get(opts.commentId) ?? []
+        const rec = {
+          replyId,
+          message: opts.message,
+          ...(opts.reviewId ? { reviewId: opts.reviewId } : {}),
+        }
+        list.push(rec)
+        replies.set(opts.commentId, list)
+        return {
+          reply: rec,
+          receipt: makeReceipt(`op-reply-${replyId}`),
+          replayed: false,
+        }
+      },
+    },
+    runs: {
+      create: async (opts: {
+        runId?: string
+        title: string
+        deliveryId?: string
+      }) => {
+        const runId = opts.runId ?? `run-${runs.size + 1}`
+        const existing = runs.get(runId)
+        if (existing) {
+          return {
+            run: existing,
+            receipt: makeReceipt(`op-run-${runId}`),
+            replayed: true,
+          }
+        }
+        const rec = {
+          schemaVersion: 1,
+          runId,
+          workspaceId: "ws-pi-test",
+          projectId: "proj-pi-a",
+          title: opts.title,
+          status: "running",
+          deliveryId: opts.deliveryId,
+          latestSequence: 0,
+          createdAt: "2026-12-16T12:00:00.000Z",
+          updatedAt: "2026-12-16T12:00:00.000Z",
+        } as unknown as ResearchRunRecord
+        runs.set(runId, rec)
+        runEvents.set(runId, [])
+        return {
+          run: rec,
+          receipt: makeReceipt(`op-run-${runId}`),
+          replayed: false,
+        }
+      },
+      recordStep: async (opts: {
+        runId: string
+        stepId?: string
+        operationId: string
+        stepStatus?: string
+        params?: Record<string, unknown>
+        outputs?: ArtifactRef[]
+        receiptOperationId?: string
+        reviewId?: string
+      }) => {
+        const list = runEvents.get(opts.runId) ?? []
+        const seq = list.length + 1
+        const ev = {
+          sequence: seq,
+          runId: opts.runId,
+          stepId: opts.stepId ?? `step-${seq}`,
+          operationId: opts.operationId,
+          stepStatus: opts.stepStatus ?? "succeeded",
+          params: opts.params ?? {},
+          outputs: opts.outputs ?? [],
+          receiptOperationId: opts.receiptOperationId,
+          reviewId: opts.reviewId,
+        } as unknown as ResearchRunEventRecord
+        list.push(ev)
+        runEvents.set(opts.runId, list)
+        return {
+          event: ev,
+          receipt: makeReceipt(`op-step-${seq}`),
+          replayed: false,
+        }
+      },
+      inspect: async (runId: string) => {
+        const run = runs.get(runId)
+        if (!run) throw new Error(`Run ${runId} not found`)
+        return {
+          run,
+          events: runEvents.get(runId) ?? [],
+        }
+      },
+      list: async (opts?: { deliveryId?: string }) => {
+        const all = Array.from(runs.values())
+        const filtered = opts?.deliveryId
+          ? all.filter(
+              (r) =>
+                (r as unknown as { deliveryId?: string }).deliveryId ===
+                opts.deliveryId,
+            )
+          : all
+        return { items: filtered, totalCount: filtered.length }
+      },
+      complete: async (opts: { runId: string }) => {
+        const run = runs.get(opts.runId)
+        if (run) {
+          ;(run as { status: string }).status = "completed"
+          ;(run as { completedAt?: string }).completedAt =
+            "2026-12-16T12:01:00.000Z"
+        }
+        return {
+          run,
+          receipt: makeReceipt(`op-complete-${opts.runId}`),
+          replayed: false,
+        }
+      },
+      cancel: async (opts: { runId: string }) => {
+        counts.runCancelCalls += 1
+        const run = runs.get(opts.runId)
+        if (run) {
+          ;(run as { status: string }).status = "cancelled"
+        }
+        return {
+          run,
+          receipt: makeReceipt(`op-cancel-${opts.runId}`),
+          replayed: false,
+        }
+      },
+    },
+    drafts: {
+      create: async (opts: { base: ArtifactRef; draftId?: string }) => {
+        counts.draftCreateCalls += 1
+        const draftId = opts.draftId ?? `draft-${counts.draftCreateCalls}`
+        const rec = {
+          draftId,
+          base: opts.base,
+          head: { ...opts.base },
+          status: "open" as const,
+        }
+        drafts.set(draftId, rec)
+        return {
+          draft: rec,
+          receipt: makeReceipt(`op-draft-create-${draftId}`),
+          replayed: false,
+        }
+      },
+      inspect: async (draftId: string) => {
+        const found = drafts.get(draftId)
+        if (!found) throw new Error(`Draft ${draftId} not found`)
+        return { draft: found }
+      },
+      list: async () => ({
+        items: Array.from(drafts.values()),
+        totalCount: drafts.size,
+      }),
+      applyPatch: async (opts: { draftId: string; expectedHead: ArtifactRef }) => {
+        counts.applyPatchCalls += 1
+        const draft = drafts.get(opts.draftId)!
+        const nextHead: ArtifactRef = {
+          id: draft.head.id,
+          revision: draft.head.revision + 1,
+        }
+        draft.head = nextHead
+        return {
+          head: nextHead,
+          totalChangedVoxelCount: 9,
+          receipt: makeReceipt(
+            `op-patch-${opts.draftId}-r${nextHead.revision}`,
+          ),
+          replayed: false,
+        }
+      },
+      submitReview: async (opts: {
+        draftId: string
+        expectedCandidate: ArtifactRef
+        note?: string
+      }) => {
+        counts.submitReviewCalls += 1
+        const reviewId = `rev-${counts.submitReviewCalls}`
+        const review = {
+          reviewId,
+          draftId: opts.draftId,
+          candidate: opts.expectedCandidate,
+          status: "pending",
+          note: opts.note ?? "",
+          contentHash: "a".repeat(64),
+          validationReport: {
+            validationId: "val-1",
+            passed: true,
+            checks: [],
+          },
+        } as unknown as ReviewRequestRecord
+        reviews.set(reviewId, review)
+        return {
+          review,
+          receipt: makeReceipt(`op-submit-review-${reviewId}`),
+          replayed: false,
+        }
+      },
+    },
+    reviews: {
+      validateCandidate: async (opts: { candidate: ArtifactRef }) => ({
+        validationId: "val-1",
+        candidate: opts.candidate,
+        contentHash: "a".repeat(64),
+        passed: true,
+        report: { validationId: "val-1", passed: true, checks: [] },
+      }),
+      list: async (opts?: { draftId?: string }) => {
+        const all = Array.from(reviews.values())
+        const items = opts?.draftId
+          ? all.filter((r) => r.draftId === opts.draftId)
+          : all
+        return { items, totalCount: items.length }
+      },
+      approve: async (opts: { reviewId: string }) => {
+        const rev = reviews.get(opts.reviewId)!
+        ;(rev as { status: string }).status = "approved"
+        approvedHead = rev.candidate
+        return { review: rev, approvedHead }
+      },
+    },
+    exec: {
+      requestAuthorization: async (opts: {
+        authorizationId?: string
+        runId: string
+        purpose: string
+      }) => {
+        counts.execRequestCalls += 1
+        const authorizationId =
+          opts.authorizationId ?? `auth-${counts.execRequestCalls}`
+        const card = {
+          authorizationId,
+          runId: opts.runId,
+          purpose: opts.purpose,
+          status: "pending",
+          bindingDigestSha256: "c".repeat(64),
+        } as unknown as ExecAuthorizationCard
+        execAuths.set(authorizationId, card)
+        return {
+          authorization: card,
+          receipt: makeReceipt(`op-exec-req-${authorizationId}`),
+          replayed: false,
+        }
+      },
+      decideAuthorization: async (opts: {
+        authorizationId: string
+        decision: "allow" | "deny"
+      }) => {
+        const card = execAuths.get(opts.authorizationId)!
+        ;(card as { status: string }).status =
+          opts.decision === "allow" ? "approved" : "rejected"
+        return { authorization: card }
+      },
+      inspectAuthorization: async (authorizationId: string) => ({
+        authorization: execAuths.get(authorizationId)!,
+      }),
+      listAuthorizations: async () => ({
+        items: Array.from(execAuths.values()),
+      }),
+      run: async (opts: { authorizationId: string }) => {
+        counts.execRunCalls += 1
+        const card = execAuths.get(opts.authorizationId)!
+        ;(card as { status: string }).status = "consumed"
+        return {
+          authorization: card,
+          exitCode: 0,
+          operationReceipt: makeReceipt(`op-exec-run-${opts.authorizationId}`),
+          replayed: false,
+        }
+      },
+    },
+  }
+
+  const client = {
+    projects: {
+      open: () => projectClient,
+    },
+  } as unknown as MedicalSpatialClient
+
+  return {
+    client,
+    projectClient,
+    counts,
+    getApprovedHead: () => approvedHead,
+    getReviewCount: () => reviews.size,
+    getDraftHead: (draftId: string) => drafts.get(draftId)?.head ?? null,
+    getExecStatus: (authId: string) => execAuths.get(authId)?.status ?? null,
+  }
+}
+
+function createMutableLiveUiAdapter(initial: {
+  connected: boolean
+  sessionId: string
+  workspaceId: string
+  projectId: string
+  authorizationEpoch: string
+  sliceIndex: number
+  isUserDrawing?: boolean
+}) {
+  const state = {
+    ...initial,
+    isUserDrawing: initial.isUserDrawing ?? false,
+    focusCalls: 0,
+    viewportRevision: 1,
+  }
+  const adapter: StudioLiveUiSessionAdapter = {
+    getBinding: () => ({
+      connected: state.connected,
+      sessionId: state.sessionId,
+      workspaceId: state.workspaceId,
+      projectId: state.projectId,
+      authorizationEpoch: state.authorizationEpoch,
+      activeViewportId: "axial",
+      isUserDrawing: state.isUserDrawing,
+    }),
+    getViewState: () => ({
+      sessionId: state.sessionId,
+      workspaceId: state.workspaceId,
+      projectId: state.projectId,
+      activeViewportId: "axial",
+      plane: "axial",
+      sliceIndex: state.sliceIndex,
+      windowWidth: 400,
+      windowLevel: 40,
+      crosshairVoxel: [16, 16, state.sliceIndex],
+      viewportRevision: state.viewportRevision,
+      followModeActive: false,
+    }),
+    captureViewerSnapshot: () => ({
+      sessionId: state.sessionId,
+      workspaceId: state.workspaceId,
+      projectId: state.projectId,
+      viewportId: "axial",
+      viewportRevision: state.viewportRevision,
+      plane: "axial",
+      sliceIndex: state.sliceIndex,
+      windowWidth: 400,
+      windowLevel: 40,
+      pixelWidth: 32,
+      pixelHeight: 32,
+      imageDigestSha256: "d".repeat(64),
+      excludesOverlays: true,
+    }),
+    focusAnchor: (req) => {
+      state.focusCalls += 1
+      return {
+        focused: true,
+        plane: req.plane,
+        sliceIndex: req.sliceIndex,
+        preservedUserReturnView: true,
+      }
+    },
+  }
+  return { state, adapter }
+}
+
+describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart Recovery & Independence", () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  beforeEach(() => {
+    container = document.createElement("div")
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(() => {
+    act(() => {
+      root.unmount()
+    })
+    container.remove()
+  })
+
+  it("AC1: registers ONLY task-scoped Medical SDK/Observation tools, strictly excludes human-only & dangerous tools, and gates live UI with UI_SESSION_UNAVAILABLE", async () => {
+    const core = createStatefulCoreMock()
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-sess-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: "epoch-1",
+      sliceIndex: 22,
+    })
+
+    // 1. Ask-intent session: read/observation tools ONLY (no draft/exec write tools, no live UI when allowLiveUiActions=false)
+    const askOrch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "ask",
+      allowLiveUiActions: false,
+    })
+    const askTools = await askOrch.listAuthorizedToolNames()
+    expect(askTools).toContain("observation.bundle")
+    expect(askTools).toContain("image.montage")
+    expect(askTools).toContain("comment.reply")
+    expect(askTools).not.toContain("draft.create")
+    expect(askTools).not.toContain("draft.applyPatch")
+    expect(askTools).not.toContain("draft.submitReview")
+    expect(askTools).not.toContain("exec.requestAuthorization")
+    expect(askTools).not.toContain("ui.viewerSnapshot")
+
+    // 2. Edit-intent session with live UI authorized: strictly excludes review.approve/reject, shell, fs, net, workspace.backup
+    const editOrch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+      liveUiSessionId: "view-sess-1",
+      allowLiveUiActions: true,
+      liveUiAdapter: liveUi.adapter,
+    })
+    const editTools = await editOrch.listAuthorizedToolNames()
+    expect(editTools).toContain("draft.create")
+    expect(editTools).toContain("draft.applyPatch")
+    expect(editTools).toContain("draft.submitReview")
+    expect(editTools).toContain("exec.requestAuthorization")
+    expect(editTools).toContain("ui.getViewState")
+    expect(editTools).toContain("ui.viewerSnapshot")
+    expect(editTools).toContain("ui.focusAnchor")
+
+    const session = (await editOrch.readState()).session
+    for (const forbidden of STUDIO_PI_STRICTLY_EXCLUDED_TOOLS) {
+      expect(editTools).not.toContain(forbidden)
+      expect(isStrictlyExcludedAgentTool(forbidden)).toBe(true)
+      expect(() => assertAgentToolNotExcluded(forbidden)).toThrow(
+        StudioUiBridgeError,
+      )
+      const lookedUp = await editOrch.toolRegistry.port.getTool(
+        forbidden,
+        session.scope,
+      )
+      expect(lookedUp).toBeNull()
+    }
+    expect(editOrch.toolRegistry.getMetrics().excludedToolRejections).toBe(
+      STUDIO_PI_STRICTLY_EXCLUDED_TOOLS.length,
+    )
+
+    // 3. Authorized live UI calls succeed while bound
+    const viewState = (await editOrch.invokeLiveUiTool("ui.getViewState")) as {
+      sliceIndex: number
+    }
+    expect(viewState.sliceIndex).toBe(22)
+
+    // Drawing deferral preserves user stroke
+    liveUi.state.isUserDrawing = true
+    const deferredFocus = (await editOrch.invokeLiveUiTool("ui.focusAnchor", {
+      anchorId: "anc-1",
+      label: "z=14",
+      plane: "axial",
+      sliceIndex: 14,
+    })) as { focused: boolean; deferredReason?: string }
+    expect(deferredFocus.focused).toBe(false)
+    expect(deferredFocus.deferredReason).toBe("user_drawing_active")
+    liveUi.state.isUserDrawing = false
+
+    // 4. Disconnected / mismatched live UI returns UI_SESSION_UNAVAILABLE WITHOUT impacting headless Core observation tools!
+    liveUi.state.connected = false
+    await expect(
+      editOrch.invokeLiveUiTool("ui.viewerSnapshot"),
+    ).rejects.toMatchObject({ code: "UI_SESSION_UNAVAILABLE" })
+    expect(editOrch.toolRegistry.getMetrics().liveUiUnavailableCount).toBe(1)
+
+    // Headless observation tool still works cleanly while UI is disconnected!
+    const montageTool = await editOrch.toolRegistry.port.getTool(
+      "image.montage",
+      session.scope,
+    )
+    expect(montageTool).not.toBeNull()
+    const obsRes = await montageTool!.execute(
+      { sliceIndices: [12, 13, 14, 15, 16] },
+      {
+        sessionId: editOrch.sessionId,
+        turnId: "t-headless",
+        toolCallId: "c-headless",
+        idempotencyKey: "headless-obs-1",
+        scope: session.scope,
+      },
+    )
+    expect(obsRes.externalReceiptId).toBe("obs-montage-1")
+    expect(core.counts.montageCalls).toBe(1)
+
+    // Wrong sessionId / epoch mismatch also throws UI_SESSION_UNAVAILABLE
+    liveUi.state.connected = true
+    liveUi.state.sessionId = "view-sess-other"
+    const bridge = new StudioLiveUiBridge(liveUi.adapter)
+    expect(() => bridge.getViewState(editOrch.getTaskScope())).toThrowError(
+      StudioUiBridgeError,
+    )
+  })
+
+  it("AC1: dynamically re-verifies scope on project switch, epoch expiration/rebind, model switch, and context compaction", async () => {
+    const core = createStatefulCoreMock()
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-sess-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: "epoch-1",
+      sliceIndex: 22,
+    })
+    const orch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-a", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-a", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+      liveUiSessionId: "view-sess-1",
+      allowLiveUiActions: true,
+      liveUiAdapter: liveUi.adapter,
+    })
+
+    // Record one observation before switches
+    orch.mockDriver!.enqueueResponse({
+      assistantText: "Observed montage.",
+      toolCalls: [
+        {
+          callId: "c-obs",
+          name: "image.montage",
+          arguments: { sliceIndices: [12, 13, 14] },
+          idempotencyKey: "obs-before-switch",
+        },
+      ],
+    })
+    await orch.runtime.submitTurn(orch.sessionId, {
+      message: "Inspect slices 12-14",
+      requireTools: true,
+    })
+    expect((await orch.readState()).session.observations[0]?.valid).toBe(true)
+
+    // 1. Model switch -> external_cloud blocks egress; hospital-vpc clamps high->low
+    const cloudSwitch = await orch.selectModel({
+      providerId: "studio-byok-cloud",
+      modelId: "external-cloud-vision",
+    })
+    expect(cloudSwitch.verification.egressAllowed).toBe(false)
+
+    const vpcSwitch = await orch.selectModel({
+      providerId: "studio-vpc-gateway",
+      modelId: "hospital-vpc-low-reasoner",
+      requestedThinkingLevel: "high",
+    })
+    expect(vpcSwitch.selection.submittedThinkingLevel).toBe("low")
+    expect(vpcSwitch.selection.fallbackApplied).toBe(true)
+    expect(vpcSwitch.verification.egressAllowed).toBe(true)
+
+    // 2. Compaction preserves pinned revisions & tool receipts and re-verifies scope
+    const compacted = await orch.compactAndReverify(1)
+    expect(compacted.snapshot.pinnedRevisions.volume).toBe("vol-a@1")
+    expect(compacted.snapshot.preservedToolReceiptIds.length).toBeGreaterThan(0)
+    expect(compacted.verification.ok).toBe(true)
+
+    // 3. Project switch invalidates prior observations & unbinds old live UI session
+    const projSwitch = await orch.switchProject({
+      projectId: "proj-pi-b",
+      pinnedVolumeRef: { id: "vol-b", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-b", revision: 1 },
+      newAuthorizationEpoch: "epoch-2",
+    })
+    expect(projSwitch.projectId).toBe("proj-pi-b")
+    expect(projSwitch.invalidatedObservationCount).toBe(1)
+    expect(projSwitch.liveUiAvailable).toBe(false)
+    await expect(
+      orch.invokeLiveUiTool("ui.getViewState"),
+    ).rejects.toMatchObject({ code: "UI_SESSION_UNAVAILABLE" })
+
+    // 4. Expired authorization blocks execution until explicit rebind
+    const expiredReport = await orch.expireAuthorization("grant_ttl_expired")
+    expect(expiredReport.scopeStatus).toBe("expired")
+    expect(expiredReport.ok).toBe(false)
+
+    await expect(
+      orch.executeSpatialCommentTask({
+        commentId: "cmt-expired",
+        deliveryId: "del-expired",
+        intent: "ask",
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_AWAITING_REBIND" })
+
+    // Explicit rebind with fresh epoch restores execution cleanly
+    const rebound = await orch.rebindAuthorization({
+      grantToken: "fresh-grant-token-epoch-3",
+      authorizationEpoch: "epoch-3",
+      actorId: orch.principalId,
+    })
+    expect(rebound.status).toBe("idle")
+    expect(rebound.scope.authorizationEpoch).toBe("epoch-3")
+  })
+
+  it("AC2: survives Pi crash right AFTER Core draft.applyPatch and draft.submitReview succeed via receipt-first replay with ZERO duplicate Core writes", async () => {
+    const core = createStatefulCoreMock()
+    const storage = new StudioAgentSessionStorage()
+    expect(storage.storageIsolation).toBe("separate_from_core_sqlite")
+
+    const orch1 = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+      storage,
+    })
+
+    const taskInput = {
+      commentId: "cmt-14",
+      deliveryId: "del-crash-test-1",
+      commentGrantId: "grant-14",
+      intent: "edit" as const,
+      observeSliceIndices: [12, 13, 14, 15, 16],
+      targetSegmentId: "seg-2-tumor",
+      roiBoundsIjk: [12, 20, 12, 20, 13, 16] as [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+      ],
+      patchInstruction: {
+        segmentId: "seg-2-tumor",
+        bboxIjk: [15, 18, 15, 18, 14, 15] as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ],
+        patchEncoding: "bitmap-xor" as const,
+        payloadBase64: "AQ==",
+      },
+    }
+
+    // Phase 1: Crash Pi RIGHT AFTER draft.applyPatch commits on Core (before Pi writes local receipt!)
+    await expect(
+      orch1.executeSpatialCommentTask({
+        ...taskInput,
+        simulateCrashAfterTool: "draft.applyPatch",
+      }),
+    ).rejects.toBeInstanceOf(SimulatedPiProcessCrashError)
+
+    expect(core.counts.draftCreateCalls).toBe(1)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.counts.submitReviewCalls).toBe(0)
+    const draftId = `draft-${taskInput.deliveryId}-draft-create`
+    expect(core.getDraftHead(draftId)).toEqual({ id: "seg-tumor", revision: 2 })
+
+    // Verify Pi's isolated local store does NOT have the draft.applyPatch receipt (truly simulating mid-write crash!)
+    const preCrashSnapshot = storage.exportSnapshot()
+    const localPatchReceipt = await storage.findToolReceiptByIdempotencyKey(
+      orch1.sessionId,
+      `${taskInput.deliveryId}-draft-patch`,
+    )
+    expect(localPatchReceipt).toBeNull()
+
+    // Phase 2: Cold restart Pi from isolated snapshot -> crash AGAIN right after draft.submitReview commits on Core!
+    const orch2 = await StudioPiAgentOrchestrator.restartFromSnapshot({
+      snapshot: preCrashSnapshot,
+      sessionId: orch1.sessionId,
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      taskIntent: "edit",
+    })
+
+    await expect(
+      orch2.executeSpatialCommentTask({
+        ...taskInput,
+        simulateCrashAfterTool: "draft.submitReview",
+      }),
+    ).rejects.toBeInstanceOf(SimulatedPiProcessCrashError)
+
+    // draft.create & draft.applyPatch were NOT re-executed (Core receipt precheck hit!)
+    expect(core.counts.draftCreateCalls).toBe(1)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.getDraftHead(draftId)).toEqual({ id: "seg-tumor", revision: 2 })
+    // draft.submitReview committed once before second crash
+    expect(core.counts.submitReviewCalls).toBe(1)
+    expect(core.getReviewCount()).toBe(1)
+
+    // Phase 3: Third cold restart from snapshot -> completes comment.reply with ZERO duplicate Core writes!
+    const orch3 = await StudioPiAgentOrchestrator.restartFromSnapshot({
+      snapshot: orch2.storage.exportSnapshot(),
+      sessionId: orch1.sessionId,
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      taskIntent: "edit",
+    })
+
+    const finalOut = await orch3.executeSpatialCommentTask(taskInput)
+    expect(finalOut.status).toBe("completed")
+    expect(finalOut.duplicateCoreWrites).toBe(0)
+    expect(finalOut.replayedFromCoreReceiptCount).toBeGreaterThanOrEqual(1)
+    expect(core.counts.draftCreateCalls).toBe(1)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.counts.submitReviewCalls).toBe(1)
+    expect(core.counts.replyCalls).toBe(1)
+    expect(core.getReviewCount()).toBe(1)
+    expect(core.getApprovedHead()).toBeNull()
+
+    // Phase 4: Duplicate delivery with the EXACT same deliveryId executes ZERO additional writes
+    const dupOut = await orch3.executeSpatialCommentTask(taskInput)
+    expect(dupOut.status).toBe("deduplicated")
+    expect(dupOut.duplicateCoreWrites).toBe(0)
+    expect(core.counts.applyPatchCalls).toBe(1)
+    expect(core.counts.submitReviewCalls).toBe(1)
+    expect(core.counts.replyCalls).toBe(1)
+  })
+
+  it("AC2 & AC3: enforces stop mid-run, invalid reconnect rejection, and strict independence between Python compute auth & medical verdict", async () => {
+    const core = createStatefulCoreMock()
+    const orch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+    })
+
+    // 1. Invalid reconnect checks
+    await expect(
+      orch.validateReconnect({
+        sessionId: "unknown-sess",
+        projectId: "proj-pi-a",
+        authorizationEpoch: "epoch-1",
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_NOT_FOUND" })
+
+    await expect(
+      orch.validateReconnect({
+        sessionId: orch.sessionId,
+        projectId: "proj-wrong",
+        authorizationEpoch: "epoch-1",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_REBIND_SCOPE" })
+
+    await expect(
+      orch.validateReconnect({
+        sessionId: orch.sessionId,
+        projectId: "proj-pi-a",
+        authorizationEpoch: "stale-epoch-0",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_REBIND_SCOPE" })
+
+    await expect(
+      orch.validateReconnect({
+        sessionId: orch.sessionId,
+        projectId: "proj-pi-a",
+        authorizationEpoch: "epoch-1",
+        actorId: "unauthorized-actor",
+      }),
+    ).rejects.toMatchObject({ code: "SESSION_ACCESS_DENIED" })
+
+    const validReconnect = await orch.validateReconnect({
+      sessionId: orch.sessionId,
+      projectId: "proj-pi-a",
+      authorizationEpoch: "epoch-1",
+      actorId: orch.principalId,
+    })
+    expect(validReconnect.ok).toBe(true)
+
+    // 2. Python compute authorization vs Medical review independence
+    const out = await orch.executeSpatialCommentTask({
+      commentId: "cmt-indep",
+      deliveryId: "del-indep-1",
+      commentGrantId: "grant-indep",
+      intent: "edit",
+      targetSegmentId: "seg-2-tumor",
+      computeRequest: {
+        purpose: "Compute ROI intensity statistics",
+        codeSource: "print('roi_stats_ok')",
+        expectedOutputs: {
+          kind: "summary",
+          description: "ROI HU stats JSON",
+        },
+        environmentLock: {
+          runtimeName: "python-uv-locked",
+          lockfileSha256: "e".repeat(64),
+          pythonVersion: "3.12",
+          packagesSummary: [],
+        },
+        inputScope: {
+          inputRevisions: [{ id: "vol-1", revision: 1 }],
+          allowedSegments: ["seg-2-tumor"],
+          writeIntent: "read_only_stats",
+        },
+      },
+      patchInstruction: {
+        segmentId: "seg-2-tumor",
+        bboxIjk: [15, 18, 15, 18, 14, 15],
+        patchEncoding: "bitmap-xor",
+        payloadBase64: "AQ==",
+      },
+    })
+
+    expect(out.authorizationId).toBeTruthy()
+    expect(out.reviewId).toBeTruthy()
+    expect(core.getExecStatus(out.authorizationId!)).toBe("pending")
+    expect(core.getApprovedHead()).toBeNull()
+
+    // Human approves ONLY script execution -> executes script once -> approvedHead MUST remain NULL!
+    await core.projectClient.exec.decideAuthorization({
+      authorizationId: out.authorizationId!,
+      decision: "allow",
+    })
+    const session = (await orch.readState()).session
+    const execRunTool = await orch.toolRegistry.port.getTool(
+      "exec.run",
+      session.scope,
+    )
+    expect(execRunTool).not.toBeNull()
+    await execRunTool!.execute(
+      { authorizationId: out.authorizationId! },
+      {
+        sessionId: orch.sessionId,
+        turnId: "t-exec",
+        toolCallId: "c-exec",
+        idempotencyKey: "exec-run-once-1",
+        scope: session.scope,
+      },
+    )
+    expect(core.counts.execRunCalls).toBe(1)
+    expect(core.getExecStatus(out.authorizationId!)).toBe("consumed")
+    expect(core.getApprovedHead()).toBeNull()
+
+    // Replay/restore mode strictly blocks exec.run from auto-executing scripts!
+    orch.setReplayOrRestoreMode(true)
+    await expect(
+      execRunTool!.execute(
+        { authorizationId: out.authorizationId! },
+        {
+          sessionId: orch.sessionId,
+          turnId: "t-replay",
+          toolCallId: "c-replay",
+          idempotencyKey: "exec-run-replay-1",
+          scope: session.scope,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "EXEC_AUTHORIZATION_REQUIRED" })
+    expect(core.counts.execRunCalls).toBe(1)
+
+    // Human medical review approval advances approvedHead and NEVER re-runs scripts!
+    await core.projectClient.reviews.approve({ reviewId: out.reviewId! })
+    expect(core.getApprovedHead()).toEqual({ id: "seg-tumor", revision: 2 })
+    expect(core.counts.execRunCalls).toBe(1)
+
+    // 3. Stop mid-run transitions session cleanly, cancels an active running run, and rejects subsequent turns
+    await core.projectClient.runs.create({
+      runId: "run-active-mid-run",
+      title: "Active mid-run task",
+    })
+    const stopOrch = await StudioPiAgentOrchestrator.create({
+      client: core.client,
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      studyName: "CRLM-CT-1005",
+      pinnedVolumeRef: { id: "vol-1", revision: 1 },
+      pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+      authorizationEpoch: "epoch-1",
+      taskIntent: "edit",
+    })
+    stopOrch.updateTaskScope({ runId: "run-active-mid-run" })
+    await stopOrch.stop("user_clicked_stop")
+    expect((await stopOrch.readState()).session.status).toBe("stopped")
+    expect(core.counts.runCancelCalls).toBe(1)
+    await expect(
+      stopOrch.executeSpatialCommentTask({
+        commentId: "cmt-after-stop",
+        deliveryId: "del-after-stop",
+        intent: "ask",
+      }),
+    ).rejects.toBeInstanceOf(AgentRuntimeError)
+
+    // Stopping after a completed run does NOT issue a redundant 409 cancel
+    await orch.stop("user_stopped_after_complete")
+    expect((await orch.readState()).session.status).toBe("stopped")
+    expect(core.counts.runCancelCalls).toBe(1)
+  })
+
+  it("AC1 & AC4: StudioAssistantHostPanel mounts Pi UI Bridge lazily with review.approve excluded and isolated session store", async () => {
+    const core = createStatefulCoreMock()
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-ui-panel-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: "studio-pi-epoch-1",
+      sliceIndex: 22,
+    })
+
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          workspaceId="ws-pi-test"
+          projectId="proj-pi-a"
+          studyName="CRLM-CT-1005"
+          volumeRefLabel="vol-1@1"
+          segmentationRefLabel="seg-tumor@1"
+          approvedHeadLabel={null}
+          activeSliceIndex={22}
+          client={core.client}
+          volumeRef={{ id: "vol-1", revision: 1 }}
+          segmentationRef={{ id: "seg-tumor", revision: 1 }}
+          viewSessionId="view-ui-panel-1"
+          liveUiAdapter={liveUi.adapter}
+          onDisableAssistant={() => {}}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    const bridgeCard = container.querySelector(
+      '[data-testid="studio-pi-bridge-status"]',
+    )
+    expect(bridgeCard).not.toBeNull()
+    expect(bridgeCard?.getAttribute("data-pi-ready")).toBe("true")
+    expect(bridgeCard?.getAttribute("data-review-approve-excluded")).toBe(
+      "true",
+    )
+    expect(bridgeCard?.getAttribute("data-storage-isolation")).toBe(
+      "separate_from_core_sqlite",
+    )
+    expect(bridgeCard?.textContent).toContain("review.approve")
+    expect(bridgeCard?.textContent).toContain("已绑定当前会话")
+    // Zero extra image fetches at mount time!
+    expect(core.counts.montageCalls).toBe(0)
+  })
+})
