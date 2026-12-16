@@ -1240,6 +1240,30 @@ export const ViewerSnapshotInputSchema = z.looseObject({
   sessionId: SafeIdSchema.optional().describe(
     "Optional live browser UI session identifier.",
   ),
+  studyId: SafeIdSchema.optional().describe(
+    "Optional study identifier bound to the live view session.",
+  ),
+  grantId: SafeIdSchema.optional().describe(
+    "Optional explicit ViewShareGrant identifier to consume or verify.",
+  ),
+  expectedViewportRevision: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe(
+      "Optional expected viewportRevision to verify exact one-shot snapshot freshness.",
+    ),
+  forModelInference: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe(
+      "When true, Core independently verifies modelPixelAccessAuthorized and allowedModelDestinations before returning image pixels.",
+    ),
+  modelDestination: SafeIdSchema.optional().describe(
+    "Optional target model/provider destination identifier checked when forModelInference=true.",
+  ),
 })
 
 export type ViewerSnapshotInput = z.infer<typeof ViewerSnapshotInputSchema>
@@ -1247,7 +1271,28 @@ export type ViewerSnapshotInput = z.infer<typeof ViewerSnapshotInputSchema>
 export const ViewerSnapshotOutputSchema = SliceObservationSchema.extend({
   viewportId: SafeIdSchema,
   sessionId: SafeIdSchema,
+  studyId: SafeIdSchema.optional(),
   sourceViewportRevision: z.number().int().nonnegative(),
+  grantId: SafeIdSchema.optional(),
+  shareMode: z.enum(["share_once", "follow_bound"]).optional(),
+  grantConsumed: z.boolean().optional(),
+  modelPixelAccessAuthorized: z.boolean().optional(),
+  renderLayerOnly: z.literal(true).optional(),
+  excludedUiChrome: z
+    .array(
+      z.enum([
+        "activity_bar",
+        "virtual_cursor",
+        "hover_tooltips",
+        "agent_presence_overlay",
+      ]),
+    )
+    .optional(),
+  visibleSegmentIds: z.array(SafeIdSchema).optional(),
+  worldCrosshairLPS: Vec3Schema.optional(),
+  zoom: z.number().finite().positive().optional(),
+  panPx: z.tuple([z.number().finite(), z.number().finite()]).optional(),
+  allowEditWrite: z.literal(false).optional(),
 })
 
 export type ViewerSnapshotOutput = z.infer<typeof ViewerSnapshotOutputSchema>

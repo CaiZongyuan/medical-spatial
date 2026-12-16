@@ -173,6 +173,7 @@ import {
   resolveAuthorizedImportDirectory,
   validateUploadSessionForImport,
 } from "./uploads.js"
+import type { LiveViewSessionRegistry } from "./view-session-bridge.js"
 
 export interface OperationExecutionContext {
   readonly workspaceId: string
@@ -2625,6 +2626,7 @@ export function registerDefaultCoreOperations(
     resourceBudget?: Partial<CoreResourceBudget>
     observationBudgets?: ObservationBudgetConfig
     researchExecutorAdapter?: ResearchExecutorAdapter
+    viewSessionRegistry?: LiveViewSessionRegistry
     hasLiveUiSession?: (ctx: {
       readonly workspaceId: string
       readonly projectId: string
@@ -2737,6 +2739,7 @@ export function registerDefaultCoreOperations(
         ? (options.workerAdapter as ObservationWorkerAdapter)
         : undefined,
     budgets: options?.observationBudgets,
+    viewSessionRegistry: options?.viewSessionRegistry,
     hasLiveUiSession: options?.hasLiveUiSession,
   })
   registerBuiltinObservationBundleOperation(registry, {

@@ -93,6 +93,17 @@ export interface MedicalMprViewportProps {
   readonly onCommitStroke?: (payload: StrokeCommitPayload) => void
   readonly onAddContourPoint?: (plane: MprPlane, pointPixel: Vec2) => void
   readonly onCommitContour?: (payload: ContourCommitPayload) => void
+  readonly onRegisterRenderLayerCapture?: (
+    plane: MprPlane,
+    capture:
+      | (() => {
+          readonly imagePngBase64?: string
+          readonly widthPx: number
+          readonly heightPx: number
+          readonly renderLayerOnly: true
+        } | null)
+      | null,
+  ) => void
 }
 
 interface ActiveStrokeState {
@@ -154,6 +165,7 @@ export function MedicalMprViewport({
   onCommitStroke,
   onAddContourPoint,
   onCommitContour,
+  onRegisterRenderLayerCapture,
 }: MedicalMprViewportProps) {
   const stageRef = React.useRef<HTMLDivElement | null>(null)
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
@@ -173,6 +185,39 @@ export function MedicalMprViewport({
     () => describePlaneGeometry(store.grid, plane),
     [store.grid, plane],
   )
+
+  // Register pure render-layer capture (CT + authorized masks only — excludes activity bar, virtual cursor, hover tooltips!)
+  React.useEffect(() => {
+    if (!onRegisterRenderLayerCapture) return
+    onRegisterRenderLayerCapture(plane, () => {
+      const off = offscreenRef.current
+      if (!off || off.width < 1 || off.height < 1) {
+        return {
+          widthPx: planeDesc.width,
+          heightPx: planeDesc.height,
+          renderLayerOnly: true,
+        }
+      }
+      let imagePngBase64: string | undefined
+      try {
+        const dataUrl = off.toDataURL("image/png")
+        if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/png;base64,")) {
+          imagePngBase64 = dataUrl.slice("data:image/png;base64,".length)
+        }
+      } catch {
+        // happy-dom or canvas without PNG encoder falls back cleanly without imagePngBase64
+      }
+      return {
+        ...(imagePngBase64 ? { imagePngBase64 } : {}),
+        widthPx: off.width,
+        heightPx: off.height,
+        renderLayerOnly: true,
+      }
+    })
+    return () => {
+      onRegisterRenderLayerCapture(plane, null)
+    }
+  }, [onRegisterRenderLayerCapture, plane, planeDesc.width, planeDesc.height])
 
   const sliceIndex = getSliceIndexForPlane(crosshairVoxel, plane)
 

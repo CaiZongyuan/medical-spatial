@@ -438,6 +438,16 @@ import {
   type Vec3,
   type ViewerSnapshotOutput,
   ViewerSnapshotOutputSchema,
+  type FollowUnbindReason,
+  type LiveViewSessionRecord,
+  type LiveViewportSnapshot,
+  type ManualTakeoverReason,
+  type ViewShareAuthorizationBadge,
+  type ViewShareGrant,
+  type ViewShareGrantStatus,
+  type ViewShareMode,
+  ViewSessionResponseSchema,
+  ViewShareGrantResponseSchema,
   type VolumeArrayDescriptor,
   VolumePayloadSchema,
   type VoxelDtype,
@@ -507,6 +517,14 @@ export {
   type ImageSampleOutput,
   type SegmentationOverlayOutput,
   type ViewerSnapshotOutput,
+  type FollowUnbindReason,
+  type LiveViewSessionRecord,
+  type LiveViewportSnapshot,
+  type ManualTakeoverReason,
+  type ViewShareAuthorizationBadge,
+  type ViewShareGrant,
+  type ViewShareGrantStatus,
+  type ViewShareMode,
   type DraftUndoOutput,
   type DraftRedoOutput,
   type HistoryDiffOutput,
@@ -1969,6 +1987,50 @@ export interface SegmentationOverlayOptions {
 export interface ViewerSnapshotOptions {
   readonly viewportId?: string
   readonly sessionId?: string
+  readonly studyId?: string
+  readonly grantId?: string
+  readonly expectedViewportRevision?: number
+  readonly forModelInference?: boolean
+  readonly modelDestination?: string
+  readonly signal?: AbortSignal
+}
+
+export interface ViewSessionRegisterOptions {
+  readonly studyId: string
+  readonly viewportIds: readonly string[]
+  readonly activeViewportId?: string
+  readonly initialSnapshot?: LiveViewportSnapshot
+  readonly signal?: AbortSignal
+}
+
+export interface ViewSessionHeartbeatOptions {
+  readonly studyId?: string
+  readonly activeViewportId?: string
+  readonly snapshot?: LiveViewportSnapshot
+  readonly signal?: AbortSignal
+}
+
+export interface ViewSessionDisconnectOptions {
+  readonly reason?: FollowUnbindReason
+  readonly signal?: AbortSignal
+}
+
+export interface ViewSessionShareOptions {
+  readonly studyId: string
+  readonly viewportId: string
+  readonly authorizedViewportIds?: readonly string[]
+  readonly mode?: ViewShareMode
+  readonly ttlMs?: number
+  readonly modelPixelAccessAuthorized?: boolean
+  readonly allowedModelDestinations?: readonly string[]
+  readonly snapshot: LiveViewportSnapshot
+  readonly signal?: AbortSignal
+}
+
+export interface ViewSessionRevokeOptions {
+  readonly grantId?: string
+  readonly viewportId?: string
+  readonly reason?: FollowUnbindReason
   readonly signal?: AbortSignal
 }
 
@@ -3097,6 +3159,33 @@ export class ProjectClient {
     ) => Promise<ViewerSnapshotOutput>
   }
 
+  readonly viewSessions: {
+    register: (
+      sessionId: string,
+      options: ViewSessionRegisterOptions,
+    ) => Promise<LiveViewSessionRecord>
+    heartbeat: (
+      sessionId: string,
+      options?: ViewSessionHeartbeatOptions,
+    ) => Promise<LiveViewSessionRecord>
+    disconnect: (
+      sessionId: string,
+      options?: ViewSessionDisconnectOptions,
+    ) => Promise<LiveViewSessionRecord>
+    share: (
+      sessionId: string,
+      options: ViewSessionShareOptions,
+    ) => Promise<{ session: LiveViewSessionRecord; grant: ViewShareGrant }>
+    revoke: (
+      sessionId: string,
+      options?: ViewSessionRevokeOptions,
+    ) => Promise<LiveViewSessionRecord>
+    inspect: (
+      sessionId: string,
+      options?: { signal?: AbortSignal },
+    ) => Promise<LiveViewSessionRecord>
+  }
+
   readonly annotations: {
     createPoint: (
       options: AnnotationCreatePointOptions,
@@ -3432,6 +3521,45 @@ export class ProjectClient {
         this.observationBundle(options),
       viewerSnapshot: (options?: ViewerSnapshotOptions) =>
         this.viewerSnapshot(options),
+    })
+
+    this.viewSessions = Object.freeze({
+      register: (sessionId: string, options: ViewSessionRegisterOptions) =>
+        this.client.registerViewSession(sessionId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      heartbeat: (sessionId: string, options?: ViewSessionHeartbeatOptions) =>
+        this.client.heartbeatViewSession(sessionId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      disconnect: (sessionId: string, options?: ViewSessionDisconnectOptions) =>
+        this.client.disconnectViewSession(sessionId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      share: (sessionId: string, options: ViewSessionShareOptions) =>
+        this.client.shareViewSession(sessionId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      revoke: (sessionId: string, options?: ViewSessionRevokeOptions) =>
+        this.client.revokeViewSession(sessionId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      inspect: (sessionId: string, options?: { signal?: AbortSignal }) =>
+        this.client.inspectViewSession(sessionId, {
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+          signal: options?.signal,
+        }),
     })
 
     this.annotations = Object.freeze({
@@ -7712,6 +7840,17 @@ export class ProjectClient {
         ...(options?.sessionId !== undefined
           ? { sessionId: options.sessionId }
           : {}),
+        ...(options?.studyId !== undefined ? { studyId: options.studyId } : {}),
+        ...(options?.grantId !== undefined ? { grantId: options.grantId } : {}),
+        ...(options?.expectedViewportRevision !== undefined
+          ? { expectedViewportRevision: options.expectedViewportRevision }
+          : {}),
+        ...(options?.forModelInference !== undefined
+          ? { forModelInference: options.forModelInference }
+          : {}),
+        ...(options?.modelDestination !== undefined
+          ? { modelDestination: options.modelDestination }
+          : {}),
       },
       { signal: options?.signal },
     )
@@ -8276,6 +8415,194 @@ export class MedicalSpatialClient {
 
     const json = (await res.json()) as unknown
     return { status: res.status, json }
+  }
+
+  async registerViewSession(
+    sessionId: string,
+    options: ViewSessionRegisterOptions & {
+      readonly workspaceId?: string
+      readonly projectId: string
+    },
+  ): Promise<LiveViewSessionRecord> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "viewSession.register",
+    )
+    const { json } = await this.requestJson(
+      `/v1/view-sessions/${encodeURIComponent(sessionId)}/register`,
+      {
+        method: "POST",
+        body: {
+          workspaceId,
+          projectId: options.projectId,
+          studyId: options.studyId,
+          viewportIds: [...options.viewportIds],
+          ...(options.activeViewportId !== undefined
+            ? { activeViewportId: options.activeViewportId }
+            : {}),
+          ...(options.initialSnapshot !== undefined
+            ? { initialSnapshot: options.initialSnapshot }
+            : {}),
+        },
+        signal: options.signal,
+        operationId: "viewSession.register",
+      },
+    )
+    return ViewSessionResponseSchema.parse(json).data
+  }
+
+  async heartbeatViewSession(
+    sessionId: string,
+    options: ViewSessionHeartbeatOptions & {
+      readonly workspaceId?: string
+      readonly projectId: string
+    },
+  ): Promise<LiveViewSessionRecord> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "viewSession.heartbeat",
+    )
+    const { json } = await this.requestJson(
+      `/v1/view-sessions/${encodeURIComponent(sessionId)}/heartbeat`,
+      {
+        method: "POST",
+        body: {
+          workspaceId,
+          projectId: options.projectId,
+          ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+          ...(options.activeViewportId !== undefined
+            ? { activeViewportId: options.activeViewportId }
+            : {}),
+          ...(options.snapshot !== undefined ? { snapshot: options.snapshot } : {}),
+        },
+        signal: options.signal,
+        operationId: "viewSession.heartbeat",
+      },
+    )
+    return ViewSessionResponseSchema.parse(json).data
+  }
+
+  async disconnectViewSession(
+    sessionId: string,
+    options: ViewSessionDisconnectOptions & {
+      readonly workspaceId?: string
+      readonly projectId: string
+    },
+  ): Promise<LiveViewSessionRecord> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "viewSession.disconnect",
+    )
+    const { json } = await this.requestJson(
+      `/v1/view-sessions/${encodeURIComponent(sessionId)}/disconnect`,
+      {
+        method: "POST",
+        body: {
+          workspaceId,
+          projectId: options.projectId,
+          ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        },
+        signal: options.signal,
+        operationId: "viewSession.disconnect",
+      },
+    )
+    return ViewSessionResponseSchema.parse(json).data
+  }
+
+  async shareViewSession(
+    sessionId: string,
+    options: ViewSessionShareOptions & {
+      readonly workspaceId?: string
+      readonly projectId: string
+    },
+  ): Promise<{ session: LiveViewSessionRecord; grant: ViewShareGrant }> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "viewSession.share",
+    )
+    const { json } = await this.requestJson(
+      `/v1/view-sessions/${encodeURIComponent(sessionId)}/share`,
+      {
+        method: "POST",
+        body: {
+          workspaceId,
+          projectId: options.projectId,
+          studyId: options.studyId,
+          viewportId: options.viewportId,
+          ...(options.authorizedViewportIds !== undefined
+            ? { authorizedViewportIds: [...options.authorizedViewportIds] }
+            : {}),
+          mode: options.mode ?? "share_once",
+          ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+          modelPixelAccessAuthorized: options.modelPixelAccessAuthorized ?? false,
+          ...(options.allowedModelDestinations !== undefined
+            ? { allowedModelDestinations: [...options.allowedModelDestinations] }
+            : {}),
+          snapshot: options.snapshot,
+        },
+        signal: options.signal,
+        operationId: "viewSession.share",
+      },
+    )
+    return ViewShareGrantResponseSchema.parse(json).data
+  }
+
+  async revokeViewSession(
+    sessionId: string,
+    options: ViewSessionRevokeOptions & {
+      readonly workspaceId?: string
+      readonly projectId: string
+    },
+  ): Promise<LiveViewSessionRecord> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "viewSession.revoke",
+    )
+    const { json } = await this.requestJson(
+      `/v1/view-sessions/${encodeURIComponent(sessionId)}/revoke`,
+      {
+        method: "POST",
+        body: {
+          workspaceId,
+          projectId: options.projectId,
+          ...(options.grantId !== undefined ? { grantId: options.grantId } : {}),
+          ...(options.viewportId !== undefined
+            ? { viewportId: options.viewportId }
+            : {}),
+          ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        },
+        signal: options.signal,
+        operationId: "viewSession.revoke",
+      },
+    )
+    return ViewSessionResponseSchema.parse(json).data
+  }
+
+  async inspectViewSession(
+    sessionId: string,
+    options: {
+      readonly workspaceId?: string
+      readonly projectId: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<LiveViewSessionRecord> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options.workspaceId,
+      "viewSession.inspect",
+    )
+    const query = new URLSearchParams({
+      workspaceId,
+      projectId: options.projectId,
+    })
+    const { json } = await this.requestJson(
+      `/v1/view-sessions/${encodeURIComponent(sessionId)}?${query.toString()}`,
+      {
+        method: "GET",
+        signal: options.signal,
+        operationId: "viewSession.inspect",
+      },
+    )
+    return ViewSessionResponseSchema.parse(json).data
   }
 
   async health(options?: {

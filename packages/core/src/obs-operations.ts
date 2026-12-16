@@ -95,6 +95,7 @@ import {
   getPrincipalAllowedSegments,
 } from "./segment-scope.js"
 import { CORE_ENGINE_VERSION, type WorkspaceStore } from "./store.js"
+import type { LiveViewSessionRegistry } from "./view-session-bridge.js"
 
 export type ObservationRenderWorkerResult =
   | { readonly ok: true; readonly result: WorkerObsRenderData }
@@ -153,6 +154,7 @@ export interface ObservationBudgetConfig {
 export interface ObservationOperationsOptions {
   readonly observationWorkerAdapter?: ObservationWorkerAdapter
   readonly budgets?: ObservationBudgetConfig
+  readonly viewSessionRegistry?: LiveViewSessionRegistry
   readonly hasLiveUiSession?: (ctx: {
     readonly workspaceId: string
     readonly projectId: string
@@ -3188,12 +3190,12 @@ export function registerBuiltinObservationOperations(
     },
   })
 
-  // 7. viewer.snapshot (sync read, explicitly reports UI_SESSION_UNAVAILABLE when no live UI session exists)
+  // 7. viewer.snapshot (sync read, enforces live session view-share authorization & returns UI_SESSION_UNAVAILABLE when disconnected)
   registry.register<ViewerSnapshotInput, ViewerSnapshotOutput>({
     id: "viewer.snapshot",
     version: "1.0.0",
     description:
-      "Captures a live browser viewport snapshot with its current rendering state and LPS mapping; returns UI_SESSION_UNAVAILABLE when no live browser UI session is attached without disrupting headless observations.",
+      "Captures a live browser viewport snapshot from the render layer only (excluding activity bar, virtual cursor, hover tooltips) under an active ViewShareGrant; consumes share_once grants immediately, independently checks model pixel access, and returns UI_SESSION_UNAVAILABLE when no live UI session is attached without disrupting headless observations.",
     inputSchema: ViewerSnapshotInputSchema,
     outputSchema: ViewerSnapshotOutputSchema,
     mode: "sync",
@@ -3201,6 +3203,44 @@ export function registerBuiltinObservationOperations(
     permissions: [SERVICE_PERMISSIONS.ARTIFACT_READ],
     idempotencyRequired: false,
     projectScoped: true,
+    assertAuthorized: ({
+      principal,
+      workspaceId,
+      projectId,
+      rawInput,
+      resolveStore,
+    }) => {
+      authorizeObservationInAuthHook({
+        principal,
+        workspaceId,
+        projectId,
+        rawInput,
+        resolveStore,
+        operationId: "viewer.snapshot",
+      })
+      if (
+        projectId &&
+        options?.viewSessionRegistry &&
+        rawInput !== null &&
+        typeof rawInput === "object"
+      ) {
+        const raw = rawInput as { sessionId?: unknown; grantId?: unknown }
+        const sessionId =
+          typeof raw.sessionId === "string" && raw.sessionId.trim().length > 0
+            ? raw.sessionId.trim()
+            : undefined
+        const grantId =
+          typeof raw.grantId === "string" && raw.grantId.trim().length > 0
+            ? raw.grantId.trim()
+            : undefined
+        options.viewSessionRegistry.assertSnapshotRequestScope({
+          workspaceId,
+          projectId,
+          sessionId,
+          grantId,
+        })
+      }
+    },
     async execute(input, ctx) {
       if (!ctx.projectId) {
         throw new CoreStoreError(
@@ -3208,10 +3248,33 @@ export function registerBuiltinObservationOperations(
           'Operation "viewer.snapshot" requires a projectId.',
         )
       }
+      const projectId = ctx.projectId
+      const { effectivePrincipal } = resolveEffectiveObservationPrincipal({
+        principal: ctx.principal,
+        store: ctx.store,
+        projectId,
+        operationId: "viewer.snapshot",
+      })
+
+      if (options?.viewSessionRegistry) {
+        const observationId = makeObservationId()
+        return withEphemeralObsOutputDir(ctx.store, async (tmpDir) =>
+          options.viewSessionRegistry!.captureAuthorizedSnapshot({
+            principal: effectivePrincipal,
+            store: ctx.store,
+            workspaceId: ctx.workspaceId,
+            projectId,
+            input,
+            tmpDir,
+            observationId,
+          }),
+        )
+      }
+
       const hasLive =
         options?.hasLiveUiSession?.({
           workspaceId: ctx.workspaceId,
-          projectId: ctx.projectId,
+          projectId,
           viewportId: input.viewportId,
           sessionId: input.sessionId,
         }) ?? false
@@ -3225,7 +3288,7 @@ export function registerBuiltinObservationOperations(
             details: {
               reason: "NO_LIVE_UI_SESSION",
               workspaceId: ctx.workspaceId,
-              projectId: ctx.projectId,
+              projectId,
               ...(input.viewportId ? { viewportId: input.viewportId } : {}),
               ...(input.sessionId ? { sessionId: input.sessionId } : {}),
             },
@@ -3245,7 +3308,7 @@ export function registerBuiltinObservationOperations(
           details: {
             reason: "VIEWER_SNAPSHOT_TRANSPORT_UNAVAILABLE",
             workspaceId: ctx.workspaceId,
-            projectId: ctx.projectId,
+            projectId,
           },
         },
       )

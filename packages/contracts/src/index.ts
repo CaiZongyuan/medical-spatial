@@ -635,6 +635,18 @@ import {
   ExecRunOutputSchema,
   ExecWriteIntentSchema,
 } from "./exec.js"
+import {
+  LiveViewSessionRecordSchema,
+  LiveViewportSnapshotSchema,
+  ViewSessionDisconnectRequestSchema,
+  ViewSessionHeartbeatRequestSchema,
+  ViewSessionRegisterRequestSchema,
+  ViewSessionResponseSchema,
+  ViewSessionRevokeRequestSchema,
+  ViewSessionShareRequestSchema,
+  ViewShareGrantResponseSchema,
+  ViewShareGrantSchema,
+} from "./view-session.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
@@ -668,6 +680,7 @@ export * from "./spatial-transform.js"
 export * from "./spatial.js"
 export * from "./store.js"
 export * from "./surface.js"
+export * from "./view-session.js"
 
 export const WORKER_PROTOCOL_VERSION = 1 as const
 
@@ -685,6 +698,8 @@ export const ErrorCodeSchema = z.enum([
   "VERIFICATION_EVIDENCE_STALE",
   "UNAUTHORIZED",
   "PERMISSION_DENIED",
+  "VIEW_SHARE_EXPIRED_OR_CONSUMED",
+  "MODEL_PIXEL_ACCESS_DENIED",
   "LIMIT_EXCEEDED",
   "MISSING_EXPORT_DEPENDENCY",
   "INSUFFICIENT_EXPORT_CAPACITY",
@@ -998,6 +1013,16 @@ export interface ContractJsonSchemas {
     SegmentationOverlayOutput: Record<string, unknown>
     ViewerSnapshotInput: Record<string, unknown>
     ViewerSnapshotOutput: Record<string, unknown>
+    LiveViewportSnapshot: Record<string, unknown>
+    ViewShareGrant: Record<string, unknown>
+    LiveViewSessionRecord: Record<string, unknown>
+    ViewSessionRegisterRequest: Record<string, unknown>
+    ViewSessionHeartbeatRequest: Record<string, unknown>
+    ViewSessionDisconnectRequest: Record<string, unknown>
+    ViewSessionShareRequest: Record<string, unknown>
+    ViewSessionRevokeRequest: Record<string, unknown>
+    ViewSessionResponse: Record<string, unknown>
+    ViewShareGrantResponse: Record<string, unknown>
     WorkerImageOverviewRequest: Record<string, unknown>
     WorkerImageOverviewResponse: Record<string, unknown>
     WorkerImageMontageRequest: Record<string, unknown>
@@ -1946,6 +1971,38 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       >,
       ViewerSnapshotOutput: z.toJSONSchema(
         ViewerSnapshotOutputSchema,
+      ) as Record<string, unknown>,
+      LiveViewportSnapshot: z.toJSONSchema(
+        LiveViewportSnapshotSchema,
+      ) as Record<string, unknown>,
+      ViewShareGrant: z.toJSONSchema(ViewShareGrantSchema) as Record<
+        string,
+        unknown
+      >,
+      LiveViewSessionRecord: z.toJSONSchema(
+        LiveViewSessionRecordSchema,
+      ) as Record<string, unknown>,
+      ViewSessionRegisterRequest: z.toJSONSchema(
+        ViewSessionRegisterRequestSchema,
+      ) as Record<string, unknown>,
+      ViewSessionHeartbeatRequest: z.toJSONSchema(
+        ViewSessionHeartbeatRequestSchema,
+      ) as Record<string, unknown>,
+      ViewSessionDisconnectRequest: z.toJSONSchema(
+        ViewSessionDisconnectRequestSchema,
+      ) as Record<string, unknown>,
+      ViewSessionShareRequest: z.toJSONSchema(
+        ViewSessionShareRequestSchema,
+      ) as Record<string, unknown>,
+      ViewSessionRevokeRequest: z.toJSONSchema(
+        ViewSessionRevokeRequestSchema,
+      ) as Record<string, unknown>,
+      ViewSessionResponse: z.toJSONSchema(ViewSessionResponseSchema) as Record<
+        string,
+        unknown
+      >,
+      ViewShareGrantResponse: z.toJSONSchema(
+        ViewShareGrantResponseSchema,
       ) as Record<string, unknown>,
       WorkerImageOverviewRequest: z.toJSONSchema(
         WorkerImageOverviewRequestSchema,
