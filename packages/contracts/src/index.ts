@@ -590,15 +590,20 @@ import {
 import {
   ExecAuthorizationCardSchema,
   ExecAuthorizationStatusSchema,
+  ExecCancelInputSchema,
+  ExecCancelOutputSchema,
   ExecDecideAuthorizationInputSchema,
   ExecDecideAuthorizationOutputSchema,
   ExecDecisionSchema,
   ExecEnvironmentLockSchema,
+  ExecExecutionOutcomeSchema,
   ExecExecutionReceiptSchema,
   ExecExecutorAvailabilitySchema,
   ExecExecutorStatusSchema,
   ExecExpectedOutputKindSchema,
   ExecExpectedOutputsSchema,
+  ExecGetAvailabilityInputSchema,
+  ExecGetAvailabilityOutputSchema,
   ExecInputScopeInputSchema,
   ExecInputScopeSchema,
   ExecInspectAuthorizationInputSchema,
@@ -1341,6 +1346,7 @@ export interface ContractJsonSchemas {
     ExecWriteIntent: Record<string, unknown>
     ExecExpectedOutputKind: Record<string, unknown>
     ExecExecutorAvailability: Record<string, unknown>
+    ExecExecutionOutcome: Record<string, unknown>
     ExecEnvironmentLock: Record<string, unknown>
     ExecPinnedInputRevisionInput: Record<string, unknown>
     ExecPinnedInputRevision: Record<string, unknown>
@@ -1361,6 +1367,10 @@ export interface ContractJsonSchemas {
     ExecListAuthorizationsOutput: Record<string, unknown>
     ExecRunInput: Record<string, unknown>
     ExecRunOutput: Record<string, unknown>
+    ExecGetAvailabilityInput: Record<string, unknown>
+    ExecGetAvailabilityOutput: Record<string, unknown>
+    ExecCancelInput: Record<string, unknown>
+    ExecCancelOutput: Record<string, unknown>
   }
 }
 
@@ -3113,6 +3123,9 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ExecExecutorAvailability: z.toJSONSchema(
         ExecExecutorAvailabilitySchema,
       ) as Record<string, unknown>,
+      ExecExecutionOutcome: z.toJSONSchema(
+        ExecExecutionOutcomeSchema,
+      ) as Record<string, unknown>,
       ExecEnvironmentLock: z.toJSONSchema(ExecEnvironmentLockSchema) as Record<
         string,
         unknown
@@ -3178,6 +3191,20 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         unknown
       >,
       ExecRunOutput: z.toJSONSchema(ExecRunOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecGetAvailabilityInput: z.toJSONSchema(
+        ExecGetAvailabilityInputSchema,
+      ) as Record<string, unknown>,
+      ExecGetAvailabilityOutput: z.toJSONSchema(
+        ExecGetAvailabilityOutputSchema,
+      ) as Record<string, unknown>,
+      ExecCancelInput: z.toJSONSchema(ExecCancelInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ExecCancelOutput: z.toJSONSchema(ExecCancelOutputSchema) as Record<
         string,
         unknown
       >,

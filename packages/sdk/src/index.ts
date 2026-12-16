@@ -79,11 +79,15 @@ import {
   type DeclaredAlgorithmInputs,
   type DeclaredAlgorithmMetadata,
   type ExecAuthorizationStatus,
+  type ExecCancelOutput,
+  ExecCancelOutputSchema,
   type ExecDecideAuthorizationOutput,
   ExecDecideAuthorizationOutputSchema,
   type ExecDecision,
   type ExecEnvironmentLock,
   type ExecExpectedOutputs,
+  type ExecGetAvailabilityOutput,
+  ExecGetAvailabilityOutputSchema,
   type ExecInputScopeInput,
   type ExecInspectAuthorizationOutput,
   ExecInspectAuthorizationOutputSchema,
@@ -3064,6 +3068,9 @@ export class ProjectClient {
   }
 
   readonly exec: {
+    getAvailability: (options?: {
+      signal?: AbortSignal
+    }) => Promise<ExecGetAvailabilityOutput>
     requestAuthorization: (
       options: ExecRequestAuthorizationOptions,
     ) => Promise<ExecRequestAuthorizationResult>
@@ -3078,6 +3085,7 @@ export class ProjectClient {
       options?: ExecListAuthorizationsOptions,
     ) => Promise<ExecListAuthorizationsOutput>
     run: (options: ExecRunOptions) => Promise<ExecRunResult>
+    cancel: (options: ExecCancelOptions) => Promise<ExecCancelOutput>
   }
 
   constructor(
@@ -3392,6 +3400,10 @@ export class ProjectClient {
       listAuthorizations: (options?: ExecListAuthorizationsOptions) =>
         this.listExecAuthorizations(options),
       run: (options: ExecRunOptions) => this.runExecAuthorization(options),
+      getAvailability: (options?: { signal?: AbortSignal }) =>
+        this.getExecAvailability(options),
+      cancel: (options: ExecCancelOptions) =>
+        this.cancelExecAuthorization(options),
     })
 
     Object.freeze(this)
@@ -6049,6 +6061,38 @@ export class ProjectClient {
         : {}),
       replayed: Boolean(syncRes.replayed),
     }
+  }
+
+  async getExecAvailability(options?: {
+    signal?: AbortSignal
+  }): Promise<ExecGetAvailabilityOutput> {
+    const res = await this.client.executeOperation<ExecGetAvailabilityOutput>(
+      "exec.getAvailability",
+      {},
+      {
+        workspaceId: this.workspaceId,
+        signal: options?.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "exec.getAvailability")
+    return ExecGetAvailabilityOutputSchema.parse(syncRes.data)
+  }
+
+  async cancelExecAuthorization(
+    options: ExecCancelOptions,
+  ): Promise<ExecCancelOutput> {
+    const res = await this.executeOperation<ExecCancelOutput>(
+      "exec.cancel",
+      {
+        authorizationId: options.authorizationId,
+        ...(options.reason !== undefined ? { reason: options.reason } : {}),
+      },
+      {
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(res, "exec.cancel")
+    return ExecCancelOutputSchema.parse(syncRes.data)
   }
 
   async applyStroke(options: ApplyStrokeOptions): Promise<ApplyStrokeResult> {
@@ -9010,4 +9054,10 @@ export interface ExecRunOptions {
 export interface ExecRunResult extends ExecRunOutput {
   readonly operationReceipt?: OperationReceipt
   readonly replayed: boolean
+}
+
+export interface ExecCancelOptions {
+  readonly authorizationId: string
+  readonly reason?: string
+  readonly signal?: AbortSignal
 }

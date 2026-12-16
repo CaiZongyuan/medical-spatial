@@ -70,6 +70,17 @@ export type ExecExecutorAvailability = z.infer<
   typeof ExecExecutorAvailabilitySchema
 >
 
+export const ExecExecutionOutcomeSchema = z.enum([
+  "succeeded",
+  "cancelled",
+  "timed_out",
+  "limit_exceeded",
+  "validation_rejected",
+  "failed",
+  "interrupted",
+])
+export type ExecExecutionOutcome = z.infer<typeof ExecExecutionOutcomeSchema>
+
 // --- Bound Sub-Schemas ---
 
 export const ExecEnvironmentLockSchema = z.looseObject({
@@ -187,6 +198,10 @@ export const ExecExecutorStatusSchema = z.looseObject({
   availability: ExecExecutorAvailabilitySchema,
   sandboxKind: SafePublicStringSchema,
   reason: SafePublicTextSchema.nullable().default(null),
+  platform: SafePublicStringSchema.optional(),
+  enforcedControls: z.array(SafePublicStringSchema).max(64).optional(),
+  unsupportedControls: z.array(SafePublicStringSchema).max(64).optional(),
+  environmentLock: ExecEnvironmentLockSchema.nullable().optional(),
 })
 export type ExecExecutorStatus = z.infer<typeof ExecExecutorStatusSchema>
 
@@ -239,6 +254,7 @@ export const ExecExecutionReceiptSchema = z.looseObject({
   executedBy: SafeIdSchema,
   sandboxKind: SafePublicStringSchema,
   status: z.enum(["succeeded", "failed"]),
+  outcome: ExecExecutionOutcomeSchema.optional(),
   exitCode: z.number().int(),
   durationMs: z.number().int().nonnegative(),
   outputDigestSha256: Sha256HexSchema.nullable(),
@@ -486,3 +502,43 @@ export const ExecRunOutputSchema = z.looseObject({
   approvedHeadMutated: z.literal(false),
 })
 export type ExecRunOutput = z.infer<typeof ExecRunOutputSchema>
+
+// --- Operation 6: exec.getAvailability ---
+
+export const ExecGetAvailabilityInputSchema = z.looseObject({})
+export type ExecGetAvailabilityInput = z.infer<
+  typeof ExecGetAvailabilityInputSchema
+>
+
+export const ExecGetAvailabilityOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  executorStatus: ExecExecutorStatusSchema,
+})
+export type ExecGetAvailabilityOutput = z.infer<
+  typeof ExecGetAvailabilityOutputSchema
+>
+
+// --- Operation 7: exec.cancel ---
+
+export const ExecCancelInputSchema = z.looseObject({
+  authorizationId: SafeIdSchema.describe(
+    "Execution authorization identifier whose active Python execution should be stopped.",
+  ),
+  reason: SafePublicTextSchema.optional().describe(
+    "Optional human-readable cancellation rationale.",
+  ),
+})
+export type ExecCancelInput = z.infer<typeof ExecCancelInputSchema>
+
+export const ExecCancelOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  authorizationId: SafeIdSchema,
+  executionId: SafeIdSchema.nullable(),
+  cancelled: z.boolean(),
+  state: z.enum(["cancelling", "already_completed", "not_running"]),
+  reason: SafePublicTextSchema.nullable().default(null),
+})
+export type ExecCancelOutput = z.infer<typeof ExecCancelOutputSchema>

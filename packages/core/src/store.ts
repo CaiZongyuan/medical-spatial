@@ -71,6 +71,7 @@ import {
   type ExecDecision,
   type ExecEnvironmentLock,
   ExecEnvironmentLockSchema,
+  ExecExecutionOutcomeSchema,
   type ExecExecutionReceipt,
   ExecExecutionReceiptSchema,
   type ExecExecutorAvailability,
@@ -220,6 +221,7 @@ import {
   sha256CanonicalJson,
 } from "./canonical.js"
 import { CoreStoreError, isErrnoException } from "./errors.js"
+import { forceRemoveTreeSync } from "./exec-isolated-adapter.js"
 import {
   CURRENT_STORE_SCHEMA_VERSION,
   assertExistingDbVersionSupported,
@@ -9338,14 +9340,194 @@ export class WorkspaceStore {
     return recovered
   }
 
+  /**
+   * Recovers any isolated Python research executions interrupted by an unclean Core
+   * restart (cards atomically consumed in `research_exec_authorizations` with no
+   * corresponding row in `research_exec_receipts`), persisting a durable `failed`
+   * receipt (`outcome: "interrupted"`) and sweeping orphaned `staging/exec-*` temp dirs.
+   */
+  recoverInterruptedExecutions(): ExecExecutionReceipt[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 9) {
+      return []
+    }
+
+    const now = this.nowFn()
+    const recovered: ExecExecutionReceipt[] = []
+    const emittedWorkspaceEvents: WorkspaceEvent[] = []
+    const emittedRunEvents: ResearchRunEventRecord[] = []
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const orphanedRows = this.db
+        .prepare(
+          `SELECT a.*
+           FROM research_exec_authorizations a
+           WHERE a.workspace_id = ?
+             AND a.status = 'consumed'
+             AND NOT EXISTS (
+               SELECT 1 FROM research_exec_receipts r
+               WHERE r.authorization_id = a.authorization_id
+             )
+           ORDER BY a.consumed_at ASC, a.authorization_id ASC`,
+        )
+        .all(this.workspaceId) as Array<
+        NonNullable<ReturnType<WorkspaceStore["selectExecAuthorizationRow"]>>
+      >
+
+      for (const row of orphanedRows) {
+        const executionId =
+          row.consumed_by_job_id ||
+          `execrun-recovered-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+        const executedBy = row.consumed_by || row.requested_by || "system"
+        let sandboxKind = "isolated-python"
+        try {
+          const st = ExecExecutorStatusSchema.parse(
+            JSON.parse(row.executor_status_json),
+          )
+          if (st.sandboxKind) {
+            sandboxKind = st.sandboxKind
+          }
+        } catch {
+          // keep fallback
+        }
+
+        const summary = {
+          outcome: "interrupted",
+          reason: "SERVICE_INTERRUPTED",
+          bindingDigestSha256: row.binding_digest_sha256,
+          codeSha256: row.code_sha256,
+          lockfileSha256: row.lockfile_sha256,
+          tempCleanedUp: true,
+        }
+        const errMsg =
+          "Isolated Python research execution was interrupted by Core service restart before completion; temporary outputs were reclaimed and no medical artifacts were published."
+
+        this.db
+          .prepare(
+            `INSERT INTO research_exec_receipts (
+              execution_id, authorization_id, workspace_id, project_id, run_id,
+              binding_digest_sha256, executed_by, sandbox_kind, status, exit_code,
+              duration_ms, output_digest_sha256, output_byte_length,
+              summary_json, output_artifacts_json, error_code, error_message, executed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', -1, 0, NULL, 0, ?, '[]', 'WORKER_FAILED', ?, ?)`,
+          )
+          .run(
+            executionId,
+            row.authorization_id,
+            this.workspaceId,
+            row.project_id,
+            row.run_id,
+            row.binding_digest_sha256,
+            executedBy,
+            sandboxKind,
+            JSON.stringify(summary),
+            errMsg,
+            now,
+          )
+
+        this.db
+          .prepare(
+            `UPDATE research_exec_authorizations
+             SET updated_at = ?
+             WHERE authorization_id = ? AND workspace_id = ?`,
+          )
+          .run(now, row.authorization_id, this.workspaceId)
+
+        const parsedScope = ExecInputScopeSchema.parse(
+          JSON.parse(row.input_scope_json),
+        )
+        const inputArtifactRefs: ArtifactRef[] = parsedScope.inputRevisions.map(
+          (r) => ({ id: r.id, revision: r.revision }),
+        )
+
+        const runEvt = this.appendExecRunEventInTx({
+          projectId: row.project_id,
+          runId: row.run_id,
+          operationId: "exec.run",
+          stepId: `step-exec-interrupted-${executionId}`.slice(0, 128),
+          stepStatus: "failed",
+          actorId: executedBy,
+          params: {
+            execAuthId: row.authorization_id,
+            executionId,
+            bindingDigestSha256: row.binding_digest_sha256,
+            codeSha256: row.code_sha256,
+            lockfileSha256: row.lockfile_sha256,
+            writeIntent: row.write_intent,
+            sandboxKind,
+            outcome: "interrupted",
+            reason: "SERVICE_INTERRUPTED",
+            approvedHeadMutated: false,
+          },
+          inputs: inputArtifactRefs,
+          outputs: [],
+          receiptOperationId: null,
+          durationMs: 0,
+          errorCode: "WORKER_FAILED",
+          errorMessage: errMsg,
+          workspaceEventType: "exec.execution.interrupted",
+          workspaceEventPayload: {
+            execAuthId: row.authorization_id,
+            executionId,
+            status: "failed",
+            outcome: "interrupted",
+            reason: "SERVICE_INTERRUPTED",
+          },
+          now,
+        })
+
+        if (runEvt?.workspaceEvent) {
+          emittedWorkspaceEvents.push(runEvt.workspaceEvent)
+        }
+        if (runEvt?.runEvent) {
+          emittedRunEvents.push(runEvt.runEvent)
+        }
+
+        const hydrated = this.selectExecReceiptRow(row.authorization_id)
+        if (hydrated) {
+          recovered.push(this.hydrateExecReceiptRow(hydrated))
+        }
+      }
+
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      throw err
+    }
+
+    // Sweep any orphaned `staging/exec-*` directories left behind by unclean crash/restart
+    if (existsSync(this.paths.stagingRootDir)) {
+      for (const entry of readdirSync(this.paths.stagingRootDir)) {
+        if (entry.startsWith("exec-")) {
+          forceRemoveTreeSync(join(this.paths.stagingRootDir, entry))
+        }
+      }
+    }
+
+    for (const ev of emittedWorkspaceEvents) {
+      this.emitEventToListeners(ev)
+    }
+    for (const runEv of emittedRunEvents) {
+      this.emitRunEventToListeners(runEv)
+    }
+
+    return recovered
+  }
+
   verifyStartupRecovery(options?: {
     staleLockReclaimed?: boolean
     previousOwnerPid?: number | null
     previousServiceId?: string | null
   }): ServiceRecoverySummary {
     this.assertOpen()
-    // Reconcile any in-flight jobs left behind by an unclean process exit BEFORE verifying staging/assets
+    // Reconcile any in-flight jobs & research executions left behind by an unclean process exit BEFORE verifying staging/assets
     this.recoverInterruptedJobs()
+    this.recoverInterruptedExecutions()
     const report = this.verifyWorkspace()
     const issues: StoreVerifyIssue[] = [...report.issues]
     const succeededReceipts = this.listOperationReceipts({ status: "succeeded" })
@@ -20664,6 +20846,8 @@ export class WorkspaceStore {
   private hydrateExecReceiptRow(
     row: NonNullable<ReturnType<WorkspaceStore["selectExecReceiptRow"]>>,
   ): ExecExecutionReceipt {
+    const summary = JSON.parse(row.summary_json) as Record<string, unknown>
+    const parsedOutcome = ExecExecutionOutcomeSchema.safeParse(summary.outcome)
     return ExecExecutionReceiptSchema.parse({
       executionId: row.execution_id,
       authorizationId: row.authorization_id,
@@ -20673,11 +20857,12 @@ export class WorkspaceStore {
       executedBy: row.executed_by,
       sandboxKind: row.sandbox_kind,
       status: row.status,
+      outcome: parsedOutcome.success ? parsedOutcome.data : row.status,
       exitCode: row.exit_code,
       durationMs: row.duration_ms,
       outputDigestSha256: row.output_digest_sha256,
       outputByteLength: row.output_byte_length,
-      summary: JSON.parse(row.summary_json) as Record<string, unknown>,
+      summary,
       outputArtifacts: JSON.parse(row.output_artifacts_json) as ArtifactRef[],
       approvedHeadMutated: false,
       executedAt: row.executed_at,

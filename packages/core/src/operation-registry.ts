@@ -765,6 +765,8 @@ export class OperationRegistry {
   private readonly syncInFlightByKey = new Map<string, Promise<unknown>>()
   private readonly activeJobControllers = new Map<string, AbortController>()
   private readonly activeJobPromises = new Map<string, Promise<void>>()
+  private readonly closeHooks = new Set<() => void | Promise<void>>()
+  private readonly runCancelListeners = new Set<(runId: string) => void>()
   private closed = false
 
   constructor(options: OperationRegistryOptions) {
@@ -1832,10 +1834,35 @@ export class OperationRegistry {
     await this.jobScheduler?.waitForAll()
   }
 
+  addCloseHook(hook: () => void | Promise<void>): void {
+    this.closeHooks.add(hook)
+  }
+
+  addRunCancelListener(listener: (runId: string) => void): void {
+    this.runCancelListeners.add(listener)
+  }
+
+  notifyRunCancelled(runId: string): void {
+    for (const listener of this.runCancelListeners) {
+      try {
+        listener(runId)
+      } catch {
+        // ignore listener errors during cancellation fan-out
+      }
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true
     for (const controller of this.activeJobControllers.values()) {
       controller.abort()
+    }
+    for (const hook of this.closeHooks) {
+      try {
+        await hook()
+      } catch {
+        // ignore close hook errors
+      }
     }
     await this.jobScheduler?.close()
     await this.waitForAllJobs()
