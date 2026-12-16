@@ -49,6 +49,14 @@ test("passes on the real Medical Spatial workspace", () => {
     [],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/agent-sdk"].workspaceDependencies,
+    [],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/agent-sdk"].externalDependencies,
+    ["zod"],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/host-example"].workspaceDependencies,
     [
       "@medical-spatial/contracts",
@@ -107,15 +115,21 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { createServerRuntime } from "../../server/src/app.js"\nexport const z = createServerRuntime\n',
     )
 
-    // 4. server importing cornerstone
+    // 4. server importing cornerstone and agent-sdk
     write(
       "apps/server/package.json",
       JSON.stringify({
         name: "@medical-spatial/server",
-        dependencies: { "@cornerstonejs/core": "^2.0.0" },
+        dependencies: {
+          "@cornerstonejs/core": "^2.0.0",
+          "@medical-spatial/agent-sdk": "workspace:*",
+        },
       }),
     )
-    write("apps/server/src/index.ts", "export const ok = true\n")
+    write(
+      "apps/server/src/index.ts",
+      'import { InMemoryHostStorage } from "@medical-spatial/agent-sdk/testing"\nexport const ok = InMemoryHostStorage\n',
+    )
 
     // 5. spatial importing hono, server, and node:fs
     write(
@@ -152,7 +166,7 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { join } from "node:path"\nimport { Hono } from "hono"\nexport const badImg = [join, Hono]\n',
     )
 
-    // 7. core importing hono, react, cornerstone, ui-sdk, pi, server, and escaping into apps/server
+    // 7. core importing hono, react, cornerstone, ui-sdk, pi, server, agent-sdk, and escaping into apps/server
     write(
       "packages/core/package.json",
       JSON.stringify({
@@ -161,6 +175,7 @@ test("catches dependency direction and boundary escape violations", () => {
           "@medical-spatial/contracts": "workspace:*",
           "@medical-spatial/spatial": "workspace:*",
           "@medical-spatial/server": "workspace:*",
+          "@medical-spatial/agent-sdk": "workspace:*",
           hono: "5.0.3",
           "@cornerstonejs/core": "5.29.5",
           "@earendil-works/pi-durable": "1.7.0",
@@ -199,6 +214,7 @@ test("catches dependency direction and boundary escape violations", () => {
           "@medical-spatial/contracts": "workspace:*",
           "@medical-spatial/sdk": "workspace:*",
           "@medical-spatial/core": "workspace:*",
+          "@medical-spatial/agent-sdk": "workspace:*",
           hono: "5.0.3",
         },
       }),
@@ -206,6 +222,26 @@ test("catches dependency direction and boundary escape violations", () => {
     write(
       "packages/cli/src/index.ts",
       'import { DatabaseSync } from "node:sqlite"\nimport React from "react"\nexport const badCli = [DatabaseSync, React]\n',
+    )
+
+    // 10. agent-sdk importing hono, react, core, imaging, node:sqlite, better-sqlite3
+    write(
+      "packages/agent-sdk/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/agent-sdk",
+        dependencies: {
+          zod: "4.6.7",
+          hono: "5.0.3",
+          react: "^19.0.0",
+          "@medical-spatial/core": "workspace:*",
+          "@medical-spatial/imaging": "workspace:*",
+          "better-sqlite3": "^11.0.0",
+        },
+      }),
+    )
+    write(
+      "packages/agent-sdk/src/index.ts",
+      'import { DatabaseSync } from "node:sqlite"\nexport const badAgentSdk = DatabaseSync\n',
     )
 
     const result = checkWorkspaceDependencies(fixtureRoot)
@@ -218,6 +254,10 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/host-example:react"))
     assert.ok(reasons.includes("@medical-spatial/studio:../../server/src/app.js"))
     assert.ok(reasons.includes("@medical-spatial/server:@cornerstonejs/core"))
+    assert.ok(reasons.includes("@medical-spatial/server:@medical-spatial/agent-sdk"))
+    assert.ok(
+      reasons.includes("@medical-spatial/server:@medical-spatial/agent-sdk/testing"),
+    )
     assert.ok(reasons.includes("@medical-spatial/spatial:@medical-spatial/server"))
     assert.ok(reasons.includes("@medical-spatial/spatial:hono"))
     assert.ok(reasons.includes("@medical-spatial/spatial:node:fs"))
@@ -226,6 +266,7 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/imaging:node:path"))
     assert.ok(reasons.includes("@medical-spatial/imaging:hono"))
     assert.ok(reasons.includes("@medical-spatial/core:@medical-spatial/server"))
+    assert.ok(reasons.includes("@medical-spatial/core:@medical-spatial/agent-sdk"))
     assert.ok(reasons.includes("@medical-spatial/core:hono"))
     assert.ok(reasons.includes("@medical-spatial/core:@cornerstonejs/core"))
     assert.ok(reasons.includes("@medical-spatial/core:@earendil-works/pi-durable"))
@@ -241,9 +282,16 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/sdk:node:sqlite"))
     assert.ok(reasons.includes("@medical-spatial/sdk:react"))
     assert.ok(reasons.includes("@medical-spatial/cli:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/cli:@medical-spatial/agent-sdk"))
     assert.ok(reasons.includes("@medical-spatial/cli:hono"))
     assert.ok(reasons.includes("@medical-spatial/cli:node:sqlite"))
     assert.ok(reasons.includes("@medical-spatial/cli:react"))
+    assert.ok(reasons.includes("@medical-spatial/agent-sdk:hono"))
+    assert.ok(reasons.includes("@medical-spatial/agent-sdk:react"))
+    assert.ok(reasons.includes("@medical-spatial/agent-sdk:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/agent-sdk:@medical-spatial/imaging"))
+    assert.ok(reasons.includes("@medical-spatial/agent-sdk:better-sqlite3"))
+    assert.ok(reasons.includes("@medical-spatial/agent-sdk:node:sqlite"))
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }
