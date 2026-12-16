@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs"
+import { freemem } from "node:os"
 import { resolve } from "node:path"
 import {
   type ApiError,
@@ -399,14 +400,23 @@ export interface CoreOperationsWorkerAdapter
 
 export const DEFAULT_MAX_WORKER_MEMORY_BYTES = 4 * 1024 * 1024 * 1024
 export const DEFAULT_RESERVED_INTERACTIVE_BYTES = 512 * 1024 * 1024
+export const DEFAULT_MIN_SYSTEM_FREE_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 
 export interface CoreResourceBudget {
   readonly maxWorkerBytes: number
   readonly reservedInteractiveBytes: number
+  /** Plan §16.3 system free physical memory floor (default 2 GiB; 0 disables floor check). */
+  readonly minSystemFreeMemoryBytes?: number
+  /** Optional hook for deterministic system free-memory pressure testing (defaults to os.freemem). */
+  readonly getSystemFreeMemoryBytes?: () => number
 }
 
-export interface ResolvedCoreResourceBudget extends CoreResourceBudget {
+export interface ResolvedCoreResourceBudget {
+  readonly maxWorkerBytes: number
+  readonly reservedInteractiveBytes: number
   readonly availableHeavyBytes: number
+  readonly minSystemFreeMemoryBytes: number
+  readonly getSystemFreeMemoryBytes: () => number
 }
 
 export function resolveCoreResourceBudget(
@@ -414,6 +424,7 @@ export function resolveCoreResourceBudget(
 ): ResolvedCoreResourceBudget {
   let maxWorkerBytes = DEFAULT_MAX_WORKER_MEMORY_BYTES
   let reservedInteractiveBytes = DEFAULT_RESERVED_INTERACTIVE_BYTES
+  let minSystemFreeMemoryBytes = DEFAULT_MIN_SYSTEM_FREE_MEMORY_BYTES
 
   const envMax = process.env.MS_WORKER_MAX_MEMORY_BYTES?.trim()
   if (envMax) {
@@ -427,6 +438,13 @@ export function resolveCoreResourceBudget(
     const parsed = Number(envReserved)
     if (Number.isSafeInteger(parsed) && parsed >= 0) {
       reservedInteractiveBytes = parsed
+    }
+  }
+  const envMinFree = process.env.MS_MIN_SYSTEM_FREE_MEMORY_BYTES?.trim()
+  if (envMinFree) {
+    const parsed = Number(envMinFree)
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      minSystemFreeMemoryBytes = parsed
     }
   }
 
@@ -444,11 +462,25 @@ export function resolveCoreResourceBudget(
   ) {
     reservedInteractiveBytes = override.reservedInteractiveBytes
   }
+  if (
+    override?.minSystemFreeMemoryBytes !== undefined &&
+    Number.isSafeInteger(override.minSystemFreeMemoryBytes) &&
+    override.minSystemFreeMemoryBytes >= 0
+  ) {
+    minSystemFreeMemoryBytes = override.minSystemFreeMemoryBytes
+  }
+
+  const getSystemFreeMemoryBytes =
+    typeof override?.getSystemFreeMemoryBytes === "function"
+      ? override.getSystemFreeMemoryBytes
+      : () => freemem()
 
   return {
     maxWorkerBytes,
     reservedInteractiveBytes,
     availableHeavyBytes: Math.max(0, maxWorkerBytes - reservedInteractiveBytes),
+    minSystemFreeMemoryBytes,
+    getSystemFreeMemoryBytes,
   }
 }
 
@@ -475,6 +507,38 @@ export function evaluateHeavyMemoryBudget(params: {
   let effectiveBatchSize = requestedBatch
   let batchShrunk = false
   let effectiveEstimatedBytes = Math.max(0, Math.ceil(params.estimatedBytes))
+
+  if (budget.minSystemFreeMemoryBytes > 0) {
+    const systemFreeMemoryBytes = budget.getSystemFreeMemoryBytes()
+    if (
+      Number.isFinite(systemFreeMemoryBytes) &&
+      systemFreeMemoryBytes < budget.minSystemFreeMemoryBytes
+    ) {
+      throw new CoreStoreError(
+        "LIMIT_EXCEEDED",
+        `${params.contextLabel} paused before allocation: system available physical memory (${systemFreeMemoryBytes} bytes) is below the ${budget.minSystemFreeMemoryBytes}-byte safety watermark.`,
+        {
+          retryable: true,
+          details: {
+            reason: "SYSTEM_FREE_MEMORY_LOW",
+            systemFreeMemoryBytes,
+            minSystemFreeMemoryBytes: budget.minSystemFreeMemoryBytes,
+            estimatedBytes: effectiveEstimatedBytes,
+            budgetBytes: budget.maxWorkerBytes,
+            reservedInteractiveBytes: budget.reservedInteractiveBytes,
+            availableHeavyBytes: budget.availableHeavyBytes,
+            requestedBatchSize: requestedBatch,
+            effectiveBatchSize,
+            ...(params.details ?? {}),
+          },
+          suggestions: [
+            "Close unused host sessions or evict unpinned caches until system free physical memory rises above the 2 GiB watermark, then retry.",
+            ...params.suggestions,
+          ],
+        },
+      )
+    }
+  }
 
   if (
     requestedBatch > 1 &&

@@ -121,8 +121,19 @@ export class WorkerScheduler implements JobScheduler {
     return this.interactiveInFlightCount > 0
   }
 
+  isSystemFreeMemoryLow(): boolean {
+    if (this.resourceBudget.minSystemFreeMemoryBytes <= 0) {
+      return false
+    }
+    const freeBytes = this.resourceBudget.getSystemFreeMemoryBytes()
+    return (
+      Number.isFinite(freeBytes) &&
+      freeBytes < this.resourceBudget.minSystemFreeMemoryBytes
+    )
+  }
+
   isPrefetchPaused(): boolean {
-    return this.interactiveInFlightCount > 0
+    return this.interactiveInFlightCount > 0 || this.isSystemFreeMemoryLow()
   }
 
   async trackInteractive<T>(fn: () => Promise<T>): Promise<T> {

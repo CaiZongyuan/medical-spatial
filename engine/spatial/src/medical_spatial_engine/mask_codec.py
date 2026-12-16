@@ -334,6 +334,212 @@ def encode_mask_checkpoint(
     return manifest, payload_bytes
 
 
+def compute_canonical_logical_mask_sha256_from_crop(
+    crop_u8: np.ndarray,
+    bbox_xyz: tuple[int, int, int, int, int, int] | list[int],
+    dimensions_xyz: tuple[int, int, int],
+) -> str:
+    """Compute canonical D05 logicalMaskSha256 from a tight [lz, ly, lx] binary crop."""
+    nx, ny, nz = int(dimensions_xyz[0]), int(dimensions_xyz[1]), int(dimensions_xyz[2])
+    x0, x1, y0, y1, z0, z1 = (
+        int(bbox_xyz[0]),
+        int(bbox_xyz[1]),
+        int(bbox_xyz[2]),
+        int(bbox_xyz[3]),
+        int(bbox_xyz[4]),
+        int(bbox_xyz[5]),
+    )
+    empty_token = hashlib.sha256(f"empty-slice\0{ny}x{nx}".encode("ascii")).hexdigest()
+    prefix = f"bit-slice-v1\0{ny}x{nx}\0".encode("ascii")
+
+    slice_digests = [empty_token] * nz
+    scratch_plane = np.zeros((ny, nx), dtype=np.uint8)
+    for local_z in range(z1 - z0):
+        sub = crop_u8[local_z]
+        if not np.any(sub):
+            continue
+        scratch_plane[y0:y1, x0:x1] = (sub > 0).astype(np.uint8, copy=False)
+        packed = np.packbits(scratch_plane, axis=1, bitorder="little")
+        h = hashlib.sha256(prefix)
+        h.update(packed.tobytes(order="C"))
+        slice_digests[z0 + local_z] = h.hexdigest()
+        scratch_plane[y0:y1, x0:x1] = 0
+
+    canonical_doc = json.dumps(
+        {
+            "version": 1,
+            "dimensionsXYZ": [nx, ny, nz],
+            "sliceDigests": slice_digests,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_doc).hexdigest()
+
+
+def encode_mask_checkpoint_from_crop(
+    crop_zyx: np.ndarray | None,
+    bbox_xyz: tuple[int, int, int, int, int, int] | list[int] | None,
+    *,
+    reference_grid: dict[str, Any],
+    segment_number: int = 1,
+    segment_label: str = "Segment_1",
+    codec: str = DEFAULT_MASK_CODEC,
+    compression_level: int = DEFAULT_MASK_COMPRESSION_LEVEL,
+    chunk_depth_z: int = DEFAULT_MASK_CHUNK_DEPTH_Z,
+    precomputed_logical_mask_sha256: str | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Encode a tight [lz, ly, lx] binary crop directly into a D05 checkpoint without allocating full-volume mask."""
+    nx, ny, nz = _validate_grid_for_codec(reference_grid)
+    codec_name, level = _validate_codec_and_level(codec, compression_level)
+
+    if not _is_strict_int(segment_number) or segment_number < 1:
+        raise MaskCodecError(
+            "INVALID_ARGUMENT",
+            "segmentNumber must be a positive integer.",
+            details={"field": "segmentNumber"},
+        )
+    if not isinstance(segment_label, str) or not segment_label.strip():
+        raise MaskCodecError(
+            "INVALID_ARGUMENT",
+            "segmentLabel must be a non-empty string.",
+            details={"field": "segmentLabel"},
+        )
+    safe_label = sanitize_public_text(segment_label, f"Segment_{segment_number}")
+
+    if not _is_strict_int(chunk_depth_z) or chunk_depth_z < 0:
+        raise MaskCodecError(
+            "INVALID_ARGUMENT",
+            "chunkDepthZ must be a non-negative integer (0 for full-object single chunk, default 8).",
+            details={"field": "chunkDepthZ"},
+        )
+
+    if crop_zyx is None or bbox_xyz is None or crop_zyx.size == 0 or not np.any(crop_zyx):
+        logical_sha = compute_empty_logical_mask_sha256(nx, ny, nz)
+        manifest: dict[str, Any] = {
+            "schemaVersion": MASK_CHECKPOINT_SCHEMA_VERSION,
+            "encodingVersion": MASK_CHECKPOINT_ENCODING_VERSION,
+            "codec": codec_name,
+            "compressionLevel": level,
+            "chunkDepthZ": int(chunk_depth_z),
+            "segmentNumber": int(segment_number),
+            "segmentLabel": safe_label,
+            "referenceGrid": reference_grid,
+            "empty": True,
+            "bboxXYZ": None,
+            "localDimsXYZ": [0, 0, 0],
+            "rowStrideBytes": 0,
+            "voxelCount": 0,
+            "logicalMaskSha256": logical_sha,
+            "payloadByteLength": 0,
+            "indexByteLength": 0,
+            "chunks": [],
+        }
+        return manifest, b""
+
+    bx0, bx1, by0, by1, bz0, bz1 = (
+        int(bbox_xyz[0]),
+        int(bbox_xyz[1]),
+        int(bbox_xyz[2]),
+        int(bbox_xyz[3]),
+        int(bbox_xyz[4]),
+        int(bbox_xyz[5]),
+    )
+    crop_bool = crop_zyx != 0
+    z_occ = np.flatnonzero(crop_bool.any(axis=(1, 2)))
+    if z_occ.size == 0:
+        return encode_mask_checkpoint_from_crop(
+            None,
+            None,
+            reference_grid=reference_grid,
+            segment_number=segment_number,
+            segment_label=segment_label,
+            codec=codec,
+            compression_level=compression_level,
+            chunk_depth_z=chunk_depth_z,
+        )
+    lz0, lz1 = int(z_occ[0]), int(z_occ[-1]) + 1
+    z_slab = crop_bool[lz0:lz1]
+    y_occ = np.flatnonzero(z_slab.any(axis=(0, 2)))
+    ly0, ly1 = int(y_occ[0]), int(y_occ[-1]) + 1
+    zy_slab = z_slab[:, ly0:ly1, :]
+    x_occ = np.flatnonzero(zy_slab.any(axis=(0, 1)))
+    lx0, lx1 = int(x_occ[0]), int(x_occ[-1]) + 1
+
+    x0, x1 = bx0 + lx0, bx0 + lx1
+    y0, y1 = by0 + ly0, by0 + ly1
+    z0, z1 = bz0 + lz0, bz0 + lz1
+    lx, ly, lz = x1 - x0, y1 - y0, z1 - z0
+    crop = np.ascontiguousarray((crop_zyx[lz0:lz1, ly0:ly1, lx0:lx1] != 0).astype(np.uint8, copy=False))
+    voxel_count = int(np.count_nonzero(crop))
+
+    packed = np.ascontiguousarray(np.packbits(crop, axis=2, bitorder="little"))
+    row_stride_bytes = int(packed.shape[2])
+    assert row_stride_bytes == math.ceil(lx / 8)
+
+    step = lz if chunk_depth_z == 0 else min(int(chunk_depth_z), lz)
+    compressor = zstd.ZstdCompressor(level=level) if codec_name == "zstd" else None
+
+    chunks: list[dict[str, Any]] = []
+    payload_parts: list[bytes] = []
+    byte_offset = 0
+
+    for chunk_index, local_z_start in enumerate(range(0, lz, step)):
+        local_z_end = min(local_z_start + step, lz)
+        raw_chunk = packed[local_z_start:local_z_end].tobytes(order="C")
+        if compressor is not None:
+            comp_chunk = compressor.compress(raw_chunk)
+        else:
+            comp_chunk = zlib.compress(raw_chunk, level)
+
+        comp_len = len(comp_chunk)
+        chunks.append(
+            {
+                "chunkIndex": chunk_index,
+                "localZStart": local_z_start,
+                "localZEnd": local_z_end,
+                "globalZStart": z0 + local_z_start,
+                "globalZEnd": z0 + local_z_end,
+                "byteOffset": byte_offset,
+                "compressedByteLength": comp_len,
+                "uncompressedByteLength": len(raw_chunk),
+                "compressedSha256": _sha256_hex(comp_chunk),
+                "uncompressedSha256": _sha256_hex(raw_chunk),
+            }
+        )
+        payload_parts.append(comp_chunk)
+        byte_offset += comp_len
+
+    payload_bytes = b"".join(payload_parts)
+    index_bytes = json.dumps(chunks, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    logical_sha = (
+        precomputed_logical_mask_sha256
+        if precomputed_logical_mask_sha256 is not None
+        else compute_canonical_logical_mask_sha256_from_crop(crop, (x0, x1, y0, y1, z0, z1), (nx, ny, nz))
+    )
+
+    manifest = {
+        "schemaVersion": MASK_CHECKPOINT_SCHEMA_VERSION,
+        "encodingVersion": MASK_CHECKPOINT_ENCODING_VERSION,
+        "codec": codec_name,
+        "compressionLevel": level,
+        "chunkDepthZ": int(chunk_depth_z),
+        "segmentNumber": int(segment_number),
+        "segmentLabel": safe_label,
+        "referenceGrid": reference_grid,
+        "empty": False,
+        "bboxXYZ": [x0, x1, y0, y1, z0, z1],
+        "localDimsXYZ": [lx, ly, lz],
+        "rowStrideBytes": row_stride_bytes,
+        "voxelCount": voxel_count,
+        "logicalMaskSha256": logical_sha,
+        "payloadByteLength": len(payload_bytes),
+        "indexByteLength": len(index_bytes),
+        "chunks": chunks,
+    }
+    return manifest, payload_bytes
+
+
 def validate_mask_checkpoint_manifest(
     manifest: Any,
     payload_byte_length: int | None = None,
