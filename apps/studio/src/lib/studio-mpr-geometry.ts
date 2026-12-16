@@ -1,0 +1,508 @@
+import type {
+  AnnotationPlane,
+  ArtifactRef,
+  RegularGrid,
+  StrokeObservationMapping,
+  Vec2,
+  Vec3,
+} from "@medical-spatial/contracts"
+import { voxelToWorldLPS } from "@medical-spatial/spatial"
+
+export type MprPlane = AnnotationPlane
+
+export type StudioViewMode = "mpr" | "refine"
+
+export type StudioToolId =
+  | "crosshair"
+  | "pan"
+  | "zoom"
+  | "window-level"
+  | "brush"
+  | "erase"
+  | "contour-fill"
+  | "scissors-cut"
+  | "scissors-keep"
+
+export interface WindowLevelPreset {
+  readonly id: string
+  readonly label: string
+  readonly width: number
+  readonly level: number
+}
+
+export const STUDIO_WINDOW_PRESETS: readonly WindowLevelPreset[] = [
+  { id: "abdomen", label: "腹部 / 肝脏", width: 400, level: 40 },
+  { id: "liver-narrow", label: "肝脏精细", width: 150, level: 30 },
+  { id: "lung", label: "肺窗", width: 1500, level: -600 },
+  { id: "bone", label: "骨窗", width: 1800, level: 400 },
+] as const
+
+export const SEGMENT_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
+  [217, 119, 87], // clay terracotta (Liver)
+  [255, 203, 90], // amber gold (Tumor / Lesion)
+  [44, 248, 204], // cyan teal (Vessels)
+  [124, 179, 255], // sky blue
+  [226, 134, 255], // violet
+  [248, 113, 113], // coral red
+] as const
+
+export const PLANE_ACCENT_HEX: Readonly<Record<MprPlane, string>> = {
+  axial: "#d97757",
+  coronal: "#38bdf8",
+  sagittal: "#34d399",
+}
+
+export const PLANE_LABEL_ZH: Readonly<Record<MprPlane, string>> = {
+  axial: "AXIAL · 轴位",
+  coronal: "CORONAL · 冠状位",
+  sagittal: "SAGITTAL · 矢状位",
+}
+
+export interface PlaneOrientationLabels {
+  readonly top: string
+  readonly bottom: string
+  readonly left: string
+  readonly right: string
+}
+
+export interface PlaneGeometryDescriptor {
+  readonly plane: MprPlane
+  readonly width: number
+  readonly height: number
+  readonly sliceCount: number
+  readonly spacingUMm: number
+  readonly spacingVMm: number
+  readonly flipZ: boolean
+  readonly normalLPS: Vec3
+  readonly stepULPS: Vec3
+  readonly stepVLPS: Vec3
+  readonly orientationLabels: PlaneOrientationLabels
+}
+
+export interface ViewportDrawRect {
+  readonly drawX: number
+  readonly drawY: number
+  readonly drawW: number
+  readonly drawH: number
+  readonly pxPerMmU: number
+  readonly pxPerMmV: number
+}
+
+export interface ScaleBarSpec {
+  readonly lengthMm: number
+  readonly lengthPx: number
+  readonly label: string
+}
+
+export function isEditingTool(tool: StudioToolId): boolean {
+  return (
+    tool === "brush" ||
+    tool === "erase" ||
+    tool === "contour-fill" ||
+    tool === "scissors-cut" ||
+    tool === "scissors-keep"
+  )
+}
+
+export function isContourTool(tool: StudioToolId): boolean {
+  return (
+    tool === "contour-fill" ||
+    tool === "scissors-cut" ||
+    tool === "scissors-keep"
+  )
+}
+
+export function roundCoord(value: number): number {
+  const rounded = Math.round(value * 1e6) / 1e6
+  return rounded === 0 ? 0 : rounded
+}
+
+function vec3Norm(v: Vec3): number {
+  return Math.hypot(v[0], v[1], v[2])
+}
+
+function normalizeVec3(v: Vec3): Vec3 {
+  const len = vec3Norm(v)
+  if (len <= 1e-12) return [0, 0, 1]
+  return [roundCoord(v[0] / len), roundCoord(v[1] / len), roundCoord(v[2] / len)]
+}
+
+export function lpsDirectionToAnatomicalLabel(vectorLPS: Vec3): string {
+  const [l, p, s] = vectorLPS
+  const ax = Math.abs(l)
+  const ay = Math.abs(p)
+  const az = Math.abs(s)
+  if (ax >= ay && ax >= az) {
+    return l >= 0 ? "L" : "R"
+  }
+  if (ay >= ax && ay >= az) {
+    return p >= 0 ? "P" : "A"
+  }
+  return s >= 0 ? "S" : "I"
+}
+
+export function clampVoxel(
+  grid: RegularGrid,
+  voxel: readonly [number, number, number],
+): [number, number, number] {
+  const [nx, ny, nz] = grid.dimensionsXYZ
+  return [
+    Math.max(0, Math.min(nx - 1, Math.round(voxel[0]))),
+    Math.max(0, Math.min(ny - 1, Math.round(voxel[1]))),
+    Math.max(0, Math.min(nz - 1, Math.round(voxel[2]))),
+  ]
+}
+
+export function getSliceIndexForPlane(
+  voxel: readonly [number, number, number],
+  plane: MprPlane,
+): number {
+  if (plane === "axial") return voxel[2]
+  if (plane === "coronal") return voxel[1]
+  return voxel[0]
+}
+
+export function withSliceIndexForPlane(
+  grid: RegularGrid,
+  voxel: readonly [number, number, number],
+  plane: MprPlane,
+  sliceIndex: number,
+): [number, number, number] {
+  const next: [number, number, number] = [voxel[0], voxel[1], voxel[2]]
+  if (plane === "axial") next[2] = sliceIndex
+  else if (plane === "coronal") next[1] = sliceIndex
+  else next[0] = sliceIndex
+  return clampVoxel(grid, next)
+}
+
+export function describePlaneGeometry(
+  grid: RegularGrid,
+  plane: MprPlane,
+): PlaneGeometryDescriptor {
+  const [nx, ny, nz] = grid.dimensionsXYZ
+  const m = grid.voxelToWorld
+  const col0: Vec3 = [m[0], m[4], m[8]]
+  const col1: Vec3 = [m[1], m[5], m[9]]
+  const col2: Vec3 = [m[2], m[6], m[10]]
+  const flipZ = col2[2] >= 0
+
+  if (plane === "axial") {
+    const stepULPS: Vec3 = [roundCoord(col0[0]), roundCoord(col0[1]), roundCoord(col0[2])]
+    const stepVLPS: Vec3 = [roundCoord(col1[0]), roundCoord(col1[1]), roundCoord(col1[2])]
+    return {
+      plane,
+      width: nx,
+      height: ny,
+      sliceCount: nz,
+      spacingUMm: Math.max(1e-6, vec3Norm(col0)),
+      spacingVMm: Math.max(1e-6, vec3Norm(col1)),
+      flipZ,
+      normalLPS: normalizeVec3(col2),
+      stepULPS,
+      stepVLPS,
+      orientationLabels: {
+        left: lpsDirectionToAnatomicalLabel([-col0[0], -col0[1], -col0[2]]),
+        right: lpsDirectionToAnatomicalLabel(col0),
+        top: lpsDirectionToAnatomicalLabel([-col1[0], -col1[1], -col1[2]]),
+        bottom: lpsDirectionToAnatomicalLabel(col1),
+      },
+    }
+  }
+
+  if (plane === "coronal") {
+    const vVec: Vec3 = flipZ ? [-col2[0], -col2[1], -col2[2]] : col2
+    const stepULPS: Vec3 = [roundCoord(col0[0]), roundCoord(col0[1]), roundCoord(col0[2])]
+    const stepVLPS: Vec3 = [roundCoord(vVec[0]), roundCoord(vVec[1]), roundCoord(vVec[2])]
+    return {
+      plane,
+      width: nx,
+      height: nz,
+      sliceCount: ny,
+      spacingUMm: Math.max(1e-6, vec3Norm(col0)),
+      spacingVMm: Math.max(1e-6, vec3Norm(col2)),
+      flipZ,
+      normalLPS: normalizeVec3(col1),
+      stepULPS,
+      stepVLPS,
+      orientationLabels: {
+        left: lpsDirectionToAnatomicalLabel([-col0[0], -col0[1], -col0[2]]),
+        right: lpsDirectionToAnatomicalLabel(col0),
+        top: lpsDirectionToAnatomicalLabel([-vVec[0], -vVec[1], -vVec[2]]),
+        bottom: lpsDirectionToAnatomicalLabel(vVec),
+      },
+    }
+  }
+
+  // Sagittal: u = y (0..ny-1), v = z (superior at top), sliceIndex = x (0..nx-1)
+  const vVec: Vec3 = flipZ ? [-col2[0], -col2[1], -col2[2]] : col2
+  const stepULPS: Vec3 = [roundCoord(col1[0]), roundCoord(col1[1]), roundCoord(col1[2])]
+  const stepVLPS: Vec3 = [roundCoord(vVec[0]), roundCoord(vVec[1]), roundCoord(vVec[2])]
+  return {
+    plane: "sagittal",
+    width: ny,
+    height: nz,
+    sliceCount: nx,
+    spacingUMm: Math.max(1e-6, vec3Norm(col1)),
+    spacingVMm: Math.max(1e-6, vec3Norm(col2)),
+    flipZ,
+    normalLPS: normalizeVec3(col0),
+    stepULPS,
+    stepVLPS,
+    orientationLabels: {
+      left: lpsDirectionToAnatomicalLabel([-col1[0], -col1[1], -col1[2]]),
+      right: lpsDirectionToAnatomicalLabel(col1),
+      top: lpsDirectionToAnatomicalLabel([-vVec[0], -vVec[1], -vVec[2]]),
+      bottom: lpsDirectionToAnatomicalLabel(vVec),
+    },
+  }
+}
+
+export function planePixelToVoxel(
+  grid: RegularGrid,
+  plane: MprPlane,
+  sliceIndex: number,
+  u: number,
+  v: number,
+): [number, number, number] {
+  const [, , nz] = grid.dimensionsXYZ
+  const flipZ = grid.voxelToWorld[10] >= 0
+  if (plane === "axial") {
+    return [u, v, sliceIndex]
+  }
+  const z = flipZ ? nz - 1 - v : v
+  if (plane === "coronal") {
+    return [u, sliceIndex, z]
+  }
+  return [sliceIndex, u, z]
+}
+
+export function voxelToPlanePixel(
+  grid: RegularGrid,
+  plane: MprPlane,
+  voxel: readonly [number, number, number],
+): Vec2 {
+  const [, , nz] = grid.dimensionsXYZ
+  const flipZ = grid.voxelToWorld[10] >= 0
+  if (plane === "axial") {
+    return [voxel[0], voxel[1]]
+  }
+  const v = flipZ ? nz - 1 - voxel[2] : voxel[2]
+  if (plane === "coronal") {
+    return [voxel[0], v]
+  }
+  return [voxel[1], v]
+}
+
+export function planePixelToWorldLPS(
+  grid: RegularGrid,
+  plane: MprPlane,
+  sliceIndex: number,
+  u: number,
+  v: number,
+): Vec3 {
+  const [vx, vy, vz] = planePixelToVoxel(grid, plane, sliceIndex, u, v)
+  const lps = voxelToWorldLPS(grid, [vx, vy, vz])
+  return [roundCoord(lps[0]), roundCoord(lps[1]), roundCoord(lps[2])]
+}
+
+export function computePlaneObservationMapping(
+  grid: RegularGrid,
+  plane: MprPlane,
+  sliceIndex: number,
+  viewportRevision: number,
+  sourceRevision: ArtifactRef | null,
+): StrokeObservationMapping {
+  const desc = describePlaneGeometry(grid, plane)
+  const originLPS = planePixelToWorldLPS(grid, plane, sliceIndex, 0, 0)
+  return {
+    observationId: `obs-${plane.slice(0, 2)}-s${sliceIndex}-v${viewportRevision}`,
+    viewportRevision,
+    expectedViewportRevision: viewportRevision,
+    ...(sourceRevision ? { sourceRevision: { ...sourceRevision } } : {}),
+    plane,
+    sliceIndex,
+    frameId: grid.spatial.frameId,
+    originLPS,
+    stepULPS: desc.stepULPS,
+    stepVLPS: desc.stepVLPS,
+    widthPx: desc.width,
+    heightPx: desc.height,
+    pixelConvention: "zero-based pixel center",
+  }
+}
+
+export function computeViewportDrawRect(
+  containerWidth: number,
+  containerHeight: number,
+  planeDesc: PlaneGeometryDescriptor,
+  zoom: number,
+  pan: readonly [number, number],
+  paddingPx = 30,
+): ViewportDrawRect {
+  const availW = Math.max(40, containerWidth - paddingPx * 2)
+  const availH = Math.max(40, containerHeight - paddingPx * 2)
+  const physW = planeDesc.width * planeDesc.spacingUMm
+  const physH = planeDesc.height * planeDesc.spacingVMm
+  const baseScale = Math.min(availW / Math.max(1e-6, physW), availH / Math.max(1e-6, physH))
+  const effectiveScale = baseScale * Math.max(0.25, Math.min(16, zoom))
+  const drawW = physW * effectiveScale
+  const drawH = physH * effectiveScale
+  const drawX = (containerWidth - drawW) / 2 + pan[0]
+  const drawY = (containerHeight - drawH) / 2 + pan[1]
+
+  return {
+    drawX,
+    drawY,
+    drawW,
+    drawH,
+    pxPerMmU: drawW / Math.max(1e-6, physW),
+    pxPerMmV: drawH / Math.max(1e-6, physH),
+  }
+}
+
+export function mapLocalPointToImagePixel(
+  localX: number,
+  localY: number,
+  drawRect: ViewportDrawRect,
+  planeDesc: PlaneGeometryDescriptor,
+): Vec2 {
+  const normU = (localX - drawRect.drawX) / Math.max(1e-6, drawRect.drawW)
+  const normV = (localY - drawRect.drawY) / Math.max(1e-6, drawRect.drawH)
+  const rawU = normU * planeDesc.width - 0.5
+  const rawV = normV * planeDesc.height - 0.5
+  const u = Math.max(0, Math.min(planeDesc.width - 1, rawU))
+  const v = Math.max(0, Math.min(planeDesc.height - 1, rawV))
+  return [roundCoord(u), roundCoord(v)]
+}
+
+export function mapImagePixelToLocalPoint(
+  u: number,
+  v: number,
+  drawRect: ViewportDrawRect,
+  planeDesc: PlaneGeometryDescriptor,
+): Vec2 {
+  const x = drawRect.drawX + ((u + 0.5) / planeDesc.width) * drawRect.drawW
+  const y = drawRect.drawY + ((v + 0.5) / planeDesc.height) * drawRect.drawH
+  return [x, y]
+}
+
+const NICE_SCALE_MM = [2, 5, 10, 20, 25, 50, 100, 200] as const
+
+export function computePhysicalScaleBar(
+  pxPerMm: number,
+  targetMinPx = 42,
+  targetMaxPx = 112,
+): ScaleBarSpec {
+  const safePxPerMm = Number.isFinite(pxPerMm) && pxPerMm > 0 ? pxPerMm : 1
+  for (const mm of NICE_SCALE_MM) {
+    const px = mm * safePxPerMm
+    if (px >= targetMinPx && px <= targetMaxPx) {
+      return {
+        lengthMm: mm,
+        lengthPx: Math.round(px),
+        label: `${mm} mm`,
+      }
+    }
+  }
+  // Pick closest nice value
+  let bestMm: number = NICE_SCALE_MM[2]
+  let bestDiff = Number.POSITIVE_INFINITY
+  const midTarget = (targetMinPx + targetMaxPx) / 2
+  for (const mm of NICE_SCALE_MM) {
+    const diff = Math.abs(mm * safePxPerMm - midTarget)
+    if (diff < bestDiff) {
+      bestDiff = diff
+      bestMm = mm
+    }
+  }
+  return {
+    lengthMm: bestMm,
+    lengthPx: Math.max(24, Math.min(140, Math.round(bestMm * safePxPerMm))),
+    label: `${bestMm} mm`,
+  }
+}
+
+/**
+ * Local physical-mm stroke preview rasterization (zero HTTP calls during drag).
+ */
+export function rasterizeStrokeSegmentPreviewMm(
+  mask: Uint8Array,
+  planeDesc: PlaneGeometryDescriptor,
+  obs: StrokeObservationMapping,
+  p0: Vec2,
+  p1: Vec2,
+  radiusMm: number,
+): void {
+  const { width, height, spacingUMm, spacingVMm } = planeDesc
+  const padU = Math.ceil(radiusMm / spacingUMm) + 1
+  const padV = Math.ceil(radiusMm / spacingVMm) + 1
+
+  const minU = Math.max(0, Math.floor(Math.min(p0[0], p1[0])) - padU)
+  const maxU = Math.min(width - 1, Math.ceil(Math.max(p0[0], p1[0])) + padU)
+  const minV = Math.max(0, Math.floor(Math.min(p0[1], p1[1])) - padV)
+  const maxV = Math.min(height - 1, Math.ceil(Math.max(p0[1], p1[1])) + padV)
+
+  const ax = obs.originLPS[0] + p0[0] * obs.stepULPS[0] + p0[1] * obs.stepVLPS[0]
+  const ay = obs.originLPS[1] + p0[0] * obs.stepULPS[1] + p0[1] * obs.stepVLPS[1]
+  const az = obs.originLPS[2] + p0[0] * obs.stepULPS[2] + p0[1] * obs.stepVLPS[2]
+
+  const bx = obs.originLPS[0] + p1[0] * obs.stepULPS[0] + p1[1] * obs.stepVLPS[0]
+  const by = obs.originLPS[1] + p1[0] * obs.stepULPS[1] + p1[1] * obs.stepVLPS[1]
+  const bz = obs.originLPS[2] + p1[0] * obs.stepULPS[2] + p1[1] * obs.stepVLPS[2]
+
+  const abx = bx - ax
+  const aby = by - ay
+  const abz = bz - az
+  const abLenSq = abx * abx + aby * aby + abz * abz
+  const rSq = radiusMm * radiusMm
+
+  for (let v = minV; v <= maxV; v += 1) {
+    const rowOff = v * width
+    for (let u = minU; u <= maxU; u += 1) {
+      if (mask[rowOff + u] === 1) continue
+      const wx = obs.originLPS[0] + u * obs.stepULPS[0] + v * obs.stepVLPS[0]
+      const wy = obs.originLPS[1] + u * obs.stepULPS[1] + v * obs.stepVLPS[1]
+      const wz = obs.originLPS[2] + u * obs.stepULPS[2] + v * obs.stepVLPS[2]
+
+      let t = 0
+      if (abLenSq > 1e-12) {
+        t = ((wx - ax) * abx + (wy - ay) * aby + (wz - az) * abz) / abLenSq
+        if (t < 0) t = 0
+        else if (t > 1) t = 1
+      }
+      const dx = wx - (ax + t * abx)
+      const dy = wy - (ay + t * aby)
+      const dz = wz - (az + t * abz)
+      if (dx * dx + dy * dy + dz * dz <= rSq) {
+        mask[rowOff + u] = 1
+      }
+    }
+  }
+}
+
+export function getSegmentColorRgb(
+  segmentNumber: number,
+  indexFallback = 0,
+): readonly [number, number, number] {
+  if (segmentNumber >= 1) {
+    return SEGMENT_PALETTE[(segmentNumber - 1) % SEGMENT_PALETTE.length]
+  }
+  return SEGMENT_PALETTE[indexFallback % SEGMENT_PALETTE.length]
+}
+
+export function computeContinuousStripIndices(
+  centerSlice: number,
+  sliceCount: number,
+  radius = 2,
+): Array<number | null> {
+  const out: Array<number | null> = []
+  for (let offset = -radius; offset <= radius; offset += 1) {
+    const idx = centerSlice + offset
+    if (idx >= 0 && idx < sliceCount) {
+      out.push(idx)
+    } else {
+      out.push(null)
+    }
+  }
+  return out
+}

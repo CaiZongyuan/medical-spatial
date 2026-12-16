@@ -1,0 +1,936 @@
+import * as React from "react"
+import type {
+  ArtifactRef,
+  ContourAction,
+  StrokeObservationMapping,
+  StrokeOperation,
+  Vec2,
+  Vec3,
+} from "@medical-spatial/contracts"
+import type {
+  StudioContourPreview,
+  StudioUnconfirmedPreview,
+} from "@/lib/studio-draft-controller"
+import {
+  type MprPlane,
+  PLANE_ACCENT_HEX,
+  PLANE_LABEL_ZH,
+  type StudioToolId,
+  computePhysicalScaleBar,
+  computePlaneObservationMapping,
+  computeViewportDrawRect,
+  describePlaneGeometry,
+  getSliceIndexForPlane,
+  isContourTool,
+  mapImagePixelToLocalPoint,
+  mapLocalPointToImagePixel,
+  planePixelToVoxel,
+  planePixelToWorldLPS,
+  rasterizeStrokeSegmentPreviewMm,
+  voxelToPlanePixel,
+} from "@/lib/studio-mpr-geometry"
+import type { StudioVolumeStore } from "@/lib/studio-volume-store"
+
+export interface ViewportSegmentLayer {
+  readonly segmentId: string
+  readonly segmentNumber: number
+  readonly label: string
+  readonly visible: boolean
+  readonly opacity: number
+  readonly colorRgb: readonly [number, number, number]
+}
+
+export interface StrokeCommitPayload {
+  readonly plane: MprPlane
+  readonly sliceIndex: number
+  readonly operation: StrokeOperation
+  readonly pointsPixel: readonly Vec2[]
+  readonly pointsLPS: readonly Vec3[]
+  readonly observation: StrokeObservationMapping
+  readonly radiusMm: number
+  readonly previewWidth: number
+  readonly previewHeight: number
+  readonly previewMask: Uint8Array
+}
+
+export interface ContourCommitPayload {
+  readonly plane: MprPlane
+  readonly sliceIndex: number
+  readonly action: ContourAction
+  readonly polygonPixel: readonly Vec2[]
+  readonly polygonLPS: readonly Vec3[]
+  readonly normalLPS: Vec3
+}
+
+export interface MedicalMprViewportProps {
+  readonly store: StudioVolumeStore
+  readonly plane: MprPlane
+  readonly isPrimary?: boolean
+  readonly activeTool: StudioToolId
+  readonly crosshairVoxel: readonly [number, number, number]
+  readonly zoom: number
+  readonly pan: readonly [number, number]
+  readonly windowWidth: number
+  readonly windowLevel: number
+  readonly brushRadiusMm: number
+  readonly segmentationRef: ArtifactRef | null
+  readonly selectedSegmentId: string | null
+  readonly segmentLayers: readonly ViewportSegmentLayer[]
+  readonly showOverlay: boolean
+  readonly canEdit: boolean
+  readonly unconfirmedPreviews: readonly StudioUnconfirmedPreview[]
+  readonly pendingContour: StudioContourPreview | null
+  readonly activeContourPoints: readonly Vec2[]
+  readonly storeRevision: number
+  readonly viewportRevision: number
+  readonly onActivatePlane?: (plane: MprPlane) => void
+  readonly onCrosshairChange: (nextVoxel: [number, number, number]) => void
+  readonly onSliceStep: (plane: MprPlane, delta: number) => void
+  readonly onZoomChange: (nextZoom: number) => void
+  readonly onPanChange: (nextPan: [number, number]) => void
+  readonly onWindowLevelChange: (width: number, level: number) => void
+  readonly onActiveStrokeChange?: (active: boolean) => void
+  readonly onCommitStroke?: (payload: StrokeCommitPayload) => void
+  readonly onAddContourPoint?: (plane: MprPlane, pointPixel: Vec2) => void
+  readonly onCommitContour?: (payload: ContourCommitPayload) => void
+}
+
+interface ActiveStrokeState {
+  readonly pointerId: number
+  readonly operation: StrokeOperation
+  readonly sliceIndex: number
+  readonly observation: StrokeObservationMapping
+  readonly radiusMm: number
+  readonly pointsPixel: Vec2[]
+  readonly pointsLPS: Vec3[]
+  readonly mask: Uint8Array
+}
+
+interface DragState {
+  readonly pointerId: number
+  readonly mode: "crosshair" | "pan" | "zoom" | "window-level"
+  readonly startClientX: number
+  readonly startClientY: number
+  readonly startPan: readonly [number, number]
+  readonly startZoom: number
+  readonly startWW: number
+  readonly startWL: number
+}
+
+function contourActionForTool(tool: StudioToolId): ContourAction {
+  if (tool === "scissors-cut") return "scissors-cut-inside"
+  if (tool === "scissors-keep") return "scissors-keep-inside"
+  return "fill"
+}
+
+export function MedicalMprViewport({
+  store,
+  plane,
+  isPrimary = false,
+  activeTool,
+  crosshairVoxel,
+  zoom,
+  pan,
+  windowWidth,
+  windowLevel,
+  brushRadiusMm,
+  segmentationRef,
+  selectedSegmentId,
+  segmentLayers,
+  showOverlay,
+  canEdit,
+  unconfirmedPreviews,
+  pendingContour,
+  activeContourPoints,
+  storeRevision,
+  viewportRevision,
+  onActivatePlane,
+  onCrosshairChange,
+  onSliceStep,
+  onZoomChange,
+  onPanChange,
+  onWindowLevelChange,
+  onActiveStrokeChange,
+  onCommitStroke,
+  onAddContourPoint,
+  onCommitContour,
+}: MedicalMprViewportProps) {
+  const stageRef = React.useRef<HTMLDivElement | null>(null)
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
+  const offscreenRef = React.useRef<HTMLCanvasElement | null>(null)
+
+  const [stageSize, setStageSize] = React.useState<{ width: number; height: number }>({
+    width: isPrimary ? 640 : 420,
+    height: isPrimary ? 520 : 320,
+  })
+  const [hoverPixel, setHoverPixel] = React.useState<Vec2 | null>(null)
+  const [activeStrokeTick, setActiveStrokeTick] = React.useState(0)
+
+  const activeStrokeRef = React.useRef<ActiveStrokeState | null>(null)
+  const dragRef = React.useRef<DragState | null>(null)
+
+  const planeDesc = React.useMemo(
+    () => describePlaneGeometry(store.grid, plane),
+    [store.grid, plane],
+  )
+
+  const sliceIndex = getSliceIndexForPlane(crosshairVoxel, plane)
+
+  // Observe stage container dimensions for crisp high-DPI rendering & accurate physical scale bar
+  React.useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect()
+      if (rect.width >= 40 && rect.height >= 40) {
+        setStageSize({
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        })
+      }
+    }
+    updateSize()
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => updateSize())
+      ro.observe(el)
+      return () => ro.disconnect()
+    }
+    return undefined
+  }, [])
+
+  // Ensure axial slice & visible masks are loaded when viewing/stepping
+  React.useEffect(() => {
+    if (plane === "axial") {
+      void store.ensureAxialSlice(sliceIndex)
+      if (showOverlay && segmentationRef) {
+        for (const layer of segmentLayers) {
+          if (layer.visible) {
+            void store.ensureAxialMaskSlice(segmentationRef, layer.segmentId, sliceIndex)
+          }
+        }
+      }
+    }
+  }, [store, plane, sliceIndex, showOverlay, segmentationRef, segmentLayers])
+
+  const drawRect = React.useMemo(
+    () => computeViewportDrawRect(stageSize.width, stageSize.height, planeDesc, zoom, pan, 28),
+    [stageSize.width, stageSize.height, planeDesc, zoom, pan],
+  )
+
+  const scaleBar = React.useMemo(
+    () => computePhysicalScaleBar(drawRect.pxPerMmU),
+    [drawRect.pxPerMmU],
+  )
+
+  const crosshairPx = React.useMemo(
+    () => voxelToPlanePixel(store.grid, plane, crosshairVoxel),
+    [store.grid, plane, crosshairVoxel],
+  )
+
+  const crosshairLPS = React.useMemo(
+    () => planePixelToWorldLPS(store.grid, plane, sliceIndex, crosshairPx[0], crosshairPx[1]),
+    [store.grid, plane, sliceIndex, crosshairPx],
+  )
+
+  // Render CT slice + masks + unconfirmed previews + live stroke/contour + crosshairs + brush ring
+  React.useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+
+    const cw = Math.max(40, stageSize.width)
+    const ch = Math.max(40, stageSize.height)
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw
+      canvas.height = ch
+    }
+
+    ctx.fillStyle = "#0f1115"
+    ctx.fillRect(0, 0, cw, ch)
+
+    const hu = store.extractPlaneHu(plane, sliceIndex)
+    if (hu) {
+      let off = offscreenRef.current
+      if (!off) {
+        off = document.createElement("canvas")
+        offscreenRef.current = off
+      }
+      if (off.width !== planeDesc.width || off.height !== planeDesc.height) {
+        off.width = planeDesc.width
+        off.height = planeDesc.height
+      }
+      const offCtx = off.getContext("2d")
+      if (offCtx) {
+        const img = offCtx.createImageData(planeDesc.width, planeDesc.height)
+        const rgba = img.data
+        const low = windowLevel - windowWidth / 2
+        const invW = 255 / Math.max(1, windowWidth)
+
+        for (let i = 0; i < hu.length; i += 1) {
+          const raw = (hu[i] - low) * invW
+          const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
+          const p = i * 4
+          rgba[p] = v
+          rgba[p + 1] = v
+          rgba[p + 2] = v
+          rgba[p + 3] = 255
+        }
+
+        // Blend visible authoritative segment masks
+        if (showOverlay && segmentationRef) {
+          for (const layer of segmentLayers) {
+            if (!layer.visible || layer.opacity <= 0) continue
+            const mask = store.extractPlaneMask(
+              segmentationRef,
+              layer.segmentId,
+              plane,
+              sliceIndex,
+            )
+            if (!mask) continue
+            const [r, g, b] = layer.colorRgb
+            const alpha = Math.max(0.05, Math.min(0.95, layer.opacity))
+            const invAlpha = 1 - alpha
+            const len = Math.min(mask.length, hu.length)
+            for (let i = 0; i < len; i += 1) {
+              if (mask[i]) {
+                const p = i * 4
+                rgba[p] = Math.round(rgba[p] * invAlpha + r * alpha)
+                rgba[p + 1] = Math.round(rgba[p + 1] * invAlpha + g * alpha)
+                rgba[p + 2] = Math.round(rgba[p + 2] * invAlpha + b * alpha)
+              }
+            }
+          }
+        }
+
+        // Blend queued/unconfirmed stroke previews (distinct preview tint until Core receipt!)
+        const blendPreviewMask = (
+          mask: Uint8Array,
+          operation: StrokeOperation,
+          isActiveDrag: boolean,
+        ) => {
+          const [r, g, b] =
+            operation === "paint"
+              ? isActiveDrag
+                ? [56, 224, 196]
+                : [245, 166, 35]
+              : [239, 68, 68]
+          const alpha = isActiveDrag ? 0.58 : 0.48
+          const invAlpha = 1 - alpha
+          const len = Math.min(mask.length, hu.length)
+          for (let i = 0; i < len; i += 1) {
+            if (mask[i]) {
+              const p = i * 4
+              rgba[p] = Math.round(rgba[p] * invAlpha + r * alpha)
+              rgba[p + 1] = Math.round(rgba[p + 1] * invAlpha + g * alpha)
+              rgba[p + 2] = Math.round(rgba[p + 2] * invAlpha + b * alpha)
+            }
+          }
+        }
+
+        for (const item of unconfirmedPreviews) {
+          if (item.plane === plane && item.sliceIndex === sliceIndex) {
+            blendPreviewMask(item.mask, item.operation, false)
+          }
+        }
+
+        const activeStroke = activeStrokeRef.current
+        if (activeStroke && activeStroke.sliceIndex === sliceIndex) {
+          blendPreviewMask(activeStroke.mask, activeStroke.operation, true)
+        }
+
+        offCtx.putImageData(img, 0, 0)
+        ctx.imageSmoothingEnabled = zoom < 2.5
+        ctx.drawImage(
+          off,
+          drawRect.drawX,
+          drawRect.drawY,
+          drawRect.drawW,
+          drawRect.drawH,
+        )
+      }
+    }
+
+    // Draw linked orthogonal crosshairs
+    const [cx, cy] = mapImagePixelToLocalPoint(
+      crosshairPx[0],
+      crosshairPx[1],
+      drawRect,
+      planeDesc,
+    )
+    const hColor = plane === "axial" ? PLANE_ACCENT_HEX.coronal : PLANE_ACCENT_HEX.axial
+    const vColor = plane === "sagittal" ? PLANE_ACCENT_HEX.coronal : PLANE_ACCENT_HEX.sagittal
+
+    ctx.save()
+    ctx.lineWidth = 1
+    ctx.setLineDash([4, 3])
+    ctx.globalAlpha = 0.72
+
+    // Horizontal crosshair line
+    ctx.strokeStyle = hColor
+    ctx.beginPath()
+    ctx.moveTo(drawRect.drawX, cy)
+    ctx.lineTo(drawRect.drawX + drawRect.drawW, cy)
+    ctx.stroke()
+
+    // Vertical crosshair line
+    ctx.strokeStyle = vColor
+    ctx.beginPath()
+    ctx.moveTo(cx, drawRect.drawY)
+    ctx.lineTo(cx, drawRect.drawY + drawRect.drawH)
+    ctx.stroke()
+
+    // Small center reticle
+    ctx.setLineDash([])
+    ctx.globalAlpha = 0.9
+    ctx.strokeStyle = PLANE_ACCENT_HEX[plane]
+    ctx.beginPath()
+    ctx.arc(cx, cy, 4, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.restore()
+
+    // Draw pending unconfirmed contour preview (e.g. during retry/conflict)
+    if (
+      pendingContour &&
+      pendingContour.plane === plane &&
+      pendingContour.sliceIndex === sliceIndex &&
+      pendingContour.polygonPixel.length >= 3
+    ) {
+      ctx.save()
+      ctx.beginPath()
+      pendingContour.polygonPixel.forEach((pt, idx) => {
+        const [px, py] = mapImagePixelToLocalPoint(pt[0], pt[1], drawRect, planeDesc)
+        if (idx === 0) ctx.moveTo(px, py)
+        else ctx.lineTo(px, py)
+      })
+      ctx.closePath()
+      ctx.fillStyle = "rgba(245, 166, 35, 0.22)"
+      ctx.strokeStyle = "#f5a623"
+      ctx.lineWidth = 2
+      ctx.setLineDash([5, 3])
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // Draw active in-progress vector contour / scissors polygon
+    if (isContourTool(activeTool) && activeContourPoints.length > 0) {
+      ctx.save()
+      const strokeHex =
+        activeTool === "scissors-cut"
+          ? "#f87171"
+          : activeTool === "scissors-keep"
+            ? "#34d399"
+            : "#38bdf8"
+      ctx.strokeStyle = strokeHex
+      ctx.fillStyle =
+        activeTool === "scissors-cut"
+          ? "rgba(248, 113, 113, 0.18)"
+          : activeTool === "scissors-keep"
+            ? "rgba(52, 211, 153, 0.18)"
+            : "rgba(56, 189, 248, 0.18)"
+      ctx.lineWidth = 1.75
+      ctx.beginPath()
+      activeContourPoints.forEach((pt, idx) => {
+        const [px, py] = mapImagePixelToLocalPoint(pt[0], pt[1], drawRect, planeDesc)
+        if (idx === 0) ctx.moveTo(px, py)
+        else ctx.lineTo(px, py)
+      })
+      if (hoverPixel) {
+        const [hx, hy] = mapImagePixelToLocalPoint(
+          hoverPixel[0],
+          hoverPixel[1],
+          drawRect,
+          planeDesc,
+        )
+        ctx.lineTo(hx, hy)
+      }
+      if (activeContourPoints.length >= 3) {
+        ctx.closePath()
+        ctx.fill()
+      }
+      ctx.stroke()
+
+      // Draw vertex handles
+      for (let i = 0; i < activeContourPoints.length; i += 1) {
+        const [px, py] = mapImagePixelToLocalPoint(
+          activeContourPoints[i][0],
+          activeContourPoints[i][1],
+          drawRect,
+          planeDesc,
+        )
+        ctx.fillStyle = i === 0 ? "#ffffff" : strokeHex
+        ctx.beginPath()
+        ctx.arc(px, py, i === 0 ? 4.5 : 3, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+    }
+
+    // Draw physical-mm brush / erase cursor ring on canvas (never occludes edge markers)
+    if (
+      hoverPixel &&
+      (activeTool === "brush" || activeTool === "erase") &&
+      canEdit
+    ) {
+      const [hx, hy] = mapImagePixelToLocalPoint(
+        hoverPixel[0],
+        hoverPixel[1],
+        drawRect,
+        planeDesc,
+      )
+      const rx = Math.max(2, brushRadiusMm * drawRect.pxPerMmU)
+      const ry = Math.max(2, brushRadiusMm * drawRect.pxPerMmV)
+      ctx.save()
+      ctx.strokeStyle = activeTool === "brush" ? "#38e0c4" : "#f87171"
+      ctx.lineWidth = 1.5
+      ctx.setLineDash(activeTool === "erase" ? [4, 2] : [])
+      ctx.beginPath()
+      ctx.ellipse(hx, hy, rx, ry, 0, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.restore()
+    }
+  }, [
+    store,
+    plane,
+    planeDesc,
+    sliceIndex,
+    stageSize.width,
+    stageSize.height,
+    drawRect,
+    zoom,
+    windowWidth,
+    windowLevel,
+    segmentationRef,
+    segmentLayers,
+    showOverlay,
+    unconfirmedPreviews,
+    pendingContour,
+    activeContourPoints,
+    activeTool,
+    hoverPixel,
+    brushRadiusMm,
+    canEdit,
+    crosshairPx,
+    storeRevision,
+    activeStrokeTick,
+  ])
+
+  const getLocalCoords = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current
+    if (!canvas) return { localX: 0, localY: 0, pixel: [0, 0] as Vec2 }
+    const rect = canvas.getBoundingClientRect()
+    const scaleX = rect.width > 0 ? stageSize.width / rect.width : 1
+    const scaleY = rect.height > 0 ? stageSize.height / rect.height : 1
+    const localX = (event.clientX - rect.left) * scaleX
+    const localY = (event.clientY - rect.top) * scaleY
+    const pixel = mapLocalPointToImagePixel(localX, localY, drawRect, planeDesc)
+    return { localX, localY, pixel }
+  }
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    onActivatePlane?.(plane)
+    const { pixel } = getLocalCoords(event)
+    setHoverPixel(pixel)
+
+    // Middle click -> pan, Right click -> zoom
+    if (event.button === 1) {
+      event.preventDefault()
+      dragRef.current = {
+        pointerId: event.pointerId,
+        mode: "pan",
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPan: pan,
+        startZoom: zoom,
+        startWW: windowWidth,
+        startWL: windowLevel,
+      }
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if (event.button === 2) {
+      event.preventDefault()
+      dragRef.current = {
+        pointerId: event.pointerId,
+        mode: "zoom",
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPan: pan,
+        startZoom: zoom,
+        startWW: windowWidth,
+        startWL: windowLevel,
+      }
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if (event.button !== 0) return
+
+    if (activeTool === "pan" || activeTool === "zoom" || activeTool === "window-level") {
+      dragRef.current = {
+        pointerId: event.pointerId,
+        mode: activeTool,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPan: pan,
+        startZoom: zoom,
+        startWW: windowWidth,
+        startWL: windowLevel,
+      }
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if (activeTool === "crosshair") {
+      const nextVoxel = planePixelToVoxel(store.grid, plane, sliceIndex, pixel[0], pixel[1])
+      onCrosshairChange([
+        Math.round(nextVoxel[0]),
+        Math.round(nextVoxel[1]),
+        Math.round(nextVoxel[2]),
+      ])
+      dragRef.current = {
+        pointerId: event.pointerId,
+        mode: "crosshair",
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPan: pan,
+        startZoom: zoom,
+        startWW: windowWidth,
+        startWL: windowLevel,
+      }
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if ((activeTool === "brush" || activeTool === "erase") && canEdit && selectedSegmentId) {
+      const obs = computePlaneObservationMapping(
+        store.grid,
+        plane,
+        sliceIndex,
+        viewportRevision,
+        segmentationRef,
+      )
+      const mask = new Uint8Array(planeDesc.width * planeDesc.height)
+      rasterizeStrokeSegmentPreviewMm(mask, planeDesc, obs, pixel, pixel, brushRadiusMm)
+      const lps = planePixelToWorldLPS(store.grid, plane, sliceIndex, pixel[0], pixel[1])
+
+      activeStrokeRef.current = {
+        pointerId: event.pointerId,
+        operation: activeTool === "brush" ? "paint" : "erase",
+        sliceIndex,
+        observation: obs,
+        radiusMm: brushRadiusMm,
+        pointsPixel: [pixel],
+        pointsLPS: [lps],
+        mask,
+      }
+      onActiveStrokeChange?.(true)
+      setActiveStrokeTick((t) => t + 1)
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if (isContourTool(activeTool) && canEdit && selectedSegmentId) {
+      // Check if clicking near first vertex to close polygon
+      if (activeContourPoints.length >= 3) {
+        const [firstX, firstY] = mapImagePixelToLocalPoint(
+          activeContourPoints[0][0],
+          activeContourPoints[0][1],
+          drawRect,
+          planeDesc,
+        )
+        const [curX, curY] = mapImagePixelToLocalPoint(
+          pixel[0],
+          pixel[1],
+          drawRect,
+          planeDesc,
+        )
+        if (Math.hypot(curX - firstX, curY - firstY) <= 10) {
+          const polygonLPS = activeContourPoints.map((pt) =>
+            planePixelToWorldLPS(store.grid, plane, sliceIndex, pt[0], pt[1]),
+          )
+          onCommitContour?.({
+            plane,
+            sliceIndex,
+            action: contourActionForTool(activeTool),
+            polygonPixel: activeContourPoints,
+            polygonLPS,
+            normalLPS: planeDesc.normalLPS,
+          })
+          return
+        }
+      }
+      onAddContourPoint?.(plane, pixel)
+    }
+  }
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const { pixel } = getLocalCoords(event)
+    setHoverPixel(pixel)
+
+    const stroke = activeStrokeRef.current
+    if (stroke && stroke.pointerId === event.pointerId) {
+      const prevPx = stroke.pointsPixel[stroke.pointsPixel.length - 1]
+      if (Math.hypot(pixel[0] - prevPx[0], pixel[1] - prevPx[1]) >= 0.35) {
+        rasterizeStrokeSegmentPreviewMm(
+          stroke.mask,
+          planeDesc,
+          stroke.observation,
+          prevPx,
+          pixel,
+          stroke.radiusMm,
+        )
+        stroke.pointsPixel.push(pixel)
+        stroke.pointsLPS.push(
+          planePixelToWorldLPS(store.grid, plane, stroke.sliceIndex, pixel[0], pixel[1]),
+        )
+        setActiveStrokeTick((t) => t + 1)
+      }
+      return
+    }
+
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+
+    const dx = event.clientX - drag.startClientX
+    const dy = event.clientY - drag.startClientY
+
+    if (drag.mode === "pan") {
+      onPanChange([Math.round(drag.startPan[0] + dx), Math.round(drag.startPan[1] + dy)])
+      return
+    }
+    if (drag.mode === "zoom") {
+      const factor = Math.pow(1.006, -dy)
+      const nextZoom = Math.max(0.25, Math.min(8, Math.round(drag.startZoom * factor * 100) / 100))
+      onZoomChange(nextZoom)
+      return
+    }
+    if (drag.mode === "window-level") {
+      const nextWW = Math.max(10, Math.min(4000, Math.round(drag.startWW + dx * 2)))
+      const nextWL = Math.max(-1000, Math.min(2000, Math.round(drag.startWL - dy * 2)))
+      onWindowLevelChange(nextWW, nextWL)
+      return
+    }
+    if (drag.mode === "crosshair") {
+      const nextVoxel = planePixelToVoxel(store.grid, plane, sliceIndex, pixel[0], pixel[1])
+      onCrosshairChange([
+        Math.round(nextVoxel[0]),
+        Math.round(nextVoxel[1]),
+        Math.round(nextVoxel[2]),
+      ])
+    }
+  }
+
+  const finalizePointer = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = activeStrokeRef.current
+    if (stroke && stroke.pointerId === event.pointerId) {
+      activeStrokeRef.current = null
+      onActiveStrokeChange?.(false)
+      setActiveStrokeTick((t) => t + 1)
+      event.currentTarget.releasePointerCapture?.(event.pointerId)
+      onCommitStroke?.({
+        plane,
+        sliceIndex: stroke.sliceIndex,
+        operation: stroke.operation,
+        pointsPixel: stroke.pointsPixel,
+        pointsLPS: stroke.pointsLPS,
+        observation: stroke.observation,
+        radiusMm: stroke.radiusMm,
+        previewWidth: planeDesc.width,
+        previewHeight: planeDesc.height,
+        previewMask: stroke.mask,
+      })
+      return
+    }
+
+    const drag = dragRef.current
+    if (drag && drag.pointerId === event.pointerId) {
+      dragRef.current = null
+      event.currentTarget.releasePointerCapture?.(event.pointerId)
+    }
+  }
+
+  const handleDoubleClick = () => {
+    if (!isContourTool(activeTool) || !canEdit || activeContourPoints.length < 3) return
+    const polygonLPS = activeContourPoints.map((pt) =>
+      planePixelToWorldLPS(store.grid, plane, sliceIndex, pt[0], pt[1]),
+    )
+    onCommitContour?.({
+      plane,
+      sliceIndex,
+      action: contourActionForTool(activeTool),
+      polygonPixel: activeContourPoints,
+      polygonLPS,
+      normalLPS: planeDesc.normalLPS,
+    })
+  }
+
+  const handleWheel = (event: React.WheelEvent<HTMLCanvasElement>) => {
+    event.preventDefault()
+    onActivatePlane?.(plane)
+    if (event.ctrlKey) {
+      const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15
+      const nextZoom = Math.max(0.25, Math.min(8, Math.round(zoom * factor * 100) / 100))
+      onZoomChange(nextZoom)
+      return
+    }
+    const delta = event.deltaY > 0 ? 1 : -1
+    onSliceStep(plane, delta)
+  }
+
+  const cursorClass =
+    activeTool === "pan"
+      ? "cursor-grab active:cursor-grabbing"
+      : activeTool === "zoom"
+        ? "cursor-ns-resize"
+        : activeTool === "window-level"
+          ? "cursor-ew-resize"
+          : activeTool === "brush" || activeTool === "erase"
+            ? "cursor-none"
+            : "cursor-crosshair"
+
+  const sliceAxisCoordMm =
+    plane === "axial"
+      ? crosshairLPS[2]
+      : plane === "coronal"
+        ? crosshairLPS[1]
+        : crosshairLPS[0]
+  const sliceAxisLetter = plane === "axial" ? "Z" : plane === "coronal" ? "Y" : "X"
+
+  const isVolumeHydrated = store.isVolumeReady()
+  const isSliceAvailable = store.extractPlaneHu(plane, sliceIndex) !== null
+
+  return (
+    <div
+      ref={stageRef}
+      data-testid={`mpr-viewport-${plane}`}
+      data-plane={plane}
+      data-slice-index={String(sliceIndex)}
+      data-zoom={zoom.toFixed(2)}
+      data-pan-x={String(pan[0])}
+      data-pan-y={String(pan[1])}
+      data-draw-x={drawRect.drawX.toFixed(3)}
+      data-draw-y={drawRect.drawY.toFixed(3)}
+      data-draw-w={drawRect.drawW.toFixed(3)}
+      data-draw-h={drawRect.drawH.toFixed(3)}
+      data-img-w={String(planeDesc.width)}
+      data-img-h={String(planeDesc.height)}
+      className="relative flex min-h-[220px] flex-1 overflow-hidden rounded-lg border border-medical-canvas-border bg-[#0f1115] select-none"
+    >
+      <canvas
+        ref={canvasRef}
+        data-testid={plane === "axial" ? "axial-slice-canvas" : `mpr-canvas-${plane}`}
+        aria-label={`${PLANE_LABEL_ZH[plane]} 第 ${sliceIndex + 1} / ${planeDesc.sliceCount} 层`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finalizePointer}
+        onPointerCancel={finalizePointer}
+        onPointerLeave={() => setHoverPixel(null)}
+        onDoubleClick={handleDoubleClick}
+        onWheel={handleWheel}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`h-full w-full touch-none ${cursorClass}`}
+      />
+
+      {/* Non-occluding Top-Left Plane & Slice Readout (strictly left of top orientation marker) */}
+      <div
+        className="pointer-events-none absolute top-2 left-2 flex max-w-[42%] flex-col gap-0.5 rounded bg-black/65 px-2 py-1 font-mono text-[10px] leading-tight text-medical-canvas-fg"
+        data-testid={`hud-topleft-${plane}`}
+      >
+        <div className="flex items-center gap-1.5">
+          <span
+            className="inline-block size-2 shrink-0 rounded-xs"
+            style={{ backgroundColor: PLANE_ACCENT_HEX[plane] }}
+          />
+          <span className="truncate font-semibold tracking-wide">
+            {PLANE_LABEL_ZH[plane]}
+          </span>
+        </div>
+        <div className="text-medical-canvas-muted">
+          层 {sliceIndex + 1}/{planeDesc.sliceCount} · {sliceAxisLetter}={sliceAxisCoordMm.toFixed(1)}mm
+        </div>
+      </div>
+
+      {/* Non-occluding Top-Right Zoom & W/L Readout (strictly right of top orientation marker) */}
+      <div
+        className="pointer-events-none absolute top-2 right-2 flex flex-col items-end gap-0.5 rounded bg-black/65 px-2 py-1 font-mono text-[10px] leading-tight text-medical-canvas-fg"
+        data-testid={`hud-topright-${plane}`}
+      >
+        <div>W/L {windowWidth}/{windowLevel}</div>
+        <div className="text-medical-canvas-muted">{Math.round(zoom * 100)}%</div>
+      </div>
+
+      {/* Non-occluding Bottom-Left Compact Tool Hint (kept clear of bottom-center orient & bottom-right scale bar) */}
+      {isPrimary && (activeTool === "brush" || activeTool === "erase" || isContourTool(activeTool)) ? (
+        <div
+          className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/65 px-2 py-1 font-mono text-[10px] text-medical-canvas-fg"
+          data-testid={`hud-tool-feedback-${plane}`}
+        >
+          {activeTool === "brush"
+            ? `画笔 · R=${brushRadiusMm.toFixed(1)}mm`
+            : activeTool === "erase"
+              ? `擦除 · R=${brushRadiusMm.toFixed(1)}mm`
+              : activeTool === "contour-fill"
+                ? `轮廓填充 · ${activeContourPoints.length} 点`
+                : activeTool === "scissors-keep"
+                  ? `剪切保留 · ${activeContourPoints.length} 点`
+                  : `剪切移除 · ${activeContourPoints.length} 点`}
+        </div>
+      ) : null}
+
+      {/* Anatomical Orientation Markers at exact 4 edge midpoints (NEVER occluded!) */}
+      <span
+        data-testid={`orient-${plane}-top`}
+        className="pointer-events-none absolute top-1 left-1/2 -translate-x-1/2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-200"
+      >
+        {planeDesc.orientationLabels.top}
+      </span>
+      <span
+        data-testid={`orient-${plane}-bottom`}
+        className="pointer-events-none absolute bottom-1 left-1/2 -translate-x-1/2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-200"
+      >
+        {planeDesc.orientationLabels.bottom}
+      </span>
+      <span
+        data-testid={`orient-${plane}-left`}
+        className="pointer-events-none absolute top-1/2 left-1 -translate-y-1/2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-200"
+      >
+        {planeDesc.orientationLabels.left}
+      </span>
+      <span
+        data-testid={`orient-${plane}-right`}
+        className="pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-200"
+      >
+        {planeDesc.orientationLabels.right}
+      </span>
+
+      {/* Physical mm Scale Bar in dedicated bottom-right safe zone (NEVER occluded!) */}
+      <div
+        data-testid={`scale-bar-${plane}`}
+        data-scale-mm={String(scaleBar.lengthMm)}
+        data-scale-px={String(scaleBar.lengthPx)}
+        className="pointer-events-none absolute right-2 bottom-2 flex flex-col items-end gap-0.5 rounded bg-black/65 px-2 py-1"
+      >
+        <span className="font-mono text-[10px] leading-none text-medical-canvas-fg">
+          {scaleBar.label}
+        </span>
+        <div
+          className="h-1.5 border-x border-b border-medical-canvas-fg"
+          style={{ width: `${scaleBar.lengthPx}px` }}
+        />
+      </div>
+
+      {/* Subtle hydrating pill for Coronal / Sagittal while shared volume loads */}
+      {!isSliceAvailable && !isVolumeHydrated ? (
+        <div
+          className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 text-xs text-medical-canvas-muted"
+          data-testid={`mpr-loading-${plane}`}
+        >
+          正在加载共享三维体数据 ({PLANE_LABEL_ZH[plane]})…
+        </div>
+      ) : null}
+    </div>
+  )
+}
