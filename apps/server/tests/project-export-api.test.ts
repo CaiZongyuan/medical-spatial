@@ -526,5 +526,67 @@ describe("MS-54 (PROJ-02.a): HTTP / SDK / CLI Project Export Parity & D03 Author
     expect(tamperedJson.ok).toBe(false)
     expect(tamperedJson.data.ok).toBe(false)
     expect(tamperedJson.data.issues.length).toBeGreaterThan(0)
+
+    // B1 + B2 CLI Offline Adversarial Regression: unsafe Windows/POSIX file & dir entries
+    // MUST exit cleanly with code 4 (NOT unhandled ZodError exit 1) and zero leaked paths!
+    const buildRawUstarHeader = (name: string, size: number, typeFlag: number): Buffer => {
+      const h = Buffer.alloc(512, 0)
+      h.write(name, 0, Math.min(Buffer.byteLength(name), 100), "utf8")
+      h.write(`${(typeFlag === 0x35 ? 0o755 : 0o644).toString(8).padStart(7, "0")}\0`, 100, 8, "ascii")
+      h.write("0000000\0", 108, 8, "ascii")
+      h.write("0000000\0", 116, 8, "ascii")
+      h.write(`${size.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii")
+      h.write("15116220000\0", 136, 12, "ascii")
+      h.fill(0x20, 148, 156)
+      h[156] = typeFlag
+      h.write("ustar\0", 257, 6, "ascii")
+      h.write("00", 263, 2, "ascii")
+      let sum = 0
+      for (let i = 0; i < 512; i += 1) sum += h[i]
+      h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii")
+      return h
+    }
+    const pad512 = (buf: Buffer): Buffer => {
+      const rem = buf.byteLength % 512
+      return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem, 0)])
+    }
+    const validTarBuf = readFileSync(cliOutFile)
+    // Strip trailing 1024-byte EOF zero blocks from the valid exported bundle and append malicious entries
+    const prefixWithoutEof = validTarBuf.subarray(0, validTarBuf.byteLength - 1024)
+    const evilPayload = Buffer.from("evil-bytes", "utf8")
+    const maliciousTar = Buffer.concat([
+      prefixWithoutEof,
+      buildRawUstarHeader("C:\\evil\\a.bin", evilPayload.byteLength, 0x30),
+      pad512(evilPayload),
+      buildRawUstarHeader("C:\\Users\\alice\\secret.txt", evilPayload.byteLength, 0x30),
+      pad512(evilPayload),
+      buildRawUstarHeader("/etc/passwd", evilPayload.byteLength, 0x30),
+      pad512(evilPayload),
+      buildRawUstarHeader("../evil-dir/", 0, 0x35),
+      Buffer.alloc(1024, 0),
+    ])
+    const maliciousFile = join(outDir, "malicious-paths.msproj.tar")
+    writeFileSync(maliciousFile, maliciousTar)
+
+    const cliVerifyMalicious = await runCliSubprocess([
+      "project",
+      "verify-bundle",
+      maliciousFile,
+      "--json",
+    ])
+    expect(cliVerifyMalicious.exitCode, cliVerifyMalicious.stderr).toBe(4)
+    const maliciousJson = JSON.parse(cliVerifyMalicious.stdout) as {
+      ok: boolean
+      operationId: string
+      data: unknown
+    }
+    expect(maliciousJson.ok).toBe(false)
+    expect(maliciousJson.operationId).toBe("project.verifyBundle")
+    const maliciousReport = ProjectBundleVerifyReportSchema.parse(maliciousJson.data)
+    expect(maliciousReport.ok).toBe(false)
+    expect(
+      maliciousReport.issues.filter((i) => i.code === "UNSAFE_ARCHIVE_PATH").length,
+    ).toBeGreaterThanOrEqual(4)
+    expect(hasAnyLocalPath(maliciousReport)).toBe(false)
   })
 })

@@ -9198,6 +9198,17 @@ export class WorkspaceStore {
         recovered.push(this.hydrateJobRow(this.selectJobRow(row.job_id)!))
       }
 
+      // Sweep any orphaned temporary export-snapshot:* retention pins left by an unclean process crash
+      if (this.schemaUserVersion >= 8) {
+        this.db
+          .prepare(
+            `DELETE FROM asset_retention_pins
+             WHERE workspace_id = ?
+               AND retention_policy LIKE 'export-snapshot:%'`,
+          )
+          .run(this.workspaceId)
+      }
+
       this.db.exec("COMMIT;")
     } catch (err) {
       try {

@@ -1238,6 +1238,21 @@ describe("MS-54 (PROJ-02.a): Portable Project Snapshot, Streaming Export & Offli
     expect(missingJob.status).toBe("failed")
     expect(missingJob.error?.code).toBe("MISSING_EXPORT_DEPENDENCY")
     assertZeroResidualArtifacts("exp-fail-missing")
+
+    // 6. Startup crash hygiene: orphaned export-snapshot:* retention pins swept cleanly on recovery
+    store.captureProjectExportSnapshot({ projectId, exportId: "exp-crashed-01" })
+    const dbCheck = (store as unknown as { db: { prepare: (sql: string) => { get: () => { cnt: number } } } }).db
+    expect(
+      dbCheck
+        .prepare("SELECT COUNT(*) AS cnt FROM asset_retention_pins WHERE retention_policy = 'export-snapshot:exp-crashed-01'")
+        .get().cnt,
+    ).toBeGreaterThan(0)
+    store.recoverInterruptedJobs()
+    expect(
+      dbCheck
+        .prepare("SELECT COUNT(*) AS cnt FROM asset_retention_pins WHERE retention_policy LIKE 'export-snapshot:%'")
+        .get().cnt,
+    ).toBe(0)
   })
 
   it(

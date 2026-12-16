@@ -1,4 +1,7 @@
-import { containsLocalFilesystemPath } from "./paths.js"
+import {
+  containsLocalFilesystemPath,
+  sanitizePublicMessage,
+} from "./paths.js"
 import {
   PROJECT_PACKAGE_FORMAT_ID,
   PROJECT_PACKAGE_MANIFEST_PATH,
@@ -301,7 +304,7 @@ export const FORBIDDEN_EXPORT_KEY_RE =
   /^(?:api_?key|access_?key|secret_?key|private_?key|auth_?token|access_?token|refresh_?token|bearer_?token|session_?token|password|passwd|credential|credentials|authorization|cookie|cookies|session_?id|target_?session_?id|claimed_?by_?session_?id|previous_?session_?ids|host_?lease|lease_?id|delivery_?address|delivery_?endpoint|delivery_?url|callback_?url|webhook_?url|upload_?session_?id)$/i
 
 export const FORBIDDEN_EXPORT_SECRET_VALUE_RE =
-  /(?:^|\s)(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|ms_tok_[A-Za-z0-9._-]{8,})/
+  /(?:^|[\s=:"',])(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|ms_tok_[A-Za-z0-9._-]{8,})/
 
 const INFLIGHT_JOB_STATUSES = new Set([
   "queued",
@@ -309,6 +312,37 @@ const INFLIGHT_JOB_STATUSES = new Set([
   "validating",
   "cancelling",
 ])
+
+function sanitizeIssueFieldText(value: string, fallback: string): string {
+  return sanitizePublicMessage(value, fallback)
+}
+
+function sanitizeVerifyIssue(
+  issue: ProjectBundleVerifyIssue,
+): ProjectBundleVerifyIssue {
+  const safePath =
+    issue.path !== undefined
+      ? containsLocalFilesystemPath(issue.path)
+        ? "[redacted-path]"
+        : issue.path
+      : undefined
+  const safePkgRef =
+    issue.pkgRef !== undefined
+      ? containsLocalFilesystemPath(issue.pkgRef)
+        ? "[redacted-ref]"
+        : issue.pkgRef
+      : undefined
+  return {
+    code: issue.code,
+    severity: issue.severity,
+    ...(safePath ? { path: safePath } : {}),
+    ...(safePkgRef ? { pkgRef: safePkgRef } : {}),
+    message: sanitizeIssueFieldText(
+      issue.message,
+      `Bundle verification issue (${issue.code}).`,
+    ),
+  }
+}
 
 export function scanManifestForRedactionViolations(
   value: unknown,
@@ -318,20 +352,24 @@ export function scanManifestForRedactionViolations(
   const walk = (node: unknown, path: string): void => {
     if (typeof node === "string") {
       if (containsLocalFilesystemPath(node)) {
-        issues.push({
-          code: "LOCAL_PATH_LEAKED",
-          severity: "error",
-          path,
-          message: `Manifest field "${path}" contains a local filesystem path.`,
-        })
+        issues.push(
+          sanitizeVerifyIssue({
+            code: "LOCAL_PATH_LEAKED",
+            severity: "error",
+            path,
+            message: `Manifest field "${path}" contains a local filesystem path.`,
+          }),
+        )
       }
       if (FORBIDDEN_EXPORT_SECRET_VALUE_RE.test(node)) {
-        issues.push({
-          code: "REDACTED_FIELD_LEAKED",
-          severity: "error",
-          path,
-          message: `Manifest field "${path}" appears to contain a secret token or credential.`,
-        })
+        issues.push(
+          sanitizeVerifyIssue({
+            code: "REDACTED_FIELD_LEAKED",
+            severity: "error",
+            path,
+            message: `Manifest field "${path}" appears to contain a secret token or credential.`,
+          }),
+        )
       }
       return
     }
@@ -349,22 +387,38 @@ export function scanManifestForRedactionViolations(
         typeof rec.status === "string" &&
         INFLIGHT_JOB_STATUSES.has(rec.status)
       ) {
-        issues.push({
-          code: "INFLIGHT_JOB_LEAKED",
-          severity: "error",
-          path,
-          message: `Manifest field "${path}" contains an in-flight job status "${rec.status}".`,
-        })
+        issues.push(
+          sanitizeVerifyIssue({
+            code: "INFLIGHT_JOB_LEAKED",
+            severity: "error",
+            path,
+            message: `Manifest field "${path}" contains an in-flight job status "${rec.status}".`,
+          }),
+        )
       }
       for (const [key, entry] of Object.entries(rec)) {
-        const childPath = path ? `${path}.${key}` : key
+        const keyHasPath = containsLocalFilesystemPath(key)
+        const safeKey = keyHasPath ? "[redacted-key]" : key
+        const childPath = path ? `${path}.${safeKey}` : safeKey
+        if (keyHasPath) {
+          issues.push(
+            sanitizeVerifyIssue({
+              code: "LOCAL_PATH_LEAKED",
+              severity: "error",
+              path: childPath,
+              message: `Manifest object key under "${path}" contains a local filesystem path.`,
+            }),
+          )
+        }
         if (FORBIDDEN_EXPORT_KEY_RE.test(key)) {
-          issues.push({
-            code: "REDACTED_FIELD_LEAKED",
-            severity: "error",
-            path: childPath,
-            message: `Manifest contains forbidden local/sensitive field "${key}".`,
-          })
+          issues.push(
+            sanitizeVerifyIssue({
+              code: "REDACTED_FIELD_LEAKED",
+              severity: "error",
+              path: childPath,
+              message: `Manifest contains forbidden local/sensitive field "${safeKey}".`,
+            }),
+          )
           continue
         }
         walk(entry, childPath)
@@ -497,6 +551,7 @@ export function isSafeArchivePath(archivePath: string): boolean {
   if (archivePath.includes("\0")) return false
   if (archivePath.startsWith("/") || archivePath.startsWith("\\")) return false
   if (archivePath.includes("\\")) return false
+  if (/^[A-Za-z]:/.test(archivePath)) return false
   if (containsLocalFilesystemPath(archivePath)) return false
   const segments = archivePath.split("/")
   for (const seg of segments) {
@@ -733,9 +788,18 @@ export async function scanPaxTarStream(
       }
     }
 
-    // Directory entries ('5') are tolerated if size === 0, otherwise reject unexpected types
+    // Directory entries ('5') are tolerated only if size === 0 AND resolved path is safe
     if (typeFlag === 0x35 && ustarSize === 0) {
+      const effectivePax = pendingPax
       pendingPax = null
+      const rawDirPath = effectivePax?.path ?? globalPax.path ?? ustarPath
+      const normalizedDirPath = rawDirPath.replace(/\/+$/, "")
+      if (!normalizedDirPath || !isSafeArchivePath(normalizedDirPath)) {
+        emitError(
+          "UNSAFE_ARCHIVE_PATH",
+          "Archive directory entry path violates containment or safety rules.",
+        )
+      }
       return freshHeaderState()
     }
 
@@ -935,7 +999,7 @@ export function verifyProjectBundleManifest(params: {
       archiveByteLength: params.archiveByteLength,
       manifestDigestSha256: null,
       counts: emptyCounts,
-      issues,
+      issues: issues.map(sanitizeVerifyIssue),
       verifiedAt,
     })
   }
@@ -947,12 +1011,15 @@ export function verifyProjectBundleManifest(params: {
   const parsed = ProjectPackageManifestSchema.safeParse(params.rawManifest)
   if (!parsed.success) {
     for (const zodIssue of parsed.error.issues.slice(0, 20)) {
-      issues.push({
-        code: "INVALID_MANIFEST_SCHEMA",
-        severity: "error",
-        path: zodIssue.path.join(".") || PROJECT_PACKAGE_MANIFEST_PATH,
-        message: zodIssue.message,
-      })
+      const rawPath = zodIssue.path.map(String).join(".") || PROJECT_PACKAGE_MANIFEST_PATH
+      issues.push(
+        sanitizeVerifyIssue({
+          code: "INVALID_MANIFEST_SCHEMA",
+          severity: "error",
+          path: rawPath,
+          message: zodIssue.message,
+        }),
+      )
     }
     return ProjectBundleVerifyReportSchema.parse({
       schemaVersion: SCHEMA_VERSION,
@@ -969,7 +1036,7 @@ export function verifyProjectBundleManifest(params: {
       archiveByteLength: params.archiveByteLength,
       manifestDigestSha256: null,
       counts: emptyCounts,
-      issues,
+      issues: issues.map(sanitizeVerifyIssue),
       verifiedAt,
     })
   }
@@ -1258,6 +1325,16 @@ export function verifyProjectBundleManifest(params: {
   }
 
   for (const file of params.archiveFiles) {
+    if (!isSafeArchivePath(file.path)) {
+      if (!issues.some((i) => i.code === "UNSAFE_ARCHIVE_PATH")) {
+        issues.push({
+          code: "UNSAFE_ARCHIVE_PATH",
+          severity: "error",
+          message: "Archive entry path violates containment or safety rules.",
+        })
+      }
+      continue
+    }
     if (!expectedArchivePaths.has(file.path)) {
       issues.push({
         code: "UNREFERENCED_ARCHIVE_ENTRY",
@@ -1268,9 +1345,11 @@ export function verifyProjectBundleManifest(params: {
     }
   }
 
+  const sanitizedIssues = issues.map(sanitizeVerifyIssue)
+
   return ProjectBundleVerifyReportSchema.parse({
     schemaVersion: SCHEMA_VERSION,
-    ok: issues.filter((i) => i.severity === "error").length === 0,
+    ok: sanitizedIssues.filter((i) => i.severity === "error").length === 0,
     format: manifest.format,
     formatVersion: manifest.formatVersion,
     exportSnapshotId: manifest.exportSnapshotId,
@@ -1297,7 +1376,7 @@ export function verifyProjectBundleManifest(params: {
       archivedResearchRuns: manifest.archivedResearchRuns.length,
       licensesAndProvenance: manifest.licensesAndProvenance.length,
     },
-    issues,
+    issues: sanitizedIssues,
     verifiedAt,
   })
 }
@@ -1365,7 +1444,7 @@ export async function verifyProjectBundleStream(
           archivedResearchRuns: 0,
           licensesAndProvenance: 0,
         },
-        issues,
+        issues: issues.map(sanitizeVerifyIssue),
         verifiedAt,
       }),
       manifest: null,
@@ -1415,7 +1494,7 @@ export async function verifyProjectBundleStream(
           archivedResearchRuns: 0,
           licensesAndProvenance: 0,
         },
-        issues,
+        issues: issues.map(sanitizeVerifyIssue),
         verifiedAt,
       }),
       manifest: null,
