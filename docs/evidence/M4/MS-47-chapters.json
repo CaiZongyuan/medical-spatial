@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "ticket": "MS-47",
+  "issue": "#49",
+  "planTask": "SHIP-4",
+  "integratedCommit": "0f830cda2794dd21cfe31322b2f7e750365fa03d",
+  "voiceModel": "sambert-zhichu-v1 (voice 16)",
+  "totalDurationSec": 827.035,
+  "audioDurationSec": 827.035,
+  "avDeltaMs": 0,
+  "srtCueCount": 128,
+  "mp4Bytes": 8453054,
+  "mp4MiB": 8.06,
+  "mp4Sha256": "7144865e10fed43db182a10b8165655a666eacf4f65efc37d44e86bfcc8f2ff5",
+  "videoCrf": 30,
+  "chapters": [
+    {
+      "id": "ch01",
+      "ms": "MS-34, MS-35, MS-36 (MS-34..46 总览)",
+      "tickets": [
+        "MS-34",
+        "MS-35",
+        "MS-36",
+        "MS-45",
+        "MS-47"
+      ],
+      "issue": "#49 (#36..#48)",
+      "mode": "INTEGRATION BASELINE + LIVE CHROMIUM STUDIO",
+      "title": "Alpha 2 集成范围、公开与受控输入边界及三种空间评论动作隔离",
+      "startSec": 0,
+      "speechEndSec": 149.672,
+      "endSec": 150.472,
+      "audioDurationSec": 149.672,
+      "slotDurationSec": 150.472,
+      "timeRangeMMSS": "00:00 - 02:30"
+    },
+    {
+      "id": "ch02",
+      "ms": "MS-43, MS-45",
+      "tickets": [
+        "MS-43",
+        "MS-45"
+      ],
+      "issue": "#45, #47",
+      "mode": "LIVE REAL CORE + CHROMIUM STUDIO",
+      "title": "第 14 层请求与第 22 层独立阅片、单次分享、跟随与瞬时手动接管",
+      "startSec": 150.472,
+      "speechEndSec": 291.484,
+      "endSec": 292.284,
+      "audioDurationSec": 141.012,
+      "slotDurationSec": 141.812,
+      "timeRangeMMSS": "02:30 - 04:52"
+    },
+    {
+      "id": "ch03",
+      "ms": "MS-40, MS-41, MS-42",
+      "tickets": [
+        "MS-40",
+        "MS-41",
+        "MS-42"
+      ],
+      "issue": "#42, #43, #44",
+      "mode": "LIVE HEADLESS CLI + CONTROLLED AGENT & FAULT DRILL",
+      "title": "多尺度独立观察、复合取证缺项补取与无界面外部 Agent 限定 ROI 编辑",
+      "startSec": 292.284,
+      "speechEndSec": 475.728,
+      "endSec": 476.529,
+      "audioDurationSec": 183.445,
+      "slotDurationSec": 184.245,
+      "timeRangeMMSS": "04:52 - 07:57"
+    },
+    {
+      "id": "ch04",
+      "ms": "MS-34, MS-35, MS-45, MS-46",
+      "tickets": [
+        "MS-34",
+        "MS-35",
+        "MS-45",
+        "MS-46"
+      ],
+      "issue": "#36, #37, #47, #48",
+      "mode": "LIVE REAL CORE + CHROMIUM STUDIO",
+      "title": "审核队列首层定位、单层叠加与同步并排对照、人工批准拒绝与五环引用链",
+      "startSec": 476.529,
+      "speechEndSec": 636.764,
+      "endSec": 637.563,
+      "audioDurationSec": 160.234,
+      "slotDurationSec": 161.035,
+      "timeRangeMMSS": "07:57 - 10:38"
+    },
+    {
+      "id": "ch05",
+      "ms": "MS-37, MS-38, MS-39, MS-44",
+      "tickets": [
+        "MS-37",
+        "MS-38",
+        "MS-39",
+        "MS-44"
+      ],
+      "issue": "#39, #40, #41, #46",
+      "mode": "LIVE CHROMIUM HERO ZOOM + CONTROLLED DISCONNECT + POST-CLOSE REPLAY",
+      "title": "折叠状态条特写与停止、断线重连恢复、投递改派与关会话后只读回放",
+      "startSec": 637.563,
+      "speechEndSec": 826.035,
+      "endSec": 827.035,
+      "audioDurationSec": 188.472,
+      "slotDurationSec": 189.472,
+      "timeRangeMMSS": "10:38 - 13:47"
+    }
+  ]
+}
