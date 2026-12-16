@@ -5,6 +5,7 @@ import {
   type AuthPrincipal,
   type CommentGrantRecord,
   type ErrorCode,
+  NiftiSegmentationPayloadSchema,
   type RecomputeComparisonStatus,
   type ReplayMissingEvidenceReason,
   type ResearchRunArchiveStepRecord,
@@ -26,6 +27,7 @@ import {
   ResearchRunReplayArtifactItemSchema,
   type ResearchRunReplayEvidenceItem,
   ResearchRunReplayEvidenceItemSchema,
+  type ReviewRequestRecord,
   type RevisionRecord,
   type RunArchiveInput,
   RunArchiveInputSchema,
@@ -70,6 +72,7 @@ import {
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SafeIdSchema,
+  SegmentationPayloadSchema,
   hasPrincipalPermission,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -131,16 +134,35 @@ export function resolveEffectivePrincipalForGrant(params: {
   }
 }
 
+function extractSegmentationSegmentIds(rev: RevisionRecord): string[] | null {
+  if (rev.kind !== "segmentation") return null
+  const parsed = SegmentationPayloadSchema.safeParse(rev.payload)
+  if (parsed.success) return parsed.data.segments.map((s) => s.segmentId)
+  const parsedNifti = NiftiSegmentationPayloadSchema.safeParse(rev.payload)
+  if (parsedNifti.success) return parsedNifti.data.segments.map((s) => s.segmentId)
+  return null
+}
+
 function assertArtifactRefAuthorizedForRun(params: {
   readonly principal: AuthPrincipal
+  readonly basePrincipal?: AuthPrincipal
+  readonly boundGrant?: CommentGrantRecord | null
   readonly store: WorkspaceStore
   readonly projectId: string
   readonly artifact: ArtifactRef
   readonly requireExists: boolean
   readonly actionVerb: string
 }): void {
-  const { principal, store, projectId, artifact, requireExists, actionVerb } =
-    params
+  const {
+    principal,
+    basePrincipal,
+    boundGrant,
+    store,
+    projectId,
+    artifact,
+    requireExists,
+    actionVerb,
+  } = params
   const rev = store.getRevision(artifact)
   if (!rev) {
     if (requireExists) {
@@ -172,10 +194,75 @@ function assertArtifactRefAuthorizedForRun(params: {
       },
     )
   }
+  // Multi-segment target container bound to an active commentGrant:
+  // When a grant scopes allowedSegments (e.g. ["seg-tumor"]) inside a multi-segment target container
+  // (e.g. ["seg-liver", "seg-tumor"]), allow referencing the grant's pinned target container as long as
+  // basePrincipal is not restricted out of it and the container includes at least one grant-authorized segment.
+  if (rev.kind === "segmentation" && boundGrant?.target?.id === rev.id) {
+    if (basePrincipal && getPrincipalAllowedSegments(basePrincipal) !== null) {
+      assertRevisionSegmentsAuthorizedForPrincipal({
+        principal: basePrincipal,
+        store,
+        rev,
+        actionVerb,
+      })
+    }
+    const effectiveAllowed = getPrincipalAllowedSegments(principal)
+    if (effectiveAllowed !== null) {
+      const segIds = extractSegmentationSegmentIds(rev)
+      if (!segIds || !segIds.some((id) => effectiveAllowed.includes(id))) {
+        assertRevisionSegmentsAuthorizedForPrincipal({
+          principal,
+          store,
+          rev,
+          actionVerb,
+        })
+      }
+    }
+    return
+  }
   assertRevisionSegmentsAuthorizedForPrincipal({
     principal,
     store,
     rev,
+    actionVerb,
+  })
+}
+
+function assertReviewAuthorizedForRun(params: {
+  readonly principal: AuthPrincipal
+  readonly basePrincipal?: AuthPrincipal
+  readonly boundGrant?: CommentGrantRecord | null
+  readonly store: WorkspaceStore
+  readonly review: ReviewRequestRecord
+  readonly actionVerb: string
+}): void {
+  const { principal, basePrincipal, boundGrant, store, review, actionVerb } =
+    params
+  if (boundGrant?.target?.id === review.candidate.id) {
+    if (basePrincipal && getPrincipalAllowedSegments(basePrincipal) !== null) {
+      assertReviewSegmentsAuthorizedForPrincipal({
+        principal: basePrincipal,
+        store,
+        review,
+        actionVerb,
+      })
+    }
+    const effectiveAllowed = getPrincipalAllowedSegments(principal)
+    if (effectiveAllowed !== null) {
+      const changedSegIds = review.perSegmentDiffs
+        .filter((d) => !d.unchanged)
+        .map((d) => d.segmentId)
+      if (changedSegIds.length > 0) {
+        assertSegmentsAllowedForPrincipal(principal, changedSegIds, actionVerb)
+      }
+    }
+    return
+  }
+  assertReviewSegmentsAuthorizedForPrincipal({
+    principal,
+    store,
+    review,
     actionVerb,
   })
 }
@@ -227,6 +314,8 @@ export function assertRunEventAuthorizedForPrincipal(params: {
   for (const ref of event.inputs) {
     assertArtifactRefAuthorizedForRun({
       principal: effectivePrincipal,
+      basePrincipal: principal,
+      boundGrant: grant,
       store,
       projectId,
       artifact: ref,
@@ -237,6 +326,8 @@ export function assertRunEventAuthorizedForPrincipal(params: {
   for (const ref of event.outputs) {
     assertArtifactRefAuthorizedForRun({
       principal: effectivePrincipal,
+      basePrincipal: principal,
+      boundGrant: grant,
       store,
       projectId,
       artifact: ref,
@@ -260,8 +351,10 @@ export function assertRunEventAuthorizedForPrincipal(params: {
           },
         )
       }
-      assertReviewSegmentsAuthorizedForPrincipal({
+      assertReviewAuthorizedForRun({
         principal: effectivePrincipal,
+        basePrincipal: principal,
+        boundGrant: grant,
         store,
         review,
         actionVerb,
@@ -380,6 +473,8 @@ export function assertRunAuthorizedForPrincipal(params: {
       }
       assertArtifactRefAuthorizedForRun({
         principal: effectivePrincipal,
+        basePrincipal: principal,
+        boundGrant,
         store,
         projectId,
         artifact: pinned.artifact,
@@ -402,8 +497,10 @@ export function assertRunAuthorizedForPrincipal(params: {
     for (const reviewId of run.linkedReviewIds) {
       const review = store.getReviewRequest(reviewId)
       if (review) {
-        assertReviewSegmentsAuthorizedForPrincipal({
+        assertReviewAuthorizedForRun({
           principal: effectivePrincipal,
+          basePrincipal: principal,
+          boundGrant,
           store,
           review,
           actionVerb,
@@ -417,7 +514,7 @@ export function assertRunAuthorizedForPrincipal(params: {
     })
     for (const evt of events) {
       assertRunEventAuthorizedForPrincipal({
-        principal: effectivePrincipal,
+        principal,
         store,
         projectId,
         event: evt,
@@ -778,6 +875,8 @@ export function registerBuiltinRunOperations(
           }
           assertArtifactRefAuthorizedForRun({
             principal: effectivePrincipal,
+            basePrincipal: principal,
+            boundGrant: commentBinding.grant,
             store,
             projectId,
             artifact: parsed.data.artifact,
@@ -838,6 +937,8 @@ export function registerBuiltinRunOperations(
         }
         assertArtifactRefAuthorizedForRun({
           principal: effectivePrincipal,
+          basePrincipal: ctx.principal,
+          boundGrant: commentBinding.grant,
           store: ctx.store,
           projectId: ctx.projectId,
           artifact: entry.artifact,
@@ -1030,6 +1131,8 @@ export function registerBuiltinRunOperations(
           if (!parsed.success) continue
           assertArtifactRefAuthorizedForRun({
             principal: effectivePrincipal,
+            basePrincipal: principal,
+            boundGrant,
             store,
             projectId,
             artifact: parsed.data,
@@ -1045,6 +1148,8 @@ export function registerBuiltinRunOperations(
           if (!parsed.success) continue
           assertArtifactRefAuthorizedForRun({
             principal: effectivePrincipal,
+            basePrincipal: principal,
+            boundGrant,
             store,
             projectId,
             artifact: parsed.data,
@@ -1092,8 +1197,10 @@ export function registerBuiltinRunOperations(
                 },
               )
             }
-            assertReviewSegmentsAuthorizedForPrincipal({
+            assertReviewAuthorizedForRun({
               principal: effectivePrincipal,
+              basePrincipal: principal,
+              boundGrant,
               store,
               review,
               actionVerb: "link review on",
@@ -1193,6 +1300,8 @@ export function registerBuiltinRunOperations(
       for (const ref of input.inputs) {
         assertArtifactRefAuthorizedForRun({
           principal: effectivePrincipal,
+          basePrincipal: ctx.principal,
+          boundGrant,
           store: ctx.store,
           projectId: ctx.projectId,
           artifact: ref,
@@ -1203,6 +1312,8 @@ export function registerBuiltinRunOperations(
       for (const ref of input.outputs) {
         assertArtifactRefAuthorizedForRun({
           principal: effectivePrincipal,
+          basePrincipal: ctx.principal,
+          boundGrant,
           store: ctx.store,
           projectId: ctx.projectId,
           artifact: ref,
@@ -1262,8 +1373,10 @@ export function registerBuiltinRunOperations(
             },
           )
         }
-        assertReviewSegmentsAuthorizedForPrincipal({
+        assertReviewAuthorizedForRun({
           principal: effectivePrincipal,
+          basePrincipal: ctx.principal,
+          boundGrant,
           store: ctx.store,
           review,
           actionVerb: "link review on",

@@ -729,14 +729,31 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
   app.get("/v1/operations", (c) => {
     try {
-      authenticate(c, authManager)
+      const principal = authenticate(c, authManager)
+      const authorizedRaw = c.req.query("authorized")?.trim().toLowerCase()
+      const authorizedOnly = authorizedRaw === "true" || authorizedRaw === "1"
+      let operations = operationRegistry.listDescriptors()
+      if (authorizedOnly) {
+        const explicitWs = c.req.query("workspaceId")?.trim() || undefined
+        const inferredWs =
+          explicitWs ??
+          (principal.allowedWorkspaces.length === 1 &&
+          principal.allowedWorkspaces[0] !== "*"
+            ? principal.allowedWorkspaces[0]
+            : undefined)
+        const allowedIds = new Set(
+          operationRegistry.listAuthorizedOperationIds(principal, inferredWs),
+        )
+        operations = operations.filter((op) => allowedIds.has(op.id))
+      }
       return c.json(
         {
           ok: true,
           operationId: "operations.list",
           data: {
             schemaVersion: SCHEMA_VERSION,
-            operations: operationRegistry.listDescriptors(),
+            ...(authorizedOnly ? { authorizedOnly: true } : {}),
+            operations,
           },
         },
         200,

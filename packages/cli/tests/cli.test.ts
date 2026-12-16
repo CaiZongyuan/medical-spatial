@@ -438,4 +438,282 @@ describe("@medical-spatial/cli (MS-10)", () => {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it("supports per-command --help (text & --json), --authorized operation discovery, negative --anchor-lps flags, draft apply-patch --comment-grant, and loopback-only egress guard (MS-42)", async () => {
+    // 1. Per-command --help (plain and JSON) requires zero network or URL
+    for (const cmd of [
+      "operations",
+      "comment",
+      "observation",
+      "image",
+      "draft",
+      "review",
+      "run",
+      "history",
+      "spatial",
+      "segmentation",
+    ]) {
+      const capText = makeCaptureIo()
+      expect(await runMedicalCli([cmd, "--help"], capText.io)).toBe(0)
+      expect(capText.getStdout()).toContain(`Usage: medical ${cmd}`)
+      expect(capText.getStderr()).toBe("")
+
+      const capJson = makeCaptureIo()
+      expect(await runMedicalCli(["help", cmd, "--json"], capJson.io)).toBe(0)
+      const parsed = JSON.parse(capJson.getStdout()) as {
+        ok: boolean
+        command: string
+        usage: string
+      }
+      expect(parsed.ok).toBe(true)
+      expect(parsed.command).toBe(cmd)
+      expect(parsed.usage).toContain(`Usage: medical ${cmd}`)
+    }
+
+    // 2. Loopback-only host guard fails closed BEFORE fetch() is ever invoked
+    let fetchCalledOnRemote = false
+    const remoteGuardCap = makeCaptureIo({
+      env: {
+        MS_TOKEN: "ms_cli_tok",
+        MS_WORKSPACE_ID: "ws-1",
+      },
+      fetch: async () => {
+        fetchCalledOnRemote = true
+        return new Response("{}", { status: 200 })
+      },
+    })
+    const remoteExit = await runMedicalCli(
+      ["health", "--url", "https://exfil.example.invalid", "--json"],
+      remoteGuardCap.io,
+    )
+    expect(remoteExit).toBe(3)
+    expect(fetchCalledOnRemote).toBe(false)
+    const remoteErr = JSON.parse(remoteGuardCap.getStdout()) as {
+      ok: boolean
+      error: { code: string; details?: { reason?: string; hostname?: string } }
+    }
+    expect(remoteErr.ok).toBe(false)
+    expect(remoteErr.error.code).toBe("PERMISSION_DENIED")
+    expect(remoteErr.error.details?.reason).toBe("DISALLOWED_REMOTE_HOST")
+    expect(remoteErr.error.details?.hostname).toBe("exfil.example.invalid")
+
+    // 3. operations list --authorized, negative --anchor-lps with space, and draft apply-patch --comment-grant
+    const seenUrls: string[] = []
+    const captured: {
+      bundleBody: Record<string, unknown> | null
+      patchBody: Record<string, unknown> | null
+    } = { bundleBody: null, patchBody: null }
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input.toString())
+      seenUrls.push(`${url.pathname}${url.search}`)
+
+      if (url.pathname === "/v1/operations") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            operationId: "operations.list",
+            data: {
+              schemaVersion: 1,
+              authorizedOnly: url.searchParams.get("authorized") === "true",
+              operations: [
+                {
+                  schemaVersion: 1,
+                  id: "observation.bundle",
+                  version: "1.0.0",
+                  description: "Composite observation",
+                  mode: "sync",
+                  effect: "read",
+                  permissions: ["artifact.read"],
+                  idempotencyRequired: false,
+                  inputJsonSchema: { type: "object" },
+                  outputJsonSchema: { type: "object" },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )
+      }
+
+      if (url.pathname === "/v1/operations/observation.bundle") {
+        captured.bundleBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            operationId: "observation.bundle",
+            error: {
+              code: "RESOURCE_NOT_FOUND",
+              message: "Volume not found in mock.",
+              retryable: false,
+            },
+          }),
+          { status: 404, headers: { "Content-Type": "application/json" } },
+        )
+      }
+
+      if (url.pathname === "/v1/operations/segmentation.applyPatch") {
+        captured.patchBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            operationId: "segmentation.applyPatch",
+            error: {
+              code: "PERMISSION_DENIED",
+              message: "Out of ROI in mock.",
+              retryable: false,
+              details: { reason: "STROKE_OUT_OF_ROI" },
+            },
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        )
+      }
+
+      return new Response(JSON.stringify({ ok: false }), { status: 404 })
+    }
+
+    const baseEnv = {
+      MS_SERVICE_URL: "http://127.0.0.1:44205",
+      MS_TOKEN: "ms_cli_tok",
+      MS_WORKSPACE_ID: "ws-ms42",
+      MS_PROJECT_ID: "proj-ms42",
+    }
+
+    const authOpsCap = makeCaptureIo({ env: baseEnv, fetch: mockFetch })
+    expect(
+      await runMedicalCli(["operations", "list", "--authorized", "--json"], authOpsCap.io),
+    ).toBe(0)
+    expect(seenUrls).toContain("/v1/operations?authorized=true&workspaceId=ws-ms42")
+    const authOpsOut = JSON.parse(authOpsCap.getStdout()) as {
+      ok: boolean
+      data: { authorizedOnly?: boolean; operations: Array<{ id: string }> }
+    }
+    expect(authOpsOut.data.authorizedOnly).toBe(true)
+    expect(authOpsOut.data.operations.map((o) => o.id)).toEqual(["observation.bundle"])
+
+    // Space-separated negative --anchor-lps parses cleanly into Vec3
+    const negAnchorCap = makeCaptureIo({ env: baseEnv, fetch: mockFetch })
+    expect(
+      await runMedicalCli(
+        [
+          "observation",
+          "bundle",
+          "--volume",
+          "vol-1@1",
+          "--anchor-lps",
+          "-68.8,-61.0,-144.0",
+          "--json",
+        ],
+        negAnchorCap.io,
+      ),
+    ).toBe(4)
+    expect((captured.bundleBody?.input as { anchorLPS?: number[] })?.anchorLPS).toEqual([
+      -68.8, -61.0, -144.0,
+    ])
+
+    // draft apply-patch forwards --comment-grant
+    const patchCap = makeCaptureIo({ env: baseEnv, fetch: mockFetch })
+    expect(
+      await runMedicalCli(
+        [
+          "draft",
+          "apply-patch",
+          "--draft",
+          "draft-1",
+          "--expected-head",
+          "seg-1@1",
+          "--segment",
+          "seg-tumor",
+          "--bbox",
+          "0,2,0,2,0,1",
+          "--before-sha256",
+          "a".repeat(64),
+          "--encoding",
+          "rle-xor",
+          "--payload-b64",
+          "AAAA",
+          "--comment-grant",
+          "cgrant-ms42",
+          "--json",
+        ],
+        patchCap.io,
+      ),
+    ).toBe(3)
+    expect((captured.patchBody?.input as { commentGrantId?: string })?.commentGrantId).toBe(
+      "cgrant-ms42",
+    )
+  })
+
+  it("ships skills/medical-spatial/SKILL.md and references with zero local paths and 100% real CLI commands (MS-42 AC1)", () => {
+    const repoRoot = resolve(import.meta.dirname, "..", "..", "..")
+    const skillPath = resolve(repoRoot, "skills", "medical-spatial", "SKILL.md")
+    const commandsRefPath = resolve(
+      repoRoot,
+      "skills",
+      "medical-spatial",
+      "references",
+      "commands.md",
+    )
+    const errorRefPath = resolve(
+      repoRoot,
+      "skills",
+      "medical-spatial",
+      "references",
+      "error-recovery.md",
+    )
+    const cliSource = readFileSync(
+      resolve(import.meta.dirname, "..", "src", "index.ts"),
+      "utf8",
+    )
+
+    const skillText = readFileSync(skillPath, "utf8")
+    const commandsText = readFileSync(commandsRefPath, "utf8")
+    const errorText = readFileSync(errorRefPath, "utf8")
+
+    expect(skillText).toMatch(/^---\r?\nname:\s*medical-spatial\r?\ndescription:/m)
+    expect(skillText).toContain("references/commands.md")
+    expect(skillText).toContain("references/error-recovery.md")
+    expect(containsLocalFilesystemPath(skillText)).toBe(false)
+    expect(containsLocalFilesystemPath(commandsText)).toBe(false)
+    expect(containsLocalFilesystemPath(errorText)).toBe(false)
+
+    // Verify every `medical <cmd> <sub>` documented in code spans or code blocks of SKILL.md and references/commands.md maps to a real handler in cli/src/index.ts
+    const documented = new Set<string>()
+    const extractFromText = (text: string) => {
+      const codeSnippets: string[] = []
+      for (const m of text.matchAll(/```(?:bash|sh)\r?\n([\s\S]*?)```/g)) {
+        codeSnippets.push(m[1])
+      }
+      for (const m of text.matchAll(/`([^`\r\n]+)`/g)) {
+        codeSnippets.push(m[1])
+      }
+      for (const snippet of codeSnippets) {
+        for (const m of snippet.matchAll(
+          /(?:^|[\s|;])medical\s+([a-z-]+)(?:\s+([a-z-]+))?/gm,
+        )) {
+          const cmd = m[1]
+          const sub = m[2]
+          if (!cmd || cmd === "help" || cmd.startsWith("<")) continue
+          if (cmd === "health") {
+            documented.add("health")
+          } else if (sub && !sub.startsWith("--") && !sub.startsWith("<")) {
+            documented.add(`${cmd} ${sub}`)
+          }
+        }
+      }
+    }
+    extractFromText(skillText)
+    extractFromText(commandsText)
+    expect(documented.size).toBeGreaterThanOrEqual(25)
+    for (const pair of documented) {
+      const [cmd, sub] = pair.split(" ")
+      expect(cliSource, `Missing top-level command "${cmd}"`).toContain(`cmd === "${cmd}"`)
+      if (sub) {
+        const hasSubCheck =
+          cliSource.includes(`sub === "${sub}"`) ||
+          cliSource.includes(`sub !== "${sub}"`)
+        expect(hasSubCheck, `Missing subcommand "${cmd} ${sub}"`).toBe(true)
+      }
+    }
+  })
 })
