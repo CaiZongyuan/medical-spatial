@@ -1313,17 +1313,35 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
     ).rejects.toMatchObject({ code: "TASK_INTENT_DENIED" })
     expect(core.counts.execRunCalls).toBe(0)
 
-    // Downgrade scope to "readonly_replay" -> comment.reply excluded from tool list AND grabbed handle throws TASK_INTENT_DENIED
+    // Downgrade scope to "readonly_replay" -> comment.get STILL SUCCEEDS while comment.reply is excluded & blocked
     orch.updateTaskScope({
       taskIntent: "readonly_replay",
       commentId: "cmt-readonly",
     })
     const replayTools = await orch.listAuthorizedToolNames()
+    expect(replayTools).toContain("comment.get")
     expect(replayTools).not.toContain("comment.reply")
     expect(replayTools).not.toContain("exec.run")
     expect(
       await orch.toolRegistry.port.getTool("comment.reply", session.scope),
     ).toBeNull()
+
+    const commentGetHandle = await orch.toolRegistry.port.getTool(
+      "comment.get",
+      session.scope,
+    )
+    expect(commentGetHandle).not.toBeNull()
+    const commentGetRes = await commentGetHandle!.execute(
+      { commentId: "cmt-readonly" },
+      {
+        sessionId: orch.sessionId,
+        turnId: "t-readonly-get",
+        toolCallId: "c-readonly-get",
+        idempotencyKey: "readonly-get-1",
+        scope: session.scope,
+      },
+    )
+    expect(commentGetRes.externalReceiptId).toBe("cmt-readonly")
 
     await expect(
       commentReplyHandle!.execute(

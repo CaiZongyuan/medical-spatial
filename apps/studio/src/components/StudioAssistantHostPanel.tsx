@@ -243,6 +243,7 @@ export function StudioAssistantHostPanel({
     setPiScopeCheck(null)
     setPiLastOutcome(null)
     setPiStatusNote(null)
+    onAuthorizationEpochChangeRef.current?.("studio-pi-epoch-1")
     if (!client || !volumeRef) {
       return
     }

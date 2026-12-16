@@ -768,13 +768,6 @@ export function createStudioPiToolRegistry(
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
-          if (scope.taskIntent === "readonly_replay") {
-            throw new StudioUiBridgeError(
-              "TASK_INTENT_DENIED",
-              `comment.reply is forbidden when taskIntent="readonly_replay".`,
-              { toolName: "comment.reply", taskIntent: scope.taskIntent },
-            )
-          }
           const commentId =
             typeof args.commentId === "string"
               ? args.commentId
