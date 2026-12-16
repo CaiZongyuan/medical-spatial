@@ -269,6 +269,25 @@ import {
   WorkerThreadBudgetSchema,
 } from "./scheduler.js"
 import {
+  DraftSubmitReviewInputSchema,
+  DraftSubmitReviewOutputSchema,
+  ReviewDiffSummarySchema,
+  ReviewEventRecordSchema,
+  ReviewInspectInputSchema,
+  ReviewInspectOutputSchema,
+  ReviewListInputSchema,
+  ReviewListOutputSchema,
+  ReviewRequestRecordSchema,
+  ReviewSegmentDiffEntrySchema,
+  ReviewSliceDiffEntrySchema,
+  ReviewStatusSchema,
+  ReviewValidateCandidateInputSchema,
+  ReviewValidateCandidateOutputSchema,
+  ValidationCheckItemSchema,
+  ValidationCheckKindSchema,
+  ValidationReportSchema,
+} from "./review.js"
+import {
   BooleanGridDiffSchema,
   BooleanOperationKindSchema,
   BooleanOutputModeSchema,
@@ -338,6 +357,7 @@ export * from "./obs.js"
 export * from "./operations.js"
 export * from "./paths.js"
 export * from "./projects.js"
+export * from "./review.js"
 export * from "./scheduler.js"
 export * from "./segment-ops.js"
 export * from "./service.js"
@@ -740,6 +760,23 @@ export interface ContractJsonSchemas {
     WorkerResourceLimits: Record<string, unknown>
     SchedulerResourceBudget: Record<string, unknown>
     WorkerSchedulerTelemetry: Record<string, unknown>
+    ValidationCheckKind: Record<string, unknown>
+    ValidationCheckItem: Record<string, unknown>
+    ValidationReport: Record<string, unknown>
+    ReviewStatus: Record<string, unknown>
+    ReviewEventRecord: Record<string, unknown>
+    ReviewSliceDiffEntry: Record<string, unknown>
+    ReviewSegmentDiffEntry: Record<string, unknown>
+    ReviewDiffSummary: Record<string, unknown>
+    ReviewRequestRecord: Record<string, unknown>
+    ReviewValidateCandidateInput: Record<string, unknown>
+    ReviewValidateCandidateOutput: Record<string, unknown>
+    DraftSubmitReviewInput: Record<string, unknown>
+    DraftSubmitReviewOutput: Record<string, unknown>
+    ReviewInspectInput: Record<string, unknown>
+    ReviewInspectOutput: Record<string, unknown>
+    ReviewListInput: Record<string, unknown>
+    ReviewListOutput: Record<string, unknown>
     BooleanOperationKind: Record<string, unknown>
     BooleanOutputMode: Record<string, unknown>
     ConnectivityRule: Record<string, unknown>
@@ -1550,6 +1587,65 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       WorkerSchedulerTelemetry: z.toJSONSchema(
         WorkerSchedulerTelemetrySchema,
       ) as Record<string, unknown>,
+      ValidationCheckKind: z.toJSONSchema(
+        ValidationCheckKindSchema,
+      ) as Record<string, unknown>,
+      ValidationCheckItem: z.toJSONSchema(
+        ValidationCheckItemSchema,
+      ) as Record<string, unknown>,
+      ValidationReport: z.toJSONSchema(ValidationReportSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewStatus: z.toJSONSchema(ReviewStatusSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewEventRecord: z.toJSONSchema(ReviewEventRecordSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewSliceDiffEntry: z.toJSONSchema(
+        ReviewSliceDiffEntrySchema,
+      ) as Record<string, unknown>,
+      ReviewSegmentDiffEntry: z.toJSONSchema(
+        ReviewSegmentDiffEntrySchema,
+      ) as Record<string, unknown>,
+      ReviewDiffSummary: z.toJSONSchema(ReviewDiffSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewRequestRecord: z.toJSONSchema(
+        ReviewRequestRecordSchema,
+      ) as Record<string, unknown>,
+      ReviewValidateCandidateInput: z.toJSONSchema(
+        ReviewValidateCandidateInputSchema,
+      ) as Record<string, unknown>,
+      ReviewValidateCandidateOutput: z.toJSONSchema(
+        ReviewValidateCandidateOutputSchema,
+      ) as Record<string, unknown>,
+      DraftSubmitReviewInput: z.toJSONSchema(
+        DraftSubmitReviewInputSchema,
+      ) as Record<string, unknown>,
+      DraftSubmitReviewOutput: z.toJSONSchema(
+        DraftSubmitReviewOutputSchema,
+      ) as Record<string, unknown>,
+      ReviewInspectInput: z.toJSONSchema(ReviewInspectInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewInspectOutput: z.toJSONSchema(ReviewInspectOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewListInput: z.toJSONSchema(ReviewListInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReviewListOutput: z.toJSONSchema(ReviewListOutputSchema) as Record<
+        string,
+        unknown
+      >,
       BooleanOperationKind: z.toJSONSchema(
         BooleanOperationKindSchema,
       ) as Record<string, unknown>,
