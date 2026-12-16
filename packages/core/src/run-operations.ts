@@ -255,6 +255,20 @@ function assertReviewAuthorizedForRun(params: {
         .map((d) => d.segmentId)
       if (changedSegIds.length > 0) {
         assertSegmentsAllowedForPrincipal(principal, changedSegIds, actionVerb)
+      } else {
+        const candRev = store.getRevision(review.candidate)
+        const candSegIds = candRev ? extractSegmentationSegmentIds(candRev) : null
+        if (
+          !candSegIds ||
+          !candSegIds.some((id) => effectiveAllowed.includes(id))
+        ) {
+          assertReviewSegmentsAuthorizedForPrincipal({
+            principal,
+            store,
+            review,
+            actionVerb,
+          })
+        }
       }
     }
     return

@@ -2084,4 +2084,210 @@ describe("MS-42 (AGT-01) Headless External Agent Workflow, Held-Out Evaluation, 
     },
     120_000,
   )
+
+  it(
+    "Block 3 (B1/B2 Security Regression): enforces cross-workspace 403, unauthenticated/revoked 401, and human-only exclusion without workspaceId on GET /v1/operations?authorized=true",
+    async () => {
+      const fx = await setupWorkspaceFixture("ms42-b3")
+
+      const cmt = await fx.caseProj.comments.create({
+        commentId: "cmt-ms42-b3",
+        volume: fx.volume,
+        target: fx.segmentation,
+        segmentId: "seg-tumor",
+        frameId: fx.frameId,
+        anchor: { kind: "point", pointLPS: fx.anchorLPS },
+        message: "B1/B2 discovery auth probe",
+        idempotencyKey: "k-b3-cmt",
+      })
+      const sent = await fx.caseProj.comments.send({
+        commentId: cmt.comment.commentId,
+        intent: "ask",
+        grantId: "cgrant-ms42-b3",
+        deliveryId: "cdeliv-ms42-b3",
+        targetSessionId: "sess-b3",
+        idempotencyKey: "k-b3-send",
+      })
+
+      const grantAgentCred = fx.svc.authManager.issueCredential({
+        principal: {
+          actorId: "agent-b3-grant",
+          actorType: "agent",
+          principalKind: "cli",
+          allowedWorkspaces: [fx.workspaceId],
+          allowedProjects: ["proj-agent-case"],
+          commentGrantId: sent.grant.grantId,
+          permissions: [...AGENT_ASK_PERMS],
+        },
+      })
+
+      const wildcardAgentCred = fx.svc.authManager.issueCredential({
+        principal: {
+          actorId: "agent-b3-wildcard",
+          actorType: "agent",
+          principalKind: "cli",
+          allowedWorkspaces: ["*"],
+          allowedProjects: ["*"],
+          // Even with ALL permissions including REVIEW_APPROVE / WORKSPACE_ADMIN / EXEC_APPROVE,
+          // non-human actorType MUST NEVER be advertised human-only operations!
+          permissions: [...ALL_CLINICIAN_PERMS],
+        },
+      })
+
+      const wildcardHumanCred = fx.svc.authManager.issueCredential({
+        principal: {
+          actorId: "human-b3-wildcard",
+          actorType: "human",
+          principalKind: "cli",
+          allowedWorkspaces: ["*"],
+          allowedProjects: ["*"],
+          permissions: [...ALL_CLINICIAN_PERMS],
+        },
+      })
+
+      const revokableCred = fx.svc.authManager.issueCredential({
+        principal: {
+          actorId: "agent-b3-revoked",
+          actorType: "agent",
+          principalKind: "cli",
+          allowedWorkspaces: [fx.workspaceId],
+          allowedProjects: ["proj-agent-case"],
+          permissions: [...AGENT_ASK_PERMS],
+        },
+      })
+      fx.svc.authManager.revokeToken(revokableCred.token)
+
+      // 1. B1: Unauthenticated & revoked tokens -> 401 UNAUTHORIZED
+      const unauthRes = await fetch(
+        `${fx.svc.baseUrl}/v1/operations?authorized=true&workspaceId=${fx.workspaceId}`,
+        { headers: { "x-ms-protocol-version": "1" } },
+      )
+      expect(unauthRes.status).toBe(401)
+
+      const revokedRes = await fetch(
+        `${fx.svc.baseUrl}/v1/operations?authorized=true&workspaceId=${fx.workspaceId}`,
+        {
+          headers: {
+            "x-ms-protocol-version": "1",
+            Authorization: `Bearer ${revokableCred.token}`,
+          },
+        },
+      )
+      expect(revokedRes.status).toBe(401)
+
+      // 2. B1: Cross-workspace workspaceId -> 403 PERMISSION_DENIED for BOTH unscoped clinician AND grant-scoped agent!
+      const clinicianCrossWs = await fetch(
+        `${fx.svc.baseUrl}/v1/operations?authorized=true&workspaceId=ws-OTHER`,
+        {
+          headers: {
+            "x-ms-protocol-version": "1",
+            Authorization: `Bearer ${fx.clinicianToken}`,
+          },
+        },
+      )
+      expect(clinicianCrossWs.status).toBe(403)
+      const clinicianCrossBody = (await clinicianCrossWs.json()) as {
+        ok: boolean
+        error: { code: string }
+      }
+      expect(clinicianCrossBody.ok).toBe(false)
+      expect(clinicianCrossBody.error.code).toBe("PERMISSION_DENIED")
+
+      const grantAgentCrossWs = await fetch(
+        `${fx.svc.baseUrl}/v1/operations?authorized=true&workspaceId=ws-OTHER`,
+        {
+          headers: {
+            "x-ms-protocol-version": "1",
+            Authorization: `Bearer ${grantAgentCred.token}`,
+          },
+        },
+      )
+      expect(grantAgentCrossWs.status).toBe(403)
+      const grantCrossBody = (await grantAgentCrossWs.json()) as {
+        ok: boolean
+        error: { code: string }
+      }
+      expect(grantCrossBody.error.code).toBe("PERMISSION_DENIED")
+
+      // Also verify CLI fails closed with exit 3 on cross-workspace --workspace ws-OTHER
+      const cliCrossWs = await runCliJson(
+        ["operations", "list", "--authorized", "--workspace", "ws-OTHER"],
+        {
+          MS_SERVICE_URL: fx.svc.baseUrl,
+          MS_TOKEN: grantAgentCred.token,
+        },
+      )
+      expect(cliCrossWs.exitCode).toBe(3)
+      expect((cliCrossWs.json?.error as { code: string }).code).toBe(
+        "PERMISSION_DENIED",
+      )
+
+      // 3. B2: Wildcard-ws agent calling GET /v1/operations?authorized=true WITHOUT workspaceId
+      // MUST NEVER receive human-only operations!
+      const wildcardAgentRes = await fetch(
+        `${fx.svc.baseUrl}/v1/operations?authorized=true`,
+        {
+          headers: {
+            "x-ms-protocol-version": "1",
+            Authorization: `Bearer ${wildcardAgentCred.token}`,
+          },
+        },
+      )
+      expect(wildcardAgentRes.status).toBe(200)
+      const wildcardAgentBody = (await wildcardAgentRes.json()) as {
+        ok: boolean
+        data: { operations: Array<{ id: string }> }
+      }
+      const wildcardAgentOpIds = wildcardAgentBody.data.operations.map(
+        (o) => o.id,
+      )
+      expect(wildcardAgentOpIds).toContain("observation.bundle")
+      expect(wildcardAgentOpIds).not.toContain("review.approve")
+      expect(wildcardAgentOpIds).not.toContain("review.reject")
+      expect(wildcardAgentOpIds).not.toContain("review.setPolicy")
+      expect(wildcardAgentOpIds).not.toContain("exec.decideAuthorization")
+
+      // Same check via real CLI without MS_WORKSPACE_ID or --workspace
+      const cliWildcardAgent = await runCliJson(
+        ["operations", "list", "--authorized"],
+        {
+          MS_SERVICE_URL: fx.svc.baseUrl,
+          MS_TOKEN: wildcardAgentCred.token,
+        },
+      )
+      expect(cliWildcardAgent.exitCode).toBe(0)
+      const cliWildcardOpIds = (
+        cliWildcardAgent.json?.data as { operations: Array<{ id: string }> }
+      ).operations.map((o) => o.id)
+      expect(cliWildcardOpIds).not.toContain("review.approve")
+      expect(cliWildcardOpIds).not.toContain("review.reject")
+      expect(cliWildcardOpIds).not.toContain("review.setPolicy")
+      expect(cliWildcardOpIds).not.toContain("exec.decideAuthorization")
+
+      // Positive control: wildcard human admin without workspaceId DOES see human-only ops & project.create
+      const wildcardHumanRes = await fetch(
+        `${fx.svc.baseUrl}/v1/operations?authorized=true`,
+        {
+          headers: {
+            "x-ms-protocol-version": "1",
+            Authorization: `Bearer ${wildcardHumanCred.token}`,
+          },
+        },
+      )
+      expect(wildcardHumanRes.status).toBe(200)
+      const wildcardHumanBody = (await wildcardHumanRes.json()) as {
+        ok: boolean
+        data: { operations: Array<{ id: string }> }
+      }
+      const wildcardHumanOpIds = wildcardHumanBody.data.operations.map(
+        (o) => o.id,
+      )
+      expect(wildcardHumanOpIds).toContain("review.approve")
+      expect(wildcardHumanOpIds).toContain("review.reject")
+      expect(wildcardHumanOpIds).toContain("review.setPolicy")
+      expect(wildcardHumanOpIds).toContain("exec.decideAuthorization")
+      expect(wildcardHumanOpIds).toContain("project.create")
+    },
+    60_000,
+  )
 })

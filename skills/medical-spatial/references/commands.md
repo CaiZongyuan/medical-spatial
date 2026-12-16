@@ -45,7 +45,7 @@ Common connection flags (or env vars):
 | --- | --- | --- |
 | `medical observation bundle ... --items-json '[{"itemId":"vol","kind":"spatial.volume"}]' --json` | `observation.bundle` | Read-only volume stats (`voxelCount`, `volumeMm3`, `volumeMl`) allowed under both `ask` and `edit` grants |
 | `medical spatial volume --segmentation <s@r> [--segment <id>] [--wait] --json` | `spatial.volume` | Async derived volume artifact (requires unscoped project write permission) |
-| `medical segmentation components --segmentation <s@r> --segment <id> [--connectivity 6\|18\|26] [--min-voxels <n>] [--wait] --json` | `segmentation.components` | 3D connected component labeling (requires unscoped project write permission) |
+| `medical segmentation components --segmentation <s@r> --segment <id> [--connectivity 6-face\|18-edge\|26-corner] [--min-voxels <n>] [--wait] --json` | `segmentation.components` | 3D connected component labeling (requires unscoped project write permission) |
 | `medical spatial distance --definition point-to-point --point-a <x,y,z> --point-b <x,y,z> --frame-id <f> --json` | `spatial.distance` | Euclidean point-to-point or continuous surface-min distance (mm) |
 
 ## 4. Scoped Drafting, ROI-Bounded Editing & Diff

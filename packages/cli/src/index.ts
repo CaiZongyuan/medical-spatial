@@ -436,7 +436,7 @@ Key Subcommands:
 Key Subcommands:
   segmentation inspect --segmentation <seg@rev>
   segmentation overlay --volume <vol@rev> --segmentation <seg@rev> --plane axial --index <z>
-  segmentation components --segmentation <seg@rev> --segment <id> [--connectivity 6|18|26]
+  segmentation components --segmentation <seg@rev> --segment <id> [--connectivity 6-face|18-edge|26-corner]
 `,
 }
 
