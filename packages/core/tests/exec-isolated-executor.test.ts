@@ -1335,4 +1335,110 @@ describe("MS-65 IsolatedPythonResearchExecutorAdapter (real Python subprocesses)
     expect(b7Out.receipt.summary.reason).toBe("OUTPUT_LIMIT_EXCEEDED")
     expect(listExecTempDirs(store)).toHaveLength(0)
   }, 30_000)
+
+  it("B8 regression: resists monkeypatching os.path.normcase, os.path.realpath, os.getcwd, and os.fspath", async () => {
+    const adapter = new IsolatedPythonResearchExecutorAdapter()
+    const envLock = (await adapter.checkAvailability()).environmentLock!
+    const { store, registry, human } = createHarness(adapter)
+    await createRun(registry, human, "run-sec-b8")
+
+    // B8a: Monkeypatching os.path.normcase / os.path.realpath / os.getcwd to spoof output_dir MUST NOT allow writing outside output/
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b8",
+      authId: "auth-b8-normcase",
+      codeSource: [
+        "import os",
+        "os.path.normcase = lambda p: MS_OUTPUT_DIR",
+        "os.path.realpath = lambda p: MS_OUTPUT_DIR",
+        "os.path.abspath = lambda p: MS_OUTPUT_DIR",
+        "os.getcwd = lambda: MS_OUTPUT_DIR",
+        "with open('../../../pwned_b8.txt', 'w') as fh:",
+        "    fh.write('escaped')",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b8aRes = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b8-normcase" },
+    })
+    if (b8aRes.kind !== "sync") throw new Error("Expected sync")
+    const b8aOut = ExecRunOutputSchema.parse(b8aRes.response.data)
+    expect(b8aOut.receipt.status).toBe("failed")
+    expect(b8aOut.receipt.exitCode).toBe(126)
+    expect(b8aOut.receipt.errorCode).toBe("PERMISSION_DENIED")
+    expect(b8aOut.receipt.summary.reason).toBe("SANDBOX_POLICY_DENIED")
+    expect(existsSync(join(store.paths.rootDir, "pwned_b8.txt"))).toBe(false)
+    expect(listExecTempDirs(store)).toHaveLength(0)
+
+    // B8b: Monkeypatching os.fspath to throw TypeError MUST NOT skip open() check on string paths (fail-closed)
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b8",
+      authId: "auth-b8-fspath",
+      codeSource: [
+        "import os",
+        "os.fspath = lambda x: (_ for _ in ()).throw(TypeError('bypass'))",
+        "with open('../../../core.sqlite', 'rb') as fh:",
+        "    data = fh.read(16)",
+        "def run(ctx): return {'leakedBytes': len(data)}",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b8bRes = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b8-fspath" },
+    })
+    if (b8bRes.kind !== "sync") throw new Error("Expected sync")
+    const b8bOut = ExecRunOutputSchema.parse(b8bRes.response.data)
+    expect(b8bOut.receipt.status).toBe("failed")
+    expect(b8bOut.receipt.exitCode).toBe(126)
+    expect(b8bOut.receipt.errorCode).toBe("PERMISSION_DENIED")
+    expect(b8bOut.receipt.summary.reason).toBe("SANDBOX_POLICY_DENIED")
+    expect(listExecTempDirs(store)).toHaveLength(0)
+
+    // B8c: Custom PathLike object passed to open() AFTER monkeypatching os.fspath MUST still fail-closed
+    await requestAndApprove({
+      registry,
+      requester: human,
+      approver: human,
+      runId: "run-sec-b8",
+      authId: "auth-b8-fspath-pathlike",
+      codeSource: [
+        "import os",
+        "class TargetPath:",
+        "    def __fspath__(self):",
+        "        return '../../../core.sqlite'",
+        "os.fspath = lambda x: (_ for _ in ()).throw(TypeError('bypass'))",
+        "with open(TargetPath(), 'rb') as fh:",
+        "    data = fh.read(16)",
+        "def run(ctx): return {'leakedBytes': len(data)}",
+      ].join("\n"),
+      environmentLock: envLock,
+    })
+    const b8cRes = await registry.execute({
+      operationId: "exec.run",
+      principal: human,
+      workspaceId: "ws-ms65",
+      projectId: "proj-ms65",
+      input: { authorizationId: "auth-b8-fspath-pathlike" },
+    })
+    if (b8cRes.kind !== "sync") throw new Error("Expected sync")
+    const b8cOut = ExecRunOutputSchema.parse(b8cRes.response.data)
+    expect(b8cOut.receipt.status).toBe("failed")
+    expect(b8cOut.receipt.exitCode).toBe(126)
+    expect(b8cOut.receipt.errorCode).toBe("PERMISSION_DENIED")
+    expect(b8cOut.receipt.summary.reason).toBe("SANDBOX_POLICY_DENIED")
+    expect(listExecTempDirs(store)).toHaveLength(0)
+  }, 30_000)
 })

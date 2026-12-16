@@ -587,22 +587,127 @@ def _install_sandbox(inputs_dir, output_dir, script_path, max_memory_bytes, max_
 
         threading.Thread(target=_watchdog_loop, daemon=True).start()
 
-    # Build strictly IMMUTABLE policy sets/tuples before installing audit hook
+    # Capture C built-in filesystem & runtime primitives BEFORE installing audit hook (B8)
+    # Zero live lookups on mutable os / os.path / ntpath / posixpath / builtins dicts inside _audit_hook!
+    _isinstance = isinstance
+    _len = len
+    _str = str
+    _bytes = bytes
+    _int = int
+    _bool = bool
+    _PermError = PermissionError
+    _OSError = OSError
+    _Exception = Exception
+    _fspath_builtin = os.fspath
+    _getcwd_builtin = os.getcwd
+    _sep_char = "\\\\" if _IS_WIN else "/"
+
+    if _IS_WIN:
+        import nt as _nt_mod
+        _win_getfullpathname = _nt_mod._getfullpathname
+        _win_getfinalpathname = getattr(_nt_mod, "_getfinalpathname", None)
+
+        def _strip_win_extended(s):
+            if s.startswith("\\\\\\\\?\\\\UNC\\\\"):
+                return "\\\\\\\\" + s[8:]
+            if s.startswith("\\\\\\\\?\\\\"):
+                return s[4:]
+            return s
+
+        def _audit_norm_path(p):
+            try:
+                full = _strip_win_extended(_win_getfullpathname(p)).replace("/", "\\\\")
+            except _Exception:
+                raise _PermError("Invalid path rejected by sandbox.")
+            if _win_getfinalpathname is not None:
+                probe = full
+                tail = []
+                while True:
+                    try:
+                        resolved = _strip_win_extended(_win_getfinalpathname(probe)).replace("/", "\\\\")
+                        if tail:
+                            tail.reverse()
+                            base = resolved[:-1] if (_len(resolved) > 3 and resolved.endswith("\\\\")) else resolved
+                            full = base + "\\\\" + "\\\\".join(tail)
+                        else:
+                            full = resolved
+                        break
+                    except _OSError:
+                        trimmed = probe[:-1] if (_len(probe) > 3 and probe.endswith("\\\\")) else probe
+                        idx = trimmed.rfind("\\\\")
+                        if idx <= 2:
+                            break
+                        tail.append(trimmed[idx + 1:])
+                        probe = trimmed[:idx]
+            norm = full.lower()
+            if _len(norm) > 3 and norm.endswith("\\\\"):
+                norm = norm[:-1]
+            return norm
+    else:
+        import posix as _posix_mod
+        _posix_getcwd = _posix_mod.getcwd
+        _posix_lstat = _posix_mod.lstat
+        _posix_readlink = _posix_mod.readlink
+
+        def _audit_norm_path(p):
+            if "\\x00" in p:
+                raise _PermError("Invalid NUL byte in path rejected by sandbox.")
+            raw_path = p if p.startswith("/") else (_posix_getcwd() + "/" + p)
+            queue = raw_path.split("/")
+            resolved = []
+            link_count = 0
+            while queue:
+                part = queue.pop(0)
+                if not part or part == ".":
+                    continue
+                if part == "..":
+                    if resolved:
+                        resolved.pop()
+                    continue
+                cand = "/" + "/".join(resolved + [part])
+                try:
+                    st = _posix_lstat(cand)
+                except _OSError:
+                    resolved.append(part)
+                    continue
+                if (st.st_mode & 0o170000) == 0o120000:
+                    link_count += 1
+                    if link_count > 40:
+                        raise _PermError("Symlink loop rejected by sandbox.")
+                    try:
+                        target = _posix_readlink(cand)
+                    except _OSError:
+                        raise _PermError("Unreadable symlink rejected by sandbox.")
+                    if target.startswith("/"):
+                        resolved = []
+                    queue = target.split("/") + queue
+                else:
+                    resolved.append(part)
+            return "/" + "/".join(resolved)
+
+    def _audit_within(path_norm, root_norm):
+        if path_norm == root_norm:
+            return True
+        prefix = root_norm if root_norm.endswith(_sep_char) else (root_norm + _sep_char)
+        return path_norm.startswith(prefix)
+
+    # Build strictly IMMUTABLE policy sets/tuples using _audit_norm_path before installing audit hook
+    out_dir_norm = _audit_norm_path(output_dir)
     read_prefixes_list = [
-        inputs_dir,
-        output_dir,
-        script_path,
-        _norm_path(sys.prefix),
-        _norm_path(sys.base_prefix),
-        _norm_path(sys.exec_prefix),
-        _norm_path(sys.base_exec_prefix),
-        _norm_path(os.path.dirname(os.__file__)),
+        _audit_norm_path(inputs_dir),
+        out_dir_norm,
+        _audit_norm_path(script_path),
+        _audit_norm_path(sys.prefix),
+        _audit_norm_path(sys.base_prefix),
+        _audit_norm_path(sys.exec_prefix),
+        _audit_norm_path(sys.base_exec_prefix),
+        _audit_norm_path(os.path.dirname(os.__file__)),
     ]
     for p in sys.path:
         if p:
             try:
-                read_prefixes_list.append(_norm_path(p))
-            except Exception:
+                read_prefixes_list.append(_audit_norm_path(p))
+            except _Exception:
                 pass
     if not _IS_WIN:
         read_prefixes_list.append("/dev/null")
@@ -696,102 +801,102 @@ def _install_sandbox(inputs_dir, output_dir, script_path, max_memory_bytes, max_
         | getattr(os, "O_APPEND", 1024)
     )
 
-    norm_fn = _norm_path
-    within_fn = _is_within
-    out_dir_norm = output_dir
-
     def _is_allowed_read(path_str):
-        norm = norm_fn(path_str)
+        norm = _audit_norm_path(path_str)
         for prefix in allowed_read_prefixes:
-            if within_fn(norm, prefix):
+            if _audit_within(norm, prefix):
                 return True
         return False
 
     def _is_allowed_write(path_str):
-        return within_fn(norm_fn(path_str), out_dir_norm)
+        return _audit_within(_audit_norm_path(path_str), out_dir_norm)
 
     def _coerce_path(raw):
-        if raw is None or isinstance(raw, int):
+        if raw is None or (_isinstance(raw, _int) and not _isinstance(raw, _bool)):
             return None
-        if isinstance(raw, bytes):
-            try:
-                return raw.decode("utf-8", errors="replace")
-            except Exception:
-                return None
+        if _isinstance(raw, _str):
+            return raw
+        if _isinstance(raw, _bytes):
+            return raw.decode("utf-8", errors="replace")
         try:
-            return os.fspath(raw)
-        except Exception:
-            return None
+            coerced = _fspath_builtin(raw)
+        except _Exception:
+            raise _PermError("Path coercion failed; access denied by sandbox.")
+        if _isinstance(coerced, _str):
+            return coerced
+        if _isinstance(coerced, _bytes):
+            return coerced.decode("utf-8", errors="replace")
+        raise _PermError("Unsupported path object; access denied by sandbox.")
 
     def _audit_hook(event, args):
         if event in blocked_events or event.startswith(blocked_event_prefixes):
             if event in ("os.symlink", "os.link"):
-                raise PermissionError("Symlinks and hard links are prohibited in the isolated research executor.")
+                raise _PermError("Symlinks and hard links are prohibited in the isolated research executor.")
             if event.startswith("sqlite3."):
-                raise PermissionError("Direct SQLite database access is strictly disabled in the isolated research executor.")
+                raise _PermError("Direct SQLite database access is strictly disabled in the isolated research executor.")
             if event.startswith(("socket.", "http.", "urllib.", "ftplib.", "smtplib.", "poplib.", "imaplib.", "nntplib.", "telnetlib.", "ssl.", "webbrowser.")):
-                raise PermissionError("Network access is strictly disabled in the isolated research executor.")
-            raise PermissionError("Subprocess execution, frame introspection, and dynamic native calls are strictly disabled in the isolated research executor.")
+                raise _PermError("Network access is strictly disabled in the isolated research executor.")
+            raise _PermError("Subprocess execution, frame introspection, and dynamic native calls are strictly disabled in the isolated research executor.")
 
         if event == "import":
             mod = args[0] if args else ""
-            if isinstance(mod, str):
+            if _isinstance(mod, _str):
                 root_mod = mod.split(".", 1)[0]
                 if root_mod in blocked_modules:
-                    raise PermissionError(
+                    raise _PermError(
                         f"Module '{root_mod}' is disabled in the isolated research executor (network, subprocess, direct DB, and dynamic installs are prohibited)."
                     )
             return
 
         if event == "open":
-            path_str = _coerce_path(args[0] if len(args) > 0 else None)
+            path_str = _coerce_path(args[0] if _len(args) > 0 else None)
             if path_str is None:
                 return
-            mode = args[1] if len(args) > 1 else "r"
-            flags = args[2] if len(args) > 2 else 0
+            mode = args[1] if _len(args) > 1 else "r"
+            flags = args[2] if _len(args) > 2 else 0
             is_write = False
-            if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+            if _isinstance(mode, _str) and ("w" in mode or "a" in mode or "x" in mode or "+" in mode):
                 is_write = True
-            if isinstance(flags, int) and (flags & write_flags) != 0:
+            if _isinstance(flags, _int) and (flags & write_flags) != 0:
                 is_write = True
             if is_write:
                 if not _is_allowed_write(path_str):
-                    raise PermissionError("Write access is restricted exclusively to the isolated output directory.")
+                    raise _PermError("Write access is restricted exclusively to the isolated output directory.")
             else:
                 if not _is_allowed_read(path_str):
-                    raise PermissionError("Read access outside authorized read-only inputs is prohibited.")
+                    raise _PermError("Read access outside authorized read-only inputs is prohibited.")
             return
 
         if event in ("os.listdir", "os.scandir"):
-            path_str = _coerce_path(args[0] if len(args) > 0 else None)
+            path_str = _coerce_path(args[0] if _len(args) > 0 else None)
             if path_str is None:
-                path_str = os.getcwd()
+                path_str = _getcwd_builtin()
             if not _is_allowed_read(path_str):
-                raise PermissionError("Directory inspection outside authorized directories is prohibited.")
+                raise _PermError("Directory inspection outside authorized directories is prohibited.")
             return
 
         if event in ("os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.truncate"):
-            path_str = _coerce_path(args[0] if len(args) > 0 else None)
+            path_str = _coerce_path(args[0] if _len(args) > 0 else None)
             if path_str is not None:
-                norm = norm_fn(path_str)
-                if not within_fn(norm, out_dir_norm) or (event in ("os.rmdir", "os.remove", "os.unlink") and norm == out_dir_norm):
-                    raise PermissionError("Filesystem mutation outside the isolated output directory is prohibited.")
+                norm = _audit_norm_path(path_str)
+                if not _audit_within(norm, out_dir_norm) or (event in ("os.rmdir", "os.remove", "os.unlink") and norm == out_dir_norm):
+                    raise _PermError("Filesystem mutation outside the isolated output directory is prohibited.")
             return
 
         if event in ("os.rename", "os.replace", "shutil.copyfile", "shutil.move"):
             for idx in (0, 1):
-                if idx < len(args):
+                if idx < _len(args):
                     path_str = _coerce_path(args[idx])
                     if path_str is not None and not _is_allowed_write(path_str):
-                        raise PermissionError("Filesystem rename/move outside the isolated output directory is prohibited.")
+                        raise _PermError("Filesystem rename/move outside the isolated output directory is prohibited.")
             return
 
         if event == "shutil.rmtree":
-            path_str = _coerce_path(args[0] if len(args) > 0 else None)
+            path_str = _coerce_path(args[0] if _len(args) > 0 else None)
             if path_str is not None:
-                norm = norm_fn(path_str)
-                if not within_fn(norm, out_dir_norm) or norm == out_dir_norm:
-                    raise PermissionError("Recursive delete outside the isolated output directory is prohibited.")
+                norm = _audit_norm_path(path_str)
+                if not _audit_within(norm, out_dir_norm) or norm == out_dir_norm:
+                    raise _PermError("Recursive delete outside the isolated output directory is prohibited.")
             return
 
     os.chdir(output_dir)
