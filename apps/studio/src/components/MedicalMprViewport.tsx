@@ -105,6 +105,10 @@ export interface MedicalMprViewportProps {
   readonly storeRevision: number
   readonly viewportRevision: number
   readonly presenceEdgeHighlight?: "none" | "navigate"
+  readonly testIdOverride?: string
+  readonly canvasTestIdOverride?: string
+  readonly paneTitleBadge?: string
+  readonly disableEditing?: boolean
   readonly onActivatePlane?: (plane: MprPlane) => void
   readonly onCrosshairChange: (nextVoxel: [number, number, number]) => void
   readonly onSliceStep: (plane: MprPlane, delta: number) => void
@@ -189,6 +193,10 @@ export function MedicalMprViewport({
   storeRevision,
   viewportRevision,
   presenceEdgeHighlight = "none",
+  testIdOverride,
+  canvasTestIdOverride,
+  paneTitleBadge,
+  disableEditing = false,
   onActivatePlane,
   onCrosshairChange,
   onSliceStep,
@@ -431,6 +439,7 @@ export function MedicalMprViewport({
 
         // Display-only review diff overlay canvas (Cyan=Added, Orange=Removed, Yellow=Retained) composited onto canvasRef without touching offscreenRef
         let displaySource: HTMLCanvasElement = off
+        let diffClassMap: Uint8Array | null = null
         if (reviewDiffOverlay && showOverlay) {
           let diffOff = diffOffscreenRef.current
           if (!diffOff) {
@@ -453,6 +462,9 @@ export function MedicalMprViewport({
               drgba[p + 1] = v
               drgba[p + 2] = v
               drgba[p + 3] = 255
+            }
+            if (reviewDiffOverlay.mode === "diff") {
+              diffClassMap = new Uint8Array(planeDesc.width * planeDesc.height)
             }
             const blendDiff = (
               baseMask: Uint8Array | null,
@@ -477,12 +489,16 @@ export function MedicalMprViewport({
                 } else {
                   if (!b && !c) continue
                   const p = i * 4
+                  const cls = c && !b ? 1 : b && !c ? 2 : 3
+                  if (diffClassMap && (diffClassMap[i] === 0 || cls < diffClassMap[i])) {
+                    diffClassMap[i] = cls
+                  }
                   const [r, g, bl, alpha] =
-                    c && !b
-                      ? [6, 182, 212, 0.72]
-                      : b && !c
-                        ? [249, 115, 22, 0.72]
-                        : [234, 179, 8, 0.35]
+                    cls === 1
+                      ? [6, 182, 212, 0.62]
+                      : cls === 2
+                        ? [249, 115, 22, 0.62]
+                        : [234, 179, 8, 0.28]
                   const invAlpha = 1 - alpha
                   drgba[p] = Math.round(drgba[p] * invAlpha + r * alpha)
                   drgba[p + 1] = Math.round(drgba[p + 1] * invAlpha + g * alpha)
@@ -520,6 +536,64 @@ export function MedicalMprViewport({
           drawRect.drawW,
           drawRect.drawH,
         )
+
+        // Display-only accessible contour line styles on canvasRef (Cyan solid=Added, Orange dashed=Removed, Yellow dotted=Retained)
+        if (diffClassMap) {
+          const w = planeDesc.width
+          const h = planeDesc.height
+          const cellW = drawRect.drawW / Math.max(1, w)
+          const cellH = drawRect.drawH / Math.max(1, h)
+          const drawClassContours = (
+            targetCls: number,
+            strokeStyle: string,
+            lineDash: number[],
+            lineWidth: number,
+          ) => {
+            ctx.save()
+            ctx.strokeStyle = strokeStyle
+            ctx.lineWidth = lineWidth
+            ctx.setLineDash(lineDash)
+            ctx.beginPath()
+            let hasEdge = false
+            for (let v = 0; v < h; v += 1) {
+              const rowOff = v * w
+              const y0 = drawRect.drawY + v * cellH
+              const y1 = y0 + cellH
+              for (let u = 0; u < w; u += 1) {
+                if (diffClassMap![rowOff + u] !== targetCls) continue
+                const x0 = drawRect.drawX + u * cellW
+                const x1 = x0 + cellW
+                if (v === 0 || diffClassMap![(v - 1) * w + u] !== targetCls) {
+                  ctx.moveTo(x0, y0)
+                  ctx.lineTo(x1, y0)
+                  hasEdge = true
+                }
+                if (v === h - 1 || diffClassMap![(v + 1) * w + u] !== targetCls) {
+                  ctx.moveTo(x0, y1)
+                  ctx.lineTo(x1, y1)
+                  hasEdge = true
+                }
+                if (u === 0 || diffClassMap![rowOff + u - 1] !== targetCls) {
+                  ctx.moveTo(x0, y0)
+                  ctx.lineTo(x0, y1)
+                  hasEdge = true
+                }
+                if (u === w - 1 || diffClassMap![rowOff + u + 1] !== targetCls) {
+                  ctx.moveTo(x1, y0)
+                  ctx.lineTo(x1, y1)
+                  hasEdge = true
+                }
+              }
+            }
+            if (hasEdge) {
+              ctx.stroke()
+            }
+            ctx.restore()
+          }
+          drawClassContours(3, "#facc15", [2, 2], 1.25)
+          drawClassContours(2, "#fb923c", [6, 3], 2)
+          drawClassContours(1, "#22d3ee", [], 2)
+        }
       }
     }
 
@@ -997,7 +1071,7 @@ export function MedicalMprViewport({
       return
     }
 
-    if ((activeTool === "brush" || activeTool === "erase") && canEdit && selectedSegmentId) {
+    if (!disableEditing && (activeTool === "brush" || activeTool === "erase") && canEdit && selectedSegmentId) {
       const obs = computePlaneObservationMapping(
         store.grid,
         plane,
@@ -1025,7 +1099,7 @@ export function MedicalMprViewport({
       return
     }
 
-    if (isContourTool(activeTool) && canEdit && selectedSegmentId) {
+    if (!disableEditing && isContourTool(activeTool) && canEdit && selectedSegmentId) {
       // Check if clicking near first vertex to close polygon
       if (activeContourPoints.length >= 3) {
         const [firstX, firstY] = mapImagePixelToLocalPoint(
@@ -1146,6 +1220,7 @@ export function MedicalMprViewport({
   }
 
   const handleDoubleClick = () => {
+    if (disableEditing) return
     if (activeTool === "comment-roi" && activeCommentRoiPoints.length >= 3) {
       onFinalizeCommentRoi?.(plane, sliceIndex)
       return
@@ -1202,12 +1277,15 @@ export function MedicalMprViewport({
   return (
     <div
       ref={stageRef}
-      data-testid={`mpr-viewport-${plane}`}
+      data-testid={testIdOverride ?? `mpr-viewport-${plane}`}
       data-plane={plane}
       data-slice-index={String(sliceIndex)}
       data-zoom={zoom.toFixed(2)}
       data-pan-x={String(pan[0])}
       data-pan-y={String(pan[1])}
+      data-wl-width={String(windowWidth)}
+      data-wl-level={String(windowLevel)}
+      data-diff-mode={reviewDiffOverlay?.mode ?? ""}
       data-draw-x={drawRect.drawX.toFixed(3)}
       data-draw-y={drawRect.drawY.toFixed(3)}
       data-draw-w={drawRect.drawW.toFixed(3)}
@@ -1223,7 +1301,10 @@ export function MedicalMprViewport({
     >
       <canvas
         ref={canvasRef}
-        data-testid={plane === "axial" ? "axial-slice-canvas" : `mpr-canvas-${plane}`}
+        data-testid={
+          canvasTestIdOverride ??
+          (plane === "axial" ? "axial-slice-canvas" : `mpr-canvas-${plane}`)
+        }
         aria-label={`${PLANE_LABEL_ZH[plane]} 第 ${sliceIndex + 1} / ${planeDesc.sliceCount} 层`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -1247,7 +1328,7 @@ export function MedicalMprViewport({
             style={{ backgroundColor: PLANE_ACCENT_HEX[plane] }}
           />
           <span className="truncate font-semibold tracking-wide">
-            {PLANE_LABEL_ZH[plane]}
+            {paneTitleBadge ?? PLANE_LABEL_ZH[plane]}
           </span>
         </div>
         <div className="text-medical-canvas-muted">

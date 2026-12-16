@@ -9,6 +9,7 @@ import {
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
+  HistoryIcon,
   HomeIcon,
   LayersIcon,
   MoonIcon,
@@ -32,6 +33,7 @@ import { ConnectionDialog } from "@/components/ConnectionDialog"
 import { CreateProjectDialog } from "@/components/CreateProjectDialog"
 import { GlobalSearchDialog } from "@/components/GlobalSearchDialog"
 import { ImportDialog } from "@/components/ImportDialog"
+import { ResearchHistoryView } from "@/components/ResearchHistoryView"
 import {
   StudyWorkspaceView,
   type StudyUnsavedGuardState,
@@ -74,6 +76,7 @@ import {
   resolveAndScrubBootstrap,
   savePersistedWorkspaceState,
   saveSessionConnection,
+  syncUrlRouteHint,
   upsertRecentPosition,
 } from "@/lib/studio-storage"
 import type {
@@ -421,10 +424,26 @@ function StudioWorkbenchShell({
                 nextView = "project"
               }
             } else {
-              nextView = hint.view === "library" || hint.view === "projects" ? hint.view : "project"
+              nextView =
+                hint.view === "library" ||
+                hint.view === "projects" ||
+                hint.view === "reviews" ||
+                hint.view === "history"
+                  ? hint.view
+                  : "project"
             }
-          } else if (hint?.view && (hint.view === "workbench" || hint.view === "projects" || hint.view === "library")) {
+          } else if (
+            hint?.view &&
+            (hint.view === "workbench" ||
+              hint.view === "projects" ||
+              hint.view === "library" ||
+              hint.view === "reviews" ||
+              hint.view === "history")
+          ) {
             nextView = hint.view
+            if (hint.view === "reviews" || hint.view === "history") {
+              nextProjId = nextSnap.projects[0]?.projectId ?? null
+            }
           } else if (
             persisted.activeView === "study" &&
             persisted.activeStudy &&
@@ -468,6 +487,16 @@ function StudioWorkbenchShell({
           ) {
             nextView = "project"
             nextProjId = persisted.activeProjectId
+          } else if (
+            persisted.activeView === "reviews" ||
+            persisted.activeView === "history"
+          ) {
+            nextView = persisted.activeView
+            nextProjId =
+              persisted.activeProjectId &&
+              authorizedProjectIds.has(persisted.activeProjectId)
+                ? persisted.activeProjectId
+                : (nextSnap.projects[0]?.projectId ?? null)
           } else if (
             persisted.activeView === "projects" ||
             persisted.activeView === "library"
@@ -771,7 +800,7 @@ function StudioWorkbenchShell({
 
   // Navigation helpers (cancel stale project/study loads immediately & guard unconfirmed edits)
   const navigateToTopView = React.useCallback(
-    (view: "workbench" | "projects" | "library" | "reviews") => {
+    (view: "workbench" | "projects" | "library" | "reviews" | "history") => {
       const label =
         view === "workbench"
           ? "工作台"
@@ -779,7 +808,9 @@ function StudioWorkbenchShell({
             ? "研究项目"
             : view === "library"
               ? "影像库"
-              : "审核队列"
+              : view === "reviews"
+                ? "审核队列"
+                : "研究记录"
       runWithUnsavedGuard(label, () => {
         projectGenRef.current += 1
         projectAbortRef.current?.abort()
@@ -789,28 +820,38 @@ function StudioWorkbenchShell({
         setStudyRailOverride(null)
         setActiveView(view)
         setActiveStudyTarget(null)
-        const queueProj =
-          view === "reviews"
+        const scopedProj =
+          view === "reviews" || view === "history"
             ? activeProjectId ?? snapshot?.projects[0]?.projectId ?? null
             : activeProjectId
-        if (view === "reviews" && queueProj) {
-          setActiveProjectId(queueProj)
+        if ((view === "reviews" || view === "history") && scopedProj) {
+          setActiveProjectId(scopedProj)
+          if (!projectDetailsRef.current?.[scopedProj]) {
+            void refreshSingleProject(scopedProj)
+          }
         }
         if (resolvedWorkspaceId) {
           persistState(resolvedWorkspaceId, {
             activeView: view,
-            activeProjectId: queueProj,
+            activeProjectId: scopedProj,
             activeStudy: null,
             recentStudies,
             sidebarCollapsed: userSidebarCollapsed,
           })
         }
+        syncUrlRouteHint({
+          view,
+          projectId: scopedProj,
+          volumeId: null,
+          sliceIndex: null,
+        })
       })
     },
     [
       activeProjectId,
       persistState,
       recentStudies,
+      refreshSingleProject,
       resolvedWorkspaceId,
       runWithUnsavedGuard,
       snapshot?.projects,
@@ -1487,6 +1528,23 @@ function StudioWorkbenchShell({
           ) : null}
         </button>
 
+        <button
+          type="button"
+          data-testid="nav-history"
+          title="研究记录"
+          onClick={() => navigateToTopView("history")}
+          className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          } ${
+            effectiveView === "history"
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+              : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+          }`}
+        >
+          <HistoryIcon className="size-4 shrink-0" />
+          {!railCollapsed ? <span className="truncate">研究记录</span> : null}
+        </button>
+
         {/* Authorized Research Projects Quick Rail */}
         {!railCollapsed ? (
           <section className="mt-4 flex min-h-0 flex-1 flex-col gap-1 border-t border-sidebar-border pt-3">
@@ -1631,6 +1689,12 @@ function StudioWorkbenchShell({
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">审核队列</span>
+                </>
+              ) : null}
+              {effectiveView === "history" ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">研究记录</span>
                 </>
               ) : null}
               {(effectiveView === "project" || effectiveView === "study") &&
@@ -2642,6 +2706,14 @@ function StudioWorkbenchShell({
                                     ? `第 ${entry.firstChangedSlice + 1} 层 (z=${entry.firstChangedSlice})`
                                     : "无变化"}
                                 </span>
+                                {entry.review.decidedBy ? (
+                                  <span>
+                                    裁决人 {entry.review.decidedBy}
+                                    {entry.review.decisionReason
+                                      ? ` · ${entry.review.decisionReason}`
+                                      : ""}
+                                  </span>
+                                ) : null}
                               </div>
                             </div>
                             <Button
@@ -2669,6 +2741,49 @@ function StudioWorkbenchShell({
                 </div>
               )}
             </div>
+          ) : null}
+
+          {/* VIEW 4C: PROJECT-ISOLATED RESEARCH HISTORY & VERDICT AUDIT (MS-46 AC3) */}
+          {snapshot && effectiveView === "history" ? (
+            <ResearchHistoryView
+              client={client}
+              workspaceId={resolvedWorkspaceId}
+              authorizedProjects={authorizedProjects}
+              activeProjectId={activeProjectId}
+              projectDetail={activeProjectDetail}
+              onSelectProject={(nextPid) => {
+                setActiveProjectId(nextPid)
+                if (nextPid && !snapshot.projectDetails[nextPid]) {
+                  void refreshSingleProject(nextPid)
+                }
+                if (resolvedWorkspaceId) {
+                  persistState(resolvedWorkspaceId, {
+                    activeView: "history",
+                    activeProjectId: nextPid,
+                    activeStudy: null,
+                    recentStudies,
+                    sidebarCollapsed: userSidebarCollapsed,
+                  })
+                }
+                syncUrlRouteHint({
+                  view: "history",
+                  projectId: nextPid,
+                  volumeId: null,
+                  sliceIndex: null,
+                })
+              }}
+              onOpenReviewInStudy={(study, reviewId, targetSlice) => {
+                openStudy(study, {
+                  sliceIndex: targetSlice,
+                  initialReviewId: reviewId,
+                })
+              }}
+              onOpenStudyAtSlice={(study, targetSlice) => {
+                openStudy(study, {
+                  ...(targetSlice !== undefined ? { sliceIndex: targetSlice } : {}),
+                })
+              }}
+            />
           ) : null}
 
           {/* VIEW 5: STUDY WORKSPACE (中性深色医学画布 + 三平面 MPR 与单层精修) */}

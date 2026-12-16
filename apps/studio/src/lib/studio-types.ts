@@ -11,6 +11,7 @@ export type StudioView =
   | "projects"
   | "library"
   | "reviews"
+  | "history"
   | "project"
   | "study"
 

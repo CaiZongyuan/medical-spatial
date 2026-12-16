@@ -222,6 +222,14 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return false
 }
 
+const INTERACTIVE_SPACE_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="checkbox"], [role="switch"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], [role="combobox"]'
+
+function isSpaceConsumingInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR))
+}
+
 export function StudyWorkspaceView({
   client,
   workspaceId,
@@ -308,10 +316,9 @@ export function StudyWorkspaceView({
     >
   >({})
   const applyingFromCollabRef = React.useRef(false)
-  const activeDraft =
-    study.drafts.find((d) => d.draftId === activeDraftId) ??
-    study.drafts.find((d) => d.status === "open") ??
-    null
+  const activeDraft = activeDraftId
+    ? (study.drafts.find((d) => d.draftId === activeDraftId) ?? null)
+    : (study.drafts.find((d) => d.status === "open") ?? null)
 
   const [selectedSegmentPref, setSelectedSegmentPref] = React.useState<string | null>(
     () => activeSeg?.segments[0]?.segmentId ?? null,
@@ -944,6 +951,14 @@ export function StudyWorkspaceView({
         onApprovedHeadAdvanced: () => {
           void draftController.syncFromServer()
           void onRefreshStudy()
+        },
+        onDraftAdopted: (adopted) => {
+          draftController.bindDraft(adopted.draft)
+          onSelectDraft(study.projectId, study.volumeRef.id, adopted.draft.draftId)
+          void onRefreshStudy()
+          setLiveAnnouncement(
+            `已部分采纳并基于 ${formatArtifactRef(adopted.base)} 开立新草稿 ${adopted.draft.draftId}（认可版本保持不变）。`,
+          )
         },
       }),
     // Recreate cleanly on project / study / workspace switch for strict project isolation!
@@ -1694,6 +1709,111 @@ export function StudyWorkspaceView({
     commitActiveContourPoints,
   ])
 
+  // MS-46 AC1/AC2: Hold-Space baseline peek, changed-slice stepping & side-by-side keyboard toggle
+  // Strictly NEVER hijacks Space when focus is inside <input>, <textarea>, <select>, or [contenteditable]!
+  const hasActiveReviewDiff = commentReviewState.activeReviewDiff !== null
+  React.useEffect(() => {
+    if (!hasActiveReviewDiff) return
+
+    const handleReviewKeyDown = (event: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(event.target)) return
+      if (document.querySelector('[role="dialog"]')) return
+
+      const isSpace = event.code === "Space" || event.key === " "
+      if (isSpace && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (isSpaceConsumingInteractiveTarget(event.target)) return
+        const curDiff = commentReviewController.getState().activeReviewDiff
+        if (!curDiff || curDiff.viewLayout !== "overlay") return
+        event.preventDefault()
+        if (!event.repeat) {
+          commentReviewController.setSpacePeekingBaseline(true)
+        }
+        return
+      }
+
+      if (event.altKey && !event.ctrlKey && !event.metaKey) {
+        if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+          event.preventDefault()
+          const targetSlice = commentReviewController.stepChangedSlice(-1)
+          if (targetSlice !== null) {
+            const nextVoxel = withSliceIndexForPlane(
+              study.regularGrid,
+              crosshairVoxelRef.current,
+              "axial",
+              targetSlice,
+            )
+            setActivePlane("axial")
+            setCrosshairVoxel(nextVoxel)
+            onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+          }
+          return
+        }
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+          event.preventDefault()
+          const targetSlice = commentReviewController.stepChangedSlice(1)
+          if (targetSlice !== null) {
+            const nextVoxel = withSliceIndexForPlane(
+              study.regularGrid,
+              crosshairVoxelRef.current,
+              "axial",
+              targetSlice,
+            )
+            setActivePlane("axial")
+            setCrosshairVoxel(nextVoxel)
+            onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+          }
+          return
+        }
+      }
+
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "s"
+      ) {
+        event.preventDefault()
+        const cur = commentReviewController.getState().activeReviewDiff
+        if (cur) {
+          const nextLayout = cur.viewLayout === "overlay" ? "side-by-side" : "overlay"
+          commentReviewController.setDiffViewLayout(nextLayout)
+          setLiveAnnouncement(
+            nextLayout === "side-by-side"
+              ? "已切换至同步并排比较视图（左基线 / 右候选）"
+              : "已切换至单层差异叠加视图",
+          )
+        }
+      }
+    }
+
+    const handleReviewKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space" || event.key === " ") {
+        commentReviewController.setSpacePeekingBaseline(false)
+      }
+    }
+
+    const handleWindowBlur = () => {
+      commentReviewController.setSpacePeekingBaseline(false)
+    }
+
+    window.addEventListener("keydown", handleReviewKeyDown)
+    window.addEventListener("keyup", handleReviewKeyUp)
+    window.addEventListener("blur", handleWindowBlur)
+    return () => {
+      window.removeEventListener("keydown", handleReviewKeyDown)
+      window.removeEventListener("keyup", handleReviewKeyUp)
+      window.removeEventListener("blur", handleWindowBlur)
+      commentReviewController.setSpacePeekingBaseline(false)
+    }
+  }, [
+    hasActiveReviewDiff,
+    commentReviewController,
+    study.regularGrid,
+    study.projectId,
+    study.volumeRef.id,
+    onSliceChange,
+  ])
+
   const activePlaneDesc = React.useMemo(
     () => describePlaneGeometry(study.regularGrid, activePlane),
     [study.regularGrid, activePlane],
@@ -2105,11 +2225,13 @@ export function StudyWorkspaceView({
       setViewportRevision((r) => r + 1)
       onSliceChange(study.projectId, study.volumeRef.id, targetVoxel[2])
 
-      // Preload baseline & candidate masks for crisp diff overlay
+      // Preload baseline & candidate masks for ALL segments in the segmentation set
       const segIds =
-        opened.item.targetSegments.length > 0
-          ? opened.item.targetSegments.map((s) => s.segmentId)
-          : activeSeg?.segments.map((s) => s.segmentId) ?? []
+        opened.item.allSegments.length > 0
+          ? opened.item.allSegments.map((s) => s.segmentId)
+          : opened.item.targetSegments.length > 0
+            ? opened.item.targetSegments.map((s) => s.segmentId)
+            : activeSeg?.segments.map((s) => s.segmentId) ?? []
       for (const segId of segIds) {
         void volumeStore.ensureAxialMaskSlice(
           opened.item.review.comparisonBaseline,
@@ -2130,6 +2252,11 @@ export function StudyWorkspaceView({
       setLiveAnnouncement(
         `已定位审核 ${reviewId} 首个变化层 z=${opened.firstChangedSlice ?? targetVoxel[2]}。`,
       )
+      queueMicrotask(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="review-diff-banner"]')
+          ?.focus({ preventScroll: true })
+      })
     },
     [
       commentReviewController,
@@ -2399,16 +2526,72 @@ export function StudyWorkspaceView({
     const activeDiff = commentReviewState.activeReviewDiff
     if (!activeDiff) return null
     const segIds =
-      activeDiff.item.targetSegments.length > 0
-        ? activeDiff.item.targetSegments.map((s) => s.segmentId)
-        : activeSeg?.segments.map((s) => s.segmentId) ?? []
+      activeDiff.item.allSegments.length > 0
+        ? activeDiff.item.allSegments.map((s) => s.segmentId)
+        : activeDiff.item.targetSegments.length > 0
+          ? activeDiff.item.targetSegments.map((s) => s.segmentId)
+          : activeSeg?.segments.map((s) => s.segmentId) ?? []
     return {
       baselineRef: activeDiff.item.review.comparisonBaseline,
       candidateRef: activeDiff.item.review.candidate,
       segmentIds: segIds,
-      mode: activeDiff.overlayMode,
+      mode: activeDiff.spacePeekingBaseline ? "baseline" : activeDiff.overlayMode,
     }
   }, [commentReviewState.activeReviewDiff, activeSeg])
+
+  const sideBySideBaselineOverlaySpec = React.useMemo<ReviewDiffOverlaySpec | null>(() => {
+    if (!reviewDiffOverlaySpec) return null
+    return {
+      ...reviewDiffOverlaySpec,
+      mode: "baseline",
+    }
+  }, [reviewDiffOverlaySpec])
+
+  const sideBySideCandidateOverlaySpec = React.useMemo<ReviewDiffOverlaySpec | null>(() => {
+    if (!reviewDiffOverlaySpec) return null
+    return {
+      ...reviewDiffOverlaySpec,
+      mode: "candidate",
+    }
+  }, [reviewDiffOverlaySpec])
+
+  const isReviewSideBySideActive =
+    commentReviewState.activeReviewDiff?.viewLayout === "side-by-side" &&
+    sideBySideBaselineOverlaySpec !== null &&
+    sideBySideCandidateOverlaySpec !== null
+
+  const handleViewportZoomChange = React.useCallback(
+    (nextZoom: number) => {
+      setZoom(nextZoom)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
+    },
+    [collabController],
+  )
+
+  const handleViewportPanChange = React.useCallback(
+    (nextPan: [number, number]) => {
+      setPan(nextPan)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_pan", {
+        panPx: [nextPan[0], nextPan[1]],
+      })
+    },
+    [collabController],
+  )
+
+  const handleViewportWindowLevelChange = React.useCallback(
+    (w: number, l: number) => {
+      setWindowWidth(w)
+      setWindowLevel(l)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_wl", {
+        windowWidth: w,
+        windowLevel: l,
+      })
+    },
+    [collabController],
+  )
 
   const renderMprViewport = (plane: MprPlane, isPrimary = false) => (
     <MedicalMprViewport
@@ -2442,27 +2625,9 @@ export function StudyWorkspaceView({
       onActivatePlane={setActivePlane}
       onCrosshairChange={updateCrosshair}
       onSliceStep={stepPlaneSlice}
-      onZoomChange={(nextZoom) => {
-        setZoom(nextZoom)
-        setViewportRevision((r) => r + 1)
-        collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
-      }}
-      onPanChange={(nextPan) => {
-        setPan(nextPan)
-        setViewportRevision((r) => r + 1)
-        collabController.handleManualUserInteraction("manual_pan", {
-          panPx: [nextPan[0], nextPan[1]],
-        })
-      }}
-      onWindowLevelChange={(w, l) => {
-        setWindowWidth(w)
-        setWindowLevel(l)
-        setViewportRevision((r) => r + 1)
-        collabController.handleManualUserInteraction("manual_wl", {
-          windowWidth: w,
-          windowLevel: l,
-        })
-      }}
+      onZoomChange={handleViewportZoomChange}
+      onPanChange={handleViewportPanChange}
+      onWindowLevelChange={handleViewportWindowLevelChange}
       onActiveStrokeChange={(active) => {
         draftController.setActiveStrokeLocal(active)
         collabController.setActivelyDrawing(active)
@@ -3109,13 +3274,27 @@ export function StudyWorkspaceView({
           </div>
         ) : null}
 
-        {/* MS-45 Review Diff Banner (rendered cleanly outside medical canvas when viewing candidate diff!) */}
+        {/* MS-45/MS-46 Review Diff Banner (rendered cleanly outside medical canvas when viewing candidate diff!) */}
         {commentReviewState.activeReviewDiff ? (
           <ReviewDiffBanner
             activeDiff={commentReviewState.activeReviewDiff}
             busy={commentReviewState.busyActionKey !== null}
-            onChangeOverlayMode={(mode) =>
+            actionDiagnostic={commentReviewState.reviewActionDiagnostic}
+            feedbackMessage={commentReviewState.feedbackMessage}
+            onChangeViewLayout={(layout) => {
+              commentReviewController.setDiffViewLayout(layout)
+              setLiveAnnouncement(
+                layout === "side-by-side"
+                  ? "已切换至同步并排比较视图（左基线 / 右候选）"
+                  : "已切换至单层差异叠加视图",
+              )
+            }}
+            onChangeOverlayMode={(mode) => {
+              commentReviewController.setSpacePeekingBaseline(false)
               commentReviewController.setDiffOverlayMode(mode)
+            }}
+            onToggleSpacePeek={(peeking) =>
+              commentReviewController.setSpacePeekingBaseline(peeking)
             }
             onJumpToSlice={(z) => {
               const nextVoxel = withSliceIndexForPlane(
@@ -3128,26 +3307,45 @@ export function StudyWorkspaceView({
               setCrosshairVoxel(nextVoxel)
               commentReviewController.setActiveDiffSlice(z)
               onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+              const active = commentReviewController.getState().activeReviewDiff
+              if (active) {
+                for (const seg of active.item.allSegments) {
+                  void volumeStore.ensureAxialMaskSlice(
+                    active.item.review.comparisonBaseline,
+                    seg.segmentId,
+                    z,
+                  )
+                  void volumeStore.ensureAxialMaskSlice(
+                    active.item.review.candidate,
+                    seg.segmentId,
+                    z,
+                  )
+                }
+              }
             }}
             onReturnToPreviousView={() => {
               const saved = commentReviewController.closeReviewDiff()
               restoreSavedViewportSnapshot(saved)
             }}
-            onApprove={(reviewId) => {
-              void commentReviewController.approveReview(reviewId)
-            }}
-            onReject={(reviewId) => {
-              void commentReviewController.rejectReview(
-                reviewId,
-                "研究人员在差异审核栏拒绝候选修订",
-              )
-            }}
+            onApprove={(reviewId, reason) =>
+              commentReviewController.approveReview(reviewId, reason)
+            }
+            onReject={(reviewId, reason) =>
+              commentReviewController.rejectReview(reviewId, reason)
+            }
             onRecompare={(reviewId) => {
               void commentReviewController.recompareStaleReview(reviewId)
             }}
-            onAdoptToDraft={(reviewId) => {
-              void commentReviewController.adoptReviewToDraft(reviewId)
+            onAdoptToDraft={(reviewId, options) => {
+              void commentReviewController
+                .adoptReviewToDraft(reviewId, options)
+                .then((adopted) => {
+                  if (adopted) {
+                    commentReviewController.closeReviewDiff({ silent: true })
+                  }
+                })
             }}
+            onOpenConnection={onUnauthorized}
           />
         ) : null}
 
@@ -3258,6 +3456,89 @@ export function StudyWorkspaceView({
                   </Button>
                 </div>
               </Alert>
+            </div>
+          ) : isReviewSideBySideActive && commentReviewState.activeReviewDiff ? (
+            <div
+              className="grid min-h-[320px] flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-2"
+              data-testid="review-side-by-side-stage"
+              data-review-id={commentReviewState.activeReviewDiff.reviewId}
+              data-sync-slice={String(crosshairVoxel[2])}
+              data-sync-zoom={zoom.toFixed(2)}
+              data-sync-pan-x={String(pan[0])}
+              data-sync-pan-y={String(pan[1])}
+              data-sync-wl={`${windowWidth}/${windowLevel}`}
+            >
+              <div className="flex min-h-[260px] flex-col gap-1">
+                <MedicalMprViewport
+                  store={volumeStore}
+                  plane="axial"
+                  isPrimary
+                  activeTool={activeTool}
+                  crosshairVoxel={crosshairVoxel}
+                  zoom={zoom}
+                  pan={pan}
+                  windowWidth={windowWidth}
+                  windowLevel={windowLevel}
+                  brushRadiusMm={brushRadiusMm}
+                  segmentationRef={displayedSegRef}
+                  selectedSegmentId={selectedSegmentId}
+                  segmentLayers={segmentLayers}
+                  showOverlay={showOverlay}
+                  canEdit={false}
+                  disableEditing
+                  unconfirmedPreviews={draftState.unconfirmedPreviews}
+                  pendingContour={draftState.pendingContour}
+                  activeContourPoints={EMPTY_VEC2_LIST}
+                  reviewDiffOverlay={sideBySideBaselineOverlaySpec}
+                  storeRevision={storeRevision}
+                  viewportRevision={viewportRevision}
+                  testIdOverride="review-sbs-baseline-viewport"
+                  canvasTestIdOverride="review-sbs-baseline-canvas"
+                  paneTitleBadge={`基线修订 Baseline · ${formatArtifactRef(commentReviewState.activeReviewDiff.item.review.comparisonBaseline)}`}
+                  onActivatePlane={setActivePlane}
+                  onCrosshairChange={updateCrosshair}
+                  onSliceStep={stepPlaneSlice}
+                  onZoomChange={handleViewportZoomChange}
+                  onPanChange={handleViewportPanChange}
+                  onWindowLevelChange={handleViewportWindowLevelChange}
+                  onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
+                />
+              </div>
+              <div className="flex min-h-[260px] flex-col gap-1">
+                <MedicalMprViewport
+                  store={volumeStore}
+                  plane="axial"
+                  isPrimary={false}
+                  activeTool={activeTool}
+                  crosshairVoxel={crosshairVoxel}
+                  zoom={zoom}
+                  pan={pan}
+                  windowWidth={windowWidth}
+                  windowLevel={windowLevel}
+                  brushRadiusMm={brushRadiusMm}
+                  segmentationRef={displayedSegRef}
+                  selectedSegmentId={selectedSegmentId}
+                  segmentLayers={segmentLayers}
+                  showOverlay={showOverlay}
+                  canEdit={false}
+                  disableEditing
+                  unconfirmedPreviews={draftState.unconfirmedPreviews}
+                  pendingContour={draftState.pendingContour}
+                  activeContourPoints={EMPTY_VEC2_LIST}
+                  reviewDiffOverlay={sideBySideCandidateOverlaySpec}
+                  storeRevision={storeRevision}
+                  viewportRevision={viewportRevision}
+                  testIdOverride="review-sbs-candidate-viewport"
+                  canvasTestIdOverride="review-sbs-candidate-canvas"
+                  paneTitleBadge={`候选修订 Candidate · ${formatArtifactRef(commentReviewState.activeReviewDiff.item.review.candidate)}`}
+                  onActivatePlane={setActivePlane}
+                  onCrosshairChange={updateCrosshair}
+                  onSliceStep={stepPlaneSlice}
+                  onZoomChange={handleViewportZoomChange}
+                  onPanChange={handleViewportPanChange}
+                  onWindowLevelChange={handleViewportWindowLevelChange}
+                />
+              </div>
             </div>
           ) : viewMode === "mpr" ? (
             <div

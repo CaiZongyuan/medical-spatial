@@ -19,6 +19,7 @@ const VALID_VIEWS = new Set<StudioView>([
   "projects",
   "library",
   "reviews",
+  "history",
   "project",
   "study",
 ])
@@ -60,6 +61,40 @@ function safeStorageRemove(storage: Storage | undefined, key: string): void {
     storage?.removeItem(key)
   } catch {
     // Ignore storage access errors cleanly.
+  }
+}
+
+export function syncUrlRouteHint(next: {
+  readonly view: StudioView
+  readonly projectId?: string | null
+  readonly volumeId?: string | null
+  readonly sliceIndex?: number | null
+}): void {
+  if (typeof window === "undefined") return
+  try {
+    const url = new URL(window.location.href)
+    const params = url.searchParams
+    params.set("view", next.view)
+    if (next.projectId) {
+      params.set("projectId", next.projectId)
+    } else {
+      params.delete("projectId")
+    }
+    if (next.volumeId) {
+      params.set("volumeId", next.volumeId)
+    } else {
+      params.delete("volumeId")
+    }
+    if (typeof next.sliceIndex === "number" && Number.isFinite(next.sliceIndex)) {
+      params.set("slice", String(Math.max(0, Math.trunc(next.sliceIndex))))
+    } else {
+      params.delete("slice")
+    }
+    const nextSearch = params.toString()
+    const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`
+    window.history.replaceState(window.history.state, "", nextUrl)
+  } catch {
+    // Ignore in restricted history contexts.
   }
 }
 
