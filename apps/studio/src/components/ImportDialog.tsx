@@ -16,7 +16,6 @@ import { StudioDialog } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import {
   formatArtifactRef,
-  isAbortError,
   streamUploadAndImport,
   toStudioDiagnosticError,
   type StreamingImportOutcome,
@@ -150,7 +149,7 @@ function ImportDialogInner({
       setIsImporting(false)
       onOpenChange(false)
     } catch (err) {
-      if (gen !== importGenRef.current || isAbortError(err)) {
+      if (gen !== importGenRef.current || controller.signal.aborted) {
         setIsImporting(false)
         return
       }

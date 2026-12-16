@@ -270,6 +270,7 @@ async function main() {
 
   const consoleErrors = []
   const pageErrors = []
+  let expectAuth401ConsoleError = false
   const trace = []
   const recordStep = (step, details) => {
     const entry = {
@@ -302,7 +303,11 @@ async function main() {
 
     page.on("console", (msg) => {
       if (msg.type() === "error") {
-        consoleErrors.push(msg.text())
+        const text = msg.text()
+        if (expectAuth401ConsoleError && text.includes("401")) {
+          return
+        }
+        consoleErrors.push(text)
       }
     })
     page.on("pageerror", (err) => {
@@ -672,6 +677,71 @@ async function main() {
       sliceAfterRestart,
     })
 
+    // 6b. Delayed draft.create on Study A -> Ctrl+K switch to Study B -> late A MUST NOT hijack Study B or localStorage
+    let delayedDraftAResolved = false
+    const draftRaceHandler = async (route) => {
+      const req = route.request()
+      const postData = req.postData() ?? ""
+      if (postData.includes(`"${PROJECT_A_ID}"`)) {
+        await new Promise((r) => setTimeout(r, 1500))
+        await route.continue()
+        delayedDraftAResolved = true
+        return
+      }
+      await route.continue()
+    }
+    await page.route("**/v1/operations/draft.create", draftRaceHandler)
+    await page.click('[data-testid="study-create-draft-btn"]')
+    await page.waitForTimeout(100)
+    await page.keyboard.press("Control+k")
+    await page.waitForSelector('[data-testid="global-search-dialog"]', {
+      timeout: 10_000,
+    })
+    await page.fill('[data-testid="global-search-input"]', "病例 B")
+    await page.click(`[data-testid^="search-recent-${PROJECT_B_ID}-"]`)
+    await page.waitForSelector(
+      `[data-testid="study-workspace-view"][data-project-id="${PROJECT_B_ID}"]`,
+      { timeout: 15_000 },
+    )
+    await page.waitForTimeout(1900)
+    await page.unroute("**/v1/operations/draft.create", draftRaceHandler)
+
+    const studyBAfterDraftRace = await page.evaluate((wsKey) => {
+      const view = document.querySelector('[data-testid="study-workspace-view"]')
+      const raw = window.localStorage.getItem(wsKey)
+      const persisted = raw ? JSON.parse(raw) : null
+      return {
+        projectId: view?.getAttribute("data-project-id") ?? null,
+        persistedProjectId: persisted?.activeProjectId ?? null,
+        persistedStudyProjectId: persisted?.activeStudy?.projectId ?? null,
+        persistedDraftId: persisted?.activeStudy?.draftId ?? null,
+      }
+    }, `medical-spatial:studio:workspace:v1:${WORKSPACE_ID}`)
+    assert(
+      delayedDraftAResolved &&
+        studyBAfterDraftRace.projectId === PROJECT_B_ID &&
+        studyBAfterDraftRace.persistedProjectId === PROJECT_B_ID &&
+        studyBAfterDraftRace.persistedStudyProjectId === PROJECT_B_ID &&
+        studyBAfterDraftRace.persistedDraftId === studyBMeta.draftBId,
+      `Late Study A draft.create hijacked Study B: ${JSON.stringify(studyBAfterDraftRace)}`,
+    )
+    recordStep("late_draft_create_race_guard", {
+      delayedDraftAResolved,
+      ...studyBAfterDraftRace,
+    })
+
+    // Switch back to Study A for Step 7
+    await page.keyboard.press("Control+k")
+    await page.waitForSelector('[data-testid="global-search-dialog"]', {
+      timeout: 10_000,
+    })
+    await page.fill('[data-testid="global-search-input"]', "病例 A")
+    await page.click(`[data-testid^="search-recent-${PROJECT_A_ID}-"]`)
+    await page.waitForSelector(
+      `[data-testid="study-workspace-view"][data-project-id="${PROJECT_A_ID}"]`,
+      { timeout: 15_000 },
+    )
+
     // 7. Failed import -> clear diagnostic error + safe return to Project A without corruption
     await page.click('[data-testid="study-back-project-btn"]')
     await page.waitForSelector(
@@ -754,6 +824,51 @@ async function main() {
       projectBLeaked: false,
     })
 
+    // 9. Credential switch via ConnectionDialog to invalid 401 token -> stale authorized projects MUST purge from DOM & Ctrl+K
+    await page.keyboard.press("Escape")
+    await page.click('[data-testid="connection-btn"]')
+    await page.waitForSelector('[data-testid="connection-dialog"]', {
+      timeout: 10_000,
+    })
+    await page.fill(
+      '[data-testid="conn-token-input"]',
+      "ms_browser_revoked_invalid_token_401",
+    )
+    expectAuth401ConsoleError = true
+    await page.click('[data-testid="conn-apply-btn"]')
+    await page.waitForSelector('[data-testid="workspace-error-alert"]', {
+      timeout: 15_000,
+    })
+    expectAuth401ConsoleError = false
+
+    const bodyAfter401 = (await page.textContent("body")) ?? ""
+    assert(
+      bodyAfter401.includes("UNAUTHORIZED"),
+      "Expected UNAUTHORIZED diagnostic alert after invalid credential switch",
+    )
+    assert(
+      !bodyAfter401.includes("肝脏病灶研究项目 A") &&
+        !bodyAfter401.includes(PROJECT_A_ID) &&
+        !bodyAfter401.includes("肝脏病灶研究项目 B"),
+      "Stale authorized projects leaked into DOM after 401 credential switch!",
+    )
+    await page.keyboard.press("Control+k")
+    await page.waitForSelector('[data-testid="global-search-empty"]', {
+      timeout: 10_000,
+    })
+    const ctrlKAfter401 =
+      (await page.textContent('[data-testid="global-search-dialog"]')) ?? ""
+    assert(
+      !ctrlKAfter401.includes("肝脏病灶研究项目 A") &&
+        !ctrlKAfter401.includes(PROJECT_A_ID),
+      "Stale authorized projects leaked into Ctrl+K after 401 credential switch!",
+    )
+    await page.keyboard.press("Escape")
+    recordStep("credential_switch_401_purges_stale_scope", {
+      unauthorizedAlertShown: true,
+      staleProjectsLeaked: false,
+    })
+
     // Final DOM leak & error invariants
     const finalDomText = (await page.textContent("body")) ?? ""
     assert(
@@ -796,9 +911,11 @@ async function main() {
         collapsibleRailVerified: true,
         neutralDarkMedicalCanvasRgb: studyAMeta.canvasBg,
         lateResponseGuardPassed: true,
+        lateDraftCreateGuardPassed: true,
         reloadAndCoreRestartRecovered: true,
         failedImportReturnedSafely: true,
         restrictedTokenCtrlKIsolated: true,
+        credentialSwitch401Purged: true,
         consoleErrorCount: consoleErrors.length,
         pageErrorCount: pageErrors.length,
         localPathLeaks: 0,

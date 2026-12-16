@@ -79,13 +79,17 @@ function createMockCoreFetch(options: {
   workspaceId?: string
   projects?: MockProjectState[]
   allowedProjectIds?: string[] | "all"
+  resolveTokenAccess?: (
+    credential: string | null,
+  ) => "all" | string[] | "unauthorized" | "forbidden"
   failHealthOnce?: boolean
   failNextImport?: boolean
   delayProjectInspect?: (projectId: string) => Promise<void> | void
+  delayDraftCreate?: (projectId: string) => Promise<void> | void
 }) {
   const workspaceId = options.workspaceId ?? "ws-ms24-test"
   const projects: MockProjectState[] = structuredClone(options.projects ?? [])
-  const allowedProjectIds = options.allowedProjectIds ?? "all"
+  const defaultAllowedProjectIds = options.allowedProjectIds ?? "all"
   let healthFailuresLeft = options.failHealthOnce ? 1 : 0
   let importShouldFail = Boolean(options.failNextImport)
   let seq = 1
@@ -96,8 +100,26 @@ function createMockCoreFetch(options: {
   const capturedAuthHeaders: string[] = []
   const capturedCalls: string[] = []
 
-  const isAllowed = (projectId: string) =>
-    allowedProjectIds === "all" || allowedProjectIds.includes(projectId)
+  const extractCredential = (headers: Headers): string | null => {
+    const session = headers.get("x-ms-session")
+    if (session) return session
+    const bearer = headers.get("authorization")
+    if (bearer?.startsWith("Bearer ")) return bearer.slice(7)
+    return bearer
+  }
+
+  const resolveAllowed = (headers: Headers) => {
+    if (options.resolveTokenAccess) {
+      return options.resolveTokenAccess(extractCredential(headers))
+    }
+    return defaultAllowedProjectIds
+  }
+
+  const isAllowed = (headers: Headers, projectId: string) => {
+    const access = resolveAllowed(headers)
+    if (access === "unauthorized" || access === "forbidden") return false
+    return access === "all" || access.includes(projectId)
+  }
 
   const jsonResponse = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), {
@@ -513,7 +535,38 @@ function createMockCoreFetch(options: {
       }
 
       if (opId === "workspace.inspect") {
-        const visibleProjects = projects.filter((p) => isAllowed(p.projectId))
+        const access = resolveAllowed(headers)
+        if (access === "unauthorized") {
+          return jsonResponse(
+            {
+              ok: false,
+              operationId: opId,
+              error: {
+                code: "UNAUTHORIZED",
+                message: "Authentication credential has been revoked or is invalid.",
+                retryable: false,
+              },
+            },
+            401,
+          )
+        }
+        if (access === "forbidden") {
+          return jsonResponse(
+            {
+              ok: false,
+              operationId: opId,
+              error: {
+                code: "PERMISSION_DENIED",
+                message: "Principal lacks workspace.read permission.",
+                retryable: false,
+              },
+            },
+            403,
+          )
+        }
+        const visibleProjects = projects.filter((p) =>
+          isAllowed(headers, p.projectId),
+        )
         return jsonResponse({
           ok: true,
           operationId: opId,
@@ -625,7 +678,7 @@ function createMockCoreFetch(options: {
           await options.delayProjectInspect(projectId)
         }
         const proj = projects.find((p) => p.projectId === projectId)
-        if (!proj || !isAllowed(projectId)) {
+        if (!proj || !isAllowed(headers, projectId)) {
           return jsonResponse(
             {
               ok: false,
@@ -760,6 +813,9 @@ function createMockCoreFetch(options: {
 
       if (opId === "draft.create") {
         const projectId = body.projectId ?? ""
+        if (options.delayDraftCreate) {
+          await options.delayDraftCreate(projectId)
+        }
         const input = (body.input ?? {}) as { base: { id: string; revision: number } }
         const proj = projects.find((p) => p.projectId === projectId)
         const study = proj?.studies.find((s) => s.segId === input.base.id)
@@ -1585,6 +1641,295 @@ describe("@medical-spatial/studio MS-24 workbench, navigation & isolation", () =
 
     const draftsList = container.querySelector('[data-testid="study-drafts-list"]')
     expect(draftsList?.textContent).toContain("draft-proj-origin-")
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("prevents delayed draft.create from Study A from hijacking Study B or overwriting localStorage", async () => {
+    let releaseDraftA!: () => void
+    const draftADeferred = new Promise<void>((resolve) => {
+      releaseDraftA = resolve
+    })
+
+    const mock = createMockCoreFetch({
+      projects: [
+        {
+          projectId: "proj-a",
+          name: "研究项目 A",
+          studies: [
+            {
+              volumeId: "vol-a",
+              volumeName: "CRLM-Study-A",
+              nz: 60,
+              spacing: [0.8, 0.8, 2.0],
+              segId: "seg-a",
+              segName: "SEG-A",
+              drafts: [],
+            },
+          ],
+        },
+        {
+          projectId: "proj-b",
+          name: "研究项目 B",
+          studies: [
+            {
+              volumeId: "vol-b",
+              volumeName: "CRLM-Study-B",
+              nz: 60,
+              spacing: [0.8, 0.8, 2.0],
+              segId: "seg-b",
+              segName: "SEG-B",
+              drafts: [
+                {
+                  draftId: "draft-existing-b",
+                  artifactId: "seg-b",
+                  baseRev: 1,
+                  headRev: 1,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      delayDraftCreate: async (projectId) => {
+        if (projectId === "proj-a") {
+          await draftADeferred
+        }
+      },
+    })
+
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:42401"
+          initialWorkspaceId="ws-ms24-test"
+          initialToken="tok-owner"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushMicrotasks()
+
+    // Enter Project A -> Open Study A
+    await act(async () => {
+      ;(
+        container?.querySelector(
+          '[data-testid="rail-project-proj-a"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    await flushMicrotasks()
+    await act(async () => {
+      ;(
+        container?.querySelector(
+          '[data-testid="open-study-vol-a"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    await flushMicrotasks()
+
+    // Trigger slow draft.create on Study A
+    await act(async () => {
+      ;(
+        container?.querySelector(
+          '[data-testid="study-create-draft-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+
+    // Immediately switch to Study B via Ctrl+K while Study A draft.create is still pending
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
+      )
+    })
+    await flushMicrotasks(2)
+    await act(async () => {
+      ;(
+        container?.querySelector(
+          '[data-testid="search-study-proj-b-vol-b"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    await flushMicrotasks()
+
+    // Now release Study A's delayed draft.create
+    releaseDraftA()
+    await flushMicrotasks(10)
+
+    // Active view MUST still be Study B with Study B's own draft intact
+    const studyView = container.querySelector('[data-testid="study-workspace-view"]')
+    expect(studyView?.getAttribute("data-project-id")).toBe("proj-b")
+    expect(studyView?.getAttribute("data-volume-id")).toBe("vol-b")
+    expect(
+      container.querySelector('[data-testid="study-drafts-list"]')?.textContent,
+    ).toContain("draft-existing-b")
+    expect(
+      container.querySelector('[data-testid="study-drafts-list"]')?.textContent,
+    ).not.toContain("draft-proj-a-")
+
+    // Persisted localStorage MUST still point to Study B and Study B's draft
+    const persistedRaw = window.localStorage.getItem(
+      "medical-spatial:studio:workspace:v1:ws-ms24-test",
+    )
+    expect(persistedRaw).not.toBeNull()
+    const persisted = JSON.parse(persistedRaw!) as {
+      activeProjectId: string
+      activeStudy: { projectId: string; volumeId: string; draftId: string | null }
+    }
+    expect(persisted.activeProjectId).toBe("proj-b")
+    expect(persisted.activeStudy.projectId).toBe("proj-b")
+    expect(persisted.activeStudy.volumeId).toBe("vol-b")
+    expect(persisted.activeStudy.draftId).toBe("draft-existing-b")
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("clears stale projects from DOM, rail, and Ctrl+K on credential switch to 401/403 or restricted token", async () => {
+    const mock = createMockCoreFetch({
+      projects: [
+        {
+          projectId: "proj-a",
+          name: "授权项目 A",
+          studies: [
+            {
+              volumeId: "vol-a",
+              volumeName: "Study-A",
+              nz: 32,
+              spacing: [1, 1, 2],
+              drafts: [],
+            },
+          ],
+        },
+        {
+          projectId: "proj-b",
+          name: "机密项目 B",
+          studies: [
+            {
+              volumeId: "vol-b",
+              volumeName: "Secret-Study-B",
+              nz: 32,
+              spacing: [1, 1, 2],
+              drafts: [],
+            },
+          ],
+        },
+      ],
+      resolveTokenAccess: (cred) => {
+        if (cred === "tok-owner") return "all"
+        if (cred === "tok-restricted-a") return ["proj-a"]
+        if (cred === "tok-forbidden-403") return "forbidden"
+        return "unauthorized"
+      },
+    })
+
+    container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:42401"
+          initialWorkspaceId="ws-ms24-test"
+          initialToken="tok-owner"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushMicrotasks()
+
+    expect(container.textContent).toContain("授权项目 A")
+    expect(container.textContent).toContain("机密项目 B")
+
+    // Helper to apply a new token via ConnectionDialog
+    const switchCredentialViaDialog = async (nextToken: string) => {
+      await act(async () => {
+        ;(
+          container?.querySelector(
+            '[data-testid="connection-btn"]',
+          ) as HTMLButtonElement
+        ).click()
+      })
+      await flushMicrotasks(2)
+      const tokenInput = container?.querySelector(
+        '[data-testid="conn-token-input"]',
+      ) as HTMLInputElement
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set
+      await act(async () => {
+        valueSetter?.call(tokenInput, nextToken)
+        tokenInput.dispatchEvent(new Event("input", { bubbles: true }))
+        tokenInput.dispatchEvent(new Event("change", { bubbles: true }))
+      })
+      await act(async () => {
+        ;(
+          container?.querySelector(
+            '[data-testid="conn-apply-btn"]',
+          ) as HTMLButtonElement
+        ).click()
+      })
+      await flushMicrotasks(10)
+    }
+
+    // 1) Switch to revoked/invalid 401 token -> stale projects MUST be completely purged
+    await switchCredentialViaDialog("tok-revoked-401")
+    expect(
+      container.querySelector('[data-testid="workspace-error-alert"]')?.textContent,
+    ).toContain("UNAUTHORIZED")
+    expect(container.textContent).not.toContain("授权项目 A")
+    expect(container.textContent).not.toContain("机密项目 B")
+
+    // Verify Ctrl+K has zero stale entries after 401
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
+      )
+    })
+    await flushMicrotasks(2)
+    expect(
+      container.querySelector('[data-testid="global-search-empty"]'),
+    ).not.toBeNull()
+    expect(
+      container.querySelector('[data-testid="global-search-dialog"]')?.textContent,
+    ).not.toContain("授权项目 A")
+    expect(
+      container.querySelector('[data-testid="global-search-dialog"]')?.textContent,
+    ).not.toContain("机密项目 B")
+
+    // Close Ctrl+K
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      )
+    })
+
+    // 2) Switch to restricted single-project token via ConnectionDialog -> ONLY proj-a visible
+    await switchCredentialViaDialog("tok-restricted-a")
+    expect(container.textContent).toContain("授权项目 A")
+    expect(container.textContent).not.toContain("机密项目 B")
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
+      )
+    })
+    await flushMicrotasks(2)
+    const searchText =
+      container.querySelector('[data-testid="global-search-dialog"]')?.textContent ??
+      ""
+    expect(searchText).toContain("授权项目 A")
+    expect(searchText).not.toContain("机密项目 B")
 
     await act(async () => {
       root.unmount()

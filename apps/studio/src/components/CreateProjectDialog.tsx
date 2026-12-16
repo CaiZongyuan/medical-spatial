@@ -4,6 +4,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { StudioDialog } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { toStudioDiagnosticError } from "@/lib/studio-core"
 import type { StudioDiagnosticError } from "@/lib/studio-types"
 
 export interface CreateProjectDialogProps {
@@ -55,13 +56,20 @@ function CreateProjectDialogInner({
     } catch (err) {
       const diag =
         err && typeof err === "object" && "code" in err && "message" in err
-          ? (err as StudioDiagnosticError)
-          : {
-              code: "INTERNAL_ERROR",
-              message: err instanceof Error ? err.message : "创建研究项目失败。",
-              retryable: true,
-            }
-      setError(diag)
+          ? toStudioDiagnosticError(
+              new Error(String((err as StudioDiagnosticError).message)),
+              "创建研究项目失败。",
+            )
+          : toStudioDiagnosticError(err, "创建研究项目失败。")
+      setError({
+        ...diag,
+        ...(err &&
+        typeof err === "object" &&
+        "code" in err &&
+        typeof (err as { code?: unknown }).code === "string"
+          ? { code: (err as { code: string }).code }
+          : {}),
+      })
     } finally {
       setIsSubmitting(false)
     }

@@ -69,7 +69,7 @@ function ConnectionDialogInner({
       open
       onOpenChange={onOpenChange}
       title="Core 服务连接与诊断"
-      description="配置本地 Medical Spatial Core 地址、工作空间标识和授权凭据。凭据仅保存在当前会话内存中，不会写入 URL。"
+      description="配置本地 Medical Spatial Core 地址、工作空间标识和授权凭据。凭据仅保存在当前标签页会话 (sessionStorage) 中，不会写入 URL。"
       testId="connection-dialog"
     >
       <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">

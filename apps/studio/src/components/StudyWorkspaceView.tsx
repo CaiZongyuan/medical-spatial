@@ -33,9 +33,21 @@ export interface StudyWorkspaceViewProps {
   readonly study: StudioStudyItem
   readonly sliceIndex: number
   readonly activeDraftId: string | null
-  readonly onSliceChange: (nextSlice: number) => void
-  readonly onSelectDraft: (draftId: string | null) => void
-  readonly onCreateDraft: (study: StudioStudyItem, segId: string, segRevision: number) => Promise<DraftRecord>
+  readonly onSliceChange: (
+    projectId: string,
+    volumeId: string,
+    nextSlice: number,
+  ) => void
+  readonly onSelectDraft: (
+    projectId: string,
+    volumeId: string,
+    draftId: string | null,
+  ) => void
+  readonly onCreateDraft: (
+    study: StudioStudyItem,
+    segId: string,
+    segRevision: number,
+  ) => Promise<DraftRecord>
   readonly onOpenImportSeg: (study: StudioStudyItem) => void
   readonly onReturnToProject: () => void
   readonly onRefreshStudy: () => Promise<void>
@@ -57,6 +69,14 @@ export function StudyWorkspaceView({
   const [isCreatingDraft, setIsCreatingDraft] = React.useState(false)
   const [draftError, setDraftError] = React.useState<StudioDiagnosticError | null>(null)
   const [isRefreshing, setIsRefreshing] = React.useState(false)
+  const mountedRef = React.useRef(true)
+
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const activeSeg = study.segmentations[0] ?? null
 
@@ -67,6 +87,8 @@ export function StudyWorkspaceView({
 
   const handleCreateDraft = async () => {
     if (!activeSeg) return
+    const ownerProjectId = study.projectId
+    const ownerVolumeId = study.volumeRef.id
     setIsCreatingDraft(true)
     setDraftError(null)
     try {
@@ -75,11 +97,15 @@ export function StudyWorkspaceView({
         activeSeg.ref.id,
         activeSeg.ref.revision,
       )
-      onSelectDraft(created.draftId)
+      if (!mountedRef.current) return
+      onSelectDraft(ownerProjectId, ownerVolumeId, created.draftId)
     } catch (err) {
+      if (!mountedRef.current) return
       setDraftError(toStudioDiagnosticError(err, "创建独立草稿失败。"))
     } finally {
-      setIsCreatingDraft(false)
+      if (mountedRef.current) {
+        setIsCreatingDraft(false)
+      }
     }
   }
 
@@ -147,7 +173,9 @@ export function StudyWorkspaceView({
           study={study}
           activeSegmentation={activeSeg}
           sliceIndex={sliceIndex}
-          onSliceChange={onSliceChange}
+          onSliceChange={(nextSlice) =>
+            onSliceChange(study.projectId, study.volumeRef.id, nextSlice)
+          }
           onReturnToProject={onReturnToProject}
         />
       </div>
@@ -315,7 +343,9 @@ export function StudyWorkspaceView({
                     key={draft.draftId}
                     type="button"
                     data-testid={`draft-item-${draft.draftId}`}
-                    onClick={() => onSelectDraft(draft.draftId)}
+                    onClick={() =>
+                      onSelectDraft(study.projectId, study.volumeRef.id, draft.draftId)
+                    }
                     className={`flex flex-col gap-0.5 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors ${
                       isSelected
                         ? "border-ring bg-accent text-accent-foreground"

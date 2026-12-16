@@ -196,6 +196,21 @@ function StudioWorkbenchShell({
   const projectGenRef = React.useRef(0)
   const projectAbortRef = React.useRef<AbortController | null>(null)
   const hasRestoredInitialStateRef = React.useRef(false)
+  const activeStudyTargetRef = React.useRef<typeof activeStudyTarget>(null)
+
+  const clearAuthenticatedScope = React.useCallback(() => {
+    projectGenRef.current += 1
+    projectAbortRef.current?.abort()
+    activeStudyTargetRef.current = null
+    setSnapshot(null)
+    setActiveView("workbench")
+    setActiveProjectId(null)
+    setActiveStudyTarget(null)
+    setRecentStudies([])
+    setProjectDetailError(null)
+    setIsLoadingProjectDetail(false)
+    setStudyRailOverride(null)
+  }, [])
 
   const client = React.useMemo(
     () => createStudioClient(connection, fetchImpl),
@@ -375,6 +390,7 @@ function StudioWorkbenchShell({
             nextView = persisted.activeView
           }
 
+          activeStudyTargetRef.current = nextStudy
           setActiveView(nextView)
           setActiveProjectId(nextProjId)
           setActiveStudyTarget(nextStudy)
@@ -422,9 +438,17 @@ function StudioWorkbenchShell({
         if (gen !== workspaceGenRef.current || controller.signal.aborted || isAbortError(err)) {
           return null
         }
-        setWorkspaceError(
-          toStudioDiagnosticError(err, "无法连接到 Medical Spatial Core 服务。"),
+        const diag = toStudioDiagnosticError(
+          err,
+          "无法连接到 Medical Spatial Core 服务。",
         )
+        if (
+          diag.code === "UNAUTHORIZED" ||
+          diag.code === "PERMISSION_DENIED"
+        ) {
+          clearAuthenticatedScope()
+        }
+        setWorkspaceError(diag)
         setIsLoadingWorkspace(false)
         return null
       }
@@ -434,6 +458,7 @@ function StudioWorkbenchShell({
       client,
       fetchImpl,
       bootstrap.initialRouteHint,
+      clearAuthenticatedScope,
       persistState,
       activeView,
       activeProjectId,
@@ -532,6 +557,7 @@ function StudioWorkbenchShell({
     (view: "workbench" | "projects" | "library") => {
       projectGenRef.current += 1
       projectAbortRef.current?.abort()
+      activeStudyTargetRef.current = null
       setIsLoadingProjectDetail(false)
       setProjectDetailError(null)
       setStudyRailOverride(null)
@@ -560,6 +586,7 @@ function StudioWorkbenchShell({
     (projectId: string, summaryOverride?: ProjectSummary) => {
       projectGenRef.current += 1
       projectAbortRef.current?.abort()
+      activeStudyTargetRef.current = null
       setStudyRailOverride(null)
       setActiveProjectId(projectId)
       setActiveStudyTarget(null)
@@ -642,6 +669,7 @@ function StudioWorkbenchShell({
       }
       const nextRecents = upsertRecentPosition(recentStudies, recentEntry)
 
+      activeStudyTargetRef.current = nextTarget
       setStudyRailOverride(null)
       setActiveProjectId(study.projectId)
       setActiveStudyTarget(nextTarget)
@@ -683,14 +711,25 @@ function StudioWorkbenchShell({
   )
 
   const handleStudySliceChange = React.useCallback(
-    (nextSlice: number) => {
-      if (!activeStudyTarget) return
-      const updatedTarget = { ...activeStudyTarget, sliceIndex: nextSlice }
-      setActiveStudyTarget(updatedTarget)
+    (projectId: string, volumeId: string, nextSlice: number) => {
+      const current = activeStudyTargetRef.current
+      if (
+        !current ||
+        current.projectId !== projectId ||
+        current.volumeId !== volumeId
+      ) {
+        return
+      }
+      const updatedTarget = { ...current, sliceIndex: nextSlice }
+      activeStudyTargetRef.current = updatedTarget
+      setActiveStudyTarget((prev) =>
+        prev && prev.projectId === projectId && prev.volumeId === volumeId
+          ? { ...prev, sliceIndex: nextSlice }
+          : prev,
+      )
       setRecentStudies((prev) => {
         const nextRecents = prev.map((item) =>
-          item.projectId === updatedTarget.projectId &&
-          item.volumeId === updatedTarget.volumeId
+          item.projectId === projectId && item.volumeId === volumeId
             ? {
                 ...item,
                 sliceIndex: nextSlice,
@@ -701,7 +740,7 @@ function StudioWorkbenchShell({
         if (resolvedWorkspaceId) {
           persistState(resolvedWorkspaceId, {
             activeView: "study",
-            activeProjectId: updatedTarget.projectId,
+            activeProjectId: projectId,
             activeStudy: updatedTarget,
             recentStudies: nextRecents,
             sidebarCollapsed: userSidebarCollapsed,
@@ -710,25 +749,36 @@ function StudioWorkbenchShell({
         return nextRecents
       })
     },
-    [activeStudyTarget, persistState, resolvedWorkspaceId, userSidebarCollapsed],
+    [persistState, resolvedWorkspaceId, userSidebarCollapsed],
   )
 
   const handleSelectDraft = React.useCallback(
-    (draftId: string | null) => {
-      if (!activeStudyTarget) return
-      const updatedTarget = { ...activeStudyTarget, draftId }
-      setActiveStudyTarget(updatedTarget)
+    (projectId: string, volumeId: string, draftId: string | null) => {
+      const current = activeStudyTargetRef.current
+      if (
+        !current ||
+        current.projectId !== projectId ||
+        current.volumeId !== volumeId
+      ) {
+        return
+      }
+      const updatedTarget = { ...current, draftId }
+      activeStudyTargetRef.current = updatedTarget
+      setActiveStudyTarget((prev) =>
+        prev && prev.projectId === projectId && prev.volumeId === volumeId
+          ? { ...prev, draftId }
+          : prev,
+      )
       setRecentStudies((prev) => {
         const nextRecents = prev.map((item) =>
-          item.projectId === updatedTarget.projectId &&
-          item.volumeId === updatedTarget.volumeId
+          item.projectId === projectId && item.volumeId === volumeId
             ? { ...item, draftId }
             : item,
         )
         if (resolvedWorkspaceId) {
           persistState(resolvedWorkspaceId, {
             activeView: "study",
-            activeProjectId: updatedTarget.projectId,
+            activeProjectId: projectId,
             activeStudy: updatedTarget,
             recentStudies: nextRecents,
             sidebarCollapsed: userSidebarCollapsed,
@@ -737,7 +787,7 @@ function StudioWorkbenchShell({
         return nextRecents
       })
     },
-    [activeStudyTarget, persistState, resolvedWorkspaceId, userSidebarCollapsed],
+    [persistState, resolvedWorkspaceId, userSidebarCollapsed],
   )
 
   const handleCreateProject = React.useCallback(
@@ -776,17 +826,48 @@ function StudioWorkbenchShell({
       segId: string,
       segRevision: number,
     ): Promise<DraftRecord> => {
+      const wsId = resolvedWorkspaceId
+      const capturedWsGen = workspaceGenRef.current
+      const summary = snapshot?.projects.find(
+        (p) => p.projectId === study.projectId,
+      )
       const projectClient = client.projects.open(study.projectId, {
-        workspaceId: resolvedWorkspaceId,
+        workspaceId: wsId,
       })
       const created = await projectClient.drafts.create({
         base: { id: segId, revision: segRevision },
         idempotencyKey: generateClientKey(`studio-draft-${study.projectId}`),
       })
-      await refreshSingleProject(study.projectId)
+
+      // Refresh ONLY the owning project in the background without touching active navigation
+      // or aborting another project's in-flight load.
+      if (summary && wsId) {
+        try {
+          const detail = await loadProjectDetail(client, wsId, summary)
+          if (capturedWsGen === workspaceGenRef.current) {
+            setSnapshot((prev) => {
+              if (!prev || prev.workspaceId !== wsId) return prev
+              const nextProjectDetails = {
+                ...prev.projectDetails,
+                [study.projectId]: detail,
+              }
+              const nextAllStudies = Object.values(nextProjectDetails)
+                .flatMap((d) => d.studies)
+                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+              return {
+                ...prev,
+                projectDetails: nextProjectDetails,
+                allStudies: nextAllStudies,
+              }
+            })
+          }
+        } catch {
+          // Non-fatal background refresh error; draft was already persisted in Core.
+        }
+      }
       return created.draft
     },
-    [client, refreshSingleProject, resolvedWorkspaceId],
+    [client, resolvedWorkspaceId, snapshot?.projects],
   )
 
   const handleImportSuccess = React.useCallback(
@@ -811,11 +892,13 @@ function StudioWorkbenchShell({
   const handleApplyConnection = React.useCallback(
     async (next: StudioConnectionConfig) => {
       hasRestoredInitialStateRef.current = false
+      clearAuthenticatedScope()
+      setWorkspaceError(null)
       saveSessionConnection(next)
       setConnection(next)
       await refreshWorkspace(next)
     },
-    [refreshWorkspace],
+    [clearAuthenticatedScope, refreshWorkspace],
   )
 
   const authorizedProjects = React.useMemo(
@@ -852,13 +935,20 @@ function StudioWorkbenchShell({
     )
   }, [activeStudyTarget, authorizedStudies])
 
+  const effectiveView: StudioView =
+    activeView === "study" && (!activeStudy || !activeStudyTarget)
+      ? activeProjectId && activeProjectDetail
+        ? "project"
+        : "workbench"
+      : activeView
+
   const railCollapsed =
-    activeView === "study"
+    effectiveView === "study"
       ? (studyRailOverride ?? true)
       : userSidebarCollapsed
 
   const toggleRail = () => {
-    if (activeView === "study") {
+    if (effectiveView === "study") {
       setStudyRailOverride((prev) => !(prev ?? true))
       return
     }
@@ -991,7 +1081,7 @@ function StudioWorkbenchShell({
           className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
             railCollapsed ? "justify-center px-0" : "px-3"
           } ${
-            activeView === "workbench"
+            effectiveView === "workbench"
               ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
               : "text-sidebar-foreground hover:bg-sidebar-accent/70"
           }`}
@@ -1008,7 +1098,7 @@ function StudioWorkbenchShell({
           className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
             railCollapsed ? "justify-center px-0" : "px-3"
           } ${
-            activeView === "projects"
+            effectiveView === "projects"
               ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
               : "text-sidebar-foreground hover:bg-sidebar-accent/70"
           }`}
@@ -1032,7 +1122,7 @@ function StudioWorkbenchShell({
           className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
             railCollapsed ? "justify-center px-0" : "px-3"
           } ${
-            activeView === "library"
+            effectiveView === "library"
               ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
               : "text-sidebar-foreground hover:bg-sidebar-accent/70"
           }`}
@@ -1073,7 +1163,7 @@ function StudioWorkbenchShell({
             >
               {authorizedProjects.map((proj) => {
                 const isSelected =
-                  (activeView === "project" || activeView === "study") &&
+                  (effectiveView === "project" || effectiveView === "study") &&
                   activeProjectId === proj.projectId
                 return (
                   <button
@@ -1176,19 +1266,19 @@ function StudioWorkbenchShell({
               >
                 工作台
               </button>
-              {activeView === "projects" ? (
+              {effectiveView === "projects" ? (
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">研究项目</span>
                 </>
               ) : null}
-              {activeView === "library" ? (
+              {effectiveView === "library" ? (
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">影像库</span>
                 </>
               ) : null}
-              {(activeView === "project" || activeView === "study") &&
+              {(effectiveView === "project" || effectiveView === "study") &&
               activeProjectDetail ? (
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -1198,14 +1288,14 @@ function StudioWorkbenchShell({
                       navigateToProject(activeProjectDetail.summary.projectId)
                     }
                     className={`max-w-[200px] truncate transition-colors hover:text-warm-clay ${
-                      activeView === "study" ? "text-muted-foreground" : "text-foreground"
+                      effectiveView === "study" ? "text-muted-foreground" : "text-foreground"
                     }`}
                   >
                     {activeProjectDetail.summary.name}
                   </button>
                 </>
               ) : null}
-              {activeView === "study" && activeStudy ? (
+              {effectiveView === "study" && activeStudy ? (
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="max-w-[220px] truncate text-foreground">
@@ -1323,7 +1413,7 @@ function StudioWorkbenchShell({
           ) : null}
 
           {/* VIEW 1: WORKBENCH (首屏工作台) */}
-          {snapshot && activeView === "workbench" ? (
+          {snapshot && effectiveView === "workbench" ? (
             <div
               className="mx-auto flex w-full max-w-5xl flex-col gap-8 px-6 py-8"
               data-testid="workbench-view"
@@ -1568,7 +1658,7 @@ function StudioWorkbenchShell({
           ) : null}
 
           {/* VIEW 2: RESEARCH PROJECTS (研究项目目录) */}
-          {snapshot && activeView === "projects" ? (
+          {snapshot && effectiveView === "projects" ? (
             <div
               className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
               data-testid="projects-view"
@@ -1695,7 +1785,7 @@ function StudioWorkbenchShell({
           ) : null}
 
           {/* VIEW 3: IMAGING LIBRARY (跨项目影像库) */}
-          {snapshot && activeView === "library" ? (
+          {snapshot && effectiveView === "library" ? (
             <div
               className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
               data-testid="library-view"
@@ -1844,7 +1934,7 @@ function StudioWorkbenchShell({
           ) : null}
 
           {/* VIEW 4: PROJECT DETAIL (单项目检查列表与导入入口) */}
-          {snapshot && activeView === "project" && activeProjectId ? (
+          {snapshot && effectiveView === "project" && activeProjectId ? (
             <div
               className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-8"
               data-testid="project-detail-view"
@@ -2042,8 +2132,9 @@ function StudioWorkbenchShell({
           ) : null}
 
           {/* VIEW 5: STUDY WORKSPACE (中性深色医学画布 + 检查详情与独立开稿) */}
-          {snapshot && activeView === "study" && activeStudy && activeStudyTarget ? (
+          {snapshot && effectiveView === "study" && activeStudy && activeStudyTarget ? (
             <StudyWorkspaceView
+              key={activeStudy.key}
               client={client}
               workspaceId={resolvedWorkspaceId}
               study={activeStudy}
