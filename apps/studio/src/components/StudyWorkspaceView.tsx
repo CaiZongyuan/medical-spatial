@@ -54,6 +54,7 @@ import { worldLPSToVoxel } from "@medical-spatial/spatial"
 import { AgentPresencePanel } from "@/components/AgentPresencePanel"
 import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
 import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
+import { StudioAssistantHostPanel } from "@/components/StudioAssistantHostPanel"
 import {
   type ContourCommitPayload,
   MedicalMprViewport,
@@ -256,6 +257,7 @@ export function StudyWorkspaceView({
   const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(false)
+  const [assistantEnabled, setAssistantEnabled] = React.useState<boolean>(false)
   const [busyApprovalIds, setBusyApprovalIds] = React.useState<readonly string[]>([])
   const inFlightApprovalsRef = React.useRef<Set<string>>(new Set())
   const presenceStoreRef = React.useRef<AgentPresenceStore | null>(null)
@@ -1905,6 +1907,7 @@ export function StudyWorkspaceView({
       data-guarded-late-completions={String(spatialState.guardedLateCompletionCount)}
       data-reduced-motion={presenceState.reducedMotion ? "true" : "false"}
       data-inspector-collapsed={inspectorCollapsed ? "true" : "false"}
+      data-assistant-enabled={assistantEnabled ? "true" : "false"}
       data-active-scene-ref={
         spatialState.activeSceneRef ? formatArtifactRef(spatialState.activeSceneRef) : ""
       }
@@ -1989,6 +1992,23 @@ export function StudyWorkspaceView({
               ) : null}
               {commitLifecycleLabel(draftState.commitLifecycle, draftState.unconfirmedCount)}
             </span>
+
+            <Button
+              type="button"
+              variant={assistantEnabled ? "default" : "outline"}
+              size="xs"
+              aria-pressed={assistantEnabled}
+              onClick={() => {
+                setAssistantEnabled((prev) => {
+                  const next = !prev
+                  if (next) setInspectorCollapsed(false)
+                  return next
+                })
+              }}
+              data-testid="studio-assistant-toggle-btn"
+            >
+              {assistantEnabled ? "关闭助手" : "启用助手"}
+            </Button>
 
             <Button
               type="button"
@@ -2671,6 +2691,28 @@ export function StudyWorkspaceView({
         className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
         data-testid="study-inspector"
       >
+        {/* MS-67 (SDK-01.b) Optional Shared Assistant Host Panel — strictly lazy-mounted ONLY when user enables assistant */}
+        {assistantEnabled ? (
+          <StudioAssistantHostPanel
+            workspaceId={workspaceId}
+            projectId={study.projectId}
+            studyName={study.name}
+            volumeRefLabel={formatArtifactRef(study.volumeRef)}
+            segmentationRefLabel={
+              effectiveSegRef ? formatArtifactRef(effectiveSegRef) : null
+            }
+            approvedHeadLabel={
+              draftState.approvedHead
+                ? formatArtifactRef(draftState.approvedHead)
+                : null
+            }
+            activeSliceIndex={crosshairVoxel[2]}
+            reducedMotion={presenceState.reducedMotion}
+            onDisableAssistant={() => setAssistantEnabled(false)}
+            onToggleReducedMotion={handleToggleReducedMotion}
+          />
+        ) : null}
+
         {/* MS-44 (UX-01.b) Real-Time Agent Presence, Activity Timeline, Pending Approvals, Stop & Reconnect */}
         <AgentPresencePanel
           state={presenceState}

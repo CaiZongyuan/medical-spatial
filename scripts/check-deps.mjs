@@ -93,6 +93,7 @@ const FORBIDDEN_RULES = {
     /^@ui-sdk\//,
     /^shadcn(\/|$)/,
     /^@medical-spatial\/agent-sdk(\/|$)/,
+    /^@medical-spatial\/agent-sdk-ui(\/|$)/,
     /^@medical-spatial\/studio$/,
     /^@medical-spatial\/imaging$/,
     /^@medical-spatial\/annotation$/,
@@ -109,11 +110,24 @@ const FORBIDDEN_RULES = {
     /^better-sqlite3$/,
     /^node:/,
   ],
+  agentSdkUi: [
+    /^@medical-spatial\/(?!agent-sdk(?:\/|$))/,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^better-sqlite3$/,
+    /^node:/,
+  ],
   hostExample: [
     /^react(\/|$)/,
     /^react-dom(\/|$)/,
     /^@ui-sdk\//,
     /^shadcn(\/|$)/,
+    /^@medical-spatial\/agent-sdk(\/|$)/,
+    /^@medical-spatial\/agent-sdk-ui(\/|$)/,
     /^@medical-spatial\/studio$/,
     /^@medical-spatial\/server$/,
     /^hono(\/|$)/,
@@ -139,6 +153,7 @@ function getForbiddenPatterns(pkgName) {
   if (pkgName === "@medical-spatial/sdk") return FORBIDDEN_RULES.sdk
   if (pkgName === "@medical-spatial/cli") return FORBIDDEN_RULES.cli
   if (pkgName === "@medical-spatial/agent-sdk") return FORBIDDEN_RULES.agentSdk
+  if (pkgName === "@medical-spatial/agent-sdk-ui") return FORBIDDEN_RULES.agentSdkUi
   if (CORE_NODE_PACKAGES.has(pkgName)) return FORBIDDEN_RULES.coreNode
   if (pkgName === "@medical-spatial/host-example") return FORBIDDEN_RULES.hostExample
   if (pkgName === "@medical-spatial/studio") return FORBIDDEN_RULES.studio

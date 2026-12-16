@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:1fb7a1f9-f50c-5aad-924c-cbc07e08d896",
+  "serialNumber": "urn:uuid:4a6c6fae-6807-57ef-8583-e66567ae1c15",
   "version": 1,
   "metadata": {
     "component": {
@@ -55,7 +55,7 @@
       },
       {
         "name": "ms:lockSha256:pnpm-lock.yaml",
-        "value": "605397a3740f8dedd8f6c7b5e97f85523c4db23dcc61e9ae6afd681d1254a070"
+        "value": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
       },
       {
         "name": "ms:lockSha256:packages/sdk-python/uv.lock",
@@ -491,7 +491,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "b1114d64417d264d7015cca9c0fd2b3b7f0a133b78c090cc356342e3b21bc1e2"
+          "content": "96629f83a933579f9f3f9f7a39ac6fe00a1d5a4b5f843acc2e90ca82b46c8649"
         }
       ],
       "properties": [
@@ -561,7 +561,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "9cf67eb3855e5a83f7db2c2ff679542f0032181df0f855cd7cb26e5fd7d78c3d"
+          "content": "6dd6ebaab3b2a3baca221c947b003ccaac934d94fa310497c576de0bd48ba633"
         }
       ],
       "properties": [
