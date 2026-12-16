@@ -124,10 +124,13 @@ const ASK_ALLOWED_OPERATIONS: readonly string[] = [
   "run.inspect",
   "run.list",
   "run.listEvents",
+  "run.archive",
+  "run.replay",
 ]
 
 const EDIT_ALLOWED_OPERATIONS: readonly string[] = [
   ...ASK_ALLOWED_OPERATIONS,
+  "run.recompute",
   "draft.create",
   "draft.inspect",
   "draft.list",

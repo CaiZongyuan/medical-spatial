@@ -116,7 +116,7 @@ describe("@medical-spatial/core WorkspaceStore", () => {
       expect(info.sqlite.busyTimeoutMs).toBe(5000)
       expect(info.sqlite.schemaUserVersion).toBe(CURRENT_STORE_SCHEMA_VERSION)
       expect(info.appliedMigrations.map((m) => m.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7,
+        1, 2, 3, 4, 5, 6, 7, 8,
       ])
       expect(containsLocalFilesystemPath(JSON.stringify(info))).toBe(false)
 
@@ -190,7 +190,7 @@ describe("@medical-spatial/core WorkspaceStore", () => {
       expect(info.workspaceId).toBe("ws-v1-legacy")
       expect(info.sqlite.schemaUserVersion).toBe(CURRENT_STORE_SCHEMA_VERSION)
       expect(info.appliedMigrations.map((m) => m.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7,
+        1, 2, 3, 4, 5, 6, 7, 8,
       ])
 
       const rev = v2Store.getRevision({ id: "vol-legacy", revision: 1 })

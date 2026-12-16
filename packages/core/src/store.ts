@@ -95,6 +95,12 @@ import {
   type Provenance,
   ProvenanceSchema,
   type RegularGrid,
+  type ResearchRunArchiveCostSummary,
+  ResearchRunArchiveCostSummarySchema,
+  type ResearchRunArchiveStepRecord,
+  ResearchRunArchiveStepRecordSchema,
+  type ResearchRunArchivedOutputArtifact,
+  ResearchRunArchivedOutputArtifactSchema,
   type ResearchRunBudget,
   ResearchRunBudgetSchema,
   type ResearchRunBudgetUsage,
@@ -103,11 +109,19 @@ import {
   type ResearchRunEventKind,
   type ResearchRunEventRecord,
   ResearchRunEventRecordSchema,
+  type ResearchRunEvidenceAnomaly,
+  ResearchRunEvidenceAnomalySchema,
   type ResearchRunInputRevision,
   ResearchRunInputRevisionSchema,
   type ResearchRunLinkedJob,
   ResearchRunLinkedJobSchema,
+  type ResearchRunManifestPayload,
+  ResearchRunManifestPayloadSchema,
+  type ResearchRunObservationEvidence,
+  ResearchRunObservationEvidenceSchema,
   type ResearchRunObservationRef,
+  type ResearchRunPinnedAsset,
+  ResearchRunPinnedAssetSchema,
   type ResearchRunPreservedOutputs,
   ResearchRunPreservedOutputsSchema,
   type ResearchRunRecord,
@@ -120,6 +134,9 @@ import {
   type ResearchRunStepStatus,
   type ResearchRunToolAuthorization,
   ResearchRunToolAuthorizationSchema,
+  type ResearchRunVerdictSnapshot,
+  ResearchRunVerdictSnapshotSchema,
+  type RunArchiveEvidenceOverride,
   type ReviewApprovalHistoryEntry,
   ReviewApprovalHistoryEntrySchema,
   type ReviewDiffSummary,
@@ -163,7 +180,11 @@ import {
   describeVolumeArray,
   validateRegularGrid,
 } from "@medical-spatial/spatial"
-import { sha256Bytes, sha256CanonicalJson } from "./canonical.js"
+import {
+  canonicalJsonStringify,
+  sha256Bytes,
+  sha256CanonicalJson,
+} from "./canonical.js"
 import { CoreStoreError, isErrnoException } from "./errors.js"
 import {
   CURRENT_STORE_SCHEMA_VERSION,
@@ -3081,7 +3102,39 @@ export class WorkspaceStore {
       shard2,
       `${assetId}.meta.json`,
     )
-    if (!existsSync(metaPath)) return null
+    if (!existsSync(metaPath)) {
+      // Fallback to retention-protected CAS asset promoted during run.archive (survives ephemeral cache clear)
+      if (this.schemaUserVersion >= 8) {
+        const pinnedRow = this.db
+          .prepare(
+            `SELECT rp.project_id, a.sha256, a.media_type, a.byte_length
+             FROM asset_retention_pins rp
+             JOIN assets a ON a.asset_id = rp.asset_id
+             WHERE rp.source_asset_id = ? AND rp.workspace_id = ?
+             ORDER BY rp.created_at DESC
+             LIMIT 1`,
+          )
+          .get(assetId, this.workspaceId) as
+          | {
+              project_id: string
+              sha256: string
+              media_type: string
+              byte_length: number
+            }
+          | undefined
+        if (pinnedRow) {
+          const casPath = assetDiskPath(this.paths.rootDir, pinnedRow.sha256)
+          const asset = AssetRefSchema.parse({
+            assetId,
+            sha256: pinnedRow.sha256,
+            mediaType: pinnedRow.media_type,
+            byteLength: pinnedRow.byte_length,
+          })
+          return { asset, projectId: pinnedRow.project_id, diskPath: casPath }
+        }
+      }
+      return null
+    }
     let rawMeta: unknown
     try {
       rawMeta = JSON.parse(readFileSync(metaPath, "utf8"))
@@ -7536,6 +7589,7 @@ export class WorkspaceStore {
     revisionSha256s: Set<string>
     jobSha256s: Set<string>
     backupSha256s: Set<string>
+    retentionSha256s: Set<string>
     activeStagingOpIds: Set<string>
     allProtectedSha256s: Set<string>
     referencedAssetRows: Array<{
@@ -7628,17 +7682,39 @@ export class WorkspaceStore {
     }
     const backupSha256s = new Set<string>(backupRows.map((r) => r.sha256))
 
+    const retentionRows =
+      this.schemaUserVersion >= 8
+        ? (this.db
+            .prepare(
+              `SELECT DISTINCT a.asset_id, a.sha256, a.byte_length
+               FROM asset_retention_pins rp
+               JOIN assets a ON a.asset_id = rp.asset_id`,
+            )
+            .all() as Array<{
+            asset_id: string
+            sha256: string
+            byte_length: number
+          }>)
+        : []
+    const retentionSha256s = new Set<string>(retentionRows.map((r) => r.sha256))
+
     const allProtectedSha256s = new Set<string>([
       ...revisionSha256s,
       ...jobSha256s,
       ...backupSha256s,
+      ...retentionSha256s,
     ])
 
     const byAssetId = new Map<
       string,
       { asset_id: string; sha256: string; byte_length: number }
     >()
-    for (const r of [...revRows, ...jobPinRows, ...backupRows]) {
+    for (const r of [
+      ...revRows,
+      ...jobPinRows,
+      ...backupRows,
+      ...retentionRows,
+    ]) {
       byAssetId.set(r.asset_id, r)
     }
 
@@ -7646,6 +7722,7 @@ export class WorkspaceStore {
       revisionSha256s,
       jobSha256s,
       backupSha256s,
+      retentionSha256s,
       activeStagingOpIds,
       allProtectedSha256s,
       referencedAssetRows: [...byAssetId.values()],
@@ -7750,16 +7827,23 @@ export class WorkspaceStore {
         pruneEmptyParentShardDirs(this.paths.assetsRootDir, file.fullPath)
         if (SHA256_RE.test(file.sha256)) {
           const deleteSql =
-            this.schemaUserVersion >= 2
+            this.schemaUserVersion >= 8
               ? `DELETE FROM assets
                  WHERE sha256 = ?
                    AND asset_id NOT IN (SELECT asset_id FROM revision_assets)
                    AND asset_id NOT IN (SELECT asset_id FROM job_asset_pins)
-                   AND asset_id NOT IN (SELECT asset_id FROM backup_pins)`
-              : `DELETE FROM assets
-                 WHERE sha256 = ?
-                   AND asset_id NOT IN (SELECT asset_id FROM revision_assets)
-                   AND asset_id NOT IN (SELECT asset_id FROM job_asset_pins)`
+                   AND asset_id NOT IN (SELECT asset_id FROM backup_pins)
+                   AND asset_id NOT IN (SELECT asset_id FROM asset_retention_pins)`
+              : this.schemaUserVersion >= 2
+                ? `DELETE FROM assets
+                   WHERE sha256 = ?
+                     AND asset_id NOT IN (SELECT asset_id FROM revision_assets)
+                     AND asset_id NOT IN (SELECT asset_id FROM job_asset_pins)
+                     AND asset_id NOT IN (SELECT asset_id FROM backup_pins)`
+                : `DELETE FROM assets
+                   WHERE sha256 = ?
+                     AND asset_id NOT IN (SELECT asset_id FROM revision_assets)
+                     AND asset_id NOT IN (SELECT asset_id FROM job_asset_pins)`
           this.db.prepare(deleteSql).run(file.sha256)
         }
       }
@@ -7780,6 +7864,7 @@ export class WorkspaceStore {
       protectedByRevisionsCount: protectedSets.revisionSha256s.size,
       protectedByActiveJobsCount: protectedSets.jobSha256s.size,
       protectedByBackupPinsCount: protectedSets.backupSha256s.size,
+      protectedByRetentionPinsCount: protectedSets.retentionSha256s.size,
       removedStagingIds: removedStagingIds.sort(),
       removedAssetSha256s: removedAssetSha256s.sort(),
       executedAt: nowIso,
@@ -11309,6 +11394,18 @@ export class WorkspaceStore {
         this.emitEventToListeners(emittedEvent)
       }
 
+      // MS-39: If any already-archived research run links this review, append a monotonic
+      // review.verdict_linked event and publish a new immutable research-run manifest revision
+      // while leaving all prior manifest revisions completely untouched.
+      this.syncLateVerdictToArchivedRuns({
+        reviewId,
+        projectId,
+        actorId,
+        decision: "approved",
+        reason: reasonValue,
+        approvedHead: actualCandidate,
+      })
+
       return {
         review,
         previousApprovedHead: currentApprovedHead,
@@ -11672,6 +11769,16 @@ export class WorkspaceStore {
       if (emittedEvent) {
         this.emitEventToListeners(emittedEvent)
       }
+
+      // MS-39: Append late rejection verdict event + new immutable manifest revision for archived runs
+      this.syncLateVerdictToArchivedRuns({
+        reviewId,
+        projectId,
+        actorId,
+        decision: "rejected",
+        reason,
+        approvedHead: currentApprovedHead,
+      })
 
       return {
         review,
@@ -15105,6 +15212,11 @@ export class WorkspaceStore {
         completed_at: string | null
         cancelled_at: string | null
         cancelled_by: string | null
+        derived_from_run_id?: string | null
+        source_manifest_artifact_id?: string | null
+        source_manifest_revision?: number | null
+        latest_archive_artifact_id?: string | null
+        latest_archive_revision?: number | null
       }
     | undefined {
     return this.db
@@ -15133,6 +15245,11 @@ export class WorkspaceStore {
           completed_at: string | null
           cancelled_at: string | null
           cancelled_by: string | null
+          derived_from_run_id?: string | null
+          source_manifest_artifact_id?: string | null
+          source_manifest_revision?: number | null
+          latest_archive_artifact_id?: string | null
+          latest_archive_revision?: number | null
         }
       | undefined
   }
@@ -15217,6 +15334,11 @@ export class WorkspaceStore {
     completed_at: string | null
     cancelled_at: string | null
     cancelled_by: string | null
+    derived_from_run_id?: string | null
+    source_manifest_artifact_id?: string | null
+    source_manifest_revision?: number | null
+    latest_archive_artifact_id?: string | null
+    latest_archive_revision?: number | null
   }): ResearchRunRecord {
     const budget = ResearchRunBudgetSchema.parse(JSON.parse(row.budget_json))
     const inputRevisions = (
@@ -15287,6 +15409,23 @@ export class WorkspaceStore {
       completedAt: row.completed_at,
       cancelledAt: row.cancelled_at,
       cancelledBy: row.cancelled_by,
+      derivedFromRunId: row.derived_from_run_id ?? null,
+      sourceManifestRef:
+        row.source_manifest_artifact_id &&
+        typeof row.source_manifest_revision === "number"
+          ? {
+              id: row.source_manifest_artifact_id,
+              revision: row.source_manifest_revision,
+            }
+          : null,
+      latestArchiveRef:
+        row.latest_archive_artifact_id &&
+        typeof row.latest_archive_revision === "number"
+          ? {
+              id: row.latest_archive_artifact_id,
+              revision: row.latest_archive_revision,
+            }
+          : null,
     })
   }
 
@@ -15697,6 +15836,8 @@ export class WorkspaceStore {
     readonly deliveryId: string | null
     readonly commentGrantId: string | null
     readonly budget: ResearchRunBudget
+    readonly derivedFromRunId?: string | null
+    readonly sourceManifestRef?: ArtifactRef | null
     readonly idempotencyKey: string
     readonly inputHash: string
     readonly operationVersion?: string
@@ -15790,32 +15931,66 @@ export class WorkspaceStore {
       const primaryArtifact: ArtifactRef | null =
         input.inputRevisions[0]?.artifact ?? null
 
-      this.db
-        .prepare(
-          `INSERT INTO research_runs (
-            run_id, workspace_id, project_id, title, question,
-            initiator_actor_id, initiator_actor_type, status, terminal_reason,
-            input_revisions_json, comment_id, delivery_id, comment_grant_id,
-            budget_json, latest_seq, steps_used, observations_used,
-            created_at, updated_at, completed_at, cancelled_at, cancelled_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, NULL, NULL, NULL)`,
-        )
-        .run(
-          runId,
-          this.workspaceId,
-          projectId,
-          input.title,
-          input.question,
-          actorId,
-          input.initiatorActorType,
-          JSON.stringify(input.inputRevisions),
-          input.commentId,
-          input.deliveryId,
-          input.commentGrantId,
-          JSON.stringify(input.budget),
-          now,
-          now,
-        )
+      if (this.schemaUserVersion >= 8) {
+        this.db
+          .prepare(
+            `INSERT INTO research_runs (
+              run_id, workspace_id, project_id, title, question,
+              initiator_actor_id, initiator_actor_type, status, terminal_reason,
+              input_revisions_json, comment_id, delivery_id, comment_grant_id,
+              budget_json, latest_seq, steps_used, observations_used,
+              created_at, updated_at, completed_at, cancelled_at, cancelled_by,
+              derived_from_run_id, source_manifest_artifact_id, source_manifest_revision,
+              latest_archive_artifact_id, latest_archive_revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL)`,
+          )
+          .run(
+            runId,
+            this.workspaceId,
+            projectId,
+            input.title,
+            input.question,
+            actorId,
+            input.initiatorActorType,
+            JSON.stringify(input.inputRevisions),
+            input.commentId,
+            input.deliveryId,
+            input.commentGrantId,
+            JSON.stringify(input.budget),
+            now,
+            now,
+            input.derivedFromRunId ?? null,
+            input.sourceManifestRef?.id ?? null,
+            input.sourceManifestRef?.revision ?? null,
+          )
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO research_runs (
+              run_id, workspace_id, project_id, title, question,
+              initiator_actor_id, initiator_actor_type, status, terminal_reason,
+              input_revisions_json, comment_id, delivery_id, comment_grant_id,
+              budget_json, latest_seq, steps_used, observations_used,
+              created_at, updated_at, completed_at, cancelled_at, cancelled_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, NULL, NULL, NULL)`,
+          )
+          .run(
+            runId,
+            this.workspaceId,
+            projectId,
+            input.title,
+            input.question,
+            actorId,
+            input.initiatorActorType,
+            JSON.stringify(input.inputRevisions),
+            input.commentId,
+            input.deliveryId,
+            input.commentGrantId,
+            JSON.stringify(input.budget),
+            now,
+            now,
+          )
+      }
 
       emittedWorkspaceEvent = this.insertEventRowInTx({
         projectId,
@@ -16994,6 +17169,1724 @@ export class WorkspaceStore {
       }
     } catch {
       // isolate background run finalization errors when store is closing
+    }
+  }
+
+  // ===========================================================================
+  // Research Run Evidence Archiving, Retention Protection & Ephemeral Cache (MS-39 / RUN-01.b, Migration v8)
+  // ===========================================================================
+
+  private parsePngDimensions(
+    bytes: Uint8Array,
+  ): { readonly widthPx: number; readonly heightPx: number } | null {
+    if (bytes.byteLength < 24) return null
+    if (
+      bytes[0] !== 0x89 ||
+      bytes[1] !== 0x50 ||
+      bytes[2] !== 0x4e ||
+      bytes[3] !== 0x47 ||
+      bytes[4] !== 0x0d ||
+      bytes[5] !== 0x0a ||
+      bytes[6] !== 0x1a ||
+      bytes[7] !== 0x0a
+    ) {
+      return null
+    }
+    // Check IHDR chunk signature at bytes 12..15
+    if (
+      bytes[12] !== 0x49 ||
+      bytes[13] !== 0x48 ||
+      bytes[14] !== 0x44 ||
+      bytes[15] !== 0x52
+    ) {
+      return null
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const widthPx = view.getUint32(16, false)
+    const heightPx = view.getUint32(20, false)
+    if (widthPx < 1 || heightPx < 1) return null
+    return { widthPx, heightPx }
+  }
+
+  private promoteBytesToImmutableCas(
+    bytes: Uint8Array,
+    mediaType: string,
+  ): AssetRef {
+    const safeMediaType = validateMediaType(mediaType)
+    const sha256 = sha256Bytes(bytes)
+    const byteLength = bytes.byteLength
+    const assetId = assetIdFromSha256(sha256)
+    const targetPath = assetDiskPath(this.paths.rootDir, sha256)
+    const parentDir = resolveContainedPath(
+      this.paths.rootDir,
+      "assets",
+      "sha256",
+      sha256.slice(0, 2),
+      sha256.slice(2, 4),
+    )
+    mkdirSync(parentDir, { recursive: true })
+
+    if (existsSync(targetPath)) {
+      const existing = readFileSync(targetPath)
+      const existingSha = sha256Bytes(existing)
+      if (existing.byteLength !== byteLength || existingSha !== sha256) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          "Existing content-addressed asset on disk failed integrity check while promoting archive evidence.",
+          {
+            details: {
+              expectedSha256: sha256,
+              actualSha256: existingSha,
+              expectedByteLength: byteLength,
+              actualByteLength: existing.byteLength,
+            },
+          },
+        )
+      }
+    } else {
+      const tmpPath = resolveContainedPath(
+        this.paths.rootDir,
+        "assets",
+        "sha256",
+        sha256.slice(0, 2),
+        sha256.slice(2, 4),
+        `.${sha256}.${randomUUID().replaceAll("-", "").slice(0, 8)}.tmp`,
+      )
+      writeFileDurably(tmpPath, bytes)
+      try {
+        renameSync(tmpPath, targetPath)
+      } catch (err) {
+        try {
+          if (existsSync(tmpPath)) unlinkSync(tmpPath)
+        } catch {
+          // ignore
+        }
+        if (!existsSync(targetPath)) {
+          throw new CoreStoreError(
+            "INTERNAL_ERROR",
+            "Failed to promote archived evidence asset into immutable CAS storage.",
+            { retryable: true, cause: err },
+          )
+        }
+      }
+    }
+
+    return AssetRefSchema.parse({
+      assetId,
+      sha256,
+      mediaType: safeMediaType,
+      byteLength,
+    })
+  }
+
+  private extractSegmentIdsForArchiveOutput(rev: RevisionRecord): string[] {
+    const ids = new Set<string>()
+    const payload = rev.payload as Record<string, unknown>
+    if (Array.isArray(payload.segments)) {
+      for (const seg of payload.segments) {
+        if (
+          seg &&
+          typeof seg === "object" &&
+          typeof (seg as { segmentId?: unknown }).segmentId === "string"
+        ) {
+          ids.add((seg as { segmentId: string }).segmentId)
+        }
+      }
+    }
+    if (typeof payload.segmentId === "string" && payload.segmentId.length > 0) {
+      ids.add(payload.segmentId)
+    }
+    if (
+      typeof payload.sourceSegmentId === "string" &&
+      payload.sourceSegmentId.length > 0
+    ) {
+      ids.add(payload.sourceSegmentId)
+    }
+    for (const key of ["endpointA", "endpointB", "positiveOutput", "negativeOutput"]) {
+      const sub = payload[key] as { segmentId?: unknown } | undefined
+      if (sub && typeof sub.segmentId === "string" && sub.segmentId.length > 0) {
+        ids.add(sub.segmentId)
+      }
+    }
+    if (Array.isArray(payload.sourceProvenance)) {
+      for (const src of payload.sourceProvenance) {
+        if (
+          src &&
+          typeof src === "object" &&
+          typeof (src as { segmentId?: unknown }).segmentId === "string"
+        ) {
+          ids.add((src as { segmentId: string }).segmentId)
+        }
+      }
+    }
+    return [...ids].sort()
+  }
+
+  clearEphemeralCache(): {
+    readonly clearedFilesCount: number
+    readonly clearedBytes: number
+    readonly protectedArchivedAssetsCount: number
+  } {
+    this.assertOpen()
+    let clearedFilesCount = 0
+    let clearedBytes = 0
+
+    const countDir = (dir: string): void => {
+      if (!existsSync(dir)) return
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry)
+        const st = statSync(full)
+        if (st.isDirectory()) {
+          countDir(full)
+        } else if (st.isFile()) {
+          clearedFilesCount += 1
+          clearedBytes += st.size
+        }
+      }
+    }
+
+    countDir(this.paths.cacheDerivedDir)
+    if (existsSync(this.paths.cacheDerivedDir)) {
+      for (const entry of readdirSync(this.paths.cacheDerivedDir)) {
+        rmSync(join(this.paths.cacheDerivedDir, entry), {
+          recursive: true,
+          force: true,
+        })
+      }
+    }
+    mkdirSync(this.paths.cacheDerivedDir, { recursive: true })
+
+    let protectedArchivedAssetsCount = 0
+    if (this.schemaUserVersion >= 8) {
+      const row = this.db
+        .prepare(
+          "SELECT COUNT(DISTINCT asset_id) AS cnt FROM asset_retention_pins WHERE workspace_id = ?",
+        )
+        .get(this.workspaceId) as { cnt?: number } | undefined
+      protectedArchivedAssetsCount = row?.cnt ?? 0
+    }
+
+    return {
+      clearedFilesCount,
+      clearedBytes,
+      protectedArchivedAssetsCount,
+    }
+  }
+
+  getSqliteMutationCounters(): {
+    readonly jobsCount: number
+    readonly operationsCount: number
+    readonly artifactsCount: number
+    readonly revisionsCount: number
+    readonly eventsCount: number
+    readonly runEventsCount: number
+  } {
+    this.assertOpen()
+    const countOf = (table: string): number => {
+      const row = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM ${table}`)
+        .get() as { cnt?: number } | undefined
+      return row?.cnt ?? 0
+    }
+    return {
+      jobsCount: countOf("jobs"),
+      operationsCount: countOf("operations"),
+      artifactsCount: countOf("artifacts"),
+      revisionsCount: countOf("revisions"),
+      eventsCount: countOf("events"),
+      runEventsCount:
+        this.schemaUserVersion >= 7 ? countOf("research_run_events") : 0,
+    }
+  }
+
+  listResearchRunArchiveRevisions(runId: string): Array<{
+    readonly runId: string
+    readonly manifestRef: ArtifactRef
+    readonly fromSequence: number
+    readonly toSequence: number
+    readonly manifestSha256: string
+    readonly archivedBy: string
+    readonly reason: string | null
+    readonly createdAt: string
+  }> {
+    this.assertOpen()
+    if (this.schemaUserVersion < 8) return []
+    const rows = this.db
+      .prepare(
+        `SELECT run_id, manifest_artifact_id, manifest_revision,
+                from_sequence, to_sequence, manifest_sha256,
+                archived_by, reason, created_at
+         FROM research_run_archives
+         WHERE run_id = ? AND workspace_id = ?
+         ORDER BY manifest_revision ASC`,
+      )
+      .all(runId, this.workspaceId) as Array<{
+      run_id: string
+      manifest_artifact_id: string
+      manifest_revision: number
+      from_sequence: number
+      to_sequence: number
+      manifest_sha256: string
+      archived_by: string
+      reason: string | null
+      created_at: string
+    }>
+    return rows.map((row) => ({
+      runId: row.run_id,
+      manifestRef: {
+        id: row.manifest_artifact_id,
+        revision: row.manifest_revision,
+      },
+      fromSequence: row.from_sequence,
+      toSequence: row.to_sequence,
+      manifestSha256: row.manifest_sha256,
+      archivedBy: row.archived_by,
+      reason: row.reason,
+      createdAt: row.created_at,
+    }))
+  }
+
+  getLatestResearchRunArchiveRef(runId: string): ArtifactRef | null {
+    this.assertOpen()
+    const archives = this.listResearchRunArchiveRevisions(runId)
+    if (archives.length === 0) return null
+    return archives[archives.length - 1]!.manifestRef
+  }
+
+  getResearchRunArchiveByManifest(manifestRef: ArtifactRef): {
+    readonly runId: string
+    readonly projectId: string
+    readonly manifestRef: ArtifactRef
+    readonly fromSequence: number
+    readonly toSequence: number
+    readonly manifestSha256: string
+  } | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 8) return null
+    const row = this.db
+      .prepare(
+        `SELECT run_id, project_id, manifest_artifact_id, manifest_revision,
+                from_sequence, to_sequence, manifest_sha256
+         FROM research_run_archives
+         WHERE manifest_artifact_id = ? AND manifest_revision = ? AND workspace_id = ?`,
+      )
+      .get(manifestRef.id, manifestRef.revision, this.workspaceId) as
+      | {
+          run_id: string
+          project_id: string
+          manifest_artifact_id: string
+          manifest_revision: number
+          from_sequence: number
+          to_sequence: number
+          manifest_sha256: string
+        }
+      | undefined
+    if (!row) return null
+    return {
+      runId: row.run_id,
+      projectId: row.project_id,
+      manifestRef: {
+        id: row.manifest_artifact_id,
+        revision: row.manifest_revision,
+      },
+      fromSequence: row.from_sequence,
+      toSequence: row.to_sequence,
+      manifestSha256: row.manifest_sha256,
+    }
+  }
+
+  isAssetRetentionProtected(assetId: string): boolean {
+    this.assertOpen()
+    if (this.schemaUserVersion < 8) return false
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok
+         FROM asset_retention_pins
+         WHERE workspace_id = ? AND (asset_id = ? OR source_asset_id = ?)
+         LIMIT 1`,
+      )
+      .get(this.workspaceId, assetId, assetId) as { ok?: number } | undefined
+    return row?.ok === 1
+  }
+
+  getAssetAuthorizationBindings(assetId: string): {
+    readonly revisions: Array<{
+      readonly revision: RevisionRecord
+      readonly role: string
+    }>
+    readonly retentionPins: Array<{
+      readonly runId: string | null
+      readonly manifestRef: ArtifactRef
+      readonly projectId: string
+      readonly assetId: string
+      readonly sourceAssetId: string | null
+    }>
+    readonly runObservationEvents: Array<{
+      readonly runId: string
+      readonly projectId: string
+      readonly commentGrantId: string | null
+      readonly segmentIds: string[]
+    }>
+  } {
+    this.assertOpen()
+
+    // Resolve all revisions referencing this asset (directly or via promoted retention pin)
+    const revRows = this.db
+      .prepare(
+        `SELECT DISTINCT ra.artifact_id, ra.revision, ra.role
+         FROM revision_assets ra
+         WHERE ra.asset_id = ?
+         ORDER BY ra.artifact_id ASC, ra.revision ASC`,
+      )
+      .all(assetId) as Array<{
+      artifact_id: string
+      revision: number
+      role: string
+    }>
+    const revisions: Array<{ revision: RevisionRecord; role: string }> = []
+    for (const r of revRows) {
+      const rev = this.getRevision({ id: r.artifact_id, revision: r.revision })
+      if (rev) {
+        revisions.push({ revision: rev, role: r.role })
+      }
+    }
+
+    const retentionPins: Array<{
+      runId: string | null
+      manifestRef: ArtifactRef
+      projectId: string
+      assetId: string
+      sourceAssetId: string | null
+    }> = []
+    if (this.schemaUserVersion >= 8) {
+      const pinRows = this.db
+        .prepare(
+          `SELECT run_id, manifest_artifact_id, manifest_revision, project_id, asset_id, source_asset_id
+           FROM asset_retention_pins
+           WHERE workspace_id = ? AND (asset_id = ? OR source_asset_id = ?)
+           ORDER BY manifest_revision ASC`,
+        )
+        .all(this.workspaceId, assetId, assetId) as Array<{
+        run_id: string | null
+        manifest_artifact_id: string
+        manifest_revision: number
+        project_id: string
+        asset_id: string
+        source_asset_id: string | null
+      }>
+      for (const p of pinRows) {
+        retentionPins.push({
+          runId: p.run_id,
+          manifestRef: {
+            id: p.manifest_artifact_id,
+            revision: p.manifest_revision,
+          },
+          projectId: p.project_id,
+          assetId: p.asset_id,
+          sourceAssetId: p.source_asset_id,
+        })
+      }
+    }
+
+    const runObservationEvents: Array<{
+      runId: string
+      projectId: string
+      commentGrantId: string | null
+      segmentIds: string[]
+    }> = []
+    if (this.schemaUserVersion >= 7) {
+      const evtRows = this.db
+        .prepare(
+          `SELECT e.run_id, e.project_id, r.comment_grant_id, e.observation_ref_json
+           FROM research_run_events e
+           JOIN research_runs r ON r.run_id = e.run_id
+           WHERE e.workspace_id = ? AND e.observation_ref_json IS NOT NULL`,
+        )
+        .all(this.workspaceId) as Array<{
+        run_id: string
+        project_id: string
+        comment_grant_id: string | null
+        observation_ref_json: string
+      }>
+      for (const row of evtRows) {
+        try {
+          const parsed = JSON.parse(row.observation_ref_json) as {
+            imageAssetId?: unknown
+            segmentIds?: unknown
+          }
+          if (parsed.imageAssetId === assetId) {
+            const segIds = Array.isArray(parsed.segmentIds)
+              ? parsed.segmentIds.filter(
+                  (s): s is string => typeof s === "string" && s.length > 0,
+                )
+              : []
+            runObservationEvents.push({
+              runId: row.run_id,
+              projectId: row.project_id,
+              commentGrantId: row.comment_grant_id,
+              segmentIds: segIds,
+            })
+          }
+        } catch {
+          // ignore malformed json
+        }
+      }
+    }
+
+    return { revisions, retentionPins, runObservationEvents }
+  }
+
+  archiveResearchRun<TOutput extends Record<string, unknown>>(input: {
+    readonly projectId: string
+    readonly runId: string
+    readonly manifestArtifactId?: string
+    readonly toSequence?: number
+    readonly actorId: string
+    readonly reason?: string | null
+    readonly environmentVersion?: string
+    readonly evidenceMetadata?: Readonly<
+      Record<string, RunArchiveEvidenceOverride>
+    >
+    readonly idempotencyKey?: string | null
+    readonly inputHash?: string | null
+    readonly operationVersion?: string
+    readonly buildOutput: (archived: {
+      readonly manifestRef: ArtifactRef
+      readonly manifestSha256: string
+      readonly manifest: ResearchRunManifestPayload
+      readonly pinnedAssetCount: number
+      readonly retentionPinIds: readonly string[]
+    }) => TOutput
+  }): {
+    readonly manifestRef: ArtifactRef
+    readonly manifestSha256: string
+    readonly manifest: ResearchRunManifestPayload
+    readonly pinnedAssetCount: number
+    readonly retentionPinIds: readonly string[]
+    readonly output: TOutput
+    readonly receipt: OperationReceipt | null
+    readonly replayed: boolean
+  } {
+    this.assertOpen()
+    if (this.schemaUserVersion < 8) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_SCHEMA_VERSION",
+        "Research run archiving requires workspace schema version >= 8.",
+      )
+    }
+
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const runId = assertSafeSegment(input.runId, "runId")
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const operationVersion = input.operationVersion ?? "1.0.0"
+
+    // Fast-path idempotency replay before any asset promotion or writes
+    if (input.idempotencyKey && input.inputHash) {
+      const existingReceipt = this.findOperationReceiptRow({
+        scopeKey: projectId,
+        projectId,
+        actorId,
+        operationName: "run.archive",
+        idempotencyKey: input.idempotencyKey,
+      })
+      if (existingReceipt) {
+        if (existingReceipt.input_hash !== input.inputHash) {
+          throw new CoreStoreError(
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency key "${input.idempotencyKey}" for operation "run.archive" was already used with different input parameters.`,
+            {
+              details: {
+                operationId: "run.archive",
+                idempotencyKey: input.idempotencyKey,
+                existingOperationId: existingReceipt.operation_id,
+              },
+            },
+          )
+        }
+        const replayedReceipt = this.rowToOperationReceipt(existingReceipt, true)
+        const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+        const parsedOut = replayedOutput as unknown as {
+          manifestRef: ArtifactRef
+          manifestSha256: string
+          manifest: ResearchRunManifestPayload
+          pinnedAssetCount: number
+          retentionPinIds: string[]
+        }
+        return {
+          manifestRef: parsedOut.manifestRef,
+          manifestSha256: parsedOut.manifestSha256,
+          manifest: parsedOut.manifest,
+          pinnedAssetCount: parsedOut.pinnedAssetCount ?? 0,
+          retentionPinIds: parsedOut.retentionPinIds ?? [],
+          output: replayedOutput,
+          receipt: replayedReceipt,
+          replayed: true,
+        }
+      }
+    }
+
+    const run = this.getResearchRun(runId)
+    if (!run) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Research run "${runId}" does not exist.`,
+        { details: { reason: "RUN_NOT_FOUND", runId } },
+      )
+    }
+    if (run.projectId !== projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Research run "${runId}" does not belong to project "${projectId}".`,
+        { details: { reason: "CROSS_PROJECT_RUN", runId, projectId } },
+      )
+    }
+
+    const manifestArtifactId = input.manifestArtifactId
+      ? assertSafeSegment(input.manifestArtifactId, "manifestArtifactId")
+      : run.latestArchiveRef?.id ?? `run-archive-${runId}`
+
+    const existingManifestArtifact = this.getArtifact(manifestArtifactId)
+    if (existingManifestArtifact) {
+      if (existingManifestArtifact.projectId !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Archive manifest artifact "${manifestArtifactId}" does not belong to project "${projectId}".`,
+          {
+            details: {
+              reason: "CROSS_PROJECT_ARTIFACT",
+              artifactId: manifestArtifactId,
+              projectId,
+            },
+          },
+        )
+      }
+      if (existingManifestArtifact.kind !== "research-run") {
+        throw new CoreStoreError(
+          "REVISION_CONFLICT",
+          `Artifact "${manifestArtifactId}" already exists with kind "${existingManifestArtifact.kind}", expected "research-run".`,
+          {
+            details: {
+              reason: "ARTIFACT_KIND_MISMATCH",
+              artifactId: manifestArtifactId,
+              kind: existingManifestArtifact.kind,
+            },
+          },
+        )
+      }
+    }
+
+    // Carry forward prior archived evidence metadata if available (so late verdict re-archive works even after ephemeral cache clear)
+    const priorEvidenceByObsId = new Map<string, ResearchRunObservationEvidence>()
+    if (run.latestArchiveRef) {
+      const priorRev = this.getRevision(run.latestArchiveRef)
+      if (priorRev && priorRev.kind === "research-run") {
+        const parsedPrior = ResearchRunManifestPayloadSchema.safeParse(
+          priorRev.payload,
+        )
+        if (parsedPrior.success) {
+          for (const ev of parsedPrior.data.observationEvidence) {
+            priorEvidenceByObsId.set(ev.observationId, ev)
+          }
+        }
+      }
+    }
+
+    const allEvents = this.listResearchRunEvents(runId, {
+      afterSeq: 0,
+      limit: 10_000,
+    })
+    if (allEvents.length === 0) {
+      throw new CoreStoreError(
+        "REVISION_CONFLICT",
+        `Research run "${runId}" has no recorded events to archive.`,
+        { details: { reason: "RUN_EMPTY", runId } },
+      )
+    }
+
+    const maxAvailableSeq = allEvents[allEvents.length - 1]!.seq
+    const toSequence = input.toSequence ?? maxAvailableSeq
+    if (toSequence < 1 || toSequence > maxAvailableSeq) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Requested archive toSequence (${toSequence}) is outside run "${runId}" sequence range 1..${maxAvailableSeq}.`,
+        {
+          details: {
+            runId,
+            requestedToSequence: toSequence,
+            maxAvailableSeq,
+          },
+        },
+      )
+    }
+
+    const selectedEvents = allEvents.filter((evt) => evt.seq <= toSequence)
+    const fromSequence = selectedEvents[0]!.seq
+    const effectiveToSequence = selectedEvents[selectedEvents.length - 1]!.seq
+    const defaultEnvVersion =
+      input.environmentVersion?.trim() ||
+      `node-${process.versions.node}/sqlite-v${this.schemaUserVersion}`
+    const defaultAlgVersion = "medical-spatial-core-run-v1"
+    const now = this.nowFn()
+
+    const promotedAssets = new Map<
+      string,
+      {
+        readonly asset: AssetRef
+        readonly role: string
+        readonly sourceAssetId: string | null
+      }
+    >()
+    const sourceRefsMap = new Map<string, ArtifactRef>()
+    for (const pinned of run.inputRevisions) {
+      sourceRefsMap.set(
+        `${pinned.artifact.id}@${pinned.artifact.revision}`,
+        pinned.artifact,
+      )
+    }
+
+    const stepRecords: ResearchRunArchiveStepRecord[] = []
+    const observationEvidence: ResearchRunObservationEvidence[] = []
+    const outputArtifactsMap = new Map<
+      string,
+      ResearchRunArchivedOutputArtifact
+    >()
+    const reviewIdSet = new Set<string>(run.linkedReviewIds)
+    const reviewLinkedSeq = new Map<string, number>()
+    const reviewVerdictSeq = new Map<string, number>()
+    const runExceptions: ResearchRunEvidenceAnomaly[] = []
+    const runAnomalies: ResearchRunEvidenceAnomaly[] = []
+
+    let totalDurationMs = 0
+    let totalFrames = 0
+    let totalPixels = 0
+    let totalEvidenceBytes = 0
+
+    for (const evt of selectedEvents) {
+      const outputContentDigests: Record<string, string> = {}
+      for (const inp of evt.inputs) {
+        if (this.getRevision(inp)) {
+          sourceRefsMap.set(`${inp.id}@${inp.revision}`, inp)
+        }
+      }
+      for (const outRef of evt.outputs) {
+        const outRev = this.getRevision(outRef)
+        if (outRev) {
+          sourceRefsMap.set(`${outRef.id}@${outRef.revision}`, outRef)
+          outputContentDigests[`${outRef.id}@${outRef.revision}`] =
+            outRev.contentSha256
+          const outKey = `${outRef.id}@${outRef.revision}`
+          if (!outputArtifactsMap.has(outKey)) {
+            const pinnedIds: string[] = []
+            for (const a of outRev.assets) {
+              pinnedIds.push(a.assetId)
+              if (!promotedAssets.has(a.assetId)) {
+                promotedAssets.set(a.assetId, {
+                  asset: a,
+                  role: "output-evidence",
+                  sourceAssetId: null,
+                })
+              }
+            }
+            outputArtifactsMap.set(
+              outKey,
+              ResearchRunArchivedOutputArtifactSchema.parse({
+                artifact: outRef,
+                kind: outRev.kind,
+                contentSha256: outRev.contentSha256,
+                segmentIds: this.extractSegmentIdsForArchiveOutput(outRev),
+                producedAtSeq: evt.seq,
+                stepId: evt.stepId,
+                operationId: evt.operationId,
+                pinnedAssetIds: pinnedIds,
+              }),
+            )
+          }
+        }
+      }
+
+      if (evt.reviewId) {
+        reviewIdSet.add(evt.reviewId)
+        if (!reviewLinkedSeq.has(evt.reviewId)) {
+          reviewLinkedSeq.set(evt.reviewId, evt.seq)
+        }
+        if (evt.eventKind === "review.verdict_linked") {
+          reviewVerdictSeq.set(evt.reviewId, evt.seq)
+        }
+      }
+
+      if (evt.durationMs !== null) {
+        totalDurationMs += evt.durationMs
+      }
+
+      if (evt.errorCode || evt.errorMessage) {
+        runExceptions.push(
+          ResearchRunEvidenceAnomalySchema.parse({
+            code: evt.errorCode ?? "STEP_ERROR",
+            message:
+              evt.errorMessage ??
+              `Step "${evt.stepId}" (${evt.operationId}) recorded status "${evt.stepStatus}".`,
+            severity: evt.stepStatus === "failed" ? "error" : "warning",
+          }),
+        )
+      }
+
+      const stripVolatileForStepDigest = (val: unknown): unknown => {
+        if (val === null || val === undefined || typeof val !== "object") {
+          return val
+        }
+        if (Array.isArray(val)) {
+          return val.map((item) => stripVolatileForStepDigest(item))
+        }
+        const volatileKeys = new Set([
+          "artifactId",
+          "id",
+          "revision",
+          "operationId",
+          "measurementId",
+          "observationId",
+          "createdAt",
+          "updatedAt",
+          "computedAt",
+          "completedAt",
+          "archivedAt",
+          "provenance",
+          "jobId",
+          "receiptOperationId",
+        ])
+        const out: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (volatileKeys.has(k)) continue
+          out[k] = stripVolatileForStepDigest(v)
+        }
+        return out
+      }
+
+      let outputResultDigestSha256: string | null = null
+      if (evt.receiptOperationId) {
+        const linkedReceipt = this.getOperationReceiptById(
+          evt.receiptOperationId,
+        )
+        if (linkedReceipt?.result) {
+          outputResultDigestSha256 = sha256CanonicalJson(
+            stripVolatileForStepDigest(linkedReceipt.result),
+          )
+        }
+      }
+      if (!outputResultDigestSha256) {
+        const rawExpectedDigest = evt.params.expectedOutputDigestSha256
+        if (
+          typeof rawExpectedDigest === "string" &&
+          SHA256_RE.test(rawExpectedDigest)
+        ) {
+          outputResultDigestSha256 = rawExpectedDigest
+        } else if (
+          evt.params.expectedOutput !== undefined &&
+          evt.params.expectedOutput !== null &&
+          typeof evt.params.expectedOutput === "object"
+        ) {
+          outputResultDigestSha256 = sha256CanonicalJson(
+            stripVolatileForStepDigest(evt.params.expectedOutput),
+          )
+        }
+      }
+
+      stepRecords.push(
+        ResearchRunArchiveStepRecordSchema.parse({
+          seq: evt.seq,
+          eventId: evt.eventId,
+          eventKind: evt.eventKind,
+          stepId: evt.stepId,
+          parentStepId: evt.parentStepId,
+          operationId: evt.operationId,
+          operationVersion: evt.operationVersion,
+          stepStatus: evt.stepStatus,
+          actorId: evt.actorId,
+          params: evt.params,
+          inputs: evt.inputs,
+          outputs: evt.outputs,
+          outputContentDigests,
+          outputResultDigestSha256,
+          receiptOperationId: evt.receiptOperationId,
+          jobId: evt.jobId,
+          reviewId: evt.reviewId,
+          observationId: evt.observationRef?.observationId ?? null,
+          algorithmVersion:
+            evt.observationRef?.algorithmVersion ??
+            (evt.operationVersion
+              ? `${evt.operationId}@${evt.operationVersion}`
+              : defaultAlgVersion),
+          engineVersion:
+            evt.observationRef?.engineVersion ?? CORE_ENGINE_VERSION,
+          environmentVersion:
+            evt.observationRef?.environmentVersion ?? defaultEnvVersion,
+          durationMs: evt.durationMs,
+          errorCode: evt.errorCode,
+          errorMessage: evt.errorMessage,
+          createdAt: evt.createdAt,
+        }),
+      )
+
+      if (evt.observationRef) {
+        const obsRef = evt.observationRef
+        const override = input.evidenceMetadata?.[obsRef.observationId]
+        const prior = priorEvidenceByObsId.get(obsRef.observationId)
+
+        let pinnedAsset: ResearchRunPinnedAsset | null = null
+        let detectedDims: { widthPx: number; heightPx: number } | null = null
+        const evExceptions: ResearchRunEvidenceAnomaly[] = []
+        const evAnomalies: ResearchRunEvidenceAnomaly[] = [
+          ...(obsRef.anomalies ?? []),
+          ...(override?.anomalies ?? []),
+        ]
+
+        if (obsRef.imageAssetId) {
+          const readInfo = this.getAssetDiskPath(obsRef.imageAssetId)
+          if (readInfo && existsSync(readInfo.diskPath)) {
+            const rawBytes = readFileSync(readInfo.diskPath)
+            const promoted = this.promoteBytesToImmutableCas(
+              rawBytes,
+              readInfo.asset.mediaType,
+            )
+            if (promoted.mediaType === "image/png") {
+              detectedDims = this.parsePngDimensions(rawBytes)
+            }
+            const sourceAssetId =
+              obsRef.imageAssetId !== promoted.assetId
+                ? obsRef.imageAssetId
+                : null
+            promotedAssets.set(promoted.assetId, {
+              asset: promoted,
+              role: "observation-evidence",
+              sourceAssetId,
+            })
+            pinnedAsset = ResearchRunPinnedAssetSchema.parse({
+              assetId: promoted.assetId,
+              sourceAssetId,
+              sha256: promoted.sha256,
+              byteLength: promoted.byteLength,
+              mediaType: promoted.mediaType,
+              retentionProtected: true,
+              retentionPinId: null,
+            })
+          } else if (prior?.pinnedAsset) {
+            pinnedAsset = prior.pinnedAsset
+            promotedAssets.set(prior.pinnedAsset.assetId, {
+              asset: AssetRefSchema.parse({
+                assetId: prior.pinnedAsset.assetId,
+                sha256: prior.pinnedAsset.sha256,
+                mediaType: prior.pinnedAsset.mediaType,
+                byteLength: prior.pinnedAsset.byteLength,
+              }),
+              role: "observation-evidence",
+              sourceAssetId: prior.pinnedAsset.sourceAssetId,
+            })
+          } else {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Cannot archive observation "${obsRef.observationId}": referenced asset "${obsRef.imageAssetId}" is missing from storage.`,
+              {
+                details: {
+                  reason: "EVIDENCE_MISSING",
+                  observationId: obsRef.observationId,
+                  assetId: obsRef.imageAssetId,
+                },
+              },
+            )
+          }
+        } else if (prior?.pinnedAsset) {
+          pinnedAsset = prior.pinnedAsset
+        }
+
+        const explicitRecipe =
+          override?.reconstructionRecipe ??
+          obsRef.reconstructionRecipe ??
+          prior?.reconstructionRecipe ??
+          null
+
+        let reconstructionRecipe = explicitRecipe
+        if (!reconstructionRecipe && !pinnedAsset) {
+          // Synthesize exact canonical deterministic reconstruction recipe when no image asset is attached
+          const recipeInputs =
+            evt.inputs.length > 0
+              ? evt.inputs
+              : run.inputRevisions.map((r) => r.artifact)
+          const recipeParams = {
+            ...evt.params,
+            ...(obsRef.plane ? { plane: obsRef.plane } : {}),
+            ...(obsRef.sliceIndex !== undefined
+              ? { sliceIndex: obsRef.sliceIndex }
+              : {}),
+          }
+          const canonicalDigestSha256 = sha256CanonicalJson({
+            operationId: evt.operationId,
+            operationVersion: evt.operationVersion ?? "1.0.0",
+            inputRefs: recipeInputs,
+            params: recipeParams,
+          })
+          reconstructionRecipe = {
+            operationId: evt.operationId,
+            operationVersion: evt.operationVersion ?? "1.0.0",
+            inputRefs: recipeInputs,
+            params: recipeParams,
+            canonicalDigestSha256,
+          }
+        }
+
+        const pinMode =
+          pinnedAsset && reconstructionRecipe
+            ? "pinned_asset_and_recipe"
+            : pinnedAsset
+              ? "pinned_asset"
+              : "deterministic_recipe"
+
+        const widthPx =
+          override?.widthPx ??
+          obsRef.widthPx ??
+          detectedDims?.widthPx ??
+          prior?.actualOutputDimensions.widthPx ??
+          null
+        const heightPx =
+          override?.heightPx ??
+          obsRef.heightPx ??
+          detectedDims?.heightPx ??
+          prior?.actualOutputDimensions.heightPx ??
+          null
+        const frameCount =
+          override?.frameCount ??
+          obsRef.frameCount ??
+          prior?.actualOutputDimensions.frameCount ??
+          1
+        const pixelCount =
+          obsRef.pixelCount ??
+          (widthPx !== null && heightPx !== null
+            ? widthPx * heightPx * Math.max(1, frameCount)
+            : prior?.actualOutputDimensions.pixelCount ?? null)
+
+        const spatialMapping =
+          override?.spatialMapping ??
+          obsRef.spatialMapping ??
+          prior?.spatialMapping ?? {
+            frameId: null,
+            plane: obsRef.plane ?? null,
+            sliceIndex: obsRef.sliceIndex ?? null,
+            pixelConvention: pinnedAsset ? "zero-based pixel center" : null,
+            originLPS: null,
+            stepULPS: null,
+            stepVLPS: null,
+            actualVoxelBounds: null,
+            requestedVoxelBounds: null,
+            clipped: null,
+            missingFrameFlag: null,
+            windowWidth: null,
+            windowLevel: null,
+            transformsApplied: null,
+          }
+
+        if (spatialMapping.clipped === true) {
+          evAnomalies.push(
+            ResearchRunEvidenceAnomalySchema.parse({
+              code: "OBSERVATION_CLIPPED",
+              message: `Observation "${obsRef.observationId}" bounds were clipped to volume edges.`,
+              severity: "info",
+            }),
+          )
+        }
+        if (spatialMapping.missingFrameFlag === true) {
+          evAnomalies.push(
+            ResearchRunEvidenceAnomalySchema.parse({
+              code: "MISSING_FRAME",
+              message: `Observation "${obsRef.observationId}" reported missingFrameFlag=true.`,
+              severity: "warning",
+            }),
+          )
+        }
+        if (evt.errorCode || evt.errorMessage) {
+          evExceptions.push(
+            ResearchRunEvidenceAnomalySchema.parse({
+              code: evt.errorCode ?? "OBSERVATION_STEP_ERROR",
+              message:
+                evt.errorMessage ??
+                `Observation step "${evt.stepId}" reported an error.`,
+              severity: "error",
+            }),
+          )
+        }
+
+        const exportScope = obsRef.imageAssetId
+          ? this.getExportAssetScope(obsRef.imageAssetId)
+          : null
+        const segmentIds = [
+          ...new Set([
+            ...(override?.segmentIds ?? []),
+            ...(obsRef.segmentIds ?? []),
+            ...(exportScope?.segmentIds ?? []),
+            ...(prior?.segmentIds ?? []),
+          ]),
+        ].sort()
+
+        const evDurationMs =
+          override?.durationMs ??
+          obsRef.durationMs ??
+          evt.durationMs ??
+          prior?.cost.durationMs ??
+          null
+        const evByteLength =
+          pinnedAsset?.byteLength ?? prior?.cost.byteLength ?? null
+
+        totalFrames += frameCount
+        if (pixelCount !== null) totalPixels += pixelCount
+        if (evByteLength !== null) totalEvidenceBytes += evByteLength
+        for (const a of evAnomalies) {
+          runAnomalies.push(a)
+        }
+
+        observationEvidence.push(
+          ResearchRunObservationEvidenceSchema.parse({
+            evidenceId: `ev-${evt.seq}-${obsRef.observationId}`,
+            observationId: obsRef.observationId,
+            stepSeq: evt.seq,
+            stepId: evt.stepId,
+            label: obsRef.label ?? prior?.label ?? null,
+            pinMode,
+            pinnedAsset,
+            reconstructionRecipe,
+            segmentIds,
+            actualOutputDimensions: {
+              widthPx,
+              heightPx,
+              frameCount,
+              pixelCount,
+            },
+            spatialMapping,
+            algorithmVersion:
+              override?.algorithmVersion ??
+              obsRef.algorithmVersion ??
+              prior?.algorithmVersion ??
+              (evt.operationVersion
+                ? `${evt.operationId}@${evt.operationVersion}`
+                : defaultAlgVersion),
+            engineVersion:
+              override?.engineVersion ??
+              obsRef.engineVersion ??
+              prior?.engineVersion ??
+              CORE_ENGINE_VERSION,
+            environmentVersion:
+              override?.environmentVersion ??
+              obsRef.environmentVersion ??
+              prior?.environmentVersion ??
+              defaultEnvVersion,
+            cost: {
+              durationMs: evDurationMs,
+              frameCount,
+              pixelCount,
+              byteLength: evByteLength,
+            },
+            exceptions: evExceptions,
+            anomalies: evAnomalies,
+          }),
+        )
+      }
+    }
+
+    const reviewRefs = [...reviewIdSet].sort()
+    const verdictSnapshots: ResearchRunVerdictSnapshot[] = []
+    for (const reviewId of reviewRefs) {
+      const review = this.getReviewRequest(reviewId)
+      if (!review) continue
+      const approvedHeadAtSnapshot = this.getApprovedHead(review.artifactId)
+      verdictSnapshots.push(
+        ResearchRunVerdictSnapshotSchema.parse({
+          reviewId: review.reviewId,
+          draftId: review.draftId,
+          candidate: review.candidate,
+          contentHash: review.contentHash,
+          status: review.status,
+          decidedBy: review.decidedBy ?? null,
+          decidedAt: review.decidedAt ?? null,
+          decisionReason: review.decisionReason ?? null,
+          approvedHeadAtSnapshot,
+          linkedAtSeq: reviewLinkedSeq.get(review.reviewId) ?? null,
+          verdictEventSeq: reviewVerdictSeq.get(review.reviewId) ?? null,
+        }),
+      )
+    }
+
+    const costSummary: ResearchRunArchiveCostSummary =
+      ResearchRunArchiveCostSummarySchema.parse({
+        totalDurationMs,
+        totalFrames,
+        totalPixels,
+        totalEvidenceBytes,
+        stepCount: stepRecords.length,
+        observationCount: observationEvidence.length,
+      })
+
+    const manifestPayload: ResearchRunManifestPayload =
+      ResearchRunManifestPayloadSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        kind: "research-run",
+        runId: run.runId,
+        workspaceId: this.workspaceId,
+        projectId,
+        title: run.title,
+        question: run.question,
+        initiatorActorId: run.initiatorActorId,
+        initiatorActorType: run.initiatorActorType,
+        runStatus: run.status,
+        terminalReason: run.terminalReason,
+        sequenceRange: {
+          fromSequence,
+          toSequence: effectiveToSequence,
+        },
+        sourceCommentId: run.commentId,
+        deliveryId: run.deliveryId,
+        commentGrantId: run.commentGrantId,
+        derivedFromRunId: run.derivedFromRunId ?? null,
+        sourceManifestRef: run.sourceManifestRef ?? null,
+        algorithmVersion: defaultAlgVersion,
+        engineVersion: CORE_ENGINE_VERSION,
+        environmentVersion: defaultEnvVersion,
+        inputRevisions: run.inputRevisions,
+        stepRecords,
+        observationEvidence,
+        outputArtifacts: [...outputArtifactsMap.values()],
+        reviewRefs,
+        verdictSnapshots,
+        linkedJobs: this.listResearchRunJobs(runId),
+        toolAuthorizationAtArchive: this.buildResearchRunToolAuthorization(run),
+        costSummary,
+        exceptions: runExceptions,
+        anomalies: runAnomalies,
+        archivedBy: actorId,
+        archiveReason: input.reason?.trim() || null,
+        archivedAt: now,
+      })
+
+    // Pre-allocate retention pin IDs so the immutable CAS manifest JSON & revisions.payload_json match bit-for-bit
+    const retentionPinIds: string[] = []
+    const pinIdByAssetId = new Map<string, string>()
+    for (const entry of promotedAssets.values()) {
+      const pinId = `rpin-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+      retentionPinIds.push(pinId)
+      pinIdByAssetId.set(entry.asset.assetId, pinId)
+    }
+    const manifestPinId = `rpin-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    retentionPinIds.push(manifestPinId)
+
+    const finalizedManifest: ResearchRunManifestPayload =
+      ResearchRunManifestPayloadSchema.parse({
+        ...manifestPayload,
+        observationEvidence: manifestPayload.observationEvidence.map((ev) =>
+          ev.pinnedAsset
+            ? {
+                ...ev,
+                pinnedAsset: {
+                  ...ev.pinnedAsset,
+                  retentionPinId:
+                    pinIdByAssetId.get(ev.pinnedAsset.assetId) ?? null,
+                },
+              }
+            : ev,
+        ),
+      })
+
+    const finalizedManifestJson = canonicalJsonStringify(finalizedManifest)
+    const manifestSha256 = sha256CanonicalJson(finalizedManifest)
+
+    // Promote canonical manifest JSON itself as an immutable CAS asset too
+    const manifestJsonBytes = new TextEncoder().encode(finalizedManifestJson)
+    const manifestAsset = this.promoteBytesToImmutableCas(
+      manifestJsonBytes,
+      "application/json",
+    )
+
+    const operationId = `op-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+    let emittedWorkspaceEvent: WorkspaceEvent | null = null
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      if (input.idempotencyKey && input.inputHash) {
+        const txExisting = this.findOperationReceiptRow({
+          scopeKey: projectId,
+          projectId,
+          actorId,
+          operationName: "run.archive",
+          idempotencyKey: input.idempotencyKey,
+        })
+        if (txExisting) {
+          if (txExisting.input_hash !== input.inputHash) {
+            throw new CoreStoreError(
+              "IDEMPOTENCY_CONFLICT",
+              `Idempotency key "${input.idempotencyKey}" for operation "run.archive" was already used with different input parameters.`,
+              {
+                details: {
+                  operationId: "run.archive",
+                  idempotencyKey: input.idempotencyKey,
+                  existingOperationId: txExisting.operation_id,
+                },
+              },
+            )
+          }
+          const replayedReceipt = this.rowToOperationReceipt(txExisting, true)
+          const replayedOutput = (replayedReceipt.result ?? {}) as TOutput
+          const parsedOut = replayedOutput as unknown as {
+            manifestRef: ArtifactRef
+            manifestSha256: string
+            manifest: ResearchRunManifestPayload
+            pinnedAssetCount: number
+            retentionPinIds: string[]
+          }
+          this.db.exec("COMMIT;")
+          return {
+            manifestRef: parsedOut.manifestRef,
+            manifestSha256: parsedOut.manifestSha256,
+            manifest: parsedOut.manifest,
+            pinnedAssetCount: parsedOut.pinnedAssetCount ?? 0,
+            retentionPinIds: parsedOut.retentionPinIds ?? [],
+            output: replayedOutput,
+            receipt: replayedReceipt,
+            replayed: true,
+          }
+        }
+      }
+
+      const artRow = this.db
+        .prepare(
+          "SELECT artifact_id, project_id, kind, latest_revision FROM artifacts WHERE artifact_id = ?",
+        )
+        .get(manifestArtifactId) as
+        | {
+            artifact_id: string
+            project_id: string
+            kind: string
+            latest_revision: number
+          }
+        | undefined
+
+      let nextRevision = 1
+      let parentRevision: number | null = null
+      if (artRow) {
+        if (artRow.project_id !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Archive manifest artifact "${manifestArtifactId}" does not belong to project "${projectId}".`,
+            {
+              details: {
+                reason: "CROSS_PROJECT_ARTIFACT",
+                artifactId: manifestArtifactId,
+                projectId,
+              },
+            },
+          )
+        }
+        parentRevision = artRow.latest_revision
+        nextRevision = artRow.latest_revision + 1
+        this.db
+          .prepare(
+            "UPDATE artifacts SET latest_revision = ?, updated_at = ? WHERE artifact_id = ?",
+          )
+          .run(nextRevision, now, manifestArtifactId)
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO artifacts (
+              artifact_id, workspace_id, project_id, kind, name, latest_revision, created_at, updated_at
+            ) VALUES (?, ?, ?, 'research-run', ?, 1, ?, ?)`,
+          )
+          .run(
+            manifestArtifactId,
+            this.workspaceId,
+            projectId,
+            `Research Run Archive ${run.runId}`,
+            now,
+            now,
+          )
+      }
+
+      // Ensure manifest asset + all promoted evidence assets exist in assets table
+      const upsertAssetStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO assets (asset_id, sha256, media_type, byte_length, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      upsertAssetStmt.run(
+        manifestAsset.assetId,
+        manifestAsset.sha256,
+        manifestAsset.mediaType,
+        manifestAsset.byteLength,
+        now,
+      )
+      for (const entry of promotedAssets.values()) {
+        upsertAssetStmt.run(
+          entry.asset.assetId,
+          entry.asset.sha256,
+          entry.asset.mediaType,
+          entry.asset.byteLength,
+          now,
+        )
+      }
+
+      const provenance: Provenance = ProvenanceSchema.parse({
+        operationId,
+        operationVersion,
+        engineVersion: CORE_ENGINE_VERSION,
+        parametersHash: sha256CanonicalJson({
+          runId,
+          manifestArtifactId,
+          fromSequence,
+          toSequence: effectiveToSequence,
+          reason: input.reason ?? null,
+        }),
+        actorId,
+        createdAt: now,
+      })
+
+      this.db
+        .prepare(
+          `INSERT INTO revisions (
+            artifact_id, revision, workspace_id, project_id, kind, name,
+            parent_revision, spatial_json, payload_json, provenance_json,
+            content_sha256, created_at
+          ) VALUES (?, ?, ?, ?, 'research-run', ?, ?, NULL, ?, ?, ?, ?)`,
+        )
+        .run(
+          manifestArtifactId,
+          nextRevision,
+          this.workspaceId,
+          projectId,
+          `Research Run Archive ${run.runId}`,
+          parentRevision,
+          finalizedManifestJson,
+          JSON.stringify(provenance),
+          manifestSha256,
+          now,
+        )
+
+      const insertRevAsset = this.db.prepare(
+        `INSERT OR IGNORE INTO revision_assets (artifact_id, revision, role, asset_id, media_type)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      insertRevAsset.run(
+        manifestArtifactId,
+        nextRevision,
+        "manifest",
+        manifestAsset.assetId,
+        manifestAsset.mediaType,
+      )
+      for (const entry of promotedAssets.values()) {
+        insertRevAsset.run(
+          manifestArtifactId,
+          nextRevision,
+          entry.role,
+          entry.asset.assetId,
+          entry.asset.mediaType,
+        )
+      }
+
+      const insertSourceEdge = this.db.prepare(
+        `INSERT OR IGNORE INTO source_edges (
+          artifact_id, revision, source_artifact_id, source_revision, relation
+        ) VALUES (?, ?, ?, ?, 'archived-from')`,
+      )
+      for (const src of sourceRefsMap.values()) {
+        insertSourceEdge.run(
+          manifestArtifactId,
+          nextRevision,
+          src.id,
+          src.revision,
+        )
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO research_run_archives (
+            run_id, manifest_artifact_id, manifest_revision, workspace_id, project_id,
+            from_sequence, to_sequence, manifest_sha256, archived_by, reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          manifestArtifactId,
+          nextRevision,
+          this.workspaceId,
+          projectId,
+          fromSequence,
+          effectiveToSequence,
+          manifestSha256,
+          actorId,
+          input.reason?.trim() || null,
+          now,
+        )
+
+      const insertPin = this.db.prepare(
+        `INSERT INTO asset_retention_pins (
+          pin_id, workspace_id, project_id, run_id,
+          manifest_artifact_id, manifest_revision, asset_id, source_asset_id,
+          retention_policy, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'research-run-archive', ?)`,
+      )
+      insertPin.run(
+        manifestPinId,
+        this.workspaceId,
+        projectId,
+        runId,
+        manifestArtifactId,
+        nextRevision,
+        manifestAsset.assetId,
+        null,
+        now,
+      )
+      for (const entry of promotedAssets.values()) {
+        const pinId = pinIdByAssetId.get(entry.asset.assetId)!
+        insertPin.run(
+          pinId,
+          this.workspaceId,
+          projectId,
+          runId,
+          manifestArtifactId,
+          nextRevision,
+          entry.asset.assetId,
+          entry.sourceAssetId,
+          now,
+        )
+      }
+
+      this.db
+        .prepare(
+          `UPDATE research_runs
+           SET latest_archive_artifact_id = ?, latest_archive_revision = ?, updated_at = ?
+           WHERE run_id = ? AND workspace_id = ?`,
+        )
+        .run(manifestArtifactId, nextRevision, now, runId, this.workspaceId)
+
+      const manifestRef: ArtifactRef = {
+        id: manifestArtifactId,
+        revision: nextRevision,
+      }
+      const pinnedAssetCount = promotedAssets.size + 1
+
+      const output = input.buildOutput({
+        manifestRef,
+        manifestSha256,
+        manifest: finalizedManifest,
+        pinnedAssetCount,
+        retentionPinIds,
+      })
+
+      let receipt: OperationReceipt | null = null
+      if (input.idempotencyKey && input.inputHash) {
+        this.insertOperationRowInTx({
+          operationId,
+          scopeKey: projectId,
+          projectId,
+          actorId,
+          operationName: "run.archive",
+          operationVersion,
+          idempotencyKey: input.idempotencyKey,
+          inputHash: input.inputHash,
+          artifactId: manifestArtifactId,
+          artifactRevision: nextRevision,
+          resultJson: JSON.stringify(output),
+          createdAt: now,
+          completedAt: now,
+        })
+        receipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          operationName: "run.archive",
+          operationVersion,
+          workspaceId: this.workspaceId,
+          projectId,
+          actorId,
+          idempotencyKey: input.idempotencyKey,
+          inputHash: input.inputHash,
+          status: "succeeded",
+          artifactRef: manifestRef,
+          result: output,
+          error: null,
+          replayed: false,
+          createdAt: now,
+          completedAt: now,
+        })
+      }
+
+      emittedWorkspaceEvent = this.insertEventRowInTx({
+        projectId,
+        eventType: "run.archived",
+        operationId,
+        artifactRef: manifestRef,
+        actorId,
+        payload: {
+          runId,
+          manifestRef,
+          manifestSha256,
+          sequenceRange: finalizedManifest.sequenceRange,
+          pinnedAssetCount,
+        },
+        createdAt: now,
+      })
+
+      this.db.exec("COMMIT;")
+
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+
+      return {
+        manifestRef,
+        manifestSha256,
+        manifest: finalizedManifest,
+        pinnedAssetCount,
+        retentionPinIds,
+        output,
+        receipt,
+        replayed: false,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to archive research run in SQLite transaction.",
+        { cause: err },
+      )
+    }
+  }
+
+  private syncLateVerdictToArchivedRuns(input: {
+    readonly reviewId: string
+    readonly projectId: string
+    readonly actorId: string
+    readonly decision: "approved" | "rejected"
+    readonly reason: string | null
+    readonly approvedHead: ArtifactRef | null
+  }): void {
+    if (this.closed || this.schemaUserVersion < 8) return
+    const linkedRuns = this.db
+      .prepare(
+        `SELECT DISTINCT rrr.run_id
+         FROM research_run_reviews rrr
+         JOIN research_run_archives rra ON rra.run_id = rrr.run_id
+         WHERE rrr.review_id = ? AND rrr.workspace_id = ?
+         ORDER BY rrr.run_id ASC`,
+      )
+      .all(input.reviewId, this.workspaceId) as Array<{ run_id: string }>
+
+    for (const row of linkedRuns) {
+      const runId = row.run_id
+      const now = this.nowFn()
+      const eventId = `runevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+      const stepId = `step-verdict-${input.reviewId}-${input.decision}`.slice(
+        0,
+        128,
+      )
+      const opId =
+        input.decision === "approved" ? "review.approve" : "review.reject"
+      const paramsObj: Record<string, unknown> = {
+        reviewId: input.reviewId,
+        decision: input.decision,
+        decidedBy: input.actorId,
+        decidedAt: now,
+        ...(input.reason ? { reason: input.reason } : {}),
+        ...(input.approvedHead ? { approvedHead: input.approvedHead } : {}),
+      }
+
+      let emittedWorkspaceEvent: WorkspaceEvent | null = null
+      let emittedRunEvent: ResearchRunEventRecord | null = null
+
+      this.db.exec("BEGIN IMMEDIATE;")
+      try {
+        const runRow = this.selectResearchRunRow(runId)
+        if (!runRow) {
+          this.db.exec("ROLLBACK;")
+          continue
+        }
+        const nextSeq = runRow.latest_seq + 1
+        this.db
+          .prepare(
+            "UPDATE research_runs SET latest_seq = ?, updated_at = ? WHERE run_id = ? AND workspace_id = ?",
+          )
+          .run(nextSeq, now, runId, this.workspaceId)
+
+        emittedWorkspaceEvent = this.insertEventRowInTx({
+          projectId: input.projectId,
+          eventType: "run.review.verdict_linked",
+          operationId: null,
+          artifactRef: input.approvedHead,
+          actorId: input.actorId,
+          payload: {
+            runId,
+            seq: nextSeq,
+            reviewId: input.reviewId,
+            decision: input.decision,
+            decidedBy: input.actorId,
+          },
+          createdAt: now,
+        })
+
+        this.db
+          .prepare(
+            `INSERT INTO research_run_events (
+              event_id, run_id, workspace_id, project_id, seq, workspace_event_seq,
+              event_kind, step_id, parent_step_id, operation_id, operation_version,
+              step_status, actor_id, params_json, inputs_json, outputs_json,
+              receipt_operation_id, job_id, review_id, observation_ref_json,
+              duration_ms, error_code, error_message, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'review.verdict_linked', ?, NULL, ?, '1.0.0', 'succeeded', ?, ?, '[]', '[]', NULL, NULL, ?, NULL, 0, NULL, NULL, ?)`,
+          )
+          .run(
+            eventId,
+            runId,
+            this.workspaceId,
+            input.projectId,
+            nextSeq,
+            emittedWorkspaceEvent.sequence,
+            stepId,
+            opId,
+            input.actorId,
+            JSON.stringify(paramsObj),
+            input.reviewId,
+            now,
+          )
+
+        emittedRunEvent = this.listResearchRunEvents(runId, {
+          afterSeq: nextSeq - 1,
+          limit: 1,
+        })[0]
+
+        this.db.exec("COMMIT;")
+      } catch {
+        try {
+          this.db.exec("ROLLBACK;")
+        } catch {
+          // ignore
+        }
+        continue
+      }
+
+      if (emittedWorkspaceEvent) {
+        this.emitEventToListeners(emittedWorkspaceEvent)
+      }
+      if (emittedRunEvent) {
+        this.emitRunEventToListeners(emittedRunEvent)
+      }
+
+      // Publish new immutable kind='research-run' manifest revision capturing the late human verdict
+      this.archiveResearchRun({
+        projectId: input.projectId,
+        runId,
+        actorId: input.actorId,
+        reason: `Late human review verdict (${input.decision}) recorded for review "${input.reviewId}".`,
+        buildOutput: (archived) => ({
+          manifestRef: archived.manifestRef,
+          manifestSha256: archived.manifestSha256,
+        }),
+      })
     }
   }
 }

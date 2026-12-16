@@ -250,6 +250,7 @@ export const StoreGcReportSchema = z.looseObject({
   protectedByRevisionsCount: z.number().int().nonnegative(),
   protectedByActiveJobsCount: z.number().int().nonnegative(),
   protectedByBackupPinsCount: z.number().int().nonnegative(),
+  protectedByRetentionPinsCount: z.number().int().nonnegative().default(0),
   removedStagingIds: z.array(SafeIdSchema),
   removedAssetSha256s: z.array(Sha256HexSchema),
   executedAt: z.iso.datetime(),

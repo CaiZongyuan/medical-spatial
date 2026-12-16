@@ -5,11 +5,15 @@ import {
 } from "./comments.js"
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
-import { ObservationPlaneSchema } from "./obs.js"
+import {
+  ObservationPlaneSchema,
+  ObservationTransformsAppliedSchema,
+  VoxelBounds3DSchema,
+} from "./obs.js"
 import { SseResyncReasonSchema } from "./operations.js"
 import { containsLocalFilesystemPath } from "./paths.js"
 import { ActorTypeSchema } from "./service.js"
-import { ArtifactRefSchema, SCHEMA_VERSION } from "./spatial.js"
+import { ArtifactRefSchema, SCHEMA_VERSION, Vec3Schema } from "./spatial.js"
 import {
   ArtifactKindSchema,
   JobStatusSchema,
@@ -231,6 +235,46 @@ export type ResearchRunInputRevision = z.infer<
   typeof ResearchRunInputRevisionSchema
 >
 
+export const ResearchRunEvidenceSpatialMappingSchema = z.looseObject({
+  frameId: z.string().min(1).nullable().default(null),
+  plane: ObservationPlaneSchema.nullable().default(null),
+  sliceIndex: z.number().int().nullable().default(null),
+  pixelConvention: z.string().min(1).nullable().default(null),
+  originLPS: Vec3Schema.nullable().default(null),
+  stepULPS: Vec3Schema.nullable().default(null),
+  stepVLPS: Vec3Schema.nullable().default(null),
+  actualVoxelBounds: VoxelBounds3DSchema.nullable().default(null),
+  requestedVoxelBounds: VoxelBounds3DSchema.nullable().default(null),
+  clipped: z.boolean().nullable().default(null),
+  missingFrameFlag: z.boolean().nullable().default(null),
+  windowWidth: z.number().finite().positive().nullable().default(null),
+  windowLevel: z.number().finite().nullable().default(null),
+  transformsApplied: ObservationTransformsAppliedSchema.nullable().default(null),
+})
+export type ResearchRunEvidenceSpatialMapping = z.infer<
+  typeof ResearchRunEvidenceSpatialMappingSchema
+>
+
+export const ResearchRunReconstructionRecipeSchema = z.looseObject({
+  operationId: SafeIdSchema,
+  operationVersion: z.string().min(1).nullable().default(null),
+  inputRefs: z.array(ArtifactRefSchema).default([]),
+  params: SafeRunParamsSchema.default({}),
+  canonicalDigestSha256: Sha256HexSchema,
+})
+export type ResearchRunReconstructionRecipe = z.infer<
+  typeof ResearchRunReconstructionRecipeSchema
+>
+
+export const ResearchRunEvidenceAnomalySchema = z.looseObject({
+  code: z.string().min(1),
+  message: SafePublicTextSchema,
+  severity: z.enum(["info", "warning", "error"]).default("warning"),
+})
+export type ResearchRunEvidenceAnomaly = z.infer<
+  typeof ResearchRunEvidenceAnomalySchema
+>
+
 export const ResearchRunObservationRefSchema = z.looseObject({
   observationId: SafeIdSchema,
   imageAssetId: SafeIdSchema.optional(),
@@ -238,6 +282,17 @@ export const ResearchRunObservationRefSchema = z.looseObject({
   sliceIndex: z.number().int().optional(),
   label: SafePublicStringSchema.optional(),
   pixelCount: z.number().int().nonnegative().optional(),
+  widthPx: z.number().int().min(1).optional(),
+  heightPx: z.number().int().min(1).optional(),
+  frameCount: z.number().int().nonnegative().optional(),
+  spatialMapping: ResearchRunEvidenceSpatialMappingSchema.optional(),
+  reconstructionRecipe: ResearchRunReconstructionRecipeSchema.optional(),
+  segmentIds: z.array(SafeIdSchema).optional(),
+  algorithmVersion: z.string().min(1).max(128).optional(),
+  engineVersion: z.string().min(1).max(128).optional(),
+  environmentVersion: SafePublicStringSchema.optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  anomalies: z.array(ResearchRunEvidenceAnomalySchema).optional(),
 })
 export type ResearchRunObservationRef = z.infer<
   typeof ResearchRunObservationRefSchema
@@ -324,6 +379,9 @@ export const ResearchRunRecordSchema = z.looseObject({
   completedAt: z.iso.datetime().nullable(),
   cancelledAt: z.iso.datetime().nullable(),
   cancelledBy: SafeIdSchema.nullable(),
+  derivedFromRunId: SafeIdSchema.nullable().optional().default(null),
+  sourceManifestRef: ArtifactRefSchema.nullable().optional().default(null),
+  latestArchiveRef: ArtifactRefSchema.nullable().optional().default(null),
 })
 export type ResearchRunRecord = z.infer<typeof ResearchRunRecordSchema>
 
@@ -700,3 +758,547 @@ export const RunListEventsOutputSchema = z.looseObject({
   events: z.array(ResearchRunEventRecordSchema),
 })
 export type RunListEventsOutput = z.infer<typeof RunListEventsOutputSchema>
+
+// =============================================================================
+// MS-39 (RUN-01.b): Research Run Evidence Archive, Read-Only Replay & Recompute
+// =============================================================================
+
+export const ResearchRunSequenceRangeSchema = z
+  .looseObject({
+    fromSequence: z.number().int().min(1),
+    toSequence: z.number().int().min(1),
+  })
+  .superRefine((val, ctx) => {
+    if (val.toSequence < val.fromSequence) {
+      ctx.addIssue({
+        code: "custom",
+        message: "sequenceRange.toSequence must be >= sequenceRange.fromSequence.",
+      })
+    }
+  })
+export type ResearchRunSequenceRange = z.infer<
+  typeof ResearchRunSequenceRangeSchema
+>
+
+export const ResearchRunEvidencePinModeSchema = z.enum([
+  "pinned_asset",
+  "deterministic_recipe",
+  "pinned_asset_and_recipe",
+])
+export type ResearchRunEvidencePinMode = z.infer<
+  typeof ResearchRunEvidencePinModeSchema
+>
+
+export const ResearchRunEvidenceDimensionsSchema = z.looseObject({
+  widthPx: z.number().int().min(1).nullable(),
+  heightPx: z.number().int().min(1).nullable(),
+  frameCount: z.number().int().nonnegative().default(1),
+  pixelCount: z.number().int().nonnegative().nullable(),
+})
+export type ResearchRunEvidenceDimensions = z.infer<
+  typeof ResearchRunEvidenceDimensionsSchema
+>
+
+export const ResearchRunEvidenceCostSchema = z.looseObject({
+  durationMs: z.number().int().nonnegative().nullable().default(null),
+  frameCount: z.number().int().nonnegative().default(1),
+  pixelCount: z.number().int().nonnegative().nullable().default(null),
+  byteLength: z.number().int().nonnegative().nullable().default(null),
+})
+export type ResearchRunEvidenceCost = z.infer<
+  typeof ResearchRunEvidenceCostSchema
+>
+
+export const ResearchRunPinnedAssetSchema = z.looseObject({
+  assetId: SafeIdSchema,
+  sourceAssetId: SafeIdSchema.nullable().default(null),
+  sha256: Sha256HexSchema,
+  byteLength: z.number().int().nonnegative(),
+  mediaType: z.string().min(1),
+  retentionProtected: z.literal(true),
+  retentionPinId: SafeIdSchema.nullable().default(null),
+})
+export type ResearchRunPinnedAsset = z.infer<
+  typeof ResearchRunPinnedAssetSchema
+>
+
+export const ResearchRunObservationEvidenceSchema = z
+  .looseObject({
+    evidenceId: SafeIdSchema,
+    observationId: SafeIdSchema,
+    stepSeq: z.number().int().min(1),
+    stepId: SafeIdSchema,
+    label: SafePublicStringSchema.nullable().default(null),
+    pinMode: ResearchRunEvidencePinModeSchema,
+    pinnedAsset: ResearchRunPinnedAssetSchema.nullable().default(null),
+    reconstructionRecipe: ResearchRunReconstructionRecipeSchema.nullable().default(
+      null,
+    ),
+    segmentIds: z.array(SafeIdSchema).default([]),
+    actualOutputDimensions: ResearchRunEvidenceDimensionsSchema,
+    spatialMapping: ResearchRunEvidenceSpatialMappingSchema,
+    algorithmVersion: z.string().min(1),
+    engineVersion: z.string().min(1),
+    environmentVersion: SafePublicStringSchema,
+    cost: ResearchRunEvidenceCostSchema,
+    exceptions: z.array(ResearchRunEvidenceAnomalySchema).default([]),
+    anomalies: z.array(ResearchRunEvidenceAnomalySchema).default([]),
+  })
+  .superRefine((entry, ctx) => {
+    if (!entry.pinnedAsset && !entry.reconstructionRecipe) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Observation evidence must pin either an actual stored asset or a deterministic reconstruction recipe with canonical digest.",
+      })
+    }
+  })
+export type ResearchRunObservationEvidence = z.infer<
+  typeof ResearchRunObservationEvidenceSchema
+>
+
+export const ResearchRunArchivedOutputArtifactSchema = z.looseObject({
+  artifact: ArtifactRefSchema,
+  kind: ArtifactKindSchema,
+  contentSha256: Sha256HexSchema,
+  segmentIds: z.array(SafeIdSchema).default([]),
+  producedAtSeq: z.number().int().min(1),
+  stepId: SafeIdSchema,
+  operationId: SafeIdSchema,
+  pinnedAssetIds: z.array(SafeIdSchema).default([]),
+})
+export type ResearchRunArchivedOutputArtifact = z.infer<
+  typeof ResearchRunArchivedOutputArtifactSchema
+>
+
+export const ResearchRunVerdictSnapshotSchema = z.looseObject({
+  reviewId: SafeIdSchema,
+  draftId: SafeIdSchema,
+  candidate: ArtifactRefSchema,
+  contentHash: Sha256HexSchema,
+  status: z.enum(["pending", "approved", "rejected"]),
+  decidedBy: SafeIdSchema.nullable(),
+  decidedAt: z.iso.datetime().nullable(),
+  decisionReason: SafePublicTextSchema.nullable(),
+  approvedHeadAtSnapshot: ArtifactRefSchema.nullable(),
+  linkedAtSeq: z.number().int().min(1).nullable(),
+  verdictEventSeq: z.number().int().min(1).nullable(),
+})
+export type ResearchRunVerdictSnapshot = z.infer<
+  typeof ResearchRunVerdictSnapshotSchema
+>
+
+export const ResearchRunArchiveStepRecordSchema = z.looseObject({
+  seq: z.number().int().min(1),
+  eventId: SafeIdSchema,
+  eventKind: ResearchRunEventKindSchema,
+  stepId: SafeIdSchema,
+  parentStepId: SafeIdSchema.nullable(),
+  operationId: SafeIdSchema,
+  operationVersion: z.string().min(1).nullable(),
+  stepStatus: ResearchRunStepStatusSchema,
+  actorId: SafeIdSchema,
+  params: SafeRunParamsSchema,
+  inputs: z.array(ArtifactRefSchema),
+  outputs: z.array(ArtifactRefSchema),
+  outputContentDigests: z.record(z.string(), Sha256HexSchema).default({}),
+  outputResultDigestSha256: Sha256HexSchema.nullable().optional().default(null),
+  receiptOperationId: SafeIdSchema.nullable(),
+  jobId: SafeIdSchema.nullable(),
+  reviewId: SafeIdSchema.nullable(),
+  observationId: SafeIdSchema.nullable(),
+  algorithmVersion: z.string().min(1),
+  engineVersion: z.string().min(1),
+  environmentVersion: SafePublicStringSchema,
+  durationMs: z.number().int().nonnegative().nullable(),
+  errorCode: z.string().min(1).nullable(),
+  errorMessage: SafePublicTextSchema.nullable(),
+  createdAt: z.iso.datetime(),
+})
+export type ResearchRunArchiveStepRecord = z.infer<
+  typeof ResearchRunArchiveStepRecordSchema
+>
+
+export const ResearchRunArchiveCostSummarySchema = z.looseObject({
+  totalDurationMs: z.number().int().nonnegative(),
+  totalFrames: z.number().int().nonnegative(),
+  totalPixels: z.number().int().nonnegative(),
+  totalEvidenceBytes: z.number().int().nonnegative(),
+  stepCount: z.number().int().nonnegative(),
+  observationCount: z.number().int().nonnegative(),
+})
+export type ResearchRunArchiveCostSummary = z.infer<
+  typeof ResearchRunArchiveCostSummarySchema
+>
+
+export const ResearchRunManifestPayloadSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  kind: z.literal("research-run"),
+  runId: SafeIdSchema,
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  title: SafePublicStringSchema,
+  question: SafePublicTextSchema.nullable(),
+  initiatorActorId: SafeIdSchema,
+  initiatorActorType: ActorTypeSchema,
+  runStatus: ResearchRunStatusSchema,
+  terminalReason: SafePublicTextSchema.nullable(),
+  sequenceRange: ResearchRunSequenceRangeSchema,
+  sourceCommentId: SafeIdSchema.nullable(),
+  deliveryId: SafeIdSchema.nullable(),
+  commentGrantId: SafeIdSchema.nullable(),
+  derivedFromRunId: SafeIdSchema.nullable().default(null),
+  sourceManifestRef: ArtifactRefSchema.nullable().default(null),
+  algorithmVersion: z.string().min(1),
+  engineVersion: z.string().min(1),
+  environmentVersion: SafePublicStringSchema,
+  inputRevisions: z.array(ResearchRunInputRevisionSchema),
+  stepRecords: z.array(ResearchRunArchiveStepRecordSchema),
+  observationEvidence: z.array(ResearchRunObservationEvidenceSchema),
+  outputArtifacts: z.array(ResearchRunArchivedOutputArtifactSchema),
+  reviewRefs: z.array(SafeIdSchema),
+  verdictSnapshots: z.array(ResearchRunVerdictSnapshotSchema),
+  linkedJobs: z.array(ResearchRunLinkedJobSchema),
+  toolAuthorizationAtArchive: ResearchRunToolAuthorizationSchema,
+  costSummary: ResearchRunArchiveCostSummarySchema,
+  exceptions: z.array(ResearchRunEvidenceAnomalySchema).default([]),
+  anomalies: z.array(ResearchRunEvidenceAnomalySchema).default([]),
+  archivedBy: SafeIdSchema,
+  archiveReason: SafePublicTextSchema.nullable(),
+  archivedAt: z.iso.datetime(),
+})
+export type ResearchRunManifestPayload = z.infer<
+  typeof ResearchRunManifestPayloadSchema
+>
+
+// --- Operation 8: run.archive ---
+
+export const RunArchiveEvidenceOverrideSchema = z.looseObject({
+  widthPx: z.number().int().min(1).optional(),
+  heightPx: z.number().int().min(1).optional(),
+  frameCount: z.number().int().nonnegative().optional(),
+  spatialMapping: ResearchRunEvidenceSpatialMappingSchema.optional(),
+  reconstructionRecipe: ResearchRunReconstructionRecipeSchema.optional(),
+  segmentIds: z.array(SafeIdSchema).optional(),
+  algorithmVersion: z.string().min(1).max(128).optional(),
+  engineVersion: z.string().min(1).max(128).optional(),
+  environmentVersion: SafePublicStringSchema.optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  anomalies: z.array(ResearchRunEvidenceAnomalySchema).optional(),
+})
+export type RunArchiveEvidenceOverride = z.infer<
+  typeof RunArchiveEvidenceOverrideSchema
+>
+
+export const RunArchiveInputSchema = z.looseObject({
+  runId: SafeIdSchema.describe("Target research run identifier to archive."),
+  manifestArtifactId: SafeIdSchema.optional().describe(
+    "Optional deterministic artifact ID for the kind='research-run' archive manifest (defaults to 'run-archive-<runId>').",
+  ),
+  toSequence: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      "Optional upper sequence bound (1..toSequence) for snapshotting a specific event range.",
+    ),
+  reason: SafePublicTextSchema.optional().describe(
+    "Optional human-readable reason for creating this archive manifest revision.",
+  ),
+  environmentVersion: SafePublicStringSchema.optional().describe(
+    "Optional public-safe runtime/environment version string recorded on the archive.",
+  ),
+  evidenceMetadata: z
+    .record(SafeIdSchema, RunArchiveEvidenceOverrideSchema)
+    .optional()
+    .describe(
+      "Optional map keyed by observationId providing additional dimensions, spatialMapping, reconstructionRecipe, segmentIds, or anomalies.",
+    ),
+})
+export type RunArchiveInput = z.infer<typeof RunArchiveInputSchema>
+
+export const RunArchiveOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  runId: SafeIdSchema,
+  manifestRef: ArtifactRefSchema,
+  manifestSha256: Sha256HexSchema,
+  manifest: ResearchRunManifestPayloadSchema,
+  pinnedAssetCount: z.number().int().nonnegative(),
+  retentionPinIds: z.array(SafeIdSchema),
+})
+export type RunArchiveOutput = z.infer<typeof RunArchiveOutputSchema>
+
+// --- Operation 9: run.replay (Strictly Read-Only, Zero Side Effects) ---
+
+export const ReplayMissingEvidenceReasonSchema = z.enum([
+  "PERMISSION_REVOKED",
+  "EVIDENCE_MISSING",
+  "EVIDENCE_DIGEST_MISMATCH",
+])
+export type ReplayMissingEvidenceReason = z.infer<
+  typeof ReplayMissingEvidenceReasonSchema
+>
+
+export const ResearchRunReplayEvidenceItemSchema = z.looseObject({
+  evidenceId: SafeIdSchema,
+  observationId: SafeIdSchema,
+  stepSeq: z.number().int().min(1),
+  stepId: SafeIdSchema,
+  label: SafePublicStringSchema.nullable(),
+  pinMode: ResearchRunEvidencePinModeSchema,
+  status: z.enum(["available", "unavailable"]),
+  readable: z.boolean(),
+  digestVerified: z.boolean(),
+  missingReason: ReplayMissingEvidenceReasonSchema.nullable(),
+  substitutedWithNewer: z.literal(false),
+  diagnosticCode: z.string().min(1).nullable(),
+  diagnosticMessage: SafePublicTextSchema.nullable(),
+  diagnosticDetails: z.record(z.string(), z.unknown()).optional(),
+  pinnedAsset: ResearchRunPinnedAssetSchema.nullable(),
+  reconstructionRecipe: ResearchRunReconstructionRecipeSchema.nullable(),
+  actualOutputDimensions: ResearchRunEvidenceDimensionsSchema,
+  spatialMapping: ResearchRunEvidenceSpatialMappingSchema.nullable(),
+  algorithmVersion: z.string().min(1),
+  engineVersion: z.string().min(1),
+  environmentVersion: SafePublicStringSchema,
+  cost: ResearchRunEvidenceCostSchema,
+  exceptions: z.array(ResearchRunEvidenceAnomalySchema),
+  anomalies: z.array(ResearchRunEvidenceAnomalySchema),
+})
+export type ResearchRunReplayEvidenceItem = z.infer<
+  typeof ResearchRunReplayEvidenceItemSchema
+>
+
+export const ResearchRunReplayArtifactItemSchema = z.looseObject({
+  artifact: ArtifactRefSchema,
+  kind: ArtifactKindSchema,
+  expectedContentSha256: Sha256HexSchema,
+  producedAtSeq: z.number().int().min(1),
+  stepId: SafeIdSchema,
+  operationId: SafeIdSchema,
+  status: z.enum(["available", "unavailable"]),
+  readable: z.boolean(),
+  digestVerified: z.boolean(),
+  missingReason: ReplayMissingEvidenceReasonSchema.nullable(),
+  substitutedWithNewer: z.literal(false),
+  diagnosticMessage: SafePublicTextSchema.nullable(),
+})
+export type ResearchRunReplayArtifactItem = z.infer<
+  typeof ResearchRunReplayArtifactItemSchema
+>
+
+export const ResearchRunReplaySideEffectsSchema = z.looseObject({
+  jobsCreated: z.literal(0),
+  writeReceiptsCreated: z.literal(0),
+  modelCalls: z.literal(0),
+  scriptExecutions: z.literal(0),
+})
+export type ResearchRunReplaySideEffects = z.infer<
+  typeof ResearchRunReplaySideEffectsSchema
+>
+
+export const RunReplayInputSchema = z
+  .looseObject({
+    runId: SafeIdSchema.optional().describe(
+      "Research run identifier to replay from its archived manifest.",
+    ),
+    manifest: ArtifactRefSchema.optional().describe(
+      "Explicit pinned kind='research-run' manifest artifact reference ({ id, revision }).",
+    ),
+    manifestRevision: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe(
+        "Optional specific archive manifest revision number when replaying by runId (defaults to latest archived revision).",
+      ),
+    toSequence: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe(
+        "Optional upper sequence bound within the pinned manifest's sequenceRange to reproduce an older range.",
+      ),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.runId && !val.manifest) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Either "runId" or "manifest" must be provided for run.replay.',
+      })
+    }
+  })
+export type RunReplayInput = z.infer<typeof RunReplayInputSchema>
+
+export const RunReplayOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  readOnly: z.literal(true),
+  runId: SafeIdSchema,
+  manifestRef: ArtifactRefSchema,
+  manifestSha256: Sha256HexSchema,
+  availableManifestRevisions: z.array(z.number().int().min(1)),
+  sequenceRange: ResearchRunSequenceRangeSchema,
+  manifestSequenceRange: ResearchRunSequenceRangeSchema,
+  runStatus: ResearchRunStatusSchema,
+  terminalReason: SafePublicTextSchema.nullable(),
+  derivedFromRunId: SafeIdSchema.nullable(),
+  sourceManifestRef: ArtifactRefSchema.nullable(),
+  algorithmVersion: z.string().min(1),
+  engineVersion: z.string().min(1),
+  environmentVersion: SafePublicStringSchema,
+  replayStatus: z.enum(["complete", "degraded", "unavailable"]),
+  substitutedWithNewer: z.literal(false),
+  inputRevisions: z.array(ResearchRunInputRevisionSchema),
+  steps: z.array(ResearchRunArchiveStepRecordSchema),
+  evidence: z.array(ResearchRunReplayEvidenceItemSchema),
+  outputArtifacts: z.array(ResearchRunReplayArtifactItemSchema),
+  verdictSnapshots: z.array(ResearchRunVerdictSnapshotSchema),
+  costSummary: ResearchRunArchiveCostSummarySchema,
+  exceptions: z.array(ResearchRunEvidenceAnomalySchema),
+  anomalies: z.array(ResearchRunEvidenceAnomalySchema),
+  missingEvidenceCount: z.number().int().nonnegative(),
+  revokedEvidenceCount: z.number().int().nonnegative(),
+  corruptEvidenceCount: z.number().int().nonnegative(),
+  sideEffects: ResearchRunReplaySideEffectsSchema,
+})
+export type RunReplayOutput = z.infer<typeof RunReplayOutputSchema>
+
+// --- Operation 10: run.recompute (New Authorized Run + Deterministic Comparison) ---
+
+export const RecomputeComparisonStatusSchema = z.enum([
+  "EXACT_MATCH",
+  "WITHIN_TOLERANCE",
+  "MISMATCH",
+])
+export type RecomputeComparisonStatus = z.infer<
+  typeof RecomputeComparisonStatusSchema
+>
+
+export const ResearchRunRecomputeMetricDiffSchema = z.looseObject({
+  metricPath: z.string().min(1),
+  originalValue: z.number().finite(),
+  recomputedValue: z.number().finite(),
+  absDiff: z.number().finite().nonnegative(),
+  withinTolerance: z.boolean(),
+})
+export type ResearchRunRecomputeMetricDiff = z.infer<
+  typeof ResearchRunRecomputeMetricDiffSchema
+>
+
+export const ResearchRunRecomputeStepComparisonSchema = z.looseObject({
+  sourceSeq: z.number().int().min(1),
+  sourceStepId: SafeIdSchema,
+  recomputedStepId: SafeIdSchema.nullable(),
+  operationId: SafeIdSchema,
+  status: z.enum([
+    "recomputed",
+    "skipped_non_deterministic",
+    "failed",
+  ]),
+  comparisonStatus: RecomputeComparisonStatusSchema.nullable(),
+  digestMatch: z.boolean().nullable(),
+  originalDigestSha256: Sha256HexSchema.nullable(),
+  recomputedDigestSha256: Sha256HexSchema.nullable(),
+  numericTolerance: z.number().finite().nonnegative(),
+  withinTolerance: z.boolean().nullable(),
+  maxAbsDiff: z.number().finite().nonnegative().nullable(),
+  metricDiffs: z.array(ResearchRunRecomputeMetricDiffSchema).default([]),
+  originalOutputs: z.array(ArtifactRefSchema).default([]),
+  recomputedOutputs: z.array(ArtifactRefSchema).default([]),
+  recomputedJobId: SafeIdSchema.nullable().default(null),
+  recomputedReceiptOperationId: SafeIdSchema.nullable().default(null),
+  message: SafePublicTextSchema.nullable().default(null),
+})
+export type ResearchRunRecomputeStepComparison = z.infer<
+  typeof ResearchRunRecomputeStepComparisonSchema
+>
+
+export const RunRecomputeInputSchema = z
+  .looseObject({
+    runId: SafeIdSchema.optional().describe(
+      "Source archived research run identifier to recompute from.",
+    ),
+    manifest: ArtifactRefSchema.optional().describe(
+      "Explicit pinned kind='research-run' manifest reference ({ id, revision }) to recompute from.",
+    ),
+    manifestRevision: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe(
+        "Optional specific archive manifest revision number when recomputing by runId (defaults to latest archived revision).",
+      ),
+    newRunId: SafeIdSchema.optional().describe(
+      "Optional explicit identifier for the newly created independent recompute run.",
+    ),
+    title: SafePublicStringSchema.optional().describe(
+      "Optional title for the new recompute run.",
+    ),
+    reason: SafePublicTextSchema.optional().describe(
+      "Optional reason recorded on the new recompute run.",
+    ),
+    stepIds: z
+      .array(SafeIdSchema)
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        "Optional subset of source stepIds to recompute (defaults to all supported deterministic steps in the manifest).",
+      ),
+    numericTolerance: z
+      .number()
+      .finite()
+      .nonnegative()
+      .optional()
+      .default(1e-6)
+      .describe(
+        "Declared absolute numeric tolerance for comparing recomputed measurements against archived outputs (default 1e-6).",
+      ),
+    environmentVersion: SafePublicStringSchema.optional().describe(
+      "Optional public-safe runtime/environment version string recorded on the recompute result.",
+    ),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.runId && !val.manifest) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Either "runId" or "manifest" must be provided for run.recompute.',
+      })
+    }
+  })
+export type RunRecomputeInput = z.infer<typeof RunRecomputeInputSchema>
+
+export const RunRecomputeOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  sourceRunId: SafeIdSchema,
+  sourceManifestRef: ArtifactRefSchema,
+  sourceManifestSha256: Sha256HexSchema,
+  newRunId: SafeIdSchema,
+  newRun: ResearchRunRecordSchema,
+  actorId: SafeIdSchema,
+  engineVersion: z.string().min(1),
+  algorithmVersion: z.string().min(1),
+  environmentVersion: SafePublicStringSchema,
+  numericTolerance: z.number().finite().nonnegative(),
+  overallComparisonStatus: z.enum([
+    "EXACT_MATCH",
+    "WITHIN_TOLERANCE",
+    "MISMATCH",
+    "NO_RECOMPUTABLE_STEPS",
+  ]),
+  stepComparisons: z.array(ResearchRunRecomputeStepComparisonSchema),
+  recomputedOutputArtifacts: z.array(ArtifactRefSchema),
+  originalRunPreserved: z.literal(true),
+  approvedHeadMutated: z.literal(false),
+})
+export type RunRecomputeOutput = z.infer<typeof RunRecomputeOutputSchema>

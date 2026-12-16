@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 7 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 8 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -498,6 +498,57 @@ CREATE INDEX IF NOT EXISTS idx_research_run_reviews_review
   ON research_run_reviews(review_id, run_id);
 `
 
+const V8_RESEARCH_RUN_ARCHIVES_SQL = `
+ALTER TABLE research_runs ADD COLUMN derived_from_run_id TEXT REFERENCES research_runs(run_id);
+ALTER TABLE research_runs ADD COLUMN source_manifest_artifact_id TEXT;
+ALTER TABLE research_runs ADD COLUMN source_manifest_revision INTEGER;
+ALTER TABLE research_runs ADD COLUMN latest_archive_artifact_id TEXT;
+ALTER TABLE research_runs ADD COLUMN latest_archive_revision INTEGER;
+
+CREATE TABLE IF NOT EXISTS research_run_archives (
+  run_id TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  manifest_artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+  manifest_revision INTEGER NOT NULL CHECK (manifest_revision >= 1),
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  from_sequence INTEGER NOT NULL CHECK (from_sequence >= 1),
+  to_sequence INTEGER NOT NULL CHECK (to_sequence >= from_sequence),
+  manifest_sha256 TEXT NOT NULL,
+  archived_by TEXT NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, manifest_revision),
+  FOREIGN KEY (manifest_artifact_id, manifest_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS asset_retention_pins (
+  pin_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  run_id TEXT REFERENCES research_runs(run_id) ON DELETE CASCADE,
+  manifest_artifact_id TEXT NOT NULL,
+  manifest_revision INTEGER NOT NULL,
+  asset_id TEXT NOT NULL REFERENCES assets(asset_id),
+  source_asset_id TEXT,
+  retention_policy TEXT NOT NULL DEFAULT 'research-run-archive',
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (manifest_artifact_id, manifest_revision) REFERENCES revisions(artifact_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_runs_derived_from
+  ON research_runs(derived_from_run_id);
+CREATE INDEX IF NOT EXISTS idx_research_run_archives_manifest
+  ON research_run_archives(manifest_artifact_id, manifest_revision);
+CREATE INDEX IF NOT EXISTS idx_research_run_archives_project
+  ON research_run_archives(project_id, run_id, manifest_revision);
+CREATE INDEX IF NOT EXISTS idx_asset_retention_pins_asset
+  ON asset_retention_pins(asset_id);
+CREATE INDEX IF NOT EXISTS idx_asset_retention_pins_source
+  ON asset_retention_pins(source_asset_id);
+CREATE INDEX IF NOT EXISTS idx_asset_retention_pins_run
+  ON asset_retention_pins(run_id, manifest_revision);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -533,6 +584,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 7,
     name: "v7_research_runs",
     sql: V7_RESEARCH_RUNS_SQL,
+  },
+  {
+    version: 8,
+    name: "v8_research_run_archives",
+    sql: V8_RESEARCH_RUN_ARCHIVES_SQL,
   },
 ]
 

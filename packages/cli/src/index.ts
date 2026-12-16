@@ -1153,6 +1153,14 @@ export async function runMedicalCli(
         "retention-limit": { type: "string" },
         "no-events": { type: "boolean" },
         "rest-list": { type: "boolean" },
+        "manifest-id": { type: "string" },
+        manifest: { type: "string" },
+        "manifest-rev": { type: "string" },
+        "to-seq": { type: "string" },
+        "new-run-id": { type: "string" },
+        step: { type: "string", multiple: true },
+        tolerance: { type: "string" },
+        "env-version": { type: "string" },
       },
     })
 
@@ -4225,6 +4233,9 @@ export async function runMedicalCli(
         "inspect",
         "list",
         "events",
+        "archive",
+        "replay",
+        "recompute",
       ])
       if (sub && RESEARCH_RUN_SUBCOMMANDS.has(sub)) {
         const wsId = requireWorkspaceId(workspaceId)
@@ -4925,6 +4936,211 @@ export async function runMedicalCli(
                 null,
                 2,
               )}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "archive") {
+          const runId = values.run?.trim() || positionals[2]?.trim()
+          if (!runId) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" is required for "medical run archive".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const toSequence =
+            values["to-seq"] !== undefined
+              ? parseIntArg(values["to-seq"], "to-seq")
+              : undefined
+          const idempotencyKey =
+            values["idempotency-key"]?.trim() ||
+            `cli-run-archive-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+          const archived = await projectClient.runs.archive({
+            runId,
+            manifestArtifactId: values["manifest-id"]?.trim() || undefined,
+            ...(toSequence !== undefined ? { toSequence } : {}),
+            reason: values.reason?.trim() || undefined,
+            environmentVersion: values["env-version"]?.trim() || undefined,
+            idempotencyKey,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "run.archive",
+                  replayed: archived.replayed,
+                  receipt: archived.receipt,
+                  data: {
+                    schemaVersion: archived.schemaVersion,
+                    workspaceId: archived.workspaceId,
+                    projectId: archived.projectId,
+                    runId: archived.runId,
+                    manifestRef: archived.manifestRef,
+                    manifestSha256: archived.manifestSha256,
+                    manifest: archived.manifest,
+                    pinnedAssetCount: archived.pinnedAssetCount,
+                    retentionPinIds: archived.retentionPinIds,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Archived run ${archived.runId} -> ${archived.manifestRef.id}@${archived.manifestRef.revision} ` +
+                `range=${archived.manifest.sequenceRange.fromSequence}..${archived.manifest.sequenceRange.toSequence} ` +
+                `pinnedAssets=${archived.pinnedAssetCount} sha256=${archived.manifestSha256.slice(0, 12)}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "replay") {
+          const runId = values.run?.trim() || positionals[2]?.trim() || undefined
+          const manifest = values.manifest?.trim()
+            ? parsePinnedArtifactRef(values.manifest.trim())
+            : undefined
+          if (!runId && !manifest) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" or "--manifest <id@rev>" is required for "medical run replay".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const manifestRevision =
+            values["manifest-rev"] !== undefined
+              ? parseIntArg(values["manifest-rev"], "manifest-rev")
+              : undefined
+          const toSequence =
+            values["to-seq"] !== undefined
+              ? parseIntArg(values["to-seq"], "to-seq")
+              : undefined
+
+          const replayed = await projectClient.runs.replay({
+            ...(runId ? { runId } : {}),
+            ...(manifest ? { manifest } : {}),
+            ...(manifestRevision !== undefined ? { manifestRevision } : {}),
+            ...(toSequence !== undefined ? { toSequence } : {}),
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                { ok: true, operationId: "run.replay", data: replayed },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Replay (read-only): run=${replayed.runId} manifest=${replayed.manifestRef.id}@${replayed.manifestRef.revision} ` +
+                `status=${replayed.replayStatus} range=${replayed.sequenceRange.fromSequence}..${replayed.sequenceRange.toSequence} ` +
+                `evidence=${replayed.evidence.length} missing=${replayed.missingEvidenceCount} revoked=${replayed.revokedEvidenceCount} corrupt=${replayed.corruptEvidenceCount}\n`,
+            )
+          }
+          return 0
+        }
+
+        if (sub === "recompute") {
+          const runId = values.run?.trim() || positionals[2]?.trim() || undefined
+          const manifest = values.manifest?.trim()
+            ? parsePinnedArtifactRef(values.manifest.trim())
+            : undefined
+          if (!runId && !manifest) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--run <runId>" or "--manifest <id@rev>" is required for "medical run recompute".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          const manifestRevision =
+            values["manifest-rev"] !== undefined
+              ? parseIntArg(values["manifest-rev"], "manifest-rev")
+              : undefined
+          let numericTolerance: number | undefined
+          if (values.tolerance !== undefined) {
+            const parsedTol = Number(values.tolerance)
+            if (!Number.isFinite(parsedTol) || parsedTol < 0) {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message: 'Flag "--tolerance" must be a non-negative finite number.',
+                httpStatus: 400,
+                retryable: false,
+              })
+            }
+            numericTolerance = parsedTol
+          }
+          const stepIds =
+            values.step && values.step.length > 0
+              ? values.step.map((s) => s.trim()).filter((s) => s.length > 0)
+              : undefined
+          const idempotencyKey =
+            values["idempotency-key"]?.trim() ||
+            `cli-run-recompute-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+
+          const recomputed = await projectClient.runs.recompute({
+            ...(runId ? { runId } : {}),
+            ...(manifest ? { manifest } : {}),
+            ...(manifestRevision !== undefined ? { manifestRevision } : {}),
+            newRunId: values["new-run-id"]?.trim() || undefined,
+            title: values.title?.trim() || undefined,
+            reason: values.reason?.trim() || undefined,
+            ...(stepIds ? { stepIds } : {}),
+            ...(numericTolerance !== undefined ? { numericTolerance } : {}),
+            environmentVersion: values["env-version"]?.trim() || undefined,
+            idempotencyKey,
+          })
+
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "run.recompute",
+                  replayed: recomputed.replayed,
+                  receipt: recomputed.receipt,
+                  data: {
+                    schemaVersion: recomputed.schemaVersion,
+                    workspaceId: recomputed.workspaceId,
+                    projectId: recomputed.projectId,
+                    sourceRunId: recomputed.sourceRunId,
+                    sourceManifestRef: recomputed.sourceManifestRef,
+                    sourceManifestSha256: recomputed.sourceManifestSha256,
+                    newRunId: recomputed.newRunId,
+                    newRun: recomputed.newRun,
+                    actorId: recomputed.actorId,
+                    engineVersion: recomputed.engineVersion,
+                    algorithmVersion: recomputed.algorithmVersion,
+                    environmentVersion: recomputed.environmentVersion,
+                    numericTolerance: recomputed.numericTolerance,
+                    overallComparisonStatus: recomputed.overallComparisonStatus,
+                    stepComparisons: recomputed.stepComparisons,
+                    recomputedOutputArtifacts:
+                      recomputed.recomputedOutputArtifacts,
+                    originalRunPreserved: recomputed.originalRunPreserved,
+                    approvedHeadMutated: recomputed.approvedHeadMutated,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Recomputed source=${recomputed.sourceRunId} (${recomputed.sourceManifestRef.id}@${recomputed.sourceManifestRef.revision}) ` +
+                `-> newRunId=${recomputed.newRunId} comparison=${recomputed.overallComparisonStatus} ` +
+                `outputs=${recomputed.recomputedOutputArtifacts.length} approvedHeadMutated=${recomputed.approvedHeadMutated}\n`,
             )
           }
           return 0

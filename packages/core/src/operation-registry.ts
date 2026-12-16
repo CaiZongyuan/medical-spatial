@@ -896,7 +896,7 @@ export class OperationRegistry {
           },
         )
       }
-      if (grant.status !== "active") {
+      if (grant.status !== "active" && definition.id !== "run.replay") {
         throw new CoreStoreError(
           "PERMISSION_DENIED",
           `Comment authorization grant "${grantId}" has status "${grant.status}" and is no longer active.`,
@@ -1735,6 +1735,13 @@ export class OperationRegistry {
       this.jobScheduler?.cancelJob(job.jobId)
     }
     return cancelled.job
+  }
+
+  async waitForJob(jobId: string): Promise<void> {
+    const p = this.activeJobPromises.get(jobId)
+    if (p) {
+      await p.catch(() => {})
+    }
   }
 
   async waitForAllJobs(): Promise<void> {

@@ -509,18 +509,41 @@ import {
   SceneViewportStateSchema,
 } from "./scene.js"
 import {
+  RecomputeComparisonStatusSchema,
+  ReplayMissingEvidenceReasonSchema,
+  ResearchRunArchiveCostSummarySchema,
+  ResearchRunArchiveStepRecordSchema,
+  ResearchRunArchivedOutputArtifactSchema,
   ResearchRunBudgetSchema,
   ResearchRunBudgetUsageSchema,
   ResearchRunEventRecordSchema,
+  ResearchRunEvidenceAnomalySchema,
+  ResearchRunEvidenceCostSchema,
+  ResearchRunEvidenceDimensionsSchema,
+  ResearchRunEvidencePinModeSchema,
+  ResearchRunEvidenceSpatialMappingSchema,
   ResearchRunInputRevisionSchema,
   ResearchRunLinkedJobSchema,
+  ResearchRunManifestPayloadSchema,
+  ResearchRunObservationEvidenceSchema,
   ResearchRunObservationRefSchema,
+  ResearchRunPinnedAssetSchema,
   ResearchRunPreservedOutputsSchema,
+  ResearchRunRecomputeMetricDiffSchema,
+  ResearchRunRecomputeStepComparisonSchema,
+  ResearchRunReconstructionRecipeSchema,
   ResearchRunRecordSchema,
+  ResearchRunReplayArtifactItemSchema,
+  ResearchRunReplayEvidenceItemSchema,
+  ResearchRunReplaySideEffectsSchema,
   ResearchRunReviewSummarySchema,
+  ResearchRunSequenceRangeSchema,
   ResearchRunSnapshotDataSchema,
   ResearchRunStatusSchema,
   ResearchRunToolAuthorizationSchema,
+  ResearchRunVerdictSnapshotSchema,
+  RunArchiveInputSchema,
+  RunArchiveOutputSchema,
   RunCancelInputSchema,
   RunCancelOutputSchema,
   RunCompleteInputSchema,
@@ -533,8 +556,12 @@ import {
   RunListEventsOutputSchema,
   RunListInputSchema,
   RunListOutputSchema,
+  RunRecomputeInputSchema,
+  RunRecomputeOutputSchema,
   RunRecordStepInputSchema,
   RunRecordStepOutputSchema,
+  RunReplayInputSchema,
+  RunReplayOutputSchema,
   RunSseEventEnvelopeSchema,
   RunSseResyncSnapshotSchema,
 } from "./runs.js"
@@ -1208,6 +1235,33 @@ export interface ContractJsonSchemas {
     RunListOutput: Record<string, unknown>
     RunListEventsInput: Record<string, unknown>
     RunListEventsOutput: Record<string, unknown>
+    ResearchRunSequenceRange: Record<string, unknown>
+    ResearchRunEvidencePinMode: Record<string, unknown>
+    ResearchRunEvidenceDimensions: Record<string, unknown>
+    ResearchRunEvidenceSpatialMapping: Record<string, unknown>
+    ResearchRunReconstructionRecipe: Record<string, unknown>
+    ResearchRunEvidenceCost: Record<string, unknown>
+    ResearchRunEvidenceAnomaly: Record<string, unknown>
+    ResearchRunPinnedAsset: Record<string, unknown>
+    ResearchRunObservationEvidence: Record<string, unknown>
+    ResearchRunArchivedOutputArtifact: Record<string, unknown>
+    ResearchRunVerdictSnapshot: Record<string, unknown>
+    ResearchRunArchiveStepRecord: Record<string, unknown>
+    ResearchRunArchiveCostSummary: Record<string, unknown>
+    ResearchRunManifestPayload: Record<string, unknown>
+    RunArchiveInput: Record<string, unknown>
+    RunArchiveOutput: Record<string, unknown>
+    ReplayMissingEvidenceReason: Record<string, unknown>
+    ResearchRunReplayEvidenceItem: Record<string, unknown>
+    ResearchRunReplayArtifactItem: Record<string, unknown>
+    ResearchRunReplaySideEffects: Record<string, unknown>
+    RunReplayInput: Record<string, unknown>
+    RunReplayOutput: Record<string, unknown>
+    RecomputeComparisonStatus: Record<string, unknown>
+    ResearchRunRecomputeMetricDiff: Record<string, unknown>
+    ResearchRunRecomputeStepComparison: Record<string, unknown>
+    RunRecomputeInput: Record<string, unknown>
+    RunRecomputeOutput: Record<string, unknown>
   }
 }
 
@@ -2789,6 +2843,93 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         unknown
       >,
       RunListEventsOutput: z.toJSONSchema(RunListEventsOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ResearchRunSequenceRange: z.toJSONSchema(
+        ResearchRunSequenceRangeSchema,
+      ) as Record<string, unknown>,
+      ResearchRunEvidencePinMode: z.toJSONSchema(
+        ResearchRunEvidencePinModeSchema,
+      ) as Record<string, unknown>,
+      ResearchRunEvidenceDimensions: z.toJSONSchema(
+        ResearchRunEvidenceDimensionsSchema,
+      ) as Record<string, unknown>,
+      ResearchRunEvidenceSpatialMapping: z.toJSONSchema(
+        ResearchRunEvidenceSpatialMappingSchema,
+      ) as Record<string, unknown>,
+      ResearchRunReconstructionRecipe: z.toJSONSchema(
+        ResearchRunReconstructionRecipeSchema,
+      ) as Record<string, unknown>,
+      ResearchRunEvidenceCost: z.toJSONSchema(
+        ResearchRunEvidenceCostSchema,
+      ) as Record<string, unknown>,
+      ResearchRunEvidenceAnomaly: z.toJSONSchema(
+        ResearchRunEvidenceAnomalySchema,
+      ) as Record<string, unknown>,
+      ResearchRunPinnedAsset: z.toJSONSchema(
+        ResearchRunPinnedAssetSchema,
+      ) as Record<string, unknown>,
+      ResearchRunObservationEvidence: z.toJSONSchema(
+        ResearchRunObservationEvidenceSchema,
+      ) as Record<string, unknown>,
+      ResearchRunArchivedOutputArtifact: z.toJSONSchema(
+        ResearchRunArchivedOutputArtifactSchema,
+      ) as Record<string, unknown>,
+      ResearchRunVerdictSnapshot: z.toJSONSchema(
+        ResearchRunVerdictSnapshotSchema,
+      ) as Record<string, unknown>,
+      ResearchRunArchiveStepRecord: z.toJSONSchema(
+        ResearchRunArchiveStepRecordSchema,
+      ) as Record<string, unknown>,
+      ResearchRunArchiveCostSummary: z.toJSONSchema(
+        ResearchRunArchiveCostSummarySchema,
+      ) as Record<string, unknown>,
+      ResearchRunManifestPayload: z.toJSONSchema(
+        ResearchRunManifestPayloadSchema,
+      ) as Record<string, unknown>,
+      RunArchiveInput: z.toJSONSchema(RunArchiveInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunArchiveOutput: z.toJSONSchema(RunArchiveOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ReplayMissingEvidenceReason: z.toJSONSchema(
+        ReplayMissingEvidenceReasonSchema,
+      ) as Record<string, unknown>,
+      ResearchRunReplayEvidenceItem: z.toJSONSchema(
+        ResearchRunReplayEvidenceItemSchema,
+      ) as Record<string, unknown>,
+      ResearchRunReplayArtifactItem: z.toJSONSchema(
+        ResearchRunReplayArtifactItemSchema,
+      ) as Record<string, unknown>,
+      ResearchRunReplaySideEffects: z.toJSONSchema(
+        ResearchRunReplaySideEffectsSchema,
+      ) as Record<string, unknown>,
+      RunReplayInput: z.toJSONSchema(RunReplayInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunReplayOutput: z.toJSONSchema(RunReplayOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      RecomputeComparisonStatus: z.toJSONSchema(
+        RecomputeComparisonStatusSchema,
+      ) as Record<string, unknown>,
+      ResearchRunRecomputeMetricDiff: z.toJSONSchema(
+        ResearchRunRecomputeMetricDiffSchema,
+      ) as Record<string, unknown>,
+      ResearchRunRecomputeStepComparison: z.toJSONSchema(
+        ResearchRunRecomputeStepComparisonSchema,
+      ) as Record<string, unknown>,
+      RunRecomputeInput: z.toJSONSchema(RunRecomputeInputSchema) as Record<
+        string,
+        unknown
+      >,
+      RunRecomputeOutput: z.toJSONSchema(RunRecomputeOutputSchema) as Record<
         string,
         unknown
       >,
