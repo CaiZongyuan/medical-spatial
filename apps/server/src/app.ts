@@ -1,3 +1,5 @@
+import { createReadStream, existsSync } from "node:fs"
+import { Readable } from "node:stream"
 import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
 import {
@@ -36,6 +38,7 @@ import {
   type CoreResourceBudget,
   CoreStoreError,
   OperationRegistry,
+  type ProjectExportFaultHooks,
   type ResearchExecutorAdapter,
   type StoreFaultHooks,
   type UploadQuotaConfig,
@@ -94,6 +97,7 @@ export interface ServerAppOptions {
   uploadLimits?: UploadQuotaConfig
   nowMs?: () => number
   getFaultHooks?: () => StoreFaultHooks | undefined
+  getProjectExportFaultHooks?: () => ProjectExportFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -135,7 +139,7 @@ function httpStatusForSpatialError(code: ErrorCode): 400 | 422 | 502 | 503 {
 
 function httpStatusForCoreError(
   code: ErrorCode,
-): 400 | 401 | 403 | 404 | 409 | 422 | 500 | 502 | 503 {
+): 400 | 401 | 403 | 404 | 409 | 422 | 500 | 502 | 503 | 507 {
   switch (code) {
     case "UNAUTHORIZED":
       return 401
@@ -151,11 +155,14 @@ function httpStatusForCoreError(
     case "CANCELLED":
       return 409
     case "CORRUPT_ASSET":
+    case "MISSING_EXPORT_DEPENDENCY":
     case "SPATIAL_MISMATCH":
     case "LIMIT_EXCEEDED":
     case "UNSUPPORTED_FORMAT":
     case "UNSUPPORTED_SCHEMA_VERSION":
       return 422
+    case "INSUFFICIENT_EXPORT_CAPACITY":
+      return 507
     case "WORKER_FAILED":
       return 502
     case "SERVICE_UNREACHABLE":
@@ -442,6 +449,31 @@ function respondAuthorizedAsset(params: {
     })
   }
 
+  const streamInfo = workspaceRegistry.getAuthorizedAssetStreamInfo(
+    principal,
+    workspaceId,
+    assetId,
+    requestedProjectId,
+  )
+  if (streamInfo.streamRecommended && existsSync(streamInfo.diskPath)) {
+    const nodeStream = createReadStream(streamInfo.diskPath, {
+      highWaterMark: 1024 * 1024,
+    })
+    const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>
+    return new Response(webStream, {
+      status: 200,
+      headers: {
+        "Accept-Ranges": "bytes",
+        "X-MS-Cache": "MISS",
+        "X-MS-Asset-Sha256": streamInfo.asset.sha256,
+        "X-MS-Protocol-Version": String(protocolVersion),
+        "Cache-Control": "private, no-store",
+        "Content-Type": streamInfo.asset.mediaType,
+        "Content-Length": String(streamInfo.asset.byteLength),
+      },
+    })
+  }
+
   const readResult = workspaceRegistry.readAuthorizedAsset(
     principal,
     workspaceId,
@@ -504,6 +536,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         allowedImportRoots: options.allowedImportRoots,
         nowMs: options.nowMs,
         getFaultHooks: options.getFaultHooks,
+        getProjectExportFaultHooks: options.getProjectExportFaultHooks,
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
@@ -3108,6 +3141,133 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       )
     } catch (err) {
       return respondError(c, err, "project.create")
+    }
+  })
+
+  // --- Portable Self-Contained Project Export REST Routes (MS-54 / PROJ-02.a) ---
+
+  app.post("/v1/projects/:projectId/export", async (c) => {
+    const projectId = c.req.param("projectId")
+    try {
+      const requestAuthHeaders = {
+        host: c.req.header("host"),
+        origin: c.req.header("origin"),
+        authorization: c.req.header("authorization"),
+        sessionToken: c.req.header("x-ms-session"),
+        cookie: c.req.header("cookie"),
+      }
+      const requestUrl = c.req.url
+      const principal = authManager.authenticateRequest(
+        requestAuthHeaders,
+        requestUrl,
+      )
+      let body: Record<string, unknown> = {}
+      try {
+        const rawText = await c.req.text()
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as unknown
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>
+          } else {
+            throw new CoreStoreError(
+              "INVALID_ARGUMENT",
+              "Request body for POST /v1/projects/:projectId/export must be a JSON object.",
+            )
+          }
+        }
+      } catch (err) {
+        if (err instanceof CoreStoreError) throw err
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Invalid JSON request body for POST /v1/projects/:projectId/export.",
+        )
+      }
+
+      const workspaceId =
+        (typeof body.workspaceId === "string" && body.workspaceId.trim()) ||
+        c.req.query("workspaceId")?.trim() ||
+        ""
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "workspaceId is required in request body or query for POST /v1/projects/:projectId/export.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+      const idempotencyKey =
+        (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) ||
+        c.req.header("idempotency-key")?.trim() ||
+        undefined
+      const nestedInput =
+        body.input && typeof body.input === "object" && !Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>)
+          : body
+      const {
+        workspaceId: _ws,
+        projectId: _proj,
+        idempotencyKey: _idem,
+        input: _inp,
+        ...exportFields
+      } = nestedInput
+
+      const execution = await operationRegistry.execute({
+        operationId: "project.export",
+        principal,
+        workspaceId,
+        projectId,
+        idempotencyKey,
+        input: exportFields,
+        assertPublishAuthorized: () => {
+          try {
+            const livePrincipal = authManager.authenticateRequest(
+              requestAuthHeaders,
+              requestUrl,
+            )
+            assertProjectPermission(
+              livePrincipal,
+              workspaceId,
+              projectId,
+              SERVICE_PERMISSIONS.ARTIFACT_EXPORT,
+            )
+          } catch (err) {
+            if (err instanceof AuthError) {
+              throw new CoreStoreError(err.code, err.message, {
+                details: err.details,
+              })
+            }
+            throw err
+          }
+        },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "project.export")
+    }
+  })
+
+  app.get("/v1/projects/:projectId/exports/:exportId", async (c) => {
+    const projectId = c.req.param("projectId")
+    const exportId = c.req.param("exportId")
+    try {
+      const principal = authenticate(c, authManager)
+      const workspaceId = c.req.query("workspaceId")?.trim() || ""
+      if (!workspaceId) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          "Query parameter workspaceId is required for GET /v1/projects/:projectId/exports/:exportId.",
+          { details: { field: "workspaceId" } },
+        )
+      }
+      const execution = await operationRegistry.execute({
+        operationId: "project.inspectExport",
+        principal,
+        workspaceId,
+        projectId,
+        input: { exportId },
+      })
+      return c.json(execution.response, execution.httpStatus)
+    } catch (err) {
+      return respondError(c, err, "project.inspectExport")
     }
   })
 

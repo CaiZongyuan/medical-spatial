@@ -6,8 +6,12 @@ import {
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
 import {
+  ObservationBudgetCountersSchema,
+  ObservationBudgetRemainingSchema,
   ObservationPlaneSchema,
+  ObservationSamplingScaleSchema,
   ObservationTransformsAppliedSchema,
+  ObservationViewStateSchema,
   VoxelBounds3DSchema,
 } from "./obs.js"
 import { SseResyncReasonSchema } from "./operations.js"
@@ -191,7 +195,10 @@ export const ResearchRunBudgetSchema = z.looseObject({
     .min(1_000)
     .max(86_400_000)
     .default(DEFAULT_RUN_MAX_DURATION_MS),
+  maxObservationFrames: z.number().int().min(1).optional(),
   maxObservationPixels: z.number().int().min(1).optional(),
+  maxObservationBytes: z.number().int().min(1).optional(),
+  maxObservationElapsedMs: z.number().int().min(1).optional(),
   maxOutputBytes: z.number().int().min(1).optional(),
 })
 export type ResearchRunBudget = z.infer<typeof ResearchRunBudgetSchema>
@@ -201,6 +208,10 @@ export const ResearchRunBudgetUsageSchema = z.looseObject({
   observationsUsed: z.number().int().nonnegative(),
   jobsLinked: z.number().int().nonnegative(),
   elapsedMs: z.number().int().nonnegative(),
+  observationFramesUsed: z.number().int().nonnegative().default(0),
+  observationPixelsUsed: z.number().int().nonnegative().default(0),
+  observationBytesUsed: z.number().int().nonnegative().default(0),
+  observationElapsedMsUsed: z.number().int().nonnegative().default(0),
   exceeded: z.boolean(),
 })
 export type ResearchRunBudgetUsage = z.infer<
@@ -278,14 +289,27 @@ export type ResearchRunEvidenceAnomaly = z.infer<
 export const ResearchRunObservationRefSchema = z.looseObject({
   observationId: SafeIdSchema,
   imageAssetId: SafeIdSchema.optional(),
+  companionImageAssetIds: z.array(SafeIdSchema).optional(),
+  samplingScale: ObservationSamplingScaleSchema.optional(),
   plane: ObservationPlaneSchema.optional(),
   sliceIndex: z.number().int().optional(),
+  coveredSliceIndices: z.array(z.number().int()).optional(),
   label: SafePublicStringSchema.optional(),
   pixelCount: z.number().int().nonnegative().optional(),
+  byteLength: z.number().int().nonnegative().optional(),
   widthPx: z.number().int().min(1).optional(),
   heightPx: z.number().int().min(1).optional(),
+  renderedWidthPx: z.number().int().min(1).optional(),
+  renderedHeightPx: z.number().int().min(1).optional(),
+  deliveredWidthPx: z.number().int().min(1).optional(),
+  deliveredHeightPx: z.number().int().min(1).optional(),
+  providerDownsampleRatio: z.number().finite().positive().max(1).optional(),
   frameCount: z.number().int().nonnegative().optional(),
+  missingFrameCount: z.number().int().nonnegative().optional(),
+  suitableForPreciseWrite: z.boolean().optional(),
+  isNativeResolution: z.boolean().optional(),
   spatialMapping: ResearchRunEvidenceSpatialMappingSchema.optional(),
+  observationViewState: ObservationViewStateSchema.optional(),
   reconstructionRecipe: ResearchRunReconstructionRecipeSchema.optional(),
   segmentIds: z.array(SafeIdSchema).optional(),
   algorithmVersion: z.string().min(1).max(128).optional(),
@@ -296,6 +320,48 @@ export const ResearchRunObservationRefSchema = z.looseObject({
 })
 export type ResearchRunObservationRef = z.infer<
   typeof ResearchRunObservationRefSchema
+>
+
+export const ResearchRunObservationLedgerEntrySchema = z.looseObject({
+  seq: z.number().int().min(1),
+  stepId: SafeIdSchema,
+  observationId: SafeIdSchema,
+  operationId: SafeIdSchema,
+  samplingScale: ObservationSamplingScaleSchema.nullable(),
+  plane: ObservationPlaneSchema.nullable(),
+  sliceIndex: z.number().int().nullable(),
+  coveredSliceIndices: z.array(z.number().int()).default([]),
+  imageAssetId: SafeIdSchema.nullable(),
+  widthPx: z.number().int().min(1).nullable(),
+  heightPx: z.number().int().min(1).nullable(),
+  frameCount: z.number().int().nonnegative(),
+  pixelCount: z.number().int().nonnegative(),
+  byteLength: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  suitableForPreciseWrite: z.boolean().nullable(),
+  missingFrameCount: z.number().int().nonnegative(),
+  createdAt: z.iso.datetime(),
+})
+export type ResearchRunObservationLedgerEntry = z.infer<
+  typeof ResearchRunObservationLedgerEntrySchema
+>
+
+export const ResearchRunObservationLedgerSchema = z.looseObject({
+  runId: SafeIdSchema,
+  totals: ObservationBudgetCountersSchema,
+  limits: z.looseObject({
+    maxObservations: z.number().int().min(1),
+    maxFrames: z.number().int().min(1).nullable(),
+    maxPixels: z.number().int().min(1).nullable(),
+    maxBytes: z.number().int().min(1).nullable(),
+    maxElapsedMs: z.number().int().min(1).nullable(),
+  }),
+  remaining: ObservationBudgetRemainingSchema,
+  exceeded: z.boolean(),
+  entries: z.array(ResearchRunObservationLedgerEntrySchema),
+})
+export type ResearchRunObservationLedger = z.infer<
+  typeof ResearchRunObservationLedgerSchema
 >
 
 // --- Distinct Status Views (Run vs Tool/Comment Grant vs Medical Review) ---
@@ -425,6 +491,7 @@ export const ResearchRunSnapshotDataSchema = z.looseObject({
   reviewSummary: ResearchRunReviewSummarySchema,
   linkedJobs: z.array(ResearchRunLinkedJobSchema),
   preservedOutputs: ResearchRunPreservedOutputsSchema,
+  observationLedger: ResearchRunObservationLedgerSchema.optional(),
   earliestRetainedSeq: z.number().int().nonnegative(),
   latestSeq: z.number().int().nonnegative(),
   events: z.array(ResearchRunEventRecordSchema),

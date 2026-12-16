@@ -44,6 +44,7 @@ import {
   type WorkerAnnotationTargetSegmentInput,
   type WorkerPatchItemInput,
   type WorkerSegmentationApplyPatchData,
+  checkObservationWriteEligibility,
 } from "@medical-spatial/contracts"
 import {
   canonicalJsonStringify,
@@ -1019,6 +1020,19 @@ export function registerBuiltinSegmentOpsOperations(
         inputAllowedSegmentIds: input.allowedSegmentIds,
       })
 
+      // MS-40 AC2: Reject ineligible observation grounding on precise contour edits
+      if (input.observation !== undefined) {
+        const eligibility = checkObservationWriteEligibility(input.observation)
+        if (!eligibility.ok) {
+          throw new CoreStoreError(eligibility.code, eligibility.message, {
+            details: eligibility.details,
+            suggestions: [
+              "Request a native-resolution, non-missing-frame image.crop before applying precise contour edits.",
+            ],
+          })
+        }
+      }
+
       // Quick vertex-count pre-check with structured per-object diagnostic
       if (input.polygonLPS.length < 3) {
         const msg = `Closed polygon requires at least 3 distinct vertices (received ${input.polygonLPS.length}).`
@@ -1777,6 +1791,19 @@ export function registerBuiltinSegmentOpsOperations(
         loadPinnedSegmentationForProject(ctx.store, projectId, input.expectedHead)
       const grid = segPayload.regularGrid
       const segById = new Map(segPayload.segments.map((s) => [s.segmentId, s]))
+
+      // MS-40 AC2: Reject ineligible observation grounding on precise patch edits
+      if (input.observation !== undefined) {
+        const eligibility = checkObservationWriteEligibility(input.observation)
+        if (!eligibility.ok) {
+          throw new CoreStoreError(eligibility.code, eligibility.message, {
+            details: eligibility.details,
+            suggestions: [
+              "Request a native-resolution, non-missing-frame image.crop before applying precise patch edits.",
+            ],
+          })
+        }
+      }
 
       // 3. Build normalized WorkerPatchItemInput list from single / batch / inverse mode
       const workerPatches: WorkerPatchItemInput[] = []

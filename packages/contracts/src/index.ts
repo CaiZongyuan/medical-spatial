@@ -185,10 +185,18 @@ import {
 import {
   ImageCropInputSchema,
   ImageCropOutputSchema,
+  ImageMontageInputSchema,
+  ImageMontageOutputSchema,
+  ImageOverviewInputSchema,
+  ImageOverviewOutputSchema,
   ImageSampleInputSchema,
   ImageSampleOutputSchema,
   ImageSliceInputSchema,
   ImageSliceOutputSchema,
+  MontageTileSchema,
+  ObservationBudgetExceededDetailsSchema,
+  ObservationViewStateSchema,
+  Screenshot3DPointPromotionInputSchema,
   SegmentationOverlayInputSchema,
   SegmentationOverlayOutputSchema,
   SliceObservationSchema,
@@ -196,6 +204,10 @@ import {
   ViewerSnapshotOutputSchema,
   WorkerImageCropRequestSchema,
   WorkerImageCropResponseSchema,
+  WorkerImageMontageRequestSchema,
+  WorkerImageMontageResponseSchema,
+  WorkerImageOverviewRequestSchema,
+  WorkerImageOverviewResponseSchema,
   WorkerImageSampleRequestSchema,
   WorkerImageSampleResponseSchema,
   WorkerImageSliceRequestSchema,
@@ -526,6 +538,7 @@ import {
   ResearchRunLinkedJobSchema,
   ResearchRunManifestPayloadSchema,
   ResearchRunObservationEvidenceSchema,
+  ResearchRunObservationLedgerSchema,
   ResearchRunObservationRefSchema,
   ResearchRunPinnedAssetSchema,
   ResearchRunPreservedOutputsSchema,
@@ -565,6 +578,15 @@ import {
   RunSseEventEnvelopeSchema,
   RunSseResyncSnapshotSchema,
 } from "./runs.js"
+import {
+  ProjectBundleVerifyReportSchema,
+  ProjectExportBundleRecordSchema,
+  ProjectExportInputSchema,
+  ProjectExportOutputSchema,
+  ProjectInspectExportInputSchema,
+  ProjectInspectExportOutputSchema,
+  ProjectPackageManifestSchema,
+} from "./project-package.js"
 import {
   ExecAuthorizationCardSchema,
   ExecAuthorizationStatusSchema,
@@ -612,6 +634,8 @@ export * from "./mask-checkpoint.js"
 export * from "./obs.js"
 export * from "./operations.js"
 export * from "./paths.js"
+export * from "./project-package.js"
+export * from "./project-package-verify.js"
 export * from "./projects.js"
 export * from "./review.js"
 export * from "./runs.js"
@@ -643,6 +667,8 @@ export const ErrorCodeSchema = z.enum([
   "UNAUTHORIZED",
   "PERMISSION_DENIED",
   "LIMIT_EXCEEDED",
+  "MISSING_EXPORT_DEPENDENCY",
+  "INSUFFICIENT_EXPORT_CAPACITY",
   "IDEMPOTENCY_CONFLICT",
   "SERVICE_PROTOCOL_INCOMPATIBLE",
   "SERVICE_UNREACHABLE",
@@ -934,6 +960,14 @@ export interface ContractJsonSchemas {
     WorkerAnnotationApplyStrokeRequest: Record<string, unknown>
     WorkerAnnotationApplyStrokeResponse: Record<string, unknown>
     SliceObservation: Record<string, unknown>
+    ObservationViewState: Record<string, unknown>
+    ObservationBudgetExceededDetails: Record<string, unknown>
+    Screenshot3DPointPromotionInput: Record<string, unknown>
+    ImageOverviewInput: Record<string, unknown>
+    ImageOverviewOutput: Record<string, unknown>
+    ImageMontageInput: Record<string, unknown>
+    ImageMontageOutput: Record<string, unknown>
+    MontageTile: Record<string, unknown>
     ImageSliceInput: Record<string, unknown>
     ImageSliceOutput: Record<string, unknown>
     ImageCropInput: Record<string, unknown>
@@ -944,6 +978,10 @@ export interface ContractJsonSchemas {
     SegmentationOverlayOutput: Record<string, unknown>
     ViewerSnapshotInput: Record<string, unknown>
     ViewerSnapshotOutput: Record<string, unknown>
+    WorkerImageOverviewRequest: Record<string, unknown>
+    WorkerImageOverviewResponse: Record<string, unknown>
+    WorkerImageMontageRequest: Record<string, unknown>
+    WorkerImageMontageResponse: Record<string, unknown>
     WorkerImageSliceRequest: Record<string, unknown>
     WorkerImageSliceResponse: Record<string, unknown>
     WorkerImageCropRequest: Record<string, unknown>
@@ -1277,6 +1315,7 @@ export interface ContractJsonSchemas {
     ResearchRunEvidenceAnomaly: Record<string, unknown>
     ResearchRunPinnedAsset: Record<string, unknown>
     ResearchRunObservationEvidence: Record<string, unknown>
+    ResearchRunObservationLedger: Record<string, unknown>
     ResearchRunArchivedOutputArtifact: Record<string, unknown>
     ResearchRunVerdictSnapshot: Record<string, unknown>
     ResearchRunArchiveStepRecord: Record<string, unknown>
@@ -1295,6 +1334,13 @@ export interface ContractJsonSchemas {
     ResearchRunRecomputeStepComparison: Record<string, unknown>
     RunRecomputeInput: Record<string, unknown>
     RunRecomputeOutput: Record<string, unknown>
+    ProjectPackageManifest: Record<string, unknown>
+    ProjectExportInput: Record<string, unknown>
+    ProjectExportOutput: Record<string, unknown>
+    ProjectExportBundleRecord: Record<string, unknown>
+    ProjectInspectExportInput: Record<string, unknown>
+    ProjectInspectExportOutput: Record<string, unknown>
+    ProjectBundleVerifyReport: Record<string, unknown>
     ExecAuthorizationStatus: Record<string, unknown>
     ExecDecision: Record<string, unknown>
     ExecWriteIntent: Record<string, unknown>
@@ -1804,6 +1850,32 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ObservationViewState: z.toJSONSchema(
+        ObservationViewStateSchema,
+      ) as Record<string, unknown>,
+      ObservationBudgetExceededDetails: z.toJSONSchema(
+        ObservationBudgetExceededDetailsSchema,
+      ) as Record<string, unknown>,
+      Screenshot3DPointPromotionInput: z.toJSONSchema(
+        Screenshot3DPointPromotionInputSchema,
+      ) as Record<string, unknown>,
+      ImageOverviewInput: z.toJSONSchema(ImageOverviewInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageOverviewOutput: z.toJSONSchema(ImageOverviewOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageMontageInput: z.toJSONSchema(ImageMontageInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ImageMontageOutput: z.toJSONSchema(ImageMontageOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      MontageTile: z.toJSONSchema(MontageTileSchema) as Record<string, unknown>,
       ImageSliceInput: z.toJSONSchema(ImageSliceInputSchema) as Record<
         string,
         unknown
@@ -1840,6 +1912,18 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       >,
       ViewerSnapshotOutput: z.toJSONSchema(
         ViewerSnapshotOutputSchema,
+      ) as Record<string, unknown>,
+      WorkerImageOverviewRequest: z.toJSONSchema(
+        WorkerImageOverviewRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageOverviewResponse: z.toJSONSchema(
+        WorkerImageOverviewResponseSchema,
+      ) as Record<string, unknown>,
+      WorkerImageMontageRequest: z.toJSONSchema(
+        WorkerImageMontageRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerImageMontageResponse: z.toJSONSchema(
+        WorkerImageMontageResponseSchema,
       ) as Record<string, unknown>,
       WorkerImageSliceRequest: z.toJSONSchema(
         WorkerImageSliceRequestSchema,
@@ -2936,6 +3020,9 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ResearchRunObservationEvidence: z.toJSONSchema(
         ResearchRunObservationEvidenceSchema,
       ) as Record<string, unknown>,
+      ResearchRunObservationLedger: z.toJSONSchema(
+        ResearchRunObservationLedgerSchema,
+      ) as Record<string, unknown>,
       ResearchRunArchivedOutputArtifact: z.toJSONSchema(
         ResearchRunArchivedOutputArtifactSchema,
       ) as Record<string, unknown>,
@@ -2996,6 +3083,29 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         string,
         unknown
       >,
+      ProjectPackageManifest: z.toJSONSchema(
+        ProjectPackageManifestSchema,
+      ) as Record<string, unknown>,
+      ProjectExportInput: z.toJSONSchema(ProjectExportInputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectExportOutput: z.toJSONSchema(ProjectExportOutputSchema) as Record<
+        string,
+        unknown
+      >,
+      ProjectExportBundleRecord: z.toJSONSchema(
+        ProjectExportBundleRecordSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectExportInput: z.toJSONSchema(
+        ProjectInspectExportInputSchema,
+      ) as Record<string, unknown>,
+      ProjectInspectExportOutput: z.toJSONSchema(
+        ProjectInspectExportOutputSchema,
+      ) as Record<string, unknown>,
+      ProjectBundleVerifyReport: z.toJSONSchema(
+        ProjectBundleVerifyReportSchema,
+      ) as Record<string, unknown>,
       ExecAuthorizationStatus: z.toJSONSchema(
         ExecAuthorizationStatusSchema,
       ) as Record<string, unknown>,

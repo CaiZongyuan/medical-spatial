@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -84,7 +90,10 @@ import {
   StrokeOperationSchema,
   SurfaceDistanceApproximationModeSchema,
   type Vec3,
+  type ProjectBundleVerifyReport,
+  type StreamingSha256Hasher,
   sanitizePublicMessage,
+  verifyProjectBundleStream,
 } from "@medical-spatial/contracts"
 import {
   MedicalSpatialApiError,
@@ -163,8 +172,10 @@ Commands:
   algorithm read-roi                    Read an authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests
   algorithm submit-result               Validate and atomically publish an externally computed uploaded mask or JSON measurement
   algorithm inspect-result              Inspect a published external algorithm result and its declared vs Core-measured provenance
+  image overview                        Produce multi-scale overview (orientation, LPS coverage, segment bboxes, stride/downsample thumbnail)
+  image montage                         Render ordered multi-slice montage PNG with per-tile LPS mapping and missing-frame flags
   image slice                           Render headless axial/coronal/sagittal PNG slice with exact LPS mapping
-  image crop                            Render headless cropped ROI PNG with edge clamping and LPS mapping
+  image crop                            Render headless cropped ROI PNG with edge clamping, direct anchor, orthogonal planes & LPS mapping
   image sample                          Sample raw calibrated physical intensity (HU) independent of W/L
   viewer snapshot                       Request live browser viewport snapshot (reports UI_SESSION_UNAVAILABLE headless)
   nifti inspect                         Inspect a NIfTI (.nii/.nii.gz) header & spatial calibration diagnostics
@@ -314,6 +325,7 @@ export function exitCodeForErrorCode(code: string): number {
       return 3
     case "RESOURCE_NOT_FOUND":
     case "CORRUPT_ASSET":
+    case "MISSING_EXPORT_DEPENDENCY":
       return 4
     case "IDEMPOTENCY_CONFLICT":
     case "REVISION_CONFLICT":
@@ -326,6 +338,7 @@ export function exitCodeForErrorCode(code: string): number {
     case "SPATIAL_MISMATCH":
       return 6
     case "LIMIT_EXCEEDED":
+    case "INSUFFICIENT_EXPORT_CAPACITY":
     case "WORKER_FAILED":
     case "WORKER_UNAVAILABLE":
     case "WORKER_PROTOCOL_MISMATCH":
@@ -476,7 +489,10 @@ function parseCliObservationCommonFlags(values: {
   "flip-h"?: boolean
   "flip-v"?: boolean
   scale?: string
+  downsample?: string
+  "provider-scale"?: string
   "allow-missing-frame"?: boolean
+  run?: string
 }) {
   const hasAnyCropBound =
     values.u0 !== undefined ||
@@ -543,7 +559,19 @@ function parseCliObservationCommonFlags(values: {
     ...(values.scale !== undefined
       ? { scaleFactor: parseFiniteNumArg(values.scale, "scale") }
       : {}),
+    ...(values.downsample !== undefined
+      ? { downsampleFactor: parseSignedIntArg(values.downsample, "downsample") }
+      : {}),
+    ...(values["provider-scale"] !== undefined
+      ? {
+          providerDownsampleScale: parseFiniteNumArg(
+            values["provider-scale"],
+            "provider-scale",
+          ),
+        }
+      : {}),
     ...(values["allow-missing-frame"] ? { allowMissingFrame: true } : {}),
+    ...(values.run?.trim() ? { runId: values.run.trim() } : {}),
   }
 }
 
@@ -979,6 +1007,19 @@ export async function runMedicalCli(
         "flip-h": { type: "boolean" },
         "flip-v": { type: "boolean" },
         scale: { type: "string" },
+        downsample: { type: "string" },
+        "provider-scale": { type: "string" },
+        stride: { type: "string" },
+        slices: { type: "string" },
+        "start-slice": { type: "string" },
+        count: { type: "string" },
+        columns: { type: "string" },
+        rows: { type: "string" },
+        gutter: { type: "string" },
+        "anchor-lps": { type: "string" },
+        orthogonal: { type: "boolean" },
+        "orthogonal-planes": { type: "string" },
+        "no-allow-missing-frames": { type: "boolean" },
         "allow-missing-frame": { type: "boolean" },
         u0: { type: "string" },
         u1: { type: "string" },
@@ -1134,6 +1175,7 @@ export async function runMedicalCli(
         unit: { type: "string" },
         "expected-sha256": { type: "string" },
         "out-dir": { type: "string" },
+        "max-output-bytes": { type: "string" },
         compression: { type: "string" },
         "nifti-version": { type: "string" },
         "omit-empty-frames": { type: "boolean" },
@@ -1207,6 +1249,75 @@ export async function runMedicalCli(
         io.stdout(USAGE_TEXT)
       }
       return 0
+    }
+
+    // Offline project bundle verifier (MS-54 / PROJ-02.a) — requires ZERO running Core server or token!
+    if (cmd === "project" && positionals[1] === "verify-bundle") {
+      const bundlePath = (positionals[2] ?? values.path)?.trim()
+      if (!bundlePath) {
+        throw new MedicalSpatialApiError({
+          code: "INVALID_ARGUMENT",
+          message:
+            'Missing <bundlePath> for "medical project verify-bundle <path>".',
+          httpStatus: 400,
+          retryable: false,
+        })
+      }
+      if (!existsSync(bundlePath)) {
+        throw new MedicalSpatialApiError({
+          code: "RESOURCE_NOT_FOUND",
+          message: "Project bundle file does not exist.",
+          httpStatus: 404,
+          retryable: false,
+        })
+      }
+      const createNodeSha256 = (): StreamingSha256Hasher => {
+        const hash = createHash("sha256")
+        return {
+          update(chunk: Uint8Array): void {
+            hash.update(chunk)
+          },
+          digestHex(): string {
+            return hash.digest("hex")
+          },
+        }
+      }
+      const verified = await verifyProjectBundleStream(
+        createReadStream(bundlePath, { highWaterMark: 1024 * 1024 }),
+        { createSha256: createNodeSha256 },
+      )
+      const report: ProjectBundleVerifyReport = verified.report
+      if (jsonMode) {
+        io.stdout(
+          `${JSON.stringify(
+            {
+              ok: report.ok,
+              operationId: "project.verifyBundle",
+              data: report,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } else {
+        io.stdout(
+          `Bundle verification: ${report.ok ? "OK" : "FAILED"} (${report.format}${report.formatVersion ? ` v${report.formatVersion}` : ""})\n` +
+            `Snapshot: ${report.exportSnapshotId ?? "(unknown)"} | Project: ${report.sourceProjectId ?? "(unknown)"}${report.projectName ? ` (${report.projectName})` : ""}\n` +
+            `Entry scene: ${report.entrySceneRef ? `${report.entrySceneRef.id}@${report.entrySceneRef.revision}` : "(none)"}\n` +
+            `Archive: ${report.archiveByteLength} bytes | sha256=${report.archiveSha256}\n` +
+            `Manifest digest: ${report.manifestDigestSha256 ?? "(invalid)"}\n` +
+            `Counts: tarEntries=${report.counts.tarEntries}, artifacts=${report.counts.artifacts}, revisions=${report.counts.revisions}, assets=${report.counts.assets} (${report.counts.totalAssetBytes} bytes), drafts=${report.counts.drafts}, reviews=${report.counts.sourceReviews}, comments=${report.counts.comments}, archivedRuns=${report.counts.archivedResearchRuns}\n`,
+        )
+        if (report.issues.length > 0) {
+          io.stdout(`Issues (${report.issues.length}):\n`)
+          for (const issue of report.issues) {
+            io.stdout(
+              `  - [${issue.severity.toUpperCase()} ${issue.code}] ${issue.message}\n`,
+            )
+          }
+        }
+      }
+      return report.ok ? 0 : 4
     }
 
     const baseUrl = requireUrl(values.url, env)
@@ -1447,9 +1558,113 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "export") {
+        const targetProjectId = requireProjectId(
+          positionals[2]?.trim() || projectId,
+        )
+        const maxOutputBytes =
+          values["max-output-bytes"] !== undefined
+            ? parseIntArg(values["max-output-bytes"], "max-output-bytes")
+            : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-proj-export-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const exported = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .export({
+            exportId: values["export-id"]?.trim() || undefined,
+            maxOutputBytes,
+            idempotencyKey,
+          })
+
+        let downloaded = false
+        const outPath = values.out?.trim()
+        if (outPath) {
+          const downloadedAsset = await client.assets.read(
+            exported.output.packageAsset.assetId,
+            { workspaceId: wsId, projectId: targetProjectId },
+          )
+          const actualSha = createHash("sha256")
+            .update(downloadedAsset.bytes)
+            .digest("hex")
+          if (actualSha !== exported.output.packageAsset.sha256) {
+            throw new MedicalSpatialApiError({
+              code: "CORRUPT_ASSET",
+              message:
+                "Downloaded project bundle SHA-256 did not match packageAsset digest.",
+              httpStatus: 422,
+              retryable: true,
+              operationId: "project.export",
+            })
+          }
+          mkdirSync(dirname(resolve(outPath)), { recursive: true })
+          writeFileSync(resolve(outPath), downloadedAsset.bytes)
+          downloaded = true
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "project.export",
+                jobId: exported.jobId,
+                replayed: exported.replayed,
+                downloaded,
+                data: exported.output,
+                receipt: exported.receipt,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Exported project ${exported.output.projectId} -> ${exported.output.exportId} (${exported.output.format})\n` +
+              `Snapshot: ${exported.output.exportSnapshotId} | Package: ${exported.output.packageFileName} (${exported.output.packageAsset.byteLength} bytes, sha256=${exported.output.packageAsset.sha256.slice(0, 12)}...)\n` +
+              `Manifest digest: ${exported.output.manifestDigestSha256}\n` +
+              `Boundary: artifacts=${exported.output.snapshotBoundary.artifactCount}, revisions=${exported.output.snapshotBoundary.revisionCount}, assets=${exported.output.snapshotBoundary.assetCount}, comments=${exported.output.snapshotBoundary.commentCount}, reviews=${exported.output.snapshotBoundary.reviewCount}, archivedRuns=${exported.output.snapshotBoundary.archivedRunCount}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "inspect-export") {
+        const targetExportId = (positionals[2] ?? values["export-id"] ?? values.export)?.trim()
+        if (!targetExportId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Missing <exportId> for "medical project inspect-export <exportId>".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const targetProjectId = requireProjectId(projectId)
+        const record = await client.projects
+          .open(targetProjectId, { workspaceId: wsId })
+          .inspectProjectExport(targetExportId)
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "project.inspectExport", data: record },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Project export: ${record.exportId} (${record.format} v${record.formatVersion}) project=${record.projectId}\n` +
+              `Package asset: ${record.packageAsset.assetId} (${record.packageAsset.byteLength} bytes)\n` +
+              `Manifest digest: ${record.manifestDigestSha256}\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", or "inspect".`,
+        message: `Unknown project subcommand "${sub ?? ""}". Expected "create", "list", "use", "inspect", "export", "inspect-export", or "verify-bundle".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -2257,6 +2472,170 @@ export async function runMedicalCli(
       }
       const volume = parsePinnedArtifactRef(volArg)
 
+      if (sub === "overview") {
+        const plane = parsePlaneArg(values.plane)
+        const segmentation = values.segmentation?.trim()
+          ? parsePinnedArtifactRef(values.segmentation.trim())
+          : undefined
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const common = parseCliObservationCommonFlags(values)
+        const obs = await projectClient.observations.overview({
+          volume,
+          ...(segmentation ? { segmentation } : {}),
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          ...(values.opacity !== undefined
+            ? { opacity: parseFiniteNumArg(values.opacity, "opacity") }
+            : {}),
+          plane,
+          ...(values.index !== undefined
+            ? { representativeSliceIndex: parseSignedIntArg(values.index, "index") }
+            : {}),
+          ...(common.downsampleFactor !== undefined
+            ? { downsampleFactor: common.downsampleFactor }
+            : {}),
+          ...(values.stride !== undefined
+            ? { sliceStride: parseSignedIntArg(values.stride, "stride") }
+            : {}),
+          ...(common.windowWidth !== undefined
+            ? { windowWidth: common.windowWidth }
+            : {}),
+          ...(common.windowLevel !== undefined
+            ? { windowLevel: common.windowLevel }
+            : {}),
+          ...(common.rotateDeg !== undefined ? { rotateDeg: common.rotateDeg } : {}),
+          ...(common.flipHorizontal !== undefined
+            ? { flipHorizontal: common.flipHorizontal }
+            : {}),
+          ...(common.flipVertical !== undefined
+            ? { flipVertical: common.flipVertical }
+            : {}),
+          ...(common.providerDownsampleScale !== undefined
+            ? { providerDownsampleScale: common.providerDownsampleScale }
+            : {}),
+          ...(common.runId ? { runId: common.runId } : {}),
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.overview",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Overview: ${obs.observationId} ${obs.plane}[${obs.representativeSliceIndex}] ${obs.widthPx}x${obs.heightPx} downsample=${obs.downsampleFactor} stride=${obs.sliceStride} segments=${obs.segmentBoundingBoxes.length} asset=${obs.image.assetId}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "montage") {
+        const plane = parsePlaneArg(values.plane)
+        const segmentation = values.segmentation?.trim()
+          ? parsePinnedArtifactRef(values.segmentation.trim())
+          : undefined
+        const segmentIds = values.segments?.trim()
+          ? values.segments
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const sliceIndices = values.slices?.trim()
+          ? values.slices
+              .split(",")
+              .map((s) => parseSignedIntArg(s.trim(), "slices"))
+          : undefined
+        const startSlice =
+          values["start-slice"] !== undefined
+            ? parseSignedIntArg(values["start-slice"], "start-slice")
+            : undefined
+        const count =
+          values.count !== undefined
+            ? parseSignedIntArg(values.count, "count")
+            : undefined
+        const stride =
+          values.stride !== undefined
+            ? parseSignedIntArg(values.stride, "stride")
+            : undefined
+        const columns =
+          values.columns !== undefined
+            ? parseSignedIntArg(values.columns, "columns")
+            : undefined
+        const rows =
+          values.rows !== undefined
+            ? parseSignedIntArg(values.rows, "rows")
+            : undefined
+        const gutterPx =
+          values.gutter !== undefined
+            ? parseSignedIntArg(values.gutter, "gutter")
+            : undefined
+        const common = parseCliObservationCommonFlags(values)
+        const obs = await projectClient.observations.montage({
+          volume,
+          ...(segmentation ? { segmentation } : {}),
+          ...(segmentIds && segmentIds.length > 0 ? { segmentIds } : {}),
+          ...(values.opacity !== undefined
+            ? { opacity: parseFiniteNumArg(values.opacity, "opacity") }
+            : {}),
+          plane,
+          ...(sliceIndices ? { sliceIndices } : {}),
+          ...(startSlice !== undefined ? { startSlice } : {}),
+          ...(count !== undefined ? { count } : {}),
+          ...(stride !== undefined ? { stride } : {}),
+          ...(columns !== undefined ? { columns } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          ...(gutterPx !== undefined ? { gutterPx } : {}),
+          ...(values["no-allow-missing-frames"]
+            ? { allowMissingFrames: false }
+            : {}),
+          ...common,
+        })
+
+        const outInfo = await maybeWriteObservationPng(
+          values.out,
+          obs.image.assetId,
+          (id) => projectClient.assets.read(id),
+        )
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "image.montage",
+                data: obs,
+                ...outInfo,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Montage: ${obs.observationId} ${obs.plane} ${obs.columns}x${obs.rows} tiles=${obs.tileCount} missing=${obs.missingFrameCount} ${obs.widthPx}x${obs.heightPx} asset=${obs.image.assetId}\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "slice") {
         if (values.index === undefined) {
           throw new MedicalSpatialApiError({
@@ -2277,7 +2656,10 @@ export async function runMedicalCli(
           flipHorizontal: common.flipHorizontal,
           flipVertical: common.flipVertical,
           scaleFactor: common.scaleFactor,
+          downsampleFactor: common.downsampleFactor,
+          providerDownsampleScale: common.providerDownsampleScale,
           allowMissingFrame: common.allowMissingFrame,
+          ...(common.runId ? { runId: common.runId } : {}),
         })
 
         const outInfo = await maybeWriteObservationPng(
@@ -2313,11 +2695,24 @@ export async function runMedicalCli(
           values.index !== undefined
             ? parseSignedIntArg(values.index, "index")
             : undefined
+        const anchorLPS = values["anchor-lps"]?.trim()
+          ? (parseFloatTupleArg(values["anchor-lps"].trim(), 3, "anchor-lps") as Vec3)
+          : undefined
+        const commentId = values.comment?.trim() || undefined
+        const orthogonalPlanes = values["orthogonal-planes"]?.trim()
+          ? values["orthogonal-planes"]
+              .split(",")
+              .map((p) => parsePlaneArg(p.trim()))
+          : undefined
 
         const obs = await projectClient.observations.crop({
           volume,
           plane,
           ...(sliceIndex !== undefined ? { sliceIndex } : {}),
+          ...(anchorLPS ? { anchorLPS } : {}),
+          ...(commentId ? { commentId } : {}),
+          ...(values.orthogonal ? { includeOrthogonalPlanes: true } : {}),
+          ...(orthogonalPlanes ? { orthogonalPlanes } : {}),
           ...parseCliObservationCommonFlags(values),
         })
 
@@ -2388,6 +2783,7 @@ export async function runMedicalCli(
           ...(pointsLPS ? { pointsLPS } : {}),
           ...(voxelsIjk ? { voxelsIjk } : {}),
           ...(roiIjk ? { roiIjk } : {}),
+          ...(values.run?.trim() ? { runId: values.run.trim() } : {}),
         })
 
         if (jsonMode) {
@@ -2412,7 +2808,7 @@ export async function runMedicalCli(
 
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown image subcommand "${sub ?? ""}". Expected "slice", "crop", or "sample".`,
+        message: `Unknown image subcommand "${sub ?? ""}". Expected "overview", "montage", "slice", "crop", or "sample".`,
         httpStatus: 400,
         retryable: false,
       })

@@ -321,4 +321,12 @@ export function assertAssetSegmentsAuthorizedForPrincipal(params: {
       params.actionVerb,
     )
   }
+  const obsScope = params.store.getDerivedObservationAssetScope(params.assetId)
+  if (obsScope && obsScope.segmentIds.length > 0) {
+    assertSegmentsAllowedForPrincipal(
+      params.principal,
+      obsScope.segmentIds,
+      params.actionVerb,
+    )
+  }
 }
