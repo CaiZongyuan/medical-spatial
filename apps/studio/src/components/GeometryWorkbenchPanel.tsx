@@ -41,6 +41,9 @@ import {
   computeSplitPlanePreset,
   gridSpacingMmFromGrid,
   normalizeVector3,
+  parseStrictFiniteNumber,
+  validateResampleSpacingMm,
+  validateSplitPlaneInputs,
   voxelCenterToLps,
 } from "@/lib/studio-geometry-controller"
 import type {
@@ -65,9 +68,14 @@ export interface GeometryWorkbenchPanelProps {
   readonly onFocusPointLPS?: (pointLPS: Vec3) => void
 }
 
-function parseFinite(raw: string, fallback: number): number {
-  const n = Number(raw)
-  return Number.isFinite(n) ? n : fallback
+function parseStrictVec3(
+  inputs: readonly [string, string, string],
+): Vec3 | null {
+  const x = parseStrictFiniteNumber(inputs[0])
+  const y = parseStrictFiniteNumber(inputs[1])
+  const z = parseStrictFiniteNumber(inputs[2])
+  if (x === null || y === null || z === null) return null
+  return [x, y, z]
 }
 
 function formatVec3Mm(v: Vec3): string {
@@ -184,6 +192,47 @@ export function GeometryWorkbenchPanel({
     React.useState<SplitByPlaneOutputMode>("derived-segmentation")
   const [splitFrameOverride, setSplitFrameOverride] = React.useState<string>("")
 
+  // Polish #1: Reset local form input states cleanly whenever studySessionId changes
+  const prevStudySessionIdRef = React.useRef(state.studySessionId)
+  React.useEffect(() => {
+    if (prevStudySessionIdRef.current === state.studySessionId) return
+    prevStudySessionIdRef.current = state.studySessionId
+    const nextSpacing = gridSpacingMmFromGrid(grid)
+    const nextOrigin = voxelCenterToLps(grid, crosshairVoxel)
+    setPointASource("inline")
+    setPointBSource("inline")
+    setPointAInputs([
+      nextOrigin[0].toFixed(2),
+      nextOrigin[1].toFixed(2),
+      nextOrigin[2].toFixed(2),
+    ])
+    setPointBInputs([
+      (nextOrigin[0] + 10).toFixed(2),
+      nextOrigin[1].toFixed(2),
+      nextOrigin[2].toFixed(2),
+    ])
+    setMeshAKey("")
+    setMeshBKey("")
+    setCompMinVoxels("1")
+    setCompSegmentId(selectedSegmentId ?? segmentations[0]?.segments[0]?.segmentId ?? "")
+    setBoolOutputLabel("")
+    setLeftSegKey("")
+    setRightSegKey("")
+    setResampleSpacingInputs([
+      Math.max(1, Number((nextSpacing[0] * 2).toFixed(2))).toFixed(2),
+      Math.max(1, Number((nextSpacing[1] * 2).toFixed(2))).toFixed(2),
+      Math.max(1, Number(nextSpacing[2].toFixed(2))).toFixed(2),
+    ])
+    setSplitSegmentId(selectedSegmentId ?? segmentations[0]?.segments[0]?.segmentId ?? "")
+    setSplitOriginInputs([
+      nextOrigin[0].toFixed(2),
+      nextOrigin[1].toFixed(2),
+      nextOrigin[2].toFixed(2),
+    ])
+    setSplitNormalInputs(["1", "0", "0"])
+    setSplitFrameOverride("")
+  }, [state.studySessionId, grid, crosshairVoxel, selectedSegmentId, segmentations])
+
   // Build flat operand catalog across all segmentations in this study (including derived/resampled!)
   const allOperandOptions = React.useMemo(() => {
     const opts: Array<{
@@ -242,74 +291,62 @@ export function GeometryWorkbenchPanel({
     formalMeshes[0] ??
     null
 
-  const parsedPointA: Vec3 = React.useMemo(() => {
+  const parsedPointA: Vec3 | null = React.useMemo(() => {
     if (pointASource !== "inline") {
       const lm = landmarks.find((l) => l.key === pointASource)
       if (lm) return lm.pointLPS
     }
-    return [
-      parseFinite(pointAInputs[0], defaultOrigin[0]),
-      parseFinite(pointAInputs[1], defaultOrigin[1]),
-      parseFinite(pointAInputs[2], defaultOrigin[2]),
-    ]
-  }, [pointASource, landmarks, pointAInputs, defaultOrigin])
+    return parseStrictVec3(pointAInputs)
+  }, [pointASource, landmarks, pointAInputs])
 
-  const parsedPointB: Vec3 = React.useMemo(() => {
+  const parsedPointB: Vec3 | null = React.useMemo(() => {
     if (pointBSource !== "inline") {
       const lm = landmarks.find((l) => l.key === pointBSource)
       if (lm) return lm.pointLPS
     }
-    return [
-      parseFinite(pointBInputs[0], defaultOrigin[0] + 10),
-      parseFinite(pointBInputs[1], defaultOrigin[1]),
-      parseFinite(pointBInputs[2], defaultOrigin[2]),
-    ]
-  }, [pointBSource, landmarks, pointBInputs, defaultOrigin])
+    return parseStrictVec3(pointBInputs)
+  }, [pointBSource, landmarks, pointBInputs])
 
   const previewPointDistanceMm = React.useMemo(
-    () => computeEuclideanDistancePreviewMm(parsedPointA, parsedPointB),
+    () =>
+      parsedPointA && parsedPointB
+        ? computeEuclideanDistancePreviewMm(parsedPointA, parsedPointB)
+        : null,
     [parsedPointA, parsedPointB],
   )
 
-  const parsedResampleSpacing: readonly [number, number, number] = React.useMemo(
-    () => [
-      Math.max(0.1, parseFinite(resampleSpacingInputs[0], initialSpacing[0])),
-      Math.max(0.1, parseFinite(resampleSpacingInputs[1], initialSpacing[1])),
-      Math.max(0.1, parseFinite(resampleSpacingInputs[2], initialSpacing[2])),
-    ],
-    [resampleSpacingInputs, initialSpacing],
-  )
+  const parsedResampleSpacing: readonly [number, number, number] | null =
+    React.useMemo(() => {
+      const parsed = parseStrictVec3(resampleSpacingInputs)
+      if (!parsed) return null
+      if (validateResampleSpacingMm(parsed) !== null) return null
+      return parsed
+    }, [resampleSpacingInputs])
 
   const resamplePreviewGrid = React.useMemo(
     () =>
-      buildTargetGridForResample(
-        grid,
-        parsedResampleSpacing,
-        resampleSourceKind === "segmentation" ? "uint8" : grid.dtype,
-      ),
+      parsedResampleSpacing
+        ? buildTargetGridForResample(
+            grid,
+            parsedResampleSpacing,
+            resampleSourceKind === "segmentation" ? "uint8" : grid.dtype,
+          )
+        : null,
     [grid, parsedResampleSpacing, resampleSourceKind],
   )
 
-  const parsedSplitOrigin: Vec3 = React.useMemo(
-    () => [
-      parseFinite(splitOriginInputs[0], defaultOrigin[0]),
-      parseFinite(splitOriginInputs[1], defaultOrigin[1]),
-      parseFinite(splitOriginInputs[2], defaultOrigin[2]),
-    ],
-    [splitOriginInputs, defaultOrigin],
+  const parsedSplitOrigin: Vec3 | null = React.useMemo(
+    () => parseStrictVec3(splitOriginInputs),
+    [splitOriginInputs],
   )
 
-  const parsedSplitNormalRaw: Vec3 = React.useMemo(
-    () => [
-      parseFinite(splitNormalInputs[0], 1),
-      parseFinite(splitNormalInputs[1], 0),
-      parseFinite(splitNormalInputs[2], 0),
-    ],
+  const parsedSplitNormalRaw: Vec3 | null = React.useMemo(
+    () => parseStrictVec3(splitNormalInputs),
     [splitNormalInputs],
   )
 
   const parsedSplitNormalUnit = React.useMemo(
-    () => normalizeVector3(parsedSplitNormalRaw),
+    () => (parsedSplitNormalRaw ? normalizeVector3(parsedSplitNormalRaw) : null),
     [parsedSplitNormalRaw],
   )
 
@@ -317,6 +354,13 @@ export function GeometryWorkbenchPanel({
     state.inFlightFamilies.includes(tab)
 
   const handleToggleDistancePreview = () => {
+    if (!parsedPointA || !parsedPointB || previewPointDistanceMm === null) {
+      controller.reportValidationError(
+        "distance",
+        "端点 A / B 的 LPS 坐标必须均为有限数值（mm），无法生成空间预览。",
+      )
+      return
+    }
     const nextOverlay: GeometryPreviewOverlaySpec = {
       kind: "distance",
       badgeKind: "preview",
@@ -363,14 +407,28 @@ export function GeometryWorkbenchPanel({
   }
 
   const handlePreviewSplitPlane = () => {
-    if (!parsedSplitNormalUnit) return
+    if (!parsedSplitOrigin || !parsedSplitNormalRaw) {
+      controller.reportValidationError(
+        "split",
+        "平面原点与法向量必须均为有限数值（mm），无法预览平面。",
+      )
+      return
+    }
+    const validation = validateSplitPlaneInputs(
+      parsedSplitOrigin,
+      parsedSplitNormalRaw,
+    )
+    if (!validation.ok) {
+      controller.reportValidationError("split", validation.message)
+      return
+    }
     controller.setPreviewOverlay({
       kind: "split-plane",
       badgeKind: "preview",
       label: "预览（非正式结果）· 切割平面",
       splitPlane: {
         originLPS: parsedSplitOrigin,
-        normalLPS: parsedSplitNormalUnit,
+        normalLPS: validation.unitNormal,
         onPlaneSide: splitOnPlaneSide,
         isFormal: false,
       },
@@ -378,6 +436,13 @@ export function GeometryWorkbenchPanel({
   }
 
   const handlePreviewResampleGrid = () => {
+    if (!parsedResampleSpacing || !resamplePreviewGrid) {
+      controller.reportValidationError(
+        "resample",
+        "目标物理间距 X/Y/Z 必须均为严格大于 0 的有限数值（mm），无法预览目标网格。",
+      )
+      return
+    }
     controller.setPreviewOverlay({
       kind: "resample",
       badgeKind: "preview",
@@ -470,6 +535,7 @@ export function GeometryWorkbenchPanel({
       {state.lastError ? (
         <Alert
           variant="destructive"
+          role="alert"
           className="p-2.5 text-xs"
           data-testid="geometry-error-alert"
           data-error-code={state.lastError.code}
@@ -674,7 +740,9 @@ export function GeometryWorkbenchPanel({
                     预览（非正式结果）
                   </span>
                   <span className="font-mono text-[11px]">
-                    估算欧氏距: {previewPointDistanceMm.toFixed(2)} mm
+                    {previewPointDistanceMm !== null
+                      ? `估算欧氏距: ${previewPointDistanceMm.toFixed(2)} mm`
+                      : "坐标参数无效（需有限数值 mm）"}
                   </span>
                 </div>
                 <Button
@@ -774,13 +842,27 @@ export function GeometryWorkbenchPanel({
                   pointBSource !== "inline"
                     ? landmarks.find((l) => l.key === pointBSource)
                     : null
+                if (!lmA && !parsedPointA) {
+                  controller.reportValidationError(
+                    "distance",
+                    "端点 A 的 LPS 坐标包含无效或非有限数值，拒绝提交。",
+                  )
+                  return
+                }
+                if (!lmB && !parsedPointB) {
+                  controller.reportValidationError(
+                    "distance",
+                    "端点 B 的 LPS 坐标包含无效或非有限数值，拒绝提交。",
+                  )
+                  return
+                }
                 void controller.runDistance({
                   definition: "point-to-point",
                   pointA: lmA
                     ? { kind: "landmark", annotation: lmA.landmarkRef }
                     : {
                         kind: "inline",
-                        pointLPS: parsedPointA,
+                        pointLPS: parsedPointA!,
                         frameId: grid.spatial.frameId,
                         label: "Point A",
                       },
@@ -788,7 +870,7 @@ export function GeometryWorkbenchPanel({
                     ? { kind: "landmark", annotation: lmB.landmarkRef }
                     : {
                         kind: "inline",
-                        pointLPS: parsedPointB,
+                        pointLPS: parsedPointB!,
                         frameId: grid.spatial.frameId,
                         label: "Point B",
                       },
@@ -917,11 +999,23 @@ export function GeometryWorkbenchPanel({
                   disabled={isBusy("components") || !effectiveCompSegId}
                   data-testid="geometry-run-components-btn"
                   onClick={() => {
+                    const parsedMin = parseStrictFiniteNumber(compMinVoxels)
+                    if (
+                      parsedMin === null ||
+                      !Number.isInteger(parsedMin) ||
+                      parsedMin < 1
+                    ) {
+                      controller.reportValidationError(
+                        "components",
+                        "最小体素阈值必须为 >= 1 的整数。",
+                      )
+                      return
+                    }
                     void controller.runComponents({
                       segmentation: primarySegRef,
                       segmentId: effectiveCompSegId,
                       connectivity: compConnectivity,
-                      minVoxels: Math.max(1, Math.trunc(parseFinite(compMinVoxels, 1))),
+                      minVoxels: parsedMin,
                     })
                   }}
                 >
@@ -992,14 +1086,23 @@ export function GeometryWorkbenchPanel({
                               disabled={isBusy("components")}
                               data-testid={`component-promote-btn-${c.rank}`}
                               onClick={() => {
+                                const parsedMin = parseStrictFiniteNumber(compMinVoxels)
+                                if (
+                                  parsedMin === null ||
+                                  !Number.isInteger(parsedMin) ||
+                                  parsedMin < 1
+                                ) {
+                                  controller.reportValidationError(
+                                    "components",
+                                    "最小体素阈值必须为 >= 1 的整数。",
+                                  )
+                                  return
+                                }
                                 void controller.runComponents({
                                   segmentation: primarySegRef,
                                   segmentId: effectiveCompSegId,
                                   connectivity: compConnectivity,
-                                  minVoxels: Math.max(
-                                    1,
-                                    Math.trunc(parseFinite(compMinVoxels, 1)),
-                                  ),
+                                  minVoxels: parsedMin,
                                   createDraftFromComponentRank: c.rank,
                                   ...(activeDraftId && activeDraftHead
                                     ? {
@@ -1312,8 +1415,9 @@ export function GeometryWorkbenchPanel({
               {initialSpacing.map((v) => v.toFixed(2)).join("×")} mm
             </div>
             <div className="font-mono font-medium">
-              目标网格：{resamplePreviewGrid.dimensionsXYZ.join("×")} @{" "}
-              {parsedResampleSpacing.map((v) => v.toFixed(2)).join("×")} mm ({resampleInterp})
+              {resamplePreviewGrid && parsedResampleSpacing
+                ? `目标网格：${resamplePreviewGrid.dimensionsXYZ.join("×")} @ ${parsedResampleSpacing.map((v) => v.toFixed(2)).join("×")} mm (${resampleInterp})`
+                : "目标物理间距无效（需严格 > 0 的有限数值 mm）"}
             </div>
           </div>
 
@@ -1326,6 +1430,19 @@ export function GeometryWorkbenchPanel({
             }
             data-testid="geometry-run-resample-btn"
             onClick={() => {
+              const rawVec = parseStrictVec3(resampleSpacingInputs)
+              if (!rawVec) {
+                controller.reportValidationError(
+                  "resample",
+                  "重采样目标物理间距 X/Y/Z 必须均为有限数值（mm），拒绝静默修正。",
+                )
+                return
+              }
+              const spacingErr = validateResampleSpacingMm(rawVec)
+              if (spacingErr) {
+                controller.reportValidationError("resample", spacingErr)
+                return
+              }
               const source =
                 resampleSourceKind === "segmentation" && primarySegRef
                   ? primarySegRef
@@ -1333,7 +1450,7 @@ export function GeometryWorkbenchPanel({
               void controller.runResample({
                 source,
                 sourceKind: resampleSourceKind,
-                targetSpacingMm: parsedResampleSpacing,
+                targetSpacingMm: rawVec,
                 interpolation: resampleInterp,
               })
             }}
@@ -1555,7 +1672,7 @@ export function GeometryWorkbenchPanel({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={!parsedSplitNormalUnit}
+                  disabled={!parsedSplitNormalUnit || !parsedSplitOrigin}
                   data-testid="split-preview-plane-btn"
                   onClick={handlePreviewSplitPlane}
                 >
@@ -1570,11 +1687,33 @@ export function GeometryWorkbenchPanel({
                 disabled={isBusy("split") || !effectiveSplitSegId}
                 data-testid="geometry-run-split-btn"
                 onClick={() => {
+                  if (!parsedSplitOrigin) {
+                    controller.reportValidationError(
+                      "split",
+                      "平面原点 originLPS 必须包含 3 个有限数值（mm），拒绝静默回退。",
+                    )
+                    return
+                  }
+                  if (!parsedSplitNormalRaw) {
+                    controller.reportValidationError(
+                      "split",
+                      "平面法向量 normalLPS 必须包含 3 个有限数值，拒绝静默回退。",
+                    )
+                    return
+                  }
+                  const validation = validateSplitPlaneInputs(
+                    parsedSplitOrigin,
+                    parsedSplitNormalRaw,
+                  )
+                  if (!validation.ok) {
+                    controller.reportValidationError("split", validation.message)
+                    return
+                  }
                   void controller.runSplitByPlane({
                     segmentation: primarySegRef,
                     segmentId: effectiveSplitSegId,
                     planeOriginLPS: parsedSplitOrigin,
-                    planeNormalLPS: parsedSplitNormalUnit ?? parsedSplitNormalRaw,
+                    planeNormalLPS: validation.unitNormal,
                     frameId: splitFrameOverride.trim() || grid.spatial.frameId,
                     onPlaneSide: splitOnPlaneSide,
                     outputMode: splitOutputMode,

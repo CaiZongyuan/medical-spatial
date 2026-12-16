@@ -2585,6 +2585,7 @@ function StudioWorkbenchShell({
               {/* MS-62 (WEB-01.a) Project Migration, Provenance & Restricted Exchange */}
               {activeProjectDetail ? (
                 <ProjectExchangePanel
+                  key={`${resolvedWorkspaceId}:${activeProjectId}`}
                   mode="project"
                   client={client}
                   workspaceId={resolvedWorkspaceId}

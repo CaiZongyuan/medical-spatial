@@ -90,6 +90,29 @@ export function ImportedProjectProvenanceBanner({
     null,
   )
 
+  // B2 & B4: Per-project generation guard + AbortController + synchronous double-submit lock
+  const scopeGenRef = React.useRef(0)
+  const abortRef = React.useRef<AbortController | null>(null)
+  const submittingLockRef = React.useRef<Set<string>>(new Set())
+
+  React.useEffect(() => {
+    const nextGen = ++scopeGenRef.current
+    abortRef.current?.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+    submittingLockRef.current.clear()
+    setSubmittingRefKey(null)
+    setSubmitSuccess(null)
+    setSubmitError(null)
+    return () => {
+      if (scopeGenRef.current === nextGen) {
+        scopeGenRef.current += 1
+      }
+      ctrl.abort()
+      submittingLockRef.current.clear()
+    }
+  }, [workspaceId, projectId])
+
   const sourceRefs = provenance.sourceReferenceRevisions
   const hasSourceApproved = sourceRefs.some((r) => r.sourceApprovedOnly)
   const hasLocalPending = sourceRefs.some(
@@ -184,6 +207,10 @@ export function ImportedProjectProvenanceBanner({
                     disabled={submittingRefKey === refKey}
                     data-testid="submit-as-is-review-btn"
                     onClick={async () => {
+                      if (submittingLockRef.current.has(refKey)) return
+                      submittingLockRef.current.add(refKey)
+                      const reqGen = scopeGenRef.current
+                      const signal = abortRef.current?.signal
                       setSubmittingRefKey(refKey)
                       setSubmitError(null)
                       try {
@@ -193,16 +220,26 @@ export function ImportedProjectProvenanceBanner({
                           projectId,
                           candidate: localRef,
                           note: `原样提交本地审核 (${refKey})`,
+                          signal,
                         })
+                        if (reqGen !== scopeGenRef.current || signal?.aborted) {
+                          return
+                        }
                         setSubmitSuccess({
                           reviewId: out.reviewId,
                           candidateLabel: refKey,
                         })
                         await onSubmittedAsIsReview?.(out.reviewId)
                       } catch (err) {
+                        if (reqGen !== scopeGenRef.current || signal?.aborted) {
+                          return
+                        }
                         setSubmitError(classifyExchangeError(err))
                       } finally {
-                        setSubmittingRefKey(null)
+                        submittingLockRef.current.delete(refKey)
+                        if (reqGen === scopeGenRef.current && !signal?.aborted) {
+                          setSubmittingRefKey(null)
+                        }
                       }
                     }}
                   >
@@ -266,6 +303,31 @@ export function ProjectBundleImporter({
   const [importSuccess, setImportSuccess] =
     React.useState<ProjectImportOutput | null>(null)
 
+  // B2 & B4: Per-workspace generation guard + AbortController + synchronous double-submit lock
+  const scopeGenRef = React.useRef(0)
+  const abortRef = React.useRef<AbortController | null>(null)
+  const importingLockRef = React.useRef(false)
+
+  React.useEffect(() => {
+    const nextGen = ++scopeGenRef.current
+    abortRef.current?.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+    importingLockRef.current = false
+    setSelectedFile(null)
+    setCustomProjectName("")
+    setIsImporting(false)
+    setImportError(null)
+    setImportSuccess(null)
+    return () => {
+      if (scopeGenRef.current === nextGen) {
+        scopeGenRef.current += 1
+      }
+      ctrl.abort()
+      importingLockRef.current = false
+    }
+  }, [workspaceId])
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null
     setSelectedFile(file)
@@ -274,7 +336,10 @@ export function ProjectBundleImporter({
   }
 
   const executeImport = async (strategy: "prompt" | "create_new_copy") => {
-    if (!selectedFile || isImporting) return
+    if (!selectedFile || importingLockRef.current) return
+    importingLockRef.current = true
+    const reqGen = scopeGenRef.current
+    const signal = abortRef.current?.signal
     setIsImporting(true)
     setImportError(null)
     try {
@@ -286,13 +351,23 @@ export function ProjectBundleImporter({
           ? { projectName: customProjectName.trim() }
           : {}),
         duplicateStrategy: strategy,
+        signal,
       })
+      if (reqGen !== scopeGenRef.current || signal?.aborted) {
+        return
+      }
       setImportSuccess(out)
       await onProjectImported?.(out)
     } catch (err) {
+      if (reqGen !== scopeGenRef.current || signal?.aborted) {
+        return
+      }
       setImportError(classifyExchangeError(err))
     } finally {
-      setIsImporting(false)
+      if (reqGen === scopeGenRef.current && !signal?.aborted) {
+        importingLockRef.current = false
+        setIsImporting(false)
+      }
     }
   }
 
@@ -528,6 +603,35 @@ export function ProjectExchangePanel({
   const [selectedSegKey, setSelectedSegKey] = React.useState<string>("")
   const [selectedMeshKey, setSelectedMeshKey] = React.useState<string>("")
 
+  // B2 & B4: Per-project generation guard + AbortController + synchronous action/download locks
+  const scopeGenRef = React.useRef(0)
+  const abortRef = React.useRef<AbortController | null>(null)
+  const actionLockRef = React.useRef(false)
+  const downloadLockRef = React.useRef<Set<string>>(new Set())
+
+  React.useEffect(() => {
+    const nextGen = ++scopeGenRef.current
+    abortRef.current?.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+    actionLockRef.current = false
+    downloadLockRef.current.clear()
+    setBusyAction(null)
+    setExchangeError(null)
+    setExportsHistory([])
+    setDownloadingAssetId(null)
+    setSelectedSegKey("")
+    setSelectedMeshKey("")
+    return () => {
+      if (scopeGenRef.current === nextGen) {
+        scopeGenRef.current += 1
+      }
+      ctrl.abort()
+      actionLockRef.current = false
+      downloadLockRef.current.clear()
+    }
+  }, [workspaceId, projectId])
+
   // Sync provenance when prop updates or hydrate from Core if missing
   React.useEffect(() => {
     setProvenance(initialProvenance)
@@ -565,21 +669,33 @@ export function ProjectExchangePanel({
 
   const runAction = async (
     actionKey: string,
-    fn: () => Promise<StudioExportHistoryItem>,
+    fn: (signal: AbortSignal | undefined) => Promise<StudioExportHistoryItem>,
   ) => {
-    if (busyAction) return
+    if (actionLockRef.current) return
+    actionLockRef.current = true
+    const reqGen = scopeGenRef.current
+    const signal = abortRef.current?.signal
     setBusyAction(actionKey)
     setExchangeError(null)
     try {
-      const item = await fn()
+      const item = await fn(signal)
+      if (reqGen !== scopeGenRef.current || signal?.aborted) {
+        return
+      }
       setExportsHistory((prev) => [
         item,
         ...prev.filter((existing) => existing.key !== item.key),
       ])
     } catch (err) {
+      if (reqGen !== scopeGenRef.current || signal?.aborted) {
+        return
+      }
       setExchangeError(classifyExchangeError(err))
     } finally {
-      setBusyAction(null)
+      if (reqGen === scopeGenRef.current && !signal?.aborted) {
+        actionLockRef.current = false
+        setBusyAction(null)
+      }
     }
   }
 
@@ -717,13 +833,14 @@ export function ProjectExchangePanel({
             data-testid="export-nifti-btn"
             onClick={() => {
               if (!effectiveSegRef) return
-              void runAction("nifti", () =>
+              void runAction("nifti", (signal) =>
                 runRestrictedNiftiExport({
                   client,
                   workspaceId,
                   projectId,
                   segmentation: effectiveSegRef,
                   compression: "gzip",
+                  signal,
                 }),
               )
             }}
@@ -739,12 +856,13 @@ export function ProjectExchangePanel({
             data-testid="export-seg-btn"
             onClick={() => {
               if (!effectiveSegRef) return
-              void runAction("seg", () =>
+              void runAction("seg", (signal) =>
                 runRestrictedSegExport({
                   client,
                   workspaceId,
                   projectId,
                   segmentation: effectiveSegRef,
+                  signal,
                 }),
               )
             }}
@@ -760,12 +878,13 @@ export function ProjectExchangePanel({
             data-testid="export-mesh-btn"
             onClick={() => {
               if (!effectiveMeshRef) return
-              void runAction("mesh", () =>
+              void runAction("mesh", (signal) =>
                 runRestrictedMeshExport({
                   client,
                   workspaceId,
                   projectId,
                   mesh: effectiveMeshRef,
+                  signal,
                 }),
               )
             }}
@@ -791,11 +910,12 @@ export function ProjectExchangePanel({
             disabled={busyAction !== null}
             data-testid="project-export-snapshot-btn"
             onClick={() => {
-              void runAction("project-snapshot", () =>
+              void runAction("project-snapshot", (signal) =>
                 runProjectSnapshotExport({
                   client,
                   workspaceId,
                   projectId,
+                  signal,
                 }),
               )
             }}
@@ -843,6 +963,10 @@ export function ProjectExchangePanel({
                     data-testid={`download-export-asset-${file.assetId}`}
                     data-export-filename={file.fileName}
                     onClick={async () => {
+                      if (downloadLockRef.current.has(file.assetId)) return
+                      downloadLockRef.current.add(file.assetId)
+                      const reqGen = scopeGenRef.current
+                      const signal = abortRef.current?.signal
                       setDownloadingAssetId(file.assetId)
                       try {
                         await downloadAuthorizedAssetFile({
@@ -852,11 +976,18 @@ export function ProjectExchangePanel({
                           assetId: file.assetId,
                           fileName: file.fileName,
                           mediaType: file.mediaType,
+                          signal,
                         })
                       } catch (err) {
+                        if (reqGen !== scopeGenRef.current || signal?.aborted) {
+                          return
+                        }
                         setExchangeError(classifyExchangeError(err))
                       } finally {
-                        setDownloadingAssetId(null)
+                        downloadLockRef.current.delete(file.assetId)
+                        if (reqGen === scopeGenRef.current && !signal?.aborted) {
+                          setDownloadingAssetId(null)
+                        }
                       }
                     }}
                   >

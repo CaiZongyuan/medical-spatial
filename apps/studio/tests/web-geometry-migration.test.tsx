@@ -49,6 +49,7 @@ import { GeometryWorkbenchPanel } from "../src/components/GeometryWorkbenchPanel
 import { MedicalMprViewport } from "../src/components/MedicalMprViewport.js"
 import {
   ImportedProjectProvenanceBanner,
+  ProjectBundleImporter,
   ProjectExchangePanel,
 } from "../src/components/ProjectExchangePanel.js"
 import {
@@ -1976,6 +1977,764 @@ describe("MS-62 (WEB-01.a) Studio Geometry Workbench, Restricted Exchange & Proj
         ?.textContent,
     ).toContain("本地已认可")
 
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B2 regression: aborts in-flight export/review/import on project or workspace switch and prevents cross-project state pollution", async () => {
+    let capturedExportSignal: AbortSignal | undefined
+    let resolveDelayedExport!: (val: unknown) => void
+    const exportNiftiMock = vi.fn(
+      async (opts: { signal?: AbortSignal }) => {
+        capturedExportSignal = opts?.signal
+        return {
+          jobId: "job-exp-slow",
+          status: "queued",
+          waitForResult: () =>
+            new Promise((resolve) => {
+              resolveDelayedExport = resolve
+            }),
+        }
+      },
+    )
+
+    let capturedSubmitSignal: AbortSignal | undefined
+    let resolveDelayedSubmit!: (val: unknown) => void
+    const submitAsIsMock = vi.fn(
+      async (_opts: unknown, reqOpts?: { signal?: AbortSignal }) => {
+        capturedSubmitSignal = reqOpts?.signal
+        return new Promise((resolve) => {
+          resolveDelayedSubmit = resolve
+        })
+      },
+    )
+
+    let capturedImportSignal: AbortSignal | undefined
+    let resolveDelayedImport!: (val: unknown) => void
+    const importProjectMock = vi.fn(
+      async (opts: { signal?: AbortSignal }) => {
+        capturedImportSignal = opts?.signal
+        return new Promise((resolve) => {
+          resolveDelayedImport = resolve
+        })
+      },
+    )
+
+    const client = makeFakeClient({
+      exportNifti: exportNiftiMock,
+      submitReviewAsIs: submitAsIsMock,
+      importProject: importProjectMock,
+    })
+
+    const onSubmittedAsIsReview = vi.fn()
+    const onProjectImported = vi.fn()
+
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <ProjectExchangePanel
+          mode="project"
+          client={client}
+          workspaceId="ws-A"
+          projectId="proj-A"
+          projectName="Project A"
+          initialProvenance={makeMockProvenance(false)}
+          segmentations={[makeSegmentationSummary()]}
+          formalMeshes={[makeFormalMesh("mesh-liver", "seg-1-liver", "Liver")]}
+          onSubmittedAsIsReview={onSubmittedAsIsReview}
+          onProjectImported={onProjectImported}
+        />,
+      )
+    })
+    await flushMicrotasks()
+
+    // Select a file in ProjectBundleImporter
+    const fileInput = container.querySelector(
+      '[data-testid="project-import-file-input"]',
+    ) as HTMLInputElement
+    const fakeTar = new File([new Uint8Array([1, 2, 3])], "a.msproj.tar", {
+      type: PROJECT_PACKAGE_MEDIA_TYPE,
+    })
+    await act(async () => {
+      Object.defineProperty(fileInput, "files", {
+        value: [fakeTar],
+        configurable: true,
+      })
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+
+    // Fire delayed export, delayed as-is review, and delayed project import on Project A / Workspace A
+    await act(async () => {
+      ;(
+        container.querySelector(
+          '[data-testid="export-nifti-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+      ;(
+        container.querySelector(
+          '[data-testid="submit-as-is-review-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+      ;(
+        container.querySelector(
+          '[data-testid="project-import-submit-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    expect(exportNiftiMock).toHaveBeenCalledTimes(1)
+    expect(submitAsIsMock).toHaveBeenCalledTimes(1)
+    expect(importProjectMock).toHaveBeenCalledTimes(1)
+    expect(capturedExportSignal?.aborted).toBe(false)
+    expect(capturedSubmitSignal?.aborted).toBe(false)
+    expect(capturedImportSignal?.aborted).toBe(false)
+
+    // Switch to Project B / Workspace B BEFORE any of the 3 promises settle
+    await act(async () => {
+      root.render(
+        <ProjectExchangePanel
+          mode="project"
+          client={client}
+          workspaceId="ws-B"
+          projectId="proj-B"
+          projectName="Project B"
+          initialProvenance={makeMockProvenance(false)}
+          segmentations={[makeSegmentationSummary()]}
+          formalMeshes={[makeFormalMesh("mesh-liver", "seg-1-liver", "Liver")]}
+          onSubmittedAsIsReview={onSubmittedAsIsReview}
+          onProjectImported={onProjectImported}
+        />,
+      )
+    })
+    await flushMicrotasks()
+
+    // All previous AbortSignals MUST be aborted immediately on scope switch
+    expect(capturedExportSignal?.aborted).toBe(true)
+    expect(capturedSubmitSignal?.aborted).toBe(true)
+    expect(capturedImportSignal?.aborted).toBe(true)
+
+    // Now resolve all 3 delayed Project A promises late
+    resolveDelayedExport({
+      jobId: "job-exp-slow",
+      status: "succeeded",
+      output: {
+        schemaVersion: 1,
+        workspaceId: "ws-A",
+        projectId: "proj-A",
+        exportId: "exp-stale-A",
+        format: EXPORT_NIFTI_FORMAT_ID,
+        nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+        sourceSegmentation: { id: "seg-ms62-liver", revision: 1 },
+        sourceVolume: { id: "vol-ms62-ct", revision: 1 },
+        approvalStatus: {
+          status: "unapproved-reference",
+          approvedHead: null,
+          isPinnedRevisionApproved: false,
+          isHistorical: false,
+          latestRevision: 1,
+          reviewSummary: {
+            status: "none",
+            reviewId: null,
+            submittedAt: null,
+            decidedAt: null,
+          },
+        },
+        files: [],
+        manifest: { segmentCount: 1 },
+        exportedAt: NOW,
+      },
+    })
+    resolveDelayedSubmit({
+      data: {
+        schemaVersion: 1,
+        workspaceId: "ws-A",
+        projectId: "proj-A",
+        draftId: "draft-stale",
+        reviewId: "rev-stale-A",
+        validationId: "val-stale",
+        candidate: { id: "seg-local-liver", revision: 2 },
+        comparisonBaseline: { id: "seg-local-liver", revision: 2 },
+      },
+      receipt: null,
+      replayed: false,
+    })
+    resolveDelayedImport({
+      data: {
+        schemaVersion: 1,
+        workspaceId: "ws-A",
+        projectId: "proj-stale-import",
+        projectName: "Stale Import",
+        createdAt: NOW,
+        updatedAt: NOW,
+        entrySceneRef: null,
+        sourceWorkspaceId: "ws-source",
+        sourceProjectId: "proj-source",
+        sourceSnapshotId: "snap-stale",
+        manifestDigestSha256: SHA_A,
+        archiveSha256: SHA_B,
+        exportedAt: NOW,
+        importedAt: NOW,
+        nameConflict: false,
+        conflictingProjectIds: [],
+        warnings: [],
+        counts: {
+          artifacts: 1,
+          revisions: 1,
+          assets: 1,
+          comments: 0,
+          commentReplies: 0,
+          archivedResearchRuns: 0,
+          sourceReviews: 0,
+          sourceApprovedHeads: 0,
+        },
+        pkgRefToLocalId: {},
+        sourceReferenceRevisions: [],
+        sourceProvenanceChain: [],
+        scriptStaticOnly: true,
+        scriptExecutions: 0,
+        nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+      },
+      receipt: null,
+      replayed: false,
+    })
+    await flushMicrotasks()
+
+    // Project B UI MUST remain completely clean and unpolluted; stale callbacks MUST NOT fire
+    expect(container.querySelector('[data-testid="export-result-nifti"]')).toBeNull()
+    expect(container.querySelector('[data-testid="submit-as-is-success"]')).toBeNull()
+    expect(container.querySelector('[data-testid="project-import-success"]')).toBeNull()
+    expect(onSubmittedAsIsReview).not.toHaveBeenCalled()
+    expect(onProjectImported).not.toHaveBeenCalled()
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B3 & Polish #1 regression: rejects invalid geometry inputs strictly with INVALID_ARGUMENT (0 SDK calls) and resets inputs on study switch", async () => {
+    const distanceMock = vi.fn()
+    const resampleMock = vi.fn()
+    const splitMock = vi.fn()
+    const client = makeFakeClient({
+      distance: distanceMock,
+      resample: resampleMock,
+      splitByPlane: splitMock,
+    })
+    const grid = makeGrid()
+    const seg = makeSegmentationSummary()
+
+    // Pure helper rejects <= 0 or NaN instead of silently clamping to 0.1
+    expect(() => buildTargetGridForResample(grid, [0, 2, 2], "uint8")).toThrow()
+    expect(() => buildTargetGridForResample(grid, [-1, 2, 2], "uint8")).toThrow()
+    expect(() => buildTargetGridForResample(grid, [Number.NaN, 2, 2], "uint8")).toThrow()
+
+    const ctrl = new StudioGeometryController({
+      client,
+      workspaceId: "ws-ms62",
+      projectId: "proj-ms62",
+      studySessionId: "study-b3-A",
+      volumeRef: { id: "vol-ms62-ct", revision: 1 },
+      grid,
+    })
+
+    // Controller-level strict validation (0 HTTP calls, busy state untouched)
+    for (const badSpacing of [
+      [0, 2, 2],
+      [-2, 2, 2],
+      [Number.NaN, 2, 2],
+      [Number.POSITIVE_INFINITY, 2, 2],
+    ] as const) {
+      const res = await ctrl.runResample({
+        source: seg.ref,
+        sourceKind: "segmentation",
+        targetSpacingMm: badSpacing,
+        interpolation: "nearest",
+      })
+      expect(res).toBeNull()
+      expect(ctrl.getState().lastError?.code).toBe("INVALID_ARGUMENT")
+      expect(ctrl.getState().inFlightFamilies).toEqual([])
+    }
+
+    for (const badSplit of [
+      { origin: [0, 0, 0] as const, normal: [0, 0, 0] as const },
+      { origin: [Number.NaN, 0, 0] as const, normal: [1, 0, 0] as const },
+      { origin: [0, 0, 0] as const, normal: [Number.POSITIVE_INFINITY, 0, 0] as const },
+    ]) {
+      const res = await ctrl.runSplitByPlane({
+        segmentation: seg.ref,
+        segmentId: "seg-1-liver",
+        planeOriginLPS: badSplit.origin,
+        planeNormalLPS: badSplit.normal,
+        onPlaneSide: "positive",
+        outputMode: "derived-segmentation",
+      })
+      expect(res).toBeNull()
+      expect(ctrl.getState().lastError?.code).toBe("INVALID_ARGUMENT")
+      expect(ctrl.getState().inFlightFamilies).toEqual([])
+    }
+
+    const badDistRes = await ctrl.runDistance({
+      definition: "point-to-point",
+      pointA: {
+        kind: "inline",
+        pointLPS: [Number.NaN, 0, 0],
+        frameId: grid.spatial.frameId,
+      },
+      pointB: {
+        kind: "inline",
+        pointLPS: [10, 0, 0],
+        frameId: grid.spatial.frameId,
+      },
+    })
+    expect(badDistRes).toBeNull()
+    expect(ctrl.getState().lastError?.code).toBe("INVALID_ARGUMENT")
+    expect(distanceMock).not.toHaveBeenCalled()
+    expect(resampleMock).not.toHaveBeenCalled()
+    expect(splitMock).not.toHaveBeenCalled()
+
+    // UI-level strict validation + Polish #1 study switch form reset
+    const setReactInput = (input: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLInputElement.prototype,
+        "value",
+      )?.set
+      setter?.call(input, value)
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+      input.dispatchEvent(new Event("change", { bubbles: true }))
+    }
+
+    let activeController = ctrl
+    function Harness({ ctrlProp }: { ctrlProp: StudioGeometryController }) {
+      const state = React.useSyncExternalStore(
+        React.useCallback((cb) => ctrlProp.subscribe(cb), [ctrlProp]),
+        React.useCallback(() => ctrlProp.getState(), [ctrlProp]),
+      )
+      return (
+        <GeometryWorkbenchPanel
+          controller={ctrlProp}
+          state={state}
+          volumeRef={{ id: "vol-ms62-ct", revision: 1 }}
+          grid={grid}
+          crosshairVoxel={[16, 16, 10]}
+          activeSegmentationRef={seg.ref}
+          activeDraftId={null}
+          activeDraftHead={null}
+          segmentations={[seg]}
+          selectedSegmentId="seg-1-liver"
+          formalMeshes={[]}
+          landmarks={[]}
+        />
+      )
+    }
+
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(<Harness ctrlProp={activeController} />)
+    })
+
+    // Distance invalid inline coordinate -> INVALID_ARGUMENT alert, 0 SDK calls
+    await act(async () => {
+      setReactInput(
+        container.querySelector(
+          '[data-testid="distance-point-a-x"]',
+        ) as HTMLInputElement,
+        "not-a-number",
+      )
+    })
+    await act(async () => {
+      ;(
+        container.querySelector(
+          '[data-testid="geometry-run-distance-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    let alertEl = container.querySelector('[data-testid="geometry-error-alert"]')
+    expect(alertEl?.getAttribute("role")).toBe("alert")
+    expect(alertEl?.getAttribute("data-error-code")).toBe("INVALID_ARGUMENT")
+    expect(distanceMock).not.toHaveBeenCalled()
+
+    // Resample invalid <= 0 spacing -> INVALID_ARGUMENT alert, 0 SDK calls
+    await act(async () => {
+      ;(
+        container.querySelector(
+          '[data-testid="geometry-tab-resample"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    await act(async () => {
+      setReactInput(
+        container.querySelector(
+          '[data-testid="resample-spacing-x"]',
+        ) as HTMLInputElement,
+        "-2.5",
+      )
+    })
+    await act(async () => {
+      ;(
+        container.querySelector(
+          '[data-testid="geometry-run-resample-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    alertEl = container.querySelector('[data-testid="geometry-error-alert"]')
+    expect(alertEl?.getAttribute("role")).toBe("alert")
+    expect(alertEl?.getAttribute("data-error-code")).toBe("INVALID_ARGUMENT")
+    expect(resampleMock).not.toHaveBeenCalled()
+
+    // Split zero normal + custom frameId override -> INVALID_ARGUMENT alert, 0 SDK calls
+    await act(async () => {
+      ;(
+        container.querySelector(
+          '[data-testid="geometry-tab-split"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    await act(async () => {
+      setReactInput(
+        container.querySelector(
+          '[data-testid="split-normal-x"]',
+        ) as HTMLInputElement,
+        "0",
+      )
+      setReactInput(
+        container.querySelector(
+          '[data-testid="split-frame-id-input"]',
+        ) as HTMLInputElement,
+        "frame-custom-stale",
+      )
+    })
+    await act(async () => {
+      ;(
+        container.querySelector(
+          '[data-testid="geometry-run-split-btn"]',
+        ) as HTMLButtonElement
+      ).click()
+    })
+    alertEl = container.querySelector('[data-testid="geometry-error-alert"]')
+    expect(alertEl?.getAttribute("role")).toBe("alert")
+    expect(alertEl?.getAttribute("data-error-code")).toBe("INVALID_ARGUMENT")
+    expect(splitMock).not.toHaveBeenCalled()
+
+    // Polish #1: switching studySessionId resets local form inputs cleanly
+    const ctrlB = new StudioGeometryController({
+      client,
+      workspaceId: "ws-ms62",
+      projectId: "proj-ms62",
+      studySessionId: "study-b3-B",
+      volumeRef: { id: "vol-ms62-ct-B", revision: 1 },
+      grid,
+    })
+    activeController = ctrlB
+    await act(async () => {
+      root.render(<Harness ctrlProp={activeController} />)
+    })
+    expect(
+      (
+        container.querySelector(
+          '[data-testid="split-frame-id-input"]',
+        ) as HTMLInputElement
+      ).value,
+    ).toBe("")
+    expect(
+      (
+        container.querySelector(
+          '[data-testid="split-normal-x"]',
+        ) as HTMLInputElement
+      ).value,
+    ).toBe("1")
+
+    ctrl.dispose()
+    ctrlB.dispose()
+    await act(async () => {
+      root.unmount()
+    })
+  })
+
+  it("B4 regression: prevents synchronous double-click duplicate mutations/downloads and invalidates cachedState after dispose()", async () => {
+    // Part 1: StudioGeometryController.dispose() cachedState freshness
+    let resolveDelayedSplit!: (val: {
+      jobId: string
+      status: "succeeded"
+      replayed: boolean
+      output: SpatialSplitByPlaneOutput
+    }) => void
+    const slowSplitMock = vi.fn(async () => ({
+      jobId: "job-b4-split",
+      status: "queued",
+      replayed: false,
+      waitForResult: () =>
+        new Promise((resolve) => {
+          resolveDelayedSplit = resolve
+        }),
+    }))
+    const ctrl = new StudioGeometryController({
+      client: makeFakeClient({ splitByPlane: slowSplitMock }),
+      workspaceId: "ws-ms62",
+      projectId: "proj-ms62",
+      studySessionId: "study-b4",
+      volumeRef: { id: "vol-ms62-ct", revision: 1 },
+      grid: makeGrid(),
+    })
+    const pendingSplit = ctrl.runSplitByPlane({
+      segmentation: { id: "seg-ms62-liver", revision: 1 },
+      segmentId: "seg-1-liver",
+      planeOriginLPS: [0, 0, 0],
+      planeNormalLPS: [1, 0, 0],
+      onPlaneSide: "positive",
+      outputMode: "derived-segmentation",
+    })
+    // Allow async splitByPlane handle creation to advance to waitForResult()
+    await Promise.resolve()
+    // Populate cachedState while in-flight
+    const inFlightSnap = ctrl.getState()
+    expect(inFlightSnap.inFlightFamilies).toContain("split")
+
+    // Dispose MUST invalidate cachedState immediately so getState() never returns stale in-flight snapshot
+    ctrl.dispose()
+    const disposedSnap = ctrl.getState()
+    expect(disposedSnap.inFlightFamilies).toEqual([])
+    expect(disposedSnap.activeProgress).toEqual({})
+
+    resolveDelayedSplit({
+      jobId: "job-b4-split",
+      status: "succeeded",
+      replayed: false,
+      output: makeMockSplitOutput(),
+    })
+    expect(await pendingSplit).toBeNull()
+    expect(ctrl.getState().discardedLateResultCount).toBe(1)
+
+    // Part 2: Synchronous double-click lock in ProjectExchangePanel, ImportedProjectProvenanceBanner, ProjectBundleImporter
+    let resolveExport!: (val: unknown) => void
+    let exportCalls = 0
+    const exportNiftiMock = vi.fn(async () => {
+      exportCalls += 1
+      return {
+        jobId: `job-nifti-${exportCalls}`,
+        status: "queued",
+        waitForResult: () =>
+          new Promise((resolve) => {
+            resolveExport = resolve
+          }),
+      }
+    })
+
+    let resolveSubmit!: (val: unknown) => void
+    const submitAsIsMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmit = resolve
+        }),
+    )
+
+    let resolveImport!: (val: unknown) => void
+    const importProjectMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveImport = resolve
+        }),
+    )
+
+    let resolveReadAsset!: (val: {
+      bytes: Uint8Array
+      mediaType: string
+    }) => void
+    const readAssetMock = vi.fn(
+      () =>
+        new Promise<{ bytes: Uint8Array; mediaType: string }>((resolve) => {
+          resolveReadAsset = resolve
+        }),
+    )
+
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => "blob:mock-url")
+    URL.revokeObjectURL = vi.fn()
+
+    const client = makeFakeClient({
+      exportNifti: exportNiftiMock,
+      submitReviewAsIs: submitAsIsMock,
+      importProject: importProjectMock,
+      readAsset: readAssetMock,
+    })
+
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <ProjectExchangePanel
+          mode="project"
+          client={client}
+          workspaceId="ws-b4"
+          projectId="proj-b4"
+          projectName="B4 Lock Test"
+          initialProvenance={makeMockProvenance(false)}
+          segmentations={[makeSegmentationSummary()]}
+          formalMeshes={[makeFormalMesh("mesh-liver", "seg-1-liver", "Liver")]}
+        />,
+      )
+    })
+    await flushMicrotasks()
+
+    const fileInput = container.querySelector(
+      '[data-testid="project-import-file-input"]',
+    ) as HTMLInputElement
+    const fakeTar = new File([new Uint8Array([9, 8, 7])], "b4.msproj.tar", {
+      type: PROJECT_PACKAGE_MEDIA_TYPE,
+    })
+    await act(async () => {
+      Object.defineProperty(fileInput, "files", {
+        value: [fakeTar],
+        configurable: true,
+      })
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+
+    // Fire TWO synchronous clicks inside the same act() before React re-renders disabled state!
+    const exportBtn = container.querySelector(
+      '[data-testid="export-nifti-btn"]',
+    ) as HTMLButtonElement
+    const reviewBtn = container.querySelector(
+      '[data-testid="submit-as-is-review-btn"]',
+    ) as HTMLButtonElement
+    const importBtn = container.querySelector(
+      '[data-testid="project-import-submit-btn"]',
+    ) as HTMLButtonElement
+
+    await act(async () => {
+      exportBtn.click()
+      exportBtn.click()
+      reviewBtn.click()
+      reviewBtn.click()
+      importBtn.click()
+      importBtn.click()
+    })
+
+    expect(exportNiftiMock).toHaveBeenCalledTimes(1)
+    expect(submitAsIsMock).toHaveBeenCalledTimes(1)
+    expect(importProjectMock).toHaveBeenCalledTimes(1)
+
+    // Complete export so download button appears, then test synchronous double-click on download button
+    resolveExport({
+      jobId: "job-nifti-1",
+      status: "succeeded",
+      output: {
+        schemaVersion: 1,
+        workspaceId: "ws-b4",
+        projectId: "proj-b4",
+        exportId: "exp-b4-1",
+        format: EXPORT_NIFTI_FORMAT_ID,
+        nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+        sourceSegmentation: { id: "seg-ms62-liver", revision: 1 },
+        sourceVolume: { id: "vol-ms62-ct", revision: 1 },
+        approvalStatus: {
+          status: "unapproved-reference",
+          approvedHead: null,
+          isPinnedRevisionApproved: false,
+          isHistorical: false,
+          latestRevision: 1,
+          reviewSummary: {
+            status: "none",
+            reviewId: null,
+            submittedAt: null,
+            decidedAt: null,
+          },
+        },
+        files: [
+          {
+            fileName: "b4-liver.nii.gz",
+            role: "nifti-segment-mask",
+            asset: {
+              assetId: "asset-b4-nifti",
+              sha256: SHA_A,
+              mediaType: "application/gzip",
+              byteLength: 128,
+            },
+          },
+        ],
+        manifest: { segmentCount: 1 },
+        exportedAt: NOW,
+      },
+    })
+    resolveSubmit({
+      data: {
+        schemaVersion: 1,
+        workspaceId: "ws-b4",
+        projectId: "proj-b4",
+        draftId: "draft-b4",
+        reviewId: "rev-b4",
+        validationId: "val-b4",
+        candidate: { id: "seg-local-liver", revision: 2 },
+        comparisonBaseline: { id: "seg-local-liver", revision: 2 },
+      },
+      receipt: null,
+      replayed: false,
+    })
+    resolveImport({
+      data: {
+        schemaVersion: 1,
+        workspaceId: "ws-b4",
+        projectId: "proj-b4-copy",
+        projectName: "B4 Copy",
+        createdAt: NOW,
+        updatedAt: NOW,
+        entrySceneRef: null,
+        sourceWorkspaceId: "ws-src",
+        sourceProjectId: "proj-src",
+        sourceSnapshotId: "snap-b4",
+        manifestDigestSha256: SHA_A,
+        archiveSha256: SHA_B,
+        exportedAt: NOW,
+        importedAt: NOW,
+        nameConflict: false,
+        conflictingProjectIds: [],
+        warnings: [],
+        counts: {
+          artifacts: 1,
+          revisions: 1,
+          assets: 1,
+          comments: 0,
+          commentReplies: 0,
+          archivedResearchRuns: 0,
+          sourceReviews: 0,
+          sourceApprovedHeads: 0,
+        },
+        pkgRefToLocalId: {},
+        sourceReferenceRevisions: [],
+        sourceProvenanceChain: [],
+        scriptStaticOnly: true,
+        scriptExecutions: 0,
+        nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+      },
+      receipt: null,
+      replayed: false,
+    })
+    await flushMicrotasks()
+
+    // Lock released after completion -> subsequent export works cleanly
+    const downloadBtn = container.querySelector(
+      '[data-testid="download-export-asset-asset-b4-nifti"]',
+    ) as HTMLButtonElement
+    expect(downloadBtn).not.toBeNull()
+    await act(async () => {
+      downloadBtn.click()
+      downloadBtn.click()
+    })
+    expect(readAssetMock).toHaveBeenCalledTimes(1)
+    resolveReadAsset({
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      mediaType: "application/gzip",
+    })
+    await flushMicrotasks()
+
+    // Also verify standalone ProjectBundleImporter lock releases cleanly after completion
+    await act(async () => {
+      root.render(
+        <ProjectBundleImporter client={client} workspaceId="ws-b4-standalone" />,
+      )
+    })
+
+    URL.createObjectURL = origCreateObjectURL
+    URL.revokeObjectURL = origRevokeObjectURL
     await act(async () => {
       root.unmount()
     })

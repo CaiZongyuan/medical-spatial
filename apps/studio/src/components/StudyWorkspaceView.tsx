@@ -4840,6 +4840,7 @@ export function StudyWorkspaceView({
 
         {/* MS-62 (WEB-01.a) Geometry Research Workbench: Distance, Components, Boolean, Resample & Plane Split */}
         <GeometryWorkbenchPanel
+          key={geometryState.studySessionId}
           controller={geometryController}
           state={geometryState}
           volumeRef={study.volumeRef}
@@ -4871,6 +4872,7 @@ export function StudyWorkspaceView({
 
         {/* MS-62 (WEB-01.a) Restricted Export, Project Snapshot & Imported Provenance */}
         <ProjectExchangePanel
+          key={`${workspaceId}:${study.projectId}`}
           mode="study"
           client={client}
           workspaceId={workspaceId}

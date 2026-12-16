@@ -236,9 +236,85 @@ export function computeEuclideanDistancePreviewMm(a: Vec3, b: Vec3): number {
 }
 
 export function normalizeVector3(v: Vec3): Vec3 | null {
+  if (
+    !Number.isFinite(v[0]) ||
+    !Number.isFinite(v[1]) ||
+    !Number.isFinite(v[2])
+  ) {
+    return null
+  }
   const norm = Math.hypot(v[0], v[1], v[2])
   if (!Number.isFinite(norm) || norm <= 1e-9) return null
   return [v[0] / norm, v[1] / norm, v[2] / norm]
+}
+
+export function parseStrictFiniteNumber(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return null
+  const n = Number(trimmed)
+  return Number.isFinite(n) ? n : null
+}
+
+export function isFiniteVec3(v: readonly number[]): v is Vec3 {
+  return (
+    v.length === 3 &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Number.isFinite(v[2])
+  )
+}
+
+export function validateResampleSpacingMm(
+  spacing: readonly [number, number, number],
+): string | null {
+  const labels = ["X", "Y", "Z"] as const
+  for (let i = 0; i < 3; i += 1) {
+    const val = spacing[i]
+    if (!Number.isFinite(val) || val <= 0) {
+      return `重采样目标物理间距 ${labels[i]} 必须为严格大于 0 的有限数值（mm），拒绝静默修正或零/负值输入。`
+    }
+  }
+  return null
+}
+
+export function validateSplitPlaneInputs(
+  originLPS: Vec3,
+  normalLPS: Vec3,
+):
+  | { readonly ok: true; readonly unitNormal: Vec3 }
+  | { readonly ok: false; readonly message: string } {
+  if (!isFiniteVec3(originLPS)) {
+    return {
+      ok: false,
+      message: "平面原点 originLPS 必须包含 3 个有限数值（mm），拒绝静默回退。",
+    }
+  }
+  if (!isFiniteVec3(normalLPS)) {
+    return {
+      ok: false,
+      message: "平面法向量 normalLPS 必须包含 3 个有限数值，拒绝静默回退。",
+    }
+  }
+  const unitNormal = normalizeVector3(normalLPS)
+  if (!unitNormal) {
+    return {
+      ok: false,
+      message:
+        "平面法向量 normalLPS 不能为零向量（||n|| <= 1e-9），请输入有效非零方向向量。",
+    }
+  }
+  return { ok: true, unitNormal }
+}
+
+export function validateDistanceOperand(
+  operand: DistancePointOperand | undefined,
+  roleLabel: string,
+): string | null {
+  if (!operand) return null
+  if (operand.kind === "inline" && !isFiniteVec3(operand.pointLPS)) {
+    return `${roleLabel} 的 LPS 坐标必须包含 3 个有限数值（mm），拒绝静默回退。`
+  }
+  return null
 }
 
 export function computeSplitPlanePreset(
@@ -270,11 +346,19 @@ export function buildTargetGridForResample(
   targetSpacingMm: readonly [number, number, number],
   targetDtype?: VoxelDtype,
 ): RegularGrid {
+  const spacingErr = validateResampleSpacingMm(targetSpacingMm)
+  if (spacingErr) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: spacingErr,
+      httpStatus: 400,
+      retryable: false,
+      operationId: "spatial.resample",
+    })
+  }
   const [nx, ny, nz] = sourceGrid.dimensionsXYZ
   const [sx, sy, sz] = gridSpacingMmFromGrid(sourceGrid)
-  const tx = Math.max(0.1, Number.isFinite(targetSpacingMm[0]) ? targetSpacingMm[0] : sx)
-  const ty = Math.max(0.1, Number.isFinite(targetSpacingMm[1]) ? targetSpacingMm[1] : sy)
-  const tz = Math.max(0.1, Number.isFinite(targetSpacingMm[2]) ? targetSpacingMm[2] : sz)
+  const [tx, ty, tz] = targetSpacingMm
   const m = sourceGrid.voxelToWorld
   const ux = [m[0] / sx, m[4] / sx, m[8] / sx]
   const uy = [m[1] / sy, m[5] / sy, m[9] / sy]
@@ -552,16 +636,37 @@ export class StudioGeometryController {
     this.emit()
   }
 
+  reportValidationError(
+    family: GeometryWorkbenchTab,
+    message: string,
+    suggestions: readonly string[] = [
+      "请修正无效参数（有限数值、正物理间距 mm、非零法向量）后重新提交。",
+    ],
+  ): void {
+    if (this.disposed) return
+    this.lastError = {
+      code: "INVALID_ARGUMENT",
+      family,
+      message: sanitizePublicMessage(message, "参数无效。"),
+      retryable: false,
+      suggestions,
+      timestamp: new Date().toISOString(),
+    }
+    this.emit()
+  }
+
   private isCurrentRequest(
     family: GeometryWorkbenchTab,
     reqGen: number,
   ): boolean {
     if (this.disposed || this.lifecycleAbort.signal.aborted) {
       this.discardedLateResultCount += 1
+      this.cachedState = null
       return false
     }
     if (this.requestGenByFamily[family] !== reqGen) {
       this.discardedLateResultCount += 1
+      this.cachedState = null
       return false
     }
     return true
@@ -582,6 +687,15 @@ export class StudioGeometryController {
   }): Promise<StudioGeometryFormalDistanceRecord | null> {
     const family: GeometryWorkbenchTab = "distance"
     if (this.disposed || this.inFlightFamilies.has(family)) return null
+    if (params.definition === "point-to-point") {
+      const errA = validateDistanceOperand(params.pointA, "端点 A")
+      const errB = validateDistanceOperand(params.pointB, "端点 B")
+      const validationErr = errA ?? errB
+      if (validationErr) {
+        this.reportValidationError(family, validationErr)
+        return null
+      }
+    }
     const reqGen = ++this.requestGenByFamily[family]
     this.inFlightFamilies.add(family)
     this.lastError = null
@@ -689,6 +803,7 @@ export class StudioGeometryController {
       } else {
         this.inFlightFamilies.delete(family)
         delete this.activeProgress[family]
+        this.cachedState = null
       }
     }
   }
@@ -824,6 +939,7 @@ export class StudioGeometryController {
       } else {
         this.inFlightFamilies.delete(family)
         delete this.activeProgress[family]
+        this.cachedState = null
       }
     }
   }
@@ -958,6 +1074,7 @@ export class StudioGeometryController {
       } else {
         this.inFlightFamilies.delete(family)
         delete this.activeProgress[family]
+        this.cachedState = null
       }
     }
   }
@@ -975,6 +1092,11 @@ export class StudioGeometryController {
   }): Promise<StudioGeometryFormalResampleRecord | null> {
     const family: GeometryWorkbenchTab = "resample"
     if (this.disposed || this.inFlightFamilies.has(family)) return null
+    const spacingErr = validateResampleSpacingMm(params.targetSpacingMm)
+    if (spacingErr) {
+      this.reportValidationError(family, spacingErr)
+      return null
+    }
     const reqGen = ++this.requestGenByFamily[family]
     this.inFlightFamilies.add(family)
     this.lastError = null
@@ -1081,6 +1203,7 @@ export class StudioGeometryController {
       } else {
         this.inFlightFamilies.delete(family)
         delete this.activeProgress[family]
+        this.cachedState = null
       }
     }
   }
@@ -1105,6 +1228,14 @@ export class StudioGeometryController {
   }): Promise<StudioGeometryFormalSplitRecord | null> {
     const family: GeometryWorkbenchTab = "split"
     if (this.disposed || this.inFlightFamilies.has(family)) return null
+    const planeValidation = validateSplitPlaneInputs(
+      params.planeOriginLPS,
+      params.planeNormalLPS,
+    )
+    if (!planeValidation.ok) {
+      this.reportValidationError(family, planeValidation.message)
+      return null
+    }
     const reqGen = ++this.requestGenByFamily[family]
     this.inFlightFamilies.add(family)
     this.lastError = null
@@ -1123,7 +1254,7 @@ export class StudioGeometryController {
         segmentation: params.segmentation,
         segmentId: params.segmentId,
         planeOriginLPS: params.planeOriginLPS,
-        planeNormalLPS: params.planeNormalLPS,
+        planeNormalLPS: planeValidation.unitNormal,
         frameId: params.frameId ?? this.grid.spatial.frameId,
         onPlaneSide: params.onPlaneSide,
         ...(params.planeToleranceMm !== undefined
@@ -1227,6 +1358,7 @@ export class StudioGeometryController {
       } else {
         this.inFlightFamilies.delete(family)
         delete this.activeProgress[family]
+        this.cachedState = null
       }
     }
   }
@@ -1235,6 +1367,10 @@ export class StudioGeometryController {
     this.disposed = true
     this.lifecycleAbort.abort()
     this.inFlightFamilies.clear()
+    for (const key of Object.keys(this.activeProgress)) {
+      delete this.activeProgress[key as GeometryWorkbenchTab]
+    }
+    this.cachedState = null
     this.listeners.clear()
   }
 }
