@@ -327,6 +327,7 @@ export async function loadProjectDetail(
     totalArtifactCount: inspectOut.totalArtifactCount,
     openDraftCount,
     availableOperationIds: inspectOut.availableOperationIds,
+    importProvenance: inspectOut.importProvenance ?? null,
   }
 }
 

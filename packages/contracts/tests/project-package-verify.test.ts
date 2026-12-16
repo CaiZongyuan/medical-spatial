@@ -623,4 +623,401 @@ describe("MS-55 Import Integrity Verifier Extensions: project-package-verify", (
     expect(report.ok).toBe(false)
     expect(report.issues.filter((i) => i.code === "MISSING_REPLAY_DEPENDENCY").length).toBeGreaterThanOrEqual(2)
   })
+
+  it("validates resampled segmentation grid invariants strictly and rejects spoofed resampleMetadata (B1)", () => {
+    const baseGrid = {
+      schemaVersion: 1,
+      spatial: {
+        schemaVersion: 1,
+        kind: "patient",
+        frameId: "frame-orig",
+        coordinateSystem: "LPS",
+        unit: "mm",
+      },
+      dimensionsXYZ: [32, 32, 16],
+      voxelToWorld: [1, 0, 0, -16, 0, 1, 0, -16, 0, 0, 2, -16, 0, 0, 0, 1],
+      storageOrder: "x-fastest",
+      dtype: "int16",
+    }
+    const resampledGrid = {
+      ...baseGrid,
+      dimensionsXYZ: [16, 16, 16],
+      voxelToWorld: [2, 0, 0, -16, 0, 2, 0, -16, 0, 0, 2, -16, 0, 0, 0, 1],
+      dtype: "uint8",
+    }
+    const otherGrid = {
+      ...baseGrid,
+      dimensionsXYZ: [8, 8, 8],
+      voxelToWorld: [4, 0, 0, -16, 0, 4, 0, -16, 0, 0, 4, -16, 0, 0, 0, 1],
+      dtype: "int16",
+    }
+    const crossFrameGrid = {
+      ...resampledGrid,
+      spatial: { ...resampledGrid.spatial, frameId: "frame-target-b" },
+    }
+    const identity4x4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    const shift4x4 = [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+
+    const buildResampledManifest = (overrides?: {
+      operationId?: string
+      segGrid?: Record<string, unknown>
+      resampleMetadata?: Record<string, unknown> | null
+      includeSourceEdge?: boolean
+      includeTargetGridVolume?: boolean
+    }) => {
+      const includeSourceEdge = overrides?.includeSourceEdge ?? true
+      const includeTargetGridVolume = overrides?.includeTargetGridVolume ?? false
+      const defaultMeta: Record<string, unknown> = {
+        source: { id: "seg-orig", revision: 1 },
+        sourceKind: "segmentation",
+        targetGridArtifact: includeTargetGridVolume
+          ? { id: "vol-target", revision: 1 }
+          : null,
+        algorithmId: "spatial.resample.simpleitk",
+        algorithmVersion: "1.0.0",
+        interpolation: "nearest",
+        outsideValue: 0,
+        transform: {
+          isIdentity: true,
+          direction: "source-to-target",
+          transformCount: 0,
+          appliedTransforms: [],
+          sourceToTargetMatrix: identity4x4,
+          targetToSourceMatrix: identity4x4,
+        },
+      }
+      const artifacts = [
+        {
+          pkgRef: "pkg:artifact:0001",
+          sourceArtifactId: "vol-orig",
+          kind: "volume",
+          name: "CT",
+          latestRevisionPkgRef: "pkg:revision:0001",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          pkgRef: "pkg:artifact:0002",
+          sourceArtifactId: "seg-orig",
+          kind: "segmentation",
+          name: "Seg Orig",
+          latestRevisionPkgRef: "pkg:revision:0002",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          pkgRef: "pkg:artifact:0003",
+          sourceArtifactId: "seg-resamp",
+          kind: "segmentation",
+          name: "Seg Resampled",
+          latestRevisionPkgRef: "pkg:revision:0003",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ]
+      const revisions: Array<Record<string, unknown>> = [
+        {
+          pkgRef: "pkg:revision:0001",
+          artifactPkgRef: "pkg:artifact:0001",
+          sourceArtifactId: "vol-orig",
+          sourceRevision: 1,
+          kind: "volume",
+          name: "CT",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: [],
+          assetBindings: [],
+          provenance: {
+            operationId: "study.import",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "a".repeat(64),
+            actorId: "researcher-1",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: { regularGrid: baseGrid },
+          contentSha256: "1".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          pkgRef: "pkg:revision:0002",
+          artifactPkgRef: "pkg:artifact:0002",
+          sourceArtifactId: "seg-orig",
+          sourceRevision: 1,
+          kind: "segmentation",
+          name: "Seg Orig",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: [],
+          assetBindings: [],
+          provenance: {
+            operationId: "segmentation.import",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "b".repeat(64),
+            actorId: "researcher-1",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: {
+            targetVolume: { id: "vol-orig", revision: 1 },
+            regularGrid: baseGrid,
+            segments: [],
+          },
+          contentSha256: "2".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          pkgRef: "pkg:revision:0003",
+          artifactPkgRef: "pkg:artifact:0003",
+          sourceArtifactId: "seg-resamp",
+          sourceRevision: 1,
+          kind: "segmentation",
+          name: "Seg Resampled",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: includeSourceEdge
+            ? [
+                {
+                  targetPkgRef: "pkg:revision:0002",
+                  relation: "derived-from",
+                  sourceArtifactId: "seg-orig",
+                  sourceRevision: 1,
+                },
+              ]
+            : [],
+          assetBindings: [],
+          provenance: {
+            operationId: overrides?.operationId ?? "spatial.resample",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "c".repeat(64),
+            actorId: "researcher-1",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: {
+            targetVolume: { id: "vol-orig", revision: 1 },
+            regularGrid: overrides?.segGrid ?? resampledGrid,
+            segments: [],
+            ...(overrides?.resampleMetadata === null
+              ? {}
+              : {
+                  resampleMetadata: overrides?.resampleMetadata ?? defaultMeta,
+                }),
+          },
+          contentSha256: "3".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        },
+      ]
+      if (includeTargetGridVolume) {
+        artifacts.push({
+          pkgRef: "pkg:artifact:0004",
+          sourceArtifactId: "vol-target",
+          kind: "volume",
+          name: "Target Grid Vol",
+          latestRevisionPkgRef: "pkg:revision:0004",
+          approvedRevisionPkgRef: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        })
+        revisions.push({
+          pkgRef: "pkg:revision:0004",
+          artifactPkgRef: "pkg:artifact:0004",
+          sourceArtifactId: "vol-target",
+          sourceRevision: 1,
+          kind: "volume",
+          name: "Target Grid Vol",
+          parentRevisionPkgRef: null,
+          restoredFromPkgRef: null,
+          sourceEdges: [],
+          assetBindings: [],
+          provenance: {
+            operationId: "study.import",
+            operationVersion: "1.0.0",
+            engineVersion: "0.1.0",
+            parametersHash: "d".repeat(64),
+            actorId: "researcher-1",
+            createdAt: "2026-12-16T00:00:00.000Z",
+          },
+          payload: { regularGrid: otherGrid },
+          contentSha256: "4".repeat(64),
+          createdAt: "2026-12-16T00:00:00.000Z",
+        })
+      }
+
+      const body = {
+        schemaVersion: 1,
+        format: PROJECT_PACKAGE_FORMAT_ID,
+        formatVersion: "1.0.0",
+        exportSnapshotId: "snap-resample-b1",
+        exportedAt: "2026-12-16T00:00:00.000Z",
+        exportedBy: "researcher-1",
+        sourceWorkspaceId: "ws-src",
+        sourceProjectId: "proj-src",
+        projectName: "Resample Test",
+        projectCreatedAt: "2026-12-16T00:00:00.000Z",
+        projectUpdatedAt: "2026-12-16T00:00:00.000Z",
+        entrySceneRef: null,
+        entryScenePkgRef: null,
+        nonClinicalNotice: "Research use only.",
+        snapshotBoundary: {
+          capturedAt: "2026-12-16T00:00:00.000Z",
+          latestWorkspaceEventSeq: 3,
+          artifactCount: artifacts.length,
+          revisionCount: revisions.length,
+          assetCount: 0,
+          totalAssetBytes: 0,
+          draftCount: 0,
+          reviewCount: 0,
+          commentCount: 0,
+          archivedRunCount: 0,
+        },
+        redactionSummary: {
+          strippedActiveJobCount: 0,
+          strippedUnarchivedRunCount: 0,
+          strippedDeliveryGrantCount: 0,
+          strippedSensitiveFieldCount: 0,
+          strippedLocalPathCount: 0,
+        },
+        licensesAndProvenance: [],
+        artifacts,
+        revisions,
+        assets: [],
+        drafts: [],
+        validationReports: [],
+        sourceReviews: [],
+        sourceReviewEvents: [],
+        sourceApprovedHeads: [],
+        comments: [],
+        commentReplies: [],
+        archivedResearchRuns: [],
+      }
+      return { ...body, manifestDigestSha256: computeManifestDigestSha256(body) }
+    }
+
+    const verify = (manifest: Record<string, unknown>) =>
+      verifyProjectBundleManifest({
+        rawManifest: manifest,
+        archiveFiles: [
+          {
+            path: PROJECT_PACKAGE_MANIFEST_PATH,
+            sha256: "0".repeat(64),
+            byteLength: 100,
+          },
+        ],
+        archiveSha256: "2".repeat(64),
+        archiveByteLength: 1024,
+      })
+
+    // 1. Genuine spatial.resample segmentation (same frame, nearest, outsideValue=0, linked sourceEdge) -> PASS
+    expect(verify(buildResampledManifest()).ok).toBe(true)
+    // Also passes with Core async job operationId (op-<20 hex>)
+    expect(
+      verify(
+        buildResampledManifest({ operationId: "op-0123456789abcdef0123" }),
+      ).ok,
+    ).toBe(true)
+
+    // 2. Spoofed non-resample provenance.operationId (e.g. nifti.importMask) -> REJECT INVALID_SPATIAL_GRID
+    const badOp = verify(
+      buildResampledManifest({ operationId: "nifti.importMask" }),
+    )
+    expect(badOp.ok).toBe(false)
+    expect(badOp.issues.some((i) => i.code === "INVALID_SPATIAL_GRID")).toBe(
+      true,
+    )
+
+    // 3. Spoofed wrong frameId without non-empty transform chain -> REJECT INVALID_SPATIAL_GRID
+    const badFrame = verify(
+      buildResampledManifest({ segGrid: crossFrameGrid }),
+    )
+    expect(badFrame.ok).toBe(false)
+    expect(badFrame.issues.some((i) => i.code === "INVALID_SPATIAL_GRID")).toBe(
+      true,
+    )
+
+    // 3b. Cross-frame resample WITH valid non-empty transform chain -> PASS
+    const goodCrossFrame = verify(
+      buildResampledManifest({
+        segGrid: crossFrameGrid,
+        resampleMetadata: {
+          source: { id: "seg-orig", revision: 1 },
+          sourceKind: "segmentation",
+          targetGridArtifact: null,
+          algorithmId: "spatial.resample.simpleitk",
+          algorithmVersion: "1.0.0",
+          interpolation: "nearest",
+          outsideValue: 0,
+          transform: {
+            isIdentity: false,
+            direction: "source-to-target",
+            transformCount: 1,
+            appliedTransforms: [
+              {
+                applicationIndex: 0,
+                orderIndex: 0,
+                kind: "affine4x4",
+                matrix: shift4x4,
+                determinant3x3: 1,
+              },
+            ],
+            sourceToTargetMatrix: shift4x4,
+            targetToSourceMatrix: [
+              1, 0, 0, -5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+            ],
+          },
+        },
+      }),
+    )
+    expect(goodCrossFrame.ok).toBe(true)
+
+    // 4. Spoofed interpolation: "linear" -> REJECT INVALID_SPATIAL_GRID
+    const badInterp = verify(
+      buildResampledManifest({
+        resampleMetadata: {
+          source: { id: "seg-orig", revision: 1 },
+          sourceKind: "segmentation",
+          targetGridArtifact: null,
+          algorithmId: "spatial.resample.simpleitk",
+          algorithmVersion: "1.0.0",
+          interpolation: "linear",
+          outsideValue: 0,
+        },
+      }),
+    )
+    expect(badInterp.ok).toBe(false)
+    expect(badInterp.issues.some((i) => i.code === "INVALID_SPATIAL_GRID")).toBe(
+      true,
+    )
+
+    // 5. Missing sourceEdge / missing required fields -> REJECT INVALID_SPATIAL_GRID
+    const missingEdge = verify(
+      buildResampledManifest({ includeSourceEdge: false }),
+    )
+    expect(missingEdge.ok).toBe(false)
+    expect(
+      missingEdge.issues.some((i) => i.code === "INVALID_SPATIAL_GRID"),
+    ).toBe(true)
+
+    const minimalSpoof = verify(
+      buildResampledManifest({
+        resampleMetadata: { algorithmId: "spatial.resample.fake" },
+      }),
+    )
+    expect(minimalSpoof.ok).toBe(false)
+    expect(
+      minimalSpoof.issues.some((i) => i.code === "INVALID_SPATIAL_GRID"),
+    ).toBe(true)
+
+    // 6. Disagreeing targetGridArtifact -> REJECT INVALID_SPATIAL_GRID
+    const badTargetGrid = verify(
+      buildResampledManifest({ includeTargetGridVolume: true }),
+    )
+    expect(badTargetGrid.ok).toBe(false)
+    expect(
+      badTargetGrid.issues.some((i) => i.code === "INVALID_SPATIAL_GRID"),
+    ).toBe(true)
+  })
 })

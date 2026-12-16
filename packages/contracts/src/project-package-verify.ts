@@ -18,6 +18,12 @@ import {
   SCHEMA_VERSION,
   checkSchemaVersion,
 } from "./spatial.js"
+import {
+  SpatialExplicitTransformSpecSchema,
+  SpatialResolvedTransformSummarySchema,
+} from "./spatial-transform.js"
+
+const CORE_ASYNC_JOB_OPERATION_ID_RE = /^op-[a-f0-9]{16,}$/i
 
 const TAR_BLOCK_SIZE = 512
 const MAX_PAX_HEADER_BYTES = 1024 * 1024 // 1 MiB safety cap for PAX extended header
@@ -1481,7 +1487,128 @@ export function verifyProjectBundleManifest(params: {
         const targetVolGrid = targetVolRev
           ? validatedGridByRevPkgRef.get(targetVolRev.pkgRef)
           : undefined
-        if (targetVolGrid && !gridsAlign(segGrid, targetVolGrid)) {
+
+        const isVerifiedResampledSegmentation = ((): boolean => {
+          if (!targetVolGrid) return false
+          // Invariant 1: provenance.operationId must be "spatial.resample" or a Core async job op-<hex>
+          const opId = rev.provenance.operationId
+          if (
+            opId !== "spatial.resample" &&
+            !CORE_ASYNC_JOB_OPERATION_ID_RE.test(opId)
+          ) {
+            return false
+          }
+          // Invariant 2: resampleMetadata must declare spatial.resample.* algorithmId & version
+          const rawMeta = rev.payload.resampleMetadata
+          if (
+            rawMeta === null ||
+            typeof rawMeta !== "object" ||
+            Array.isArray(rawMeta)
+          ) {
+            return false
+          }
+          const resampleMeta = rawMeta as Record<string, unknown>
+          if (
+            typeof resampleMeta.algorithmId !== "string" ||
+            !resampleMeta.algorithmId.startsWith("spatial.resample.") ||
+            typeof resampleMeta.algorithmVersion !== "string" ||
+            resampleMeta.algorithmVersion.trim().length === 0
+          ) {
+            return false
+          }
+          // Invariant 3: sourceKind must be "segmentation"
+          if (resampleMeta.sourceKind !== "segmentation") {
+            return false
+          }
+          // Invariant 4: source must parse as ArtifactRef, resolve to a segmentation revision,
+          // and be explicitly linked in rev.sourceEdges
+          const sourceRefParsed = ArtifactRefSchema.safeParse(resampleMeta.source)
+          if (!sourceRefParsed.success) {
+            return false
+          }
+          const sourceRef = sourceRefParsed.data
+          const sourceSegRev = revBySourceKey.get(
+            `${sourceRef.id}@${sourceRef.revision}`,
+          )
+          if (!sourceSegRev || sourceSegRev.kind !== "segmentation") {
+            return false
+          }
+          const hasMatchingSourceEdge = rev.sourceEdges.some(
+            (edge) =>
+              edge.sourceArtifactId === sourceRef.id &&
+              edge.sourceRevision === sourceRef.revision,
+          )
+          if (!hasMatchingSourceEdge) {
+            return false
+          }
+          // Invariant 5: binary mask resampling requires nearest interpolation & outsideValue === 0
+          if (
+            resampleMeta.interpolation !== "nearest" ||
+            resampleMeta.outsideValue !== 0
+          ) {
+            return false
+          }
+          // Invariant 6: if targetGridArtifact is declared, it must be a valid ArtifactRef
+          // and align with segGrid when present with a validated grid
+          if (
+            resampleMeta.targetGridArtifact !== undefined &&
+            resampleMeta.targetGridArtifact !== null
+          ) {
+            const tgParsed = ArtifactRefSchema.safeParse(
+              resampleMeta.targetGridArtifact,
+            )
+            if (!tgParsed.success) {
+              return false
+            }
+            const tgRev = revBySourceKey.get(
+              `${tgParsed.data.id}@${tgParsed.data.revision}`,
+            )
+            const tgGrid = tgRev
+              ? validatedGridByRevPkgRef.get(tgRev.pkgRef)
+              : undefined
+            if (tgGrid && !gridsAlign(segGrid, tgGrid)) {
+              return false
+            }
+          }
+          // Invariant 7: frame consistency — any frameId change requires a valid non-empty transform chain
+          const sourceSegGrid = validatedGridByRevPkgRef.get(sourceSegRev.pkgRef)
+          const frameDiffersFromTargetVol =
+            segGrid.spatial.frameId !== targetVolGrid.spatial.frameId
+          const frameDiffersFromSourceSeg =
+            sourceSegGrid !== undefined &&
+            segGrid.spatial.frameId !== sourceSegGrid.spatial.frameId
+          if (frameDiffersFromTargetVol || frameDiffersFromSourceSeg) {
+            const rawTransform = resampleMeta.transform
+            if (
+              rawTransform === null ||
+              typeof rawTransform !== "object" ||
+              Array.isArray(rawTransform)
+            ) {
+              return false
+            }
+            const resolvedSummary =
+              SpatialResolvedTransformSummarySchema.safeParse(rawTransform)
+            const explicitSpec =
+              SpatialExplicitTransformSpecSchema.safeParse(rawTransform)
+            const hasNonEmptyResolved =
+              resolvedSummary.success &&
+              resolvedSummary.data.transformCount > 0 &&
+              resolvedSummary.data.appliedTransforms.length > 0
+            const hasNonEmptyExplicit =
+              explicitSpec.success &&
+              explicitSpec.data.transforms.length > 0
+            if (!hasNonEmptyResolved && !hasNonEmptyExplicit) {
+              return false
+            }
+          }
+          return true
+        })()
+
+        if (
+          !isVerifiedResampledSegmentation &&
+          targetVolGrid &&
+          !gridsAlign(segGrid, targetVolGrid)
+        ) {
           issues.push({
             code: "INVALID_SPATIAL_GRID",
             severity: "error",

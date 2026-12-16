@@ -41,6 +41,7 @@ import type {
   ArtifactRef,
   DraftRecord,
   ExecDecision,
+  ProjectImportProvenanceRecord,
   SceneCamera3D,
   Vec2,
 } from "@medical-spatial/contracts"
@@ -69,6 +70,8 @@ import { ReviewQueuePanel } from "@/components/ReviewQueuePanel"
 import { SpatialCommentPanel } from "@/components/SpatialCommentPanel"
 import { Surface3DPanel } from "@/components/Surface3DPanel"
 import { ViewCollaborationPanel } from "@/components/ViewCollaborationPanel"
+import { GeometryWorkbenchPanel } from "@/components/GeometryWorkbenchPanel"
+import { ProjectExchangePanel } from "@/components/ProjectExchangePanel"
 import {
   AgentPresenceStore,
   type AgentPresenceState,
@@ -121,6 +124,10 @@ import {
   type StudioSpatialControllerState,
   isArtifactRefHistorical,
 } from "@/lib/studio-spatial-controller"
+import {
+  StudioGeometryController,
+  type StudioGeometryControllerState,
+} from "@/lib/studio-geometry-controller"
 import type {
   StudioDiagnosticError,
   StudioStudyItem,
@@ -170,6 +177,8 @@ export interface StudyWorkspaceViewProps {
   readonly initialReviewId?: string | null
   readonly onPendingReviewCountChange?: (projectId: string, count: number) => void
   readonly onUnreadReplyCountChange?: (projectId: string, count: number) => void
+  readonly projectImportProvenance?: ProjectImportProvenanceRecord | null
+  readonly onOpenProject?: (projectId: string) => void
 }
 
 interface SegmentLayerPref {
@@ -248,6 +257,8 @@ export function StudyWorkspaceView({
   initialReviewId = null,
   onPendingReviewCountChange,
   onUnreadReplyCountChange,
+  projectImportProvenance = null,
+  onOpenProject,
 }: StudyWorkspaceViewProps) {
   const [nx, ny, nz] = study.dimensionsXYZ
   const initialClampedZ = Math.max(0, Math.min(Math.max(0, nz - 1), Math.trunc(sliceIndex)))
@@ -553,6 +564,36 @@ export function StudyWorkspaceView({
   React.useEffect(() => {
     spatialController.setActiveSourceRef(effectiveSegRef)
   }, [spatialController, effectiveSegRef])
+
+  // MS-62 (WEB-01.a) Per-Study Geometry Workbench Controller (disposed on study switch for late-result isolation)
+  const geometryController = React.useMemo(
+    () =>
+      new StudioGeometryController({
+        client,
+        workspaceId,
+        projectId: study.projectId,
+        studySessionId: `studio-geom:${study.projectId}:${study.volumeRef.id}@${study.volumeRef.revision}`,
+        volumeRef: study.volumeRef,
+        grid: study.regularGrid,
+        onArtifactCreated: () => {
+          void onRefreshStudy()
+        },
+      }),
+    // Recreate ONLY when study / client / workspaceId changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [client, workspaceId, study.projectId, study.volumeRef.id, study.volumeRef.revision],
+  )
+
+  const geometryState: StudioGeometryControllerState = React.useSyncExternalStore(
+    React.useCallback((onChange) => geometryController.subscribe(onChange), [geometryController]),
+    React.useCallback(() => geometryController.getState(), [geometryController]),
+  )
+
+  React.useEffect(() => {
+    return () => {
+      geometryController.dispose()
+    }
+  }, [geometryController])
 
   // Notify host on 401 UNAUTHORIZED from draft controller (MS-25 polish)
   const lastUnauthorizedRef = React.useRef<number | null>(null)
@@ -2620,6 +2661,7 @@ export function StudyWorkspaceView({
       }
       relocatedCommentAnchor={commentReviewState.relocatedAnchor}
       reviewDiffOverlay={reviewDiffOverlaySpec}
+      geometryPreviewOverlay={geometryState.previewOverlay}
       storeRevision={storeRevision}
       viewportRevision={viewportRevision}
       presenceEdgeHighlight={isPrimary ? presenceState.edgeHighlightPhase : "none"}
@@ -4862,6 +4904,60 @@ export function StudyWorkspaceView({
             )}
           </div>
         </section>
+
+        <Separator />
+
+        {/* MS-62 (WEB-01.a) Geometry Research Workbench: Distance, Components, Boolean, Resample & Plane Split */}
+        <GeometryWorkbenchPanel
+          key={geometryState.studySessionId}
+          controller={geometryController}
+          state={geometryState}
+          volumeRef={study.volumeRef}
+          grid={study.regularGrid}
+          crosshairVoxel={crosshairVoxel}
+          activeSegmentationRef={effectiveSegRef}
+          activeDraftId={
+            activeDraft?.status === "open"
+              ? (draftState.draftId ?? activeDraft.draftId)
+              : null
+          }
+          activeDraftHead={
+            activeDraft?.status === "open"
+              ? (draftState.confirmedHead ?? activeDraft.head)
+              : null
+          }
+          segmentations={study.segmentations}
+          selectedSegmentId={selectedSegmentId}
+          formalMeshes={spatialState.meshes}
+          landmarks={spatialState.landmarks}
+          onFocusPointLPS={(ptLps) => {
+            const vox = clampVoxel(
+              study.regularGrid,
+              worldLPSToVoxel(study.regularGrid, ptLps),
+            )
+            updateCrosshair(vox)
+          }}
+        />
+
+        {/* MS-62 (WEB-01.a) Restricted Export, Project Snapshot & Imported Provenance */}
+        <ProjectExchangePanel
+          key={`${workspaceId}:${study.projectId}`}
+          mode="study"
+          client={client}
+          workspaceId={workspaceId}
+          projectId={study.projectId}
+          projectName={study.projectName}
+          initialProvenance={projectImportProvenance}
+          segmentations={study.segmentations}
+          activeSegmentationRef={effectiveSegRef}
+          formalMeshes={spatialState.meshes}
+          onOpenRestrictedImport={() => onOpenImportSeg(study)}
+          onOpenProject={onOpenProject}
+          onSubmittedAsIsReview={async () => {
+            await commentReviewController.refresh()
+            await onRefreshStudy()
+          }}
+        />
       </aside>
       ) : null}
     </div>
