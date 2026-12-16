@@ -107,6 +107,12 @@ import {
   type OperationReceipt,
   OperationReceiptSchema,
   type OperationReceiptStatus,
+  type ProjectExportBundleRecord,
+  ProjectExportBundleRecordSchema,
+  PROJECT_PACKAGE_FORMAT_ID,
+  type ProjectPackageManifest,
+  type ProjectPackageRedactionSummary,
+  type ProjectPackageSnapshotBoundary,
   type ProjectRecord,
   ProjectRecordSchema,
   type ProjectSummary,
@@ -486,6 +492,121 @@ export interface CompleteJobWithStagedExportInput {
   readonly buildResult: (published: {
     readonly exportRecord: ExportBundleRecord
     readonly files: readonly ExportFileEntry[]
+    readonly manifestAsset: AssetRef
+    readonly exportedAt: string
+  }) => Record<string, unknown>
+}
+
+export interface CapturedProjectExportSnapshot {
+  readonly capturedAt: string
+  readonly workspaceId: string
+  readonly project: ProjectRecord
+  readonly entrySceneRef: ArtifactRef | null
+  readonly latestWorkspaceEventSeq: number
+  readonly retentionPinPolicy: string
+  readonly pinnedAssetIds: readonly string[]
+  readonly strippedActiveJobCount: number
+  readonly strippedDeliveryGrantCount: number
+  readonly artifacts: readonly ArtifactRecord[]
+  readonly revisions: readonly RevisionRecord[]
+  readonly sourceEdges: readonly {
+    readonly artifactId: string
+    readonly revision: number
+    readonly sourceArtifactId: string
+    readonly sourceRevision: number
+    readonly relation: string
+  }[]
+  readonly revisionAssets: readonly {
+    readonly artifactId: string
+    readonly revision: number
+    readonly role: string
+    readonly assetId: string
+    readonly sha256: string
+    readonly mediaType: string
+    readonly byteLength: number
+  }[]
+  readonly approvedHeads: readonly {
+    readonly artifactId: string
+    readonly approvedRevision: number
+    readonly reviewId: string | null
+    readonly approvedBy: string
+    readonly approvedAt: string
+  }[]
+  readonly drafts: readonly {
+    readonly draft: DraftRecord
+    readonly provenanceBlob: Record<string, unknown> | null
+    readonly commentId: string | null
+  }[]
+  readonly reviewRequests: readonly {
+    readonly review: ReviewRequestRecord
+    readonly detailBlob: Record<string, unknown> | null
+  }[]
+  readonly reviewEvents: readonly ReviewEventRecord[]
+  readonly validationReports: readonly {
+    readonly validationId: string
+    readonly report: ValidationReport
+  }[]
+  readonly comments: readonly SpatialCommentRecord[]
+  readonly commentReplies: readonly CommentReplyRecord[]
+  readonly researchRuns: readonly {
+    readonly run: ResearchRunRecord
+    readonly derivedFromRunId: string | null
+    readonly latestArchiveRef: ArtifactRef | null
+  }[]
+  readonly researchRunArchives: readonly {
+    readonly runId: string
+    readonly manifestArtifactId: string
+    readonly manifestRevision: number
+    readonly fromSequence: number
+    readonly toSequence: number
+    readonly manifestSha256: string
+    readonly archivedBy: string
+    readonly reason: string | null
+    readonly createdAt: string
+  }[]
+  readonly researchRunReviews: readonly {
+    readonly runId: string
+    readonly reviewId: string
+  }[]
+  readonly retentionPinAssets: readonly {
+    readonly runId: string | null
+    readonly manifestArtifactId: string
+    readonly manifestRevision: number
+    readonly assetId: string
+    readonly sourceAssetId: string | null
+    readonly sha256: string
+    readonly mediaType: string
+    readonly byteLength: number
+    readonly retentionPolicy: string
+  }[]
+}
+
+export interface CompleteJobWithStagedProjectExportInput {
+  readonly jobId: string
+  readonly actorId: string
+  readonly stagingOpId: string
+  readonly exportId: string
+  readonly exportSnapshotId: string
+  readonly formatVersion: string
+  readonly nonClinicalNotice: string
+  readonly entrySceneRef: ArtifactRef | null
+  readonly entryScenePkgRef: string | null
+  readonly packageFileName: string
+  readonly packageExpectedSha256: string
+  readonly packageExpectedByteLength: number
+  readonly packageMediaType: string
+  readonly manifestFileName: string
+  readonly manifestExpectedSha256: string
+  readonly manifestExpectedByteLength: number
+  readonly manifestDigestSha256: string
+  readonly snapshotBoundary: ProjectPackageSnapshotBoundary
+  readonly redactionSummary: ProjectPackageRedactionSummary
+  readonly manifest: ProjectPackageManifest
+  readonly assertPublishAuthorized?: () => void
+  readonly faults?: StoreFaultHooks
+  readonly buildResult: (published: {
+    readonly exportRecord: ProjectExportBundleRecord
+    readonly packageAsset: AssetRef
     readonly manifestAsset: AssetRef
     readonly exportedAt: string
   }) => Record<string, unknown>
@@ -3339,6 +3460,7 @@ export class WorkspaceStore {
     exportId: string
     fileName: string
     segmentIds: string[]
+    isProjectBundle: boolean
     diskPath: string
   } | null {
     const match = EXPORT_ASSET_ID_RE.exec(assetId)
@@ -3398,6 +3520,7 @@ export class WorkspaceStore {
       segmentIds: rec.segmentIds.filter(
         (v): v is string => typeof v === "string" && v.length > 0,
       ),
+      isProjectBundle: rec.isProjectBundle === true,
       diskPath,
     }
   }
@@ -3406,6 +3529,7 @@ export class WorkspaceStore {
     readonly projectId: string
     readonly exportId: string
     readonly segmentIds: readonly string[]
+    readonly isProjectBundle: boolean
   } | null {
     this.assertOpen()
     const exp = this.resolveExportAsset(assetId)
@@ -3414,6 +3538,29 @@ export class WorkspaceStore {
       projectId: exp.projectId,
       exportId: exp.exportId,
       segmentIds: exp.segmentIds,
+      isProjectBundle: exp.isProjectBundle,
+    }
+  }
+
+  getProjectExportRecord(exportId: string): ProjectExportBundleRecord | null {
+    this.assertOpen()
+    const safeExportId = assertSafeSegment(exportId, "exportId")
+    const recordPath = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      safeExportId,
+      "project-export-record.json",
+    )
+    if (!existsSync(recordPath)) return null
+    try {
+      const raw = JSON.parse(readFileSync(recordPath, "utf8")) as unknown
+      return ProjectExportBundleRecordSchema.parse(raw)
+    } catch {
+      throw new CoreStoreError(
+        "CORRUPT_ASSET",
+        `Project export bundle metadata for "${safeExportId}" is corrupted.`,
+        { details: { exportId: safeExportId } },
+      )
     }
   }
 
@@ -7468,6 +7615,914 @@ export class WorkspaceStore {
     return { committed, job: committedJob }
   }
 
+  captureProjectExportSnapshot(input: {
+    readonly projectId: string
+    readonly exportId: string
+  }): CapturedProjectExportSnapshot {
+    this.assertOpen()
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const safeExportId = assertSafeSegment(input.exportId, "exportId")
+    const retentionPinPolicy = `export-snapshot:${safeExportId}`
+    const capturedAt = this.nowFn()
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const project = this.getProject(projectId)
+      if (!project) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+          { details: { workspaceId: this.workspaceId, projectId } },
+        )
+      }
+
+      const entrySceneRef = this.getProjectEntrySceneRef(projectId)
+      const seqRow = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM events WHERE workspace_id = ?",
+        )
+        .get(this.workspaceId) as { max_seq?: number } | undefined
+      const latestWorkspaceEventSeq = seqRow?.max_seq ?? 0
+
+      const activeJobRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM jobs
+           WHERE workspace_id = ? AND project_id = ?
+             AND status IN ('queued', 'running', 'validating', 'cancelling')`,
+        )
+        .get(this.workspaceId, projectId) as { cnt?: number } | undefined
+      const strippedActiveJobCount = activeJobRow?.cnt ?? 0
+
+      const grantCountRow =
+        this.schemaUserVersion >= 5
+          ? (this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM comment_grants WHERE workspace_id = ? AND project_id = ?",
+              )
+              .get(this.workspaceId, projectId) as { cnt?: number } | undefined)
+          : undefined
+      const strippedDeliveryGrantCount = grantCountRow?.cnt ?? 0
+
+      const artifactRows = this.db
+        .prepare(
+          `SELECT a.artifact_id, a.workspace_id, a.project_id, a.kind, a.name,
+                  a.latest_revision, a.created_at, a.updated_at,
+                  h.approved_revision
+           FROM artifacts a
+           LEFT JOIN approved_heads h ON h.artifact_id = a.artifact_id
+           WHERE a.workspace_id = ? AND a.project_id = ?
+           ORDER BY a.created_at ASC, a.artifact_id ASC`,
+        )
+        .all(this.workspaceId, projectId) as Array<{
+        artifact_id: string
+        workspace_id: string
+        project_id: string
+        kind: string
+        name: string
+        latest_revision: number
+        created_at: string
+        updated_at: string
+        approved_revision: number | null
+      }>
+
+      const artifacts: ArtifactRecord[] = artifactRows.map((row) =>
+        ArtifactRecordSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: row.workspace_id,
+          projectId: row.project_id,
+          id: row.artifact_id,
+          kind: row.kind,
+          name: row.name,
+          latestRevision: row.latest_revision,
+          approvedRevision: row.approved_revision ?? null,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        }),
+      )
+
+      const revRows = this.db
+        .prepare(
+          `SELECT artifact_id, revision, workspace_id, project_id, kind, name,
+                  parent_revision, restored_from_artifact_id, restored_from_revision,
+                  spatial_json, payload_json, provenance_json, content_sha256, created_at
+           FROM revisions
+           WHERE workspace_id = ? AND project_id = ?
+           ORDER BY artifact_id ASC, revision ASC`,
+        )
+        .all(this.workspaceId, projectId) as unknown as RawRevisionRow[]
+
+      const revisions = revRows.map((row) => this.hydrateRevisionRow(row))
+
+      const sourceEdgeRows = this.db
+        .prepare(
+          `SELECT se.artifact_id, se.revision, se.source_artifact_id, se.source_revision, se.relation
+           FROM source_edges se
+           JOIN revisions r
+             ON r.artifact_id = se.artifact_id AND r.revision = se.revision
+           WHERE r.workspace_id = ? AND r.project_id = ?
+           ORDER BY se.artifact_id ASC, se.revision ASC, se.source_artifact_id ASC, se.source_revision ASC, se.relation ASC`,
+        )
+        .all(this.workspaceId, projectId) as Array<{
+        artifact_id: string
+        revision: number
+        source_artifact_id: string
+        source_revision: number
+        relation: string
+      }>
+
+      const sourceEdges = sourceEdgeRows.map((row) => ({
+        artifactId: row.artifact_id,
+        revision: row.revision,
+        sourceArtifactId: row.source_artifact_id,
+        sourceRevision: row.source_revision,
+        relation: row.relation,
+      }))
+
+      const revAssetRows = this.db
+        .prepare(
+          `SELECT ra.artifact_id, ra.revision, ra.role, a.asset_id, a.sha256, ra.media_type, a.byte_length
+           FROM revision_assets ra
+           JOIN revisions r
+             ON r.artifact_id = ra.artifact_id AND r.revision = ra.revision
+           JOIN assets a
+             ON a.asset_id = ra.asset_id
+           WHERE r.workspace_id = ? AND r.project_id = ?
+           ORDER BY ra.artifact_id ASC, ra.revision ASC, ra.role ASC, a.asset_id ASC`,
+        )
+        .all(this.workspaceId, projectId) as Array<{
+        artifact_id: string
+        revision: number
+        role: string
+        asset_id: string
+        sha256: string
+        media_type: string
+        byte_length: number
+      }>
+
+      const revisionAssets = revAssetRows.map((row) => ({
+        artifactId: row.artifact_id,
+        revision: row.revision,
+        role: row.role,
+        assetId: row.asset_id,
+        sha256: row.sha256,
+        mediaType: row.media_type,
+        byteLength: row.byte_length,
+      }))
+
+      const approvedHeadRows = this.db
+        .prepare(
+          `SELECT artifact_id, approved_revision, review_id, approved_by, approved_at
+           FROM approved_heads
+           WHERE workspace_id = ? AND project_id = ?
+           ORDER BY artifact_id ASC`,
+        )
+        .all(this.workspaceId, projectId) as Array<{
+        artifact_id: string
+        approved_revision: number
+        review_id: string | null
+        approved_by: string
+        approved_at: string
+      }>
+
+      const approvedHeads = approvedHeadRows.map((row) => ({
+        artifactId: row.artifact_id,
+        approvedRevision: row.approved_revision,
+        reviewId: row.review_id,
+        approvedBy: row.approved_by,
+        approvedAt: row.approved_at,
+      }))
+
+      const draftRows = this.db
+        .prepare(
+          `SELECT * FROM drafts
+           WHERE workspace_id = ? AND project_id = ?
+           ORDER BY created_at ASC, draft_id ASC`,
+        )
+        .all(this.workspaceId, projectId) as unknown as RawDraftRow[]
+
+      const drafts = draftRows.map((row) => ({
+        draft: this.hydrateDraftRow(row),
+        provenanceBlob: this.getWorkspaceMetaJson<Record<string, unknown>>(
+          this.draftProvenanceMetaKey(row.draft_id),
+        ),
+        commentId: row.comment_id ?? null,
+      }))
+
+      const reviewRows = this.db
+        .prepare(
+          `SELECT * FROM review_requests
+           WHERE workspace_id = ? AND project_id = ?
+           ORDER BY created_at ASC, review_id ASC`,
+        )
+        .all(this.workspaceId, projectId) as unknown as RawReviewRequestRow[]
+
+      const validationIds = new Set<string>()
+      const reviewRequests = reviewRows.map((row) => {
+        validationIds.add(row.validation_id)
+        const detailBlob = this.getWorkspaceMetaJson<Record<string, unknown>>(
+          this.reviewDetailMetaKey(row.review_id),
+        )
+        return {
+          review: this.hydrateReviewRequestRow(row),
+          detailBlob,
+        }
+      })
+
+      const reviewEventRows = this.db
+        .prepare(
+          `SELECT re.*
+           FROM review_events re
+           JOIN review_requests rr ON rr.review_id = re.review_id
+           WHERE rr.workspace_id = ? AND rr.project_id = ?
+           ORDER BY re.created_at ASC, re.event_id ASC`,
+        )
+        .all(this.workspaceId, projectId) as unknown as RawReviewEventRow[]
+
+      const reviewEvents = reviewEventRows.map((row) => {
+        if (row.validation_id) validationIds.add(row.validation_id)
+        return this.hydrateReviewEventRow(row)
+      })
+
+      const validationReports: Array<{
+        readonly validationId: string
+        readonly report: ValidationReport
+      }> = []
+      for (const validationId of [...validationIds].sort()) {
+        const report = this.getValidationReport(validationId)
+        if (report) {
+          validationReports.push({ validationId, report })
+        }
+      }
+
+      const comments: SpatialCommentRecord[] =
+        this.schemaUserVersion >= 5
+          ? (
+              this.db
+                .prepare(
+                  `SELECT * FROM comments
+                   WHERE workspace_id = ? AND project_id = ?
+                   ORDER BY created_at ASC, comment_id ASC`,
+                )
+                .all(this.workspaceId, projectId) as unknown as RawCommentRow[]
+            ).map((row) => this.hydrateCommentRow(row))
+          : []
+
+      const commentReplies: CommentReplyRecord[] =
+        this.schemaUserVersion >= 5
+          ? (
+              this.db
+                .prepare(
+                  `SELECT * FROM comment_replies
+                   WHERE workspace_id = ? AND project_id = ?
+                   ORDER BY created_at ASC, reply_id ASC`,
+                )
+                .all(this.workspaceId, projectId) as unknown as RawCommentReplyRow[]
+            ).map((row) => this.hydrateCommentReplyRow(row))
+          : []
+
+      const researchRuns: Array<{
+        readonly run: ResearchRunRecord
+        readonly derivedFromRunId: string | null
+        readonly latestArchiveRef: ArtifactRef | null
+      }> = []
+      if (this.schemaUserVersion >= 7) {
+        const runRows = this.db
+          .prepare(
+            `SELECT * FROM research_runs
+             WHERE workspace_id = ? AND project_id = ?
+             ORDER BY created_at ASC, run_id ASC`,
+          )
+          .all(this.workspaceId, projectId) as Array<Record<string, unknown>>
+        for (const raw of runRows) {
+          const run = this.hydrateResearchRunRow(
+            raw as Parameters<WorkspaceStore["hydrateResearchRunRow"]>[0],
+          )
+          const derivedFromRunId =
+            typeof raw.derived_from_run_id === "string"
+              ? raw.derived_from_run_id
+              : null
+          const latestArchiveArtifactId =
+            typeof raw.latest_archive_artifact_id === "string"
+              ? raw.latest_archive_artifact_id
+              : null
+          const latestArchiveRevision =
+            typeof raw.latest_archive_revision === "number"
+              ? raw.latest_archive_revision
+              : null
+          researchRuns.push({
+            run,
+            derivedFromRunId,
+            latestArchiveRef:
+              latestArchiveArtifactId && latestArchiveRevision !== null
+                ? { id: latestArchiveArtifactId, revision: latestArchiveRevision }
+                : null,
+          })
+        }
+      }
+
+      const researchRunArchives =
+        this.schemaUserVersion >= 8
+          ? (
+              this.db
+                .prepare(
+                  `SELECT run_id, manifest_artifact_id, manifest_revision,
+                          from_sequence, to_sequence, manifest_sha256,
+                          archived_by, reason, created_at
+                   FROM research_run_archives
+                   WHERE workspace_id = ? AND project_id = ?
+                   ORDER BY run_id ASC, manifest_revision ASC`,
+                )
+                .all(this.workspaceId, projectId) as Array<{
+                run_id: string
+                manifest_artifact_id: string
+                manifest_revision: number
+                from_sequence: number
+                to_sequence: number
+                manifest_sha256: string
+                archived_by: string
+                reason: string | null
+                created_at: string
+              }>
+            ).map((row) => ({
+              runId: row.run_id,
+              manifestArtifactId: row.manifest_artifact_id,
+              manifestRevision: row.manifest_revision,
+              fromSequence: row.from_sequence,
+              toSequence: row.to_sequence,
+              manifestSha256: row.manifest_sha256,
+              archivedBy: row.archived_by,
+              reason: row.reason,
+              createdAt: row.created_at,
+            }))
+          : []
+
+      const researchRunReviews =
+        this.schemaUserVersion >= 7
+          ? (
+              this.db
+                .prepare(
+                  `SELECT run_id, review_id
+                   FROM research_run_reviews
+                   WHERE workspace_id = ? AND project_id = ?
+                   ORDER BY run_id ASC, linked_at_seq ASC, review_id ASC`,
+                )
+                .all(this.workspaceId, projectId) as Array<{
+                run_id: string
+                review_id: string
+              }>
+            ).map((row) => ({
+              runId: row.run_id,
+              reviewId: row.review_id,
+            }))
+          : []
+
+      const retentionPinAssets =
+        this.schemaUserVersion >= 8
+          ? (
+              this.db
+                .prepare(
+                  `SELECT rp.run_id, rp.manifest_artifact_id, rp.manifest_revision,
+                          rp.asset_id, rp.source_asset_id, rp.retention_policy,
+                          a.sha256, a.media_type, a.byte_length
+                   FROM asset_retention_pins rp
+                   JOIN assets a ON a.asset_id = rp.asset_id
+                   WHERE rp.workspace_id = ? AND rp.project_id = ?
+                     AND rp.retention_policy NOT LIKE 'export-snapshot:%'
+                   ORDER BY rp.pin_id ASC`,
+                )
+                .all(this.workspaceId, projectId) as Array<{
+                run_id: string | null
+                manifest_artifact_id: string
+                manifest_revision: number
+                asset_id: string
+                source_asset_id: string | null
+                retention_policy: string
+                sha256: string
+                media_type: string
+                byte_length: number
+              }>
+            ).map((row) => ({
+              runId: row.run_id,
+              manifestArtifactId: row.manifest_artifact_id,
+              manifestRevision: row.manifest_revision,
+              assetId: row.asset_id,
+              sourceAssetId: row.source_asset_id,
+              sha256: row.sha256,
+              mediaType: row.media_type,
+              byteLength: row.byte_length,
+              retentionPolicy: row.retention_policy,
+            }))
+          : []
+
+      // Atomically pin ALL CAS assets referenced by this snapshot in asset_retention_pins
+      // so concurrent store.gc() CANNOT delete any in-use asset while export streams!
+      const ownerByAssetId = new Map<
+        string,
+        { readonly artifactId: string; readonly revision: number }
+      >()
+      for (const ra of revisionAssets) {
+        if (!ownerByAssetId.has(ra.assetId)) {
+          ownerByAssetId.set(ra.assetId, {
+            artifactId: ra.artifactId,
+            revision: ra.revision,
+          })
+        }
+      }
+      for (const rp of retentionPinAssets) {
+        if (!ownerByAssetId.has(rp.assetId)) {
+          ownerByAssetId.set(rp.assetId, {
+            artifactId: rp.manifestArtifactId,
+            revision: rp.manifestRevision,
+          })
+        }
+      }
+
+      const pinnedAssetIds: string[] = []
+      if (this.schemaUserVersion >= 8 && ownerByAssetId.size > 0) {
+        const insertPin = this.db.prepare(
+          `INSERT OR REPLACE INTO asset_retention_pins (
+            pin_id, workspace_id, project_id, run_id,
+            manifest_artifact_id, manifest_revision, asset_id, source_asset_id,
+            retention_policy, created_at
+          ) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)`,
+        )
+        let idx = 0
+        for (const [assetId, owner] of ownerByAssetId.entries()) {
+          idx += 1
+          const pinId = `exppin-${safeExportId}-${idx}-${randomUUID().replaceAll("-", "").slice(0, 8)}`
+          insertPin.run(
+            pinId,
+            this.workspaceId,
+            projectId,
+            owner.artifactId,
+            owner.revision,
+            assetId,
+            retentionPinPolicy,
+            capturedAt,
+          )
+          pinnedAssetIds.push(assetId)
+        }
+      }
+
+      this.db.exec("COMMIT;")
+
+      return {
+        capturedAt,
+        workspaceId: this.workspaceId,
+        project,
+        entrySceneRef,
+        latestWorkspaceEventSeq,
+        retentionPinPolicy,
+        pinnedAssetIds,
+        strippedActiveJobCount,
+        strippedDeliveryGrantCount,
+        artifacts,
+        revisions,
+        sourceEdges,
+        revisionAssets,
+        approvedHeads,
+        drafts,
+        reviewRequests,
+        reviewEvents,
+        validationReports,
+        comments,
+        commentReplies,
+        researchRuns,
+        researchRunArchives,
+        researchRunReviews,
+        retentionPinAssets,
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to capture consistent SQLite project export snapshot.",
+        { cause: err, details: { projectId, exportId: safeExportId } },
+      )
+    }
+  }
+
+  releaseProjectExportPins(exportId: string): number {
+    if (this.closed || this.schemaUserVersion < 8) return 0
+    const safeExportId = assertSafeSegment(exportId, "exportId")
+    const policy = `export-snapshot:${safeExportId}`
+    const res = this.db
+      .prepare(
+        "DELETE FROM asset_retention_pins WHERE workspace_id = ? AND retention_policy = ?",
+      )
+      .run(this.workspaceId, policy)
+    return Number(res.changes ?? 0)
+  }
+
+  completeJobWithStagedProjectExport(
+    input: CompleteJobWithStagedProjectExportInput,
+  ): { committed: boolean; job: JobRecord } {
+    this.assertOpen()
+    const committedAt = this.nowFn()
+    const safeExportId = assertSafeSegment(input.exportId, "exportId")
+    const faults = input.faults
+    let emittedEvent: WorkspaceEvent | null = null
+    let committedJob!: JobRecord
+    let committed = false
+    let stagingToClean: string | null = input.stagingOpId
+
+    const tmpBundleDirName = `.tmp-${safeExportId}-${randomUUID().replaceAll("-", "").slice(0, 12)}`
+    const tmpBundleDir = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      tmpBundleDirName,
+    )
+    const finalBundleDir = resolveContainedPath(
+      this.paths.rootDir,
+      "exports",
+      safeExportId,
+    )
+    const writtenIndexPaths: string[] = []
+    let renamedToFinal = false
+
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const jobRow = this.selectJobRow(input.jobId)
+      if (!jobRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Job "${input.jobId}" does not exist.`,
+          { details: { jobId: input.jobId } },
+        )
+      }
+      stagingToClean = jobRow.staging_op_id ?? input.stagingOpId
+
+      if (jobRow.status === "cancelling" || jobRow.status === "cancelled") {
+        const cancelError: ApiError = {
+          code: "CANCELLED",
+          message:
+            "Project export job cancellation raced with publish; zero files were published.",
+          details: { jobId: input.jobId, exportId: safeExportId },
+          retryable: false,
+        }
+        this.db
+          .prepare(
+            "UPDATE jobs SET status = 'cancelled', error_json = ?, completed_at = ?, updated_at = ? WHERE job_id = ?",
+          )
+          .run(JSON.stringify(cancelError), committedAt, committedAt, input.jobId)
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
+        emittedEvent = this.insertEventRowInTx({
+          projectId: jobRow.project_id,
+          eventType: "job.cancelled",
+          operationId: jobRow.operation_name,
+          actorId: input.actorId,
+          payload: {
+            jobId: input.jobId,
+            operationId: jobRow.operation_name,
+            exportId: safeExportId,
+            status: "cancelled",
+          },
+          createdAt: committedAt,
+        })
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = false
+      } else {
+        input.assertPublishAuthorized?.()
+
+        if (faults?.simulateEnospc) {
+          throw new CoreStoreError(
+            "INSUFFICIENT_EXPORT_CAPACITY",
+            "Simulated disk full (ENOSPC) before project export publish; zero files were published.",
+            {
+              retryable: true,
+              details: { reason: "DISK_FULL", exportId: safeExportId },
+            },
+          )
+        }
+
+        if (existsSync(finalBundleDir)) {
+          throw new CoreStoreError(
+            "REVISION_CONFLICT",
+            `Project export bundle "${safeExportId}" already exists.`,
+            {
+              details: {
+                exportId: safeExportId,
+                reason: "EXPORT_ID_ALREADY_EXISTS",
+              },
+            },
+          )
+        }
+
+        const stagingRoot = stagingDirPath(this.paths.rootDir, input.stagingOpId)
+        const verifyStaged = (
+          fileName: string,
+          expectedSha256: string,
+          expectedByteLength: number,
+          mediaType: string,
+        ): { stagedPath: string; safeFileName: string; asset: AssetRef } => {
+          const safeFileName = assertSafeSegment(fileName, "fileName")
+          const normalizedMediaType = validateMediaType(mediaType)
+          const normalizedSha = normalizeSha256(expectedSha256, "expectedSha256")
+          const stagedPath = resolveContainedPath(stagingRoot, safeFileName)
+          if (!existsSync(stagedPath)) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Staged project export file "${safeFileName}" is missing before publish.`,
+              { details: { exportId: safeExportId, fileName: safeFileName } },
+            )
+          }
+          const hashed = hashFileStreamingSync(stagedPath)
+          if (
+            hashed.byteLength !== expectedByteLength ||
+            hashed.sha256 !== normalizedSha
+          ) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              `Staged project export file "${safeFileName}" failed byte-length or SHA-256 verification before publish.`,
+              {
+                details: {
+                  exportId: safeExportId,
+                  fileName: safeFileName,
+                  expectedSha256: normalizedSha,
+                  actualSha256: hashed.sha256,
+                  expectedByteLength,
+                  actualByteLength: hashed.byteLength,
+                },
+              },
+            )
+          }
+          const scopeHash12 = createHash("sha256")
+            .update(`${jobRow.project_id}:${safeExportId}:${safeFileName}`, "utf8")
+            .digest("hex")
+            .slice(0, 12)
+          const assetId = `exp-${scopeHash12}-${normalizedSha}`
+          return {
+            stagedPath,
+            safeFileName,
+            asset: AssetRefSchema.parse({
+              assetId,
+              sha256: normalizedSha,
+              mediaType: normalizedMediaType,
+              byteLength: hashed.byteLength,
+            }),
+          }
+        }
+
+        const verifiedPkg = verifyStaged(
+          input.packageFileName,
+          input.packageExpectedSha256,
+          input.packageExpectedByteLength,
+          input.packageMediaType,
+        )
+        const verifiedManifest = verifyStaged(
+          input.manifestFileName,
+          input.manifestExpectedSha256,
+          input.manifestExpectedByteLength,
+          "application/json",
+        )
+
+        if (faults?.failAfterStage) {
+          throw new CoreStoreError(
+            "WORKER_FAILED",
+            "Simulated failure after project export staging; zero files were published.",
+            { retryable: true, details: { reason: "FAIL_AFTER_STAGE", exportId: safeExportId } },
+          )
+        }
+
+        const exportRecord = ProjectExportBundleRecordSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: this.workspaceId,
+          projectId: jobRow.project_id,
+          exportId: safeExportId,
+          exportSnapshotId: input.exportSnapshotId,
+          format: PROJECT_PACKAGE_FORMAT_ID,
+          formatVersion: input.formatVersion,
+          actorId: jobRow.actor_id || input.actorId,
+          nonClinicalNotice: input.nonClinicalNotice,
+          entrySceneRef: input.entrySceneRef,
+          entryScenePkgRef: input.entryScenePkgRef,
+          packageFileName: verifiedPkg.safeFileName,
+          packageAsset: verifiedPkg.asset,
+          manifestFileName: verifiedManifest.safeFileName,
+          manifestAsset: verifiedManifest.asset,
+          manifestDigestSha256: input.manifestDigestSha256,
+          snapshotBoundary: input.snapshotBoundary,
+          redactionSummary: input.redactionSummary,
+          manifest: input.manifest,
+          exportedAt: committedAt,
+        })
+
+        const finalResult = input.buildResult({
+          exportRecord,
+          packageAsset: verifiedPkg.asset,
+          manifestAsset: verifiedManifest.asset,
+          exportedAt: committedAt,
+        })
+
+        mkdirSync(tmpBundleDir, { recursive: true })
+        // Move staged files into tmpBundleDir (same filesystem, zero extra copy for large bundles!)
+        renameSync(
+          verifiedPkg.stagedPath,
+          resolveContainedPath(tmpBundleDir, verifiedPkg.safeFileName),
+        )
+        renameSync(
+          verifiedManifest.stagedPath,
+          resolveContainedPath(tmpBundleDir, verifiedManifest.safeFileName),
+        )
+        writeFileSync(
+          resolveContainedPath(tmpBundleDir, "project-export-record.json"),
+          `${JSON.stringify(exportRecord, null, 2)}\n`,
+          "utf8",
+        )
+
+        faults?.onBeforeCommitTransaction?.()
+
+        renameSync(tmpBundleDir, finalBundleDir)
+        renamedToFinal = true
+
+        if (faults?.failAfterRename) {
+          throw new CoreStoreError(
+            "WORKER_FAILED",
+            "Simulated failure after project export directory rename; rolling back published bundle.",
+            { retryable: true, details: { reason: "FAIL_AFTER_RENAME", exportId: safeExportId } },
+          )
+        }
+
+        for (const vf of [verifiedPkg, verifiedManifest]) {
+          const shard1 = vf.asset.sha256.slice(0, 2)
+          const shard2 = vf.asset.sha256.slice(2, 4)
+          const shardDir = resolveContainedPath(
+            this.paths.rootDir,
+            "exports",
+            "_index",
+            shard1,
+            shard2,
+          )
+          mkdirSync(shardDir, { recursive: true })
+          const idxPath = resolveContainedPath(
+            this.paths.rootDir,
+            "exports",
+            "_index",
+            shard1,
+            shard2,
+            `${vf.asset.assetId}.json`,
+          )
+          const idxTmpPath = resolveContainedPath(
+            this.paths.rootDir,
+            "exports",
+            "_index",
+            shard1,
+            shard2,
+            `.${vf.asset.assetId}.${randomUUID().slice(0, 8)}.tmp`,
+          )
+          const idxPayload = {
+            assetId: vf.asset.assetId,
+            projectId: jobRow.project_id,
+            exportId: safeExportId,
+            fileName: vf.safeFileName,
+            sha256: vf.asset.sha256,
+            byteLength: vf.asset.byteLength,
+            mediaType: vf.asset.mediaType,
+            segmentIds: [],
+            isProjectBundle: true,
+          }
+          writeFileSync(idxTmpPath, `${JSON.stringify(idxPayload)}\n`, "utf8")
+          renameSync(idxTmpPath, idxPath)
+          writtenIndexPaths.push(idxPath)
+        }
+
+        const operationId =
+          jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
+        const operationName = jobRow.operation_name
+        const operationVersion = jobRow.operation_version || "1.0.0"
+        const idempotencyKey = jobRow.idempotency_key || input.jobId
+        const inputHash =
+          jobRow.input_hash || sha256CanonicalJson({ jobId: input.jobId })
+        const actorId = jobRow.actor_id || input.actorId
+
+        this.insertOperationRowInTx({
+          operationId,
+          scopeKey: jobRow.project_id,
+          projectId: jobRow.project_id,
+          actorId,
+          operationName,
+          operationVersion,
+          idempotencyKey,
+          inputHash,
+          artifactId: null,
+          artifactRevision: null,
+          resultJson: JSON.stringify(finalResult),
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+          replace: true,
+        })
+
+        const receipt = OperationReceiptSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          operationId,
+          operationName,
+          operationVersion,
+          workspaceId: this.workspaceId,
+          projectId: jobRow.project_id,
+          actorId,
+          idempotencyKey,
+          inputHash,
+          status: "succeeded",
+          artifactRef: null,
+          result: finalResult,
+          error: null,
+          replayed: false,
+          createdAt: jobRow.created_at,
+          completedAt: committedAt,
+        })
+        const doneProgress = JobProgressSchema.parse({
+          percent: 100,
+          phase: "succeeded",
+          message: `Portable project bundle ${safeExportId} verified and published.`,
+          updatedAt: committedAt,
+        })
+
+        this.db
+          .prepare(
+            `UPDATE jobs
+             SET status = 'succeeded',
+                 progress_json = ?,
+                 result_json = ?,
+                 receipt_json = ?,
+                 error_json = NULL,
+                 completed_at = ?,
+                 updated_at = ?
+             WHERE job_id = ?`,
+          )
+          .run(
+            JSON.stringify(doneProgress),
+            JSON.stringify(finalResult),
+            JSON.stringify(receipt),
+            committedAt,
+            committedAt,
+            input.jobId,
+          )
+        this.db
+          .prepare("DELETE FROM job_asset_pins WHERE job_id = ?")
+          .run(input.jobId)
+
+        emittedEvent = this.insertEventRowInTx({
+          projectId: jobRow.project_id,
+          eventType: "project.exported",
+          operationId: operationName,
+          actorId,
+          payload: {
+            jobId: input.jobId,
+            operationId: operationName,
+            exportId: safeExportId,
+            exportSnapshotId: input.exportSnapshotId,
+            format: PROJECT_PACKAGE_FORMAT_ID,
+            manifestDigestSha256: input.manifestDigestSha256,
+            packageSha256: verifiedPkg.asset.sha256,
+            packageByteLength: verifiedPkg.asset.byteLength,
+            status: "succeeded",
+          },
+          createdAt: committedAt,
+        })
+        committedJob = this.hydrateJobRow(this.selectJobRow(input.jobId)!)
+        this.db.exec("COMMIT;")
+        committed = true
+      }
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore rollback error
+      }
+      tryRemoveDir(tmpBundleDir)
+      if (renamedToFinal) {
+        tryRemoveDir(finalBundleDir)
+      }
+      for (const idxPath of writtenIndexPaths) {
+        try {
+          if (existsSync(idxPath)) unlinkSync(idxPath)
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      throw err
+    }
+
+    if (stagingToClean) {
+      tryRemoveDir(stagingDirPath(this.paths.rootDir, stagingToClean))
+    }
+    if (emittedEvent) {
+      this.emitEventToListeners(emittedEvent)
+    }
+    this.tryFinalizeCancellingRunsForJob(input.jobId, input.actorId)
+    return { committed, job: committedJob }
+  }
+
   registerJob(input: RegisterJobInput): {
     jobId: string
     status: JobStatus
@@ -8160,6 +9215,17 @@ export class WorkspaceStore {
           stagingToClean.push(row.staging_op_id)
         }
         recovered.push(this.hydrateJobRow(this.selectJobRow(row.job_id)!))
+      }
+
+      // Sweep any orphaned temporary export-snapshot:* retention pins left by an unclean process crash
+      if (this.schemaUserVersion >= 8) {
+        this.db
+          .prepare(
+            `DELETE FROM asset_retention_pins
+             WHERE workspace_id = ?
+               AND retention_policy LIKE 'export-snapshot:%'`,
+          )
+          .run(this.workspaceId)
       }
 
       this.db.exec("COMMIT;")
@@ -17582,7 +18648,9 @@ export class WorkspaceStore {
         .prepare(
           `SELECT run_id, manifest_artifact_id, manifest_revision, project_id, asset_id, source_asset_id
            FROM asset_retention_pins
-           WHERE workspace_id = ? AND (asset_id = ? OR source_asset_id = ?)
+           WHERE workspace_id = ?
+             AND (asset_id = ? OR source_asset_id = ?)
+             AND retention_policy NOT LIKE 'export-snapshot:%'
            ORDER BY manifest_revision ASC`,
         )
         .all(this.workspaceId, assetId, assetId) as Array<{

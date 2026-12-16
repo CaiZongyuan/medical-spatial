@@ -453,7 +453,37 @@ export class WorkspaceRegistry {
       actionVerb: "download asset",
     })
 
-    // 4. Enforce segment-level restrictions for export assets using effectivePrincipal
+    // 4. Enforce project-bundle & segment-level restrictions for export assets using effectivePrincipal
+    if (exportScope?.isProjectBundle) {
+      if (boundGrant || principalGrantId) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Comment-grant-scoped principal "${principal.actorId}" is not authorized to download portable project bundle asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "COMMENT_GRANT_PROJECT_EXPORT_FORBIDDEN",
+            },
+          },
+        )
+      }
+      if (Array.isArray(principal.allowedSegments)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Segment-restricted principal "${principal.actorId}" is not authorized to download portable project bundle asset "${assetId}".`,
+          {
+            details: {
+              workspaceId,
+              assetId,
+              reason: "SEGMENT_RESTRICTED_PRINCIPAL_FORBIDDEN",
+            },
+          },
+        )
+      }
+    }
     if (exportScope && exportScope.segmentIds.length > 0) {
       assertSegmentsAllowedForPrincipal(
         effectivePrincipal,
@@ -654,6 +684,37 @@ export class WorkspaceRegistry {
       )
     }
     return { asset, cacheStatus: "MISS" }
+  }
+
+  getAuthorizedAssetStreamInfo(
+    principal: AuthPrincipal,
+    workspaceId: string,
+    assetId: string,
+    requestedProjectId?: string,
+  ): {
+    readonly asset: AssetRef
+    readonly diskPath: string
+    readonly streamRecommended: boolean
+  } {
+    const mounted = this.authorizeAssetAccess(
+      principal,
+      workspaceId,
+      assetId,
+      requestedProjectId,
+    )
+    const located = mounted.store.getAssetDiskPath(assetId)
+    if (!located) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Asset "${assetId}" does not exist in workspace "${workspaceId}".`,
+        { details: { workspaceId, assetId } },
+      )
+    }
+    return {
+      asset: located.asset,
+      diskPath: located.diskPath,
+      streamRecommended: located.asset.byteLength > this.maxCacheBytes,
+    }
   }
 
   /**
