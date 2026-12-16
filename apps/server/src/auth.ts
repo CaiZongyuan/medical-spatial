@@ -135,6 +135,7 @@ export interface IssuedCredential {
 }
 
 export interface RequestAuthHeaders {
+  method?: string
   host?: string
   origin?: string
   referer?: string
@@ -148,6 +149,13 @@ function extractSameOriginFromBrowserHeaders(
   headers: RequestAuthHeaders,
   requestUrl: string,
 ): string | null {
+  // Defense-in-depth: only safe read methods (GET / HEAD) may omit the Origin header on same-origin
+  // browser requests per the Fetch spec; state-changing methods (POST/PUT/DELETE) MUST carry Origin.
+  const method = headers.method?.trim().toUpperCase()
+  if (method && method !== "GET" && method !== "HEAD") {
+    return null
+  }
+
   const hostHeader = headers.host?.trim()
   let requestOrigin: string | null = null
   try {

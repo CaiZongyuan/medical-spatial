@@ -16,9 +16,11 @@ import {
 import { ensureWorkspaceService } from "../src/service-manager.js"
 import {
   buildWebCspHeader,
+  createSameOriginWebProxyApp,
   normalizeAllowedEmbedOrigins,
   prepareStaticWebConfig,
   startSameOriginWebProxyServer,
+  validateLoopbackUpstreamBaseUrl,
 } from "../src/web-static.js"
 
 const tempDirs: string[] = []
@@ -96,6 +98,43 @@ describe("MS-63 static web serving, CSP frame-ancestors, confinement & same-orig
     expect(() => prepareStaticWebConfig({ webDir: emptyDir })).toThrow(
       /index\.html/i,
     )
+  })
+
+  it("blocks SSRF in same-origin web proxy by rejecting non-loopback, credentialed, or non-root upstreamBaseUrl (B1)", () => {
+    const root = makeTempDir("ms63-proxy-ssrf-")
+    const { webDir } = createFakeStudioBundle(root)
+
+    expect(validateLoopbackUpstreamBaseUrl("http://127.0.0.1:43100")).toBe(
+      "http://127.0.0.1:43100",
+    )
+    expect(validateLoopbackUpstreamBaseUrl("http://localhost:43100/")).toBe(
+      "http://localhost:43100",
+    )
+    expect(validateLoopbackUpstreamBaseUrl("http://[::1]:43100")).toBe(
+      "http://[::1]:43100",
+    )
+
+    for (const badUpstream of [
+      "",
+      "http://169.254.169.254",
+      "http://169.254.169.254/latest/meta-data/",
+      "https://example.com",
+      "http://evil.internal:8080",
+      "file:///etc/passwd",
+      "http://user:pass@127.0.0.1:43100",
+      "http://127.0.0.1:43100/subpath",
+      "http://127.0.0.1:43100?x=1",
+      "http://127.0.0.1:43100#frag",
+    ]) {
+      expect(
+        () =>
+          createSameOriginWebProxyApp({
+            upstreamBaseUrl: badUpstream,
+            webDir,
+          }),
+        `Expected SSRF guard to reject upstreamBaseUrl="${badUpstream}"`,
+      ).toThrow()
+    }
   })
 
   it("serves built Studio assets on same origin as /v1/*, enforces CSP frame-ancestors, blocks path & symlink traversal, and preserves Range 206 + SSE parity", async () => {
@@ -429,6 +468,98 @@ describe("MS-63 static web serving, CSP frame-ancestors, confinement & same-orig
         expect(proxyHtml.headers.get("content-security-policy")).toContain(
           `frame-ancestors 'self' ${allowedEmbedOrigin}`,
         )
+
+        // B2 + P4 Regression: Browser X-MS-Session auth & cross-port origin isolation through proxy
+        const proxyBrowserCred = svc.authManager.issueCredential({
+          principal: {
+            actorId: "browser-ms63-proxy",
+            principalKind: "browser",
+            origin: proxy.baseUrl,
+            allowedWorkspaces: ["ws-ms63-static"],
+            allowedProjects: ["*"],
+            permissions: [
+              SERVICE_PERMISSIONS.WORKSPACE_READ,
+              SERVICE_PERMISSIONS.PROJECT_READ,
+              SERVICE_PERMISSIONS.ARTIFACT_READ,
+              SERVICE_PERMISSIONS.ASSET_READ,
+              SERVICE_PERMISSIONS.EVENTS_READ,
+            ],
+          },
+        })
+
+        // 1) proxy.baseUrl-bound cred succeeds on GET with Sec-Fetch-Site: same-origin (no Origin)
+        const proxyBrowserGetOk = await fetch(
+          `${proxy.baseUrl}/v1/workspaces/ws-ms63-static/assets/${assetId}`,
+          {
+            headers: {
+              "X-MS-Session": proxyBrowserCred.token,
+              "Sec-Fetch-Site": "same-origin",
+              Range: "bytes=0-7",
+            },
+          },
+        )
+        expect(proxyBrowserGetOk.status).toBe(206)
+
+        // 2) proxy.baseUrl-bound cred succeeds on POST with explicit Origin: proxy.baseUrl
+        const proxyBrowserPostOk = await fetch(
+          `${proxy.baseUrl}/v1/operations/workspace.inspect`,
+          {
+            method: "POST",
+            headers: {
+              "X-MS-Session": proxyBrowserCred.token,
+              Origin: proxy.baseUrl,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              workspaceId: "ws-ms63-static",
+              input: {},
+            }),
+          },
+        )
+        expect(proxyBrowserPostOk.status).toBe(200)
+
+        // 3) P4: POST without Origin (even with Sec-Fetch-Site: same-origin) is rejected 403!
+        const proxyBrowserPostNoOrigin = await fetch(
+          `${proxy.baseUrl}/v1/operations/workspace.inspect`,
+          {
+            method: "POST",
+            headers: {
+              "X-MS-Session": proxyBrowserCred.token,
+              "Sec-Fetch-Site": "same-origin",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              workspaceId: "ws-ms63-static",
+              input: {},
+            }),
+          },
+        )
+        expect(proxyBrowserPostNoOrigin.status).toBe(403)
+
+        // 4) B2 cross-port origin isolation: upstreamBaseUrl-bound cred MUST fail 403 via proxy.baseUrl!
+        const upstreamCredViaProxy = await fetch(
+          `${proxy.baseUrl}/v1/workspaces/ws-ms63-static/assets/${assetId}`,
+          {
+            headers: {
+              "X-MS-Session": browserCred.token,
+              "Sec-Fetch-Site": "same-origin",
+              Range: "bytes=0-7",
+            },
+          },
+        )
+        expect(upstreamCredViaProxy.status).toBe(403)
+
+        // 5) B2 no browser headers: proxy.baseUrl-bound cred with NO Origin/Sec-Fetch-Site/Referer MUST fail 403!
+        const proxyCredNoHeaders = await fetch(
+          `${proxy.baseUrl}/v1/workspaces/ws-ms63-static/assets/${assetId}`,
+          {
+            headers: {
+              "X-MS-Session": proxyBrowserCred.token,
+              Range: "bytes=0-7",
+            },
+          },
+        )
+        expect(proxyCredNoHeaders.status).toBe(403)
       } finally {
         await proxy.stop()
       }

@@ -14,7 +14,7 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { CoreStoreError, formatLoopbackBaseUrl } from "@medical-spatial/core"
-import { isValidLoopbackHostHeader } from "./auth.js"
+import { isAllowedLoopbackOrigin, isValidLoopbackHostHeader } from "./auth.js"
 
 const STRICT_HTTP_ORIGIN_RE = /^https?:\/\/[^/\s?#]+$/i
 
@@ -472,6 +472,40 @@ export interface SameOriginWebProxyOptions {
   readonly fetchImpl?: typeof globalThis.fetch
 }
 
+export function validateLoopbackUpstreamBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "Same-origin web proxy requires a non-empty loopback upstreamBaseUrl.",
+    )
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      `Malformed upstreamBaseUrl "${sanitizePublicMessage(trimmed, "invalid")}".`,
+    )
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !isAllowedLoopbackOrigin(parsed.origin)
+  ) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      "Same-origin web proxy upstreamBaseUrl must be a clean loopback http(s) origin (127.0.0.1, localhost, or [::1]) with no path, query, hash, or credentials.",
+    )
+  }
+  return parsed.origin
+}
+
 /**
  * Creates a same-origin Hono app that serves static Studio files from `webDir`
  * and transparently proxies `/v1/*` (JSON, binary Range 206, and SSE `/v1/events`)
@@ -479,12 +513,12 @@ export interface SameOriginWebProxyOptions {
  */
 export function createSameOriginWebProxyApp(
   options: SameOriginWebProxyOptions,
-): { app: Hono; config: NormalizedStaticWebConfig } {
+): { app: Hono; config: NormalizedStaticWebConfig; upstreamBaseUrl: string } {
+  const upstreamBase = validateLoopbackUpstreamBaseUrl(options.upstreamBaseUrl)
   const config = prepareStaticWebConfig({
     webDir: options.webDir,
     allowedEmbedOrigins: options.allowedEmbedOrigins,
   })
-  const upstreamBase = options.upstreamBaseUrl.replace(/\/+$/, "")
   const fetchFn = options.fetchImpl ?? globalThis.fetch
 
   const app = new Hono()
@@ -504,6 +538,12 @@ export function createSameOriginWebProxyApp(
 
     const incomingUrl = new URL(c.req.url)
     const targetUrl = `${upstreamBase}${incomingUrl.pathname}${incomingUrl.search}`
+    const method = c.req.method.toUpperCase()
+
+    const hostHeader = c.req.header("host")?.trim()
+    const proxyOrigin = hostHeader
+      ? `${incomingUrl.protocol}//${hostHeader}`
+      : incomingUrl.origin
 
     const forwardHeaders = new Headers()
     c.req.raw.headers.forEach((value, key) => {
@@ -513,18 +553,34 @@ export function createSameOriginWebProxyApp(
       forwardHeaders.set(key, value)
     })
 
-    // Preserve browser same-origin semantics when proxying to the upstream Core service.
+    // Translate verified browser same-origin GET/HEAD requests to explicit Origin: proxyOrigin
+    // and strip sec-fetch-site / referer so upstream Core cannot confuse proxyOrigin with upstreamBaseUrl!
+    const incomingSecFetchSite = forwardHeaders
+      .get("sec-fetch-site")
+      ?.trim()
+      .toLowerCase()
+    const incomingReferer = forwardHeaders.get("referer")?.trim()
+    forwardHeaders.delete("sec-fetch-site")
+    forwardHeaders.delete("referer")
+
     if (
       !forwardHeaders.has("origin") &&
-      c.req.header("host") &&
-      (forwardHeaders.get("sec-fetch-site")?.toLowerCase() === "same-origin" ||
-        Boolean(forwardHeaders.get("x-ms-session")))
+      (method === "GET" || method === "HEAD") &&
+      isAllowedLoopbackOrigin(proxyOrigin)
     ) {
-      const proxyOrigin = `${incomingUrl.protocol}//${c.req.header("host")}`
-      forwardHeaders.set("x-ms-forwarded-origin", proxyOrigin)
+      let refererMatchesProxy = false
+      if (incomingReferer) {
+        try {
+          refererMatchesProxy = new URL(incomingReferer).origin === proxyOrigin
+        } catch {
+          refererMatchesProxy = false
+        }
+      }
+      if (incomingSecFetchSite === "same-origin" || refererMatchesProxy) {
+        forwardHeaders.set("origin", proxyOrigin)
+      }
     }
 
-    const method = c.req.method.toUpperCase()
     const hasBody = method !== "GET" && method !== "HEAD"
     const init: RequestInit & { duplex?: "half" } = {
       method,
@@ -567,7 +623,7 @@ export function createSameOriginWebProxyApp(
     allowedEmbedOrigins: config.allowedEmbedOrigins,
   })
 
-  return { app, config }
+  return { app, config, upstreamBaseUrl: upstreamBase }
 }
 
 export interface RunningSameOriginWebProxy {
@@ -586,7 +642,7 @@ export async function startSameOriginWebProxyServer(params: {
   readonly webDir: string
   readonly allowedEmbedOrigins?: readonly string[]
 }): Promise<RunningSameOriginWebProxy> {
-  const { app, config } = createSameOriginWebProxyApp({
+  const { app, config, upstreamBaseUrl } = createSameOriginWebProxyApp({
     upstreamBaseUrl: params.upstreamBaseUrl,
     webDir: params.webDir,
     allowedEmbedOrigins: params.allowedEmbedOrigins,
@@ -604,7 +660,7 @@ export async function startSameOriginWebProxyServer(params: {
           baseUrl: formatLoopbackBaseUrl(params.host, info.port),
           host: params.host,
           port: info.port,
-          upstreamBaseUrl: params.upstreamBaseUrl,
+          upstreamBaseUrl,
           allowedEmbedOrigins: config.allowedEmbedOrigins,
           stop: () =>
             new Promise<void>((resolveClose) => {

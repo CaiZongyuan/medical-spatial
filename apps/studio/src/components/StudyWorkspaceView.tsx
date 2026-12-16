@@ -337,6 +337,20 @@ export function StudyWorkspaceView({
   const [isRefreshing, setIsRefreshing] = React.useState(false)
 
   const activeSeg = study.segmentations[0] ?? null
+  const isReadOnly = React.useMemo(() => {
+    if (readOnly) return true
+    if (
+      Array.isArray(availableOperationIds) &&
+      availableOperationIds.length > 0
+    ) {
+      const canWriteOps =
+        availableOperationIds.includes("annotation.applyStroke") ||
+        availableOperationIds.includes("draft.create") ||
+        availableOperationIds.includes("segmentation.applyContour")
+      if (!canWriteOps) return true
+    }
+    return false
+  }, [readOnly, availableOperationIds])
   const [show3DPanel, setShow3DPanel] = React.useState<boolean>(() => Boolean(activeSeg))
   const [camera3D, setCamera3D] = React.useState<SceneCamera3D>({
     azimuthRad: -0.65,
@@ -795,7 +809,7 @@ export function StudyWorkspaceView({
 
   // Register live view session with Core on mount and disconnect cleanly on unmount / study switch
   React.useEffect(() => {
-    if (readOnly) return
+    if (isReadOnly) return
     const projectClient = client.projects.open(study.projectId, { workspaceId })
     void projectClient.viewSessions
       .register(viewSessionId, {
@@ -811,7 +825,7 @@ export function StudyWorkspaceView({
         .disconnect(viewSessionId, { reason: "study_switched" })
         .catch(() => {})
     }
-  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, readOnly])
+  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, isReadOnly])
 
   // Expose live controller bridge for MS-44 Agent Presence & Playwright E2E verification
   React.useEffect(() => {
@@ -1615,21 +1629,6 @@ export function StudyWorkspaceView({
         : "已切换至单层与连续切片带精修模式",
     )
   }, [activeTool])
-
-  const isReadOnly = React.useMemo(() => {
-    if (readOnly) return true
-    if (
-      Array.isArray(availableOperationIds) &&
-      availableOperationIds.length > 0
-    ) {
-      const canWriteOps =
-        availableOperationIds.includes("annotation.applyStroke") ||
-        availableOperationIds.includes("draft.create") ||
-        availableOperationIds.includes("segmentation.applyContour")
-      if (!canWriteOps) return true
-    }
-    return false
-  }, [readOnly, availableOperationIds])
 
   const handleCommitStroke = React.useCallback(
     (payload: StrokeCommitPayload) => {
@@ -2477,6 +2476,7 @@ export function StudyWorkspaceView({
         },
         currentViewSnapshot: captureCurrentViewSnapshot(),
       })
+      if (!mountedRef.current) return false
       if (!relocated) {
         onCommentFocusError?.(
           {
@@ -2597,6 +2597,7 @@ export function StudyWorkspaceView({
         segmentId,
         targetSessionId,
       })
+      if (!mountedRef.current) return false
       if (result) {
         setStagedCommentAnchor(null)
         setLiveAnnouncement(
@@ -3330,7 +3331,7 @@ export function StudyWorkspaceView({
               type="button"
               variant="outline"
               size="xs"
-              disabled={!draftState.draftId || draftState.undoBusy}
+              disabled={isReadOnly || !draftState.draftId || draftState.undoBusy}
               onClick={() => void draftController.undo()}
               data-testid="tool-undo-btn"
               title="撤销上一笔已确认编辑 (Ctrl+Z)"
@@ -3342,7 +3343,7 @@ export function StudyWorkspaceView({
               type="button"
               variant="outline"
               size="xs"
-              disabled={!draftState.draftId || draftState.undoBusy}
+              disabled={isReadOnly || !draftState.draftId || draftState.undoBusy}
               onClick={() => void draftController.redo()}
               data-testid="tool-redo-btn"
               title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
@@ -4169,6 +4170,7 @@ export function StudyWorkspaceView({
               type="button"
               variant="outline"
               size="xs"
+              disabled={isReadOnly}
               onClick={() => onOpenImportSeg(study)}
               data-testid="study-import-seg-btn"
             >
@@ -4782,7 +4784,7 @@ export function StudyWorkspaceView({
             <Button
               type="button"
               size="xs"
-              disabled={spatialState.sceneSaving}
+              disabled={isReadOnly || spatialState.sceneSaving}
               onClick={() => void handleSaveScene()}
               data-testid="scene-save-btn"
               className="shrink-0"
@@ -5068,7 +5070,7 @@ export function StudyWorkspaceView({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={spatialState.landmarkSaving}
+                disabled={isReadOnly || spatialState.landmarkSaving}
                 onClick={() => void handleSaveLandmark()}
                 data-testid="landmark-save-btn"
                 className="shrink-0"

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs"
+import { readFileSync, realpathSync } from "node:fs"
 import { createServer } from "node:http"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -63,12 +63,23 @@ export function startEmbedHostServer({ host = "127.0.0.1", port = 46310 } = {}) 
   })
 }
 
-const isDirectRun =
-  process.argv[1] &&
-  fileURLToPath(import.meta.url).toLowerCase() ===
-    process.argv[1].toLowerCase()
+function isDirectExecution() {
+  if (!process.argv[1]) return false
+  const normalizePath = (p) => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  }
+  const entry = normalizePath(process.argv[1])
+  const self = normalizePath(fileURLToPath(import.meta.url))
+  return process.platform === "win32"
+    ? entry.toLowerCase() === self.toLowerCase()
+    : entry === self
+}
 
-if (isDirectRun) {
+if (isDirectExecution()) {
   const opts = parseArgs(process.argv.slice(2))
   startEmbedHostServer(opts).then(
     (srv) => {

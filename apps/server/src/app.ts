@@ -261,6 +261,7 @@ function respondError(
 function authenticate(c: Context, authManager: AuthManager): AuthPrincipal {
   return authManager.authenticateRequest(
     {
+      method: c.req.method,
       host: c.req.header("host"),
       origin: c.req.header("origin"),
       referer: c.req.header("referer"),

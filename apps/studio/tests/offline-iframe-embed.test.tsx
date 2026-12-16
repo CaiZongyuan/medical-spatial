@@ -157,12 +157,17 @@ interface MockStudioServerOptions {
   readOnlyToken?: string
   expiredToken?: string
   validToken?: string
+  onWorkspaceInspect?: (callIndex: number, token: string) => Promise<void> | void
+  onCommentRelocate?: (commentId: string, projectId: string) => Promise<void> | void
 }
 
 function createMockCoreFetch(options: MockStudioServerOptions = {}) {
   let workerStatus: "ok" | "degraded" = options.workerStatus ?? "ok"
   let recoverCalls = 0
   let writeAttempts = 0
+  let workspaceInspectCalls = 0
+  let commentRelocateCalls = 0
+  let viewSessionRegisterCalls = 0
   const validToken = options.validToken ?? "ms_browser_valid_rw_token"
   const readOnlyToken = options.readOnlyToken ?? "ms_browser_readonly_token"
   const expiredToken = options.expiredToken ?? "ms_browser_expired_token"
@@ -317,6 +322,10 @@ function createMockCoreFetch(options: MockStudioServerOptions = {}) {
     }
 
     if (url.pathname === "/v1/operations/workspace.inspect") {
+      workspaceInspectCalls += 1
+      if (options.onWorkspaceInspect) {
+        await options.onWorkspaceInspect(workspaceInspectCalls, token)
+      }
       return new Response(
         JSON.stringify({
           ok: true,
@@ -821,6 +830,10 @@ function createMockCoreFetch(options: MockStudioServerOptions = {}) {
         projectId: string
         input: { commentId: string }
       }
+      commentRelocateCalls += 1
+      if (options.onCommentRelocate) {
+        await options.onCommentRelocate(body.input.commentId, body.projectId)
+      }
       if (body.input.commentId !== "cmt-ms63-1") {
         return new Response(
           JSON.stringify({
@@ -920,6 +933,14 @@ function createMockCoreFetch(options: MockStudioServerOptions = {}) {
       )
     }
 
+    if (url.pathname.includes("/view-sessions") && init?.method === "POST") {
+      viewSessionRegisterCalls += 1
+      return new Response(
+        JSON.stringify({ ok: true, operationId: "viewSession.register", data: {} }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    }
+
     return new Response(
       JSON.stringify({
         ok: true,
@@ -935,6 +956,8 @@ function createMockCoreFetch(options: MockStudioServerOptions = {}) {
     fetchImpl,
     getRecoverCalls: () => recoverCalls,
     getWriteAttempts: () => writeAttempts,
+    getCommentRelocateCalls: () => commentRelocateCalls,
+    getViewSessionRegisterCalls: () => viewSessionRegisterCalls,
   }
 }
 
@@ -1267,9 +1290,10 @@ describe("MS-63 Studio offline diagnostics & iframe embed protocol", () => {
         volumeRef: { id: "vol-alpha", revision: 1 },
       })
 
-      const focusedEv = posted.find((p) => p.message.type === "commentFocused")
-      expect(focusedEv).toBeDefined()
-      expect(focusedEv!.message.payload).toMatchObject({
+      const focusedEvents = posted.filter((p) => p.message.type === "commentFocused")
+      expect(focusedEvents).toHaveLength(1)
+      expect(mockCore.getCommentRelocateCalls()).toBe(1)
+      expect(focusedEvents[0]!.message.payload).toMatchObject({
         projectId: "proj-alpha",
         commentId: "cmt-ms63-1",
         targetSlice: 2,
@@ -1312,9 +1336,17 @@ describe("MS-63 Studio offline diagnostics & iframe embed protocol", () => {
       const contourBtn = container.querySelector<HTMLButtonElement>(
         '[data-testid="tool-contour-btn"]',
       )
+      const undoBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="tool-undo-btn"]',
+      )
+      const redoBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="tool-redo-btn"]',
+      )
       expect(brushBtn?.disabled).toBe(true)
       expect(eraseBtn?.disabled).toBe(true)
       expect(contourBtn?.disabled).toBe(true)
+      expect(undoBtn?.disabled).toBe(true)
+      expect(redoBtn?.disabled).toBe(true)
       brushBtn?.click()
       expect(mockCore.getWriteAttempts()).toBe(0)
 
@@ -1501,5 +1533,136 @@ describe("MS-63 Studio offline diagnostics & iframe embed protocol", () => {
     await act(async () => {
       surfaceRoot.unmount()
     })
+  })
+
+  it("isolates superseded concurrent open(A -> B) and late comment.relocate callbacks after unmount/switch (B3)", async () => {
+    const canvasRec = createMockCanvas2DRecorder()
+    let releaseFirstOpen!: () => void
+    const firstOpenHold = new Promise<void>((resolve) => {
+      releaseFirstOpen = resolve
+    })
+    let releaseSlowRelocate!: () => void
+    const slowRelocateHold = new Promise<void>((resolve) => {
+      releaseSlowRelocate = resolve
+    })
+
+    const mockCore = createMockCoreFetch({
+      onWorkspaceInspect: async (callIndex) => {
+        // Hold ONLY the first open's workspace.inspect so open(B) supersedes open(A)
+        if (callIndex === 1) {
+          await firstOpenHold
+        }
+      },
+      onCommentRelocate: async () => {
+        await slowRelocateHold
+      },
+    })
+
+    const { parentWin, posted } = createFakeParentWindow()
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const root = createRoot(container)
+
+    try {
+      await act(async () => {
+        root.render(
+          <App
+            apiBaseUrl="http://127.0.0.1:46301"
+            initialWorkspaceId="ws-ms63"
+            fetchImpl={mockCore.fetchImpl}
+            embedMode={true}
+            allowedParentOrigin={PARENT_ORIGIN}
+            embedParentWindow={parentWin}
+          />,
+        )
+      })
+      await flushUi(4)
+      const sid = posted.find((p) => p.message.type === "ready")!.message.sessionId
+
+      // 1) Fire open(proj-alpha) with held refresh, then immediately supersede with open(proj-beta)
+      await act(async () => {
+        dispatchInboundMessage({
+          origin: PARENT_ORIGIN,
+          source: parentWin,
+          data: {
+            protocol: STUDIO_EMBED_PROTOCOL,
+            protocolVersion: STUDIO_EMBED_PROTOCOL_VERSION,
+            sessionId: sid,
+            requestId: "req-open-a-superseded",
+            type: "open",
+            payload: {
+              projectId: "proj-alpha",
+              sessionToken: "ms_browser_valid_rw_token",
+            },
+          },
+        })
+      })
+      await flushUi(2)
+      await act(async () => {
+        dispatchInboundMessage({
+          origin: PARENT_ORIGIN,
+          source: parentWin,
+          data: {
+            protocol: STUDIO_EMBED_PROTOCOL,
+            protocolVersion: STUDIO_EMBED_PROTOCOL_VERSION,
+            sessionId: sid,
+            requestId: "req-open-b-winner",
+            type: "open",
+            payload: {
+              projectId: "proj-beta",
+              volumeRef: "vol-beta@1",
+              sessionToken: "ms_browser_valid_rw_token",
+            },
+          },
+        })
+      })
+      await flushUi(8)
+
+      // Release superseded open(A)'s delayed fetch -> MUST NOT emit UNAUTHORIZED error or overwrite proj-beta!
+      releaseFirstOpen()
+      await flushUi(8)
+
+      expect(
+        posted.some(
+          (p) =>
+            p.message.type === "error" &&
+            p.message.requestId === "req-open-a-superseded",
+        ),
+      ).toBe(false)
+      expect(
+        container.querySelector('[data-testid="study-project-scope"]')?.textContent,
+      ).toContain("Second Organ Beta")
+
+      // 2) Start a slow focusComment on proj-beta, then unmount BEFORE it resolves -> ZERO late commentFocused!
+      await act(async () => {
+        dispatchInboundMessage({
+          origin: PARENT_ORIGIN,
+          source: parentWin,
+          data: {
+            protocol: STUDIO_EMBED_PROTOCOL,
+            protocolVersion: STUDIO_EMBED_PROTOCOL_VERSION,
+            sessionId: sid,
+            requestId: "req-late-relocate",
+            type: "focusComment",
+            payload: {
+              projectId: "proj-beta",
+              commentId: "cmt-ms63-1",
+            },
+          },
+        })
+      })
+      await flushUi(2)
+
+      await act(async () => {
+        root.unmount()
+      })
+      const countAtUnmount = posted.length
+      releaseSlowRelocate()
+      await flushUi(6)
+
+      expect(posted).toHaveLength(countAtUnmount)
+    } finally {
+      canvasRec.restore()
+    }
   })
 })

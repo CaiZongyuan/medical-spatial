@@ -190,6 +190,7 @@ function StudioWorkbenchShell({
   } | null>(null)
   const embedBridgeRef = React.useRef<StudioEmbedBridge | null>(null)
   const embedSessionIdRef = React.useRef<string | null>(null)
+  const embedOpenGenRef = React.useRef<number>(0)
   const [embedSessionIdState, setEmbedSessionIdState] = React.useState<string | null>(
     null,
   )
@@ -1370,6 +1371,7 @@ function StudioWorkbenchShell({
       ctx: { readonly sessionId: string; readonly requestId?: string },
     ) => {
       if (embedSessionIdRef.current !== ctx.sessionId) return
+      const openGen = ++embedOpenGenRef.current
       if (payload.readOnly !== undefined) {
         setEmbedReadOnly(payload.readOnly)
         embedBridgeRef.current?.setReadOnly(payload.readOnly)
@@ -1423,7 +1425,12 @@ function StudioWorkbenchShell({
         effectiveSnap = await refreshWorkspaceRef.current(nextConn, {
           preserveCurrentRoute: true,
         })
-        if (embedSessionIdRef.current !== ctx.sessionId) return
+        if (
+          embedSessionIdRef.current !== ctx.sessionId ||
+          openGen !== embedOpenGenRef.current
+        ) {
+          return
+        }
         if (!effectiveSnap) {
           embedBridgeRef.current?.emitError(
             {
@@ -1497,7 +1504,7 @@ function StudioWorkbenchShell({
         draftId: matchedStudy.drafts[0]?.draftId ?? null,
         sliceIndex: Math.floor(matchedStudy.sliceCount / 2),
         initialReviewId: null,
-        initialCommentId: payload.commentId ?? null,
+        initialCommentId: null,
       }
       activeStudyTargetRef.current = nextTarget
       setStudyRailOverride(true)
@@ -1581,6 +1588,7 @@ function StudioWorkbenchShell({
           commitLifecycle: unsavedGuardRef.current.commitLifecycle,
         }),
         onCloseTeardown: () => {
+          embedOpenGenRef.current += 1
           clearAuthenticatedScopeRef.current()
         },
       },
@@ -1591,6 +1599,7 @@ function StudioWorkbenchShell({
     bridge.emitReady()
 
     return () => {
+      embedOpenGenRef.current += 1
       bridge.dispose()
       if (embedBridgeRef.current === bridge) {
         embedBridgeRef.current = null
