@@ -38,6 +38,7 @@ import {
 import type {
   ArtifactRef,
   DraftRecord,
+  ExecDecision,
   SceneCamera3D,
   Vec2,
 } from "@medical-spatial/contracts"
@@ -47,6 +48,8 @@ import {
 } from "@medical-spatial/imaging"
 import type { MedicalSpatialClient } from "@medical-spatial/sdk"
 import { worldLPSToVoxel } from "@medical-spatial/spatial"
+import { AgentPresencePanel } from "@/components/AgentPresencePanel"
+import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
 import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
 import {
   type ContourCommitPayload,
@@ -56,6 +59,13 @@ import {
 } from "@/components/MedicalMprViewport"
 import { Surface3DPanel } from "@/components/Surface3DPanel"
 import { ViewCollaborationPanel } from "@/components/ViewCollaborationPanel"
+import {
+  AgentPresenceStore,
+  type AgentPresenceState,
+  type ComputeAuthorizationPendingItem,
+  type MedicalReviewPendingItem,
+  type ObservedSliceThumbnail,
+} from "@/lib/agent-presence-store"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -242,6 +252,7 @@ export function StudyWorkspaceView({
   const [pinnedSceneSegRef, setPinnedSceneSegRef] = React.useState<ArtifactRef | null>(null)
   const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
+  const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(false)
   const renderLayerCapturersRef = React.useRef<
     Partial<
       Record<
@@ -667,6 +678,267 @@ export function StudyWorkspaceView({
       }
     }
   }, [collabController])
+
+  // MS-44 (UX-01.b) Real-Time Agent Presence, Activity Timeline, Pending Approvals, Two-Phase Stop & Reconnect Store
+  const presenceStore = React.useMemo(() => {
+    const osReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    let savedOverride: boolean | null = null
+    try {
+      const raw = window.localStorage.getItem("medical-spatial:reduced-motion")
+      if (raw === "true") savedOverride = true
+      else if (raw === "false") savedOverride = false
+    } catch {
+      // localStorage may be unavailable in restricted contexts
+    }
+
+    const projectClient = client.projects.open(study.projectId, { workspaceId })
+
+    return new AgentPresenceStore({
+      initialOsReducedMotion: osReduced,
+      initialUserReducedMotionOverride: savedOverride,
+      onStopRequested: () => {
+        collabController.handleRunStopped()
+      },
+      onDisconnect: () => {
+        collabController.handleDisconnect()
+      },
+      onReconnect: () => {
+        collabController.handleReconnect()
+      },
+      onObservationEvent: (event) => {
+        const obs = event.observationRef
+        if (!obs) return
+        const plane = obs.plane ?? "axial"
+        const covered = obs.coveredSliceIndices ?? []
+        const slice =
+          obs.sliceIndex ?? (covered.length > 0 ? covered[Math.floor(covered.length / 2)] : 0)
+        const anchorLPS = obs.spatialMapping?.originLPS ?? [0, 0, 0]
+        collabController.receiveAgentObservation({
+          observationId: obs.observationId,
+          runId: event.runId,
+          workspaceId: event.workspaceId,
+          projectId: event.projectId,
+          studyId: study.volumeRef.id,
+          viewportId: "main-axial",
+          sequence: event.seq,
+          status: event.stepStatus === "started" ? "in_progress" : "completed",
+          plane,
+          sliceIndex: slice,
+          coveredSliceIndices: covered,
+          label: obs.label,
+          worldAnchorLPS: [anchorLPS[0], anchorLPS[1], anchorLPS[2]],
+          volume: study.volumeRef,
+          segmentation: effectiveSegRef,
+          capturedAt: event.createdAt,
+        })
+      },
+      onCancelRun: async (runId, reason) => {
+        const res = await projectClient.runs.cancel({
+          runId,
+          reason,
+          idempotencyKey: `studio-stop-${runId}-${Date.now()}`,
+        })
+        return {
+          run: res.run,
+          cancelledJobIds: res.cancelledJobIds,
+          linkedJobs: res.linkedJobs,
+          preservedOutputs: res.preservedOutputs,
+        }
+      },
+      onRequestResync: async (runId) => {
+        const snapshot = await projectClient.runs.inspect(runId, {
+          includeEvents: true,
+        })
+        const [execRes, reviewRes] = await Promise.all([
+          projectClient.exec.listAuthorizations({ runId, status: "pending" }).catch(() => null),
+          projectClient.reviews.list({ status: "pending" }).catch(() => null),
+        ])
+        return {
+          snapshot,
+          execAuthorizations: execRes?.items,
+          pendingReviews: reviewRes?.items.map((review) => ({ review })),
+        }
+      },
+    })
+    // Recreate cleanly when study / project / workspace / collabController changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, workspaceId, study.projectId, study.volumeRef.id, collabController])
+
+  const presenceState: AgentPresenceState = React.useSyncExternalStore(
+    React.useCallback((onChange) => presenceStore.subscribe(onChange), [presenceStore]),
+    React.useCallback(() => presenceStore.getState(), [presenceStore]),
+  )
+
+  // Listen to OS prefers-reduced-motion changes dynamically
+  React.useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)")
+    presenceStore.setOsPrefersReducedMotion(mq.matches)
+    const onChange = (ev: MediaQueryListEvent) => {
+      presenceStore.setOsPrefersReducedMotion(ev.matches)
+    }
+    mq.addEventListener?.("change", onChange)
+    return () => {
+      mq.removeEventListener?.("change", onChange)
+    }
+  }, [presenceStore])
+
+  // Real wall-clock elapsed ticker ONLY while a run is actively running or stopping (zero fake progress!)
+  const isPresenceRunActive =
+    presenceState.runStatus === "running" ||
+    presenceState.runStatus === "cancelling" ||
+    presenceState.stopLifecycle === "stopping"
+  React.useEffect(() => {
+    if (!isPresenceRunActive) return
+    const timer = window.setInterval(() => {
+      presenceStore.tick()
+    }, 500)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [presenceStore, isPresenceRunActive])
+
+  // Expose live AgentPresenceStore for host / Playwright E2E / MS-45 wiring
+  React.useEffect(() => {
+    const win = window as unknown as {
+      __MS_STUDIO_AGENT_PRESENCE__?: AgentPresenceStore
+    }
+    win.__MS_STUDIO_AGENT_PRESENCE__ = presenceStore
+    return () => {
+      if (win.__MS_STUDIO_AGENT_PRESENCE__ === presenceStore) {
+        delete win.__MS_STUDIO_AGENT_PRESENCE__
+      }
+    }
+  }, [presenceStore])
+
+  const handleToggleReducedMotion = React.useCallback(() => {
+    const next = presenceStore.toggleReducedMotion()
+    try {
+      window.localStorage.setItem("medical-spatial:reduced-motion", next ? "true" : "false")
+    } catch {
+      // ignore storage errors
+    }
+  }, [presenceStore])
+
+  const handleStopAgentRun = React.useCallback(() => {
+    void presenceStore.requestStop("用户在 Studio 工作台请求停止运行")
+  }, [presenceStore])
+
+  const handleTriggerPresenceResync = React.useCallback(() => {
+    void presenceStore.reconnectAndResync()
+  }, [presenceStore])
+
+  const handleFocusObservedThumbnail = React.useCallback(
+    (thumb: ObservedSliceThumbnail) => {
+      const worldLPS =
+        thumb.worldAnchorLPS ??
+        planePixelToWorldLPS(
+          study.regularGrid,
+          thumb.plane,
+          thumb.sliceIndex,
+          Math.floor(nx / 2),
+          Math.floor(ny / 2),
+        )
+      collabController.focusObservationAnchor({
+        anchorId: thumb.id,
+        observationId: thumb.observationId,
+        label: thumb.label,
+        plane: thumb.plane,
+        sliceIndex: thumb.sliceIndex,
+        worldLPS,
+        pinnedVolume: study.volumeRef,
+        pinnedSegmentation: effectiveSegRef,
+        targetViewportId: "main-axial",
+      })
+    },
+    [collabController, study.regularGrid, study.volumeRef, effectiveSegRef, nx, ny],
+  )
+
+  const handleDecideComputeAuth = React.useCallback(
+    (item: ComputeAuthorizationPendingItem, decision: ExecDecision) => {
+      if (presenceStore.getState().mutatingActionsDisabled) return
+      const projectClient = client.projects.open(study.projectId, { workspaceId })
+      void projectClient.exec
+        .decideAuthorization({
+          authorizationId: item.authorizationId,
+          decision,
+          expectedBindingDigestSha256: item.card.bindingDigestSha256,
+          idempotencyKey: `studio-exec-decide-${item.authorizationId}-${decision}-${Date.now()}`,
+        })
+        .then(() => {
+          presenceStore.resolveComputeAuthorizationLocally(item.authorizationId, decision)
+        })
+        .catch(() => {
+          // Keep pending card visible until Core confirms
+        })
+    },
+    [presenceStore, client, study.projectId, workspaceId],
+  )
+
+  const handleApproveMedicalReview = React.useCallback(
+    (item: MedicalReviewPendingItem) => {
+      if (presenceStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
+      const projectClient = client.projects.open(study.projectId, { workspaceId })
+      void projectClient.reviews
+        .approve({
+          reviewId: item.reviewId,
+          expectedCandidate: item.candidateRef,
+          expectedBaseApproved: item.baseApprovedRef,
+          expectedContentHash: item.contentHash,
+          validationId: item.validationId,
+          idempotencyKey: `studio-review-approve-${item.reviewId}-${Date.now()}`,
+        })
+        .then(() => {
+          presenceStore.resolveMedicalReviewLocally(item.reviewId, "approved")
+        })
+        .catch(() => {
+          presenceStore.markReviewStale(item.reviewId)
+        })
+    },
+    [presenceStore, client, study.projectId, workspaceId],
+  )
+
+  const handleRejectMedicalReview = React.useCallback(
+    (item: MedicalReviewPendingItem) => {
+      if (presenceStore.getState().mutatingActionsDisabled || item.isBaselineStale) return
+      const projectClient = client.projects.open(study.projectId, { workspaceId })
+      void projectClient.reviews
+        .reject({
+          reviewId: item.reviewId,
+          reason: "审核者在工作台拒绝候选修订",
+          expectedCandidate: item.candidateRef,
+          expectedContentHash: item.contentHash,
+          idempotencyKey: `studio-review-reject-${item.reviewId}-${Date.now()}`,
+        })
+        .then(() => {
+          presenceStore.resolveMedicalReviewLocally(item.reviewId, "rejected")
+        })
+        .catch(() => {})
+    },
+    [presenceStore, client, study.projectId, workspaceId],
+  )
+
+  const handleRecompareMedicalReview = React.useCallback(
+    (item: MedicalReviewPendingItem) => {
+      if (presenceStore.getState().mutatingActionsDisabled) return
+      const projectClient = client.projects.open(study.projectId, { workspaceId })
+      void projectClient.reviews
+        .inspect(item.reviewId)
+        .then((inspected) => {
+          presenceStore.upsertMedicalReview(inspected.review, {
+            isBaselineStale: inspected.isBaselineStale,
+          })
+          setLiveAnnouncement(
+            `已重新比较审核请求 ${item.reviewId}（当前基线${inspected.isBaselineStale ? "仍已变更" : "已对齐"}）。`,
+          )
+        })
+        .catch(() => {})
+    },
+    [presenceStore, client, study.projectId, workspaceId],
+  )
 
   // Keep controller's camera & revision metadata aligned with Studio state
   React.useEffect(() => {
@@ -1399,6 +1671,7 @@ export function StudyWorkspaceView({
       activeContourPoints={activePlane === plane ? activeContourPoints : []}
       storeRevision={storeRevision}
       viewportRevision={viewportRevision}
+      presenceEdgeHighlight={isPrimary ? presenceState.edgeHighlightPhase : "none"}
       onActivatePlane={setActivePlane}
       onCrosshairChange={updateCrosshair}
       onSliceStep={stepPlaneSlice}
@@ -1472,12 +1745,25 @@ export function StudyWorkspaceView({
       data-commit-state={draftState.commitLifecycle}
       data-isolated-late-receipts={String(draftState.isolatedLateReceiptCount)}
       data-guarded-late-completions={String(spatialState.guardedLateCompletionCount)}
+      data-reduced-motion={presenceState.reducedMotion ? "true" : "false"}
+      data-inspector-collapsed={inspectorCollapsed ? "true" : "false"}
       data-active-scene-ref={
         spatialState.activeSceneRef ? formatArtifactRef(spatialState.activeSceneRef) : ""
       }
     >
       {/* Left / Main Neutral Dark Medical Canvas + Unified Toolbar */}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+        {/* MS-44 Collapsed Status Bar: stays visible strictly OUTSIDE the medical canvas when sidebar is collapsed */}
+        {inspectorCollapsed ? (
+          <CollapsedAgentStatusBar
+            state={presenceState}
+            onExpandPanel={() => setInspectorCollapsed(false)}
+            onStopRun={handleStopAgentRun}
+            onToggleReducedMotion={handleToggleReducedMotion}
+            onTriggerResync={handleTriggerPresenceResync}
+          />
+        ) : null}
+
         {/* Top Study Scope & Authoritative Revision / Approval / Commit Status Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -2221,11 +2507,34 @@ export function StudyWorkspaceView({
         </div>
       </div>
 
-      {/* Right Inspector Panel: Content Origins, Target Segment & Layers, Quantitative & 3D, Scenes, Draft & Landmarks */}
+      {/* Right Inspector Panel: Agent Presence, View Collaboration, Content Origins, Target Segment & Layers, Quantitative & 3D, Scenes, Draft & Landmarks */}
+      {!inspectorCollapsed ? (
       <aside
         className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
         data-testid="study-inspector"
       >
+        {/* MS-44 (UX-01.b) Real-Time Agent Presence, Activity Timeline, Pending Approvals, Stop & Reconnect */}
+        <AgentPresencePanel
+          state={presenceState}
+          onCollapsePanel={() => setInspectorCollapsed(true)}
+          onStopRun={handleStopAgentRun}
+          onToggleReducedMotion={handleToggleReducedMotion}
+          onTriggerResync={handleTriggerPresenceResync}
+          onFocusThumbnail={handleFocusObservedThumbnail}
+          onDecideComputeAuth={handleDecideComputeAuth}
+          onInspectReviewDiff={(item) => {
+            setLiveAnnouncement(
+              `正在查看审核 ${item.reviewId} 差异：${item.baselineRef.id}@${item.baselineRef.revision} → ${item.candidateRef.id}@${item.candidateRef.revision}`,
+            )
+          }}
+          onApproveMedicalReview={handleApproveMedicalReview}
+          onRejectMedicalReview={handleRejectMedicalReview}
+          onRecompareMedicalReview={handleRecompareMedicalReview}
+          onOpenRevertCompare={() => {
+            setLiveAnnouncement("已打开恢复前后修订对照。")
+          }}
+        />
+
         {/* MS-43 (UX-01.a) Independent Observation, One-Shot View Share, Focus Once, Follow & Manual Takeover */}
         <ViewCollaborationPanel
           state={collabState}
@@ -3271,6 +3580,7 @@ export function StudyWorkspaceView({
           </div>
         </section>
       </aside>
+      ) : null}
     </div>
   )
 }

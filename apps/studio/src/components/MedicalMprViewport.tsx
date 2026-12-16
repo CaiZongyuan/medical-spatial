@@ -83,6 +83,7 @@ export interface MedicalMprViewportProps {
   readonly activeContourPoints: readonly Vec2[]
   readonly storeRevision: number
   readonly viewportRevision: number
+  readonly presenceEdgeHighlight?: "none" | "navigate" | "perceive"
   readonly onActivatePlane?: (plane: MprPlane) => void
   readonly onCrosshairChange: (nextVoxel: [number, number, number]) => void
   readonly onSliceStep: (plane: MprPlane, delta: number) => void
@@ -155,6 +156,7 @@ export function MedicalMprViewport({
   activeContourPoints,
   storeRevision,
   viewportRevision,
+  presenceEdgeHighlight = "none",
   onActivatePlane,
   onCrosshairChange,
   onSliceStep,
@@ -862,7 +864,14 @@ export function MedicalMprViewport({
       data-draw-h={drawRect.drawH.toFixed(3)}
       data-img-w={String(planeDesc.width)}
       data-img-h={String(planeDesc.height)}
-      className="relative flex min-h-[220px] flex-1 overflow-hidden rounded-lg border border-medical-canvas-border bg-[#0f1115] select-none"
+      data-presence-edge={presenceEdgeHighlight}
+      className={`relative flex min-h-[220px] flex-1 overflow-hidden rounded-lg border bg-[#0f1115] select-none ${
+        presenceEdgeHighlight === "navigate"
+          ? "border-warm-clay ring-2 ring-warm-clay/50"
+          : presenceEdgeHighlight === "perceive"
+            ? "border-sky-400/80 ring-1 ring-sky-400/40"
+            : "border-medical-canvas-border"
+      }`}
     >
       <canvas
         ref={canvasRef}
