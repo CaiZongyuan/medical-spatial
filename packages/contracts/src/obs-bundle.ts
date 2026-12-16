@@ -683,6 +683,7 @@ export function evaluateVerificationEvidenceGate(params: {
   readonly actualCandidateContentHash: string
   readonly actualCandidateLogicalDigestSha256: string
   readonly expectedFrameId: string
+  readonly expectedDraftId?: string
 }): VerificationGateEvaluation {
   const {
     evidence,
@@ -691,7 +692,25 @@ export function evaluateVerificationEvidenceGate(params: {
     actualCandidateContentHash,
     actualCandidateLogicalDigestSha256,
     expectedFrameId,
+    expectedDraftId,
   } = params
+
+  // 0. Cross-draft binding check (B2: prevent cross-draft verificationId/draftId hijack)
+  if (
+    expectedDraftId !== undefined &&
+    evidence.draftId !== undefined &&
+    evidence.draftId !== expectedDraftId
+  ) {
+    return {
+      ok: false,
+      code: "VERIFICATION_EVIDENCE_STALE",
+      reason: "DRAFT_MISMATCH",
+      message: `Verification evidence "${evidence.verificationId}" is bound to draft "${evidence.draftId}", not target draft "${expectedDraftId}". Rebuild verification evidence on draft "${expectedDraftId}" before submitting.`,
+      missingVerificationItems: [],
+      failedVerificationItems: [],
+      actionRequired: "rebuild_verification",
+    }
+  }
 
   // 1. Version-changed & digest staleness checks (409 VERIFICATION_EVIDENCE_STALE)
   if (

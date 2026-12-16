@@ -389,6 +389,7 @@ export function buildAndPersistAutoPostWriteVerification(params: {
   readonly removedVoxels: number
   readonly changedSlices: readonly number[]
   readonly changedSegmentIds: readonly string[]
+  readonly changedBboxIjk?: MaskBboxXYZHalfOpen | null
   readonly roiIjk?: MaskBboxXYZHalfOpen | null
   readonly allowedSegmentIds?: readonly string[] | null
   readonly now?: () => string
@@ -539,6 +540,7 @@ export function buildAndPersistAutoPostWriteVerification(params: {
   )
   const boundaryIssues = [...boundsCheck.issues]
   let unauthorizedSegmentCount = 0
+  let outOfRoiVoxelCount = 0
   if (params.allowedSegmentIds && params.allowedSegmentIds.length > 0) {
     const allowedSet = new Set(params.allowedSegmentIds)
     for (const segId of params.changedSegmentIds) {
@@ -550,11 +552,39 @@ export function buildAndPersistAutoPostWriteVerification(params: {
       }
     }
   }
+  if (params.roiIjk) {
+    if (
+      params.changedBboxIjk &&
+      bboxOutsideRoi(params.changedBboxIjk, params.roiIjk)
+    ) {
+      outOfRoiVoxelCount += Math.max(
+        1,
+        params.addedVoxels + params.removedVoxels,
+      )
+      boundaryIssues.push(
+        `Changed bbox [${params.changedBboxIjk.join(",")}] extends outside authorized roiIjk [${params.roiIjk.join(",")}].`,
+      )
+    } else if (
+      params.changedSlices.some(
+        (z) => z < params.roiIjk![4] || z >= params.roiIjk![5],
+      )
+    ) {
+      outOfRoiVoxelCount += Math.max(
+        1,
+        params.addedVoxels + params.removedVoxels,
+      )
+      boundaryIssues.push(
+        `Changed slices [${params.changedSlices.join(",")}] extend outside authorized roiIjk z-range [${params.roiIjk[4]},${params.roiIjk[5]}).`,
+      )
+    }
+  }
   const boundaryOk =
-    boundsCheck.outOfGridBoundsCount === 0 && unauthorizedSegmentCount === 0
+    outOfRoiVoxelCount === 0 &&
+    boundsCheck.outOfGridBoundsCount === 0 &&
+    unauthorizedSegmentCount === 0
   const boundaryCheck: VerificationBoundaryCheckPillar = {
     status: boundaryOk ? "ok" : "failed",
-    outOfRoiVoxelCount: 0,
+    outOfRoiVoxelCount,
     outOfGridBoundsCount: boundsCheck.outOfGridBoundsCount,
     unauthorizedSegmentCount,
     roiIjk: params.roiIjk ?? null,
@@ -1140,6 +1170,27 @@ export function registerBuiltinObservationBundleOperation(
               `Prior bundle "${input.fillInForBundleId}" does not belong to project "${projectId}".`,
               { details: { bundleId: input.fillInForBundleId, projectId } },
             )
+          }
+          if (input.mode === "verification") {
+            const priorDraftId =
+              priorVerification.draftId ??
+              priorVerification.evidence.draftId ??
+              null
+            const reqDraftId = input.draftId ?? null
+            if (priorDraftId !== reqDraftId) {
+              throw new CoreStoreError(
+                "VERIFICATION_EVIDENCE_STALE",
+                `Cannot fill in verification bundle "${input.fillInForBundleId}" across drafts (prior draft "${priorDraftId ?? "none"}", requested draft "${reqDraftId ?? "none"}").`,
+                {
+                  details: {
+                    reason: "DRAFT_MISMATCH",
+                    bundleId: input.fillInForBundleId,
+                    priorDraftId,
+                    currentDraftId: reqDraftId,
+                  },
+                },
+              )
+            }
           }
           if (
             input.mode === "verification" &&
@@ -2999,41 +3050,123 @@ export function registerBuiltinObservationBundleOperation(
             const baselineById = new Map(
               fullBaselineSeg.segPayload.segments.map((s) => [s.segmentId, s]),
             )
-            for (const candSeg of fullCandidateSeg.segPayload.segments) {
-              const baseSeg = baselineById.get(candSeg.segmentId)
-              const changed =
-                !baseSeg || baseSeg.logicalMaskSha256 !== candSeg.logicalMaskSha256
-              if (changed) {
-                checkedSegmentIds.push(candSeg.segmentId)
-                if (
-                  effectiveAllowedSegments !== null &&
-                  !effectiveAllowedSegments.includes(candSeg.segmentId)
-                ) {
-                  unauthorizedSegmentCount += 1
+            const changedCandSegs = fullCandidateSeg.segPayload.segments.filter(
+              (candSeg) => {
+                const baseSeg = baselineById.get(candSeg.segmentId)
+                return (
+                  !baseSeg ||
+                  baseSeg.logicalMaskSha256 !== candSeg.logicalMaskSha256
+                )
+              },
+            )
+
+            // B3: If roiIjk is present and changeScope diffs are absent, compute real diff via historyWorkerAdapter or fail closed!
+            let boundarySegmentDiffs:
+              | readonly {
+                  readonly segmentId: string
+                  readonly unchanged: boolean
+                  readonly addedVoxels: number
+                  readonly removedVoxels: number
+                  readonly changedSlices: readonly number[]
+                  readonly changedBboxIjk: MaskBboxXYZHalfOpen | null
+                }[]
+              | null = changeScope?.perSegmentDiffs ?? null
+            let boundaryDiffUnavailableReason: string | null = null
+
+            if (
+              input.roiIjk &&
+              changedCandSegs.length > 0 &&
+              boundarySegmentDiffs === null
+            ) {
+              if (!options?.historyWorkerAdapter) {
+                boundaryDiffUnavailableReason = "BOUNDARY_CHECK_REQUIRES_DIFF"
+                issues.push(
+                  "Cannot verify roiIjk boundary compliance without diff evidence (historyWorkerAdapter or changeScope pillar required).",
+                )
+              } else {
+                const diffRes =
+                  await options.historyWorkerAdapter.executeHistoryDiff(
+                    {
+                      regularGrid: fullCandidateSeg.segPayload.regularGrid,
+                      fromSegments: fullBaselineSeg.segPayload.segments.map(
+                        (s) => buildWorkerHistorySegmentInput(ctx.store, s),
+                      ),
+                      toSegments: fullCandidateSeg.segPayload.segments.map(
+                        (s) => buildWorkerHistorySegmentInput(ctx.store, s),
+                      ),
+                      emitPatches: false,
+                      verifyMasks: false,
+                      allowedInputRoot: ctx.store.paths.assetsRootDir,
+                    },
+                    { signal: ctx.signal },
+                  )
+                if (!diffRes.ok) {
+                  boundaryDiffUnavailableReason = "BOUNDARY_CHECK_REQUIRES_DIFF"
                   issues.push(
-                    `Changed segment "${candSeg.segmentId}" is outside authorized allowedSegments.`,
+                    sanitizePublicMessage(
+                      diffRes.error.message,
+                      "Failed to compute mask diff required for roiIjk boundary verification.",
+                    ),
                   )
+                } else {
+                  boundarySegmentDiffs = diffRes.result.segments
                 }
-                if (input.roiIjk && changeScope?.perSegmentDiffs) {
-                  const segDiff = changeScope.perSegmentDiffs.find(
-                    (d) => d.segmentId === candSeg.segmentId,
+              }
+            }
+
+            for (const candSeg of changedCandSegs) {
+              checkedSegmentIds.push(candSeg.segmentId)
+              if (
+                effectiveAllowedSegments !== null &&
+                !effectiveAllowedSegments.includes(candSeg.segmentId)
+              ) {
+                unauthorizedSegmentCount += 1
+                issues.push(
+                  `Changed segment "${candSeg.segmentId}" is outside authorized allowedSegments.`,
+                )
+              }
+              if (input.roiIjk && boundarySegmentDiffs !== null) {
+                const segDiff = boundarySegmentDiffs.find(
+                  (d) => d.segmentId === candSeg.segmentId,
+                )
+                if (!segDiff) {
+                  boundaryDiffUnavailableReason = "BOUNDARY_CHECK_REQUIRES_DIFF"
+                  issues.push(
+                    `Missing diff entry for changed segment "${candSeg.segmentId}" during roiIjk boundary check.`,
                   )
-                  if (
-                    segDiff?.changedBboxIjk &&
-                    bboxOutsideRoi(segDiff.changedBboxIjk, input.roiIjk)
-                  ) {
-                    outOfRoiVoxelCount += Math.max(
-                      1,
-                      segDiff.addedVoxels + segDiff.removedVoxels,
-                    )
-                    issues.push(
-                      `Changed bbox [${segDiff.changedBboxIjk.join(",")}] for segment "${candSeg.segmentId}" extends outside authorized roiIjk [${input.roiIjk.join(",")}].`,
-                    )
-                  }
+                } else if (
+                  segDiff.changedBboxIjk &&
+                  bboxOutsideRoi(segDiff.changedBboxIjk, input.roiIjk)
+                ) {
+                  outOfRoiVoxelCount += Math.max(
+                    1,
+                    segDiff.addedVoxels + segDiff.removedVoxels,
+                  )
+                  issues.push(
+                    `Changed bbox [${segDiff.changedBboxIjk.join(",")}] for segment "${candSeg.segmentId}" extends outside authorized roiIjk [${input.roiIjk.join(",")}].`,
+                  )
+                } else if (
+                  segDiff.changedSlices.some(
+                    (z) => z < input.roiIjk![4] || z >= input.roiIjk![5],
+                  )
+                ) {
+                  outOfRoiVoxelCount += Math.max(
+                    1,
+                    segDiff.addedVoxels + segDiff.removedVoxels,
+                  )
+                  issues.push(
+                    `Changed slices [${segDiff.changedSlices.join(",")}] for segment "${candSeg.segmentId}" extend outside authorized roiIjk z-range [${input.roiIjk[4]},${input.roiIjk[5]}).`,
+                  )
+                } else if (!segDiff.unchanged && !segDiff.changedBboxIjk) {
+                  boundaryDiffUnavailableReason = "BOUNDARY_CHECK_REQUIRES_DIFF"
+                  issues.push(
+                    `Changed segment "${candSeg.segmentId}" is missing changedBboxIjk for roiIjk boundary check.`,
+                  )
                 }
               }
             }
             const ok =
+              boundaryDiffUnavailableReason === null &&
               outOfRoiVoxelCount === 0 &&
               boundsCheck.outOfGridBoundsCount === 0 &&
               unauthorizedSegmentCount === 0
@@ -3045,6 +3178,9 @@ export function registerBuiltinObservationBundleOperation(
               roiIjk: input.roiIjk ?? null,
               checkedSegmentIds,
               ...(issues.length > 0 ? { issues } : {}),
+              ...(boundaryDiffUnavailableReason
+                ? { errorMessage: boundaryDiffUnavailableReason }
+                : {}),
             }
           } else {
             boundaryCheck = {

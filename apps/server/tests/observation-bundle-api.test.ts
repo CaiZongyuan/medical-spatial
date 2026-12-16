@@ -1384,4 +1384,235 @@ describe("MS-41 (OBS-02.b) Composite observation.bundle, Partial-Failure Fill-In
     expect(cliSubmitRes.operationId).toBe("draft.submitReview")
     expect(hasLeakedPathInJson(cliSubmitRes)).toBe(false)
   })
+
+  it("Block 6 (B1/B2/B3 Adversarial Regression): blocks forged/tampered inline verificationEvidence, cross-draft hijack & standalone out-of-ROI boundaryCheck bypass", async () => {
+    const fx = await setupFixture()
+
+    // Create source draft with edit at landmark voxel [14, 10, 8] (outside tiny ROI [0,5,0,5,0,5])
+    const draftSrc = await fx.projAAgent.drafts.create({
+      base: fx.segmentation,
+      draftId: "draft-hijack-src",
+      idempotencyKey: "ms41-b-draft-src",
+    })
+    const strokeSrc = await fx.projAAgent.drafts.applyStroke({
+      draftId: draftSrc.draft.draftId,
+      expectedHead: draftSrc.head,
+      segmentId: "seg-tumor",
+      operation: "erase",
+      plane: "axial",
+      sliceIndex: 8,
+      pointsLPS: [fx.landmarkLPS],
+      radiusMm: 1.5,
+      idempotencyKey: "ms41-b-stroke-src",
+    })
+    const valSrc = await fx.projAAgent.reviews.validateCandidate({
+      candidate: strokeSrc.head,
+      draftId: draftSrc.draft.draftId,
+    })
+    expect(valSrc.passed).toBe(true)
+
+    // --- B3: Standalone boundaryCheck WITHOUT changeScope MUST detect out-of-ROI edit! ---
+    const standaloneBoundary = await fx.projAAgent.observations.bundle({
+      volume: fx.volume,
+      segmentation: strokeSrc.head,
+      baselineSegmentation: fx.segmentation,
+      draftId: draftSrc.draft.draftId,
+      roiIjk: [0, 5, 0, 5, 0, 5],
+      mode: "verification",
+      verificationPillars: ["boundaryCheck"],
+    })
+    expect(standaloneBoundary.verificationEvidence).toBeDefined()
+    expect(standaloneBoundary.verificationEvidence!.pillars.boundaryCheck?.status).toBe(
+      "failed",
+    )
+    expect(
+      standaloneBoundary.verificationEvidence!.pillars.boundaryCheck
+        ?.outOfRoiVoxelCount,
+    ).toBeGreaterThan(0)
+    expect(standaloneBoundary.verificationEvidence!.failedPillars).toContain(
+      "boundaryCheck",
+    )
+
+    // Full verification with tight roiIjk also fails boundaryCheck
+    const failedVer = await fx.projAAgent.observations.bundle({
+      volume: fx.volume,
+      segmentation: strokeSrc.head,
+      baselineSegmentation: fx.segmentation,
+      draftId: draftSrc.draft.draftId,
+      anchorLPS: fx.landmarkLPS,
+      roiIjk: [0, 5, 0, 5, 0, 5],
+      mode: "verification",
+    })
+    expect(failedVer.verificationEvidence!.status).toBe("failed")
+    expect(failedVer.verificationEvidence!.failedPillars).toContain(
+      "boundaryCheck",
+    )
+
+    // --- B1a: Forged inline verificationEvidence with non-existent verificationId MUST reject 422! ---
+    const forgedEvidence = {
+      ...failedVer.verificationEvidence!,
+      verificationId: "ver-forged-never-existed-9999",
+      status: "complete" as const,
+      missingPillars: [],
+      failedPillars: [],
+      pillars: {
+        ...failedVer.verificationEvidence!.pillars,
+        boundaryCheck: {
+          status: "ok" as const,
+          outOfRoiVoxelCount: 0,
+          outOfGridBoundsCount: 0,
+          unauthorizedSegmentCount: 0,
+          roiIjk: [0, 5, 0, 5, 0, 5] as [
+            number,
+            number,
+            number,
+            number,
+            number,
+            number,
+          ],
+          checkedSegmentIds: ["seg-tumor"],
+        },
+      },
+    }
+    try {
+      await fx.projAAgent.drafts.submitReview({
+        draftId: draftSrc.draft.draftId,
+        expectedCandidate: strokeSrc.head,
+        validationId: valSrc.validationId,
+        verificationEvidence: forgedEvidence,
+        requireVerificationEvidence: true,
+        idempotencyKey: "ms41-b1-forged-id",
+      })
+      expect.unreachable("Expected forged inline verificationEvidence to reject")
+    } catch (err) {
+      expect(err).toBeInstanceOf(MedicalSpatialApiError)
+      const apiErr = err as MedicalSpatialApiError
+      expect(apiErr.httpStatus).toBe(422)
+      expect(apiErr.code).toBe("VERIFICATION_EVIDENCE_INCOMPLETE")
+      expect(apiErr.details?.reason).toBe(
+        "UNTRUSTED_OR_UNKNOWN_VERIFICATION_EVIDENCE",
+      )
+    }
+
+    // --- B1b: Tampered inline verificationEvidence flipping failed Core record to "ok" MUST reject 422! ---
+    const tamperedEvidence = {
+      ...forgedEvidence,
+      verificationId: failedVer.verificationEvidence!.verificationId,
+    }
+    try {
+      await fx.projAAgent.drafts.submitReview({
+        draftId: draftSrc.draft.draftId,
+        expectedCandidate: strokeSrc.head,
+        validationId: valSrc.validationId,
+        verificationEvidence: tamperedEvidence,
+        requireVerificationEvidence: true,
+        idempotencyKey: "ms41-b1-tampered-real-id",
+      })
+      expect.unreachable("Expected tampered inline verificationEvidence to reject")
+    } catch (err) {
+      expect(err).toBeInstanceOf(MedicalSpatialApiError)
+      const apiErr = err as MedicalSpatialApiError
+      expect(apiErr.httpStatus).toBe(422)
+      expect(apiErr.code).toBe("VERIFICATION_EVIDENCE_INCOMPLETE")
+      expect(apiErr.details?.reason).toBe("VERIFICATION_EVIDENCE_TAMPERED")
+      expect(apiErr.details?.failedVerificationItems).toContain("boundaryCheck")
+    }
+
+    // B1c: Cross-project inline verificationEvidence.verificationId rejected in D03 assertAuthorized (403)
+    await expect(
+      fx.projBAgent.drafts.submitReview({
+        draftId: "draft-nonexistent-in-proj-b",
+        expectedCandidate: strokeSrc.head,
+        validationId: valSrc.validationId,
+        verificationEvidence: failedVer.verificationEvidence!,
+        idempotencyKey: "ms41-b1-cross-project-inline",
+      }),
+    ).rejects.toMatchObject({ httpStatus: 403, code: "PERMISSION_DENIED" })
+
+    // --- B2: Cross-draft verificationId, inline draftId, and fillInForBundleId hijack MUST reject 409 DRAFT_MISMATCH! ---
+    // Build a valid complete verification bundle on draft-hijack-src (without restrictive ROI)
+    const validSrcVer = await fx.projAAgent.observations.bundle({
+      volume: fx.volume,
+      segmentation: strokeSrc.head,
+      baselineSegmentation: fx.segmentation,
+      draftId: draftSrc.draft.draftId,
+      anchorLPS: fx.landmarkLPS,
+      mode: "verification",
+    })
+    expect(validSrcVer.status).toBe("ok")
+    expect(validSrcVer.verificationEvidence!.status).toBe("complete")
+
+    // Create a second draft (draft-hijack-dst) whose head matches strokeSrc.head
+    const draftDst = await fx.projAAgent.drafts.create({
+      base: strokeSrc.head,
+      draftId: "draft-hijack-dst",
+      idempotencyKey: "ms41-b2-draft-dst",
+    })
+
+    // B2a: Cross-draft verificationId on draft.submitReview -> 409 VERIFICATION_EVIDENCE_STALE (DRAFT_MISMATCH)
+    try {
+      await fx.projAAgent.drafts.submitReview({
+        draftId: draftDst.draft.draftId,
+        expectedCandidate: draftDst.head,
+        validationId: valSrc.validationId,
+        verificationId: validSrcVer.verificationEvidence!.verificationId,
+        requireVerificationEvidence: true,
+        idempotencyKey: "ms41-b2-cross-draft-id",
+      })
+      expect.unreachable("Expected cross-draft verificationId to reject")
+    } catch (err) {
+      expect(err).toBeInstanceOf(MedicalSpatialApiError)
+      const apiErr = err as MedicalSpatialApiError
+      expect(apiErr.httpStatus).toBe(409)
+      expect(apiErr.code).toBe("VERIFICATION_EVIDENCE_STALE")
+      expect(apiErr.details?.reason).toBe("DRAFT_MISMATCH")
+    }
+
+    // B2b: Cross-draft inline verificationEvidence -> 409 VERIFICATION_EVIDENCE_STALE (DRAFT_MISMATCH)
+    try {
+      await fx.projAAgent.drafts.submitReview({
+        draftId: draftDst.draft.draftId,
+        expectedCandidate: draftDst.head,
+        validationId: valSrc.validationId,
+        verificationEvidence: validSrcVer.verificationEvidence!,
+        requireVerificationEvidence: true,
+        idempotencyKey: "ms41-b2-cross-draft-inline",
+      })
+      expect.unreachable("Expected cross-draft inline verificationEvidence to reject")
+    } catch (err) {
+      expect(err).toBeInstanceOf(MedicalSpatialApiError)
+      const apiErr = err as MedicalSpatialApiError
+      expect(apiErr.httpStatus).toBe(409)
+      expect(apiErr.code).toBe("VERIFICATION_EVIDENCE_STALE")
+      expect(apiErr.details?.reason).toBe("DRAFT_MISMATCH")
+    }
+
+    // B2c: Cross-draft fillInForBundleId merge -> 409 VERIFICATION_EVIDENCE_STALE (DRAFT_MISMATCH)
+    const partialSrcVer = await fx.projAAgent.observations.bundle({
+      volume: fx.volume,
+      segmentation: strokeSrc.head,
+      baselineSegmentation: fx.segmentation,
+      draftId: draftSrc.draft.draftId,
+      mode: "verification",
+      verificationPillars: ["changeScope", "integrity"],
+    })
+    try {
+      await fx.projAAgent.observations.bundle({
+        volume: fx.volume,
+        segmentation: draftDst.head,
+        baselineSegmentation: fx.segmentation,
+        draftId: draftDst.draft.draftId,
+        fillInForBundleId: partialSrcVer.bundleId,
+        mode: "verification",
+        verificationPillars: ["spatialMapping", "boundaryCheck"],
+      })
+      expect.unreachable("Expected cross-draft fillInForBundleId to reject")
+    } catch (err) {
+      expect(err).toBeInstanceOf(MedicalSpatialApiError)
+      const apiErr = err as MedicalSpatialApiError
+      expect(apiErr.httpStatus).toBe(409)
+      expect(apiErr.code).toBe("VERIFICATION_EVIDENCE_STALE")
+      expect(apiErr.details?.reason).toBe("DRAFT_MISMATCH")
+    }
+  })
 })

@@ -224,5 +224,21 @@ describe("MS-41 Observation Bundle & Verification Evidence Contracts", () => {
       expect(staleDigest.code).toBe("VERIFICATION_EVIDENCE_STALE")
       expect(staleDigest.reason).toBe("CANDIDATE_DIGEST_MISMATCH")
     }
+
+    const crossDraft = evaluateVerificationEvidenceGate({
+      evidence: valid,
+      expectedCandidate: { id: "seg-1", revision: 2 },
+      expectedBaseline: { id: "seg-1", revision: 1 },
+      actualCandidateContentHash: HASH_B,
+      actualCandidateLogicalDigestSha256: HASH_C,
+      expectedFrameId: "frame-ct-001",
+      expectedDraftId: "draft-completely-different",
+    })
+    expect(crossDraft.ok).toBe(false)
+    if (!crossDraft.ok) {
+      expect(crossDraft.code).toBe("VERIFICATION_EVIDENCE_STALE")
+      expect(crossDraft.reason).toBe("DRAFT_MISMATCH")
+      expect(crossDraft.actionRequired).toBe("rebuild_verification")
+    }
   })
 })

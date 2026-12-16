@@ -1707,6 +1707,7 @@ export function registerBuiltinAnnotationOperations(
             removedVoxels: wr.removedVoxels,
             changedSlices: wr.changedSlices,
             changedSegmentIds: [targetSegment.segmentId],
+            changedBboxIjk: wr.patchBboxIjk ?? null,
             roiIjk: effectiveRoiIjk ?? null,
             allowedSegmentIds: input.allowedSegmentIds ?? null,
           })

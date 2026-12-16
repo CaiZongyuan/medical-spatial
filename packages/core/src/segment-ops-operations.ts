@@ -1629,6 +1629,20 @@ export function registerBuiltinSegmentOpsOperations(
             ),
             changedSlices: parsedContourOutput.recomputedSlices,
             changedSegmentIds: parsedContourOutput.affectedSegmentIds,
+            changedBboxIjk: parsedContourOutput.segmentPatches.reduce<
+              [number, number, number, number, number, number] | null
+            >((acc, p) => {
+              if (!p.bboxIjk) return acc
+              if (!acc) return [...p.bboxIjk]
+              return [
+                Math.min(acc[0], p.bboxIjk[0]),
+                Math.max(acc[1], p.bboxIjk[1]),
+                Math.min(acc[2], p.bboxIjk[2]),
+                Math.max(acc[3], p.bboxIjk[3]),
+                Math.min(acc[4], p.bboxIjk[4]),
+                Math.max(acc[5], p.bboxIjk[5]),
+              ]
+            }, null),
             roiIjk: effectiveRoiIjk ?? null,
             allowedSegmentIds: input.allowedSegmentIds ?? null,
           })
@@ -2416,6 +2430,20 @@ export function registerBuiltinSegmentOpsOperations(
             ),
             changedSlices: parsedPatchOutput.recomputedSlices,
             changedSegmentIds: parsedPatchOutput.affectedSegmentIds,
+            changedBboxIjk: parsedPatchOutput.segmentPatches.reduce<
+              [number, number, number, number, number, number] | null
+            >((acc, p) => {
+              if (!p.bboxIjk) return acc
+              if (!acc) return [...p.bboxIjk]
+              return [
+                Math.min(acc[0], p.bboxIjk[0]),
+                Math.max(acc[1], p.bboxIjk[1]),
+                Math.min(acc[2], p.bboxIjk[2]),
+                Math.max(acc[3], p.bboxIjk[3]),
+                Math.min(acc[4], p.bboxIjk[4]),
+                Math.max(acc[5], p.bboxIjk[5]),
+              ]
+            }, null),
             roiIjk: effectiveRoiIjk ?? null,
             allowedSegmentIds: input.allowedSegmentIds ?? null,
           })
