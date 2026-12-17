@@ -16,6 +16,12 @@ dependencies = [
 [project.scripts]
 medical-spatial-worker = "medical_spatial_engine.worker:main"
 
+# Match the registry recorded in uv.lock even with a user-level default mirror.
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

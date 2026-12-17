@@ -178,6 +178,7 @@ export function resolveAndScrubBootstrap(props: {
     const url = new URL(window.location.href)
     const params = url.searchParams
 
+    const launchSession = /^#sessionToken=(ms_browser_[A-Za-z0-9_-]+)$/.exec(url.hash)?.[1]
     urlBaseUrl =
       params.get("apiBaseUrl")?.trim() ||
       params.get("baseUrl")?.trim() ||
@@ -236,7 +237,14 @@ export function resolveAndScrubBootstrap(props: {
       }
     }
 
-    if (params.has("token") || params.has("sessionToken")) {
+    if (launchSession) {
+      // Local launches always use the serving origin, even after a previous remote connection.
+      urlBaseUrl = ""
+      urlWorkspaceId = ""
+      urlSessionToken = launchSession
+      url.hash = ""
+    }
+    if (launchSession || params.has("token") || params.has("sessionToken")) {
       params.delete("token")
       params.delete("sessionToken")
       scrubbedUrlToken = true

@@ -189,6 +189,20 @@ async function probeServesHtml(baseUrl: string): Promise<boolean> {
   }
 }
 
+export function localBrowserCredential(allowedWorkspaces: string[], origin: string): IssueCredentialInput {
+  return {
+    principal: {
+      actorId: "studio-local-operator",
+      actorType: "human",
+      principalKind: "browser",
+      origin,
+      allowedWorkspaces,
+      allowedProjects: ["*"],
+      permissions: Object.values(SERVICE_PERMISSIONS),
+    },
+  }
+}
+
 function buildInitialCredentials(params: {
   readonly workspaceId: string
   readonly origin: string
@@ -208,15 +222,7 @@ function buildInitialCredentials(params: {
 
   const creds: IssueCredentialInput[] = [
     {
-      principal: {
-        actorId: "studio-local-operator",
-        actorType: "human",
-        principalKind: "browser",
-        origin: params.origin,
-        allowedWorkspaces: [params.workspaceId, "*"],
-        allowedProjects: ["*"],
-        permissions: allPerms,
-      },
+      ...localBrowserCredential([params.workspaceId, "*"], params.origin),
       ...(params.browserToken ? { token: params.browserToken } : {}),
     },
     {

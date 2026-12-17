@@ -1109,6 +1109,14 @@ describe("@medical-spatial/studio MS-24 workbench, navigation & isolation", () =
     document.documentElement.classList.remove("dark", "light")
   })
 
+  it("opens the local launcher session on this origin and keeps it across reloads", () => {
+    window.history.replaceState(null, "", "/#sessionToken=ms_browser_test")
+    const launch = resolveAndScrubBootstrap({})
+    expect(launch.connection.sessionToken).toBe("ms_browser_test")
+    expect(window.location.hash).toBe("")
+    expect(resolveAndScrubBootstrap({}).connection).toEqual(launch.connection)
+  })
+
   it("scrubs bearer tokens from URL immediately on bootstrap and sanitizes upload filenames", () => {
     window.history.replaceState(
       null,

@@ -9,6 +9,7 @@
     "pnpm": ">=11.0.0"
   },
   "scripts": {
+    "start": "pnpm install --frozen-lockfile && uv sync --directory engine/spatial --locked && pnpm --filter @medical-spatial/server... --filter @medical-spatial/studio... build && node scripts/start-studio.mjs",
     "check:deps": "node scripts/check-deps.mjs",
     "test:deps": "node --test scripts/check-deps.test.mjs",
     "test:default-case-pack": "node --test scripts/default-case-pack.test.mjs",
@@ -28,10 +29,11 @@
     "test:python": "uv run --directory engine/spatial --locked pytest",
     "dev:server": "pnpm --filter @medical-spatial/server dev",
     "dev:host": "pnpm --filter @medical-spatial/host-example dev",
-    "dev:studio": "pnpm --filter @medical-spatial/studio dev"
+    "dev:studio": "pnpm install --frozen-lockfile && uv sync --directory engine/spatial --locked && pnpm -r --filter @medical-spatial/server... --filter \"@medical-spatial/studio^...\" exec tsc -p tsconfig.build.json --incremental --tsBuildInfoFile dist/dev.tsbuildinfo && node scripts/start-studio.mjs --dev"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "open": "11.0.4",
     "playwright-core": "1.66.0",
     "typescript": "~6.0.2",
     "vitest": "5.1.2"

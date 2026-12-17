@@ -1,5 +1,5 @@
 /**
- * Minimal browser-safe EventEmitter shim for Vite 8 / Rolldown builds of
+ * Shared browser-safe EventEmitter shim for Vite 8 / Rolldown builds of
  * `@cornerstonejs/core` (which transitively bundles `xmlbuilder2` via `@kitware/vtk.js`).
  */
 type Listener = (...args: unknown[]) => void

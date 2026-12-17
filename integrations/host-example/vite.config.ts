@@ -9,7 +9,7 @@ const apiTarget = process.env.VITE_API_TARGET ?? "http://127.0.0.1:43101"
 export default defineConfig({
   resolve: {
     alias: {
-      events: resolve(rootDir, "src/shims/events.ts"),
+      events: resolve(rootDir, "../../packages/imaging/src/shims/events.ts"),
     },
   },
   server: {

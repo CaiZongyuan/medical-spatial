@@ -11,12 +11,20 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": resolve(import.meta.dirname, "./src"),
+      events: resolve(import.meta.dirname, "../../packages/imaging/src/shims/events.ts"),
     },
   },
   server: {
     host: "127.0.0.1",
     port,
     strictPort: true,
+    fs: {
+      allow: [
+        import.meta.dirname,
+        resolve(import.meta.dirname, "../../packages"),
+        resolve(import.meta.dirname, "../../node_modules"),
+      ],
+    },
     proxy: {
       "/v1": {
         target: apiTarget,

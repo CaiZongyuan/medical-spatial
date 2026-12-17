@@ -74,11 +74,17 @@ Open `http://127.0.0.1:43102/` in a browser to inspect:
 
 ### 2.4 Studio Web Shell (React + Vite + shadcn UI SDK Base)
 
+Run `pnpm dev:studio` from the repository root for an authenticated Studio tab with React Fast Refresh and CSS hot updates. The launcher checks locked dependencies, incrementally compiles the supporting TypeScript packages and starts Core, its Python worker and Vite. Stop any other service using the same workspace first. Press Enter to reopen Studio or Ctrl+C to stop it.
+
+Vite starts at port 43103 and tries the next available port unless you explicitly set `VITE_PORT`. Core uses an available port by default. Set `MS_SERVER_PORT` to pin it. Restart the command after editing shared packages, Core or Python.
+
+To use a separately managed Core service, set `VITE_API_TARGET`. This starts Vite alone and leaves authentication to the host. For example, run the following from a POSIX shell after building the shared packages.
+
 ```sh
 VITE_PORT=43103 VITE_API_TARGET=http://127.0.0.1:43101 pnpm --filter @medical-spatial/studio dev
 ```
 
-Open `http://127.0.0.1:43103/` to exercise the generated `shadcn --base ui-sdk` components (`Button`, `Badge`, `Tabs`) querying `/v1/health` through public contracts.
+Open `http://127.0.0.1:43103/` and use Core connection settings to enter a session credential issued for that origin.
 
 ## 3. Verifying Degraded States & Recovery
 
