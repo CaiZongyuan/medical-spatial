@@ -855,11 +855,13 @@ UI SDK 组件 Agent Bridge 包装在 `studio/ui-bridge`；不把其内部行为�
 
 ### 11.2 工作台设计
 
-浏览器首次打开研究工作台。外层采用 ClinMesh 内置主题第二项“静雅暖陶” `warm-atelier` 的默认 `clay` 配色，支持浅色与深色。导航栏可收起，进入阅片时默认收起。主影像和差异图例保持中性深色背景。跨检查切换时显式展示项目、检查和修订，避免同一个示例在不同项目的草稿相互影响。[ClinMesh 主题定义](https://github.com/CaiZongyuan/clinmesh/blob/2739b3363c7b6e958ac7cab88d9bb9ee15071f6e/packages/ui/src/appearance/built-in-themes.ts#L212) · [原型走查与验证记录](https://github.com/CaiZongyuan/medical-spatial/issues/1)
+**下一阶段设计**　Studio 普通启动进入研究首页，用户选择案例、打开项目或点击「继续研究」后进入影像工作台。影像工作台支持自由切换工具和按步骤开展专科研究。每项新增功能先核对已有能力、研究任务与验收方法。参见[案例库与启动体验](case-library.md)、[研究模块决策](adr/0008-study-modules.md)和[功能评估与接入指南](feature-development.md)。
+
+外层采用 ClinMesh 内置主题第二项“静雅暖陶” `warm-atelier` 的默认 `clay` 配色，支持浅色与深色。导航栏可收起，进入阅片时默认收起。主影像和差异图例保持中性深色背景。跨检查切换时显式展示项目、检查和修订，避免同一个示例在不同项目的草稿相互影响。[ClinMesh 主题定义](https://github.com/CaiZongyuan/clinmesh/blob/2739b3363c7b6e958ac7cab88d9bb9ee15071f6e/packages/ui/src/appearance/built-in-themes.ts#L212) · [原型走查与验证记录](https://github.com/CaiZongyuan/medical-spatial/issues/1)
 
 | 入口 | 用户任务 | 到达位置 |
 | --- | --- | --- |
-| 工作台 | 新建项目、导入项目包、从最近检查继续 | 项目详情或上次打开的检查 |
+| 研究首页 | 选择案例、新建项目、导入项目包、从最近检查继续 | 项目详情或影像工作台 |
 | 影像库 | 按项目或检查查询，查看切片数、间距、版本和当前状态 | 指定项目内的检查，保留草稿和撤销历史 |
 | 审核队列 | 找到待审核候选，直接核对受影响区域 | 第一处变化所在层，默认单层彩色叠加 |
 | 研究记录 | 查阅历史动作、定位证据和审核结论 | 原检查及对应修订的观察位置 |
@@ -1014,7 +1016,7 @@ medical-spatial/
 
 目录表示逻辑边界，实际发布粒度由独立使用场景决定。推荐 pnpm workspace 与 TypeScript project references。Core、contracts 与 TypeScript SDK 可在纯 Node 环境运行。影像交互包只依赖浏览器、影像库与公开契约，宿主注入数据源。Pi 仅由宿主适配器加载。CI 检查依赖方向，分别验证服务、嵌入包和 Web 构建。SQLite 驱动按锁定的 Node 版本验证事务、迁移、并发和恢复行为。
 
-Coding Agent 规范要求 AGENTS.md 说明目录职责、坐标规则、操作入口、案例获取、测试命令和隐私约束。开发 CLI、schema、SDK 同步更新，API/CLI JSON 输出有契约测试。所有医学算子须有数值定义、错误处理、测试与 provenance。关键架构决策 ADR 记录背景、取舍、后果、验证及演进方式。新增外部参考仓库按需克隆到 `./references/`，以远端地址和提交号记录查阅版本。构建与测试使用声明的包和数据清单，支持在没有参考仓库的机器上运行。
+Coding Agent 规范要求 AGENTS.md 说明目录职责、坐标规则、操作入口、案例获取、测试命令和隐私约束。开发 CLI、schema、SDK 同步更新，API/CLI JSON 输出有契约测试。所有医学算子须有数值定义、错误处理、测试与 provenance。关键架构决策 ADR 记录背景、取舍、后果、验证及演进方式。新增外部参考仓库按需克隆到 `./.references/`，以远端地址和提交号记录查阅版本。构建与测试使用声明的包和数据清单，支持在没有参考仓库的机器上运行。 参见[参考源码与 Agent 接入](feature-development.md#agent-接入与参考源码)。
 
 ### 14.1 用 uv 管理 Python SDK 与 Worker
 
