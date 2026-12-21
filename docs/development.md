@@ -2,6 +2,8 @@
 
 This guide describes how to set up, run, and verify **Medical Spatial Core**, the **Python Spatial Worker**, the **Native DOM Host Example**, and the **Studio UI SDK Shell** in a clean environment.
 
+For new features, use the [feature assessment and integration guide](feature-development.md). The [case library and Studio startup design](case-library.md) applies it to the first planned workflow.
+
 ## Prerequisites
 
 Verified toolchain versions (see `docs/compatibility-matrix.md` for full details):
@@ -85,6 +87,20 @@ VITE_PORT=43103 VITE_API_TARGET=http://127.0.0.1:43101 pnpm --filter @medical-sp
 ```
 
 Open `http://127.0.0.1:43103/` and use Core connection settings to enter a session credential issued for that origin.
+
+### 2.5 Headless Agent submission and Studio review
+
+Run from the repository root after the locked Node and Python setup. The browser step uses Playwright Core. Set `MS_CHROMIUM_PATH` to the local Chromium executable if the default browser location differs. The runner owns its temporary workspace, data directory, loopback ports, browser and worker.
+
+~~~sh
+pnpm --filter @medical-spatial/server... --filter @medical-spatial/studio... --filter @medical-spatial/cli... build
+node scripts/verify-ms42-headless-agent.mjs --out .scratch/agent-handoff/headless.json
+node scripts/verify-ms42-headless-agent.mjs --studio --out .scratch/agent-handoff/recheck/summary.json
+~~~
+
+Each command starts a fresh synthetic case. The second verification runs the entire CLI task first, restarts Core on the same workspace, then launches Studio with a separate reviewer identity. The browser checks the comment, delivery, run and review identifiers, edits and undoes a separate draft, and approves the original candidate. A second restart checks the approved head, voxel equality against the held-out reference and zero replay side effects. The summary and three screenshots stay in the selected output directory. The runner stops the services and deletes its temporary workspace and fixture on exit.
+
+Verified on 2026-12-21 against `f2e1c82` with the extended runner, Node 24.18.0 and Chromium build 1248. Both commands exited 0. The deterministic CLI agent used an intensity threshold on synthetic data. The reviewer used scripted browser actions. The first two browser attempts failed on draft and digest assumptions. Partial adoption records provenance and starts from the review baseline. Undo restores logical mask content, while legacy NIfTI object digests can differ after re-encoding. The final check compares each segment's logical mask digest and voxel count. [NIfTI compatibility](../engine/spatial/src/medical_spatial_engine/history_checkpoint.py#L125) · [Review operation](../packages/core/src/review-operations.ts#L2443)
 
 ## 3. Verifying Degraded States & Recovery
 

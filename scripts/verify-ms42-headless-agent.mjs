@@ -18,7 +18,9 @@
  *
  * Usage:
  *   node scripts/verify-ms42-headless-agent.mjs [--out <summary.json>]
+ *   Append --studio to review the same submission in Chromium after the CLI run.
  */
+import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -179,6 +181,108 @@ function evaluateHeldOut(baseline, candidate, heldOutRef, roi) {
   }
 }
 
+async function reviewInStudio(service, project, { reviewId, runId }, evidenceDir) {
+  const { chromium } = await import("playwright-core")
+  const { localBrowserCredential } = await import("../apps/server/dist/index.js")
+  const workspaceId = service.discovery.workspaceId
+  const credential = localBrowserCredential([workspaceId], service.baseUrl)
+  credential.principal.allowedProjects = ["proj-agent-case"]
+  const { token } = service.authManager.issueCredential(credential)
+  const browser = await chromium.launch({ executablePath: process.env.MS_CHROMIUM_PATH })
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 1050 } })
+    page.setDefaultTimeout(12000)
+    const errors = []
+    page.on("pageerror", (error) => errors.push(error.name))
+    const ui = (id) => page.getByTestId(id)
+    const capture = async (name) => {
+      if (evidenceDir) await page.screenshot({ path: join(evidenceDir, name + ".png") })
+    }
+    const boot = new URL(service.baseUrl)
+    boot.search = new URLSearchParams({ workspaceId, projectId: "proj-agent-case", volumeId: "vol-ct", slice: "2" })
+    boot.hash = "sessionToken=" + token
+    await page.goto(boot.href, { waitUntil: "domcontentloaded" }).catch(() => {
+      throw new Error("Studio failed to load on the restarted Core service")
+    })
+    const axial = ui("mpr-viewport-axial")
+    const openDiff = ui("review-queue-open-diff-" + reviewId)
+    await openDiff.waitFor()
+    const initialSlice = Number(await axial.getAttribute("data-slice-index"))
+    assert.equal(initialSlice, 2)
+    await openDiff.click()
+    const banner = ui("review-diff-banner")
+    await banner.waitFor()
+    assert.equal(await banner.getAttribute("data-review-id"), reviewId)
+    assert.match(await ui("review-diff-candidate-ref").innerText(), /seg-case@2/)
+    const chain = ui("review-diff-citation-chain")
+    assert.equal(await chain.getAttribute("data-comment-id"), "cmt-ms42-ship")
+    assert.equal(await chain.getAttribute("data-delivery-id"), "cdeliv-ms42-ship")
+    assert.equal(await chain.getAttribute("data-run-id"), runId)
+    const reviewSlice = Number(await axial.getAttribute("data-slice-index"))
+    assert.equal(reviewSlice, TARGET_SLICE_Z)
+    await ui("review-diff-segment-row-seg-tumor").waitFor()
+    await capture("01-review")
+
+    // Modify a separate draft and undo the correction before approving the original.
+    await ui("review-adopt-segment-seg-tumor").check()
+    await ui("review-diff-adopt-btn").click()
+    await banner.waitFor({ state: "hidden" })
+    const drafts = await project.drafts.list({ status: "open" })
+    const adopted = drafts.items.filter((draft) => draft.adoptedFromReviewId === reviewId)
+    assert.equal(adopted.length, 1)
+    const draft = adopted[0]
+    assert.equal(draft.authorId, credential.principal.actorId)
+    const inspectDraft = () => project.drafts.inspect(draft.draftId)
+    const tumorCount = (state) => state.segmentSummary.find((s) => s.segmentId === "seg-tumor").voxelCount
+    const before = await inspectDraft()
+    assert.deepEqual(draft.adoptedFromCandidate, { id: "seg-case", revision: 2 })
+    assert.equal(tumorCount(before), 66)
+    await ui("segment-select-seg-tumor").click()
+    await ui("tool-brush-btn").click()
+    await ui("single-slice-refine-view").waitFor()
+    await ui("slice-slider").fill(String(TARGET_SLICE_Z))
+    await ui("brush-radius-slider").fill("1")
+    const pos = await axial.evaluate((el) => {
+      const d = el.dataset
+      return {
+        x: Number(d.drawX) + 16.5 * Number(d.drawW) / Number(d.imgW),
+        y: Number(d.drawY) + 11.5 * Number(d.drawH) / Number(d.imgH),
+      }
+    })
+    await ui("axial-slice-canvas").click({ position: pos })
+    await ui("tool-undo-btn").click({ trial: true })
+    const edited = await inspectDraft()
+    assert.equal(tumorCount(edited), 71)
+    await capture("02-edit")
+    await ui("tool-undo-btn").click()
+    await ui("tool-redo-btn").click({ trial: true })
+    const restored = await inspectDraft()
+    // NIfTI import can alias the object digest to the logical mask digest.
+    // Compare decoded voxel content across import and edit representations.
+    const maskSummary = (state) => state.segmentSummary.map(
+      ({ segmentId, voxelCount, logicalMaskSha256 }) => ({ segmentId, voxelCount, logicalMaskSha256 }),
+    )
+    assert.deepEqual(maskSummary(restored), maskSummary(before))
+    assert.equal((await project.reviews.getApprovedHead("seg-case")).approvedHead, null)
+    await openDiff.click()
+    await banner.waitFor()
+    await ui("review-verdict-reason-input").fill("合成案例复核通过，缺口补齐，区域外无改动。")
+    await ui("review-diff-approve-btn").click()
+    await ui("review-diff-resolved-summary").waitFor()
+    const { approvedHead } = await project.reviews.getApprovedHead("seg-case")
+    assert.deepEqual(approvedHead, { id: "seg-case", revision: 2 })
+    await capture("03-approved")
+    assert.deepEqual(errors, [])
+    return {
+      initialSlice, reviewSlice, reviewId, runId, approvedHead, draftId: draft.draftId,
+      tumorVoxelsBefore: tumorCount(before), tumorVoxelsEdited: tumorCount(edited),
+      tumorVoxelsRestored: tumorCount(restored),
+    }
+  } finally {
+    await browser.close()
+  }
+}
+
 async function main() {
   const outIdx = process.argv.indexOf("--out")
   const outPath = outIdx >= 0 ? process.argv[outIdx + 1] : null
@@ -247,7 +351,7 @@ async function main() {
     })
 
     const workspaceId = "ws-ms42-ship"
-    svc = await ensureWorkspaceService({
+    const serviceOptions = {
       workspaceDir: wsDir,
       workspaceId,
       hostName: "ms42-ship-host",
@@ -283,7 +387,8 @@ async function main() {
           },
         },
       ],
-    })
+    }
+    svc = await ensureWorkspaceService(serviceOptions)
     if (svc.role !== "owner") throw new Error("Expected owned workspace service.")
 
     const clinicianToken = svc.issuedCredentials[0].token
@@ -638,6 +743,49 @@ async function main() {
       },
       transcriptCount: transcript.length,
       transcript,
+    }
+
+    if (process.argv.includes("--studio")) {
+      assert.equal(evalMetrics.candidateDice, 1)
+      assert.equal(evalMetrics.outOfRoiChangedVoxels, 0)
+      assert.equal(indepReview.review.status, "pending")
+      assert.ok(Object.values(summary.boundaryProbes).every(Boolean))
+      const stats = obsBundle.json.data.items.find((item) => item.itemId === "vol").result
+      const baseline = stats.segments.find((segment) => segment.segmentId === "seg-tumor")
+      const candidate = candInspect.segments.find((segment) => segment.segmentId === "seg-tumor")
+      assert.equal(baseline.voxelCount, evalMetrics.baseVoxels)
+      assert.equal(candidate.voxelCount, evalMetrics.candVoxels)
+      assert.equal(baseline.volumeMl, 0.09504)
+      assert.equal(candidate.volumeMl, 0.108)
+      const restart = async () => {
+        await svc.stop()
+        svc = await ensureWorkspaceService({ ...serviceOptions, webDir: resolve(REPO_ROOT, "apps/studio/dist") })
+        assert.equal(svc.role, "owner")
+        return createClient({ baseUrl: svc.baseUrl, token: svc.issuedCredentials[0].token, workspaceId })
+          .projects.open("proj-agent-case")
+      }
+      const reader = await restart()
+      const evidenceDir = outPath ? dirname(resolve(outPath)) : null
+      if (evidenceDir) mkdirSync(evidenceDir, { recursive: true })
+      const handoff = await reviewInStudio(svc, reader, summary, evidenceDir)
+      const after = await restart()
+      const verdict = await after.reviews.inspect(reviewId)
+      assert.equal(verdict.review.status, "approved")
+      assert.deepEqual((await after.reviews.getApprovedHead("seg-case")).approvedHead, handoff.approvedHead)
+      const finalMask = await after.segmentations.readMask("seg-case", 2, { segmentId: "seg-tumor", zRange: [0, NZ] })
+      assert.deepEqual(unpackFull3d(finalMask), heldOutMask)
+      const replay = await after.runs.replay({ runId })
+      assert.equal(replay.replayStatus, "complete")
+      assert.ok(Object.values(replay.sideEffects).every((count) => count === 0))
+      summary.studioUsed = true
+      summary.studioHandoff = {
+        ...handoff,
+        baselineVolumeMl: baseline.volumeMl,
+        candidateVolumeMl: candidate.volumeMl,
+        restartVerdict: verdict.review.status,
+        restartMaskMatchesReference: true,
+        replaySideEffects: replay.sideEffects,
+      }
     }
 
     const serialized = `${JSON.stringify(summary, null, 2)}\n`
