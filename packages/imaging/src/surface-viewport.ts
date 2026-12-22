@@ -305,7 +305,7 @@ export class Surface3DViewport {
   private lastPointerY = 0
   private onCameraChange: ((orbit: CameraOrbitState) => void) | null = null
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, private readonly localPreview = false) {
     this.container = container
     this.container.style.position = "relative"
 
@@ -371,7 +371,7 @@ export class Surface3DViewport {
     return total
   }
 
-  setSurfaces(inputs: readonly SurfaceMeshInput[]): void {
+  setSurfaces(inputs: readonly (SurfaceMeshInput | Omit<SurfaceMeshInput, "maskVolumeMm3" | "surfaceEnclosedVolumeMm3">)[]): void {
     if (this.disposed) return
     this.clearMeshes()
 
@@ -640,7 +640,7 @@ export class Surface3DViewport {
 
     ctx.fillStyle = "rgba(218, 232, 245, 0.9)"
     ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace"
-    ctx.fillText("3D LPS SURFACE (VTK Flying Edges)", 10, 18)
+    ctx.fillText(this.localPreview ? "Medical Spatial · CT preview" : "3D LPS SURFACE (VTK Flying Edges)", 10, 18)
 
     let y = 34
     for (const mesh of this.meshes.values()) {
@@ -667,7 +667,7 @@ export class Surface3DViewport {
       ctx.fillText(landmarkText, 10, height - 12)
     }
 
-    if (width >= 440) {
+    if (width >= 440 && !this.localPreview) {
       ctx.fillStyle = "rgba(180, 198, 218, 0.85)"
       ctx.fillText("L/P/S · Drag orbit · Wheel zoom", width - 205, height - 12)
     }

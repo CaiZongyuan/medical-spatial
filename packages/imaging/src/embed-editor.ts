@@ -1,3 +1,4 @@
+import { type PixelBbox, pixelToPoint, rasterizeBrushSegment, roundCoord } from "./brush.js"
 import {
   type ArtifactRef,
   type RegularGrid,
@@ -302,13 +303,6 @@ export interface OpenEmbedStudyOptions {
   readonly adapter?: EmbedEditorAdapter
 }
 
-interface PixelBbox {
-  minU: number
-  minV: number
-  maxU: number
-  maxV: number
-}
-
 interface ActiveStrokeCapture {
   readonly draftId: string
   readonly pinnedDraftHead: ArtifactRef
@@ -380,11 +374,6 @@ function nowMs(): number {
     : Date.now()
 }
 
-function roundCoord(value: number): number {
-  const rounded = Math.round(value * 1e6) / 1e6
-  return rounded === 0 ? 0 : rounded
-}
-
 function createId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`
 }
@@ -424,95 +413,8 @@ function computeAxialObservation(
   }
 }
 
-function pixelToLpsWithObservation(
-  obs: StrokeObservationMapping,
-  u: number,
-  v: number,
-): Vec3 {
-  return [
-    roundCoord(obs.originLPS[0] + u * obs.stepULPS[0] + v * obs.stepVLPS[0]),
-    roundCoord(obs.originLPS[1] + u * obs.stepULPS[1] + v * obs.stepVLPS[1]),
-    roundCoord(obs.originLPS[2] + u * obs.stepULPS[2] + v * obs.stepVLPS[2]),
-  ]
-}
-
-function vec3Norm(v: Vec3): number {
-  return Math.hypot(v[0], v[1], v[2])
-}
-
-/**
- * Rasterizes a stroke segment in physical mm onto a 2D axial preview bitmap.
- * Uses the pinned observation mapping so preview closely matches Core's LPS rasterizer
- * while remaining strictly local (zero HTTP calls).
- */
-function rasterizeSegmentPreviewMm(
-  mask: Uint8Array,
-  width: number,
-  height: number,
-  obs: StrokeObservationMapping,
-  p0: Vec2,
-  p1: Vec2,
-  radiusMm: number,
-): { readonly addedCount: number; readonly bbox: PixelBbox | null } {
-  const spacingU = Math.max(1e-6, vec3Norm(obs.stepULPS))
-  const spacingV = Math.max(1e-6, vec3Norm(obs.stepVLPS))
-  const padU = Math.ceil(radiusMm / spacingU) + 1
-  const padV = Math.ceil(radiusMm / spacingV) + 1
-
-  const minU = Math.max(0, Math.floor(Math.min(p0[0], p1[0])) - padU)
-  const maxU = Math.min(width - 1, Math.ceil(Math.max(p0[0], p1[0])) + padU)
-  const minV = Math.max(0, Math.floor(Math.min(p0[1], p1[1])) - padV)
-  const maxV = Math.min(height - 1, Math.ceil(Math.max(p0[1], p1[1])) + padV)
-
-  const a = pixelToLpsWithObservation(obs, p0[0], p0[1])
-  const b = pixelToLpsWithObservation(obs, p1[0], p1[1])
-  const abx = b[0] - a[0]
-  const aby = b[1] - a[1]
-  const abz = b[2] - a[2]
-  const abLenSq = abx * abx + aby * aby + abz * abz
-  const rSq = radiusMm * radiusMm
-
-  let addedCount = 0
-  let hitMinU = width
-  let hitMinV = height
-  let hitMaxU = -1
-  let hitMaxV = -1
-
-  for (let v = minV; v <= maxV; v += 1) {
-    const rowOff = v * width
-    for (let u = minU; u <= maxU; u += 1) {
-      if (mask[rowOff + u] === 1) continue
-      const wx = obs.originLPS[0] + u * obs.stepULPS[0] + v * obs.stepVLPS[0]
-      const wy = obs.originLPS[1] + u * obs.stepULPS[1] + v * obs.stepVLPS[1]
-      const wz = obs.originLPS[2] + u * obs.stepULPS[2] + v * obs.stepVLPS[2]
-
-      let t = 0
-      if (abLenSq > 1e-12) {
-        t = ((wx - a[0]) * abx + (wy - a[1]) * aby + (wz - a[2]) * abz) / abLenSq
-        if (t < 0) t = 0
-        else if (t > 1) t = 1
-      }
-      const dx = wx - (a[0] + t * abx)
-      const dy = wy - (a[1] + t * aby)
-      const dz = wz - (a[2] + t * abz)
-      if (dx * dx + dy * dy + dz * dz <= rSq) {
-        mask[rowOff + u] = 1
-        addedCount += 1
-        if (u < hitMinU) hitMinU = u
-        if (u > hitMaxU) hitMaxU = u
-        if (v < hitMinV) hitMinV = v
-        if (v > hitMaxV) hitMaxV = v
-      }
-    }
-  }
-
-  return {
-    addedCount,
-    bbox:
-      addedCount > 0
-        ? { minU: hitMinU, minV: hitMinV, maxU: hitMaxU, maxV: hitMaxV }
-        : null,
-  }
+function brushPlane(obs: StrokeObservationMapping) {
+  return { origin: obs.originLPS, stepU: obs.stepULPS, stepV: obs.stepVLPS }
 }
 
 function mergeBbox(a: PixelBbox | null, b: PixelBbox | null): PixelBbox | null {
@@ -1026,13 +928,13 @@ export class EmbedAnnotationEditor {
     const operation: StrokeOperation = this.tool === "erase" ? "erase" : "paint"
     const previewMask = new Uint8Array(width * height)
     const ptPx: Vec2 = [roundCoord(u), roundCoord(v)]
-    const ptLps = pixelToLpsWithObservation(pinnedObs, ptPx[0], ptPx[1])
+    const ptLps = pixelToPoint(brushPlane(pinnedObs), ptPx[0], ptPx[1])
 
-    const initialHit = rasterizeSegmentPreviewMm(
+    const initialHit = rasterizeBrushSegment(
       previewMask,
       width,
       height,
-      pinnedObs,
+      brushPlane(pinnedObs),
       ptPx,
       ptPx,
       this.radiusMm,
@@ -1103,15 +1005,15 @@ export class EmbedAnnotationEditor {
     }
 
     const ptPx: Vec2 = [u, v]
-    const ptLps = pixelToLpsWithObservation(stroke.observation, u, v)
+    const ptLps = pixelToPoint(brushPlane(stroke.observation), u, v)
     stroke.pointsPixel.push(ptPx)
     stroke.pointsLPS.push(ptLps)
 
-    const hit = rasterizeSegmentPreviewMm(
+    const hit = rasterizeBrushSegment(
       stroke.previewMask,
       stroke.width,
       stroke.height,
-      stroke.observation,
+      brushPlane(stroke.observation),
       prev,
       ptPx,
       stroke.radiusMm,

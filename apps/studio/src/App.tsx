@@ -191,6 +191,7 @@ function StudioWorkbenchShell({
   const embedBridgeRef = React.useRef<StudioEmbedBridge | null>(null)
   const embedSessionIdRef = React.useRef<string | null>(null)
   const embedOpenGenRef = React.useRef<number>(0)
+  const embeddedView = React.useRef<((index?: number) => { sliceIndex: number; sliceCount: number } | null) | null>(null)
   const [embedSessionIdState, setEmbedSessionIdState] = React.useState<string | null>(
     null,
   )
@@ -264,6 +265,7 @@ function StudioWorkbenchShell({
   const [searchOpen, setSearchOpen] = React.useState(false)
   const [connectionOpen, setConnectionOpen] = React.useState(false)
   const [importDialogState, setImportDialogState] = React.useState<{
+    readonly importFiles?: readonly File[]
     readonly open: boolean
     readonly projectId: string | null
     readonly targetVolumeRef: ArtifactRef | null
@@ -1460,6 +1462,15 @@ function StudioWorkbenchShell({
         return
       }
 
+      if (payload.importFiles?.length) {
+        setImportDialogState({
+          open: true,
+          projectId: payload.projectId,
+          targetVolumeRef: null,
+          targetVolumeName: null,
+          importFiles: payload.importFiles,
+        })
+      }
       const matchedStudy = payload.volumeRef
         ? detail.studies.find(
             (s) =>
@@ -1579,6 +1590,7 @@ function StudioWorkbenchShell({
       ...(embedParentWindow !== undefined ? { parentWindow: embedParentWindow } : {}),
       handlers: {
         onOpen: handleEmbedOpen,
+        view: index => embeddedView.current?.(index) ?? null,
         onFocusComment: handleEmbedFocusComment,
         getUnsavedState: () => ({
           projectId: activeStudyTargetRef.current?.projectId ?? null,
@@ -1709,6 +1721,21 @@ function StudioWorkbenchShell({
         ? "project"
         : "workbench"
       : activeView
+
+  React.useLayoutEffect(() => {
+    if (!bootstrap.embed.enabled || effectiveView !== "study" || !activeStudy || importDialogState.open) return
+    embeddedView.current = index => {
+      const target = activeStudyTargetRef.current
+      const { projectId, volumeRef, sliceCount } = activeStudy
+      if (!target || target.volumeId !== volumeRef.id || target.projectId !== projectId) return null
+      if (index !== undefined) {
+        if (index >= sliceCount || unsavedGuardRef.current.dirty) return null
+        handleStudySliceChange(projectId, volumeRef.id, index)
+      }
+      return { sliceIndex: index ?? target.sliceIndex, sliceCount }
+    }
+    return () => { embeddedView.current = null }
+  }, [activeStudy, bootstrap.embed.enabled, effectiveView, handleStudySliceChange, importDialogState.open])
 
   const railCollapsed =
     effectiveView === "study"
@@ -3373,8 +3400,16 @@ function StudioWorkbenchShell({
 
       <ImportDialog
         open={importDialogState.open}
+        initialFiles={importDialogState.importFiles}
+        targetGrid={authorizedStudies.find(study =>
+          study.projectId === importDialogState.projectId &&
+          study.volumeRef.id === importDialogState.targetVolumeRef?.id &&
+          study.volumeRef.revision === importDialogState.targetVolumeRef.revision
+        )?.regularGrid}
         onOpenChange={(open) =>
-          setImportDialogState((prev) => ({ ...prev, open }))
+          setImportDialogState((prev) => open ? { ...prev, open } : {
+            open: false, projectId: null, targetVolumeRef: null, targetVolumeName: null,
+          })
         }
         client={client}
         workspaceId={resolvedWorkspaceId}

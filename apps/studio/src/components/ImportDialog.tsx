@@ -7,7 +7,8 @@ import {
   LayersIcon,
   RefreshCwIcon,
 } from "lucide-react"
-import type { ArtifactRef, ProjectSummary } from "@medical-spatial/contracts"
+import { blankMaskFile } from "@/lib/blank-mask"
+import type { ArtifactRef, ProjectSummary, RegularGrid } from "@medical-spatial/contracts"
 import type { MedicalSpatialClient } from "@medical-spatial/sdk"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -24,6 +25,8 @@ import {
 import type { StudioDiagnosticError } from "@/lib/studio-types"
 
 export interface ImportDialogProps {
+  readonly targetGrid?: RegularGrid | undefined
+  readonly initialFiles?: readonly File[] | undefined
   readonly open: boolean
   readonly onOpenChange: (open: boolean) => void
   readonly client: MedicalSpatialClient | null
@@ -45,6 +48,8 @@ export function ImportDialog({
   defaultProjectId,
   targetVolumeRef = null,
   targetVolumeName = null,
+  targetGrid,
+  initialFiles,
   onImportSuccess,
   onReturnToProject,
 }: ImportDialogProps) {
@@ -58,6 +63,8 @@ export function ImportDialog({
       defaultProjectId={defaultProjectId}
       targetVolumeRef={targetVolumeRef}
       targetVolumeName={targetVolumeName}
+      initialFiles={initialFiles}
+      targetGrid={targetGrid}
       onImportSuccess={onImportSuccess}
       onReturnToProject={onReturnToProject}
     />
@@ -72,6 +79,8 @@ function ImportDialogInner({
   defaultProjectId,
   targetVolumeRef = null,
   targetVolumeName = null,
+  targetGrid,
+  initialFiles,
   onImportSuccess,
   onReturnToProject,
 }: Omit<ImportDialogProps, "open">) {
@@ -81,7 +90,8 @@ function ImportDialogInner({
       : (projects[0]?.projectId ?? ""),
   )
   const [studyName, setStudyName] = React.useState("")
-  const [ctFiles, setCtFiles] = React.useState<File[]>([])
+  const [ctFiles, setCtFiles] = React.useState<File[]>(() => Array.from(initialFiles ?? []))
+  const [blank, setBlank] = React.useState(false)
   const [segFile, setSegFile] = React.useState<File | null>(null)
   const [isImporting, setIsImporting] = React.useState(false)
   const [progress, setProgress] = React.useState<StreamingImportProgress | null>(null)
@@ -103,7 +113,7 @@ function ImportDialogInner({
     Boolean(workspaceId) &&
     Boolean(selectedProjectId) &&
     !isImporting &&
-    (segOnlyMode ? Boolean(segFile) : ctFiles.length > 0)
+    (segOnlyMode ? Boolean(segFile || (blank && targetGrid)) : ctFiles.length > 0)
 
   const runImport = async (event?: React.FormEvent) => {
     event?.preventDefault()
@@ -127,7 +137,9 @@ function ImportDialogInner({
         projectId: selectedProjectId,
         studyName: studyName.trim() || undefined,
         ctFiles: segOnlyMode ? [] : ctFiles,
-        segFile,
+        segFile: blank && segOnlyMode && targetGrid
+          ? await blankMaskFile(targetGrid, controller.signal)
+          : segFile,
         targetVolumeRef,
         signal: controller.signal,
         onProgress: (step) => {
@@ -282,16 +294,24 @@ function ImportDialogInner({
                   : "匹配分割文件（可选：BINARY DICOM SEG `.dcm` 或 NIfTI 掩膜）"}
               </span>
             </div>
-            {segFile ? (
+            {segFile && !blank ? (
               <Badge variant="secondary" data-testid="import-seg-selected">
                 {segFile.name}
               </Badge>
             ) : null}
           </div>
+          {segOnlyMode && targetGrid && (
+            <Button type="button" variant={blank ? "default" : "outline"} size="sm"
+              disabled={isImporting} aria-pressed={blank} data-testid="blank-mask-btn"
+              onClick={() => { setBlank(!blank); setError(null) }}>
+              {blank ? "已选空白分割 · 改用文件" : "按当前 CT 的网格创建空白分割"}
+            </Button>
+          )}
           <input
+            hidden={blank}
             type="file"
             accept=".dcm,.DCM,.nii,.nii.gz,.gz,application/dicom"
-            disabled={isImporting}
+            disabled={isImporting || blank}
             data-testid="import-seg-file-input"
             onChange={(event) => {
               const picked = event.target.files?.[0] ?? null

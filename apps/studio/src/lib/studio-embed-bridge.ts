@@ -22,6 +22,8 @@ export interface StudioEmbedBootConfig {
 }
 
 export interface EmbedOpenPayload {
+  /** Prefill the import dialog only. Upload starts on the user's submit. */
+  readonly importFiles?: readonly File[]
   readonly projectId: string
   readonly workspaceId?: string
   readonly volumeRef?: ArtifactRef
@@ -98,6 +100,7 @@ export interface EmbedErrorPayload {
 export type StudioEmbedOutboundType =
   | "ready"
   | "frameShown"
+  | "viewState"
   | "dirtyChanged"
   | "revisionCommitted"
   | "commentCreated"
@@ -117,6 +120,7 @@ export interface StudioEmbedOutboundEnvelope<T = unknown> {
 }
 
 export interface StudioEmbedBridgeHandlers {
+  readonly view?: (sliceIndex?: number) => { sliceIndex: number; sliceCount: number } | null
   readonly onOpen: (
     payload: EmbedOpenPayload,
     ctx: { readonly sessionId: string; readonly requestId?: string },
@@ -334,6 +338,7 @@ export class StudioEmbedBridge {
         open: true,
         focusComment: true,
         queryUnsavedState: true,
+        view: Boolean(this.handlers.view),
         closeCheck: true,
         readOnly: this.readOnly,
       },
@@ -481,6 +486,19 @@ export class StudioEmbedBridge {
         ? (data.payload as Record<string, unknown>)
         : {}
 
+    if (commandType === "view" && this.handlers.view) {
+      const index = payloadObj.sliceIndex
+      const valid = index === undefined || (typeof index === "number" && Number.isSafeInteger(index) && index >= 0)
+      const view = valid ? this.handlers.view(index as number | undefined) : null
+      if (!view) {
+        this.emitError({ code: "INVALID_ARGUMENT", message: "No active view or invalid slice.", retryable: false, commandType }, requestId)
+        return
+      }
+      this.acceptedCommandCount += 1
+      this.postToParent("viewState", view, requestId)
+      return
+    }
+
     if (commandType === "queryUnsavedState") {
       this.acceptedCommandCount += 1
       const snap = this.handlers.getUnsavedState()
@@ -564,7 +582,23 @@ export class StudioEmbedBridge {
         segmentationRef = parsedSeg
       }
 
+      const files = payloadObj.importFiles
+      if (files !== undefined && (
+        this.readOnly || payloadObj.readOnly === true || !Array.isArray(files) || !files.length ||
+        files.length > 10000 || typeof File === "undefined" ||
+        !files.every(file => file instanceof File && file.size > 0) ||
+        files.reduce((total, file) => total + file.size, 0) > 256 * 1024 * 1024
+      )) {
+        this.emitError({
+          code: "INVALID_ARGUMENT",
+          message: "Unable to prefill study import for this session.",
+          retryable: false,
+          commandType: "open",
+        }, requestId)
+        return
+      }
       const openPayload: EmbedOpenPayload = {
+        ...(Array.isArray(files) ? { importFiles: files } : {}),
         projectId,
         ...(typeof payloadObj.workspaceId === "string" && payloadObj.workspaceId.trim()
           ? { workspaceId: payloadObj.workspaceId.trim() }

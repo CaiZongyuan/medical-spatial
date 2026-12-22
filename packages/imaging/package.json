@@ -27,6 +27,16 @@
       "import": "./dist/stroke-commit-queue.js",
       "default": "./dist/stroke-commit-queue.js"
     },
+    "./brush": {
+      "types": "./dist/brush.d.ts",
+      "import": "./dist/brush.js",
+      "default": "./dist/brush.js"
+    },
+    "./ct-stack": {
+      "types": "./dist/ct-stack.d.ts",
+      "import": "./dist/ct-stack.js",
+      "default": "./dist/ct-stack.js"
+    },
     "./surface-viewport": {
       "types": "./dist/surface-viewport.d.ts",
       "import": "./dist/surface-viewport.js",

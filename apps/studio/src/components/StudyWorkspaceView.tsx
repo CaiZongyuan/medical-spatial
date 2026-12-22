@@ -4175,7 +4175,7 @@ export function StudyWorkspaceView({
               data-testid="study-import-seg-btn"
             >
               <UploadIcon data-icon="inline-start" />
-              导入 SEG
+              {activeSeg ? "导入 SEG" : "新建或导入分割"}
             </Button>
           </div>
 

@@ -10,6 +10,8 @@
   },
   "scripts": {
     "start": "pnpm install --frozen-lockfile && uv sync --directory engine/spatial --locked && pnpm --filter @medical-spatial/server... --filter @medical-spatial/studio... build && node scripts/start-studio.mjs",
+    "host:prepare": "pnpm install --frozen-lockfile && uv sync --directory engine/spatial --locked && pnpm --filter @medical-spatial/server... --filter @medical-spatial/studio... --filter @medical-spatial/host build && pnpm --filter @medical-spatial/host pack --pack-destination .scratch/host",
+    "host:example": "pnpm --filter @medical-spatial/host example",
     "check:deps": "node scripts/check-deps.mjs",
     "test:deps": "node --test scripts/check-deps.test.mjs",
     "test:default-case-pack": "node --test scripts/default-case-pack.test.mjs",
