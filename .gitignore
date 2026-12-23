@@ -11,6 +11,7 @@
 !.env.example
 .worktrees/
 .scratch/
+.data/
 node_modules/
 dist/
 .venv/

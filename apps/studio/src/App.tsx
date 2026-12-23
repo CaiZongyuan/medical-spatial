@@ -2,6 +2,7 @@ import * as React from "react"
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
+  BotIcon,
   ChevronRightIcon,
   ClockIcon,
   EyeIcon,
@@ -20,7 +21,9 @@ import {
   ScanIcon,
   SearchIcon,
   ServerIcon,
+  SettingsIcon,
   SunIcon,
+  TerminalIcon,
   UploadIcon,
 } from "lucide-react"
 import type {
@@ -29,6 +32,7 @@ import type {
   ProjectSummary,
   ReviewRequestRecord,
 } from "@medical-spatial/contracts"
+import { CaseDirectoryView } from "@/components/CaseDirectoryView"
 import { ConnectionDialog } from "@/components/ConnectionDialog"
 import { CreateProjectDialog } from "@/components/CreateProjectDialog"
 import { GlobalSearchDialog } from "@/components/GlobalSearchDialog"
@@ -46,7 +50,28 @@ import {
   StudyWorkspaceView,
   type StudyUnsavedGuardState,
 } from "@/components/StudyWorkspaceView"
+import {
+  StudioClinMeshAgentSidebar,
+  type StudioAgentExternalPrompt,
+} from "@/components/StudioClinMeshAgentSidebar"
+import { StudioAgentPresenceOverlay } from "@/components/agent/StudioAgentPresenceOverlay"
+import { StudioSettingsView } from "@/components/settings/StudioSettingsView"
+import type { StudioSettingsSectionId } from "@/components/settings/SettingsLayoutPrimitives"
+import { useStudioSettings } from "@/lib/studio-settings-store"
+import {
+  applyBrandingToDocument,
+  fetchStudioBranding,
+  useStudioBranding,
+} from "@/lib/studio-branding-store"
 import { UnsavedLeaveDialog } from "@/components/UnsavedLeaveDialog"
+import {
+  clickDiscoveredUiControl,
+  type StudioAgentBridgeController,
+  type StudioAgentPresenceState,
+  type StudioAgentUiCommand,
+  type StudioPlatformViewContext,
+  type StudioUiCommandExecutionResult,
+} from "@/lib/studio-agent-orchestration"
 import {
   ThemeProvider,
   useOptionalTheme,
@@ -162,6 +187,26 @@ function StudioWorkbenchShell({
   readOnly,
 }: StudioAppProps) {
   const { theme, setTheme } = useTheme()
+  const studioSettings = useStudioSettings()
+  const studioBranding = useStudioBranding()
+
+  React.useEffect(() => {
+    applyBrandingToDocument(studioBranding)
+  }, [studioBranding])
+
+  React.useEffect(() => {
+    if (typeof document === "undefined") return
+    const root = document.documentElement
+    root.style.fontSize = `${studioSettings.appearance.fontSizePx}px`
+    if (studioSettings.appearance.reducedMotion) {
+      root.setAttribute("data-reduced-motion", "true")
+    } else {
+      root.removeAttribute("data-reduced-motion")
+    }
+  }, [
+    studioSettings.appearance.fontSizePx,
+    studioSettings.appearance.reducedMotion,
+  ])
 
   // Resolve URL bootstrap & scrub bearer/session tokens immediately before first paint.
   const [bootstrap] = React.useState(() =>
@@ -191,6 +236,8 @@ function StudioWorkbenchShell({
   const embedBridgeRef = React.useRef<StudioEmbedBridge | null>(null)
   const embedSessionIdRef = React.useRef<string | null>(null)
   const embedOpenGenRef = React.useRef<number>(0)
+  const studyOperation = React.useRef<import("@/lib/studio-embed-bridge").StudyOperation | null>(null)
+  const allowStudyOperation = React.useRef(false)
   const embeddedView = React.useRef<((index?: number) => { sliceIndex: number; sliceCount: number } | null) | null>(null)
   const [embedSessionIdState, setEmbedSessionIdState] = React.useState<string | null>(
     null,
@@ -199,6 +246,11 @@ function StudioWorkbenchShell({
   const [connection, setConnection] = React.useState<StudioConnectionConfig>(
     bootstrap.connection,
   )
+  React.useEffect(() => {
+    void fetchStudioBranding(connection, fetchImpl).catch(() => {
+      // Non-fatal: keep cached/default branding when Core is offline
+    })
+  }, [connection, fetchImpl])
   const [snapshot, setSnapshot] = React.useState<StudioWorkspaceSnapshot | null>(
     null,
   )
@@ -250,9 +302,29 @@ function StudioWorkbenchShell({
     StudioRecentPosition[]
   >([])
   const [userSidebarCollapsed, setUserSidebarCollapsed] = React.useState(false)
+  const [settingsInitialSection, setSettingsInitialSection] =
+    React.useState<StudioSettingsSectionId>("agent-models")
   const [studyRailOverride, setStudyRailOverride] = React.useState<
     boolean | null
   >(null)
+  const [agentSidebarOpen, setAgentSidebarOpen] = React.useState(false)
+  const [agentSidebarRunning, setAgentSidebarRunning] = React.useState(false)
+  const [agentExternalPrompt, setAgentExternalPrompt] =
+    React.useState<StudioAgentExternalPrompt | null>(null)
+  const [localAiSegSheetOpen, setLocalAiSegSheetOpen] = React.useState(false)
+  const [agentPresence, setAgentPresence] = React.useState<StudioAgentPresenceState>({
+    active: false,
+    phase: "idle",
+    headline: "",
+    sublabel: null,
+    highlightRect: null,
+    highlightLabel: null,
+  })
+  const agentStopRef = React.useRef<(() => void) | null>(null)
+  const [platformStudyContext, setPlatformStudyContext] =
+    React.useState<StudioPlatformViewContext["study"]>(null)
+  const studyAgentBridgeRef =
+    React.useRef<StudioAgentBridgeController | null>(null)
 
   // Filter states for Research Projects & Imaging Library
   const [projectsFilter, setProjectsFilter] = React.useState("")
@@ -504,7 +576,8 @@ function StudioWorkbenchShell({
               hint.view === "projects" ||
               hint.view === "library" ||
               hint.view === "reviews" ||
-              hint.view === "history")
+              hint.view === "history" ||
+              hint.view === "settings")
           ) {
             nextView = hint.view
             if (hint.view === "reviews" || hint.view === "history") {
@@ -565,7 +638,8 @@ function StudioWorkbenchShell({
                 : (nextSnap.projects[0]?.projectId ?? null)
           } else if (
             persisted.activeView === "projects" ||
-            persisted.activeView === "library"
+            persisted.activeView === "library" ||
+            persisted.activeView === "settings"
           ) {
             nextView = persisted.activeView
           }
@@ -675,11 +749,29 @@ function StudioWorkbenchShell({
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault()
         setSearchOpen((prev) => !prev)
+      } else if ((event.ctrlKey || event.metaKey) && event.key === ",") {
+        event.preventDefault()
+        navigateToTopViewRef.current?.("settings")
+      } else if ((event.ctrlKey || event.metaKey) && event.key === ".") {
+        event.preventDefault()
+        if (!bootstrap.embed.enabled) {
+          setAgentSidebarOpen((prev) => !prev)
+        }
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
+        const target = event.target
+        if (
+          target instanceof HTMLElement &&
+          (target.isContentEditable || target.closest("input, textarea, select"))
+        ) {
+          return
+        }
+        event.preventDefault()
+        setUserSidebarCollapsed((prev) => !prev)
       }
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [])
+  }, [bootstrap.embed.enabled])
 
   // Fetch live project detail with monotonic guard + AbortController so late Project A never overwrites Project B
   const refreshSingleProject = React.useCallback(
@@ -869,28 +961,38 @@ function StudioWorkbenchShell({
     refreshSingleProject,
   ])
 
+  const navigateToTopViewRef = React.useRef<
+    ((view: "cases" | "workbench" | "projects" | "library" | "reviews" | "history" | "settings") => void) | null
+  >(null)
+
   // Navigation helpers (cancel stale project/study loads immediately & guard unconfirmed edits)
   const navigateToTopView = React.useCallback(
-    (view: "workbench" | "projects" | "library" | "reviews" | "history") => {
+    (view: "cases" | "workbench" | "projects" | "library" | "reviews" | "history" | "settings") => {
       const label =
-        view === "workbench"
-          ? "工作台"
-          : view === "projects"
-            ? "研究项目"
-            : view === "library"
-              ? "影像库"
-              : view === "reviews"
-                ? "审核队列"
-                : "研究记录"
+        view === "cases"
+          ? "案例目录"
+          : view === "workbench"
+            ? "工作台"
+            : view === "projects"
+              ? "研究项目"
+              : view === "library"
+                ? "影像库"
+                : view === "reviews"
+                  ? "审核队列"
+                  : view === "settings"
+                    ? "设置"
+                    : "研究记录"
       runWithUnsavedGuard(label, () => {
         projectGenRef.current += 1
         projectAbortRef.current?.abort()
-        activeStudyTargetRef.current = null
         setIsLoadingProjectDetail(false)
         setProjectDetailError(null)
         setStudyRailOverride(null)
         setActiveView(view)
-        setActiveStudyTarget(null)
+        if (view !== "settings") {
+          activeStudyTargetRef.current = null
+          setActiveStudyTarget(null)
+        }
         const scopedProj =
           view === "reviews" || view === "history"
             ? activeProjectId ?? snapshot?.projects[0]?.projectId ?? null
@@ -929,6 +1031,8 @@ function StudioWorkbenchShell({
       userSidebarCollapsed,
     ],
   )
+
+  navigateToTopViewRef.current = navigateToTopView
 
   const navigateToProject = React.useCallback(
     (projectId: string, summaryOverride?: ProjectSummary) => {
@@ -1590,6 +1694,7 @@ function StudioWorkbenchShell({
       ...(embedParentWindow !== undefined ? { parentWindow: embedParentWindow } : {}),
       handlers: {
         onOpen: handleEmbedOpen,
+        operate: async action => allowStudyOperation.current ? studyOperation.current?.(action) ?? null : null,
         view: index => embeddedView.current?.(index) ?? null,
         onFocusComment: handleEmbedFocusComment,
         getUnsavedState: () => ({
@@ -1724,6 +1829,7 @@ function StudioWorkbenchShell({
 
   React.useLayoutEffect(() => {
     if (!bootstrap.embed.enabled || effectiveView !== "study" || !activeStudy || importDialogState.open) return
+    allowStudyOperation.current = true
     embeddedView.current = index => {
       const target = activeStudyTargetRef.current
       const { projectId, volumeRef, sliceCount } = activeStudy
@@ -1734,7 +1840,10 @@ function StudioWorkbenchShell({
       }
       return { sliceIndex: index ?? target.sliceIndex, sliceCount }
     }
-    return () => { embeddedView.current = null }
+    return () => {
+      allowStudyOperation.current = false
+      embeddedView.current = null
+    }
   }, [activeStudy, bootstrap.embed.enabled, effectiveView, handleStudySliceChange, importDialogState.open])
 
   const railCollapsed =
@@ -1821,31 +1930,73 @@ function StudioWorkbenchShell({
       data-embed-session-id={embedSessionIdState ?? ""}
       data-readonly={embedReadOnly ? "true" : "false"}
     >
-      {/* Collapsible Left Navigation Rail (Prototype #1 Warm Atelier) */}
+      {/* Collapsible Left Navigation Rail (Auto-hides to 0px in Study mode; opens as clean 228px slide-over overlay!) */}
+      {effectiveView === "study" && !bootstrap.embed.enabled && !railCollapsed ? (
+        <div
+          aria-hidden="true"
+          onClick={() => toggleRail()}
+          className="fixed inset-0 z-30 bg-black/25 backdrop-blur-[1px]"
+        />
+      ) : null}
       <nav
         aria-label="主导航"
         data-testid="studio-rail"
         data-collapsed={railCollapsed ? "true" : "false"}
-        className={`flex shrink-0 flex-col gap-1 overflow-hidden py-3 transition-[width] duration-150 ${
-          railCollapsed ? "w-[60px] px-2" : "w-[228px] px-3"
-        }`}
+        className={
+          effectiveView === "study" && !bootstrap.embed.enabled
+            ? railCollapsed
+              ? "flex w-0 shrink-0 flex-col gap-1 overflow-hidden border-0 px-0 py-0 transition-[width] duration-150"
+              : "fixed inset-y-0 left-0 z-40 flex w-[228px] shrink-0 flex-col gap-1 overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-3 shadow-2xl"
+            : `flex shrink-0 flex-col gap-1 overflow-hidden py-3 transition-[width] duration-150 ${
+                railCollapsed ? "w-[60px] px-2" : "w-[228px] px-3"
+              }`
+        }
       >
         {/* Brand */}
         <button
           type="button"
+          data-testid="studio-brand-header"
           onClick={() => navigateToTopView("workbench")}
-          title="Medical Spatial · 工作台"
-          className={`mb-3 flex h-9 items-center gap-2.5 rounded-lg text-left font-semibold tracking-tight transition-colors hover:bg-sidebar-accent/70 ${
-            railCollapsed ? "justify-center px-0" : "px-2"
+          title={
+            studioBranding.subtitle
+              ? `${studioBranding.productName} · ${studioBranding.subtitle}`
+              : `${studioBranding.productName} · 工作台`
+          }
+          className={`mb-3 flex min-h-9 items-center gap-2.5 rounded-lg text-left font-semibold tracking-tight transition-colors hover:bg-sidebar-accent/70 ${
+            railCollapsed ? "justify-center px-0 py-1" : "px-2 py-1"
           }`}
         >
-          <span className="studio-logo-mark" aria-hidden="true">
-            <i />
-            <i />
-            <i />
-          </span>
+          {studioBranding.logoDataUrl ? (
+            <img
+              src={studioBranding.logoDataUrl}
+              alt={studioBranding.productName}
+              data-testid="studio-brand-logo-img"
+              className="size-7 shrink-0 rounded-lg object-contain"
+            />
+          ) : (
+            <span className="studio-logo-mark shrink-0" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+          )}
           {!railCollapsed ? (
-            <span className="truncate text-[15px]">Medical Spatial</span>
+            <div className="min-w-0 flex-1">
+              <div
+                className="truncate text-[15px] leading-tight"
+                data-testid="studio-brand-name"
+              >
+                {studioBranding.productName}
+              </div>
+              {studioBranding.subtitle ? (
+                <div
+                  className="mt-0.5 truncate text-[10.5px] font-normal text-muted-foreground"
+                  data-testid="studio-brand-subtitle"
+                >
+                  {studioBranding.subtitle}
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </button>
 
@@ -1871,6 +2022,23 @@ function StudioWorkbenchShell({
         </button>
 
         {/* Primary Navigation Links */}
+        <button
+          type="button"
+          data-testid="nav-cases"
+          title="案例目录"
+          onClick={() => navigateToTopView("cases")}
+          className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+            railCollapsed ? "justify-center px-0" : "px-3"
+          } ${
+            effectiveView === "cases"
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+              : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+          }`}
+        >
+          <TerminalIcon className="size-4 shrink-0" />
+          {!railCollapsed ? <span className="truncate">案例目录</span> : null}
+        </button>
+
         <button
           type="button"
           data-testid="nav-workbench"
@@ -2039,8 +2207,32 @@ function StudioWorkbenchShell({
           <div className="flex-1" />
         )}
 
-        {/* Rail Footer: Theme Toggle & Core Connection */}
+        {/* Rail Footer: Theme Toggle, Settings & Core Connection */}
         <div className="flex flex-col gap-1 border-t border-sidebar-border pt-2">
+          <button
+            type="button"
+            data-testid="nav-settings"
+            title="设置中心 (Ctrl+,)"
+            onClick={() => navigateToTopView("settings")}
+            className={`flex h-9 items-center gap-2.5 rounded-lg text-sm transition-colors ${
+              railCollapsed ? "justify-center px-0" : "px-3"
+            } ${
+              effectiveView === "settings"
+                ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground shadow-xs"
+                : "text-sidebar-foreground hover:bg-sidebar-accent/70"
+            }`}
+          >
+            <SettingsIcon className="size-4 shrink-0" />
+            {!railCollapsed ? (
+              <>
+                <span className="truncate">设置</span>
+                <kbd className="ml-auto rounded border border-border px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  Ctrl ,
+                </kbd>
+              </>
+            ) : null}
+          </button>
+
           <button
             type="button"
             data-testid="theme-toggle"
@@ -2080,8 +2272,13 @@ function StudioWorkbenchShell({
       </nav>
 
       {/* Main Elevated Warm Atelier Paper Shell */}
-      <div className="m-1.5 ml-0 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-border bg-background shadow-xs">
-        {/* Top Sticky Header */}
+      <div
+        className={`m-1.5 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-border bg-background shadow-xs ${
+          effectiveView === "study" && !bootstrap.embed.enabled ? "" : "ml-0"
+        }`}
+      >
+        {/* Top Sticky Header (suppressed in full-Studio Study mode where StudyWorkspaceView owns the single unified 48px header!) */}
+        {effectiveView === "study" && !bootstrap.embed.enabled ? null : (
         <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border px-4">
           <div className="flex min-w-0 items-center gap-2">
             <Button
@@ -2111,6 +2308,12 @@ function StudioWorkbenchShell({
               >
                 工作台
               </button>
+              {effectiveView === "cases" ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">案例目录与 uv 脚本</span>
+                </>
+              ) : null}
               {effectiveView === "projects" ? (
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -2133,6 +2336,12 @@ function StudioWorkbenchShell({
                 <>
                   <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate">研究记录</span>
+                </>
+              ) : null}
+              {effectiveView === "settings" ? (
+                <>
+                  <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">设置中心</span>
                 </>
               ) : null}
               {(effectiveView === "project" || effectiveView === "study") &&
@@ -2189,6 +2398,24 @@ function StudioWorkbenchShell({
                 : healthStatus}
             </Badge>
 
+            {!bootstrap.embed.enabled ? (
+              <Button
+                type="button"
+                variant={agentSidebarOpen ? "default" : "outline"}
+                size="xs"
+                aria-pressed={agentSidebarOpen}
+                data-testid="header-agent-sidebar-toggle"
+                onClick={() => setAgentSidebarOpen((v) => !v)}
+                className="gap-1.5"
+              >
+                <BotIcon className="size-3.5" aria-hidden="true" />
+                <span>AI 助手</span>
+                {agentSidebarRunning ? (
+                  <span className="size-1.5 animate-pulse rounded-full bg-brand-clay" />
+                ) : null}
+              </Button>
+            ) : null}
+
             <Button
               type="button"
               variant="ghost"
@@ -2207,6 +2434,7 @@ function StudioWorkbenchShell({
             </Button>
           </div>
         </header>
+        )}
 
         {/* Main Content Surface */}
         <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -2294,6 +2522,82 @@ function StudioWorkbenchShell({
               </div>
               <Skeleton className="h-32 rounded-xl" />
             </div>
+          ) : null}
+
+          {/* VIEW SETTINGS: CLINMESH-STYLE SETTINGS CENTER */}
+          {effectiveView === "settings" ? (
+            <StudioSettingsView
+              connection={connection}
+              snapshot={snapshot}
+              sidebarCollapsed={userSidebarCollapsed}
+              initialSection={settingsInitialSection}
+              fetchImpl={fetchImpl}
+              onBackToWorkspace={() => {
+                if (activeStudyTarget && activeStudy) {
+                  setActiveView("study")
+                } else {
+                  navigateToTopView("workbench")
+                }
+              }}
+              onToggleSidebarDefault={(nextCollapsed) => {
+                setUserSidebarCollapsed(nextCollapsed)
+                if (resolvedWorkspaceId) {
+                  persistState(resolvedWorkspaceId, {
+                    activeView,
+                    activeProjectId,
+                    activeStudy: activeStudyTarget,
+                    recentStudies,
+                    sidebarCollapsed: nextCollapsed,
+                  })
+                }
+              }}
+              onOpenConnectionDialog={() => setConnectionOpen(true)}
+              onOpenAgentSidebar={() => setAgentSidebarOpen(true)}
+              onOpenCasesDirectory={() => navigateToTopView("cases")}
+              onRefreshWorkspace={() =>
+                void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+              }
+            />
+          ) : null}
+
+          {/* VIEW 0: CASE DIRECTORY & PER-CASE UV SCRIPTS */}
+          {snapshot && effectiveView === "cases" ? (
+            <CaseDirectoryView
+              connection={connection}
+              workspaceId={resolvedWorkspaceId}
+              readOnly={embedReadOnly}
+              fetchImpl={fetchImpl}
+              onWorkspaceMutated={async () => {
+                await refreshWorkspace(undefined, { preserveCurrentRoute: true })
+              }}
+              onOpenCaseStudy={async (projectId, volumeId) => {
+                await refreshWorkspace(undefined, { preserveCurrentRoute: true })
+                const projSummary: ProjectSummary = snapshot?.projects.find((p) => p.projectId === projectId) ?? {
+                  schemaVersion: 1,
+                  workspaceId: resolvedWorkspaceId,
+                  projectId,
+                  name: projectId,
+                  artifactCount: 0,
+                  entrySceneRef: null,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                }
+                try {
+                  const detail = await loadProjectDetail(client, resolvedWorkspaceId, projSummary)
+                  const study =
+                    (volumeId
+                      ? detail.studies.find((s) => s.volumeRef.id === volumeId)
+                      : undefined) ?? detail.studies[0]
+                  if (study) {
+                    openStudy(study)
+                    return
+                  }
+                } catch {
+                  // Fallback to project view
+                }
+                navigateToProject(projectId)
+              }}
+            />
           ) : null}
 
           {/* VIEW 1: WORKBENCH (首屏工作台) */}
@@ -3335,6 +3639,7 @@ function StudioWorkbenchShell({
               onCreateDraft={handleCreateDraft}
               onDraftHeadUpdated={handleDraftHeadUpdated}
               onFrameShown={handleEmbedFrameShown}
+              operationRef={bootstrap.embed.enabled ? studyOperation : undefined}
               onRevisionCommitted={handleEmbedRevisionCommitted}
               onCommentCreated={handleEmbedCommentCreated}
               onCommentFocused={handleEmbedCommentFocused}
@@ -3355,10 +3660,221 @@ function StudioWorkbenchShell({
               onUnauthorized={() => setConnectionOpen(true)}
               projectImportProvenance={activeProjectDetail?.importProvenance ?? null}
               onOpenProject={(pid) => navigateToProject(pid)}
+              embedMode={bootstrap.embed.enabled}
+              connection={connection}
+              fetchImpl={fetchImpl}
+              agentSidebarOpen={agentSidebarOpen}
+              agentSidebarRunning={agentSidebarRunning}
+              healthStatus={healthStatus}
+              railCollapsed={railCollapsed}
+              onToggleAppRail={toggleRail}
+              onToggleAgentSidebar={() => setAgentSidebarOpen((v) => !v)}
+              onOpenInspector={() => {
+                if (typeof window === "undefined" || window.innerWidth < 1680) {
+                  setAgentSidebarOpen(false)
+                }
+              }}
+              localAiSegSheetOpen={localAiSegSheetOpen}
+              onLocalAiSegSheetOpenChange={setLocalAiSegSheetOpen}
+              onSendPromptToAgent={(prompt) => {
+                setAgentSidebarOpen(true)
+                setAgentExternalPrompt({
+                  nonce: Date.now() + Math.random(),
+                  text: prompt.text,
+                  attachSlice: prompt.attachSlice ?? true,
+                })
+              }}
+              onNavigateCases={() => navigateToTopView("cases")}
+              onOpenAiModelsSettings={() => {
+                setSettingsInitialSection("ai-segmentation")
+                navigateToTopView("settings")
+              }}
+              onPublishPlatformStudyContext={setPlatformStudyContext}
+              agentBridgeRef={studyAgentBridgeRef}
             />
           ) : null}
         </main>
       </div>
+
+      {/* Independent Collapsible Right-Sidebar Agent (ClinMesh feat/platform-agent-orchestration, Warm Atelier Palette) */}
+      {!bootstrap.embed.enabled ? (
+        <>
+          <StudioAgentPresenceOverlay
+            presence={agentPresence}
+            onStop={() => agentStopRef.current?.()}
+          />
+          <StudioClinMeshAgentSidebar
+            open={agentSidebarOpen}
+            connection={connection}
+            fetchImpl={fetchImpl}
+            externalPrompt={agentExternalPrompt}
+            onOpenSettings={() => navigateToTopView("settings")}
+            onOpenLocalAiSegSheet={() => setLocalAiSegSheetOpen(true)}
+            onStudyMutated={async () => {
+              if (activeStudy) {
+                await refreshSingleProject(activeStudy.projectId)
+              }
+            }}
+            viewContext={{
+              workspaceId: resolvedWorkspaceId,
+              workspaceName: snapshot?.workspaceName ?? studioBranding.productName,
+              theme: isDark ? "dark" : "light",
+              activeView: effectiveView,
+              activeProjectId,
+              activeProjectName: activeProjectDetail?.summary.name ?? null,
+              projects: authorizedProjects.map((p) => ({
+                projectId: p.projectId,
+                name: p.name,
+                studyCount: snapshot?.projectDetails[p.projectId]?.studies.length ?? 0,
+              })),
+              studies: authorizedStudies.map((s) => ({
+                key: s.key,
+                projectId: s.projectId,
+                projectName: s.projectName,
+                volumeId: s.volumeRef.id,
+                name: s.name,
+                sliceCount: s.sliceCount,
+              })),
+              study: effectiveView === "study" ? platformStudyContext : null,
+            }}
+            onCollapse={() => setAgentSidebarOpen(false)}
+            onExpand={() => setAgentSidebarOpen(true)}
+            onRunningStateChange={setAgentSidebarRunning}
+            onPresenceChange={setAgentPresence}
+            stopRef={agentStopRef}
+            onCaptureViewport={() =>
+              studyAgentBridgeRef.current?.captureActiveViewportPng() ?? null
+            }
+            onInspectSlice={(params) =>
+              studyAgentBridgeRef.current?.inspectSlice
+                ? studyAgentBridgeRef.current.inspectSlice(params)
+                : Promise.resolve(null)
+            }
+            onInspectMultiSlice={(params) =>
+              studyAgentBridgeRef.current?.inspectMultiSlice
+                ? studyAgentBridgeRef.current.inspectMultiSlice(params)
+                : Promise.resolve([])
+            }
+            onDispatchCommand={(cmd: StudioAgentUiCommand): StudioUiCommandExecutionResult => {
+              const queryEl = (testId: string): HTMLElement | null =>
+                typeof document !== "undefined"
+                  ? document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)
+                  : null
+
+              if (cmd.type === "navigate-view") {
+                navigateToTopView(cmd.view)
+                return {
+                  ok: true,
+                  summary: `已导航至顶层视图「${cmd.view}」`,
+                  highlightTarget: queryEl(`nav-${cmd.view}`),
+                  highlightLabel: cmd.view,
+                }
+              }
+              if (cmd.type === "open-project") {
+                const proj = authorizedProjects.find((p) => p.projectId === cmd.projectId)
+                if (!proj) {
+                  return { ok: false, summary: `未找到项目 ${cmd.projectId}` }
+                }
+                navigateToProject(proj.projectId, proj)
+                return {
+                  ok: true,
+                  summary: `已打开研究项目「${proj.name}」`,
+                  highlightTarget: queryEl(`rail-project-${proj.projectId}`),
+                  highlightLabel: proj.name,
+                }
+              }
+              if (cmd.type === "open-study") {
+                const q = (cmd.query ?? "").trim().toLowerCase()
+                const matched =
+                  authorizedStudies.find(
+                    (s) =>
+                      (cmd.projectId && s.projectId === cmd.projectId && (!cmd.volumeId || s.volumeRef.id === cmd.volumeId)) ||
+                      (cmd.volumeId && s.volumeRef.id === cmd.volumeId),
+                  ) ??
+                  authorizedStudies.find(
+                    (s) =>
+                      q.length > 0 &&
+                      (`${s.name} ${s.projectName} ${s.projectId} ${s.volumeRef.id}`
+                        .toLowerCase()
+                        .includes(q)),
+                  ) ??
+                  authorizedStudies[0]
+                if (!matched) {
+                  return { ok: false, summary: "当前工作空间暂无可打开的影像检查" }
+                }
+                openStudy(matched)
+                return {
+                  ok: true,
+                  summary: `已打开检查「${matched.name}」(${matched.sliceCount} 层)`,
+                  highlightLabel: matched.name,
+                }
+              }
+              if (cmd.type === "set-theme") {
+                const nextTheme =
+                  cmd.theme === "toggle" ? (isDark ? "light" : "dark") : cmd.theme
+                setTheme(nextTheme)
+                return {
+                  ok: true,
+                  summary: `已切换外观为${nextTheme === "dark" ? "深色模式" : "浅色模式"}`,
+                  highlightTarget: queryEl("theme-toggle"),
+                  highlightLabel: nextTheme === "dark" ? "深色模式" : "浅色模式",
+                }
+              }
+              if (cmd.type === "toggle-nav-rail") {
+                if (cmd.collapsed === undefined) {
+                  toggleRail()
+                } else {
+                  setUserSidebarCollapsed(cmd.collapsed)
+                }
+                return {
+                  ok: true,
+                  summary: "已切换左侧导航栏展开状态",
+                  highlightTarget: queryEl("sidebar-toggle"),
+                  highlightLabel: "导航栏",
+                }
+              }
+              if (cmd.type === "open-dialog") {
+                if (cmd.dialog === "search") setSearchOpen(true)
+                else if (cmd.dialog === "create-project") setCreateProjectOpen(true)
+                else if (cmd.dialog === "project-import") setProjectImportOpen(true)
+                else if (cmd.dialog === "connection") setConnectionOpen(true)
+                else if (cmd.dialog === "import") {
+                  setImportDialogState({
+                    open: true,
+                    projectId: activeProjectId ?? authorizedProjects[0]?.projectId ?? null,
+                    targetVolumeRef: null,
+                    targetVolumeName: null,
+                  })
+                }
+                return {
+                  ok: true,
+                  summary: `已打开弹窗：${cmd.dialog}`,
+                  highlightLabel: cmd.dialog,
+                }
+              }
+              if (cmd.type === "refresh-workspace") {
+                void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+                return {
+                  ok: true,
+                  summary: "正在刷新 Core 工作空间状态",
+                  highlightTarget: queryEl("studio-refresh-btn"),
+                  highlightLabel: "刷新工作空间",
+                }
+              }
+              if (studyAgentBridgeRef.current) {
+                return studyAgentBridgeRef.current.dispatchCommand(cmd)
+              }
+              if (cmd.type === "click-ui-control") {
+                return clickDiscoveredUiControl(cmd)
+              }
+              return {
+                ok: false,
+                summary: "该操作需要先打开一项影像检查（可让我先帮你打开某个病例）",
+              }
+            }}
+          />
+        </>
+      ) : null}
 
       {/* Dialogs */}
       <UnsavedLeaveDialog

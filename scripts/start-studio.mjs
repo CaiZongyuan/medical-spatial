@@ -1,8 +1,7 @@
+import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { createInterface } from "node:readline"
 import open from "open"
-import { createClient } from "../packages/sdk/dist/index.js"
-import { loadStudioExample } from "./studio-example.mjs"
 import { ensureWorkspaceService, localBrowserCredential } from "../apps/server/dist/index.js"
 
 const development = process.argv.includes("--dev")
@@ -15,6 +14,13 @@ if (dev && process.env.VITE_API_TARGET) {
 }
 
 async function launchStudio() {
+  const defaultCaseRoot = resolve("examples/liver-ai-workbench/cases")
+  const caseRoots = process.env.MS_CASE_ROOTS
+    ? process.env.MS_CASE_ROOTS.split(",").map((s) => resolve(s.trim())).filter(Boolean)
+    : existsSync(defaultCaseRoot)
+      ? [defaultCaseRoot]
+      : []
+
   const service = await ensureWorkspaceService({
     workspaceDir: resolve(process.env.MS_WORKSPACE_DIR || ".scratch/research"),
     hostName: "medical-serve-web",
@@ -22,6 +28,8 @@ async function launchStudio() {
     port: development ? Number(process.env.MS_SERVER_PORT ?? 0) : 0,
     mode: "standalone",
     persistentWorker: true,
+    caseRoots,
+    caseBundlesDir: resolve(".scratch/liver-ai-bundles"),
     webDir: development ? undefined : resolve("apps/studio/dist"),
   })
 
@@ -52,30 +60,38 @@ async function launchStudio() {
     localBrowserCredential([service.discovery.workspaceId], studioOrigin),
   )
   const worker = await service.runtime.workerManager.probe()
-  console.log("Medical Spatial Studio · Worker " + worker.status)
-  let initialStudy
-  if (!process.env.MS_WORKSPACE_DIR && worker.status === "ok") {
-    const client = createClient({
-      baseUrl: service.baseUrl,
-      origin: studioOrigin,
-      workspaceId: service.discovery.workspaceId,
-      sessionToken: token,
+  let aiSummary = caseRoots.length > 0 ? "Case Directory enabled" : "Case Directory disabled"
+  try {
+    const res = await fetch(`${service.baseUrl}/v1/cases/models`, {
+      headers: { "X-MS-Session": token, Accept: "application/json" },
     })
-    try {
-      initialStudy = await loadStudioExample(client, resolve(".scratch/data/tcia-crlm"))
-    } catch (error) {
-      console.warn("TCIA sample import failed. Check the case files and restart.", error.code ?? "")
+    if (res.ok) {
+      const body = await res.json()
+      const rt = body?.data?.runtime
+      const models = Array.isArray(body?.data?.models) ? body.data.models : []
+      if (rt) {
+        const cached = models.filter((m) => m.weightsReady).length
+        aiSummary = rt.totalsegmentatorInstalled
+          ? `AI Runtime ready (${rt.gpuName ?? "CPU"}, ${cached}/${models.length} weights cached)`
+          : "AI Runtime base (click '一键安装 AI 环境' in Studio or run `pnpm ai:sync`)"
+      }
     }
+  } catch {
+    // non-fatal banner probe
   }
+  console.log(
+    `Medical Spatial Studio · Worker ${worker.status} · ${aiSummary}`,
+  )
 
   async function openStudio() {
     // Fragments stay in the browser. Studio clears this one during bootstrap.
     try {
       const url = new URL(studioOrigin)
-      if (initialStudy) url.search = initialStudy.toString()
+      if (caseRoots.length > 0) {
+        url.search = "view=cases"
+      }
       url.hash = "sessionToken=" + token
       await open(url.href)
-      initialStudy = undefined
     } catch {
       console.error("Could not open the default browser. Press Enter to retry.")
     }

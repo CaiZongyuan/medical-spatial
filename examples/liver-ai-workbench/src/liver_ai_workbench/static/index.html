@@ -1,0 +1,1222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Medical Spatial · Liver AI &amp; 3D Workbench</title>
+  <style>
+    :root {
+      --bg: #0b1017;
+      --panel: #131b26;
+      --panel-2: #192433;
+      --border: #263447;
+      --text: #e6edf6;
+      --muted: #93a4bc;
+      --accent: #38bdf8;
+      --warn: #f59e0b;
+      --danger: #f43f5e;
+      --ok: #34d399;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; overflow: hidden; }
+    .app { display: grid; grid-template-columns: 320px 1fr 330px; grid-template-rows: 46px 1fr; height: 100vh; }
+    .app.embed { grid-template-rows: 38px 1fr; }
+    header {
+      grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 0 14px;
+      background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    header h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: 0.2px; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
+    .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.35); }
+    .badge.danger { color: var(--danger); border-color: rgba(244,63,94,.45); background: rgba(244,63,94,.12); }
+    select, button {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.active { background: rgba(56,189,248,.18); border-color: var(--accent); color: #fff; }
+    .sidebar { background: var(--panel); overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+    .left { border-right: 1px solid var(--border); }
+    .right { border-left: 1px solid var(--border); }
+    .card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+    .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin: 0 0 8px 0; display: flex; justify-content: space-between; align-items: center; }
+    .stage { position: relative; background: radial-gradient(circle at 50% 40%, #152130 0%, #090d13 78%); overflow: hidden; }
+    #glCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    #glCanvas:active { cursor: grabbing; }
+    .hud-top { position: absolute; top: 10px; left: 10px; display: flex; gap: 6px; flex-wrap: wrap; pointer-events: auto; }
+    .hud-bottom {
+      position: absolute; left: 10px; right: 10px; bottom: 10px; display: flex; justify-content: space-between;
+      align-items: flex-end; gap: 10px; pointer-events: none;
+    }
+    .hud-pill {
+      pointer-events: auto; background: rgba(11,16,23,.82); backdrop-filter: blur(8px);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px;
+    }
+    .layer-row { display: grid; grid-template-columns: 16px 12px 1fr 56px; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+    .layer-row:last-child { border-bottom: none; }
+    .swatch { width: 10px; height: 10px; border-radius: 3px; }
+    .layer-meta { font-size: 11px; color: var(--muted); text-align: right; }
+    .metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .metric { background: rgba(11,16,23,.55); border: 1px solid var(--border); border-radius: 6px; padding: 7px 8px; }
+    .metric .k { font-size: 11px; color: var(--muted); }
+    .metric .v { font-size: 15px; font-weight: 600; margin-top: 2px; }
+    .lesion-item {
+      padding: 7px 8px; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 6px;
+      cursor: pointer; background: rgba(11,16,23,.45); transition: border-color .15s;
+    }
+    .lesion-item:hover, .lesion-item.selected { border-color: var(--accent); background: rgba(56,189,248,.10); }
+    .lesion-item.missed { border-color: rgba(244,63,94,.6); }
+    .bar { height: 5px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 5px; }
+    .bar > i { display: block; height: 100%; background: var(--ok); }
+    .bar.missed > i { background: var(--danger); }
+    .seg-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 8px 0; }
+    .seg-btn { padding: 6px 0; text-align: center; font-weight: 600; border-radius: 6px; }
+    .seg-btn.removed { background: rgba(244,63,94,.24); border-color: var(--danger); color: #fecdd3; }
+    .seg-btn.retained { background: rgba(52,211,153,.14); border-color: rgba(52,211,153,.45); color: #a7f3d0; }
+    #sliceCanvas { width: 100%; aspect-ratio: 1 / 1; background: #000; border-radius: 6px; border: 1px solid var(--border); image-rendering: pixelated; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .note { font-size: 11px; color: var(--muted); line-height: 1.45; }
+    .drawer-backdrop {
+      position: fixed; inset: 0; background: rgba(4,8,14,.72); backdrop-filter: blur(4px);
+      display: none; align-items: center; justify-content: center; z-index: 50;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(920px, 94vw); max-height: 86vh; overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .drawer-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
+    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+    .field label { font-size: 11px; color: var(--muted); }
+    .field input, .field select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font-size: 12px;
+    }
+    .cat-card {
+      background: rgba(11,16,23,.55); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; margin-bottom: 8px;
+    }
+    .cat-card.selected { border-color: var(--accent); background: rgba(56,189,248,.10); }
+    .case-item { cursor: pointer; transition: border-color .15s, background .15s; }
+    .case-item:hover { border-color: var(--accent); }
+    .cmd-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
+      background: #070b10; border: 1px solid var(--border); border-radius: 6px;
+      padding: 6px 8px; color: #93c5fd; overflow-x: auto; white-space: nowrap; margin: 6px 0;
+    }
+    .code-view {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45;
+      background: #05080d; border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+      color: #dbeafe; max-height: 260px; overflow: auto; white-space: pre; margin-top: 8px; display: none;
+    }
+    .code-view.open { display: block; }
+    .terminal-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45;
+      background: #05080d; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+      color: #a7f3d0; height: 170px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+    }
+    .tab-bar { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  </style>
+</head>
+<body>
+<div class="app" id="appRoot">
+  <header>
+    <h1>Medical Spatial · Liver AI &amp; 3D Workbench</h1>
+    <select id="caseSelect"></select>
+    <button id="openManagerBtn" class="active">案例目录 &amp; uv 脚本</button>
+    <span class="badge ok" id="modelBadge">Loading...</span>
+    <span class="badge" id="coreRefBadge">Core VTK MSBG</span>
+    <div style="margin-left:auto; display:flex; gap:6px;">
+      <button id="modeRefBtn" class="active">Reference 3D</button>
+      <button id="modePredBtn">AI Prediction</button>
+      <button id="modeCompareBtn">Compare</button>
+      <button id="modeResectBtn">Couinaud A/B</button>
+    </div>
+  </header>
+
+  <aside class="sidebar left">
+    <div class="card">
+      <h2>3D Surfaces <span id="surfaceStats"></span></h2>
+      <div id="layerList"></div>
+    </div>
+
+    <div class="card">
+      <h2>Vessel Centerline Risk Trace</h2>
+      <div class="row" style="margin-bottom:6px;">
+        <button id="treePortalBtn" class="active" style="flex:1;">Portal Vein</button>
+        <button id="treeHepaticBtn" style="flex:1;">Hepatic Vein</button>
+      </div>
+      <div class="row" style="margin-bottom:6px;">
+        <button id="playTraceBtn">Play Trace</button>
+        <span id="traceInfo" class="note">Select a lesion</span>
+      </div>
+      <input id="traceSlider" type="range" min="0" max="100" value="0" />
+      <div class="note" style="margin-top:6px;">
+        Cyan: AI covered vessel centerline · <span style="color:var(--danger);font-weight:600;">Red: AI missed segment</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2D Axial CT Slice <span id="sliceLabel">Z: 0</span></h2>
+      <canvas id="sliceCanvas" width="256" height="256"></canvas>
+      <input id="sliceSlider" type="range" min="0" max="1" value="0" style="margin-top:6px;" />
+    </div>
+  </aside>
+
+  <main class="stage">
+    <canvas id="glCanvas"></canvas>
+    <div class="hud-top">
+      <button data-cam="front">Anterior</button>
+      <button data-cam="back">Posterior</button>
+      <button data-cam="right">Lateral</button>
+      <button data-cam="top">Superior</button>
+      <button id="resetCamBtn">Reset</button>
+    </div>
+    <div class="hud-bottom">
+      <div class="hud-pill" id="hudStatus">Drag to orbit · Scroll to zoom · WebGL2 LPS mm (Fresnel two-pass transparency)</div>
+      <div class="hud-pill" id="hudFps">0 tris</div>
+    </div>
+  </main>
+
+  <aside class="sidebar right">
+    <div class="card">
+      <h2>Lesion Prediction Audit <span id="missedBadge"></span></h2>
+      <div class="metric-grid" id="auditMetrics"></div>
+      <div class="note" id="overlapNote" style="margin-top:6px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Lesions (Click to Focus)</h2>
+      <div id="lesionList"></div>
+    </div>
+
+    <div class="card" id="resectionCard">
+      <h2>Couinaud Resection A/B</h2>
+      <div class="row" style="margin-bottom:6px;">
+        <button id="planABtn" style="flex:1;">Plan A (S5-S8)</button>
+        <button id="planBBtn" style="flex:1;">Plan B (S6-S7)</button>
+        <button id="planResetBtn">Clear</button>
+      </div>
+      <div class="seg-grid" id="segGrid"></div>
+      <div class="metric-grid" id="resectionMetrics"></div>
+      <div class="note" style="margin-top:6px;">
+        Removed segments shift outward in coral; retained liver stays in teal. Research simulation only.
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div class="drawer-backdrop" id="managerBackdrop">
+  <div class="drawer" style="width:min(1080px,95vw); max-height:90vh;">
+    <div class="row">
+      <strong style="font-size:15px;">案例目录 · 可执行 uv 脚本 &amp; 模型配置</strong>
+      <span id="jobBanner" class="badge">就绪</span>
+      <button id="closeManagerBtn">返回 3D 工作台</button>
+    </div>
+    <div class="tab-bar">
+      <button id="tabCasesBtn" class="active">1. 案例目录与 uv 脚本</button>
+      <button id="tabModelsBtn">2. AI 模型配置与权重下载</button>
+    </div>
+
+    <div id="tabCasesPane" class="drawer-grid" style="grid-template-columns: 330px 1fr;">
+      <div class="card" style="max-height:58vh; overflow-y:auto;">
+        <h2>选择研究案例（点开运行对应脚本）</h2>
+        <div id="caseDirList"></div>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <div class="card" id="selectedCasePanel" style="max-height:38vh; overflow-y:auto;">
+          <h2>案例脚本列表</h2>
+          <div id="caseScriptsContainer" class="note">请先在左侧选择一个案例</div>
+        </div>
+        <div class="card">
+          <h2>实时 uv 脚本终端输出 <span id="terminalStatus" class="note">空闲</span></h2>
+          <div id="scriptTerminal" class="terminal-box">点击任意案例的「▶ 运行 uv 脚本」后，这里将实时流式展示下载、推理与 3D 重建日志...</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tabModelsPane" class="drawer-grid" style="display:none;">
+      <div>
+        <div class="card">
+          <h2>AI 模型运行时配置</h2>
+          <div id="runtimeInfo" class="note" style="margin-bottom:8px;"></div>
+          <div class="field">
+            <label>推理后端 (Backend)</label>
+            <select id="cfgBackend">
+              <option value="totalsegmentator">TotalSegmentator (本地 GPU/CPU)</option>
+              <option value="http">远程 HTTP 模型服务</option>
+              <option value="heuristic-smoke">零 GPU 快速烟测 (heuristic-smoke)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>预测任务 (Task)</label>
+            <select id="cfgTask">
+              <option value="liver_and_lesions">肝脏 + 血管 + 病灶 (liver_and_lesions)</option>
+              <option value="liver_vessels">仅肝血管 + 病灶 (liver_vessels)</option>
+              <option value="liver_full">全量: 肝脏 + 血管 + 病灶 + 8肝段 (liver_full)</option>
+              <option value="liver_segments">仅 Couinaud 8肝段 (liver_segments)</option>
+              <option value="liver_fast">仅快速全肝 (liver_fast)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>计算设备 (Device)</label>
+            <select id="cfgDevice">
+              <option value="auto">auto (优先 GPU)</option>
+              <option value="gpu">gpu (CUDA)</option>
+              <option value="cpu">cpu</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>远程 HTTP 模型地址（仅 backend=http 时）</label>
+            <input id="cfgEndpoint" placeholder="http://127.0.0.1:43210" />
+          </div>
+          <div class="field">
+            <label>可选本机 Liver Atlas 目录（留空则自动在线拉取）</label>
+            <input id="cfgAtlasDir" placeholder="留空自动从公开仓库按需下载" />
+          </div>
+          <button id="saveCfgBtn" class="active" style="width:100%;">保存配置</button>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <h2>TotalSegmentator 模型权重状态（可实时下载）</h2>
+          <div id="modelWeightsList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const EMBED_PROTOCOL = "liver-ai-workbench.embed";
+  const params = new URLSearchParams(location.search);
+  const isEmbed = params.get("embed") === "1";
+  if (isEmbed) document.getElementById("appRoot").classList.add("embed");
+
+  // --- Minimal 4x4 Math ---
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1 / Math.tan(fovRad / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0]);
+  }
+  function mat4LookAt(eye, center, up) {
+    let zx = eye[0]-center[0], zy = eye[1]-center[1], zz = eye[2]-center[2];
+    let len = Math.hypot(zx,zy,zz) || 1; zx/=len; zy/=len; zz/=len;
+    let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+    len = Math.hypot(xx,xy,xz) || 1; xx/=len; xy/=len; xz/=len;
+    const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+    return new Float32Array([
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx*eye[0]+xy*eye[1]+xz*eye[2]), -(yx*eye[0]+yy*eye[1]+yz*eye[2]), -(zx*eye[0]+zy*eye[1]+zz*eye[2]), 1
+    ]);
+  }
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+      }
+    }
+    return out;
+  }
+
+  // --- MSBG v1 Parser (matching @medical-spatial/imaging) ---
+  function parseMsbg(buf) {
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength < 24 || bytes[0]!==0x4d || bytes[1]!==0x53 || bytes[2]!==0x42 || bytes[3]!==0x47) {
+      throw new Error("Invalid MSBG binary geometry");
+    }
+    const view = new DataView(buf);
+    const vertexCount = view.getUint32(8, true);
+    const triangleCount = view.getUint32(12, true);
+    const vBytes = vertexCount * 12;
+    const nBytes = vertexCount * 12;
+    const vertices = new Float32Array(buf, 24, vertexCount * 3);
+    const normals = new Float32Array(buf, 24 + vBytes, vertexCount * 3);
+    const indices = new Uint32Array(buf, 24 + vBytes + nBytes, triangleCount * 3);
+    return { vertexCount, triangleCount, vertices, normals, indices };
+  }
+
+  // --- WebGL2 Two-Pass Fresnel Renderer ---
+  const canvas = document.getElementById("glCanvas");
+  const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+  if (!gl) { document.getElementById("hudStatus").textContent = "WebGL2 not available"; return; }
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function link(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+
+  const meshProg = link(
+    `#version 300 es
+    precision highp float;
+    layout(location=0) in vec3 aPos;
+    layout(location=1) in vec3 aNorm;
+    uniform mat4 uMvp;
+    uniform vec3 uOffset;
+    out vec3 vNorm;
+    out vec3 vWorld;
+    void main() {
+      vec3 pos = aPos + uOffset;
+      vWorld = pos;
+      vNorm = normalize(aNorm);
+      gl_Position = uMvp * vec4(pos, 1.0);
+    }`,
+    `#version 300 es
+    precision highp float;
+    in vec3 vNorm;
+    in vec3 vWorld;
+    uniform vec3 uColor;
+    uniform float uAlpha;
+    uniform vec3 uEye;
+    uniform int uFresnel;
+    out vec4 fragColor;
+    void main() {
+      vec3 n = normalize(vNorm);
+      if (!gl_FrontFacing) n = -n;
+      vec3 v = normalize(uEye - vWorld);
+      vec3 l1 = normalize(vec3(0.45, -0.75, 0.55));
+      vec3 l2 = normalize(vec3(-0.6, 0.5, -0.35));
+      float d1 = max(dot(n, l1), 0.0);
+      float d2 = max(dot(n, l2), 0.0);
+      vec3 h1 = normalize(l1 + v);
+      float spec = pow(max(dot(n, h1), 0.0), 36.0) * 0.28;
+      float ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
+      float rim = pow(1.0 - ndotv, 2.2);
+      vec3 col = uColor * (0.24 + 0.62 * d1 + 0.22 * d2) + vec3(1.0) * spec + uColor * rim * 0.35;
+      float alpha = uAlpha;
+      if (uFresnel == 1) {
+        alpha = clamp(uAlpha * (0.48 + 1.55 * pow(1.0 - ndotv, 1.75)), 0.05, 0.85);
+      }
+      fragColor = vec4(clamp(col, 0.0, 1.0), alpha);
+    }`
+  );
+
+  const lineProg = link(
+    `#version 300 es
+    precision highp float;
+    layout(location=0) in vec3 aPos;
+    layout(location=1) in vec3 aCol;
+    uniform mat4 uMvp;
+    out vec3 vCol;
+    void main() {
+      vCol = aCol;
+      gl_Position = uMvp * vec4(aPos, 1.0);
+      gl_PointSize = 9.0;
+    }`,
+    `#version 300 es
+    precision highp float;
+    in vec3 vCol;
+    out vec4 fragColor;
+    void main() { fragColor = vec4(vCol, 1.0); }`
+  );
+
+  const state = {
+    manifest: null,
+    caseId: null,
+    meshes: [], // { meta, vao, count, visible, opacity, colorRgb, offset }
+    mode: "reference",
+    selectedLesionIdx: 0,
+    vesselTree: "portal",
+    traceStep: 0,
+    playing: false,
+    removedSegments: new Set([5, 6, 7, 8]),
+    orbit: { az: -0.6, el: 0.25, dist: 320, center: [100, 100, 80], radius: 130 },
+    sliceSprite: null,
+    sliceZ: 0,
+    lineVao: null,
+    lineCount: 0,
+    markerVao: null,
+    markerCount: 0,
+  };
+
+  function postHost(type, payload) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ protocol: EMBED_PROTOCOL, type, payload }, "*");
+    }
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  }
+
+  function getActiveRoute() {
+    const vt = state.manifest?.analysis?.vesselTracing;
+    const routes = vt?.[state.vesselTree]?.routes;
+    if (!routes || !routes.length) return null;
+    const lesion = state.manifest?.analysis?.lesionAudit?.lesions?.[state.selectedLesionIdx];
+    if (lesion) {
+      const match = routes.find(r => r.lesionLabel === lesion.label);
+      if (match) return match;
+    }
+    return routes[0];
+  }
+
+  function rebuildTraceGeometry() {
+    if (state.lineVao) { gl.deleteVertexArray(state.lineVao); state.lineVao = null; state.lineCount = 0; }
+    if (state.markerVao) { gl.deleteVertexArray(state.markerVao); state.markerVao = null; state.markerCount = 0; }
+    const route = getActiveRoute();
+    const infoEl = document.getElementById("traceInfo");
+    const slider = document.getElementById("traceSlider");
+    if (!route || !route.pathLPS?.length) {
+      infoEl.textContent = "No vessel centerline route";
+      slider.max = 0; slider.value = 0;
+      return;
+    }
+    const pts = route.pathLPS;
+    const miss = route.missingInAi || [];
+    slider.max = Math.max(0, pts.length - 1);
+    if (state.traceStep >= pts.length) state.traceStep = route.anchorIndex || 0;
+    slider.value = state.traceStep;
+    infoEl.textContent = `${route.lesionLabel} · min ${route.minDistanceMm} mm · missed ${route.missingPointCount}/${route.pointCount}`;
+
+    const posArr = new Float32Array(pts.length * 3);
+    const colArr = new Float32Array(pts.length * 3);
+    for (let i = 0; i < pts.length; i++) {
+      posArr[i*3] = pts[i][0]; posArr[i*3+1] = pts[i][1]; posArr[i*3+2] = pts[i][2];
+      if (miss[i]) { colArr[i*3] = 1.0; colArr[i*3+1] = 0.22; colArr[i*3+2] = 0.35; }
+      else { colArr[i*3] = 0.22; colArr[i*3+1] = 0.92; colArr[i*3+2] = 0.98; }
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const pb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.bufferData(gl.ARRAY_BUFFER, posArr, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const cb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, colArr, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    state.lineVao = vao;
+    state.lineCount = pts.length;
+
+    // Markers: [0]=current trace cursor (white), [1]=lesion target (gold), [2]=vessel anchor (cyan)
+    const cur = pts[Math.min(state.traceStep, pts.length - 1)];
+    const mPos = new Float32Array([...cur, ...route.targetLPS, ...route.vesselLPS]);
+    const mCol = new Float32Array([1,1,1,  1,0.82,0.2,  0.18,0.95,0.75]);
+    const mVao = gl.createVertexArray();
+    gl.bindVertexArray(mVao);
+    const mpb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, mpb); gl.bufferData(gl.ARRAY_BUFFER, mPos, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const mcb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, mcb); gl.bufferData(gl.ARRAY_BUFFER, mCol, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    state.markerVao = mVao;
+    state.markerCount = 3;
+  }
+
+  function applyModeVisibility() {
+    for (const m of state.meshes) {
+      const g = m.meta.group;
+      const role = m.meta.role;
+      m.offset = [0, 0, 0];
+      if (state.mode === "reference") {
+        m.visible = g === "reference" && m.meta.visible3D;
+        m.opacity = m.meta.opacity3D;
+        m.colorRgb = [...m.meta.colorRgb];
+      } else if (state.mode === "prediction") {
+        m.visible = g === "prediction" && m.meta.visible3D;
+        m.opacity = m.meta.opacity3D;
+        m.colorRgb = [...m.meta.colorRgb];
+      } else if (state.mode === "compare") {
+        m.visible = (g === "reference" && (role === "liver" || role === "tumor")) ||
+                    (g === "prediction" && (role === "tumor" || role === "vessels"));
+        m.opacity = role === "liver" ? 0.16 : (g === "prediction" && role === "tumor" ? 0.55 : 0.96);
+        m.colorRgb = g === "prediction" && role === "tumor" ? [244, 63, 94] : [...m.meta.colorRgb];
+      } else if (state.mode === "resect") {
+        if (g === "couinaud") {
+          m.visible = true;
+          const removed = state.removedSegments.has(m.meta.couinaudIndex);
+          m.colorRgb = removed ? [244, 114, 102] : [45, 212, 191];
+          m.opacity = removed ? 0.72 : 0.36;
+          m.offset = removed ? [-24, 0, 12] : [0, 0, 0];
+        } else {
+          m.visible = g === "reference" && (role === "tumor" || role === "portal" || role === "hepatic");
+          m.opacity = 1.0;
+          m.colorRgb = [...m.meta.colorRgb];
+        }
+      }
+    }
+    renderLayerList();
+    updateResectionCard();
+  }
+
+  function renderLayerList() {
+    const el = document.getElementById("layerList");
+    el.innerHTML = "";
+    let totalTris = 0;
+    for (const m of state.meshes) {
+      if (m.visible) totalTris += m.meta.triangleCount;
+      const row = document.createElement("div");
+      row.className = "layer-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = m.visible;
+      cb.onchange = () => { m.visible = cb.checked; renderLayerList(); };
+      const sw = document.createElement("span");
+      sw.className = "swatch";
+      sw.style.background = `rgb(${m.colorRgb.join(",")})`;
+      const lbl = document.createElement("span");
+      lbl.textContent = m.meta.label;
+      lbl.style.overflow = "hidden"; lbl.style.textOverflow = "ellipsis"; lbl.style.whiteSpace = "nowrap";
+      const vol = document.createElement("span");
+      vol.className = "layer-meta";
+      vol.textContent = `${m.meta.volumeMl.toFixed(1)} mL`;
+      row.append(cb, sw, lbl, vol);
+      el.append(row);
+    }
+    document.getElementById("surfaceStats").textContent = `${state.meshes.length} meshes`;
+    document.getElementById("hudFps").textContent = `${totalTris.toLocaleString()} tris`;
+  }
+
+  function renderAuditPanel() {
+    const audit = state.manifest?.analysis?.lesionAudit;
+    if (!audit) return;
+    const missedEl = document.getElementById("missedBadge");
+    missedEl.className = audit.missedCount > 0 ? "badge danger" : "badge ok";
+    missedEl.textContent = audit.missedCount > 0 ? `${audit.missedCount} Missed` : "0 Missed";
+
+    document.getElementById("auditMetrics").innerHTML = `
+      <div class="metric"><div class="k">Union Ref Vol</div><div class="v">${audit.unionReferenceVolumeMl} mL</div></div>
+      <div class="metric"><div class="k">AI Pred Vol</div><div class="v">${audit.predictedTumorVolumeMl} mL</div></div>
+      <div class="metric"><div class="k">Union Dice</div><div class="v">${audit.unionDice}</div></div>
+      <div class="metric"><div class="k">Union Recall</div><div class="v">${(audit.unionRecall * 100).toFixed(1)}%</div></div>
+    `;
+    document.getElementById("overlapNote").textContent = audit.doubleCountedOverlapMl > 0
+      ? `Overlap warning: naive sum of ${audit.lesionCount} labels is ${audit.naiveSumVolumeMl} mL (double-counts ${audit.doubleCountedOverlapMl} mL vs union).`
+      : `${audit.lesionCount} reference lesion label(s) audited against AI prediction.`;
+
+    const list = document.getElementById("lesionList");
+    list.innerHTML = "";
+    audit.lesions.forEach((l, idx) => {
+      const div = document.createElement("div");
+      div.className = `lesion-item ${idx === state.selectedLesionIdx ? "selected" : ""} ${l.missedByAi ? "missed" : ""}`;
+      const covPct = (l.aiCoverage * 100).toFixed(1);
+      div.innerHTML = `
+        <div class="row">
+          <strong>${l.label}</strong>
+          <span class="badge ${l.missedByAi ? "danger" : "ok"}">${l.missedByAi ? "MISSED 0%" : covPct + "% AI"}</span>
+        </div>
+        <div class="note" style="margin-top:3px;">
+          ${l.volumeMl} mL · Z=${l.peakSliceZ} · Portal ${l.nearestPortalMm ?? "-"} mm · Hepatic ${l.nearestHepaticMm ?? "-"} mm
+        </div>
+        <div class="bar ${l.missedByAi ? "missed" : ""}"><i style="width:${Math.max(l.missedByAi ? 100 : 2, l.aiCoverage * 100)}%"></i></div>
+      `;
+      div.onclick = () => focusLesion(idx);
+      list.append(div);
+    });
+  }
+
+  function focusLesion(idx) {
+    state.selectedLesionIdx = idx;
+    const lesion = state.manifest?.analysis?.lesionAudit?.lesions?.[idx];
+    if (lesion) {
+      state.sliceZ = lesion.peakSliceZ;
+      document.getElementById("sliceSlider").value = state.sliceZ;
+      drawSlice();
+    }
+    const route = getActiveRoute();
+    state.traceStep = route ? route.anchorIndex : 0;
+    rebuildTraceGeometry();
+    renderAuditPanel();
+    postHost("selectionChanged", { lesion: lesion?.label ?? null, sliceZ: state.sliceZ });
+  }
+
+  function updateResectionCard() {
+    const plans = state.manifest?.analysis?.resectionPlans;
+    const card = document.getElementById("resectionCard");
+    if (!plans || !plans.length) { card.style.display = "none"; return; }
+    card.style.display = "block";
+    const segVols = plans[0].segmentVolumesMl || {};
+    const totalVol = Object.values(segVols).reduce((a, b) => a + b, 0);
+
+    const grid = document.getElementById("segGrid");
+    grid.innerHTML = "";
+    let removedVol = 0;
+    for (let s = 1; s <= 8; s++) {
+      const rem = state.removedSegments.has(s);
+      if (rem) removedVol += (segVols[`S${s}`] || 0);
+      const btn = document.createElement("button");
+      btn.className = `seg-btn ${rem ? "removed" : "retained"}`;
+      btn.textContent = `S${s}`;
+      btn.title = `S${s}: ${(segVols[`S${s}`] || 0).toFixed(1)} mL`;
+      btn.onclick = () => {
+        if (state.removedSegments.has(s)) state.removedSegments.delete(s);
+        else state.removedSegments.add(s);
+        state.mode = "resect";
+        syncModeButtons();
+        applyModeVisibility();
+      };
+      grid.append(btn);
+    }
+
+    const retainedVol = Math.max(0, totalVol - removedVol);
+    const pct = totalVol > 0 ? (retainedVol / totalVol) * 100 : 0;
+    // Match exact precomputed plan lesion burden if selection matches, else estimate from per-lesion breakdown
+    const sortedSel = [...state.removedSegments].sort((a,b)=>a-b).join(",");
+    const exactPlan = plans.find(p => [...p.removedSegments].sort((a,b)=>a-b).join(",") === sortedSel);
+    let retainedLesionText = exactPlan ? `${exactPlan.retainedLesionUnionVolumeMl} mL` : "est.";
+    if (!exactPlan) {
+      const voxMl = (state.manifest.analysis.voxelVolumeMm3 || 1) / 1000;
+      let estVox = 0;
+      for (const l of state.manifest.analysis.lesionAudit.lesions) {
+        for (const [k, v] of Object.entries(l.couinaudVoxels || {})) {
+          const sid = Number(k.slice(1));
+          if (!state.removedSegments.has(sid)) estVox += v;
+        }
+      }
+      retainedLesionText = `~${(estVox * voxMl).toFixed(2)} mL`;
+    }
+
+    document.getElementById("resectionMetrics").innerHTML = `
+      <div class="metric"><div class="k">Retained Liver</div><div class="v">${retainedVol.toFixed(1)} mL (${pct.toFixed(1)}%)</div></div>
+      <div class="metric"><div class="k">Retained Lesion</div><div class="v">${retainedLesionText}</div></div>
+    `;
+  }
+
+  function drawSlice() {
+    const sCanvas = document.getElementById("sliceCanvas");
+    const ctx = sCanvas.getContext("2d");
+    const meta = state.manifest?.slicePreview;
+    document.getElementById("sliceLabel").textContent = `Z: ${state.sliceZ + 1}/${meta?.sliceCount ?? 0}`;
+    if (!meta || !state.sliceSprite) {
+      ctx.fillStyle = "#080c12"; ctx.fillRect(0, 0, sCanvas.width, sCanvas.height);
+      return;
+    }
+    const z = Math.max(0, Math.min(meta.sliceCount - 1, state.sliceZ));
+    const col = z % meta.cols;
+    const row = Math.floor(z / meta.cols);
+    sCanvas.width = meta.sliceWidth;
+    sCanvas.height = meta.sliceHeight;
+    ctx.drawImage(state.sliceSprite, col * meta.sliceWidth, row * meta.sliceHeight, meta.sliceWidth, meta.sliceHeight, 0, 0, meta.sliceWidth, meta.sliceHeight);
+
+    // Draw crosshair for active lesion or trace cursor
+    const lesion = state.manifest?.analysis?.lesionAudit?.lesions?.[state.selectedLesionIdx];
+    if (lesion && Math.abs(lesion.peakSliceZ - z) <= 3) {
+      ctx.strokeStyle = lesion.missedByAi ? "#f43f5e" : "#facc15";
+      ctx.lineWidth = 1.5;
+      const [cx, cy] = lesion.centroidXYZ;
+      ctx.beginPath(); ctx.arc(cx, cy, 10, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+
+  async function loadCase(caseId) {
+    state.caseId = caseId;
+    document.getElementById("hudStatus").textContent = `Loading ${caseId} meshes from Core VTK bundle...`;
+    const manifestUrl = params.get("manifest") || `/v1/cases/${encodeURIComponent(caseId)}/manifest.json`;
+    const manifest = await (await fetch(manifestUrl)).json();
+    state.manifest = manifest;
+
+    // Clear old VAOs
+    for (const m of state.meshes) gl.deleteVertexArray(m.vao);
+    state.meshes = [];
+
+    const mInfo = manifest.model;
+    document.getElementById("modelBadge").textContent = mInfo ? `${mInfo.name} (${mInfo.device})` : "Reference Only";
+    const segRef = manifest.coreRefs?.predictedSegmentation || manifest.coreRefs?.referenceSegmentation;
+    document.getElementById("coreRefBadge").textContent = segRef ? `Core ${segRef.id}@${segRef.revision}` : "Core VTK MSBG";
+
+    let minX=Infinity, minY=Infinity, minZ=Infinity, maxX=-Infinity, maxY=-Infinity, maxZ=-Infinity;
+    const basePrefix = manifestUrl.replace(/\/manifest\.json$/, "");
+
+    for (const s of manifest.surfaces) {
+      const buf = await (await fetch(`${basePrefix}/${s.msbgPath}`)).arrayBuffer();
+      const parsed = parseMsbg(buf);
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, parsed.vertices, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      const nb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, parsed.normals, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+      const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, parsed.indices, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+
+      if (s.boundsLPS) {
+        minX = Math.min(minX, s.boundsLPS.minLPS[0]); minY = Math.min(minY, s.boundsLPS.minLPS[1]); minZ = Math.min(minZ, s.boundsLPS.minLPS[2]);
+        maxX = Math.max(maxX, s.boundsLPS.maxLPS[0]); maxY = Math.max(maxY, s.boundsLPS.maxLPS[1]); maxZ = Math.max(maxZ, s.boundsLPS.maxLPS[2]);
+      }
+      state.meshes.push({
+        meta: s, vao, count: parsed.indices.length,
+        visible: s.visible3D, opacity: s.opacity3D, colorRgb: [...s.colorRgb], offset: [0,0,0],
+      });
+    }
+
+    if (Number.isFinite(minX)) {
+      const cx = (minX+maxX)/2, cy = (minY+maxY)/2, cz = (minZ+maxZ)/2;
+      const rad = Math.max(40, Math.hypot(maxX-minX, maxY-minY, maxZ-minZ) * 0.55);
+      state.orbit = { az: -0.65, el: 0.25, dist: rad * 2.5, center: [cx, cy, cz], radius: rad };
+    }
+
+    // Load slice preview sprite
+    state.sliceSprite = null;
+    if (manifest.slicePreview?.path) {
+      const img = new Image();
+      img.onload = () => { state.sliceSprite = img; drawSlice(); };
+      img.src = `${basePrefix}/${manifest.slicePreview.path}`;
+      const sl = document.getElementById("sliceSlider");
+      sl.max = Math.max(0, manifest.slicePreview.sliceCount - 1);
+      state.sliceZ = Math.floor(manifest.slicePreview.sliceCount / 2);
+      sl.value = state.sliceZ;
+    }
+
+    const hasRef = state.meshes.some(m => m.meta.group === "reference");
+    state.mode = hasRef ? "reference" : "prediction";
+    syncModeButtons();
+    applyModeVisibility();
+    state.selectedLesionIdx = 0;
+    focusLesion(0);
+    document.getElementById("hudStatus").textContent = `${manifest.title} · Drag to orbit · Scroll to zoom`;
+    postHost("caseLoaded", { caseId, surfaceCount: state.meshes.length });
+  }
+
+  function renderFrame() {
+    resize();
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.045, 0.068, 0.10, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    const { az, el, dist, center } = state.orbit;
+    const eye = [
+      center[0] + dist * Math.cos(el) * Math.sin(az),
+      center[1] - dist * Math.cos(el) * Math.cos(az),
+      center[2] + dist * Math.sin(el),
+    ];
+    const proj = mat4Perspective(Math.PI / 4, canvas.width / Math.max(1, canvas.height), 1.0, dist * 10);
+    const view = mat4LookAt(eye, center, [0, 0, 1]);
+    const mvp = mat4Mul(proj, view);
+
+    gl.useProgram(meshProg);
+    const uMvp = gl.getUniformLocation(meshProg, "uMvp");
+    const uOffset = gl.getUniformLocation(meshProg, "uOffset");
+    const uColor = gl.getUniformLocation(meshProg, "uColor");
+    const uAlpha = gl.getUniformLocation(meshProg, "uAlpha");
+    const uEye = gl.getUniformLocation(meshProg, "uEye");
+    const uFresnel = gl.getUniformLocation(meshProg, "uFresnel");
+    gl.uniformMatrix4fv(uMvp, false, mvp);
+    gl.uniform3fv(uEye, eye);
+
+    const opaque = state.meshes.filter(m => m.visible && m.opacity >= 0.92);
+    const translucent = state.meshes.filter(m => m.visible && m.opacity < 0.92);
+
+    // Pass 1: Opaque internal structures (lesions, vessels) with depth writes ON
+    gl.depthMask(true);
+    gl.uniform1i(uFresnel, 0);
+    for (const m of opaque) {
+      gl.uniform3fv(uOffset, m.offset);
+      gl.uniform3f(uColor, m.colorRgb[0]/255, m.colorRgb[1]/255, m.colorRgb[2]/255);
+      gl.uniform1f(uAlpha, m.opacity);
+      gl.bindVertexArray(m.vao);
+      gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0);
+    }
+
+    // Centerline trace & markers (drawn over opaque vessels, before liver shell)
+    if (state.lineVao && state.lineCount > 1) {
+      gl.useProgram(lineProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(lineProg, "uMvp"), false, mvp);
+      gl.bindVertexArray(state.lineVao);
+      gl.drawArrays(gl.LINE_STRIP, 0, state.lineCount);
+      gl.bindVertexArray(state.markerVao);
+      gl.drawArrays(gl.POINTS, 0, state.markerCount);
+      gl.useProgram(meshProg);
+      gl.uniformMatrix4fv(uMvp, false, mvp);
+      gl.uniform3fv(uEye, eye);
+    }
+
+    // Pass 2: Semi-transparent liver / Couinaud shells with depth writes OFF + Fresnel edge glow
+    gl.depthMask(false);
+    gl.uniform1i(uFresnel, 1);
+    for (const m of translucent) {
+      gl.uniform3fv(uOffset, m.offset);
+      gl.uniform3f(uColor, m.colorRgb[0]/255, m.colorRgb[1]/255, m.colorRgb[2]/255);
+      gl.uniform1f(uAlpha, m.opacity);
+      gl.bindVertexArray(m.vao);
+      gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0);
+    }
+    gl.depthMask(true);
+    gl.bindVertexArray(null);
+
+    if (state.playing) {
+      const route = getActiveRoute();
+      if (route && route.pathLPS.length > 1) {
+        state.traceStep = (state.traceStep + 1) % route.pathLPS.length;
+        state.sliceZ = route.pathSliceZ[state.traceStep];
+        document.getElementById("sliceSlider").value = state.sliceZ;
+        drawSlice();
+        rebuildTraceGeometry();
+      }
+    }
+    requestAnimationFrame(renderFrame);
+  }
+
+  // --- Controls ---
+  let dragging = false, lastX = 0, lastY = 0;
+  canvas.addEventListener("pointerdown", e => { dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener("pointerup", () => { dragging = false; });
+  canvas.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    state.orbit.az -= (e.clientX - lastX) * 0.008;
+    state.orbit.el = Math.max(-1.45, Math.min(1.45, state.orbit.el + (e.clientY - lastY) * 0.008));
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    state.orbit.dist = Math.max(40, Math.min(1200, state.orbit.dist * (1 + e.deltaY * 0.0012)));
+  }, { passive: false });
+
+  function syncModeButtons() {
+    document.getElementById("modeRefBtn").classList.toggle("active", state.mode === "reference");
+    document.getElementById("modePredBtn").classList.toggle("active", state.mode === "prediction");
+    document.getElementById("modeCompareBtn").classList.toggle("active", state.mode === "compare");
+    document.getElementById("modeResectBtn").classList.toggle("active", state.mode === "resect");
+  }
+  document.getElementById("modeRefBtn").onclick = () => { state.mode = "reference"; syncModeButtons(); applyModeVisibility(); };
+  document.getElementById("modePredBtn").onclick = () => { state.mode = "prediction"; syncModeButtons(); applyModeVisibility(); };
+  document.getElementById("modeCompareBtn").onclick = () => { state.mode = "compare"; syncModeButtons(); applyModeVisibility(); };
+  document.getElementById("modeResectBtn").onclick = () => { state.mode = "resect"; syncModeButtons(); applyModeVisibility(); };
+
+  document.getElementById("treePortalBtn").onclick = () => {
+    state.vesselTree = "portal";
+    document.getElementById("treePortalBtn").classList.add("active");
+    document.getElementById("treeHepaticBtn").classList.remove("active");
+    rebuildTraceGeometry();
+  };
+  document.getElementById("treeHepaticBtn").onclick = () => {
+    state.vesselTree = "hepatic";
+    document.getElementById("treeHepaticBtn").classList.add("active");
+    document.getElementById("treePortalBtn").classList.remove("active");
+    rebuildTraceGeometry();
+  };
+  document.getElementById("traceSlider").oninput = e => {
+    state.playing = false;
+    state.traceStep = Number(e.target.value);
+    const route = getActiveRoute();
+    if (route && route.pathSliceZ[state.traceStep] !== undefined) {
+      state.sliceZ = route.pathSliceZ[state.traceStep];
+      document.getElementById("sliceSlider").value = state.sliceZ;
+      drawSlice();
+    }
+    rebuildTraceGeometry();
+  };
+  document.getElementById("playTraceBtn").onclick = () => {
+    state.playing = !state.playing;
+    document.getElementById("playTraceBtn").textContent = state.playing ? "Pause" : "Play Trace";
+  };
+  document.getElementById("sliceSlider").oninput = e => { state.sliceZ = Number(e.target.value); drawSlice(); };
+
+  document.getElementById("planABtn").onclick = () => { state.removedSegments = new Set([5,6,7,8]); state.mode = "resect"; syncModeButtons(); applyModeVisibility(); };
+  document.getElementById("planBBtn").onclick = () => { state.removedSegments = new Set([6,7]); state.mode = "resect"; syncModeButtons(); applyModeVisibility(); };
+  document.getElementById("planResetBtn").onclick = () => { state.removedSegments = new Set(); state.mode = "resect"; syncModeButtons(); applyModeVisibility(); };
+
+  document.querySelectorAll("[data-cam]").forEach(btn => {
+    btn.onclick = () => {
+      const k = btn.getAttribute("data-cam");
+      if (k === "front") { state.orbit.az = -0.65; state.orbit.el = 0.22; }
+      if (k === "back") { state.orbit.az = 2.5; state.orbit.el = 0.2; }
+      if (k === "right") { state.orbit.az = 1.57; state.orbit.el = 0.12; }
+      if (k === "top") { state.orbit.az = 0.0; state.orbit.el = 1.28; }
+    };
+  });
+  document.getElementById("resetCamBtn").onclick = () => {
+    state.orbit.az = -0.65; state.orbit.el = 0.25; state.orbit.dist = state.orbit.radius * 2.5;
+  };
+
+  window.addEventListener("message", ev => {
+    const d = ev.data;
+    if (!d || d.protocol !== EMBED_PROTOCOL) return;
+    if (d.type === "selectCase" && typeof d.caseId === "string") loadCase(d.caseId);
+    if (d.type === "focusLesion" && typeof d.index === "number") focusLesion(d.index);
+    if (d.type === "setResection" && Array.isArray(d.removedSegments)) {
+      state.removedSegments = new Set(d.removedSegments.map(Number));
+      state.mode = "resect"; syncModeButtons(); applyModeVisibility();
+    }
+  });
+
+  async function refreshCaseSelector(selectId) {
+    const sel = document.getElementById("caseSelect");
+    const res = await (await fetch("/v1/cases")).json();
+    const cases = res.cases || [];
+    sel.innerHTML = "";
+    for (const c of cases) {
+      const opt = document.createElement("option");
+      opt.value = c.caseId; opt.textContent = c.title || c.caseId;
+      sel.append(opt);
+    }
+    const target = selectId || params.get("case") || cases[0]?.caseId;
+    if (target && cases.some(c => c.caseId === target)) {
+      sel.value = target;
+      await loadCase(target);
+    } else if (!cases.length) {
+      document.getElementById("hudStatus").textContent = "暂无已准备案例 — 点击顶部「案例库 & 模型配置」实时下载或生成案例";
+    }
+    return cases;
+  }
+
+  let selectedDirCaseId = null;
+  let cachedCaseDir = [];
+
+  async function pollJob(jobId, onDone) {
+    const banner = document.getElementById("jobBanner");
+    const term = document.getElementById("scriptTerminal");
+    const termStatus = document.getElementById("terminalStatus");
+    for (;;) {
+      const j = await (await fetch(`/v1/jobs/${encodeURIComponent(jobId)}`)).json();
+      banner.className = j.status === "failed" ? "badge danger" : (j.status === "succeeded" ? "badge ok" : "badge");
+      banner.textContent = `[${j.progress}%] ${j.message || j.phase}`;
+      termStatus.textContent = `${j.status} · ${j.progress}%`;
+      if (Array.isArray(j.logs) && j.logs.length) {
+        term.textContent = j.logs.join("\n") + (j.error ? `\n\nERROR: ${j.error}` : "");
+        term.scrollTop = term.scrollHeight;
+      } else if (j.error) {
+        term.textContent = `ERROR: ${j.error}`;
+      }
+      if (j.status === "succeeded") { await onDone(j); return; }
+      if (j.status === "failed") return;
+      await new Promise(r => setTimeout(r, 650));
+    }
+  }
+
+  function renderSelectedCaseScripts(caseObj) {
+    const box = document.getElementById("caseScriptsContainer");
+    if (!caseObj) {
+      box.innerHTML = `<div class="note">请先在左侧选择一个案例</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    const head = document.createElement("div");
+    head.className = "row";
+    head.style.marginBottom = "10px";
+    head.innerHTML = `
+      <div>
+        <strong style="font-size:14px;">${caseObj.title}</strong>
+        <div class="note">${caseObj.summary}</div>
+      </div>
+      ${caseObj.bundleReady ? `<button id="openCase3dBtn" class="active">打开 3D 工作台 (${caseObj.surfaceCount} 表面)</button>` : ""}
+    `;
+    box.append(head);
+    const openBtn = head.querySelector("#openCase3dBtn");
+    if (openBtn) {
+      openBtn.onclick = async () => {
+        await refreshCaseSelector(caseObj.bundleId);
+        document.getElementById("managerBackdrop").classList.remove("open");
+      };
+    }
+
+    for (const sc of caseObj.scripts || []) {
+      const card = document.createElement("div");
+      card.className = "cat-card";
+      card.innerHTML = `
+        <div class="row">
+          <strong>${sc.label}</strong>
+          <span class="badge">${sc.stage} · ${sc.scriptFile}</span>
+        </div>
+        <div class="note" style="margin-top:4px;">${sc.description}</div>
+        <div class="cmd-box">${sc.cliPreview}</div>
+        <div class="param-fields" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:8px; margin:6px 0;"></div>
+        <div class="row" style="justify-content:flex-start; margin-top:6px;">
+          <button class="active run-btn">▶ 运行 uv 脚本</button>
+          <button class="code-btn">查看 Python 源码</button>
+        </div>
+        <pre class="code-view"></pre>
+      `;
+
+      const paramBox = card.querySelector(".param-fields");
+      const inputs = {};
+      for (const p of sc.params || []) {
+        const f = document.createElement("div");
+        f.className = "field";
+        f.style.marginBottom = "0";
+        const lbl = document.createElement("label");
+        lbl.textContent = p.label;
+        f.append(lbl);
+        let ctrl;
+        if (p.type === "select") {
+          ctrl = document.createElement("select");
+          for (const opt of p.options || []) {
+            const o = document.createElement("option");
+            o.value = opt.value; o.textContent = opt.label;
+            if (opt.value === p.default) o.selected = true;
+            ctrl.append(o);
+          }
+        } else {
+          ctrl = document.createElement("input");
+          ctrl.value = p.default || "";
+          if (p.placeholder) ctrl.placeholder = p.placeholder;
+        }
+        inputs[p.name] = ctrl;
+        f.append(ctrl);
+        paramBox.append(f);
+      }
+
+      const codeView = card.querySelector(".code-view");
+      card.querySelector(".code-btn").onclick = async () => {
+        if (codeView.classList.contains("open")) {
+          codeView.classList.remove("open");
+          return;
+        }
+        codeView.textContent = "Loading source...";
+        codeView.classList.add("open");
+        const srcRes = await fetch(`/v1/case-directory/${encodeURIComponent(caseObj.id)}/scripts/${encodeURIComponent(sc.id)}/source`).then(r => r.json());
+        codeView.textContent = srcRes.source || srcRes.detail || "";
+      };
+
+      card.querySelector(".run-btn").onclick = async () => {
+        const paramPayload = {};
+        for (const [k, el] of Object.entries(inputs)) paramPayload[k] = el.value;
+        document.getElementById("scriptTerminal").textContent = `Launching ${caseObj.id}/${sc.id}...`;
+        const resp = await fetch(`/v1/case-directory/${encodeURIComponent(caseObj.id)}/scripts/${encodeURIComponent(sc.id)}/run`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ params: paramPayload }),
+        });
+        const body = await resp.json();
+        if (!resp.ok) {
+          document.getElementById("jobBanner").className = "badge danger";
+          document.getElementById("jobBanner").textContent = body.detail || "启动失败";
+          return;
+        }
+        await pollJob(body.jobId, async j => {
+          await refreshCaseSelector(j.result?.caseId || caseObj.bundleId);
+          await refreshManager();
+        });
+      };
+
+      box.append(card);
+    }
+  }
+
+  async function refreshManager() {
+    const [dirRes, modRes] = await Promise.all([
+      fetch("/v1/case-directory").then(r => r.json()),
+      fetch("/v1/models").then(r => r.json()),
+    ]);
+    cachedCaseDir = dirRes.cases || [];
+    if (!selectedDirCaseId || !cachedCaseDir.some(c => c.id === selectedDirCaseId)) {
+      selectedDirCaseId = cachedCaseDir[0]?.id || null;
+    }
+
+    const listEl = document.getElementById("caseDirList");
+    listEl.innerHTML = "";
+    for (const c of cachedCaseDir) {
+      const card = document.createElement("div");
+      card.className = `cat-card case-item ${c.id === selectedDirCaseId ? "selected" : ""}`;
+      card.innerHTML = `
+        <div class="row">
+          <strong>${c.title}</strong>
+          <span class="badge ${c.bundleReady ? "ok" : ""}">${c.bundleReady ? `${c.surfaceCount} 表面就绪` : "未构建"}</span>
+        </div>
+        <div class="note" style="margin-top:4px;">${c.organ} · ${c.modality}<br/>${c.scripts.length} 个可执行 uv 脚本</div>
+      `;
+      card.onclick = () => {
+        selectedDirCaseId = c.id;
+        listEl.querySelectorAll(".case-item").forEach(el => el.classList.remove("selected"));
+        card.classList.add("selected");
+        renderSelectedCaseScripts(c);
+      };
+      listEl.append(card);
+    }
+    renderSelectedCaseScripts(cachedCaseDir.find(c => c.id === selectedDirCaseId));
+
+    const cfg = modRes.config || {};
+    const rt = modRes.runtime || {};
+    document.getElementById("cfgBackend").value = cfg.backend || "totalsegmentator";
+    document.getElementById("cfgTask").value = cfg.task || "liver_and_lesions";
+    document.getElementById("cfgDevice").value = cfg.device || "auto";
+    document.getElementById("cfgEndpoint").value = cfg.modelEndpoint || "";
+    document.getElementById("cfgAtlasDir").value = cfg.atlasDir || "";
+    document.getElementById("runtimeInfo").innerHTML =
+      `GPU: <strong>${rt.cudaAvailable ? rt.gpuName : "未检测到 CUDA / 未装 torch"}</strong> · ` +
+      `TotalSegmentator: <strong>${rt.totalsegmentatorInstalled ? "已安装" : "未安装（运行 " + rt.installAiHint + "）"}</strong>`;
+
+    const wEl = document.getElementById("modelWeightsList");
+    wEl.innerHTML = "";
+    for (const m of modRes.models || []) {
+      const row = document.createElement("div");
+      row.className = "cat-card";
+      row.innerHTML = `
+        <div class="row">
+          <strong>${m.label}</strong>
+          <span class="badge ${m.weightsReady ? "ok" : ""}">${m.weightsReady ? "权重已就绪" : "待下载"}</span>
+        </div>
+        <div class="note" style="margin:4px 0 6px 0;">${m.description}</div>
+        <button data-dl="${m.id}">${m.weightsReady ? "重新校验 / 下载" : "实时下载权重"}</button>
+      `;
+      row.querySelector(`[data-dl="${m.id}"]`).onclick = async () => {
+        const resp = await fetch("/v1/models/download", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modelId: m.id }),
+        }).then(r => r.json());
+        await pollJob(resp.jobId, async () => { await refreshManager(); });
+      };
+      wEl.append(row);
+    }
+  }
+
+  document.getElementById("tabCasesBtn").onclick = () => {
+    document.getElementById("tabCasesBtn").classList.add("active");
+    document.getElementById("tabModelsBtn").classList.remove("active");
+    document.getElementById("tabCasesPane").style.display = "grid";
+    document.getElementById("tabModelsPane").style.display = "none";
+  };
+  document.getElementById("tabModelsBtn").onclick = () => {
+    document.getElementById("tabModelsBtn").classList.add("active");
+    document.getElementById("tabCasesBtn").classList.remove("active");
+    document.getElementById("tabModelsPane").style.display = "grid";
+    document.getElementById("tabCasesPane").style.display = "none";
+  };
+
+  document.getElementById("openManagerBtn").onclick = () => {
+    document.getElementById("managerBackdrop").classList.add("open");
+    refreshManager();
+  };
+  document.getElementById("closeManagerBtn").onclick = () => {
+    document.getElementById("managerBackdrop").classList.remove("open");
+  };
+  document.getElementById("saveCfgBtn").onclick = async () => {
+    await fetch("/v1/models/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        backend: document.getElementById("cfgBackend").value,
+        task: document.getElementById("cfgTask").value,
+        device: document.getElementById("cfgDevice").value,
+        modelEndpoint: document.getElementById("cfgEndpoint").value,
+        atlasDir: document.getElementById("cfgAtlasDir").value,
+      }),
+    });
+    document.getElementById("jobBanner").className = "badge ok";
+    document.getElementById("jobBanner").textContent = "配置已实时保存";
+    await refreshManager();
+  };
+
+  async function boot() {
+    const sel = document.getElementById("caseSelect");
+    sel.onchange = () => loadCase(sel.value);
+    const cases = await refreshCaseSelector();
+    if (!cases.length && !isEmbed) {
+      document.getElementById("managerBackdrop").classList.add("open");
+      refreshManager();
+    }
+    postHost("ready", { cases: cases.map(c => c.caseId) });
+    requestAnimationFrame(renderFrame);
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

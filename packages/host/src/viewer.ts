@@ -1,4 +1,4 @@
-import { createMedicalTools, type MedicalTool, type ViewState } from "./agent.js"
+import { createMedicalTools, type MedicalTool, type Permission, type ViewState } from "./agent.js"
 import { validateSession, type StudioSession } from "./session.js"
 export type { StudioSession } from "./session.js"
 
@@ -9,7 +9,7 @@ export interface ViewerOptions {
   connect(signal: AbortSignal): Promise<StudioSession>
   files?: File[]
   readOnly?: boolean
-  permissions?: readonly ("read" | "navigate")[]
+  permissions?: readonly Permission[]
   onStatus?(status: Status): void
   onDirty?(dirty: boolean): void
   onTools?(tools: MedicalTool[]): void
@@ -22,13 +22,14 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions) {
   frame.style.cssText = "display:block;width:100%;height:100%;border:0"
   const controller = new AbortController()
   const { signal } = controller
-  const pending = new Map<string, (value?: ViewState) => void>()
+  const pending = new Map<string, (value?: unknown) => void>()
   let dirty = false
   let ready = false
   let disposed = false
   let origin = ""
   let sessionId = ""
   let supportsView = false
+  let supportsOperations = false
   let timeout: number
 
   function reset() {
@@ -52,19 +53,25 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions) {
   function post(type: string, payload: unknown, requestId: string) {
     frame.contentWindow?.postMessage({ protocol, protocolVersion, sessionId, requestId, type, payload }, origin)
   }
-  function view(sliceIndex?: number) {
-    return new Promise<ViewState>((resolve, reject) => {
+  function request<T>(type: string, payload: unknown, timeoutMs: number) {
+    return new Promise<T>((resolve, reject) => {
       if (!ready || !supportsView || disposed) return reject(new Error("Studio unavailable"))
       const id = crypto.randomUUID()
-      const timer = window.setTimeout(() => pending.get(id)?.(), 4000)
+      const timer = window.setTimeout(() => pending.get(id)?.(), timeoutMs)
       pending.set(id, value => {
         pending.delete(id)
         window.clearTimeout(timer)
-        if (value) resolve(value)
+        if (value) resolve(value as T)
         else reject(new Error("Studio view unavailable"))
       })
-      post("view", { sliceIndex }, id)
+      post(type, payload, id)
     })
+  }
+  function view(sliceIndex?: number) {
+    return request<ViewState>("view", { sliceIndex }, 4000)
+  }
+  function operate(action: string) {
+    return request<Record<string, number>>("operate", { action }, 60000)
   }
   async function connect() {
     const { origin: target, ...project } = validateSession(await options.connect(signal))
@@ -78,6 +85,7 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions) {
         if (data.sessionId === sessionId) return
         reset()
         sessionId = data.sessionId
+        supportsOperations = data.payload?.capabilities?.operate === true
         supportsView = data.payload?.capabilities?.view === true
         timeout = window.setTimeout(fail, 60000)
         post("open", { ...project, readOnly: !!options.readOnly, importFiles: options.files }, crypto.randomUUID())
@@ -88,11 +96,12 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions) {
         ready = true
         window.clearTimeout(timeout)
         options.onStatus?.("ready")
-        if (supportsView) options.onTools?.(createMedicalTools({ view }, options.permissions ?? []))
+        const permissions = options.permissions?.filter(permission => !options.readOnly || permission !== "compute") ?? []
+        if (supportsView) options.onTools?.(createMedicalTools({ view, operate: supportsOperations ? operate : undefined }, permissions))
       } else if (data.type === "dirtyChanged") {
         dirty = Boolean(data.payload?.dirty)
         options.onDirty?.(dirty)
-      } else if (data.type === "viewState") {
+      } else if (data.type === "viewState" || data.type === "operationResult") {
         pending.get(data.requestId)?.(data.payload)
       } else if (data.type === "error") {
         pending.get(data.requestId)?.()

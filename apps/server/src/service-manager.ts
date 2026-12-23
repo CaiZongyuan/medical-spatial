@@ -54,6 +54,10 @@ export interface EnsureWorkspaceServiceOptions {
   researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
+  caseRoots?: readonly string[]
+  caseBundlesDir?: string
+  localCliProviders?: boolean
+  localCliHomeDir?: string
   webDir?: string
   allowedEmbedOrigins?: readonly string[]
   uploadLimits?: UploadQuotaConfig
@@ -121,6 +125,10 @@ export interface StartMultiWorkspaceServiceOptions {
   researchExecutorAdapter?: ResearchExecutorAdapter
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
+  caseRoots?: readonly string[]
+  caseBundlesDir?: string
+  localCliProviders?: boolean
+  localCliHomeDir?: string
   webDir?: string
   allowedEmbedOrigins?: readonly string[]
   uploadLimits?: UploadQuotaConfig
@@ -321,6 +329,10 @@ export async function ensureWorkspaceService(
     researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     allowedRestoreRoots: options.allowedRestoreRoots,
+    caseRoots: options.caseRoots,
+    caseBundlesDir: options.caseBundlesDir,
+    localCliProviders: options.localCliProviders,
+    localCliHomeDir: options.localCliHomeDir,
     webDir: options.webDir,
     allowedEmbedOrigins: options.allowedEmbedOrigins,
     uploadLimits: options.uploadLimits,
@@ -458,6 +470,10 @@ export async function startMultiWorkspaceService(
     researchExecutorAdapter: options.researchExecutorAdapter,
     allowedImportRoots: options.allowedImportRoots,
     allowedRestoreRoots: options.allowedRestoreRoots,
+    caseRoots: options.caseRoots,
+    caseBundlesDir: options.caseBundlesDir,
+    localCliProviders: options.localCliProviders,
+    localCliHomeDir: options.localCliHomeDir,
     webDir: options.webDir,
     allowedEmbedOrigins: options.allowedEmbedOrigins,
     uploadLimits: options.uploadLimits,

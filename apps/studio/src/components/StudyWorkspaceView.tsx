@@ -3,12 +3,16 @@ import {
   AlertTriangleIcon,
   ArrowLeftIcon,
   BookmarkIcon,
+  BotIcon,
   BoxIcon,
   BrushIcon,
   CalculatorIcon,
   CheckCircle2Icon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  Columns2Icon,
+  CpuIcon,
   CrosshairIcon,
   EraserIcon,
   EyeIcon,
@@ -23,14 +27,18 @@ import {
   MapPinIcon,
   MessageSquareIcon,
   MinusIcon,
+  PanelLeftOpenIcon,
+  PanelRightCloseIcon,
   PentagonIcon,
   PlusIcon,
   Redo2Icon,
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
+  ScanSearchIcon,
   ScissorsIcon,
   SlidersHorizontalIcon,
+  SparklesIcon,
   SquareIcon,
   Undo2Icon,
   UploadIcon,
@@ -46,6 +54,7 @@ import type {
   Vec2,
 } from "@medical-spatial/contracts"
 import {
+  type SurfaceRenderStyle,
   ViewCollaborationController,
   type ViewCollaborationState,
 } from "@medical-spatial/imaging"
@@ -54,6 +63,7 @@ import {
   type MedicalSpatialClient,
 } from "@medical-spatial/sdk"
 import { worldLPSToVoxel } from "@medical-spatial/spatial"
+import { readStudioSettings } from "@/lib/studio-settings-store"
 import { AgentPresencePanel } from "@/components/AgentPresencePanel"
 import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
 import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
@@ -61,10 +71,22 @@ import { StudioAssistantHostPanel } from "@/components/StudioAssistantHostPanel"
 import {
   type ContourCommitPayload,
   MedicalMprViewport,
+  type MprOverlayRenderMode,
   type ReviewDiffOverlaySpec,
   type StrokeCommitPayload,
   type ViewportSegmentLayer,
 } from "@/components/MedicalMprViewport"
+import {
+  clickDiscoveredUiControl,
+  type InspectedSliceResult,
+  type StudioAgentBridgeController,
+  type StudioPlatformViewContext,
+  type StudyHangingLayout,
+} from "@/lib/studio-agent-orchestration"
+import {
+  LocalAiSegmentationSheet,
+  type LocalAiActiveJobSummary,
+} from "@/components/LocalAiSegmentationSheet"
 import { ReviewDiffBanner } from "@/components/ReviewDiffBanner"
 import { ReviewQueuePanel } from "@/components/ReviewQueuePanel"
 import { SpatialCommentPanel } from "@/components/SpatialCommentPanel"
@@ -135,6 +157,7 @@ import {
   type StudioGeometryControllerState,
 } from "@/lib/studio-geometry-controller"
 import type {
+  StudioConnectionConfig,
   StudioDiagnosticError,
   StudioStudyItem,
 } from "@/lib/studio-types"
@@ -184,6 +207,7 @@ export interface StudyWorkspaceViewProps {
     readonly head: ArtifactRef
     readonly approvedHead: ArtifactRef | null
   }) => void
+  readonly operationRef?: React.RefObject<import("@/lib/studio-embed-bridge").StudyOperation | null>
   readonly onFrameShown?: (payload: EmbedFrameShownPayload) => void
   readonly onRevisionCommitted?: (payload: EmbedRevisionCommittedPayload) => void
   readonly onCommentCreated?: (payload: EmbedCommentCreatedPayload) => void
@@ -210,6 +234,28 @@ export interface StudyWorkspaceViewProps {
   readonly onUnreadReplyCountChange?: (projectId: string, count: number) => void
   readonly projectImportProvenance?: ProjectImportProvenanceRecord | null
   readonly onOpenProject?: (projectId: string) => void
+  readonly embedMode?: boolean
+  readonly connection?: StudioConnectionConfig
+  readonly fetchImpl?: typeof globalThis.fetch
+  readonly agentSidebarOpen?: boolean
+  readonly agentSidebarRunning?: boolean
+  readonly healthStatus?: string
+  readonly railCollapsed?: boolean
+  readonly onToggleAppRail?: () => void
+  readonly onToggleAgentSidebar?: () => void
+  readonly onOpenInspector?: () => void
+  readonly localAiSegSheetOpen?: boolean
+  readonly onLocalAiSegSheetOpenChange?: (open: boolean) => void
+  readonly onSendPromptToAgent?: (prompt: {
+    readonly text: string
+    readonly attachSlice?: boolean
+  }) => void
+  readonly onNavigateCases?: () => void
+  readonly onOpenAiModelsSettings?: () => void
+  readonly onPublishPlatformStudyContext?: (
+    ctx: StudioPlatformViewContext["study"],
+  ) => void
+  readonly agentBridgeRef?: React.MutableRefObject<StudioAgentBridgeController | null>
 }
 
 interface SegmentLayerPref {
@@ -284,6 +330,7 @@ export function StudyWorkspaceView({
   onSelectDraft,
   onCreateDraft,
   onDraftHeadUpdated,
+  operationRef,
   onFrameShown,
   onRevisionCommitted,
   onCommentCreated,
@@ -301,6 +348,23 @@ export function StudyWorkspaceView({
   onUnreadReplyCountChange,
   projectImportProvenance = null,
   onOpenProject,
+  embedMode = false,
+  connection,
+  fetchImpl,
+  agentSidebarOpen = false,
+  agentSidebarRunning = false,
+  healthStatus = "ok",
+  railCollapsed = true,
+  onToggleAppRail,
+  onToggleAgentSidebar,
+  onOpenInspector,
+  localAiSegSheetOpen,
+  onLocalAiSegSheetOpenChange,
+  onSendPromptToAgent,
+  onNavigateCases,
+  onOpenAiModelsSettings,
+  onPublishPlatformStudyContext,
+  agentBridgeRef,
 }: StudyWorkspaceViewProps) {
   const [nx, ny, nz] = study.dimensionsXYZ
   const initialClampedZ = Math.max(0, Math.min(Math.max(0, nz - 1), Math.trunc(sliceIndex)))
@@ -321,6 +385,40 @@ export function StudyWorkspaceView({
   const [windowLevel, setWindowLevel] = React.useState<number>(STUDIO_WINDOW_PRESETS[0].level)
   const [brushRadiusMm, setBrushRadiusMm] = React.useState<number>(6)
   const [showOverlay, setShowOverlay] = React.useState<boolean>(true)
+  const [overlayRenderMode, setOverlayRenderMode] =
+    React.useState<MprOverlayRenderMode>(
+      () => readStudioSettings().appearance.defaultOverlayMode,
+    )
+  const [hangingLayout, setHangingLayout] = React.useState<StudyHangingLayout>(
+    () => {
+      const pref = readStudioSettings().appearance.defaultHangingLayout
+      if (!study.segmentations[0] && pref === "2x2") return "1+2"
+      return pref
+    },
+  )
+  const hasUnifiedAgentSidebar = Boolean(onToggleAgentSidebar)
+  const [inspectorTab, setInspectorTab] = React.useState<
+    "layers" | "analysis" | "review" | "drafts"
+  >("layers")
+  const [statusPopoverOpen, setStatusPopoverOpen] = React.useState(false)
+  const [internalLocalAiSegOpen, setInternalLocalAiSegOpen] = React.useState(false)
+  const isLocalAiSegOpen =
+    localAiSegSheetOpen !== undefined ? localAiSegSheetOpen : internalLocalAiSegOpen
+  const setLocalAiSegOpen = React.useCallback(
+    (next: boolean) => {
+      if (onLocalAiSegSheetOpenChange) {
+        onLocalAiSegSheetOpenChange(next)
+      } else {
+        setInternalLocalAiSegOpen(next)
+      }
+    },
+    [onLocalAiSegSheetOpenChange],
+  )
+  const [localAiSegJob, setLocalAiSegJob] =
+    React.useState<LocalAiActiveJobSummary | null>(null)
+  const [segmentReviewTags, setSegmentReviewTags] = React.useState<
+    Record<string, "confirmed" | "pending">
+  >({})
   const [viewportRevision, setViewportRevision] = React.useState<number>(1)
   const [activeContourPoints, setActiveContourPoints] = React.useState<Vec2[]>([])
   const [stagedCommentAnchor, setStagedCommentAnchor] =
@@ -336,7 +434,24 @@ export function StudyWorkspaceView({
   const [draftError, setDraftError] = React.useState<StudioDiagnosticError | null>(null)
   const [isRefreshing, setIsRefreshing] = React.useState(false)
 
-  const activeSeg = study.segmentations[0] ?? null
+  // Support multiple segmentations on the same CT volume (newest-first default, auto-activates newly generated AI segs!)
+  const [selectedSegIdPref, setSelectedSegIdPref] = React.useState<string | null>(null)
+  const prevTopSegIdRef = React.useRef<string | null>(study.segmentations[0]?.ref.id ?? null)
+  React.useEffect(() => {
+    const newestId = study.segmentations[0]?.ref.id ?? null
+    if (newestId && newestId !== prevTopSegIdRef.current) {
+      // A newer segmentation just arrived (e.g. from AI auto-segmentation): activate it immediately!
+      setSelectedSegIdPref(newestId)
+    }
+    prevTopSegIdRef.current = newestId
+  }, [study.segmentations])
+
+  const activeSeg =
+    (selectedSegIdPref
+      ? study.segmentations.find((s) => s.ref.id === selectedSegIdPref)
+      : null) ??
+    study.segmentations[0] ??
+    null
   const isReadOnly = React.useMemo(() => {
     if (readOnly) return true
     if (
@@ -357,13 +472,19 @@ export function StudyWorkspaceView({
     elevationRad: 0.25,
     zoomFactor: 1.0,
   })
+  const [surfaceStyle, setSurfaceStyle] =
+    React.useState<SurfaceRenderStyle>("standard")
+  const [surfaceShellOpacityPct, setSurfaceShellOpacityPct] =
+    React.useState<number>(100)
   const [smoothingIterations, setSmoothingIterations] = React.useState<number>(0)
   const [sceneNameInput, setSceneNameInput] = React.useState<string>("")
   const [landmarkLabelInput, setLandmarkLabelInput] = React.useState<string>("")
   const [pinnedSceneSegRef, setPinnedSceneSegRef] = React.useState<ArtifactRef | null>(null)
   const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
-  const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(false)
+  const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(
+    () => hasUnifiedAgentSidebar && !embedMode,
+  )
   const [assistantEnabled, setAssistantEnabled] = React.useState<boolean>(false)
   const piAuthorizationEpochRef = React.useRef<string>("studio-pi-epoch-1")
   const [busyApprovalIds, setBusyApprovalIds] = React.useState<readonly string[]>([])
@@ -409,6 +530,34 @@ export function StudyWorkspaceView({
     }
     return initial
   })
+
+  // Auto-populate layerPrefs & switch CT-only view into 2x2 MPR + 3D whenever a brand-new AI segmentation arrives!
+  const prevActiveSegIdRef = React.useRef<string | null>(activeSeg?.ref.id ?? null)
+  React.useEffect(() => {
+    const nextSegId = activeSeg?.ref.id ?? null
+    if (activeSeg) {
+      setLayerPrefs((prev) => {
+        let changed = false
+        const next = { ...prev }
+        for (const seg of activeSeg.segments) {
+          if (!next[seg.segmentId]) {
+            changed = true
+            next[seg.segmentId] = {
+              visible: true,
+              opacity: /liver/i.test(seg.label) && !/vessel|tumor|lesion/i.test(seg.label) ? 0.36 : 0.78,
+            }
+          }
+        }
+        return changed ? next : prev
+      })
+      if (prevActiveSegIdRef.current === null) {
+        setShowOverlay(true)
+        setShow3DPanel(true)
+        setHangingLayout((cur) => (cur === "1+2" ? "2x2" : cur))
+      }
+    }
+    prevActiveSegIdRef.current = nextSegId
+  }, [activeSeg])
 
   // Track external sliceIndex prop adjustments without calling setState inside an effect
   const [prevPropSlice, setPrevPropSlice] = React.useState(initialClampedZ)
@@ -475,9 +624,18 @@ export function StudyWorkspaceView({
           volumeMl: s.volumeMl,
         })) ?? [],
     })
-    // Recreate ONLY when study / client / workspaceId changes (preserved across mode switches!)
+    // Recreate when study OR active base segmentation switches (without active draft) so newly generated AI segmentations hydrate cleanly!
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, workspaceId, study.projectId, study.volumeRef.id, study.volumeRef.revision, volumeStore])
+  }, [
+    client,
+    workspaceId,
+    study.projectId,
+    study.volumeRef.id,
+    study.volumeRef.revision,
+    activeDraft?.draftId,
+    activeSeg?.ref.id,
+    volumeStore,
+  ])
 
   const draftState: StudioDraftControllerState = React.useSyncExternalStore(
     React.useCallback((onChange) => draftController.subscribe(onChange), [draftController]),
@@ -596,9 +754,10 @@ export function StudyWorkspaceView({
     return () => window.removeEventListener("beforeunload", handleBeforeUnload)
   }, [draftState.hasUnconfirmedChanges])
 
-  // Active segmentation reference reflects latest confirmed draft head!
-  const effectiveSegRef: ArtifactRef | null =
-    draftState.confirmedHead ?? activeDraft?.head ?? activeSeg?.ref ?? null
+  // Active segmentation reference reflects latest confirmed draft head (or selected activeSeg when no draft is active)!
+  const effectiveSegRef: ArtifactRef | null = activeDraft
+    ? (draftState.confirmedHead ?? activeDraft.head)
+    : (activeSeg?.ref ?? draftState.confirmedHead ?? null)
 
   // Display segmentation reference may show a pinned historical scene revision without mutating the active draft!
   const displayedSegRef: ArtifactRef | null = pinnedSceneSegRef ?? effectiveSegRef
@@ -633,7 +792,10 @@ export function StudyWorkspaceView({
 
   React.useEffect(() => {
     spatialController.setActiveSourceRef(effectiveSegRef)
-  }, [spatialController, effectiveSegRef])
+    if (effectiveSegRef) {
+      void spatialController.hydrateFromCore()
+    }
+  }, [spatialController, effectiveSegRef?.id, effectiveSegRef?.revision])
 
   // MS-62 (WEB-01.a) Per-Study Geometry Workbench Controller (disposed on study switch for late-result isolation)
   const geometryController = React.useMemo(
@@ -1613,12 +1775,44 @@ export function StudyWorkspaceView({
     }
     if (isEditingTool(nextTool)) {
       setViewMode("refine")
+      setHangingLayout("refine")
       setLiveAnnouncement("已自动切换至单层与连续切片带精修模式")
     }
   }, [])
 
+  const applyHangingLayout = React.useCallback(
+    (layout: StudyHangingLayout) => {
+      setHangingLayout(layout)
+      setActiveContourPoints([])
+      if (layout === "refine") {
+        setViewMode("refine")
+        setLiveAnnouncement("已切换至单层与连续切片带精修模式")
+        return
+      }
+      setViewMode("mpr")
+      if (isEditingTool(activeTool)) {
+        setActiveTool("crosshair")
+      }
+      if (layout === "1+2") {
+        setShow3DPanel(false)
+        setLiveAnnouncement("已切换至 1+2 轴位主控三平面布局")
+      } else if (layout === "3d-full") {
+        setShow3DPanel(true)
+        setLiveAnnouncement("已切换至全屏 3D 表面总览")
+      } else if (layout === "focus") {
+        setShow3DPanel(true)
+        setLiveAnnouncement("已切换至 2×2 病灶放大精查模式")
+      } else {
+        setShow3DPanel(true)
+        setLiveAnnouncement("已切换至 2×2 三平面与 3D 联合挂片布局")
+      }
+    },
+    [activeTool],
+  )
+
   const selectMode = React.useCallback((nextMode: StudioViewMode) => {
     setViewMode(nextMode)
+    setHangingLayout(nextMode === "refine" ? "refine" : show3DPanel ? "2x2" : "1+2")
     setActiveContourPoints([])
     if (nextMode === "mpr" && isEditingTool(activeTool)) {
       setActiveTool("crosshair")
@@ -1628,7 +1822,7 @@ export function StudyWorkspaceView({
         ? "已切换至三平面正交 MPR 阅片模式"
         : "已切换至单层与连续切片带精修模式",
     )
-  }, [activeTool])
+  }, [activeTool, show3DPanel])
 
   const handleCommitStroke = React.useCallback(
     (payload: StrokeCommitPayload) => {
@@ -2822,14 +3016,780 @@ export function StudyWorkspaceView({
     [collabController],
   )
 
-  const renderMprViewport = (plane: MprPlane, isPrimary = false) => (
+  const computing = React.useRef(false)
+  React.useLayoutEffect(() => {
+    if (!operationRef) return
+    operationRef.current = async (action): Promise<Record<string, number> | null> => {
+      const preset = STUDIO_WINDOW_PRESETS.find(item => item.id === action)
+      if (preset) {
+        handleViewportWindowLevelChange(preset.width, preset.level)
+        return { width: preset.width, level: preset.level }
+      }
+      if (action === "axial" || action === "coronal" || action === "sagittal" || action === "mpr") {
+        setViewMode(action === "mpr" ? "mpr" : "refine")
+        if (action !== "mpr") setActivePlane(action)
+        return { applied: 1 }
+      }
+      if (action !== "volume" && action !== "reconstruct") return null
+      if (isReadOnly || !selectedSegmentMeta || !selectedSegmentId || !effectiveSegRef ||
+          computing.current || spatialState.activeJobs.length) return null
+      const target = { segmentationRef: effectiveSegRef, segmentId: selectedSegmentId, segmentLabel: selectedSegmentMeta.label }
+      computing.current = true
+      try {
+        if (action === "volume") {
+          const result = await spatialController.computeSegmentVolume(target)
+          return result && mountedRef.current ? { volumeMl: result.volumeMl, voxelCount: result.voxelCount } : null
+        }
+        setViewMode("mpr")
+        setShow3DPanel(true)
+        const result = await spatialController.reconstructFormalSurface({ ...target, smoothingIterations })
+        return result && mountedRef.current ? { triangles: result.triangleCount, vertices: result.vertexCount } : null
+      } finally {
+        computing.current = false
+      }
+    }
+    return () => { operationRef.current = null }
+  }, [operationRef, handleViewportWindowLevelChange, isReadOnly, selectedSegmentMeta, selectedSegmentId,
+      effectiveSegRef, spatialState.activeJobs, spatialController, smoothingIterations])
+
+  const focusSegmentInWorkspace = React.useCallback(
+    (segmentId: string, enterFocus = false) => {
+      setSelectedSegmentPref(segmentId)
+      const matchingMesh = spatialState.meshes.find(
+        (m) => m.segmentId === segmentId && m.boundsLPS !== null,
+      )
+      if (matchingMesh?.boundsLPS) {
+        const { minLPS, maxLPS } = matchingMesh.boundsLPS
+        const centerLPS: [number, number, number] = [
+          (minLPS[0] + maxLPS[0]) * 0.5,
+          (minLPS[1] + maxLPS[1]) * 0.5,
+          (minLPS[2] + maxLPS[2]) * 0.5,
+        ]
+        const vox = clampVoxel(
+          study.regularGrid,
+          worldLPSToVoxel(study.regularGrid, centerLPS),
+        )
+        updateCrosshair(vox)
+      }
+      if (enterFocus) {
+        applyHangingLayout("focus")
+      }
+    },
+    [spatialState.meshes, study.regularGrid, updateCrosshair, applyHangingLayout],
+  )
+
+  // Publish live PlatformViewContext to Studio's independent ClinMesh Agent Sidebar
+  React.useEffect(() => {
+    if (!onPublishPlatformStudyContext) return
+    onPublishPlatformStudyContext({
+      projectId: study.projectId,
+      volumeId: study.volumeRef.id,
+      volumeRevision: study.volumeRef.revision,
+      name: study.name,
+      volumeRefLabel: formatArtifactRef(study.volumeRef),
+      segmentationRefLabel: effectiveSegRef ? formatArtifactRef(effectiveSegRef) : null,
+      sliceIndex: crosshairVoxel[2],
+      sliceCount: study.sliceCount,
+      activePlane,
+      activeTool,
+      brushRadiusMm,
+      zoom,
+      windowWidth,
+      windowLevel,
+      hangingLayout,
+      overlayMode: overlayRenderMode,
+      showOverlay,
+      leftBrowserOpen: false,
+      inspectorCollapsed,
+      inspectorTab,
+      surfaceStyle,
+      surfaceShellOpacityPct,
+      selectedSegmentId,
+      selectedSegmentLabel: selectedSegmentMeta?.label ?? null,
+      segments: segmentLayers.map((layer) => ({
+        segmentId: layer.segmentId,
+        segmentNumber: layer.segmentNumber,
+        label: layer.label,
+        visible: layer.visible,
+        opacity: layer.opacity,
+        voxelCount:
+          draftState.segmentVoxelCounts[layer.segmentId] ??
+          activeSeg?.segments.find((s) => s.segmentId === layer.segmentId)?.voxelCount ??
+          0,
+        volumeMl:
+          draftState.segmentVolumeMl[layer.segmentId] ??
+          activeSeg?.segments.find((s) => s.segmentId === layer.segmentId)?.volumeMl ??
+          0,
+        colorRgb: layer.colorRgb,
+      })),
+      segmentations: study.segmentations.map((seg) => ({
+        id: seg.ref.id,
+        revision: seg.ref.revision,
+        name: seg.name,
+        segmentCount: seg.segments.length,
+        updatedAt: seg.updatedAt,
+      })),
+      loadedMeshCount: spatialState.meshes.length,
+      pendingReviewCount: commentReviewState.pendingReviewCount,
+      spacingMm: study.spacingMm,
+    })
+  }, [
+    onPublishPlatformStudyContext,
+    study.projectId,
+    study.name,
+    study.volumeRef,
+    study.sliceCount,
+    study.spacingMm,
+    study.segmentations,
+    effectiveSegRef,
+    crosshairVoxel,
+    activePlane,
+    activeTool,
+    brushRadiusMm,
+    zoom,
+    windowWidth,
+    windowLevel,
+    hangingLayout,
+    overlayRenderMode,
+    showOverlay,
+    inspectorCollapsed,
+    inspectorTab,
+    surfaceStyle,
+    surfaceShellOpacityPct,
+    selectedSegmentId,
+    selectedSegmentMeta?.label,
+    segmentLayers,
+    draftState.segmentVoxelCounts,
+    draftState.segmentVolumeMl,
+    activeSeg,
+    spatialState.meshes.length,
+    commentReviewState.pendingReviewCount,
+  ])
+
+  const activePlaneRef = React.useRef<MprPlane>(activePlane)
+  activePlaneRef.current = activePlane
+  const windowWidthRef = React.useRef<number>(windowWidth)
+  windowWidthRef.current = windowWidth
+  const windowLevelRef = React.useRef<number>(windowLevel)
+  windowLevelRef.current = windowLevel
+
+  const captureRenderedViewportPng = React.useCallback(
+    (override?: {
+      readonly plane?: MprPlane
+      readonly sliceIndex?: number
+      readonly sliceCount?: number
+      readonly windowWidth?: number
+      readonly windowLevel?: number
+    }): string | null => {
+      const targetPlane = override?.plane ?? activePlaneRef.current
+      const targetSlice =
+        override?.sliceIndex ??
+        getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+      const targetSliceCount =
+        override?.sliceCount ??
+        describePlaneGeometry(study.regularGrid, targetPlane).sliceCount
+      const targetWW = override?.windowWidth ?? windowWidthRef.current
+      const targetWL = override?.windowLevel ?? windowLevelRef.current
+
+      if (typeof document !== "undefined") {
+        try {
+          const selector =
+            targetPlane === "axial"
+              ? '[data-testid="axial-slice-canvas"]'
+              : `[data-testid="mpr-canvas-${targetPlane}"]`
+          const srcCanvas =
+            document.querySelector<HTMLCanvasElement>(selector) ??
+            document.querySelector<HTMLCanvasElement>(
+              '[data-testid="axial-slice-canvas"]',
+            )
+          if (srcCanvas && srcCanvas.width > 16 && srcCanvas.height > 16) {
+            const maxDim = 768
+            const scale = Math.min(
+              1,
+              maxDim / Math.max(srcCanvas.width, srcCanvas.height),
+            )
+            const outW = Math.max(1, Math.round(srcCanvas.width * scale))
+            const outH = Math.max(1, Math.round(srcCanvas.height * scale))
+            const outCanvas = document.createElement("canvas")
+            outCanvas.width = outW
+            outCanvas.height = outH
+            const ctx = outCanvas.getContext("2d")
+            if (ctx) {
+              ctx.fillStyle = "#0f1115"
+              ctx.fillRect(0, 0, outW, outH)
+              ctx.drawImage(srcCanvas, 0, 0, outW, outH)
+              const caption = `${targetPlane.toUpperCase()}  Slice ${targetSlice + 1}/${targetSliceCount}  W/L ${Math.round(targetWW)}/${Math.round(targetWL)}`
+              ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace"
+              const textW = ctx.measureText(caption).width
+              ctx.fillStyle = "rgba(15, 17, 21, 0.78)"
+              ctx.fillRect(8, 8, Math.min(outW - 16, textW + 14), 22)
+              ctx.fillStyle = "#f4f4f5"
+              ctx.fillText(caption, 15, 23)
+              const dataUrl = outCanvas.toDataURL("image/png")
+              if (dataUrl.startsWith("data:image/") && dataUrl.length > 120) {
+                return dataUrl
+              }
+            }
+          }
+        } catch {
+          // Fall through to raw render-layer capturer below
+        }
+      }
+
+      const cap =
+        renderLayerCapturersRef.current[targetPlane] ??
+        renderLayerCapturersRef.current.axial
+      const out = cap?.()
+      if (out?.imagePngBase64) {
+        return `data:image/png;base64,${out.imagePngBase64}`
+      }
+      return null
+    },
+    [study.regularGrid],
+  )
+
+  const waitForCanvasRender = React.useCallback(async () => {
+    if (typeof window === "undefined") return
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          window.setTimeout(resolve, 45)
+        })
+      })
+    })
+  }, [])
+
+  const resolvePresetWL = React.useCallback(
+    (
+      preset?: "abdomen" | "liver" | "lung" | "bone" | "current",
+      customW?: number,
+      customL?: number,
+    ): { width: number; level: number } => {
+      if (typeof customW === "number" && typeof customL === "number") {
+        return { width: customW, level: customL }
+      }
+      if (preset === "abdomen") return { width: 400, level: 40 }
+      if (preset === "liver") return { width: 180, level: 55 }
+      if (preset === "lung") return { width: 1500, level: -600 }
+      if (preset === "bone") return { width: 1800, level: 400 }
+      return { width: windowWidthRef.current, level: windowLevelRef.current }
+    },
+    [],
+  )
+
+  const inspectSliceAutonomous = React.useCallback(
+    async (params: {
+      readonly plane?: MprPlane
+      readonly sliceIndex?: number
+      readonly windowPreset?: "abdomen" | "liver" | "lung" | "bone" | "current"
+      readonly windowWidth?: number
+      readonly windowLevel?: number
+      readonly showOverlay?: boolean
+    }): Promise<InspectedSliceResult | null> => {
+      const targetPlane = params.plane ?? activePlaneRef.current
+      const desc = describePlaneGeometry(study.regularGrid, targetPlane)
+      const currentIdx = getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+      const targetIdx =
+        typeof params.sliceIndex === "number"
+          ? Math.max(0, Math.min(desc.sliceCount - 1, Math.round(params.sliceIndex)))
+          : currentIdx
+      const wl = resolvePresetWL(
+        params.windowPreset,
+        params.windowWidth,
+        params.windowLevel,
+      )
+
+      let needsWait = false
+      if (targetPlane !== activePlaneRef.current) {
+        setActivePlane(targetPlane)
+        activePlaneRef.current = targetPlane
+        needsWait = true
+      }
+      if (targetIdx !== currentIdx) {
+        const nextVox = withSliceIndexForPlane(
+          study.regularGrid,
+          crosshairVoxelRef.current,
+          targetPlane,
+          targetIdx,
+        )
+        crosshairVoxelRef.current = nextVox
+        updateCrosshair(nextVox)
+        needsWait = true
+      }
+      if (wl.width !== windowWidthRef.current || wl.level !== windowLevelRef.current) {
+        handleViewportWindowLevelChange(wl.width, wl.level)
+        windowWidthRef.current = wl.width
+        windowLevelRef.current = wl.level
+        needsWait = true
+      }
+      if (typeof params.showOverlay === "boolean") {
+        setShowOverlay(params.showOverlay)
+        needsWait = true
+      }
+
+      if (needsWait) {
+        await waitForCanvasRender()
+      }
+
+      const dataUrl = captureRenderedViewportPng({
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        sliceCount: desc.sliceCount,
+        windowWidth: wl.width,
+        windowLevel: wl.level,
+      })
+      if (!dataUrl) return null
+
+      const planeZh =
+        targetPlane === "axial"
+          ? "轴位"
+          : targetPlane === "coronal"
+            ? "冠状位"
+            : "矢状位"
+      const caption = `${planeZh}第 ${targetIdx + 1}/${desc.sliceCount} 层 · W/L ${Math.round(wl.width)}/${Math.round(wl.level)}`
+      return {
+        dataUrl,
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        sliceCount: desc.sliceCount,
+        windowWidth: wl.width,
+        windowLevel: wl.level,
+        crosshairLPS: crosshairWorldLPS,
+        huAtCrosshair: crosshairHu !== null ? Math.round(crosshairHu) : null,
+        caption,
+      }
+    },
+    [
+      study.regularGrid,
+      resolvePresetWL,
+      updateCrosshair,
+      handleViewportWindowLevelChange,
+      waitForCanvasRender,
+      captureRenderedViewportPng,
+      crosshairWorldLPS,
+      crosshairHu,
+    ],
+  )
+
+  const inspectMultiSliceAutonomous = React.useCallback(
+    async (params: {
+      readonly plane?: MprPlane
+      readonly sliceIndices: readonly number[]
+      readonly windowPreset?: "abdomen" | "liver" | "lung" | "bone" | "current"
+      readonly windowWidth?: number
+      readonly windowLevel?: number
+      readonly showOverlay?: boolean
+    }): Promise<readonly InspectedSliceResult[]> => {
+      const targetPlane = params.plane ?? activePlaneRef.current
+      const desc = describePlaneGeometry(study.regularGrid, targetPlane)
+      const uniqueClamped = Array.from(
+        new Set(
+          params.sliceIndices
+            .slice(0, 5)
+            .map((n) => Math.max(0, Math.min(desc.sliceCount - 1, Math.round(n)))),
+        ),
+      )
+      const results: InspectedSliceResult[] = []
+      for (const idx of uniqueClamped) {
+        const frame = await inspectSliceAutonomous({
+          plane: targetPlane,
+          sliceIndex: idx,
+          windowPreset: params.windowPreset,
+          windowWidth: params.windowWidth,
+          windowLevel: params.windowLevel,
+          showOverlay: params.showOverlay,
+        })
+        if (frame) results.push(frame)
+      }
+      // Leave viewer resting on the middle inspected slice so user sees the focal frame
+      if (uniqueClamped.length >= 2) {
+        const midIdx = uniqueClamped[Math.floor(uniqueClamped.length / 2)]!
+        const nextVox = withSliceIndexForPlane(
+          study.regularGrid,
+          crosshairVoxelRef.current,
+          targetPlane,
+          midIdx,
+        )
+        crosshairVoxelRef.current = nextVox
+        updateCrosshair(nextVox)
+      }
+      return results
+    },
+    [study.regularGrid, inspectSliceAutonomous, updateCrosshair],
+  )
+
+  // Wire StudioAgentBridgeController so the top-level ClinMesh Agent Sidebar can orchestrate ALL Study UI & Core functions
+  React.useEffect(() => {
+    if (!agentBridgeRef) return
+    const queryEl = (testId: string): HTMLElement | null =>
+      typeof document !== "undefined"
+        ? document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)
+        : null
+
+    agentBridgeRef.current = {
+      dispatchCommand: (cmd) => {
+        switch (cmd.type) {
+          case "set-hanging-layout": {
+            applyHangingLayout(cmd.layout)
+            return {
+              ok: true,
+              summary: `已切换挂片布局至 ${cmd.layout.toUpperCase()}`,
+              highlightTarget: queryEl("medical-canvas"),
+              highlightLabel: `布局 ${cmd.layout.toUpperCase()}`,
+            }
+          }
+          case "set-active-plane": {
+            setActivePlane(cmd.plane)
+            return {
+              ok: true,
+              summary: `已激活 ${cmd.plane} 切面`,
+              highlightTarget: queryEl(`mpr-viewport-${cmd.plane}`),
+              highlightLabel: cmd.plane.toUpperCase(),
+            }
+          }
+          case "set-active-tool": {
+            selectTool(cmd.tool)
+            return {
+              ok: true,
+              summary: `已切换交互工具为 ${cmd.tool}`,
+              highlightTarget: queryEl("study-toolbar"),
+              highlightLabel: `工具 ${cmd.tool}`,
+            }
+          }
+          case "set-brush-radius": {
+            const clamped = Math.max(1, Math.min(50, Math.round(cmd.radiusMm * 10) / 10))
+            setBrushRadiusMm(clamped)
+            return {
+              ok: true,
+              summary: `已调整画笔半径为 ${clamped.toFixed(1)} mm`,
+              highlightTarget: queryEl("brush-radius-readout"),
+              highlightLabel: `半径 ${clamped.toFixed(1)}mm`,
+            }
+          }
+          case "set-zoom": {
+            const clamped = Math.max(0.25, Math.min(8, Math.round(cmd.zoom * 100) / 100))
+            setZoom(clamped)
+            return {
+              ok: true,
+              summary: `已调整缩放比例为 ${Math.round(clamped * 100)}%`,
+              highlightTarget: queryEl("medical-canvas"),
+              highlightLabel: `缩放 ${Math.round(clamped * 100)}%`,
+            }
+          }
+          case "reset-view": {
+            setZoom(1)
+            setPan([0, 0])
+            setWindowWidth(STUDIO_WINDOW_PRESETS[0].width)
+            setWindowLevel(STUDIO_WINDOW_PRESETS[0].level)
+            return {
+              ok: true,
+              summary: "已重置缩放、平移与默认窗宽窗位",
+              highlightTarget: queryEl("medical-canvas"),
+              highlightLabel: "重置视图",
+            }
+          }
+          case "set-slice": {
+            const targetPlane = cmd.plane ?? activePlane
+            const nextVox = withSliceIndexForPlane(
+              study.regularGrid,
+              crosshairVoxelRef.current,
+              targetPlane,
+              cmd.sliceIndex,
+            )
+            updateCrosshair(nextVox)
+            return {
+              ok: true,
+              summary: `已跳转至 ${targetPlane} 第 ${cmd.sliceIndex + 1} 层`,
+              highlightTarget: queryEl(`mpr-viewport-${targetPlane}`) ?? queryEl("medical-canvas"),
+              highlightLabel: `层 ${cmd.sliceIndex + 1}`,
+            }
+          }
+          case "step-slice": {
+            const targetPlane = cmd.plane ?? activePlane
+            stepPlaneSlice(targetPlane, cmd.delta)
+            return {
+              ok: true,
+              summary: `已${cmd.delta > 0 ? "向前" : "向后"}步进 ${Math.abs(cmd.delta)} 层 (${targetPlane})`,
+              highlightTarget: queryEl(`mpr-viewport-${targetPlane}`),
+              highlightLabel: `翻层 ${cmd.delta > 0 ? "+" : ""}${cmd.delta}`,
+            }
+          }
+          case "set-window-level": {
+            handleViewportWindowLevelChange(cmd.width, cmd.level)
+            return {
+              ok: true,
+              summary: `已设置窗宽窗位 W/L ${cmd.width}/${cmd.level}`,
+              highlightTarget: queryEl("medical-canvas"),
+              highlightLabel: `W/L ${cmd.width}/${cmd.level}`,
+            }
+          }
+          case "set-overlay-mode": {
+            setShowOverlay(cmd.showOverlay)
+            if (cmd.mode) setOverlayRenderMode(cmd.mode)
+            return {
+              ok: true,
+              summary: cmd.showOverlay
+                ? `已开启分割叠加（${cmd.mode === "contour" ? "纯净灰阶·仅轮廓" : cmd.mode === "fill" ? "色块填充" : "轮廓+填充"}）`
+                : "已隐藏分割叠加，仅显示纯 CT 灰阶",
+              highlightTarget: queryEl("toolbar-overlay-mode-btn") ?? queryEl("medical-canvas"),
+              highlightLabel: cmd.showOverlay ? (cmd.mode ?? "叠加") : "纯灰阶",
+            }
+          }
+          case "select-segmentation": {
+            const q = cmd.segmentationId.trim().toLowerCase()
+            const target = study.segmentations.find(
+              (s) =>
+                s.ref.id.toLowerCase() === q ||
+                formatArtifactRef(s.ref).toLowerCase() === q ||
+                s.name.toLowerCase().includes(q),
+            )
+            if (!target) {
+              return {
+                ok: false,
+                summary: `当前检查下未找到匹配「${cmd.segmentationId}」的分割版本`,
+              }
+            }
+            setSelectedSegIdPref(target.ref.id)
+            return {
+              ok: true,
+              summary: `已切换当前分割版本至「${target.name}」(${formatArtifactRef(target.ref)}，共 ${target.segments.length} 个结构)`,
+              highlightTarget: queryEl("study-inspector") ?? queryEl("medical-canvas"),
+              highlightLabel: target.name,
+            }
+          }
+          case "focus-segment": {
+            focusSegmentInWorkspace(cmd.segmentId, Boolean(cmd.enterFocus))
+            const segLabel =
+              segmentLayers.find((s) => s.segmentId === cmd.segmentId)?.label ?? cmd.segmentId
+            return {
+              ok: true,
+              summary: `已定位结构「${segLabel}」${cmd.enterFocus ? "并切入 2×2 病灶放大精查" : ""}`,
+              highlightTarget: queryEl("medical-canvas"),
+              highlightLabel: `聚焦 ${segLabel}`,
+            }
+          }
+          case "set-segment-visibility": {
+            setLayerPrefs((prev) => ({
+              ...prev,
+              [cmd.segmentId]: {
+                visible: cmd.visible,
+                opacity: prev[cmd.segmentId]?.opacity ?? 0.65,
+              },
+            }))
+            return {
+              ok: true,
+              summary: `已${cmd.visible ? "显示" : "隐藏"}结构图层 ${cmd.segmentId}`,
+              highlightTarget: queryEl(`segment-row-${cmd.segmentId}`) ?? queryEl("medical-canvas"),
+              highlightLabel: cmd.visible ? "显示图层" : "隐藏图层",
+            }
+          }
+          case "set-segment-opacity": {
+            const clamped = Math.max(0.05, Math.min(1, cmd.opacity))
+            setLayerPrefs((prev) => ({
+              ...prev,
+              [cmd.segmentId]: {
+                visible: prev[cmd.segmentId]?.visible ?? true,
+                opacity: clamped,
+              },
+            }))
+            return {
+              ok: true,
+              summary: `已将结构 ${cmd.segmentId} 不透明度调整为 ${Math.round(clamped * 100)}%`,
+              highlightTarget: queryEl(`segment-row-${cmd.segmentId}`) ?? queryEl("medical-canvas"),
+              highlightLabel: `透明度 ${Math.round(clamped * 100)}%`,
+            }
+          }
+          case "set-segment-review-tag": {
+            setSegmentReviewTags((prev) => ({ ...prev, [cmd.segmentId]: cmd.tag }))
+            return {
+              ok: true,
+              summary: `已标记结构 ${cmd.segmentId} 为「${cmd.tag === "confirmed" ? "已复核 ✓" : "待复核"}」`,
+              highlightTarget: queryEl("study-left-browser"),
+              highlightLabel: cmd.tag === "confirmed" ? "已复核" : "待复核",
+            }
+          }
+          case "set-left-browser": {
+            // Left Browser is now merged cleanly into Inspector -> layers
+            setInspectorCollapsed(!cmd.open)
+            if (cmd.open) {
+              setInspectorTab("layers")
+              onOpenInspector?.()
+            }
+            return {
+              ok: true,
+              summary: `${cmd.open ? "已展开" : "已收起"}结构与图层检查器`,
+              highlightTarget: queryEl("study-inspector"),
+              highlightLabel: cmd.open ? "展开图层" : "收起检查器",
+            }
+          }
+          case "set-inspector": {
+            setInspectorCollapsed(!cmd.open)
+            if (cmd.open) onOpenInspector?.()
+            if (cmd.tab) setInspectorTab(cmd.tab)
+            return {
+              ok: true,
+              summary: `${cmd.open ? "已展开" : "已收起"}右侧检查器${cmd.tab ? ` -> ${cmd.tab}` : ""}`,
+              highlightTarget: queryEl("study-inspector"),
+              highlightLabel: cmd.tab ?? (cmd.open ? "展开检查器" : "收起检查器"),
+            }
+          }
+          case "set-3d-style": {
+            setSurfaceStyle(cmd.style)
+            if (cmd.shellOpacityPct !== undefined) {
+              setSurfaceShellOpacityPct(Math.max(20, Math.min(120, Math.round(cmd.shellOpacityPct))))
+            }
+            if (!show3DPanel) {
+              setShow3DPanel(true)
+              setHangingLayout("2x2")
+            }
+            return {
+              ok: true,
+              summary: `已切换 3D 渲染样式为 ${cmd.style}${cmd.shellOpacityPct !== undefined ? ` (外膜 ${cmd.shellOpacityPct}%)` : ""}`,
+              highlightTarget: queryEl("surface-3d-panel"),
+              highlightLabel: `3D · ${cmd.style}`,
+            }
+          }
+          case "set-3d-camera": {
+            const presetMap = {
+              anterior: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1.0 },
+              posterior: { azimuthRad: 2.49, elevationRad: 0.2, zoomFactor: 1.0 },
+              lateral: { azimuthRad: 1.57, elevationRad: 0.12, zoomFactor: 1.15 },
+              superior: { azimuthRad: -0.2, elevationRad: 1.15, zoomFactor: 1.05 },
+            } as const
+            setCamera3D(presetMap[cmd.preset])
+            return {
+              ok: true,
+              summary: `已切换 3D 相机视角为 ${cmd.preset}`,
+              highlightTarget: queryEl("surface-3d-panel"),
+              highlightLabel: `3D 视角 · ${cmd.preset}`,
+            }
+          }
+          case "trigger-compute-volume": {
+            setInspectorTab("analysis")
+            setInspectorCollapsed(false)
+            handleComputeVolume()
+            return {
+              ok: true,
+              summary: "已发起 Core 权威掩膜体积计算任务",
+              highlightTarget: queryEl("spatial-analysis-section"),
+              highlightLabel: "计算体积",
+            }
+          }
+          case "trigger-reconstruct-3d": {
+            setInspectorTab("analysis")
+            setInspectorCollapsed(false)
+            if (!show3DPanel) {
+              setShow3DPanel(true)
+              setHangingLayout("2x2")
+            }
+            handleReconstructFormal()
+            return {
+              ok: true,
+              summary: "已人工批准并发起 Core 正式 3D VTK 表面重建",
+              highlightTarget: queryEl("surface-3d-panel") ?? queryEl("spatial-analysis-section"),
+              highlightLabel: "3D 重建",
+            }
+          }
+          case "trigger-save-scene": {
+            setInspectorTab("drafts")
+            setInspectorCollapsed(false)
+            if (cmd.name) setSceneNameInput(cmd.name)
+            void handleSaveScene()
+            return {
+              ok: true,
+              summary: `已保存当前视口独立场景${cmd.name ? `「${cmd.name}」` : ""}`,
+              highlightTarget: queryEl("saved-scenes-section"),
+              highlightLabel: "保存场景",
+            }
+          }
+          case "trigger-save-landmark": {
+            setInspectorTab("drafts")
+            setInspectorCollapsed(false)
+            if (cmd.label) setLandmarkLabelInput(cmd.label)
+            void handleSaveLandmark()
+            return {
+              ok: true,
+              summary: `已保存当前十字线 LPS 物理标志点${cmd.label ? `「${cmd.label}」` : ""}`,
+              highlightTarget: queryEl("landmarks-section"),
+              highlightLabel: "保存标志点",
+            }
+          }
+          case "trigger-create-draft": {
+            setInspectorTab("drafts")
+            setInspectorCollapsed(false)
+            void handleCreateDraft()
+            return {
+              ok: true,
+              summary: "已在当前项目新建独立编辑草稿",
+              highlightTarget: queryEl("study-drafts-list"),
+              highlightLabel: "新建草稿",
+            }
+          }
+          case "trigger-undo": {
+            void draftController.undo()
+            return {
+              ok: true,
+              summary: "已触发撤销上一步编辑",
+              highlightTarget: queryEl("tool-undo-btn"),
+              highlightLabel: "撤销",
+            }
+          }
+          case "trigger-redo": {
+            void draftController.redo()
+            return {
+              ok: true,
+              summary: "已触发重做编辑",
+              highlightTarget: queryEl("tool-redo-btn"),
+              highlightLabel: "重做",
+            }
+          }
+          case "click-ui-control":
+            return clickDiscoveredUiControl(cmd)
+          default:
+            return { ok: false, summary: `当前阅片工作区未处理命令 ${cmd.type}` }
+        }
+      },
+      captureActiveViewportPng: () => captureRenderedViewportPng(),
+      inspectSlice: inspectSliceAutonomous,
+      inspectMultiSlice: inspectMultiSliceAutonomous,
+    }
+    return () => {
+      agentBridgeRef.current = null
+    }
+  }, [
+    agentBridgeRef,
+    applyHangingLayout,
+    selectTool,
+    focusSegmentInWorkspace,
+    study.regularGrid,
+    study.segmentations,
+    updateCrosshair,
+    stepPlaneSlice,
+    handleViewportWindowLevelChange,
+    handleComputeVolume,
+    handleReconstructFormal,
+    handleSaveScene,
+    handleSaveLandmark,
+    handleCreateDraft,
+    draftController,
+    segmentLayers,
+    show3DPanel,
+    activePlane,
+    captureRenderedViewportPng,
+    inspectSliceAutonomous,
+    inspectMultiSliceAutonomous,
+    onOpenInspector,
+  ])
+
+  const renderMprViewport = (plane: MprPlane, isPrimary = false, zoomBoost = 1) => (
     <MedicalMprViewport
       store={volumeStore}
       plane={plane}
       isPrimary={isPrimary}
+      isActivePane={activePlane === plane}
       activeTool={activeTool}
       crosshairVoxel={crosshairVoxel}
-      zoom={zoom}
+      zoom={zoomBoost === 1 ? zoom : Math.min(8, Math.round(zoom * zoomBoost * 100) / 100)}
       pan={pan}
       windowWidth={windowWidth}
       windowLevel={windowLevel}
@@ -2838,6 +3798,7 @@ export function StudyWorkspaceView({
       selectedSegmentId={selectedSegmentId}
       segmentLayers={segmentLayers}
       showOverlay={showOverlay}
+      overlayRenderMode={overlayRenderMode}
       canEdit={canEdit}
       unconfirmedPreviews={draftState.unconfirmedPreviews}
       pendingContour={draftState.pendingContour}
@@ -2916,16 +3877,53 @@ export function StudyWorkspaceView({
       onCameraOrbitChange={setCamera3D}
       onTriggerReconstruct={handleReconstructFormal}
       onReturnToCurrentMesh={() => void spatialController.inspectMeshRecord(null)}
+      surfaceStyle={surfaceStyle}
+      onSurfaceStyleChange={setSurfaceStyle}
+      shellOpacityPct={surfaceShellOpacityPct}
+      onShellOpacityPctChange={setSurfaceShellOpacityPct}
     />
   )
 
+  // Auto-yield Inspector when the independent ClinMesh right Agent sidebar opens on < 1680px (max 1 right dock!)
+  const prevAgentSidebarOpenRef = React.useRef(agentSidebarOpen)
+  React.useEffect(() => {
+    const wasOpen = prevAgentSidebarOpenRef.current
+    prevAgentSidebarOpenRef.current = agentSidebarOpen
+    if (
+      agentSidebarOpen &&
+      !wasOpen &&
+      (typeof window === "undefined" || window.innerWidth < 1680)
+    ) {
+      setInspectorCollapsed(true)
+    }
+  }, [agentSidebarOpen])
+
+  const overlayModeLabel =
+    overlayRenderMode === "contour"
+      ? "纯轮廓"
+      : overlayRenderMode === "fill"
+        ? "色块填充"
+        : "轮廓+填充"
+
+  const cycleOverlayRenderMode = () => {
+    if (!showOverlay) {
+      setShowOverlay(true)
+      setOverlayRenderMode("contour")
+      return
+    }
+    if (overlayRenderMode === "both") setOverlayRenderMode("contour")
+    else if (overlayRenderMode === "contour") setOverlayRenderMode("fill")
+    else setOverlayRenderMode("both")
+  }
+
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col gap-3 p-3 lg:flex-row"
+      className="flex min-h-0 flex-1 flex-col gap-2 p-2 lg:flex-row"
       data-testid="study-workspace-view"
       data-project-id={study.projectId}
       data-volume-id={study.volumeRef.id}
       data-view-mode={viewMode}
+      data-hanging-layout={hangingLayout}
       data-show-3d-panel={show3DPanel ? "true" : "false"}
       data-active-plane={activePlane}
       data-active-tool={activeTool}
@@ -2943,84 +3941,79 @@ export function StudyWorkspaceView({
         spatialState.activeSceneRef ? formatArtifactRef(spatialState.activeSceneRef) : ""
       }
     >
-      {/* Left / Main Neutral Dark Medical Canvas + Unified Toolbar */}
-      <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-        {/* MS-44 Collapsed Status Bar: stays visible strictly OUTSIDE the medical canvas when sidebar is collapsed */}
-        {inspectorCollapsed ? (
+      {/* Main Spatial-First Stage: Single-Row 48px Unified Header + Full-Bleed Medical Canvas */}
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        {/* MS-44 Collapsed Status Bar: ONLY shown when an external Core run/approval is active (or in standalone unit tests) */}
+        {inspectorCollapsed &&
+        (!hasUnifiedAgentSidebar ||
+          presenceState.displayPhase !== "idle" ||
+          presenceState.pendingComputeApprovalCount > 0 ||
+          presenceState.pendingMedicalReviewCount > 0) ? (
           <CollapsedAgentStatusBar
             state={presenceState}
-            onExpandPanel={() => setInspectorCollapsed(false)}
+            onExpandPanel={() => {
+              setInspectorCollapsed(false)
+              onOpenInspector?.()
+            }}
             onStopRun={handleStopAgentRun}
             onToggleReducedMotion={handleToggleReducedMotion}
             onTriggerResync={handleTriggerPresenceResync}
           />
         ) : null}
 
-        {/* Top Study Scope & Authoritative Revision / Approval / Commit Status Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={onReturnToProject}
-              data-testid="study-back-project-btn"
+        {/* Unified Single-Row 48px Study Header & Progressive-Disclosure Toolbar (Zero Wrapping, Zero Stacked Chrome!) */}
+        <div
+          role="toolbar"
+          aria-label="阅片与精修工具栏"
+          data-testid="study-toolbar"
+          className="relative flex h-12 shrink-0 flex-nowrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-2.5 text-xs"
+        >
+          {/* Left Identity & Clickable Status Pill */}
+          <div className="flex min-w-0 items-center gap-1.5">
+            {!embedMode && hasUnifiedAgentSidebar && onToggleAppRail ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="展开主导航栏"
+                aria-expanded={!railCollapsed}
+                data-testid="sidebar-toggle"
+                onClick={onToggleAppRail}
+                title="导航菜单 (Ctrl+B)"
+              >
+                <PanelLeftOpenIcon className="size-4" />
+              </Button>
+            ) : null}
+            {!embedMode ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={onReturnToProject}
+                data-testid="study-back-project-btn"
+                aria-label={`返回项目 ${study.projectName}`}
+                title={`返回项目：${study.projectName}`}
+              >
+                <ArrowLeftIcon className="size-3.5" />
+              </Button>
+            ) : null}
+            <h1
+              className="max-w-[164px] truncate text-[13px] font-semibold text-foreground"
+              data-testid="study-title"
+              title={`${study.projectName} / ${study.name}`}
             >
-              <ArrowLeftIcon data-icon="inline-start" />
-              返回项目
-            </Button>
-            <Badge variant="secondary" className="bg-accent text-accent-foreground">
-              <FolderIcon className="size-3" />
-              <span data-testid="study-project-scope">{study.projectName}</span>
-            </Badge>
-            <h1 className="truncate text-sm font-semibold" data-testid="study-title">
               {study.name}
             </h1>
-            <Badge variant="outline" data-testid="study-status-badge">
-              {studyStatusLabel(study.status)}
-            </Badge>
-            {isReadOnly ? (
-              <Badge
-                variant="outline"
-                data-testid="studio-readonly-badge"
-                className="border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-              >
-                只读模式 (Read-Only)
-              </Badge>
-            ) : null}
-          </div>
 
-          {/* Authoritative Status Pills (AC2): Current Revision, Approved Head (or null), Commit Lifecycle */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px]"
-              data-testid="status-current-revision"
-              title="Core 权威当前修订"
-            >
-              <span className="text-muted-foreground">当前修订:</span>
-              <span className="font-semibold text-foreground">
-                {effectiveSegRef ? formatArtifactRef(effectiveSegRef) : "无分割"}
-              </span>
-            </span>
-
-            <span
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px]"
-              data-testid="status-approved-head"
-              data-approved-null={draftState.approvedHead === null ? "true" : "false"}
-              title="当前本地认可版本（未批准时显式为空值）"
-            >
-              <span className="text-muted-foreground">认可版本:</span>
-              <span className="font-semibold text-foreground">
-                {draftState.approvedHead
-                  ? formatArtifactRef(draftState.approvedHead)
-                  : "未认可 / null"}
-              </span>
-            </span>
-
-            <span
+            {/* Compact Clickable Revision / Status Pill -> opens calm Study Metadata Popover */}
+            <button
+              type="button"
               data-testid="status-commit-badge"
               data-commit-state={draftState.commitLifecycle}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${commitBadgeClassName(draftState.commitLifecycle)}`}
+              onClick={() => setStatusPopoverOpen((v) => !v)}
+              aria-expanded={statusPopoverOpen}
+              title="查看检查修订、认可状态与同步操作"
+              className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors hover:brightness-95 ${commitBadgeClassName(draftState.commitLifecycle)}`}
             >
               {draftState.commitLifecycle === "submitting" ? (
                 <RefreshCwIcon className="size-3 animate-spin" aria-hidden="true" />
@@ -3030,395 +4023,524 @@ export function StudyWorkspaceView({
                 draftState.commitLifecycle === "retry" ? (
                 <AlertTriangleIcon className="size-3" aria-hidden="true" />
               ) : null}
-              {commitLifecycleLabel(draftState.commitLifecycle, draftState.unconfirmedCount)}
-            </span>
+              <span>
+                {isReadOnly
+                  ? "只读"
+                  : !activeSeg
+                    ? `仅 CT · ${commitLifecycleLabel(draftState.commitLifecycle, draftState.unconfirmedCount)}`
+                    : commitLifecycleLabel(draftState.commitLifecycle, draftState.unconfirmedCount)}
+              </span>
+              <ChevronDownIcon className="size-3 opacity-70" aria-hidden="true" />
+            </button>
 
-            <Button
-              type="button"
-              variant={assistantEnabled ? "default" : "outline"}
-              size="xs"
-              aria-pressed={assistantEnabled}
-              onClick={() => {
-                setAssistantEnabled((prev) => {
-                  const next = !prev
-                  if (next) setInspectorCollapsed(false)
-                  return next
-                })
-              }}
-              data-testid="studio-assistant-toggle-btn"
-            >
-              {assistantEnabled ? "关闭助手" : "启用助手"}
-            </Button>
+            {isReadOnly ? (
+              <Badge
+                variant="outline"
+                data-testid="studio-readonly-badge"
+                className="hidden h-5 border-amber-500/50 bg-amber-500/15 px-1.5 text-[10px] text-amber-800 sm:inline-flex dark:text-amber-300"
+              >
+                只读模式 (Read-Only)
+              </Badge>
+            ) : null}
 
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={isRefreshing}
-              onClick={async () => {
-                setIsRefreshing(true)
-                try {
-                  await onRefreshStudy()
-                  await draftController.syncFromServer()
-                  await commentReviewController.refresh({ silent: true })
-                } finally {
-                  setIsRefreshing(false)
-                }
-              }}
-              data-testid="study-refresh-btn"
-            >
-              <RefreshCwIcon
-                data-icon="inline-start"
-                className={isRefreshing ? "animate-spin" : undefined}
-              />
-              同步状态
-            </Button>
-          </div>
-        </div>
-
-        {/* Accessible Medical Viewer & Refinement Toolbar (outside image canvas -> zero occlusion!) */}
-        <div
-          role="toolbar"
-          aria-label="阅片与精修工具栏"
-          data-testid="study-toolbar"
-          className="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-1.5 text-xs"
-        >
-          {/* Mode Switcher */}
-          <div role="group" aria-label="视图模式" className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant={viewMode === "mpr" ? "default" : "ghost"}
-              size="xs"
-              aria-pressed={viewMode === "mpr"}
-              onClick={() => selectMode("mpr")}
-              data-testid="mode-mpr-btn"
-              title="三平面正交 MPR 阅片 (M)"
-            >
-              <Grid2x2Icon data-icon="inline-start" aria-hidden="true" />
-              三平面 MPR
-            </Button>
-            <Button
-              type="button"
-              variant={viewMode === "refine" ? "default" : "ghost"}
-              size="xs"
-              aria-pressed={viewMode === "refine"}
-              onClick={() => selectMode("refine")}
-              data-testid="mode-refine-btn"
-              title="单层精修 + 连续切片带 (M)"
-            >
-              <SquareIcon data-icon="inline-start" aria-hidden="true" />
-              单层精修
-            </Button>
-            <Button
-              type="button"
-              variant={show3DPanel ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={show3DPanel}
-              onClick={() => setShow3DPanel((v) => !v)}
-              data-testid="toggle-3d-panel-btn"
-              title="切换 3D 正式表面视口"
-            >
-              <BoxIcon data-icon="inline-start" aria-hidden="true" />
-              3D 表面
-            </Button>
-          </div>
-
-          <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
-
-          {/* Navigation Tools */}
-          <div role="group" aria-label="阅片导航工具" className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant={activeTool === "crosshair" ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={activeTool === "crosshair"}
-              onClick={() => selectTool("crosshair")}
-              data-testid="tool-crosshair-btn"
-              title="定位 / 联动十字线 (V)"
-            >
-              <CrosshairIcon data-icon="inline-start" aria-hidden="true" />
-              定位
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "pan" ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={activeTool === "pan"}
-              onClick={() => selectTool("pan")}
-              data-testid="tool-pan-btn"
-              title="平移视口 (H)"
-            >
-              <HandIcon data-icon="inline-start" aria-hidden="true" />
-              平移
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "zoom" ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={activeTool === "zoom"}
-              onClick={() => selectTool("zoom")}
-              data-testid="tool-zoom-btn"
-              title="缩放视口 (Z)"
-            >
-              <ZoomInIcon data-icon="inline-start" aria-hidden="true" />
-              缩放
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "window-level" ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={activeTool === "window-level"}
-              onClick={() => selectTool("window-level")}
-              data-testid="tool-wl-btn"
-              title="拖拽调窗 W/L (W)"
-            >
-              <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" />
-              调窗
-            </Button>
-          </div>
-
-          <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
-
-          {/* Refinement Tools (auto-enter Single-Slice + Continuous Slice-Strip Refinement Mode!) */}
-          <div role="group" aria-label="精修编辑工具" className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant={activeTool === "brush" ? "default" : "ghost"}
-              size="xs"
-              disabled={!canEdit}
-              aria-pressed={activeTool === "brush"}
-              onClick={() => selectTool("brush")}
-              data-testid="tool-brush-btn"
-              title="物理毫米画笔 — 自动进入单层精修 (B)"
-            >
-              <BrushIcon data-icon="inline-start" aria-hidden="true" />
-              画笔 (B)
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "erase" ? "default" : "ghost"}
-              size="xs"
-              disabled={!canEdit}
-              aria-pressed={activeTool === "erase"}
-              onClick={() => selectTool("erase")}
-              data-testid="tool-erase-btn"
-              title="物理毫米擦除 — 自动进入单层精修 (E)"
-            >
-              <EraserIcon data-icon="inline-start" aria-hidden="true" />
-              擦除 (E)
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "contour-fill" ? "default" : "ghost"}
-              size="xs"
-              disabled={!canEdit}
-              aria-pressed={activeTool === "contour-fill"}
-              onClick={() => selectTool("contour-fill")}
-              data-testid="tool-contour-btn"
-              title="闭合矢量轮廓填充 (C)"
-            >
-              <PentagonIcon data-icon="inline-start" aria-hidden="true" />
-              轮廓 (C)
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "scissors-cut" ? "default" : "ghost"}
-              size="xs"
-              disabled={!canEdit}
-              aria-pressed={activeTool === "scissors-cut"}
-              onClick={() => selectTool("scissors-cut")}
-              data-testid="tool-scissors-cut-btn"
-              title="剪切移除内部 (X)"
-            >
-              <ScissorsIcon data-icon="inline-start" aria-hidden="true" />
-              剪切移除 (X)
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "scissors-keep" ? "default" : "ghost"}
-              size="xs"
-              disabled={!canEdit}
-              aria-pressed={activeTool === "scissors-keep"}
-              onClick={() => selectTool("scissors-keep")}
-              data-testid="tool-scissors-keep-btn"
-              title="剪切保留内部 (K)"
-            >
-              <ScissorsIcon data-icon="inline-start" aria-hidden="true" />
-              剪切保留 (K)
-            </Button>
-          </div>
-
-          <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
-
-          {/* Spatial Comment Anchor Tools (MS-45 AC1) */}
-          <div role="group" aria-label="空间评论锚点工具" className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant={activeTool === "comment-point" ? "default" : "ghost"}
-              size="xs"
-              aria-pressed={activeTool === "comment-point"}
-              onClick={() => selectTool("comment-point")}
-              data-testid="tool-comment-point-btn"
-              title="在当前层放置空间点评论锚点"
-            >
-              <MapPinIcon data-icon="inline-start" aria-hidden="true" />
-              点评论
-            </Button>
-            <Button
-              type="button"
-              variant={activeTool === "comment-roi" ? "default" : "ghost"}
-              size="xs"
-              aria-pressed={activeTool === "comment-roi"}
-              onClick={() => selectTool("comment-roi")}
-              data-testid="tool-comment-roi-btn"
-              title="在当前层圈选共面 ROI 多边形并留言/询问/请求修改"
-            >
-              <MessageSquareIcon data-icon="inline-start" aria-hidden="true" />
-              圈选评论
-            </Button>
-          </div>
-
-          <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
-
-          {/* Physical Brush Radius (mm) */}
-          <div role="group" aria-label="画笔物理半径" className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label="减小画笔半径"
-              data-testid="brush-radius-dec-btn"
-              title="减小半径 ([)"
-              onClick={() => setBrushRadiusMm((r) => Math.max(1, Math.round((r - 1) * 10) / 10))}
-            >
-              <MinusIcon aria-hidden="true" />
-            </Button>
-            <input
-              type="range"
-              min={1}
-              max={30}
-              step={0.5}
-              value={brushRadiusMm}
-              aria-label="画笔物理半径（毫米）"
-              data-testid="brush-radius-slider"
-              onChange={(e) => setBrushRadiusMm(Number(e.target.value))}
-              className="h-1.5 w-16 cursor-pointer accent-brand-clay"
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label="增大画笔半径"
-              data-testid="brush-radius-inc-btn"
-              title="增大半径 (])"
-              onClick={() => setBrushRadiusMm((r) => Math.min(50, Math.round((r + 1) * 10) / 10))}
-            >
-              <PlusIcon aria-hidden="true" />
-            </Button>
-            <span
-              className="min-w-[46px] font-mono text-[11px] text-muted-foreground"
-              data-testid="brush-radius-readout"
-            >
-              {brushRadiusMm.toFixed(1)}mm
-            </span>
-          </div>
-
-          <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
-
-          {/* Undo / Redo */}
-          <div role="group" aria-label="撤销与重做" className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={isReadOnly || !draftState.draftId || draftState.undoBusy}
-              onClick={() => void draftController.undo()}
-              data-testid="tool-undo-btn"
-              title="撤销上一笔已确认编辑 (Ctrl+Z)"
-            >
-              <Undo2Icon data-icon="inline-start" aria-hidden="true" />
-              撤销
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={isReadOnly || !draftState.draftId || draftState.undoBusy}
-              onClick={() => void draftController.redo()}
-              data-testid="tool-redo-btn"
-              title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
-            >
-              <Redo2Icon data-icon="inline-start" aria-hidden="true" />
-              重做
-            </Button>
-          </div>
-
-          {/* Contour Polygon Apply/Cancel actions when vertices placed */}
-          {isContourTool(activeTool) && activeContourPoints.length > 0 ? (
-            <>
-              <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px bg-border" />
-              <div role="group" aria-label="轮廓确认" className="flex items-center gap-1">
-                <Button
-                  type="button"
-                  size="xs"
-                  disabled={activeContourPoints.length < 3}
-                  onClick={commitActiveContourPoints}
-                  data-testid="contour-apply-btn"
+            {/* Screen-reader / unit-test live mirror when metadata popover is closed */}
+            {!statusPopoverOpen ? (
+              <span className="sr-only">
+                <span data-testid="study-project-scope">{study.projectName}</span>
+                <span data-testid="study-status-badge">{studyStatusLabel(study.status)}</span>
+                <span data-testid="status-current-revision">
+                  {effectiveSegRef ? formatArtifactRef(effectiveSegRef) : "无分割"}
+                </span>
+                <span
+                  data-testid="status-approved-head"
+                  data-approved-null={draftState.approvedHead === null ? "true" : "false"}
                 >
-                  应用轮廓 ({activeContourPoints.length} 点)
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setActiveContourPoints([])}
-                  data-testid="contour-cancel-btn"
-                >
-                  取消
-                </Button>
+                  {draftState.approvedHead
+                    ? formatArtifactRef(draftState.approvedHead)
+                    : "未认可 / null"}
+                </span>
+                <span data-testid="studio-health-badge">{healthStatus}</span>
+              </span>
+            ) : null}
+
+            {/* Study Metadata, Revision & Sync Popover */}
+            {statusPopoverOpen ? (
+              <div
+                data-testid="study-metadata-popover"
+                className="absolute top-[52px] left-2 z-40 w-72 rounded-xl border border-border bg-popover p-3 text-xs text-popover-foreground shadow-xl"
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-semibold">
+                    <FolderIcon className="size-3.5 text-warm-clay" />
+                    <span data-testid="study-project-scope">{study.projectName}</span>
+                  </span>
+                  <Badge variant="outline" className="h-5 text-[10px]" data-testid="study-status-badge">
+                    {studyStatusLabel(study.status)}
+                  </Badge>
+                </div>
+                <dl className="space-y-1.5 font-mono text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-muted-foreground">当前修订</dt>
+                    <dd className="font-semibold text-foreground" data-testid="status-current-revision">
+                      {effectiveSegRef ? formatArtifactRef(effectiveSegRef) : "无分割"}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-muted-foreground">认可版本</dt>
+                    <dd
+                      className="font-semibold text-foreground"
+                      data-testid="status-approved-head"
+                      data-approved-null={draftState.approvedHead === null ? "true" : "false"}
+                    >
+                      {draftState.approvedHead
+                        ? formatArtifactRef(draftState.approvedHead)
+                        : "未认可 / null"}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-muted-foreground">Core 状态</dt>
+                    <dd data-testid="studio-health-badge" className="text-emerald-600 dark:text-emerald-400">
+                      {healthStatus === "ok" ? `已连接 · ${workspaceId}` : healthStatus}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="mt-2.5 flex items-center justify-between border-t border-border pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={isRefreshing}
+                    onClick={async () => {
+                      setIsRefreshing(true)
+                      try {
+                        await onRefreshStudy()
+                        await draftController.syncFromServer()
+                        await commentReviewController.refresh({ silent: true })
+                      } finally {
+                        setIsRefreshing(false)
+                      }
+                    }}
+                    data-testid="study-refresh-btn"
+                  >
+                    <RefreshCwIcon
+                      data-icon="inline-start"
+                      className={isRefreshing ? "animate-spin" : undefined}
+                    />
+                    同步状态
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setStatusPopoverOpen(false)}
+                    className="text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    关闭
+                  </button>
+                </div>
               </div>
-            </>
-          ) : null}
+            ) : null}
+          </div>
 
-          {/* Quick Zoom & View Reset */}
-          <div className="ml-auto flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => setZoom((z) => Math.max(0.25, Math.round(z * 0.8 * 100) / 100))}
-              data-testid="zoom-out-btn"
-              title="缩小 (-)"
-            >
-              -
-            </Button>
-            <span className="min-w-[40px] text-center font-mono text-[11px]" data-testid="zoom-readout">
-              {Math.round(zoom * 100)}%
-            </span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => setZoom((z) => Math.min(8, Math.round(z * 1.25 * 100) / 100))}
-              data-testid="zoom-in-btn"
-              title="放大 (+)"
-            >
-              +
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label="重置缩放和平移"
-              title="重置视图 (0)"
-              data-testid="view-reset-btn"
-              onClick={() => {
-                setZoom(1)
-                setPan([0, 0])
-              }}
-            >
-              <RotateCcwIcon aria-hidden="true" />
-            </Button>
+          {/* Center Primary Toolbar (Single-Row, Progressive Disclosure for Edit Tools!) */}
+          <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+            {/* Hanging Protocol Segmented Control */}
+            <div role="group" aria-label="挂片布局模式" className="flex shrink-0 items-center gap-0.5 rounded-lg bg-muted/70 p-0.5">
+              <Button
+                type="button"
+                variant={hangingLayout === "2x2" ? "default" : "ghost"}
+                size="xs"
+                aria-pressed={viewMode === "mpr"}
+                onClick={() => applyHangingLayout("2x2")}
+                data-testid="mode-mpr-btn"
+                title="2×2 三平面正交 MPR + 3D 联合挂片 (M)"
+              >
+                <Grid2x2Icon data-icon="inline-start" aria-hidden="true" />
+                2×2
+              </Button>
+              <Button
+                type="button"
+                variant={hangingLayout === "1+2" ? "default" : "ghost"}
+                size="xs"
+                aria-pressed={hangingLayout === "1+2"}
+                onClick={() => applyHangingLayout("1+2")}
+                data-testid="mode-1plus2-btn"
+                title="1+2 轴位主图 + 冠矢定位布局"
+              >
+                <Columns2Icon data-icon="inline-start" aria-hidden="true" />
+                1+2
+              </Button>
+              <Button
+                type="button"
+                variant={viewMode === "refine" ? "default" : "ghost"}
+                size="xs"
+                aria-pressed={viewMode === "refine"}
+                onClick={() => selectMode("refine")}
+                data-testid="mode-refine-btn"
+                title="单层精修 + 连续切片带 (M)"
+              >
+                <SquareIcon data-icon="inline-start" aria-hidden="true" />
+                单层
+              </Button>
+              <Button
+                type="button"
+                variant={hangingLayout === "3d-full" ? "default" : show3DPanel ? "secondary" : "ghost"}
+                size="xs"
+                aria-pressed={show3DPanel}
+                onClick={() => {
+                  if (hangingLayout === "3d-full") {
+                    applyHangingLayout("2x2")
+                  } else if (show3DPanel && hangingLayout === "2x2") {
+                    setShow3DPanel(false)
+                    setHangingLayout("1+2")
+                  } else {
+                    setShow3DPanel(true)
+                    setHangingLayout("2x2")
+                  }
+                }}
+                data-testid="toggle-3d-panel-btn"
+                title="切换 3D 正式表面视口"
+              >
+                <BoxIcon data-icon="inline-start" aria-hidden="true" />
+                3D
+              </Button>
+              {activeSeg ? (
+                <Button
+                  type="button"
+                  variant={hangingLayout === "focus" ? "default" : "ghost"}
+                  size="icon-xs"
+                  aria-label="病灶放大精查"
+                  aria-pressed={hangingLayout === "focus"}
+                  onClick={() => applyHangingLayout(hangingLayout === "focus" ? "2x2" : "focus")}
+                  data-testid="mode-focus-btn"
+                  title="2×2 病灶放大精查模式（3D + 2.2x 正交 ROI）"
+                >
+                  <ScanSearchIcon className="size-3.5" aria-hidden="true" />
+                </Button>
+              ) : null}
+            </div>
+
+            <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+
+            {/* 4 Core Navigation Tools */}
+            <div role="group" aria-label="阅片导航工具" className="flex shrink-0 items-center gap-0.5">
+              <Button
+                type="button"
+                variant={activeTool === "crosshair" ? "secondary" : "ghost"}
+                size="icon-xs"
+                aria-label="定位"
+                aria-pressed={activeTool === "crosshair"}
+                onClick={() => selectTool("crosshair")}
+                data-testid="tool-crosshair-btn"
+                title="定位 / 联动十字线 (V)"
+              >
+                <CrosshairIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                variant={activeTool === "pan" ? "secondary" : "ghost"}
+                size="icon-xs"
+                aria-label="平移"
+                aria-pressed={activeTool === "pan"}
+                onClick={() => selectTool("pan")}
+                data-testid="tool-pan-btn"
+                title="平移视口 (H)"
+              >
+                <HandIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                variant={activeTool === "zoom" ? "secondary" : "ghost"}
+                size="icon-xs"
+                aria-label="缩放"
+                aria-pressed={activeTool === "zoom"}
+                onClick={() => selectTool("zoom")}
+                data-testid="tool-zoom-btn"
+                title="缩放视口 (Z)"
+              >
+                <ZoomInIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                variant={activeTool === "window-level" ? "secondary" : "ghost"}
+                size="icon-xs"
+                aria-label="调窗"
+                aria-pressed={activeTool === "window-level"}
+                onClick={() => selectTool("window-level")}
+                data-testid="tool-wl-btn"
+                title="拖拽调窗 W/L (W，或任意工具右键拖拽)"
+              >
+                <SlidersHorizontalIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+
+            {/* Progressive Disclosure: Segmentation Edit Tools ONLY shown when a segmentation exists (or in standalone component / embed tests) */}
+            {activeSeg || !hasUnifiedAgentSidebar || embedMode ? (
+              <>
+                <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+                <div role="group" aria-label="精修编辑工具" className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    type="button"
+                    variant={activeTool === "brush" ? "default" : "ghost"}
+                    size="icon-xs"
+                    disabled={!canEdit}
+                    aria-label="画笔"
+                    aria-pressed={activeTool === "brush"}
+                    onClick={() => selectTool("brush")}
+                    data-testid="tool-brush-btn"
+                    title="物理毫米画笔 — 自动进入单层精修 (B)"
+                  >
+                    <BrushIcon className="size-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={activeTool === "erase" ? "default" : "ghost"}
+                    size="icon-xs"
+                    disabled={!canEdit}
+                    aria-label="擦除"
+                    aria-pressed={activeTool === "erase"}
+                    onClick={() => selectTool("erase")}
+                    data-testid="tool-erase-btn"
+                    title="物理毫米擦除 — 自动进入单层精修 (E)"
+                  >
+                    <EraserIcon className="size-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={activeTool === "contour-fill" ? "default" : "ghost"}
+                    size="icon-xs"
+                    disabled={!canEdit}
+                    aria-label="轮廓填充"
+                    aria-pressed={activeTool === "contour-fill"}
+                    onClick={() => selectTool("contour-fill")}
+                    data-testid="tool-contour-btn"
+                    title="闭合矢量轮廓填充 (C)"
+                  >
+                    <PentagonIcon className="size-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={activeTool === "scissors-cut" ? "default" : "ghost"}
+                    size="icon-xs"
+                    disabled={!canEdit}
+                    aria-label="剪切移除"
+                    aria-pressed={activeTool === "scissors-cut"}
+                    onClick={() => selectTool("scissors-cut")}
+                    data-testid="tool-scissors-cut-btn"
+                    title="剪切移除内部 (X)"
+                  >
+                    <ScissorsIcon className="size-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={activeTool === "scissors-keep" ? "default" : "ghost"}
+                    size="icon-xs"
+                    disabled={!canEdit}
+                    aria-label="剪切保留"
+                    aria-pressed={activeTool === "scissors-keep"}
+                    onClick={() => selectTool("scissors-keep")}
+                    data-testid="tool-scissors-keep-btn"
+                    title="剪切保留内部 (K)"
+                  >
+                    <ScissorsIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  </Button>
+                </div>
+                <div role="group" aria-label="撤销与重做" className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="撤销"
+                    disabled={isReadOnly || !draftState.draftId || draftState.undoBusy}
+                    onClick={() => void draftController.undo()}
+                    data-testid="tool-undo-btn"
+                    title="撤销上一笔已确认编辑 (Ctrl+Z)"
+                  >
+                    <Undo2Icon className="size-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="重做"
+                    disabled={isReadOnly || !draftState.draftId || draftState.undoBusy}
+                    onClick={() => void draftController.redo()}
+                    data-testid="tool-redo-btn"
+                    title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
+                  >
+                    <Redo2Icon className="size-3.5" aria-hidden="true" />
+                  </Button>
+                </div>
+              </>
+            ) : null}
+
+            <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+
+            {/* Compact Spatial Annotation Anchors */}
+            <div role="group" aria-label="空间评论锚点工具" className="flex shrink-0 items-center gap-0.5">
+              <Button
+                type="button"
+                variant={activeTool === "comment-point" ? "default" : "ghost"}
+                size="icon-xs"
+                aria-label="点评论"
+                aria-pressed={activeTool === "comment-point"}
+                onClick={() => {
+                  selectTool("comment-point")
+                  setInspectorCollapsed(false)
+                  onOpenInspector?.()
+                  setInspectorTab("review")
+                }}
+                data-testid="tool-comment-point-btn"
+                title="在当前层放置空间点批注锚点"
+              >
+                <MapPinIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                variant={activeTool === "comment-roi" ? "default" : "ghost"}
+                size="icon-xs"
+                aria-label="圈选评论"
+                aria-pressed={activeTool === "comment-roi"}
+                onClick={() => {
+                  selectTool("comment-roi")
+                  setInspectorCollapsed(false)
+                  onOpenInspector?.()
+                  setInspectorTab("review")
+                }}
+                data-testid="tool-comment-roi-btn"
+                title="在当前层圈选 ROI 多边形并批注或发给 AI 分析"
+              >
+                <MessageSquareIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+
+            {/* Contour Polygon Apply/Cancel actions when vertices placed */}
+            {isContourTool(activeTool) && activeContourPoints.length > 0 ? (
+              <>
+                <span role="separator" aria-orientation="vertical" className="mx-0.5 h-4 w-px shrink-0 bg-border" />
+                <div role="group" aria-label="轮廓确认" className="flex shrink-0 items-center gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={activeContourPoints.length < 3}
+                    onClick={commitActiveContourPoints}
+                    data-testid="contour-apply-btn"
+                  >
+                    应用 ({activeContourPoints.length})
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setActiveContourPoints([])}
+                    data-testid="contour-cancel-btn"
+                  >
+                    取消
+                  </Button>
+                </div>
+              </>
+            ) : null}
+          </div>
+
+          {/* Right Calm Action Pills: Local AI Segmentation + Inspector + AI Agent (strict mutual exclusion!) */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!embedMode && hasUnifiedAgentSidebar ? (
+              <Button
+                type="button"
+                variant={!activeSeg ? "secondary" : "outline"}
+                size="xs"
+                data-testid="study-local-ai-seg-btn"
+                onClick={() => setLocalAiSegOpen(true)}
+                title="打开本地 AI 自动分割模型面板"
+                className={
+                  !activeSeg
+                    ? "h-7 border border-brand-clay/35 bg-selected-clay/70 px-2.5 text-warm-clay hover:bg-selected-clay"
+                    : "h-7 px-2.5"
+                }
+              >
+                {localAiSegJob &&
+                (localAiSegJob.status === "queued" || localAiSegJob.status === "running") ? (
+                  <>
+                    <RefreshCwIcon className="mr-1 size-3 animate-spin" aria-hidden="true" />
+                    <span>AI 分割 {Math.round(localAiSegJob.progress)}%</span>
+                  </>
+                ) : (
+                  <>
+                    <SparklesIcon className="mr-1 size-3" aria-hidden="true" />
+                    <span>AI 分割</span>
+                  </>
+                )}
+              </Button>
+            ) : null}
+
+            {!embedMode && !hasUnifiedAgentSidebar ? (
+              <Button
+                type="button"
+                variant={assistantEnabled ? "default" : "outline"}
+                size="xs"
+                aria-pressed={assistantEnabled}
+                onClick={() => {
+                  setAssistantEnabled((prev) => {
+                    const next = !prev
+                    if (next) {
+                      setInspectorCollapsed(false)
+                      setInspectorTab("review")
+                    }
+                    return next
+                  })
+                }}
+                data-testid="studio-assistant-toggle-btn"
+                title="切换 Pi 助手任务与审批主机面板"
+              >
+                <BotIcon data-icon="inline-start" aria-hidden="true" />
+                {assistantEnabled ? "关闭助手" : "启用助手"}
+              </Button>
+            ) : null}
+
+            {!embedMode ? (
+              <Button
+                type="button"
+                variant={!inspectorCollapsed ? "secondary" : "ghost"}
+                size="xs"
+                aria-pressed={!inspectorCollapsed}
+                data-testid="study-inspector-toggle-btn"
+                onClick={() => {
+                  setInspectorCollapsed((wasCollapsed) => {
+                    const nextCollapsed = !wasCollapsed
+                    if (!nextCollapsed) {
+                      onOpenInspector?.()
+                    }
+                    return nextCollapsed
+                  })
+                }}
+                title="切换临床检查器（图层 / 定量 3D / 批注 / 草稿）"
+                className="relative h-7 gap-1 px-2"
+              >
+                <LayersIcon className="size-3.5" aria-hidden="true" />
+                <span className="hidden xl:inline">检查器</span>
+                {commentReviewState.pendingReviewCount > 0 ? (
+                  <span className="flex size-4 items-center justify-center rounded-full bg-brand-clay text-[9px] font-bold text-white">
+                    {commentReviewState.pendingReviewCount}
+                  </span>
+                ) : null}
+              </Button>
+            ) : null}
+
+            {!embedMode && hasUnifiedAgentSidebar ? (
+              <Button
+                type="button"
+                variant={agentSidebarOpen ? "default" : "outline"}
+                size="xs"
+                aria-pressed={agentSidebarOpen}
+                data-testid="header-agent-sidebar-toggle"
+                onClick={onToggleAgentSidebar}
+                className="h-7 gap-1.5 px-2.5"
+              >
+                <BotIcon className="size-3.5" aria-hidden="true" />
+                <span>AI 助手</span>
+                {agentSidebarRunning ? (
+                  <span className="size-1.5 animate-pulse rounded-full bg-brand-clay" />
+                ) : null}
+              </Button>
+            ) : null}
           </div>
         </div>
 
@@ -3606,9 +4728,9 @@ export function StudyWorkspaceView({
           data-project-id={study.projectId}
           data-volume-id={study.volumeRef.id}
         >
-          {/* Compact Window/Level & Overlay Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-medical-canvas-border bg-medical-canvas-elevated px-3 py-1.5 text-xs">
-            <div className="flex items-center gap-2 font-mono text-[11px] text-medical-canvas-muted">
+          {/* Compact 32px In-Canvas Dark Utility Strip (Status + Overlay + Contextual Brush + W/L + Zoom) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-medical-canvas-border bg-medical-canvas-elevated px-3 py-1 text-xs">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-medical-canvas-muted">
               <span
                 data-testid={storeSnap.firstSliceReady ? "canvas-loaded-scope" : "canvas-source-ref"}
                 data-project-id={study.projectId}
@@ -3633,6 +4755,57 @@ export function StudyWorkspaceView({
                   </span>
                 </>
               ) : null}
+
+              {/* Contextual Physical Brush Radius Slider (ONLY visible while painting/erasing, or in standalone unit tests!) */}
+              {activeTool === "brush" || activeTool === "erase" || !hasUnifiedAgentSidebar ? (
+                <div
+                  role="group"
+                  aria-label="画笔物理半径"
+                  className="ml-1 flex items-center gap-1 rounded-md border border-medical-canvas-border bg-white/5 px-1.5 py-0.5 text-medical-canvas-fg"
+                >
+                  <button
+                    type="button"
+                    aria-label="减小画笔半径"
+                    data-testid="brush-radius-dec-btn"
+                    title="减小半径 ([)"
+                    onClick={() =>
+                      setBrushRadiusMm((r) => Math.max(1, Math.round((r - 1) * 10) / 10))
+                    }
+                    className="rounded p-0.5 hover:bg-white/10"
+                  >
+                    <MinusIcon className="size-3" aria-hidden="true" />
+                  </button>
+                  <input
+                    type="range"
+                    min={1}
+                    max={30}
+                    step={0.5}
+                    value={brushRadiusMm}
+                    aria-label="画笔物理半径（毫米）"
+                    data-testid="brush-radius-slider"
+                    onChange={(e) => setBrushRadiusMm(Number(e.target.value))}
+                    className="h-1 w-14 cursor-pointer accent-brand-clay"
+                  />
+                  <button
+                    type="button"
+                    aria-label="增大画笔半径"
+                    data-testid="brush-radius-inc-btn"
+                    title="增大半径 (])"
+                    onClick={() =>
+                      setBrushRadiusMm((r) => Math.min(50, Math.round((r + 1) * 10) / 10))
+                    }
+                    className="rounded p-0.5 hover:bg-white/10"
+                  >
+                    <PlusIcon className="size-3" aria-hidden="true" />
+                  </button>
+                  <span
+                    className="min-w-[38px] text-right font-mono text-[10px]"
+                    data-testid="brush-radius-readout"
+                  >
+                    {brushRadiusMm.toFixed(1)}mm
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
@@ -3655,20 +4828,76 @@ export function StudyWorkspaceView({
                 </button>
               ))}
               {activeSeg ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={cycleOverlayRenderMode}
+                    data-testid="toolbar-overlay-mode-btn"
+                    title="切换叠加样式：轮廓+填充 / 纯净灰阶·仅轮廓 / 色块填充"
+                    className="ml-1 inline-flex items-center gap-1 rounded-md border border-medical-canvas-border bg-white/5 px-2 py-0.5 text-[11px] font-medium text-medical-canvas-fg hover:bg-white/10"
+                  >
+                    {showOverlay ? overlayModeLabel : "已隐藏"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowOverlay((v) => !v)}
+                    data-testid="canvas-toggle-overlay"
+                    aria-label="开关分割叠加"
+                    title="显示/隐藏分割叠加"
+                    className="inline-flex items-center gap-1 rounded-md border border-medical-canvas-border bg-white/5 px-1.5 py-0.5 text-[11px] font-medium text-medical-canvas-fg hover:bg-white/10"
+                  >
+                    {showOverlay ? (
+                      <EyeIcon className="size-3" aria-hidden="true" />
+                    ) : (
+                      <EyeOffIcon className="size-3" aria-hidden="true" />
+                    )}
+                  </button>
+                </>
+              ) : null}
+
+              <span className="mx-1 h-3.5 w-px bg-medical-canvas-border" />
+
+              {/* Compact Zoom & Reset inside Canvas Utility Strip */}
+              <div className="flex items-center gap-0.5 font-mono text-[10.5px] text-medical-canvas-muted">
                 <button
                   type="button"
-                  onClick={() => setShowOverlay((v) => !v)}
-                  data-testid="canvas-toggle-overlay"
-                  className="ml-1 inline-flex items-center gap-1 rounded-md border border-medical-canvas-border bg-white/5 px-2 py-0.5 text-[11px] font-medium text-medical-canvas-fg hover:bg-white/10"
+                  onClick={() =>
+                    setZoom((z) => Math.max(0.25, Math.round(z * 0.8 * 100) / 100))
+                  }
+                  data-testid="zoom-out-btn"
+                  title="缩小 (-)"
+                  className="rounded px-1.5 py-0.5 hover:bg-white/10 hover:text-white"
                 >
-                  {showOverlay ? (
-                    <EyeIcon className="size-3" aria-hidden="true" />
-                  ) : (
-                    <EyeOffIcon className="size-3" aria-hidden="true" />
-                  )}
-                  分割叠加
+                  -
                 </button>
-              ) : null}
+                <span className="min-w-[36px] text-center text-medical-canvas-fg" data-testid="zoom-readout">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => Math.min(8, Math.round(z * 1.25 * 100) / 100))
+                  }
+                  data-testid="zoom-in-btn"
+                  title="放大 (+)"
+                  className="rounded px-1.5 py-0.5 hover:bg-white/10 hover:text-white"
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  aria-label="重置缩放和平移"
+                  title="重置视图 (0)"
+                  data-testid="view-reset-btn"
+                  onClick={() => {
+                    setZoom(1)
+                    setPan([0, 0])
+                  }}
+                  className="rounded p-1 hover:bg-white/10 hover:text-white"
+                >
+                  <RotateCcwIcon className="size-3" aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -3789,6 +5018,20 @@ export function StudyWorkspaceView({
                   onWindowLevelChange={handleViewportWindowLevelChange}
                 />
               </div>
+            </div>
+          ) : viewMode === "mpr" && hangingLayout === "3d-full" ? (
+            <div className="flex min-h-[320px] flex-1 p-2" data-testid="mpr-3plane-grid">
+              {renderSurface3DPanel()}
+            </div>
+          ) : viewMode === "mpr" && hangingLayout === "focus" ? (
+            <div
+              className="grid min-h-0 flex-1 grid-cols-1 gap-2 p-2 md:grid-cols-2 md:grid-rows-2"
+              data-testid="mpr-3plane-grid"
+            >
+              <div className="flex min-h-[220px]">{renderSurface3DPanel()}</div>
+              <div className="flex min-h-[220px]">{renderMprViewport("axial", true, 2.2)}</div>
+              <div className="flex min-h-[220px]">{renderMprViewport("coronal", false, 2.2)}</div>
+              <div className="flex min-h-[220px]">{renderMprViewport("sagittal", false, 2.2)}</div>
             </div>
           ) : viewMode === "mpr" ? (
             <div
@@ -3914,12 +5157,79 @@ export function StudyWorkspaceView({
         </div>
       </div>
 
-      {/* Right Inspector Panel: Agent Presence, View Collaboration, Content Origins, Target Segment & Layers, Quantitative & 3D, Scenes, Draft & Landmarks */}
-      {!inspectorCollapsed ? (
+      {/* Sleek 328px Right Clinical Inspector (Zero Vertical Icon Rail, Compact 4-Segment Horizontal Tabs, 0px when collapsed!) */}
+      {!inspectorCollapsed || hasUnifiedAgentSidebar ? (
       <aside
-        className="flex w-full shrink-0 flex-col gap-3.5 rounded-xl border border-border bg-card p-3.5 text-card-foreground lg:w-[360px] lg:overflow-y-auto"
+        className={
+          inspectorCollapsed
+            ? "hidden"
+            : "flex w-full shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground lg:w-[328px]"
+        }
         data-testid="study-inspector"
       >
+        {/* Compact 4-Segment Horizontal Tab Bar + Close */}
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border px-2.5 py-2">
+          <div
+            role="tablist"
+            aria-label="检查器功能切换"
+            className="grid flex-1 grid-cols-4 gap-0.5 rounded-lg bg-muted/70 p-0.5 text-[11px]"
+          >
+            {(
+              [
+                { id: "layers" as const, label: "图层", title: "图层与显示操控", badge: 0 },
+                { id: "analysis" as const, label: "定量 3D", title: "定量体积与 3D 表面", badge: 0 },
+                {
+                  id: "review" as const,
+                  label: "批注",
+                  title: "批注与审核队列",
+                  badge: commentReviewState.pendingReviewCount,
+                },
+                { id: "drafts" as const, label: "草稿", title: "草稿、场景与元数据", badge: 0 },
+              ] as const
+            ).map((tab) => {
+              const active = inspectorTab === tab.id
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  aria-label={tab.title}
+                  title={tab.title}
+                  data-testid={`inspector-rail-tab-${tab.id}`}
+                  onClick={() => setInspectorTab(tab.id)}
+                  className={`relative flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
+                    active
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <span className="truncate">{tab.label}</span>
+                  {tab.badge > 0 ? (
+                    <span className="flex size-3.5 items-center justify-center rounded-full bg-brand-clay text-[8.5px] font-bold text-white">
+                      {tab.badge}
+                    </span>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="收起右侧检查栏"
+            title="收起检查栏"
+            onClick={() => setInspectorCollapsed(true)}
+          >
+            <PanelRightCloseIcon className="size-3.5" />
+          </Button>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+
+        {/* TAB 3: Collaboration, Spatial Comments, Review Queue & Pi Assistant Runtime (kept mounted via CSS hidden for test parity!) */}
+        <div className={inspectorTab === "review" ? "flex flex-col gap-3.5" : "hidden"}>
         {/* MS-67 (SDK-01.b) & MS-68 (PI-01) Optional Shared Assistant Host Panel — strictly lazy-mounted ONLY when user enables assistant */}
         {assistantEnabled ? (
           <StudioAssistantHostPanel
@@ -4010,82 +5320,191 @@ export function StudyWorkspaceView({
           />
         ) : null}
 
-        {/* MS-44 (UX-01.b) Real-Time Agent Presence, Activity Timeline, Pending Approvals, Stop & Reconnect */}
-        <AgentPresencePanel
-          state={presenceState}
-          busyApprovalIds={busyApprovalIds}
-          onCollapsePanel={() => setInspectorCollapsed(true)}
-          onStopRun={handleStopAgentRun}
-          onToggleReducedMotion={handleToggleReducedMotion}
-          onTriggerResync={handleTriggerPresenceResync}
-          onFocusThumbnail={handleFocusObservedThumbnail}
-          onDecideComputeAuth={handleDecideComputeAuth}
-          onInspectReviewDiff={(item) => {
-            void handleOpenReviewDiff(item.reviewId)
-          }}
-          onApproveMedicalReview={handleApproveMedicalReview}
-          onRejectMedicalReview={handleRejectMedicalReview}
-          onRecompareMedicalReview={handleRecompareMedicalReview}
-          onOpenRevertCompare={() => {
-            setLiveAnnouncement("已打开恢复前后修订对照。")
-          }}
-        />
+        {hasUnifiedAgentSidebar ? (
+          <>
+            {/* Streamlined Clinical Review Flow: Spatial Annotation (integrated with Right-Sidebar Agent) + Review Queue */}
+            <SpatialCommentPanel
+              state={commentReviewState}
+              activeTool={activeTool}
+              stagedAnchor={stagedCommentAnchor}
+              activeRoiVertexCount={activeCommentRoiPoints.length}
+              availableSegments={availableCommentSegments}
+              selectedSegmentId={selectedSegmentId}
+              activeSegmentationRef={effectiveSegRef}
+              unifiedAgentMode
+              onAskUnifiedAgent={({ message, anchorSummary }) => {
+                onSendPromptToAgent?.({
+                  text: `【空间锚点分析 · ${anchorSummary}】\n${message}`,
+                  attachSlice: true,
+                })
+              }}
+              onSelectAnchorTool={handleSelectAnchorTool}
+              onQuickStageCrosshairRoi={handleQuickStageCrosshairRoi}
+              onFinalizeRoi={handleFinalizeActiveCommentRoi}
+              onClearAnchor={handleClearCommentAnchor}
+              onSubmitComment={handleSubmitSpatialComment}
+              onRefresh={handleRefreshCommentsAndReviews}
+              onSelectComment={handleSelectCommentId}
+              onRelocateComment={handleRelocateCommentClick}
+              onReturnFromRelocate={handleReturnFromRelocate}
+              onRecoverDelivery={handleRecoverDelivery}
+              onReassignDelivery={handleReassignDelivery}
+              onCancelDelivery={handleCancelDelivery}
+              onReplyComment={handleReplyComment}
+              onResolveComment={handleResolveComment}
+              onOpenReviewDiff={handleOpenReviewDiffClick}
+            />
 
-        {/* MS-45 (UI-02.a) Spatial Comment Entry, 3 Explicit Actions & Delivery Lifecycle */}
-        <SpatialCommentPanel
-          state={commentReviewState}
-          activeTool={activeTool}
-          stagedAnchor={stagedCommentAnchor}
-          activeRoiVertexCount={activeCommentRoiPoints.length}
-          availableSegments={availableCommentSegments}
-          selectedSegmentId={selectedSegmentId}
-          activeSegmentationRef={effectiveSegRef}
-          onSelectAnchorTool={handleSelectAnchorTool}
-          onQuickStageCrosshairRoi={handleQuickStageCrosshairRoi}
-          onFinalizeRoi={handleFinalizeActiveCommentRoi}
-          onClearAnchor={handleClearCommentAnchor}
-          onSubmitComment={handleSubmitSpatialComment}
-          onRefresh={handleRefreshCommentsAndReviews}
-          onSelectComment={handleSelectCommentId}
-          onRelocateComment={handleRelocateCommentClick}
-          onReturnFromRelocate={handleReturnFromRelocate}
-          onRecoverDelivery={handleRecoverDelivery}
-          onReassignDelivery={handleReassignDelivery}
-          onCancelDelivery={handleCancelDelivery}
-          onReplyComment={handleReplyComment}
-          onResolveComment={handleResolveComment}
-          onOpenReviewDiff={handleOpenReviewDiffClick}
-        />
+            <ReviewQueuePanel
+              state={commentReviewState}
+              onRefresh={handleRefreshCommentsAndReviews}
+              onOpenReviewDiff={handleOpenReviewDiffClick}
+              onApproveReview={handleApproveQueueReview}
+              onRejectReview={handleRejectQueueReview}
+              onRecompareReview={handleRecompareQueueReview}
+            />
 
-        {/* MS-45 (UI-02.a) Project-Scoped Review Queue & First-Diff Jump */}
-        <ReviewQueuePanel
-          state={commentReviewState}
-          onRefresh={handleRefreshCommentsAndReviews}
-          onOpenReviewDiff={handleOpenReviewDiffClick}
-          onApproveReview={handleApproveQueueReview}
-          onRejectReview={handleRejectQueueReview}
-          onRecompareReview={handleRecompareQueueReview}
-        />
+            {/* External Core Agent Runtime & Multi-Session View Share: collapsed when idle so users aren't drowned in idle developer telemetry */}
+            <details
+              open={
+                presenceState.displayPhase !== "idle" ||
+                presenceState.pendingComputeApprovalCount > 0 ||
+                presenceState.pendingMedicalReviewCount > 0 ||
+                collabState.authorizationBadge !== "independent"
+              }
+              data-testid="review-advanced-external-core-details"
+              className="rounded-xl border border-border/80 bg-muted/25 p-2 text-xs"
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
+                <span>高级：外部 Core Agent 活动与多端视图共享</span>
+                <Badge variant="outline" className="h-4 px-1.5 text-[9.5px]">
+                  {presenceState.displayPhase === "idle" ? "空闲" : "运行中"}
+                </Badge>
+              </summary>
+              <div className="mt-2.5 flex flex-col gap-3">
+                <AgentPresencePanel
+                  state={presenceState}
+                  busyApprovalIds={busyApprovalIds}
+                  onCollapsePanel={() => setInspectorCollapsed(true)}
+                  onStopRun={handleStopAgentRun}
+                  onToggleReducedMotion={handleToggleReducedMotion}
+                  onTriggerResync={handleTriggerPresenceResync}
+                  onFocusThumbnail={handleFocusObservedThumbnail}
+                  onDecideComputeAuth={handleDecideComputeAuth}
+                  onInspectReviewDiff={(item) => {
+                    void handleOpenReviewDiff(item.reviewId)
+                  }}
+                  onApproveMedicalReview={handleApproveMedicalReview}
+                  onRejectMedicalReview={handleRejectMedicalReview}
+                  onRecompareMedicalReview={handleRecompareMedicalReview}
+                  onOpenRevertCompare={() => {
+                    setLiveAnnouncement("已打开恢复前后修订对照。")
+                  }}
+                />
 
-        {/* MS-43 (UX-01.a) Independent Observation, One-Shot View Share, Focus Once, Follow & Manual Takeover */}
-        <ViewCollaborationPanel
-          state={collabState}
-          allowModelPixelAccess={allowModelPixelAccess}
-          shareFeedback={shareFeedback}
-          onToggleModelPixelAccess={setAllowModelPixelAccess}
-          onShareOnce={handleShareViewOnce}
-          onFocusAgentAnchor={handleFocusAgentAnchor}
-          onToggleFollow={handleToggleFollow}
-          onReturnToPreviousView={handleReturnToPreviousView}
-          onConfirmHistoricalFocus={() => {
-            collabController.confirmHistoricalFocus()
-          }}
-          onDismissStaleRevisionPrompt={() => {
-            collabController.dismissStaleRevisionPrompt()
-          }}
-          onRevokeAuthorization={handleRevokeViewAuthorization}
-        />
+                <ViewCollaborationPanel
+                  state={collabState}
+                  allowModelPixelAccess={allowModelPixelAccess}
+                  shareFeedback={shareFeedback}
+                  onToggleModelPixelAccess={setAllowModelPixelAccess}
+                  onShareOnce={handleShareViewOnce}
+                  onFocusAgentAnchor={handleFocusAgentAnchor}
+                  onToggleFollow={handleToggleFollow}
+                  onReturnToPreviousView={handleReturnToPreviousView}
+                  onConfirmHistoricalFocus={() => {
+                    collabController.confirmHistoricalFocus()
+                  }}
+                  onDismissStaleRevisionPrompt={() => {
+                    collabController.dismissStaleRevisionPrompt()
+                  }}
+                  onRevokeAuthorization={handleRevokeViewAuthorization}
+                />
+              </div>
+            </details>
+          </>
+        ) : (
+          <>
+            {/* MS-44 (UX-01.b) Real-Time Agent Presence, Activity Timeline, Pending Approvals, Stop & Reconnect */}
+            <AgentPresencePanel
+              state={presenceState}
+              busyApprovalIds={busyApprovalIds}
+              onCollapsePanel={() => setInspectorCollapsed(true)}
+              onStopRun={handleStopAgentRun}
+              onToggleReducedMotion={handleToggleReducedMotion}
+              onTriggerResync={handleTriggerPresenceResync}
+              onFocusThumbnail={handleFocusObservedThumbnail}
+              onDecideComputeAuth={handleDecideComputeAuth}
+              onInspectReviewDiff={(item) => {
+                void handleOpenReviewDiff(item.reviewId)
+              }}
+              onApproveMedicalReview={handleApproveMedicalReview}
+              onRejectMedicalReview={handleRejectMedicalReview}
+              onRecompareMedicalReview={handleRecompareMedicalReview}
+              onOpenRevertCompare={() => {
+                setLiveAnnouncement("已打开恢复前后修订对照。")
+              }}
+            />
 
+            {/* MS-45 (UI-02.a) Spatial Comment Entry, 3 Explicit Actions & Delivery Lifecycle */}
+            <SpatialCommentPanel
+              state={commentReviewState}
+              activeTool={activeTool}
+              stagedAnchor={stagedCommentAnchor}
+              activeRoiVertexCount={activeCommentRoiPoints.length}
+              availableSegments={availableCommentSegments}
+              selectedSegmentId={selectedSegmentId}
+              activeSegmentationRef={effectiveSegRef}
+              onSelectAnchorTool={handleSelectAnchorTool}
+              onQuickStageCrosshairRoi={handleQuickStageCrosshairRoi}
+              onFinalizeRoi={handleFinalizeActiveCommentRoi}
+              onClearAnchor={handleClearCommentAnchor}
+              onSubmitComment={handleSubmitSpatialComment}
+              onRefresh={handleRefreshCommentsAndReviews}
+              onSelectComment={handleSelectCommentId}
+              onRelocateComment={handleRelocateCommentClick}
+              onReturnFromRelocate={handleReturnFromRelocate}
+              onRecoverDelivery={handleRecoverDelivery}
+              onReassignDelivery={handleReassignDelivery}
+              onCancelDelivery={handleCancelDelivery}
+              onReplyComment={handleReplyComment}
+              onResolveComment={handleResolveComment}
+              onOpenReviewDiff={handleOpenReviewDiffClick}
+            />
+
+            {/* MS-45 (UI-02.a) Project-Scoped Review Queue & First-Diff Jump */}
+            <ReviewQueuePanel
+              state={commentReviewState}
+              onRefresh={handleRefreshCommentsAndReviews}
+              onOpenReviewDiff={handleOpenReviewDiffClick}
+              onApproveReview={handleApproveQueueReview}
+              onRejectReview={handleRejectQueueReview}
+              onRecompareReview={handleRecompareQueueReview}
+            />
+
+            {/* MS-43 (UX-01.a) Independent Observation, One-Shot View Share, Focus Once, Follow & Manual Takeover */}
+            <ViewCollaborationPanel
+              state={collabState}
+              allowModelPixelAccess={allowModelPixelAccess}
+              shareFeedback={shareFeedback}
+              onToggleModelPixelAccess={setAllowModelPixelAccess}
+              onShareOnce={handleShareViewOnce}
+              onFocusAgentAnchor={handleFocusAgentAnchor}
+              onToggleFollow={handleToggleFollow}
+              onReturnToPreviousView={handleReturnToPreviousView}
+              onConfirmHistoricalFocus={() => {
+                collabController.confirmHistoricalFocus()
+              }}
+              onDismissStaleRevisionPrompt={() => {
+                collabController.dismissStaleRevisionPrompt()
+              }}
+              onRevokeAuthorization={handleRevokeViewAuthorization}
+            />
+          </>
+        )}
+
+        {/* TAB 1: Layers, Overlay Mode & Content Origins */}
+        </div>
+        <div className={inspectorTab === "layers" ? "flex flex-col gap-3.5" : "hidden"}>
         {/* MS-32 Explicit Content Origin Classification (Original / Reference / Initial Scene / Manual Draft / No Model Prediction) */}
         <section
           className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/40 p-2.5"
@@ -4181,6 +5600,24 @@ export function StudyWorkspaceView({
 
           {activeSeg ? (
             <div className="flex flex-col gap-2">
+              {study.segmentations.length > 1 ? (
+                <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+                  <span>切换分割版本（共 {study.segmentations.length} 份）</span>
+                  <select
+                    value={activeSeg.ref.id}
+                    data-testid="inspector-seg-selector"
+                    onChange={(e) => setSelectedSegIdPref(e.target.value)}
+                    className="h-8 rounded-lg border border-input bg-background px-2 text-xs text-foreground"
+                  >
+                    {study.segmentations.map((seg, idx) => (
+                      <option key={seg.ref.id} value={seg.ref.id}>
+                        {idx === 0 ? "最新 · " : ""}
+                        {seg.name}（{seg.segments.length} 结构）
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
               <div className="flex items-center justify-between rounded-lg bg-muted/60 px-2.5 py-1.5 text-xs">
                 <div className="flex min-w-0 flex-col">
                   <span className="truncate font-medium">{activeSeg.name}</span>
@@ -4250,8 +5687,13 @@ export function StudyWorkspaceView({
                       <div className="flex items-center justify-between gap-1.5">
                         <button
                           type="button"
-                          onClick={() => setSelectedSegmentPref(layer.segmentId)}
+                          onClick={() => {
+                            setSelectedSegmentPref(layer.segmentId)
+                            focusSegmentInWorkspace(layer.segmentId, false)
+                          }}
+                          onDoubleClick={() => focusSegmentInWorkspace(layer.segmentId, true)}
                           data-testid={`segment-select-${layer.segmentId}`}
+                          title="单击定位，双击进入 2×2 病灶放大精查"
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
                           <span
@@ -4266,6 +5708,27 @@ export function StudyWorkspaceView({
                               目标
                             </Badge>
                           ) : null}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            const cur = segmentReviewTags[layer.segmentId] ?? "pending"
+                            setSegmentReviewTags((prev) => ({
+                              ...prev,
+                              [layer.segmentId]: cur === "confirmed" ? "pending" : "confirmed",
+                            }))
+                          }}
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-medium transition-colors ${
+                            (segmentReviewTags[layer.segmentId] ?? "pending") === "confirmed"
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : "border border-border bg-muted text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {(segmentReviewTags[layer.segmentId] ?? "pending") === "confirmed"
+                            ? "已复核 ✓"
+                            : "待复核"}
                         </button>
 
                         <button
@@ -4328,13 +5791,40 @@ export function StudyWorkspaceView({
               </div>
             </div>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              当前 CT 尚未关联参考分割，可点击“导入 SEG”流式上传匹配的 DICOM SEG 或 NIfTI 掩膜。
-            </p>
+            <div className="space-y-2.5 rounded-xl border border-dashed border-border bg-muted/25 p-3 text-xs">
+              <p className="leading-relaxed text-muted-foreground">
+                当前检查仅含 CT 影像，尚未关联分割掩膜。可运行本地 AI 模型自动分割并重建 3D，或导入已有 DICOM-SEG / NIfTI。
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {!embedMode && hasUnifiedAgentSidebar ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    onClick={() => setLocalAiSegOpen(true)}
+                  >
+                    <CpuIcon className="mr-1 size-3" />
+                    运行本地 AI 分割
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isReadOnly}
+                  onClick={() => onOpenImportSeg(study)}
+                >
+                  <UploadIcon className="mr-1 size-3" />
+                  导入 SEG
+                </Button>
+              </div>
+            </div>
           )}
         </section>
 
-        <Separator />
+        </div>
+
+        {/* TAB 2: Quantitative Mask Volume, 3D Surface Provenance & Geometry Research */}
+        <div className={inspectorTab === "analysis" ? "flex flex-col gap-3.5" : "hidden"}>
 
         {/* MS-31 Quantitative Volume, Before/After Delta & Formal 3D Surface Section */}
         <section
@@ -4755,7 +6245,10 @@ export function StudyWorkspaceView({
           )}
         </section>
 
-        <Separator />
+        </div>
+
+        {/* TAB 4: Saved Scenes, Drafts & History, LPS Metadata & Exchange */}
+        <div className={inspectorTab === "drafts" ? "flex flex-col gap-3.5" : "hidden"}>
 
         {/* MS-31 Independent Saved Scenes Section (Stored Separately from Medical Revisions!) */}
         <section
@@ -5166,7 +6659,29 @@ export function StudyWorkspaceView({
             await onRefreshStudy()
           }}
         />
+        </div>
+        </div>
       </aside>
+      ) : null}
+
+      {/* Calm On-Demand Local AI Auto-Segmentation Sheet (Zero Permanent Sidebar Footprint!) */}
+      {!embedMode && hasUnifiedAgentSidebar ? (
+        <LocalAiSegmentationSheet
+          open={isLocalAiSegOpen}
+          onClose={() => setLocalAiSegOpen(false)}
+          study={study}
+          workspaceId={workspaceId}
+          connection={connection}
+          fetchImpl={fetchImpl}
+          readOnly={isReadOnly}
+          onJobStateChange={setLocalAiSegJob}
+          onSegmentationCompleted={async () => {
+            await onRefreshStudy()
+          }}
+          onOpenImportSeg={() => onOpenImportSeg(study)}
+          onNavigateCases={onNavigateCases}
+          onOpenAiModelsSettings={onOpenAiModelsSettings}
+        />
       ) : null}
     </div>
   )

@@ -278,7 +278,9 @@ export async function loadProjectDetail(
 
     if (!grid) continue
 
-    const pairedSegs = segmentationsByVolumeId.get(detail.artifactRef.id) ?? []
+    const pairedSegs = [
+      ...(segmentationsByVolumeId.get(detail.artifactRef.id) ?? []),
+    ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     const pairedDrafts: DraftRecord[] = []
     for (const seg of pairedSegs) {
       const segDrafts = draftsByArtifactId.get(seg.ref.id) ?? []

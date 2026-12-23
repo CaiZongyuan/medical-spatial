@@ -18,6 +18,19 @@ describe("host adapter", () => {
     expect(view).toHaveBeenCalledWith(3)
   })
 
+  it("restricts display and computation to separate capabilities and returns numeric summaries", async () => {
+    const operate = vi.fn(async () => ({ voxelCount: 7, volumeMl: 0.014, extra: 1 }))
+    const viewer = { view: vi.fn(), operate }
+    const tools = createMedicalTools(viewer, ["read", "navigate"])
+    expect(tools.map(t => t.name)).toEqual(["medical_view", "medical_display"])
+    await expect(tools[1].execute({ action: "volume" })).rejects.toThrow()
+    const compute = createMedicalTools(viewer, ["read", "compute"])[1]
+    await expect(compute.execute({ action: "volume", file: "extra" })).rejects.toThrow()
+    expect(operate).not.toHaveBeenCalled()
+    expect(await compute.execute({ action: "volume" })).toEqual({ output: { voxelCount: 7, volumeMl: 0.014 } })
+    await expect(compute.execute({ action: "reconstruct" })).rejects.toThrow()
+  })
+
   it("rejects unexpected origins and does not forward unrelated session properties", () => {
     const info = { workspaceId: "w", projectId: "p", sessionToken: "demo", volumeRef: "v@1", segmentationRef: "s@1" }
     for (const origin of ["http://127.0.0.1:42/", "http://example.com:81", "http://127.0.0.1:0"]) {

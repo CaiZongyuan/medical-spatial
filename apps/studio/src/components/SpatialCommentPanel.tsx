@@ -80,6 +80,16 @@ export interface SpatialCommentPanelProps {
     status: "open" | "resolved",
   ) => void
   readonly onOpenReviewDiff: (reviewId: string) => void
+  /**
+   * When true, the unified Right-Sidebar Agent is present in Studio, so we avoid
+   * duplicating the old "询问 Agent" / raw `sess-agent-1` form and instead offer
+   * direct handoff to the Right-Sidebar Agent (with live CT slice + anchor context).
+   */
+  readonly unifiedAgentMode?: boolean
+  readonly onAskUnifiedAgent?: (params: {
+    readonly message: string
+    readonly anchorSummary: string
+  }) => void
 }
 
 const ACTION_META: Readonly<
@@ -181,14 +191,19 @@ export const SpatialCommentPanel = React.memo(function SpatialCommentPanel({
   onReplyComment,
   onResolveComment,
   onOpenReviewDiff,
+  unifiedAgentMode = false,
+  onAskUnifiedAgent,
 }: SpatialCommentPanelProps) {
-  const [selectedAction, setSelectedAction] = React.useState<CommentIntent>("edit")
+  const [selectedAction, setSelectedAction] = React.useState<CommentIntent>(() =>
+    unifiedAgentMode ? "note" : "edit",
+  )
   const [messageInput, setMessageInput] = React.useState("")
   const [targetSessionInput, setTargetSessionInput] = React.useState("")
   const [segmentOverride, setSegmentOverride] = React.useState<string | null>(null)
   const [intentFilter, setIntentFilter] = React.useState<"all" | CommentIntent>("all")
   const [reassignDrafts, setReassignDrafts] = React.useState<Record<string, string>>({})
   const [replyDrafts, setReplyDrafts] = React.useState<Record<string, string>>({})
+  const [advancedEditOpen, setAdvancedEditOpen] = React.useState(false)
 
   const effectiveSegmentId =
     segmentOverride && availableSegments.some((s) => s.segmentId === segmentOverride)
@@ -408,6 +423,150 @@ export const SpatialCommentPanel = React.memo(function SpatialCommentPanel({
           </p>
         )}
 
+        {/* Action selection: streamlined in unifiedAgentMode, full 3-action matrix in standalone Core mode */}
+        {unifiedAgentMode ? (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[11px] font-semibold text-foreground">
+                2. 批注或发给右侧 AI 助手
+              </span>
+              {selectedAction === "edit" ? (
+                <Badge variant="outline" className="h-4 px-1.5 font-mono text-[9.5px]">
+                  高级：限定 ROI 修订请求
+                </Badge>
+              ) : null}
+            </div>
+
+            {/* Comment Message */}
+            <textarea
+              rows={2}
+              value={messageInput}
+              onChange={(e) => setMessageInput(e.target.value)}
+              placeholder={
+                selectedAction === "edit"
+                  ? "描述需要修正的边界问题（仅在选定 ROI 内生成候选）…"
+                  : "输入空间批注，或输入问题一键发给右侧 AI 助手结合当前切片分析…"
+              }
+              aria-label="空间评论内容"
+              data-testid="comment-message-input"
+              className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              {onAskUnifiedAgent ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="default"
+                  disabled={!stagedAnchor && messageInput.trim().length === 0}
+                  data-testid="comment-send-to-unified-agent-btn"
+                  onClick={() => {
+                    const anchorSummary = stagedAnchor
+                      ? stagedAnchor.kind === "point"
+                        ? `点锚点 ${stagedAnchor.plane} 第 ${stagedAnchor.sliceIndex + 1} 层，体素 [${stagedAnchor.voxelIjk.join(", ")}]，LPS (${stagedAnchor.pointLPS.map((n) => n.toFixed(1)).join(", ")}) mm`
+                        : `ROI 选区 ${stagedAnchor.plane} 第 ${stagedAnchor.sliceIndex + 1} 层（${stagedAnchor.polygonLPS.length} 顶点），LPS 范围 [${stagedAnchor.derivedRoiBoundsLPS.minLPS.map((n) => n.toFixed(1)).join(",")}]→[${stagedAnchor.derivedRoiBoundsLPS.maxLPS.map((n) => n.toFixed(1)).join(",")}] mm`
+                      : "当前切片视口"
+                    onAskUnifiedAgent({
+                      message:
+                        messageInput.trim() ||
+                        "请结合附带的实时 CT 切片，重点分析我标注的空间区域影像表现与边界特征。",
+                      anchorSummary,
+                    })
+                    setMessageInput("")
+                  }}
+                >
+                  <SparklesIcon className="mr-1 size-3" aria-hidden="true" />
+                  发给右侧 AI 助手分析
+                </Button>
+              ) : null}
+              <Button
+                type="submit"
+                size="xs"
+                variant="outline"
+                disabled={!canSubmit}
+                data-testid="comment-submit-btn"
+              >
+                <SendIcon className="mr-1 size-3" aria-hidden="true" />
+                {state.submitting
+                  ? "提交中…"
+                  : selectedAction === "edit"
+                    ? "提交限定修改请求"
+                    : "保存空间批注"}
+              </Button>
+            </div>
+
+            {/* Optional Advanced Core ROI Edit Request (hidden by default so everyday review stays crisp!) */}
+            {availableSegments.length > 0 ? (
+              <details
+                open={advancedEditOpen}
+                onToggle={(e) => {
+                  const isOpen = (e.currentTarget as HTMLDetailsElement).open
+                  setAdvancedEditOpen(isOpen)
+                  if (!isOpen && selectedAction === "edit") {
+                    setSelectedAction("note")
+                  }
+                }}
+                className="rounded-md border border-border/70 bg-background/70 px-2 py-1"
+              >
+                <summary className="cursor-pointer select-none text-[10.5px] font-medium text-muted-foreground hover:text-foreground">
+                  高级：创建限定 ROI 修订请求 / 指定外部 Core 会话
+                </summary>
+                <div className="mt-2 flex flex-col gap-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={selectedAction === "note" ? "secondary" : "outline"}
+                      onClick={() => setSelectedAction("note")}
+                      data-testid="comment-action-note"
+                      className="h-6 px-2 text-[10px]"
+                    >
+                      仅批注 (note)
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={selectedAction === "edit" ? "default" : "outline"}
+                      onClick={() => setSelectedAction("edit")}
+                      data-testid="comment-action-edit"
+                      className="h-6 px-2 text-[10px]"
+                    >
+                      限定 ROI 修订 (edit)
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
+                      <span>目标分割对象</span>
+                      <select
+                        value={effectiveSegmentId ?? ""}
+                        onChange={(e) => setSegmentOverride(e.target.value || null)}
+                        data-testid="comment-segment-select"
+                        className="h-7 rounded-md border border-input bg-background px-1.5 font-mono text-[11px] text-foreground"
+                      >
+                        {availableSegments.map((seg) => (
+                          <option key={seg.segmentId} value={seg.segmentId}>
+                            {seg.label} ({seg.segmentId})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
+                      <span>外部会话 ID（可选）</span>
+                      <Input
+                        value={targetSessionInput}
+                        onChange={(e) => setTargetSessionInput(e.target.value)}
+                        placeholder="留空则待认领"
+                        data-testid="comment-target-session-input"
+                        className="h-7 font-mono text-[11px]"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </details>
+            ) : null}
+          </div>
+        ) : (
+          <>
         {/* 3 Distinct Explicit Actions with Scope Labels (AC1) */}
         <div className="flex flex-col gap-1">
           <span className="text-[11px] font-semibold text-foreground">
@@ -536,6 +695,8 @@ export const SpatialCommentPanel = React.memo(function SpatialCommentPanel({
               : ACTION_META[selectedAction].submitLabel}
           </Button>
         </div>
+          </>
+        )}
       </form>
 
       {/* Error & Feedback */}

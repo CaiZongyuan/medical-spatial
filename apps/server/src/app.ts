@@ -1,8 +1,12 @@
 import { createReadStream, existsSync } from "node:fs"
+import { join } from "node:path"
 import { Readable } from "node:stream"
+import { fileURLToPath } from "node:url"
 import { Hono, type Context } from "hono"
 import { cors } from "hono/cors"
+import { streamSSE } from "hono/streaming"
 import {
+  AgentChatCompletionRequestSchema,
   ApiErrorResponseSchema,
   ArtifactKindSchema,
   ArtifactListResponseSchema,
@@ -13,18 +17,21 @@ import {
   GeometryProbeResponseSchema,
   HostConnectRequestSchema,
   HostDisconnectRequestSchema,
+  LlmByokProviderKindSchema,
   OperationExecuteRequestSchema,
   PutVolumeRequestSchema,
   type ResearchRunEventRecord,
   ResearchRunManifestPayloadSchema,
   RunSseEventEnvelopeSchema,
   RunSseResyncSnapshotSchema,
+  SaveLlmCredentialRequestSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
   SERVICE_PROTOCOL_VERSION,
   type ServiceMode,
   SseEventEnvelopeSchema,
   SseResyncSnapshotSchema,
+  TestLlmProviderRequestSchema,
   UploadFileResponseSchema,
   UploadSessionCreateRequestSchema,
   UploadSessionResponseSchema,
@@ -87,6 +94,8 @@ import {
   isWorkspaceAllowed,
 } from "./auth.js"
 import { buildHealthResponse } from "./health.js"
+import { AgentLlmRuntime } from "./agent-llm-runtime.js"
+import { CaseScriptRunner, type WorkspaceProjectLookupItem } from "./case-runner.js"
 import {
   registerM0ProbeRoutes,
   type M0ProbeRouteOptions,
@@ -94,6 +103,7 @@ import {
 import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
 import { WorkerScheduler } from "./worker-scheduler.js"
+import { StudioBrandingStore } from "./branding-store.js"
 import { registerStaticWebRoutes } from "./web-static.js"
 import { WorkspaceRegistry } from "./workspace-registry.js"
 
@@ -114,6 +124,14 @@ export interface ServerAppOptions {
   viewSessionRegistry?: LiveViewSessionRegistry
   allowedImportRoots?: readonly string[]
   allowedRestoreRoots?: readonly string[]
+  caseRoots?: readonly string[]
+  caseBundlesDir?: string
+  localCliProviders?: boolean
+  localCliHomeDir?: string
+  localCliEnv?: NodeJS.ProcessEnv
+  llmCredentialStateDir?: string
+  brandingStateDir?: string
+  llmFetchImpl?: typeof globalThis.fetch
   webDir?: string
   allowedEmbedOrigins?: readonly string[]
   uploadLimits?: UploadQuotaConfig
@@ -595,6 +613,58 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
   const runEventRetentionLimit = options.runEventRetentionLimit ?? 10_000
   const sseKeepaliveMs = options.sseKeepaliveMs ?? 15_000
   const activeSseCleanups = new Set<() => void>()
+
+  const primaryWorkspaceDir =
+    workspaceRegistry.listWorkspaceIds().length > 0
+      ? workspaceRegistry.getMountedWorkspace(workspaceRegistry.listWorkspaceIds()[0]!).canonicalDir
+      : process.cwd()
+  // Default built-in uv AI inference & case runner discovery inside Medical Spatial
+  const defaultBuiltInCaseRoots = (() => {
+    if (options.caseRoots !== undefined) return options.caseRoots
+    const envRoots = process.env.MS_CASE_ROOTS?.trim()
+    if (envRoots) {
+      return envRoots
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    }
+    const candidates = [
+      join(process.cwd(), "examples", "liver-ai-workbench", "cases"),
+      join(process.cwd(), "..", "..", "examples", "liver-ai-workbench", "cases"),
+      fileURLToPath(new URL("../../../examples/liver-ai-workbench/cases", import.meta.url)),
+    ]
+    const found = candidates.find((p) => existsSync(join(p, "registry.json")))
+    return found ? [found] : []
+  })()
+  const caseRunner = new CaseScriptRunner({
+    caseRoots: defaultBuiltInCaseRoots,
+    bundlesDir: options.caseBundlesDir ?? `${process.cwd()}/.scratch/liver-ai-bundles`,
+    workspaceDir: primaryWorkspaceDir,
+    repoRoot: process.cwd(),
+  })
+
+  const localCliEnabled =
+    options.localCliProviders ??
+    process.env.MS_LOCAL_CLI_PROVIDERS?.toLowerCase() !== "false"
+  const llmCredentialStateDir =
+    options.llmCredentialStateDir ??
+    (workspaceRegistry.listWorkspaceIds().length > 0
+      ? join(primaryWorkspaceDir, ".service")
+      : undefined)
+  const brandingStateDir =
+    options.brandingStateDir ??
+    llmCredentialStateDir ??
+    join(primaryWorkspaceDir, ".service")
+  const brandingStore = new StudioBrandingStore(brandingStateDir)
+  const agentLlmRuntime = new AgentLlmRuntime({
+    localCli: {
+      enabled: localCliEnabled,
+      ...(options.localCliHomeDir ? { homeDir: options.localCliHomeDir } : {}),
+      ...(options.localCliEnv ? { env: options.localCliEnv } : {}),
+    },
+    ...(llmCredentialStateDir ? { credentialStateDir: llmCredentialStateDir } : {}),
+    ...(options.llmFetchImpl ? { fetchImpl: options.llmFetchImpl } : {}),
+  })
 
   const exposeServiceIdentity =
     Boolean(options.serviceId) || Boolean(options.workspaceRegistry)
@@ -4556,6 +4626,442 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
 
   registerM0ProbeRoutes(app, options.m0ProbeOptions)
 
+  // --- Opt-in Declarative Case Directory & Per-Case uv Script Runner ---
+
+  app.get("/v1/cases/directory", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        return c.json({ ok: true, data: { enabled: false, cases: [] } }, 200)
+      }
+      const wsIds = workspaceRegistry.listWorkspaceIds()
+      const requestedWs = c.req.query("workspaceId")?.trim() || wsIds[0]
+      const projectLookups: WorkspaceProjectLookupItem[] = []
+      if (requestedWs && isWorkspaceAllowed(principal, requestedWs)) {
+        const store = workspaceRegistry.getMountedWorkspace(requestedWs).store
+        for (const proj of store.listProjects()) {
+          if (!isProjectAllowed(principal, requestedWs, proj.projectId)) continue
+          const arts = store.listArtifacts({ projectId: proj.projectId })
+          const vol = arts.find((a) => a.kind === "volume")
+          const hasSeg = arts.some((a) => a.kind === "segmentation")
+          const meshCount = arts.filter((a) => a.kind === "mesh").length
+          projectLookups.push({
+            projectId: proj.projectId,
+            name: proj.name,
+            volumeId: vol?.id ?? null,
+            hasSegmentation: hasSeg,
+            meshCount,
+          })
+        }
+      }
+      return c.json(
+        {
+          ok: true,
+          data: {
+            enabled: true,
+            cases: caseRunner.listDirectory(projectLookups),
+          },
+        },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/cases/directory/:caseId/scripts/:scriptId/source", (c) => {
+    try {
+      authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      const data = caseRunner.getScriptSource(c.req.param("caseId"), c.req.param("scriptId"))
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/cases/directory/:caseId/scripts/:scriptId/run", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_WRITE)
+
+      const body = (await c.req.json().catch(() => ({}))) as {
+        workspaceId?: unknown
+        params?: unknown
+      }
+      const wsIds = workspaceRegistry.listWorkspaceIds()
+      const targetWs =
+        typeof body.workspaceId === "string" && body.workspaceId.trim()
+          ? body.workspaceId.trim()
+          : wsIds[0]
+      if (!targetWs) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "No mounted workspace available for case script execution.")
+      }
+      assertWorkspacePermission(principal, targetWs, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+
+      const issued = authManager.issueCredential({
+        principal: {
+          actorId: `uv-case-script-${principal.actorId}`,
+          actorType: "service",
+          principalKind: "cli",
+          allowedWorkspaces: [targetWs],
+          allowedProjects: [...principal.allowedProjects],
+          permissions: [...principal.permissions],
+        },
+      })
+
+      const origin = new URL(c.req.url).origin
+      const params =
+        body.params && typeof body.params === "object" && !Array.isArray(body.params)
+          ? (body.params as Record<string, unknown>)
+          : {}
+      const job = caseRunner.runScript(c.req.param("caseId"), c.req.param("scriptId"), params, {
+        baseUrl: origin,
+        workspaceId: targetWs,
+        token: issued.token,
+        revokeToken: () => {
+          authManager.revokeToken(issued.token)
+        },
+      })
+      return c.json({ ok: true, data: job }, 202)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/cases/jobs", (c) => {
+    try {
+      authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        return c.json({ ok: true, data: { jobs: [] } }, 200)
+      }
+      return c.json({ ok: true, data: { jobs: caseRunner.listJobs(25) } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/cases/jobs/:jobId", (c) => {
+    try {
+      authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      const job = caseRunner.getJob(c.req.param("jobId"))
+      if (!job) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script job not found.")
+      }
+      return c.json({ ok: true, data: job }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/cases/jobs/:jobId/cancel", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const job = caseRunner.cancelJob(c.req.param("jobId"))
+      return c.json({ ok: true, data: job }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/cases/models", (c) => {
+    try {
+      authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      return c.json({ ok: true, data: caseRunner.inspectModels() }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/cases/models/config", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const patch = (await c.req.json().catch(() => ({}))) as Record<string, unknown>
+      return c.json({ ok: true, data: caseRunner.saveModelConfig(patch) }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/cases/models/download", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const body = (await c.req.json().catch(() => ({}))) as { modelId?: unknown }
+      if (typeof body.modelId !== "string" || !body.modelId.trim()) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "modelId is required.")
+      }
+      const job = caseRunner.downloadModelWeights(body.modelId.trim())
+      return c.json({ ok: true, data: job }, 202)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/cases/models/install-runtime", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const job = caseRunner.installAiRuntime()
+      return c.json({ ok: true, data: job }, 202)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/cases/models/segment", async (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      if (!caseRunner.enabled) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case script runner is not enabled.")
+      }
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_WRITE)
+
+      const body = (await c.req.json().catch(() => ({}))) as {
+        workspaceId?: unknown
+        projectId?: unknown
+        volumeId?: unknown
+        volumeRevision?: unknown
+        modelId?: unknown
+        backend?: unknown
+        device?: unknown
+        autoReconstruct3d?: unknown
+      }
+
+      const wsIds = workspaceRegistry.listWorkspaceIds()
+      const targetWs =
+        typeof body.workspaceId === "string" && body.workspaceId.trim()
+          ? body.workspaceId.trim()
+          : wsIds[0]
+      if (!targetWs) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "No mounted workspace available for AI segmentation.")
+      }
+      assertWorkspacePermission(principal, targetWs, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+
+      if (typeof body.projectId !== "string" || !body.projectId.trim()) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "projectId is required.")
+      }
+      if (typeof body.volumeId !== "string" || !body.volumeId.trim()) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "volumeId is required.")
+      }
+      if (typeof body.modelId !== "string" || !body.modelId.trim()) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "modelId is required.")
+      }
+
+      const issued = authManager.issueCredential({
+        principal: {
+          actorId: `uv-study-segment-${principal.actorId}`,
+          actorType: "service",
+          principalKind: "cli",
+          allowedWorkspaces: [targetWs],
+          allowedProjects: [body.projectId.trim()],
+          permissions: Object.values(SERVICE_PERMISSIONS),
+        },
+      })
+
+      const origin = new URL(c.req.url).origin
+      const job = caseRunner.runStudySegmentation(
+        {
+          projectId: body.projectId.trim(),
+          volumeId: body.volumeId.trim(),
+          ...(typeof body.volumeRevision === "number" ? { volumeRevision: body.volumeRevision } : {}),
+          modelId: body.modelId.trim(),
+          ...(typeof body.backend === "string" ? { backend: body.backend.trim() } : {}),
+          ...(typeof body.device === "string" ? { device: body.device.trim() } : {}),
+          ...(typeof body.autoReconstruct3d === "boolean"
+            ? { autoReconstruct3d: body.autoReconstruct3d }
+            : {}),
+        },
+        {
+          baseUrl: origin,
+          workspaceId: targetWs,
+          token: issued.token,
+          revokeToken: () => {
+            authManager.revokeToken(issued.token)
+          },
+        },
+      )
+      return c.json({ ok: true, data: job }, 202)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  // --- Studio Multi-Hospital Branding (Logo, Product Name & Institution Subtitle) ---
+
+  app.get("/v1/branding", (c) => {
+    c.header("Cache-Control", "no-store")
+    return c.json({ ok: true, data: brandingStore.get() }, 200)
+  })
+
+  app.put("/v1/branding", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const body = (await c.req.json().catch(() => ({}))) as {
+        productName?: unknown
+        subtitle?: unknown
+        logoDataUrl?: unknown
+      }
+      const updated = brandingStore.save(body)
+      return c.json({ ok: true, data: updated }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  // --- Studio Agent LLM Providers (Read-Only Local CLI Discovery: Pi / Claude / Codex + Encrypted Server BYOK + Chat Proxy) ---
+
+  app.get("/v1/agent/providers/catalog", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const refresh =
+        c.req.query("refresh") === "1" || c.req.query("refresh") === "true"
+      const data = agentLlmRuntime.getCatalog({ force: refresh })
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/agent/providers/credentials", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const parsed = await parseJsonBody(
+        c,
+        SaveLlmCredentialRequestSchema,
+        "agent.providers.credentials.save",
+      )
+      if (!parsed.ok) return parsed.response
+      const status = agentLlmRuntime.saveCredential(
+        parsed.data.provider,
+        parsed.data.apiKey,
+        parsed.data.baseUrl,
+      )
+      return c.json({ ok: true, data: { provider: parsed.data.provider, status } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.delete("/v1/agent/providers/credentials/:provider", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const parsed = LlmByokProviderKindSchema.safeParse(c.req.param("provider"))
+      if (!parsed.success) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Unsupported BYOK provider.")
+      }
+      const status = agentLlmRuntime.deleteCredential(parsed.data)
+      return c.json({ ok: true, data: { provider: parsed.data, status } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/agent/providers/test", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        TestLlmProviderRequestSchema,
+        "agent.providers.test",
+      )
+      if (!parsed.ok) return parsed.response
+      const result = await agentLlmRuntime.testConnection(
+        parsed.data,
+        c.req.raw.signal,
+      )
+      return c.json({ ok: true, data: result }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/agent/chat/completions", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        AgentChatCompletionRequestSchema,
+        "agent.chat.completions",
+      )
+      if (!parsed.ok) return parsed.response
+      const result = await agentLlmRuntime.completeChat(
+        parsed.data,
+        c.req.raw.signal,
+      )
+      return c.json({ ok: true, data: result }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/agent/chat/stream", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        AgentChatCompletionRequestSchema,
+        "agent.chat.stream",
+      )
+      if (!parsed.ok) return parsed.response
+      return streamSSE(c, async (stream) => {
+        try {
+          await agentLlmRuntime.streamChat(
+            parsed.data,
+            async (evt) => {
+              await stream.writeSSE({
+                event: evt.type,
+                data: JSON.stringify(evt),
+              })
+            },
+            c.req.raw.signal,
+          )
+        } catch {
+          // Error event already emitted by streamChat; exit cleanly.
+        }
+      })
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
   if (options.webDir) {
     registerStaticWebRoutes(app, {
       webDir: options.webDir,
@@ -4597,6 +5103,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     operationRegistry,
     viewSessionRegistry,
     async close() {
+      caseRunner.close()
       for (const cleanup of [...activeSseCleanups]) {
         cleanup()
       }

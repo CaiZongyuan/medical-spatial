@@ -9,6 +9,7 @@ import type { ArtifactRef, SceneCamera3D, Vec3 } from "@medical-spatial/contract
 import {
   type CameraOrbitState,
   type ParsedMsbgSurface,
+  type SurfaceRenderStyle,
   Surface3DViewport,
 } from "@medical-spatial/imaging/surface-viewport"
 import type { ViewportSegmentLayer } from "@/components/MedicalMprViewport"
@@ -34,6 +35,10 @@ export interface Surface3DPanelProps {
   readonly onCameraOrbitChange: (orbit: SceneCamera3D) => void
   readonly onTriggerReconstruct: () => void
   readonly onReturnToCurrentMesh: () => void
+  readonly surfaceStyle?: SurfaceRenderStyle
+  readonly onSurfaceStyleChange?: (style: SurfaceRenderStyle) => void
+  readonly shellOpacityPct?: number
+  readonly onShellOpacityPctChange?: (pct: number) => void
 }
 
 const CAMERA_PRESETS: ReadonlyArray<{
@@ -47,6 +52,16 @@ const CAMERA_PRESETS: ReadonlyArray<{
   { id: "posterior", label: "后位", azimuthRad: 2.49, elevationRad: 0.2, zoomFactor: 1.0 },
   { id: "lateral", label: "侧位", azimuthRad: 1.57, elevationRad: 0.12, zoomFactor: 1.15 },
   { id: "superior", label: "顶视", azimuthRad: -0.2, elevationRad: 1.15, zoomFactor: 1.05 },
+]
+
+const SURFACE_STYLES: ReadonlyArray<{
+  readonly id: SurfaceRenderStyle
+  readonly label: string
+}> = [
+  { id: "standard", label: "标准" },
+  { id: "glacier", label: "冰川" },
+  { id: "ivory", label: "象牙" },
+  { id: "wireframe", label: "线框" },
 ]
 
 export function Surface3DPanel({
@@ -63,6 +78,10 @@ export function Surface3DPanel({
   onCameraOrbitChange,
   onTriggerReconstruct,
   onReturnToCurrentMesh,
+  surfaceStyle: controlledSurfaceStyle,
+  onSurfaceStyleChange,
+  shellOpacityPct: controlledShellOpacityPct,
+  onShellOpacityPctChange,
 }: Surface3DPanelProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null)
   const viewportRef = React.useRef<Surface3DViewport | null>(null)
@@ -70,6 +89,25 @@ export function Surface3DPanel({
   const [webglActive, setWebglActive] = React.useState(false)
   const [webglProbeEpoch, setWebglProbeEpoch] = React.useState(0)
   const [gpuBytes, setGpuBytes] = React.useState(0)
+  const [localSurfaceStyle, setLocalSurfaceStyle] =
+    React.useState<SurfaceRenderStyle>("standard")
+  const [localShellOpacityPct, setLocalShellOpacityPct] = React.useState<number>(100)
+  const surfaceStyle = controlledSurfaceStyle ?? localSurfaceStyle
+  const shellOpacityPct = controlledShellOpacityPct ?? localShellOpacityPct
+  const setSurfaceStyle = React.useCallback(
+    (next: SurfaceRenderStyle) => {
+      setLocalSurfaceStyle(next)
+      onSurfaceStyleChange?.(next)
+    },
+    [onSurfaceStyleChange],
+  )
+  const setShellOpacityPct = React.useCallback(
+    (next: number) => {
+      setLocalShellOpacityPct(next)
+      onShellOpacityPctChange?.(next)
+    },
+    [onShellOpacityPctChange],
+  )
 
   React.useEffect(() => {
     onOrbitChangeRef.current = onCameraOrbitChange
@@ -201,6 +239,14 @@ export function Surface3DPanel({
     vp.setCrosshairLPS(crosshairWorldLPS)
   }, [crosshairWorldLPS])
 
+  // Keep 3D Fresnel style & shell opacity synced with WebGL2 Core engine
+  React.useEffect(() => {
+    const vp = viewportRef.current
+    if (!vp) return
+    vp.setSurfaceStyle(surfaceStyle)
+    vp.setShellOpacityScale(shellOpacityPct / 100)
+  }, [surfaceStyle, shellOpacityPct, webglActive])
+
   const meshIsHistorical = displayedMesh
     ? isArtifactRefHistorical(displayedMesh.sourceSegmentation, activeSourceRef)
     : false
@@ -274,7 +320,37 @@ export function Surface3DPanel({
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
+          {surfacesToRender.length > 0 ? (
+            <div className="mr-1 flex items-center gap-0.5 border-r border-medical-canvas-border pr-1.5">
+              {SURFACE_STYLES.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  data-testid={`surface-style-${st.id}`}
+                  onClick={() => setSurfaceStyle(st.id)}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                    surfaceStyle === st.id
+                      ? "bg-brand-clay text-white"
+                      : "text-medical-canvas-muted hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
+              <input
+                type="range"
+                min={20}
+                max={120}
+                step={5}
+                value={shellOpacityPct}
+                aria-label="3D 外膜透明度比例"
+                title={`3D 外膜透明度 (${shellOpacityPct}%)`}
+                onChange={(e) => setShellOpacityPct(Number(e.target.value))}
+                className="ml-1 h-1 w-12 cursor-pointer accent-brand-clay"
+              />
+            </div>
+          ) : null}
           {CAMERA_PRESETS.map((preset) => (
             <button
               key={preset.id}

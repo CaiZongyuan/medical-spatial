@@ -20,9 +20,12 @@ import {
   startSameOriginWebProxyServer,
 } from "./web-static.js"
 
+export * from "./agent-llm-runtime.js"
 export * from "./app.js"
 export * from "./auth.js"
 export * from "./health.js"
+export * from "./llm-credential-store.js"
+export * from "./local-cli-providers.js"
 export * from "./service-manager.js"
 export * from "./web-static.js"
 export * from "./workspace-registry.js"

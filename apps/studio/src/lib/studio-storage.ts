@@ -21,11 +21,13 @@ const WORKSPACE_STATE_PREFIX = "medical-spatial:studio:workspace:v1:"
 const MAX_RECENT_STUDIES = 8
 
 const VALID_VIEWS = new Set<StudioView>([
+  "cases",
   "workbench",
   "projects",
   "library",
   "reviews",
   "history",
+  "settings",
   "project",
   "study",
 ])

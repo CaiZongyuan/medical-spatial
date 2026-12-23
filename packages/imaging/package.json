@@ -41,6 +41,21 @@
       "types": "./dist/surface-viewport.d.ts",
       "import": "./dist/surface-viewport.js",
       "default": "./dist/surface-viewport.js"
+    },
+    "./dicom-import": {
+      "types": "./dist/dicom-import.d.ts",
+      "import": "./dist/dicom-import.js",
+      "default": "./dist/dicom-import.js"
+    },
+    "./atlas": {
+      "types": "./dist/atlas.d.ts",
+      "import": "./dist/atlas.js",
+      "default": "./dist/atlas.js"
+    },
+    "./slice-overlay": {
+      "types": "./dist/slice-overlay.d.ts",
+      "import": "./dist/slice-overlay.js",
+      "default": "./dist/slice-overlay.js"
     }
   },
   "files": [
@@ -54,7 +69,9 @@
   "dependencies": {
     "@cornerstonejs/core": "5.29.5",
     "@medical-spatial/contracts": "workspace:*",
-    "@medical-spatial/spatial": "workspace:*"
+    "@medical-spatial/spatial": "workspace:*",
+    "dcmjs": "0.52.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "happy-dom": "20.11.4"

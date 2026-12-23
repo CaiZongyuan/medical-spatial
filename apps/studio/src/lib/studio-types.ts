@@ -9,11 +9,13 @@ import type {
 } from "@medical-spatial/contracts"
 
 export type StudioView =
+  | "cases"
   | "workbench"
   | "projects"
   | "library"
   | "reviews"
   | "history"
+  | "settings"
   | "project"
   | "study"
 

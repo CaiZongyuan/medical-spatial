@@ -30,4 +30,4 @@ const panel = <MedicalSpatial connect={connect} permissions={["read", "navigate"
 
 ## Agent
 
-通过 onTools 替换当前会话的工具列表，卸载时会收到空数组。默认无工具，read 开启 medical_view 查询，navigate 另允许传入从 1 开始的 slice。返回值只含 slice 与 sliceCount。底层 viewer.view 使用从 0 开始的索引。宿主需在每次调用时校验会话与角色，禁止向模型传递 session。用于独立注册时从 @medical-spatial/host/agent 导入 createMedicalTools(viewer, permissions)。
+通过 onTools 替换当前会话的工具列表，卸载时会收到空数组。默认无工具，read 开启 medical_view 查询，navigate 另允许传入从 1 开始的 slice。返回值只含 slice 与 sliceCount。底层 viewer.view 使用从 0 开始的索引。支持扩展命令的工作台还提供 medical_display，用于切换 MPR、单平面和窗位。授权 compute 后，允许在可写工作台中使用 medical_compute，对当前选中分割执行 volume 或 reconstruct，计算结果保存到 Core。宿主需在每次调用时校验会话与角色，禁止向模型传递 session。用于独立注册时从 @medical-spatial/host/agent 导入 createMedicalTools(viewer, permissions)。

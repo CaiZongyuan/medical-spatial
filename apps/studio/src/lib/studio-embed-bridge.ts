@@ -101,6 +101,7 @@ export type StudioEmbedOutboundType =
   | "ready"
   | "frameShown"
   | "viewState"
+  | "operationResult"
   | "dirtyChanged"
   | "revisionCommitted"
   | "commentCreated"
@@ -119,7 +120,9 @@ export interface StudioEmbedOutboundEnvelope<T = unknown> {
   readonly payload: T
 }
 
+export type StudyOperation = (action: string) => Promise<Record<string, number> | null>
 export interface StudioEmbedBridgeHandlers {
+  readonly operate?: StudyOperation
   readonly view?: (sliceIndex?: number) => { sliceIndex: number; sliceCount: number } | null
   readonly onOpen: (
     payload: EmbedOpenPayload,
@@ -339,6 +342,7 @@ export class StudioEmbedBridge {
         focusComment: true,
         queryUnsavedState: true,
         view: Boolean(this.handlers.view),
+        operate: Boolean(this.handlers.operate),
         closeCheck: true,
         readOnly: this.readOnly,
       },
@@ -496,6 +500,21 @@ export class StudioEmbedBridge {
       }
       this.acceptedCommandCount += 1
       this.postToParent("viewState", view, requestId)
+      return
+    }
+
+    if (commandType === "operate" && this.handlers.operate && requestId) {
+      const action = payloadObj.action
+      const fail = () => this.emitError({ code: "INVALID_ARGUMENT", message: "Study operation unavailable.", retryable: false, commandType }, requestId)
+      if (typeof action !== "string" || this.handlers.getUnsavedState().dirty ||
+          (this.readOnly && (action === "volume" || action === "reconstruct"))) {
+        fail()
+        return
+      }
+      void this.handlers.operate(action).then(result => {
+        if (result) this.postToParent("operationResult", result, requestId)
+        else fail()
+      }, fail)
       return
     }
 

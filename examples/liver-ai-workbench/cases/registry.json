@@ -1,0 +1,256 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "case01",
+      "title": "CRLM 结直肠癌肝转移 · Case 01",
+      "organ": "肝脏 · 腹部增强 CT",
+      "modality": "CT + 5 解剖结构 + 7 重叠病灶 + 8 肝段",
+      "source": "TCIA Colorectal-Liver-Metastases / Liver Atlas (CC BY 4.0)",
+      "summary": "经典多灶肝转移病例：包含 1 枚 AI 零覆盖漏检病灶（Label 03）、重叠标签 15.13 mL 体积差、门/肝静脉中心线与 S5–S8 / S6–S7 肝段切除对照。",
+      "bundleId": "case01",
+      "scripts": [
+        {
+          "id": "fetch-and-build-3d",
+          "stage": "data+3d",
+          "label": "1. 下载校验 + Core 3D 重建 + 空间分析",
+          "description": "通过 uv 脚本拉取真实 Case 01 CT 与参考标注，导入 Medical Spatial Core，批量 VTK 重建 16 个 3D 表面并跑通病灶审查、血管中心线与肝段切除模拟。",
+          "scriptFile": "run_liver_atlas_case.py",
+          "fixedArgs": ["--case", "case01", "--backend", "atlas-replay"],
+          "params": [
+            {
+              "name": "task",
+              "label": "任务范围",
+              "type": "select",
+              "default": "liver_full",
+              "options": [
+                { "value": "liver_full", "label": "全量（肝脏 + 血管 + 病灶 + 8 肝段）" },
+                { "value": "liver_vessels", "label": "仅肝脏 + 血管 + 病灶" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "run-live-ai-predict",
+          "stage": "predict",
+          "label": "2. 运行真实 AI 模型预测（TotalSegmentator / HTTP）",
+          "description": "将 Case 01 CT 送入配置的深度学习推理模型（本机 GPU TotalSegmentator 或远程 HTTP 服务），实时预测病灶/血管/肝段并写回 Core 做 3D 对比。",
+          "scriptFile": "run_liver_atlas_case.py",
+          "fixedArgs": ["--case", "case01"],
+          "params": [
+            {
+              "name": "backend",
+              "label": "推理后端",
+              "type": "select",
+              "default": "totalsegmentator",
+              "options": [
+                { "value": "totalsegmentator", "label": "TotalSegmentator (本机 GPU/CPU)" },
+                { "value": "http", "label": "远程 HTTP 模型服务" },
+                { "value": "heuristic-smoke", "label": "零 GPU 快速烟测 (heuristic-smoke)" }
+              ]
+            },
+            {
+              "name": "task",
+              "label": "模型任务",
+              "type": "select",
+              "default": "liver_and_lesions",
+              "options": [
+                { "value": "liver_and_lesions", "label": "肝脏 + 血管 + 病灶 (liver_and_lesions)" },
+                { "value": "liver_vessels", "label": "仅肝血管 + 病灶 (liver_vessels)" },
+                { "value": "liver_full", "label": "全量含 8 肝段 (liver_full)" }
+              ]
+            },
+            {
+              "name": "device",
+              "label": "设备",
+              "type": "select",
+              "default": "auto",
+              "options": [
+                { "value": "auto", "label": "auto（优先 CUDA GPU）" },
+                { "value": "gpu", "label": "gpu" },
+                { "value": "cpu", "label": "cpu" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "case02",
+      "title": "CRLM 结直肠癌肝转移 · Case 02",
+      "organ": "肝脏 · 腹部增强 CT",
+      "modality": "CT + 5 病灶 + 门/肝静脉 + 8 肝段",
+      "source": "TCIA Colorectal-Liver-Metastases / Liver Atlas (CC BY 4.0)",
+      "summary": "高 Dice（0.876）多灶对照病例，含 5 枚分布于 S4–S8 肝段的转移灶与完整门/肝静脉骨架树。",
+      "bundleId": "case02",
+      "scripts": [
+        {
+          "id": "fetch-and-build-3d",
+          "stage": "data+3d",
+          "label": "1. 下载校验 + Core 3D 重建 + 空间分析",
+          "description": "实时拉取 Case 02 数据（约 2.2 MB），导入 Core 并批量完成 16 个 VTK 3D 表面与全量空间分析。",
+          "scriptFile": "run_liver_atlas_case.py",
+          "fixedArgs": ["--case", "case02", "--backend", "atlas-replay"],
+          "params": [
+            {
+              "name": "task",
+              "label": "任务范围",
+              "type": "select",
+              "default": "liver_full",
+              "options": [
+                { "value": "liver_full", "label": "全量（肝脏 + 血管 + 病灶 + 8 肝段）" },
+                { "value": "liver_vessels", "label": "仅肝脏 + 血管 + 病灶" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "run-live-ai-predict",
+          "stage": "predict",
+          "label": "2. 运行真实 AI 模型预测",
+          "description": "对 Case 02 实时执行 TotalSegmentator / 远程 HTTP 模型推理并更新 3D 预测表面。",
+          "scriptFile": "run_liver_atlas_case.py",
+          "fixedArgs": ["--case", "case02"],
+          "params": [
+            {
+              "name": "backend",
+              "label": "推理后端",
+              "type": "select",
+              "default": "totalsegmentator",
+              "options": [
+                { "value": "totalsegmentator", "label": "TotalSegmentator (本机 GPU/CPU)" },
+                { "value": "http", "label": "远程 HTTP 模型服务" },
+                { "value": "heuristic-smoke", "label": "零 GPU 快速烟测 (heuristic-smoke)" }
+              ]
+            },
+            {
+              "name": "task",
+              "label": "模型任务",
+              "type": "select",
+              "default": "liver_and_lesions",
+              "options": [
+                { "value": "liver_and_lesions", "label": "肝脏 + 血管 + 病灶" },
+                { "value": "liver_vessels", "label": "仅肝血管 + 病灶" },
+                { "value": "liver_full", "label": "全量含 8 肝段" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "idc-nsclc-lung1-215",
+      "title": "NCI IDC 胸部非小细胞肺癌 · LUNG1-215",
+      "organ": "胸部 / 肺 · 512×512×75 原始 DICOM CT",
+      "modality": "75 DICOM CT + 5 结构 BINARY DICOM SEG",
+      "source": "NCI IDC / TCIA DOI 10.7937/K9/TCIA.2015.PF0M9REI (CC BY 3.0)",
+      "summary": "完整 512×512 临床胸部原始 DICOM 序列与 5 结构参考分割（食管、GTV-1 原发肿瘤、左肺、右肺、脊髓），用于验证跨器官通用性与真实 DICOM 推理闭环。",
+      "bundleId": "idc-nsclc-lung1-215",
+      "scripts": [
+        {
+          "id": "fetch-and-reconstruct-dicom",
+          "stage": "data+3d",
+          "label": "1. 下载校验 76 DICOM + 导入 Core + 5 结构 3D 重建",
+          "description": "从 AWS S3 并行拉取并 SHA-256 校验全部 75 张 CT 与 1 份 DICOM SEG，导入 Medical Spatial Core 并用 VTK 重建双肺、GTV-1 肿瘤、食管与脊髓 3D 模型。",
+          "scriptFile": "run_idc_lung_case.py",
+          "fixedArgs": [],
+          "params": [
+            {
+              "name": "run-ai",
+              "label": "是否同时运行 AI 分割",
+              "type": "select",
+              "default": "false",
+              "options": [
+                { "value": "false", "label": "仅参考 DICOM SEG + 3D 重建（快）" },
+                { "value": "true", "label": "同时运行 AI 推理对比" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "predict-lung-ai",
+          "stage": "predict",
+          "label": "2. 对真实 512×512 DICOM CT 运行 AI 预测",
+          "description": "基于已校验的 LUNG1-215 原始 DICOM CT，通过 Core 导出标定 NIfTI 并调用当前配置的 AI 模型推理与 3D 重建。",
+          "scriptFile": "run_idc_lung_case.py",
+          "fixedArgs": ["--run-ai", "true"],
+          "params": [
+            {
+              "name": "backend",
+              "label": "推理后端",
+              "type": "select",
+              "default": "totalsegmentator",
+              "options": [
+                { "value": "totalsegmentator", "label": "TotalSegmentator (本机 GPU/CPU)" },
+                { "value": "http", "label": "远程 HTTP 模型服务" },
+                { "value": "heuristic-smoke", "label": "零 GPU 快速烟测" }
+              ]
+            },
+            {
+              "name": "device",
+              "label": "设备",
+              "type": "select",
+              "default": "auto",
+              "options": [
+                { "value": "auto", "label": "auto（优先 GPU）" },
+                { "value": "gpu", "label": "gpu" },
+                { "value": "cpu", "label": "cpu" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "custom-nifti-ct",
+      "title": "自定义本地 CT 预测案例（NIfTI）",
+      "organ": "任意本地 CT（.nii / .nii.gz）",
+      "modality": "用户输入 NIfTI CT → AI 预测 → VTK 3D",
+      "source": "Local study file",
+      "summary": "直接指向你本机的任意标定 NIfTI CT，用独立 uv 脚本跑模型预测、自动回写 Medical Spatial Core 并生成交互 3D 表面。",
+      "bundleId": "custom-nifti-ct",
+      "scripts": [
+        {
+          "id": "predict-custom-ct",
+          "stage": "predict+3d",
+          "label": "运行模型预测 + Core VTK 3D 重建",
+          "description": "导入指定 NIfTI CT 到 Core，调用选定模型预测器官/血管/病灶并生成可浏览 3D 审查包。",
+          "scriptFile": "run_custom_ct_predict.py",
+          "fixedArgs": [],
+          "params": [
+            {
+              "name": "ct",
+              "label": "本地 CT 路径（.nii.gz）",
+              "type": "text",
+              "default": "",
+              "placeholder": "输入 .nii.gz 文件路径"
+            },
+            {
+              "name": "backend",
+              "label": "推理后端",
+              "type": "select",
+              "default": "totalsegmentator",
+              "options": [
+                { "value": "totalsegmentator", "label": "TotalSegmentator (本机 GPU/CPU)" },
+                { "value": "http", "label": "远程 HTTP 模型服务" },
+                { "value": "heuristic-smoke", "label": "零 GPU 快速烟测" }
+              ]
+            },
+            {
+              "name": "task",
+              "label": "模型任务",
+              "type": "select",
+              "default": "liver_and_lesions",
+              "options": [
+                { "value": "liver_and_lesions", "label": "肝脏 + 血管 + 病灶" },
+                { "value": "liver_vessels", "label": "仅肝血管 + 病灶" },
+                { "value": "liver_full", "label": "全量含 8 肝段" },
+                { "value": "liver_fast", "label": "仅快速全肝" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -80,10 +80,13 @@ export interface ReviewDiffOverlaySpec {
   readonly mode: ReviewDiffOverlayMode
 }
 
+export type MprOverlayRenderMode = "both" | "contour" | "fill"
+
 export interface MedicalMprViewportProps {
   readonly store: StudioVolumeStore
   readonly plane: MprPlane
   readonly isPrimary?: boolean
+  readonly isActivePane?: boolean
   readonly activeTool: StudioToolId
   readonly crosshairVoxel: readonly [number, number, number]
   readonly zoom: number
@@ -95,6 +98,7 @@ export interface MedicalMprViewportProps {
   readonly selectedSegmentId: string | null
   readonly segmentLayers: readonly ViewportSegmentLayer[]
   readonly showOverlay: boolean
+  readonly overlayRenderMode?: MprOverlayRenderMode
   readonly canEdit: boolean
   readonly unconfirmedPreviews: readonly StudioUnconfirmedPreview[]
   readonly pendingContour: StudioContourPreview | null
@@ -179,6 +183,7 @@ export function MedicalMprViewport({
   store,
   plane,
   isPrimary = false,
+  isActivePane = false,
   activeTool,
   crosshairVoxel,
   zoom,
@@ -190,6 +195,7 @@ export function MedicalMprViewport({
   selectedSegmentId,
   segmentLayers,
   showOverlay,
+  overlayRenderMode = "both",
   canEdit,
   unconfirmedPreviews,
   pendingContour,
@@ -387,6 +393,8 @@ export function MedicalMprViewport({
 
         // Keep offscreenRef strictly pure CT + authoritative segmentLayers (NEVER mutated by reviewDiffOverlay -> bit-exact viewer.snapshot parity!)
         if (showOverlay && segmentationRef) {
+          const pw = planeDesc.width
+          const ph = planeDesc.height
           for (const layer of segmentLayers) {
             if (!layer.visible || layer.opacity <= 0) continue
             const mask = store.extractPlaneMask(
@@ -397,15 +405,45 @@ export function MedicalMprViewport({
             )
             if (!mask) continue
             const [r, g, b] = layer.colorRgb
-            const alpha = Math.max(0.05, Math.min(0.95, layer.opacity))
-            const invAlpha = 1 - alpha
+            const isSelected = layer.segmentId === selectedSegmentId
+            const fillAlpha =
+              overlayRenderMode === "contour"
+                ? 0
+                : overlayRenderMode === "both"
+                  ? Math.max(0.05, Math.min(0.45, layer.opacity * 0.55))
+                  : Math.max(0.05, Math.min(0.95, layer.opacity))
+            const edgeAlpha = isSelected ? 0.96 : Math.max(0.75, Math.min(0.95, layer.opacity + 0.35))
+            const invFill = 1 - fillAlpha
+            const invEdge = 1 - edgeAlpha
             const len = Math.min(mask.length, hu.length)
             for (let i = 0; i < len; i += 1) {
-              if (mask[i]) {
-                const p = i * 4
-                rgba[p] = Math.round(rgba[p] * invAlpha + r * alpha)
-                rgba[p + 1] = Math.round(rgba[p + 1] * invAlpha + g * alpha)
-                rgba[p + 2] = Math.round(rgba[p + 2] * invAlpha + b * alpha)
+              if (!mask[i]) continue
+              const p = i * 4
+              if (overlayRenderMode === "fill") {
+                rgba[p] = Math.round(rgba[p] * invFill + r * fillAlpha)
+                rgba[p + 1] = Math.round(rgba[p + 1] * invFill + g * fillAlpha)
+                rgba[p + 2] = Math.round(rgba[p + 2] * invFill + b * fillAlpha)
+                continue
+              }
+              const u = i % pw
+              const v = (i - u) / pw
+              const isEdge =
+                u === 0 ||
+                u === pw - 1 ||
+                v === 0 ||
+                v === ph - 1 ||
+                !mask[i - 1] ||
+                !mask[i + 1] ||
+                !mask[i - pw] ||
+                !mask[i + pw]
+              if (isEdge) {
+                rgba[p] = Math.round(rgba[p] * invEdge + r * edgeAlpha)
+                rgba[p + 1] = Math.round(rgba[p + 1] * invEdge + g * edgeAlpha)
+                rgba[p + 2] = Math.round(rgba[p + 2] * invEdge + b * edgeAlpha)
+              } else if (fillAlpha > 0) {
+                rgba[p] = Math.round(rgba[p] * invFill + r * fillAlpha)
+                rgba[p + 1] = Math.round(rgba[p + 1] * invFill + g * fillAlpha)
+                rgba[p + 2] = Math.round(rgba[p + 2] * invFill + b * fillAlpha)
               }
             }
           }
@@ -1089,8 +1127,10 @@ export function MedicalMprViewport({
     windowWidth,
     windowLevel,
     segmentationRef,
+    selectedSegmentId,
     segmentLayers,
     showOverlay,
+    overlayRenderMode,
     unconfirmedPreviews,
     pendingContour,
     activeContourPoints,
@@ -1125,7 +1165,7 @@ export function MedicalMprViewport({
     const { pixel } = getLocalCoords(event)
     setHoverPixel(pixel)
 
-    // Middle click -> pan, Right click -> zoom
+    // Middle click -> pan, Right click -> native radiology Window/Level drag (PulmoSpec/PACS standard)
     if (event.button === 1) {
       event.preventDefault()
       dragRef.current = {
@@ -1146,7 +1186,7 @@ export function MedicalMprViewport({
       event.preventDefault()
       dragRef.current = {
         pointerId: event.pointerId,
-        mode: "zoom",
+        mode: "window-level",
         startClientX: event.clientX,
         startClientY: event.clientY,
         startPan: pan,
@@ -1466,6 +1506,19 @@ export function MedicalMprViewport({
   const isVolumeHydrated = store.isVolumeReady()
   const isSliceAvailable = store.extractPlaneHu(plane, sliceIndex) !== null
 
+  // Real-time hover HU + LPS mm readout (Core radiology ergonomics)
+  const hoverTelemetry = React.useMemo(() => {
+    if (!hoverPixel) return null
+    const huSlice = store.extractPlaneHu(plane, sliceIndex)
+    if (!huSlice) return null
+    const u = Math.max(0, Math.min(planeDesc.width - 1, Math.round(hoverPixel[0])))
+    const v = Math.max(0, Math.min(planeDesc.height - 1, Math.round(hoverPixel[1])))
+    const huVal = huSlice[v * planeDesc.width + u]
+    if (!Number.isFinite(huVal)) return null
+    const lps = planePixelToWorldLPS(store.grid, plane, sliceIndex, u, v)
+    return { hu: Math.round(huVal), lps }
+  }, [hoverPixel, store, plane, sliceIndex, planeDesc.width, planeDesc.height])
+
   return (
     <div
       ref={stageRef}
@@ -1485,10 +1538,12 @@ export function MedicalMprViewport({
       data-img-w={String(planeDesc.width)}
       data-img-h={String(planeDesc.height)}
       data-presence-edge={presenceEdgeHighlight}
-      className={`relative flex min-h-[220px] flex-1 overflow-hidden rounded-lg border bg-[#0f1115] select-none ${
+      className={`relative flex min-h-[220px] flex-1 overflow-hidden rounded-lg border bg-[#0f1115] select-none transition-colors ${
         presenceEdgeHighlight === "navigate"
           ? "border-warm-clay ring-2 ring-warm-clay/50"
-          : "border-medical-canvas-border"
+          : isActivePane
+            ? "border-brand-clay/80 ring-1 ring-brand-clay/40"
+            : "border-medical-canvas-border"
       }`}
     >
       <canvas
@@ -1537,7 +1592,7 @@ export function MedicalMprViewport({
         <div className="text-medical-canvas-muted">{Math.round(zoom * 100)}%</div>
       </div>
 
-      {/* Non-occluding Bottom-Left Compact Tool Hint (kept clear of bottom-center orient & bottom-right scale bar) */}
+      {/* Non-occluding Bottom-Left Compact Tool Feedback OR Live Hover HU/LPS Readout */}
       {isPrimary &&
       (activeTool === "brush" ||
         activeTool === "erase" ||
@@ -1560,6 +1615,16 @@ export function MedicalMprViewport({
                     : activeTool === "scissors-keep"
                       ? `剪切保留 · ${activeContourPoints.length} 点`
                       : `剪切移除 · ${activeContourPoints.length} 点`}
+        </div>
+      ) : hoverTelemetry ? (
+        <div
+          className="pointer-events-none absolute bottom-2 left-2 max-w-[46%] truncate rounded bg-black/70 px-2 py-1 font-mono text-[10px] text-medical-canvas-fg"
+          data-testid={`hud-hover-hu-${plane}`}
+        >
+          <span className="font-semibold text-warm-clay">{hoverTelemetry.hu} HU</span>
+          <span className="ml-1.5 text-medical-canvas-muted">
+            ({hoverTelemetry.lps[0].toFixed(0)}, {hoverTelemetry.lps[1].toFixed(0)}, {hoverTelemetry.lps[2].toFixed(0)})
+          </span>
         </div>
       ) : null}
 

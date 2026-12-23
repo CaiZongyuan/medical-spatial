@@ -1,6 +1,8 @@
 import type { Vec3 } from "@medical-spatial/contracts"
 import type { SurfaceMeshInput } from "./types.js"
 
+export type SurfaceRenderStyle = "standard" | "glacier" | "ivory" | "wireframe"
+
 export interface CameraOrbitState {
   readonly azimuthRad: number
   readonly elevationRad: number
@@ -127,16 +129,52 @@ uniform vec3 uColor;
 uniform float uAlpha;
 uniform vec3 uLightDir;
 uniform vec3 uLightDir2;
+uniform vec3 uEyePos;
+uniform int uStyleMode;
 out vec4 fragColor;
 void main() {
   vec3 n = normalize(vNormal);
   if (!gl_FrontFacing) {
     n = -n;
   }
-  float diff1 = max(dot(n, normalize(uLightDir)), 0.0);
-  float diff2 = max(dot(n, normalize(uLightDir2)), 0.0);
-  float lit = 0.28 + 0.56 * diff1 + 0.24 * diff2;
-  fragColor = vec4(clamp(uColor * lit, 0.0, 1.0), uAlpha);
+  vec3 v = normalize(uEyePos - vWorldPos);
+  vec3 l1 = normalize(uLightDir);
+  vec3 l2 = normalize(uLightDir2);
+  float diff1 = max(dot(n, l1), 0.0);
+  float diff2 = max(dot(n, l2), 0.0);
+  vec3 h1 = normalize(l1 + v);
+  float spec = pow(max(dot(n, h1), 0.0), 28.0) * 0.28;
+  float ndotv = abs(dot(n, v));
+  float fresnel = pow(1.0 - ndotv, 2.2);
+
+  vec3 baseColor = uColor;
+  float alpha = uAlpha;
+
+  if (uStyleMode == 1 && uAlpha < 0.95) {
+    // Glacier Fresnel translucent tint for outer shells
+    baseColor = mix(vec3(0.45, 0.82, 0.98), uColor, 0.35);
+    alpha = clamp(uAlpha * (0.28 + 1.35 * fresnel), 0.05, 0.88);
+  } else if (uStyleMode == 2) {
+    // Ivory anatomical finish
+    baseColor = uAlpha < 0.95
+      ? mix(vec3(0.92, 0.88, 0.80), uColor, 0.28)
+      : mix(uColor, vec3(0.96, 0.92, 0.86), 0.14);
+    if (uAlpha < 0.95) {
+      alpha = clamp(uAlpha * (0.38 + 1.15 * fresnel), 0.06, 0.88);
+    }
+  } else if (uStyleMode == 3 && uAlpha < 0.95) {
+    // Clinical wireframe-rim silhouette
+    baseColor = mix(vec3(0.42, 0.86, 0.98), uColor, 0.4);
+    float band = smoothstep(0.42, 0.88, fresnel);
+    alpha = clamp(uAlpha * 0.15 + band * 0.72, 0.04, 0.86);
+  } else if (uAlpha < 0.95) {
+    // Standard style with subtle Fresnel rim clarity for translucent organ shells
+    alpha = clamp(uAlpha * (0.58 + 0.72 * fresnel), 0.06, 0.94);
+  }
+
+  float lit = 0.26 + 0.56 * diff1 + 0.22 * diff2;
+  vec3 col = clamp(baseColor * lit + vec3(spec) + baseColor * fresnel * 0.22, 0.0, 1.0);
+  fragColor = vec4(col, alpha);
 }
 `
 
@@ -299,6 +337,8 @@ export class Surface3DViewport {
   private azimuthRad = -0.65
   private elevationRad = 0.25
   private zoomFactor = 1.0
+  private surfaceStyle: SurfaceRenderStyle = "standard"
+  private shellOpacityScale = 1.0
   private crosshairLPS: Vec3 | null = null
   private dragging = false
   private lastPointerX = 0
@@ -498,6 +538,22 @@ export class Surface3DViewport {
     this.onCameraChange = cb
   }
 
+  setSurfaceStyle(style: SurfaceRenderStyle): void {
+    if (this.disposed) return
+    this.surfaceStyle = style
+    this.render()
+  }
+
+  getSurfaceStyle(): SurfaceRenderStyle {
+    return this.surfaceStyle
+  }
+
+  setShellOpacityScale(scale: number): void {
+    if (this.disposed) return
+    this.shellOpacityScale = Math.max(0.05, Math.min(1.5, scale))
+    this.render()
+  }
+
   getSurfaceCount(): number {
     return this.meshes.size
   }
@@ -554,6 +610,8 @@ export class Surface3DViewport {
       const uAlpha = gl.getUniformLocation(this.meshProgram, "uAlpha")
       const uLightDir = gl.getUniformLocation(this.meshProgram, "uLightDir")
       const uLightDir2 = gl.getUniformLocation(this.meshProgram, "uLightDir2")
+      const uEyePos = gl.getUniformLocation(this.meshProgram, "uEyePos")
+      const uStyleMode = gl.getUniformLocation(this.meshProgram, "uStyleMode")
 
       gl.uniformMatrix4fv(uMvp, false, mvp)
       gl.uniformMatrix3fv(uNormalMat, false, normalMat)
@@ -564,6 +622,16 @@ export class Surface3DViewport {
         eye[2] - this.centerLPS[2] + 90,
       )
       gl.uniform3f(uLightDir2, -0.6, 0.7, -0.4)
+      gl.uniform3f(uEyePos, eye[0], eye[1], eye[2])
+      const styleInt =
+        this.surfaceStyle === "glacier"
+          ? 1
+          : this.surfaceStyle === "ivory"
+            ? 2
+            : this.surfaceStyle === "wireframe"
+              ? 3
+              : 0
+      gl.uniform1i(uStyleMode, styleInt)
 
       const visibleMeshes = Array.from(this.meshes.values()).filter(
         (m) => m.visible && m.vao && m.triangleCount > 0 && m.opacity > 0.01,
@@ -572,7 +640,11 @@ export class Surface3DViewport {
       visibleMeshes.sort((a, b) => b.opacity - a.opacity)
 
       for (const mesh of visibleMeshes) {
-        const isTranslucent = mesh.opacity < 0.98
+        const effectiveAlpha =
+          mesh.opacity < 0.95
+            ? Math.max(0.04, Math.min(0.94, mesh.opacity * this.shellOpacityScale))
+            : mesh.opacity
+        const isTranslucent = effectiveAlpha < 0.98
         if (isTranslucent) {
           gl.enable(gl.BLEND)
           gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
@@ -588,7 +660,7 @@ export class Surface3DViewport {
           mesh.colorRgb[1] / 255,
           mesh.colorRgb[2] / 255,
         )
-        gl.uniform1f(uAlpha, mesh.opacity)
+        gl.uniform1f(uAlpha, effectiveAlpha)
         gl.bindVertexArray(mesh.vao)
         gl.drawElements(gl.TRIANGLES, mesh.triangleCount * 3, gl.UNSIGNED_INT, 0)
       }
