@@ -729,12 +729,14 @@ async function main() {
     const workbenchUrl = `${STUDIO_ORIGIN}/?apiBaseUrl=${encodeURIComponent(coreService.baseUrl)}&workspaceId=${encodeURIComponent(WORKSPACE_ID)}&sessionToken=${encodeURIComponent(STUDIO_TOKEN)}`
     await pageCh01.goto(workbenchUrl, { waitUntil: "networkidle" })
     await pageCh01.waitForSelector('[data-testid="workbench-view"]', { timeout: 25_000 })
-    await pageCh01.waitForSelector(`[data-testid="workbench-project-row-${PROJECT_ID}"]`, { timeout: 20_000 })
+    await pageCh01.waitForSelector(`[data-testid="directory-project-row-${PROJECT_ID}"]`, { timeout: 20_000 })
     assert(!pageCh01.url().includes(STUDIO_TOKEN), "Session token not scrubbed from URL")
     await pageCh01.waitForTimeout(900)
     await pageCh01.screenshot({ path: join(shotsDir, "ch01-01-workbench-offline.png") })
 
-    await pageCh01.click(`[data-testid="workbench-project-row-${PROJECT_ID}"]`)
+    await pageCh01.click(`[data-testid="directory-project-row-${PROJECT_ID}"]`)
+    await pageCh01.waitForSelector('[data-testid="directory-inspect-project-btn"]', { timeout: 20_000 })
+    await pageCh01.click('[data-testid="directory-inspect-project-btn"]')
     await pageCh01.waitForSelector(`[data-testid="open-study-${studyOut.volume.id}"]`, { timeout: 20_000 })
     await pageCh01.waitForTimeout(600)
     await pageCh01.click(`[data-testid="open-study-${studyOut.volume.id}"]`)

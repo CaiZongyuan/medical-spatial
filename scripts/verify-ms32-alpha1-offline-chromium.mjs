@@ -694,13 +694,17 @@ async function main() {
     const workbenchUrl = `${STUDIO_ORIGIN}/?apiBaseUrl=${encodeURIComponent(coreService.baseUrl)}&workspaceId=${encodeURIComponent(WORKSPACE_ID)}&sessionToken=${encodeURIComponent(STUDIO_TOKEN)}`
     await page.goto(workbenchUrl, { waitUntil: "networkidle" })
     await page.waitForSelector('[data-testid="workbench-view"]', { timeout: 25_000 })
-    await page.waitForSelector(`[data-testid="workbench-project-row-${PROJECT_ID}"]`, {
+    await page.waitForSelector(`[data-testid="directory-project-row-${PROJECT_ID}"]`, {
       timeout: 20_000,
     })
     await page.screenshot({ path: shots.workbenchOffline, fullPage: true })
 
-    // Click into project -> open CRLM-CT-1005 study
-    await page.click(`[data-testid="workbench-project-row-${PROJECT_ID}"]`)
+    // Select project in Research Directory -> open project detail -> open CRLM-CT-1005 study
+    await page.click(`[data-testid="directory-project-row-${PROJECT_ID}"]`)
+    await page.waitForSelector('[data-testid="directory-inspect-project-btn"]', {
+      timeout: 20_000,
+    })
+    await page.click('[data-testid="directory-inspect-project-btn"]')
     await page.waitForSelector(`[data-testid="open-study-${studyOut.volume.id}"]`, {
       timeout: 20_000,
     })

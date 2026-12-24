@@ -39,6 +39,7 @@ export interface BootstrapResolution {
   readonly embed: StudioEmbedBootConfig
   readonly initialRouteHint: {
     readonly view?: StudioView
+    readonly directoryFilter?: "all" | "projects" | "cases" | "scripts"
     readonly projectId?: string
     readonly volumeId?: string
     readonly volumeRef?: ArtifactRef
@@ -78,6 +79,7 @@ function safeStorageRemove(storage: Storage | undefined, key: string): void {
 
 export function syncUrlRouteHint(next: {
   readonly view: StudioView
+  readonly filter?: "all" | "projects" | "cases" | "scripts" | null
   readonly projectId?: string | null
   readonly volumeId?: string | null
   readonly sliceIndex?: number | null
@@ -87,6 +89,11 @@ export function syncUrlRouteHint(next: {
     const url = new URL(window.location.href)
     const params = url.searchParams
     params.set("view", next.view)
+    if (next.filter && next.filter !== "all") {
+      params.set("filter", next.filter)
+    } else {
+      params.delete("filter")
+    }
     if (next.projectId) {
       params.set("projectId", next.projectId)
     } else {
@@ -203,6 +210,16 @@ export function resolveAndScrubBootstrap(props: {
     urlReadOnly = rawReadOnly === "1" || rawReadOnly === "true"
 
     const rawView = params.get("view")?.trim() as StudioView | undefined
+    const rawFilter = params.get("filter")?.trim()
+    const directoryFilter =
+      rawFilter === "all" ||
+      rawFilter === "projects" ||
+      rawFilter === "cases" ||
+      rawFilter === "scripts"
+        ? rawFilter
+        : rawView === "cases"
+          ? "cases"
+          : undefined
     const rawProjectId = params.get("projectId")?.trim() || undefined
     urlProjectId = rawProjectId
     const parsedVolumeRef = parseEmbedArtifactRef(params.get("volumeRef"))
@@ -221,6 +238,7 @@ export function resolveAndScrubBootstrap(props: {
 
     if (
       (rawView && VALID_VIEWS.has(rawView)) ||
+      Boolean(directoryFilter) ||
       rawProjectId ||
       rawVolumeId ||
       urlVolumeRef ||
@@ -230,6 +248,7 @@ export function resolveAndScrubBootstrap(props: {
     ) {
       initialRouteHint = {
         ...(rawView && VALID_VIEWS.has(rawView) ? { view: rawView } : {}),
+        ...(directoryFilter ? { directoryFilter } : {}),
         ...(rawProjectId ? { projectId: rawProjectId } : {}),
         ...(rawVolumeId ? { volumeId: rawVolumeId } : {}),
         ...(urlVolumeRef ? { volumeRef: urlVolumeRef } : {}),

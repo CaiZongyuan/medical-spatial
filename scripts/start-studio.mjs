@@ -28,6 +28,9 @@ async function launchStudio() {
     port: development ? Number(process.env.MS_SERVER_PORT ?? 0) : 0,
     mode: "standalone",
     persistentWorker: true,
+    autoPrepareDefaultCase:
+      process.env.MS_AUTO_PREPARE_DEFAULT_CASE !== "0" &&
+      process.env.MS_AUTO_PREPARE_DEFAULT_CASE?.toLowerCase() !== "false",
     caseRoots,
     caseBundlesDir: resolve(".scratch/liver-ai-bundles"),
     webDir: development ? undefined : resolve("apps/studio/dist"),
@@ -60,7 +63,7 @@ async function launchStudio() {
     localBrowserCredential([service.discovery.workspaceId], studioOrigin),
   )
   const worker = await service.runtime.workerManager.probe()
-  let aiSummary = caseRoots.length > 0 ? "Case Directory enabled" : "Case Directory disabled"
+  let aiSummary = caseRoots.length > 0 ? "Research Directory enabled (AI scripts active)" : "Research Directory enabled"
   try {
     const res = await fetch(`${service.baseUrl}/v1/cases/models`, {
       headers: { "X-MS-Session": token, Accept: "application/json" },
@@ -87,9 +90,6 @@ async function launchStudio() {
     // Fragments stay in the browser. Studio clears this one during bootstrap.
     try {
       const url = new URL(studioOrigin)
-      if (caseRoots.length > 0) {
-        url.search = "view=cases"
-      }
       url.hash = "sessionToken=" + token
       await open(url.href)
     } catch {

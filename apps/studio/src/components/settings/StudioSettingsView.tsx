@@ -2059,7 +2059,7 @@ export function StudioSettingsView({
                       onClick={onOpenCasesDirectory}
                     >
                       <TerminalIcon className="size-3.5" />
-                      前往案例目录与 uv 模型配置
+                      前往研究目录与案例包
                     </Button>
                   </div>
                 </SettingsCard>
