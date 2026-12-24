@@ -70,7 +70,8 @@ function createChestCtSource(opts: {
   readonly ignoreAbortSlices?: ReadonlySet<number>
   readonly failSlice?: number
   readonly failSliceAfterDelay?: { readonly z: number; readonly delay: Promise<void>; readonly message: string }
-  readonly frameQuality?: "verified-lossless" | "lossy-placeholder" | "incomplete-frames"
+  readonly frameQuality?: "verified-lossless" | "lossy-placeholder" | "incomplete-frames" | "stale-mapping"
+  readonly qualityReason?: string
   readonly onSliceReadStart?: (z: number, signal?: AbortSignal) => void
 }) {
   const [nx, ny, nz] = opts.dims ?? [16, 16, 12]
@@ -129,6 +130,7 @@ function createChestCtSource(opts: {
         grid,
         geometryCapability: "3d-regular-grid",
         ...(opts.frameQuality ? { frameQuality: opts.frameQuality } : {}),
+        ...(opts.qualityReason ? { qualityReason: opts.qualityReason } : {}),
         defaultRescaleSlope: 1,
         defaultRescaleIntercept: -1024,
         initialCrosshairVoxel: [Math.floor(nx / 2), Math.floor(ny / 2), Math.floor(nz / 2)],
@@ -896,6 +898,225 @@ describe("@medical-spatial/imaging ClinMesh Tier-2 Chest CT Read-Only Adapter (D
     expect(getGlobalCornerstoneAnnotationCount()).toBe(0)
     expect(getGlobalCornerstoneToolGroupCount()).toBe(0)
 
+    container.remove()
+  })
+
+  it("preserves active study on pre-aborted/invalid open, resets & isolates caller-signal abort, redacts paths, clears labels on revoke, enforces strict verified-lossless onFrameShown, and syncs interactive W/L drags", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    const volA: ArtifactRef = { id: "vol-reg-a", revision: 1 }
+    const fixtureA = createChestCtSource({
+      volumeRef: volA,
+      name: "D:\\PHI\\hospital\\chest_a.nii.gz",
+      noduleHu: -150,
+    })
+
+    const frameShownEvents: ClinMeshFrameShownEvent[] = []
+    let statusDuringOnFrameShown: string | null = null
+    const adapter = createClinMeshTier2Viewer({
+      container,
+      onFrameShown: (ev) => {
+        frameShownEvents.push(ev)
+        statusDuringOnFrameShown = adapter.getSnapshot().status
+      },
+    })
+
+    // Idle state must NOT emit synthetic A/P/R/L orientation labels
+    const idleLabels = Object.values(adapter.getSnapshot().orientationLabels)
+    for (const synthetic of ["A", "P", "L", "R", "S", "I"]) {
+      expect(idleLabels).not.toContain(synthetic)
+    }
+
+    // 1. Open Study A -> volumeName redacted, onFrameShown sees status === "ready"
+    const snapA = await adapter.openEncounter({
+      encounterId: "enc-reg-a",
+      authorizationEpoch: 1,
+      studyId: "study-reg-a",
+      volumeRef: volA,
+      dataSource: fixtureA.dataSource,
+    })
+    expect(statusDuringOnFrameShown).toBe("ready")
+    expect(snapA.volumeName).not.toBeNull()
+    expect(containsLocalFilesystemPath(snapA.volumeName!)).toBe(false)
+    expect(frameShownEvents).toHaveLength(1)
+
+    // 2. Pre-aborted params.signal or missing dataSource MUST NOT destroy active Study A
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await expect(
+      adapter.openEncounter({
+        encounterId: "enc-preaborted",
+        authorizationEpoch: 2,
+        studyId: "study-preaborted",
+        volumeRef: { id: "vol-preaborted", revision: 1 },
+        dataSource: fixtureA.dataSource,
+        signal: preAborted.signal,
+      }),
+    ).rejects.toThrow()
+    expect(adapter.getSnapshot().encounterId).toBe("enc-reg-a")
+    expect(adapter.getSnapshot().status).toBe("ready")
+    expect(adapter.getCanvasPixelRgba("axial", 8, 8)).not.toBeNull()
+
+    await expect(
+      adapter.openEncounter({
+        encounterId: "enc-missing-src",
+        authorizationEpoch: 3,
+        studyId: "study-missing-src",
+      }),
+    ).rejects.toThrow()
+    expect(adapter.getSnapshot().encounterId).toBe("enc-reg-a")
+    expect(adapter.getSnapshot().status).toBe("ready")
+
+    // 3. Interactive right-click W/L drag on viewport canvas stays synchronized with snapshot().windowLevel
+    const axialHost = container.querySelector('[data-testid="ms-viewer-plane-axial"]') as HTMLElement
+    expect(axialHost).not.toBeNull()
+    axialHost.dispatchEvent(new MouseEvent("pointerdown", { button: 2, clientX: 100, clientY: 100, bubbles: true }))
+    axialHost.dispatchEvent(new MouseEvent("pointermove", { button: 2, clientX: 150, clientY: 140, bubbles: true }))
+    axialHost.dispatchEvent(new MouseEvent("pointerup", { button: 2, clientX: 150, clientY: 140, bubbles: true }))
+    const draggedWl = adapter.getSnapshot().windowLevel
+    expect(draggedWl.width).toBe(1600)
+    expect(draggedWl.level).toBe(-560)
+    expect(draggedWl.presetId).toBe("custom")
+
+    // 4. stepSlice error containing a local filesystem path is sanitized
+    const volStepFail: ArtifactRef = { id: "vol-step-fail", revision: 1 }
+    const stepFailFixture = createChestCtSource({
+      volumeRef: volStepFail,
+      failSlice: 7,
+    })
+    await adapter.switchEncounter({
+      encounterId: "enc-step-fail",
+      authorizationEpoch: 4,
+      studyId: "study-step-fail",
+      volumeRef: volStepFail,
+      dataSource: stepFailFixture.dataSource,
+      initialSliceIndex: 6,
+    })
+    let stepErr: unknown = null
+    try {
+      await adapter.stepSlice(1)
+    } catch (err) {
+      stepErr = err
+    }
+    expect(stepErr).toBeInstanceOf(Error)
+    expect(containsLocalFilesystemPath((stepErr as Error).message)).toBe(false)
+
+    // 5. revokeEpoch clears orientationLabels (never leaks prior study's A/P/R/L)
+    const revSnap = adapter.revokeEpoch("revoked-check")
+    const revLabels = Object.values(revSnap.orientationLabels)
+    for (const synthetic of ["A", "P", "L", "R", "S", "I"]) {
+      expect(revLabels).not.toContain(synthetic)
+    }
+
+    // 6. incomplete-frames and stale-mapping block onFrameShown AND redact qualityReason paths
+    for (const [idx, quality] of (["incomplete-frames", "stale-mapping"] as const).entries()) {
+      const volQual: ArtifactRef = { id: `vol-qual-${idx}`, revision: 1 }
+      const qualFixture = createChestCtSource({
+        volumeRef: volQual,
+        frameQuality: quality,
+        qualityReason: `Quality degraded from /Users/alice/private/${quality}.dcm`,
+      })
+      const beforeCount = frameShownEvents.length
+      const qSnap = await adapter.openEncounter({
+        encounterId: `enc-qual-${idx}`,
+        authorizationEpoch: 10 + idx,
+        studyId: `study-qual-${idx}`,
+        volumeRef: volQual,
+        dataSource: qualFixture.dataSource,
+      })
+      expect(frameShownEvents).toHaveLength(beforeCount)
+      expect(qSnap.capabilities.blockReasonMessage).not.toBeNull()
+      expect(containsLocalFilesystemPath(qSnap.capabilities.blockReasonMessage!)).toBe(false)
+      const quantRes = adapter.tryQuantitativeAction("measure-3d")
+      expect(quantRes.ok).toBe(false)
+      expect(containsLocalFilesystemPath(quantRes.message ?? "")).toBe(false)
+    }
+
+    // 7. Caller params.signal abort mid-open resets status to idle and isolates late responses
+    const callerAbort = new AbortController()
+    const lateCallerDeferred = createDeferred<void>()
+    const lateCallerStarted = createDeferred<void>()
+    const volCallerAbort: ArtifactRef = { id: "vol-caller-abort", revision: 1 }
+    const callerAbortFixture = createChestCtSource({
+      volumeRef: volCallerAbort,
+      delayBySlice: new Map([[6, lateCallerDeferred.promise]]),
+      ignoreAbortSlices: new Set([6]),
+      onSliceReadStart: (z) => {
+        if (z === 6) lateCallerStarted.resolve()
+      },
+    })
+    const openCallerAbort = adapter.openEncounter({
+      encounterId: "enc-caller-abort",
+      authorizationEpoch: 30,
+      studyId: "study-caller-abort",
+      volumeRef: volCallerAbort,
+      dataSource: callerAbortFixture.dataSource,
+      signal: callerAbort.signal,
+    })
+    await lateCallerStarted.promise
+    callerAbort.abort()
+    await expect(openCallerAbort).rejects.toThrow()
+    expect(adapter.getSnapshot().status).toBe("idle")
+    expect(adapter.getCanvasPixelRgba("axial", 8, 8)).toBeNull()
+
+    lateCallerDeferred.resolve()
+    await new Promise((r) => setTimeout(r, 25))
+    expect(adapter.getSnapshot().isolatedLateEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          encounterId: "enc-caller-abort",
+          authorizationEpoch: 30,
+          studyId: "study-caller-abort",
+          sliceIndex: 6,
+          reason: "stale-epoch",
+        }),
+      ]),
+    )
+
+    // 8. frameStack with omitted grid (grid === undefined) auto-degrades to 2d-only even while loading
+    const stackLoadDeferred = createDeferred<void>()
+    const stackLoadStarted = createDeferred<void>()
+    const openUndefGrid = adapter.openEncounter({
+      encounterId: "enc-undef-grid",
+      authorizationEpoch: 40,
+      studyId: "study-undef-grid",
+      frameStack: {
+        studyId: "study-undef-grid",
+        width: 16,
+        height: 16,
+        frameCount: 4,
+        // grid intentionally omitted (undefined)
+        async readFrame(sliceIndex) {
+          stackLoadStarted.resolve()
+          await stackLoadDeferred.promise
+          return {
+            sliceIndex,
+            width: 16,
+            height: 16,
+            dtype: "int16",
+            rawValues: new Int16Array(16 * 16).fill(324),
+            rescaleSlope: 1,
+            rescaleIntercept: -1024,
+            byteLength: 16 * 16 * 2,
+            httpStatus: 200,
+          }
+        },
+      },
+    })
+    await stackLoadStarted.promise
+    expect(adapter.getSnapshot().is2DOnly).toBe(true)
+    expect(adapter.getSnapshot().orientationLabels).toEqual({
+      top: "2D-T",
+      bottom: "2D-B",
+      left: "2D-L",
+      right: "2D-R",
+    })
+    stackLoadDeferred.resolve()
+    const undefSnap = await openUndefGrid
+    expect(undefSnap.geometryMode).toBe("2d-only")
+
+    adapter.dispose()
     container.remove()
   })
 })

@@ -38,8 +38,6 @@ export interface ClinMeshCoreEncounterParams {
   readonly windowPreset?: ClinMeshChestWindowPresetId
   readonly has3DGeometry?: boolean
   readonly grid?: RegularGrid | null
-  readonly sliceDelayMs?: number
-  readonly ignoreAbortOnDelay?: boolean
   readonly fetchImpl?: typeof globalThis.fetch
   readonly signal?: AbortSignal
 }
@@ -135,12 +133,6 @@ function buildCoreReadOnlyDataSource(
     authSessionId: `clinmesh-${params.encounterId}-${String(params.authorizationEpoch)}`,
     ...(params.initialCrosshairVoxel
       ? { initialCrosshairVoxel: params.initialCrosshairVoxel }
-      : {}),
-    ...(params.sliceDelayMs !== undefined
-      ? { sliceDelayMs: params.sliceDelayMs }
-      : {}),
-    ...(params.ignoreAbortOnDelay !== undefined
-      ? { ignoreAbortOnDelay: params.ignoreAbortOnDelay }
       : {}),
   })
 }

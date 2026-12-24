@@ -318,10 +318,19 @@ describe("@medical-spatial/host-example ClinMesh Tier-2 Live Core Verification (
 
     const frameShownEvents: ClinMeshFrameShownEvent[] = []
     const isolatedLateEvents: ClinMeshIsolatedLateEvent[] = []
+    let resolveLateObserved: (() => void) | null = null
+    const lateObservedPromise = new Promise<void>((res) => {
+      resolveLateObserved = res
+    })
 
     const host = mountClinMeshChestCtHost(container, {
       onFrameShown: (ev) => frameShownEvents.push(ev),
-      onIsolatedLateEvent: (ev) => isolatedLateEvents.push(ev),
+      onIsolatedLateEvent: (ev) => {
+        isolatedLateEvents.push(ev)
+        if (ev.encounterId === "enc-live-a-slow") {
+          resolveLateObserved?.()
+        }
+      },
     })
 
     try {
@@ -462,7 +471,36 @@ describe("@medical-spatial/host-example ClinMesh Tier-2 Live Core Verification (
         }),
       )
 
-      // 3. Live Epoch switch with delayed late-resolving response from Encounter A -> Encounter B
+      // 3. Live Epoch switch with deterministic fetchImpl barrier (zero setTimeout races!)
+      let resolveSliceStarted!: () => void
+      const sliceStartedPromise = new Promise<void>((res) => {
+        resolveSliceStarted = res
+      })
+      let releaseLateSliceResponse!: () => void
+      const releaseLateSlicePromise = new Promise<void>((res) => {
+        releaseLateSliceResponse = res
+      })
+      let capturedLiveSliceSignal: AbortSignal | undefined
+
+      const deterministicLateFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString()
+        const isAssetRangeRead = url.includes("/assets/")
+        if (!isAssetRangeRead) {
+          return globalThis.fetch(input, init)
+        }
+        // Fetch real calibrated slice bytes from live Core, capture the real AbortSignal,
+        // and hold delivery deterministically until after Encounter B paints.
+        capturedLiveSliceSignal = init?.signal ?? undefined
+        const realHeaders = new Headers(init?.headers)
+        const realResponsePromise = globalThis.fetch(input, {
+          method: init?.method,
+          headers: realHeaders,
+        })
+        resolveSliceStarted()
+        await releaseLateSlicePromise
+        return realResponsePromise
+      }
+
       const slowOpenA = host.switchEncounter({
         mode: "core",
         encounterId: "enc-live-a-slow",
@@ -475,13 +513,15 @@ describe("@medical-spatial/host-example ClinMesh Tier-2 Live Core Verification (
         origin: live.origin,
         volumeRef: live.chestVolumeA,
         initialCrosshairVoxel: [8, 8, 5],
-        sliceDelayMs: 90,
-        ignoreAbortOnDelay: true,
+        fetchImpl: deterministicLateFetch,
       })
       slowOpenA.catch(() => {})
-      await new Promise((r) => setTimeout(r, 15))
 
-      const snapB = await host.switchEncounter({
+      await sliceStartedPromise
+      expect(capturedLiveSliceSignal).toBeDefined()
+      expect(capturedLiveSliceSignal!.aborted).toBe(false)
+
+      const switchBPromise = host.switchEncounter({
         mode: "core",
         encounterId: "enc-live-b",
         authorizationEpoch: 3,
@@ -494,14 +534,18 @@ describe("@medical-spatial/host-example ClinMesh Tier-2 Live Core Verification (
         volumeRef: live.chestVolumeB,
         initialCrosshairVoxel: [8, 8, 5],
       })
+      // Synchronous abort of live Core slice fetch AbortSignal upon switchEncounter(B)
+      expect(capturedLiveSliceSignal!.aborted).toBe(true)
 
+      const snapB = await switchBPromise
       expect(snapB.encounterId).toBe("enc-live-b")
       expect(snapB.authorizationEpoch).toBe(3)
       expect(snapB.crosshair?.hu).toBe(45)
       expect(snapB.windowLevel).toEqual({ presetId: "lung", width: 1500, level: -600 })
 
-      // Wait for slow Encounter A live Core response to arrive late and get isolated
-      await new Promise((r) => setTimeout(r, 160))
+      // Release slow Encounter A live Core response late & deterministically await isolation callback
+      releaseLateSliceResponse()
+      await lateObservedPromise
 
       const afterLate = host.getSnapshot()
       expect(afterLate.encounterId).toBe("enc-live-b")

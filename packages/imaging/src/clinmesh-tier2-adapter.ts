@@ -27,6 +27,7 @@ import {
   type ViewerErrorEvent,
   type ViewerInteractionMode,
   type ViewerLayout,
+  type ViewerState,
   type ViewerTwoDDescriptor,
   type ViewerVolumeDescriptor,
   type VolumeBackingMode,
@@ -80,6 +81,13 @@ export const CLINMESH_TWO_D_ORIENTATION_LABELS: PlaneOrientationLabels =
     right: "2D-R",
   })
 
+const NEUTRAL_ORIENTATION_LABELS: PlaneOrientationLabels = Object.freeze({
+  top: "",
+  bottom: "",
+  left: "",
+  right: "",
+})
+
 export const CLINMESH_READONLY_PERMISSIONS: readonly string[] = Object.freeze([
   "workspace.read",
   "project.read",
@@ -87,7 +95,9 @@ export const CLINMESH_READONLY_PERMISSIONS: readonly string[] = Object.freeze([
   "asset.read",
 ])
 
-const MAX_ISOLATED_LATE_EVENTS = 100
+const MAX_EVENT_HISTORY = 100
+const DEFAULT_QUALITY_REASON_FALLBACK =
+  "Frame quality degraded — quantitative operations disabled."
 
 export class ClinMeshReadOnlyError extends Error {
   readonly code = "READ_ONLY_MODE" as const
@@ -322,6 +332,19 @@ function sanitizeEpoch(
     : epoch
 }
 
+function sanitizeSliceMetadata(
+  slice: ViewerAxialSliceData,
+): ViewerAxialSliceData {
+  if (!slice.qualityReason) return slice
+  const sanitized = sanitizePublicMessage(
+    slice.qualityReason,
+    DEFAULT_QUALITY_REASON_FALLBACK,
+  )
+  return sanitized === slice.qualityReason
+    ? slice
+    : { ...slice, qualityReason: sanitized }
+}
+
 function makeTupleKey(
   encounterId: string,
   authorizationEpoch: ClinMeshAuthorizationEpoch,
@@ -407,6 +430,19 @@ function matchChestWindowPreset(
   return "custom"
 }
 
+function resolveWindowLevelFromViewer(vState: ViewerState): {
+  readonly presetId: ClinMeshChestWindowPresetId | "custom"
+  readonly width: number
+  readonly level: number
+} {
+  const { width, level } = vState.windowLevel
+  return {
+    presetId: matchChestWindowPreset(width, level),
+    width,
+    level,
+  }
+}
+
 /**
  * Adapts a ClinMesh `frame-stack` (either full 3D `RegularGrid` or 2D-only)
  * into `@medical-spatial/imaging`'s pure `ViewerDataSource` contract.
@@ -431,6 +467,9 @@ export function createClinMeshFrameStackDataSource(
       ? null
       : tryValidateRegularGrid(options?.grid ?? frameStack.grid)
   const is2DOnly = effectiveGrid === null
+  const fallbackName = is2DOnly
+    ? `ClinMesh 2D Stack (${safeStudyId})`
+    : `ClinMesh Chest CT (${safeStudyId})`
 
   return {
     id: `clinmesh-frame-stack:${safeStudyId}`,
@@ -441,16 +480,17 @@ export function createClinMeshFrameStackDataSource(
       }
       const shared: Omit<ViewerVolumeDescriptor, "geometryCapability" | "grid"> = {
         volumeRef,
-        name:
-          frameStack.name ??
-          (is2DOnly
-            ? `ClinMesh 2D Stack (${safeStudyId})`
-            : `ClinMesh Chest CT (${safeStudyId})`),
+        name: sanitizePublicMessage(frameStack.name ?? "", fallbackName),
         ...(frameStack.frameQuality
           ? { frameQuality: frameStack.frameQuality }
           : {}),
         ...(frameStack.qualityReason
-          ? { qualityReason: frameStack.qualityReason }
+          ? {
+              qualityReason: sanitizePublicMessage(
+                frameStack.qualityReason,
+                DEFAULT_QUALITY_REASON_FALLBACK,
+              ),
+            }
           : {}),
         defaultRescaleSlope: frameStack.defaultRescaleSlope ?? 1,
         defaultRescaleIntercept: frameStack.defaultRescaleIntercept ?? -1024,
@@ -485,7 +525,10 @@ export function createClinMeshFrameStackDataSource(
       }
     },
     async readAxialSlice(_vol, sliceIndex, reqOpts) {
-      return frameStack.readFrame(sliceIndex, { signal: reqOpts?.signal })
+      const slice = await frameStack.readFrame(sliceIndex, {
+        signal: reqOpts?.signal,
+      })
+      return sanitizeSliceMetadata(slice)
     },
   }
 }
@@ -509,7 +552,7 @@ const IDLE_PLACEHOLDER_SOURCE: ViewerDataSource = {
  * - Strict `readOnly: true` mutation refusal (`READ_ONLY_MODE`)
  * - Automatic `2d-only` degradation (`2D-T/B/L/R` labels, fail-closed `MISSING_3D_GEOMETRY`)
  * - Strict first-frame `onFrameShown` gating (once per `(encounterId, authorizationEpoch, studyId)`
- *   only after calibrated non-placeholder pixels have painted)
+ *   only after calibrated `verified-lossless` pixels have painted)
  * - Synchronous epoch/encounter abort + cache/canvas teardown + sanitized `isolatedLateEvents`
  * - Deterministic `dispose()` releasing all listeners, annotations, tool groups, and caches to 0
  */
@@ -531,22 +574,16 @@ export class ClinMeshChestCtAdapter {
 
   private viewerUnsub: (() => void) | null = null
   private executionCounter = 0
+  private frameShownTotalCount = 0
+  private isolatedLateEventTotalCount = 0
   private activeExec: EncounterExecutionContext | null = null
   private activePlane: MprPlane = "axial"
+  private loading2DOnly = false
   private status: ClinMeshAdapterStatus = "idle"
   private disposed = false
   private revoked = false
   private revocationReason: string | null = null
   private lastError: ClinMeshPublicError | null = null
-  private activeWindowLevel: {
-    presetId: ClinMeshChestWindowPresetId | "custom"
-    width: number
-    level: number
-  } = {
-    presetId: CLINMESH_DEFAULT_WINDOW_PRESET_ID,
-    width: CLINMESH_CHEST_WINDOW_PRESETS.lung.width,
-    level: CLINMESH_CHEST_WINDOW_PRESETS.lung.level,
-  }
 
   constructor(options: ClinMeshTier2ViewerOptions) {
     this.defaultDataSource = options.dataSource ?? null
@@ -600,6 +637,21 @@ export class ClinMeshChestCtAdapter {
     if (this.disposed) {
       throw createAbortError("ClinMeshChestCtAdapter has been disposed.")
     }
+    // Validate pre-aborted caller signal and data source BEFORE invalidating any active encounter
+    if (params.signal?.aborted) {
+      throw createAbortError("openEncounter aborted before start.")
+    }
+    const baseSource = params.frameStack
+      ? createClinMeshFrameStackDataSource(params.frameStack, {
+          volumeRef: params.volumeRef,
+          has3DGeometry: params.has3DGeometry,
+          grid: params.grid,
+        })
+      : (params.dataSource ?? this.defaultDataSource)
+
+    if (!baseSource) {
+      throw new Error("openEncounter requires a dataSource or frameStack.")
+    }
 
     const encounterId = sanitizePublicMessage(params.encounterId, "encounter")
     const authorizationEpoch = sanitizeEpoch(params.authorizationEpoch)
@@ -614,18 +666,6 @@ export class ClinMeshChestCtAdapter {
       this.invalidateActiveExecution(reason)
     }
     this.viewer.close("Superseded by new ClinMesh encounter/epoch.")
-
-    const baseSource = params.frameStack
-      ? createClinMeshFrameStackDataSource(params.frameStack, {
-          volumeRef: params.volumeRef,
-          has3DGeometry: params.has3DGeometry,
-          grid: params.grid,
-        })
-      : (params.dataSource ?? this.defaultDataSource)
-
-    if (!baseSource) {
-      throw new Error("openEncounter requires a dataSource or frameStack.")
-    }
 
     const volumeRef: ArtifactRef = params.volumeRef ?? {
       id: `clinmesh-${studyId}`,
@@ -646,32 +686,40 @@ export class ClinMeshChestCtAdapter {
       errorReported: false,
     }
 
+    const force2DOnly =
+      params.has3DGeometry === false ||
+      params.grid === null ||
+      Boolean(
+        params.frameStack &&
+          (params.frameStack.has3DGeometry === false ||
+            !tryValidateRegularGrid(params.grid ?? params.frameStack.grid)),
+      )
+
     this.activeExec = exec
     this.revoked = false
     this.revocationReason = null
     this.lastError = null
     this.activePlane = "axial"
+    this.loading2DOnly = force2DOnly
     this.status = "loading"
 
-    // Apply default Lung window W1500/L-600 (or explicit override) BEFORE painting first frame
-    if (params.windowLevel) {
-      this.applyWindowValuesInternal(
-        params.windowLevel.width,
-        params.windowLevel.level,
-      )
+    // Apply default Lung window W1500/L-600 (or validated override) BEFORE painting first frame
+    const wl = params.windowLevel
+    if (
+      wl &&
+      Number.isFinite(wl.width) &&
+      wl.width > 0 &&
+      Number.isFinite(wl.level)
+    ) {
+      this.viewer.setWindowLevel(wl.width, wl.level)
     } else {
       const preset =
         CLINMESH_CHEST_WINDOW_PRESETS[
           params.windowPreset ?? CLINMESH_DEFAULT_WINDOW_PRESET_ID
         ]
-      this.applyWindowValuesInternal(preset.width, preset.level, preset.id)
+      this.viewer.setWindowLevel(preset.width, preset.level)
     }
 
-    const force2DOnly =
-      params.has3DGeometry === false ||
-      params.grid === null ||
-      params.frameStack?.has3DGeometry === false ||
-      params.frameStack?.grid === null
     const requestedLayout: ViewerLayout = force2DOnly
       ? "axial"
       : (params.layout ?? "axial")
@@ -690,8 +738,9 @@ export class ClinMeshChestCtAdapter {
 
     this.emit()
 
+    let onRaceAbort: (() => void) | null = null
     try {
-      await this.viewer.open(volumeRef, {
+      const viewerOpenPromise = this.viewer.open(volumeRef, {
         dataSource: guardedSource,
         studySessionId: exec.studySessionId,
         permissions: CLINMESH_READONLY_PERMISSIONS,
@@ -705,6 +754,22 @@ export class ClinMeshChestCtAdapter {
         waitForMpr: force2DOnly ? false : (params.waitForMpr ?? false),
         signal: linkedCaller.signal,
       })
+      // Prevent unhandled rejection when abort-racing ahead of an unresponsive upstream fetch
+      viewerOpenPromise.catch(() => {})
+
+      const abortRacePromise = new Promise<never>((_resolve, reject) => {
+        if (linkedCaller.signal.aborted) {
+          reject(createAbortError("openEncounter aborted."))
+          return
+        }
+        onRaceAbort = () => reject(createAbortError("openEncounter aborted."))
+        linkedCaller.signal.addEventListener("abort", onRaceAbort, {
+          once: true,
+        })
+      })
+      abortRacePromise.catch(() => {})
+
+      await Promise.race([viewerOpenPromise, abortRacePromise])
 
       if (this.isExecStale(exec)) {
         throw createAbortError("Encounter superseded before open settled.")
@@ -715,13 +780,27 @@ export class ClinMeshChestCtAdapter {
         this.activePlane = "axial"
       }
 
+      this.loading2DOnly = false
       this.status = "ready"
       this.emit()
       return this.getSnapshot()
     } catch (err) {
-      if (isAbortLikeError(err) || this.isExecStale(exec)) {
+      if (this.isExecStale(exec)) {
         throw err
       }
+      if (isAbortLikeError(err)) {
+        // Caller aborted via params.signal while exec was still active: tear down cleanly so
+        // late upstream responses are strictly isolated and state resets to idle.
+        this.invalidateActiveExecution("stale-epoch")
+        this.activeExec = null
+        this.loading2DOnly = false
+        this.lastError = null
+        this.status = "idle"
+        this.viewer.close("ClinMesh encounter open aborted by caller signal.")
+        this.emit()
+        throw err
+      }
+      this.loading2DOnly = false
       const rawMsg =
         err instanceof Error ? err.message : "Failed to open ClinMesh study."
       const code =
@@ -734,6 +813,9 @@ export class ClinMeshChestCtAdapter {
       )
       throw new Error(publicErr.message)
     } finally {
+      if (onRaceAbort) {
+        linkedCaller.signal.removeEventListener("abort", onRaceAbort)
+      }
       linkedCaller.cleanup()
     }
   }
@@ -752,6 +834,7 @@ export class ClinMeshChestCtAdapter {
     }
     this.invalidateActiveExecution("revoked")
     this.activeExec = null
+    this.loading2DOnly = false
     this.revoked = true
     this.revocationReason = sanitizePublicMessage(
       reason,
@@ -768,28 +851,27 @@ export class ClinMeshChestCtAdapter {
   // --- Presentation-Only Viewing Controls ---
 
   applyWindowPreset(presetId: ClinMeshChestWindowPresetId): void {
-    if (this.disposed) return
+    if (this.disposed || this.revoked) return
     const preset = CLINMESH_CHEST_WINDOW_PRESETS[presetId]
     if (!preset) return
-    this.applyWindowValuesInternal(preset.width, preset.level, preset.id)
-    this.emit()
+    this.viewer.setWindowLevel(preset.width, preset.level)
   }
 
   setWindowLevel(width: number, level: number): void {
     if (
       this.disposed ||
+      this.revoked ||
       !Number.isFinite(width) ||
       width <= 0 ||
       !Number.isFinite(level)
     ) {
       return
     }
-    this.applyWindowValuesInternal(width, level)
-    this.emit()
+    this.viewer.setWindowLevel(width, level)
   }
 
   setLayout(layout: ViewerLayout): void {
-    if (this.disposed) return
+    if (this.disposed || this.revoked) return
     if (layout === "mpr-3plane") {
       this.assertNot2DOnly(
         "3-plane MPR layout is disabled in 2d-only mode (missing 3D RegularGrid).",
@@ -803,17 +885,16 @@ export class ClinMeshChestCtAdapter {
   }
 
   async setPlane(plane: MprPlane): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed || this.revoked) return
     if (plane !== "axial") {
       this.assertNot2DOnly(
         `MPR plane "${plane}" is disabled in 2d-only mode (missing 3D RegularGrid).`,
       )
-    }
-    this.activePlane = plane
-    if (plane !== "axial") {
       this.viewer.setLayout("mpr-3plane")
       await this.viewer.hydrateMpr()
     }
+    if (this.disposed || this.revoked) return
+    this.activePlane = plane
     this.emit()
   }
 
@@ -861,7 +942,17 @@ export class ClinMeshChestCtAdapter {
         `MPR plane "${plane}" stepping is disabled in 2d-only mode (missing 3D RegularGrid).`,
       )
     }
-    await this.viewer.stepSlice(plane, delta)
+    try {
+      await this.viewer.stepSlice(plane, delta)
+    } catch (err) {
+      if (err instanceof ViewerCapabilityError || isAbortLikeError(err)) {
+        throw err
+      }
+      const msg = err instanceof Error ? err.message : "Failed to step slice."
+      throw new Error(
+        sanitizePublicMessage(msg, "Failed to load chest CT slice."),
+      )
+    }
   }
 
   setZoom(factor: number, plane?: MprPlane): void {
@@ -902,7 +993,20 @@ export class ClinMeshChestCtAdapter {
       "3D quantitative and distance operations are disabled in 2d-only mode (missing 3D RegularGrid).",
       action,
     )
-    this.viewer.assertQuantitativeActionAllowed(action)
+    try {
+      this.viewer.assertQuantitativeActionAllowed(action)
+    } catch (err) {
+      if (err instanceof ViewerCapabilityError) {
+        const sanitized = sanitizePublicMessage(
+          err.message,
+          DEFAULT_QUALITY_REASON_FALLBACK,
+        )
+        if (sanitized !== err.message) {
+          throw new ViewerCapabilityError(err.code, err.action, sanitized)
+        }
+      }
+      throw err
+    }
   }
 
   /**
@@ -922,7 +1026,7 @@ export class ClinMeshChestCtAdapter {
   }
 
   setInteractionMode(mode: ViewerInteractionMode): void {
-    if (this.disposed) return
+    if (this.disposed || this.revoked) return
     if (mode === "length") {
       this.assert3DQuantitativeAllowed("measure-3d")
     }
@@ -942,7 +1046,14 @@ export class ClinMeshChestCtAdapter {
       return { ok: true, value: fn ? fn() : undefined }
     } catch (err) {
       if (err instanceof ViewerCapabilityError) {
-        return { ok: false, code: err.code, message: err.message }
+        return {
+          ok: false,
+          code: err.code,
+          message: sanitizePublicMessage(
+            err.message,
+            DEFAULT_QUALITY_REASON_FALLBACK,
+          ),
+        }
       }
       throw err
     }
@@ -1004,9 +1115,9 @@ export class ClinMeshChestCtAdapter {
 
   getTelemetry(): ClinMeshTier2Telemetry {
     const vt = this.viewer.getTelemetrySnapshot()
-    const cachedBytes = this.disposed
-      ? 0
-      : vt.imageCacheBytes + vt.sharedVolumeBytes + vt.cornerstoneCacheBytes
+    // Report live underlying cache bytes honestly even post-dispose so any leak fails assertions
+    const cachedBytes =
+      vt.imageCacheBytes + vt.sharedVolumeBytes + vt.cornerstoneCacheBytes
     const activeListenerCount = this.disposed
       ? vt.activeListenerCount
       : vt.activeListenerCount + this.listeners.size
@@ -1035,15 +1146,36 @@ export class ClinMeshChestCtAdapter {
   getSnapshot(): ClinMeshTier2Snapshot {
     const vState = this.viewer.snapshot()
     const telemetry = this.getTelemetry()
-    const is2DOnly = vState.geometryCapability === "2d-only"
-    const orientationLabels: PlaneOrientationLabels = is2DOnly
-      ? { ...CLINMESH_TWO_D_ORIENTATION_LABELS }
-      : { ...vState.planes[this.activePlane].orientationLabels }
+    const is2DOnly =
+      vState.geometryCapability === "2d-only" ||
+      (this.status === "loading" && this.loading2DOnly)
+
+    let orientationLabels: PlaneOrientationLabels
+    if (is2DOnly) {
+      orientationLabels = { ...CLINMESH_TWO_D_ORIENTATION_LABELS }
+    } else if (
+      this.status === "ready" &&
+      vState.geometryCapability === "3d-regular-grid"
+    ) {
+      orientationLabels = { ...vState.planes[this.activePlane].orientationLabels }
+    } else {
+      orientationLabels = { ...NEUTRAL_ORIENTATION_LABELS }
+    }
+
     const exec = this.activeExec
     const tupleKey = exec
       ? makeTupleKey(exec.encounterId, exec.authorizationEpoch, exec.studyId)
       : null
     const canOperate = !this.revoked && !this.disposed
+    const safeVolumeName = vState.volumeName
+      ? sanitizePublicMessage(vState.volumeName, "Chest CT")
+      : null
+    const safeBlockMessage = vState.capabilities.blockReasonMessage
+      ? sanitizePublicMessage(
+          vState.capabilities.blockReasonMessage,
+          DEFAULT_QUALITY_REASON_FALLBACK,
+        )
+      : null
 
     return {
       readOnly: true,
@@ -1055,21 +1187,21 @@ export class ClinMeshChestCtAdapter {
       authorizationEpoch: exec?.authorizationEpoch ?? null,
       studyId: exec?.studyId ?? null,
       volumeRef: exec ? { ...exec.volumeRef } : null,
-      volumeName: vState.volumeName,
+      volumeName: safeVolumeName,
       layout: vState.layout,
       activePlane: this.activePlane,
       geometryMode: vState.geometryCapability,
       is2DOnly,
       missingGeometryFields: [...vState.missingGeometryFields],
       orientationLabels,
-      windowLevel: { ...this.activeWindowLevel },
+      windowLevel: resolveWindowLevelFromViewer(vState),
       sliceIndex: vState.planes[this.activePlane].sliceIndex,
       sliceCount: vState.planes[this.activePlane].sliceCount,
       crosshair: vState.crosshair,
-      frameShownCount: this.frameShownEvents.length,
+      frameShownCount: this.frameShownTotalCount,
       frameShownForActiveTuple:
         tupleKey !== null && this.shownTupleKeys.has(tupleKey),
-      isolatedLateEventCount: this.isolatedLateEvents.length,
+      isolatedLateEventCount: this.isolatedLateEventTotalCount,
       isolatedLateEvents: [...this.isolatedLateEvents],
       capabilities: {
         canView2D: canOperate && vState.capabilities.canView2D,
@@ -1079,7 +1211,7 @@ export class ClinMeshChestCtAdapter {
         canObserveQuantitative:
           canOperate && vState.capabilities.canObserveQuantitative,
         blockReasonCode: vState.capabilities.blockReasonCode,
-        blockReasonMessage: vState.capabilities.blockReasonMessage,
+        blockReasonMessage: safeBlockMessage,
       },
       lastError: this.lastError ? { ...this.lastError } : null,
       telemetry,
@@ -1094,6 +1226,7 @@ export class ClinMeshChestCtAdapter {
     if (this.disposed) return
     this.disposed = true
     this.status = "disposed"
+    this.loading2DOnly = false
     this.invalidateActiveExecution("disposed")
     this.activeExec = null
 
@@ -1144,16 +1277,6 @@ export class ClinMeshChestCtAdapter {
     }
   }
 
-  private applyWindowValuesInternal(
-    width: number,
-    level: number,
-    explicitPresetId?: ClinMeshChestWindowPresetId,
-  ): void {
-    const presetId = explicitPresetId ?? matchChestWindowPreset(width, level)
-    this.activeWindowLevel = { presetId, width, level }
-    this.viewer.setWindowLevel(width, level)
-  }
-
   private reportEncounterError(
     exec: EncounterExecutionContext,
     code: string,
@@ -1192,8 +1315,9 @@ export class ClinMeshChestCtAdapter {
       reason,
       timestampIso: new Date().toISOString(),
     }
+    this.isolatedLateEventTotalCount += 1
     this.isolatedLateEvents.push(entry)
-    if (this.isolatedLateEvents.length > MAX_ISOLATED_LATE_EVENTS) {
+    if (this.isolatedLateEvents.length > MAX_EVENT_HISTORY) {
       this.isolatedLateEvents.shift()
     }
     this.onIsolatedLateEventCb?.(entry)
@@ -1276,40 +1400,60 @@ export class ClinMeshChestCtAdapter {
           (sig) => baseSource.getVolumeMetadata(vol, { signal: sig }),
           opts?.signal,
         )
+        const sanitizedBase: ViewerVolumeDescriptor = {
+          ...rawDesc,
+          ...(rawDesc.name !== undefined
+            ? {
+                name: sanitizePublicMessage(
+                  rawDesc.name,
+                  `Chest CT (${exec.studyId})`,
+                ),
+              }
+            : {}),
+          ...(rawDesc.qualityReason !== undefined
+            ? {
+                qualityReason: sanitizePublicMessage(
+                  rawDesc.qualityReason,
+                  DEFAULT_QUALITY_REASON_FALLBACK,
+                ),
+              }
+            : {}),
+        }
         const candidateGrid =
-          explicitGrid !== undefined ? explicitGrid : rawDesc.grid
+          explicitGrid !== undefined ? explicitGrid : sanitizedBase.grid
         const validGrid =
-          force2DOnly || rawDesc.geometryCapability === "2d-only"
+          force2DOnly || sanitizedBase.geometryCapability === "2d-only"
             ? null
             : tryValidateRegularGrid(candidateGrid)
 
         if (!validGrid) {
           return {
-            ...rawDesc,
+            ...sanitizedBase,
             geometryCapability: "2d-only",
             grid: null,
-            twoDDescriptor: deriveTwoDDescriptor(rawDesc),
+            twoDDescriptor: deriveTwoDDescriptor(sanitizedBase),
           }
         }
         return {
-          ...rawDesc,
+          ...sanitizedBase,
           geometryCapability: "3d-regular-grid",
           grid: validGrid,
         }
       },
 
-      readAxialSlice(vol, sliceIndex, opts) {
-        return runGuarded(
+      async readAxialSlice(vol, sliceIndex, opts) {
+        const slice = await runGuarded(
           sliceIndex,
           (sig) => baseSource.readAxialSlice(vol, sliceIndex, { signal: sig }),
           opts?.signal,
         )
+        return sanitizeSliceMetadata(slice)
       },
 
       ...(baseSource.readAxialSliceBatch
         ? {
-            readAxialSliceBatch(vol, sliceIndices, opts) {
-              return runGuarded(
+            async readAxialSliceBatch(vol, sliceIndices, opts) {
+              const slices = await runGuarded(
                 sliceIndices[0],
                 (sig) =>
                   baseSource.readAxialSliceBatch!(vol, sliceIndices, {
@@ -1317,6 +1461,7 @@ export class ClinMeshChestCtAdapter {
                   }),
                 opts?.signal,
               )
+              return slices.map(sanitizeSliceMetadata)
             },
           }
         : {}),
@@ -1371,7 +1516,9 @@ export class ClinMeshChestCtAdapter {
     const exec = this.activeExec
     if (!exec || !exec.active || exec.abortController.signal.aborted) return
     if (ev.studySessionId !== exec.studySessionId) return
-    if (ev.frameQuality === "lossy-placeholder" || ev.byteLength <= 0) return
+    // Strictly require verified-lossless calibrated pixels (blocks lossy-placeholder,
+    // incomplete-frames, and stale-mapping from emitting calibrated onFrameShown)
+    if (ev.frameQuality !== "verified-lossless" || ev.byteLength <= 0) return
     // Confirm real calibrated pixels have been painted onto the axial viewport canvas
     if (!this.viewer.getCanvasPixelRgba("axial", 0, 0)) return
 
@@ -1385,6 +1532,8 @@ export class ClinMeshChestCtAdapter {
     }
     exec.frameShownEmitted = true
     this.shownTupleKeys.add(tupleKey)
+    this.loading2DOnly = false
+    this.status = "ready"
 
     const shownEvent: ClinMeshFrameShownEvent = {
       encounterId: exec.encounterId,
@@ -1397,13 +1546,17 @@ export class ClinMeshChestCtAdapter {
         ev.geometryCapability === "2d-only"
           ? { ...CLINMESH_TWO_D_ORIENTATION_LABELS }
           : { ...ev.orientationLabels },
-      windowLevel: { ...this.activeWindowLevel },
+      windowLevel: resolveWindowLevelFromViewer(this.viewer.snapshot()),
       firstFrameMs: ev.firstFrameMs,
       byteLength: ev.byteLength,
       calibrated: true,
       timestampIso: new Date().toISOString(),
     }
+    this.frameShownTotalCount += 1
     this.frameShownEvents.push(shownEvent)
+    if (this.frameShownEvents.length > MAX_EVENT_HISTORY) {
+      this.frameShownEvents.shift()
+    }
     this.onFrameShownCb?.(shownEvent)
   }
 
@@ -1411,6 +1564,7 @@ export class ClinMeshChestCtAdapter {
     if (this.disposed || this.revoked) return
     const exec = this.activeExec
     if (!exec || ev.studySessionId !== exec.studySessionId) return
+    this.loading2DOnly = false
     this.reportEncounterError(
       exec,
       ev.code,

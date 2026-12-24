@@ -5203,6 +5203,11 @@ export class ViewerController {
     this.mprReadyMs = null
     this.lastError = null
     this.pinnedRecoveryTarget = null
+    this.orientationLabels = {
+      axial: { top: "", bottom: "", left: "", right: "" },
+      coronal: { top: "", bottom: "", left: "", right: "" },
+      sagittal: { top: "", bottom: "", left: "", right: "" },
+    }
     this.emit()
   }
 
