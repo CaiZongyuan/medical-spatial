@@ -1,7 +1,224 @@
 // @vitest-environment happy-dom
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { containsLocalFilesystemPath } from "@medical-spatial/contracts"
+import {
+  getGlobalCornerstoneAnnotationCount,
+  getGlobalCornerstoneToolGroupCount,
+} from "@medical-spatial/imaging"
+import { createClient } from "@medical-spatial/sdk"
 import { describe, expect, it } from "vitest"
 import { mountMprHostView } from "../src/mpr-host-view.js"
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..")
+const ENGINE_DIR = resolve(REPO_ROOT, "engine", "spatial")
+const SERVER_MANAGER_URL = pathToFileURL(
+  resolve(REPO_ROOT, "apps", "server", "dist", "service-manager.js"),
+).href
+const CONTRACTS_URL = pathToFileURL(
+  resolve(REPO_ROOT, "packages", "contracts", "dist", "index.js"),
+).href
+
+function resolveEnginePython(): string {
+  const winPy = resolve(ENGINE_DIR, ".venv", "Scripts", "python.exe")
+  if (existsSync(winPy)) return winPy
+  const posixPy = resolve(ENGINE_DIR, ".venv", "bin", "python")
+  if (existsSync(posixPy)) return posixPy
+  return "python"
+}
+
+async function startLiveCoreForHostTest(): Promise<{
+  readonly baseUrl: string
+  readonly workspaceId: string
+  readonly projectId: string
+  readonly sessionToken: string
+  readonly origin: string
+  readonly volumeRef: { readonly id: string; readonly revision: number }
+  readonly frameId: string
+  readonly preExistingMeasurementRef: { readonly id: string; readonly revision: number }
+  readonly stop: () => Promise<void>
+}> {
+  const wsDir = mkdtempSync(join(tmpdir(), "ms-host-live-ws-"))
+  const importDir = mkdtempSync(join(tmpdir(), "ms-host-live-imp-"))
+  mkdirSync(importDir, { recursive: true })
+  const niftiPath = join(importDir, "host-c1-ct.nii.gz")
+  execFileSync(
+    resolveEnginePython(),
+    [
+      "-c",
+      `import numpy as np, SimpleITK as sitk
+arr = np.full((10, 16, 16), -100, dtype=np.int16)
+arr[3:7, 4:12, 4:12] = 77
+img = sitk.GetImageFromArray(arr)
+img.SetSpacing((1.0, 1.0, 1.0))
+img.SetOrigin((0.0, -20.0, 0.0))
+sitk.WriteImage(img, ${JSON.stringify(niftiPath)})`,
+    ],
+    { cwd: ENGINE_DIR, stdio: "pipe", timeout: 60_000 },
+  )
+
+  const token = "host-c1-live-session-token"
+  const workspaceId = "ws-host-c1-live"
+  const browserOrigin =
+    typeof window !== "undefined" &&
+    window.location?.origin &&
+    window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost:3000"
+  const script = `
+import { ensureWorkspaceService } from ${JSON.stringify(SERVER_MANAGER_URL)};
+import { SERVICE_PERMISSIONS } from ${JSON.stringify(CONTRACTS_URL)};
+const svc = await ensureWorkspaceService({
+  workspaceDir: process.env.MS_LIVE_WS_DIR,
+  workspaceId: ${JSON.stringify(workspaceId)},
+  hostName: "host-c1-live",
+  mode: "standalone",
+  port: 0,
+  persistentWorker: true,
+  allowedOrigins: [${JSON.stringify(browserOrigin)}],
+  allowedImportRoots: [process.env.MS_LIVE_IMP_DIR],
+  initialCredentials: [{
+    token: ${JSON.stringify(token)},
+    principal: {
+      schemaVersion: 1,
+      actorId: "host-c1-tester",
+      principalKind: "browser",
+      origin: ${JSON.stringify(browserOrigin)},
+      allowedWorkspaces: [${JSON.stringify(workspaceId)}],
+      allowedProjects: ["*"],
+      permissions: [
+        SERVICE_PERMISSIONS.WORKSPACE_READ,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+        SERVICE_PERMISSIONS.PROJECT_WRITE,
+        SERVICE_PERMISSIONS.ARTIFACT_READ,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+        SERVICE_PERMISSIONS.ASSET_READ,
+        SERVICE_PERMISSIONS.EVENTS_READ,
+      ],
+    },
+  }],
+});
+process.stdout.write(JSON.stringify({ baseUrl: svc.baseUrl }) + "\\n");
+process.stdin.resume();
+process.stdin.on("end", async () => {
+  await svc.stop();
+  process.exit(0);
+});
+`
+  const child: ChildProcess = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      MS_LIVE_WS_DIR: wsDir,
+      MS_LIVE_IMP_DIR: importDir,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+
+  const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+    let buf = ""
+    let errBuf = ""
+    const timer = setTimeout(() => {
+      rejectUrl(new Error(`Live Core startup timed out. stderr=${errBuf}`))
+    }, 30_000)
+    child.stdout!.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8")
+      const nl = buf.indexOf("\n")
+      if (nl !== -1) {
+        clearTimeout(timer)
+        const parsed = JSON.parse(buf.slice(0, nl)) as { baseUrl: string }
+        resolveUrl(parsed.baseUrl)
+      }
+    })
+    child.stderr!.on("data", (chunk: Buffer) => {
+      errBuf += chunk.toString("utf8")
+    })
+    child.on("exit", (code) => {
+      clearTimeout(timer)
+      rejectUrl(new Error(`Live Core exited early (code=${code}). stderr=${errBuf}`))
+    })
+  })
+
+  const client = createClient({
+    baseUrl,
+    sessionToken: token,
+    origin: browserOrigin,
+    workspaceId,
+  })
+  const projCreate = await client.projects.create({
+    name: "Host C1 Live Parity",
+    projectId: "proj-host-c1-live",
+    idempotencyKey: "host-c1-create-proj",
+  })
+  const proj = client.projects.open(projCreate.projectId)
+  const volImp = await proj.nifti.importVolume({
+    source: { kind: "path", path: niftiPath },
+    idempotencyKey: "host-c1-import-vol",
+  })
+  const frameId = volImp.regularGrid.spatial.frameId
+
+  // Pre-seed a 5.000000 mm measurement via SDK BEFORE Native Host connects
+  const lmA = await proj.annotations.createPoint({
+    label: "SDK_Pre_A",
+    pointLPS: [3, -12, 4],
+    referenceArtifact: volImp.volume,
+    idempotencyKey: "host-c1-pre-a",
+  })
+  const lmB = await proj.annotations.createPoint({
+    label: "SDK_Pre_B",
+    pointLPS: [7, -15, 4],
+    referenceArtifact: volImp.volume,
+    idempotencyKey: "host-c1-pre-b",
+  })
+  const preDist = await (
+    await proj.spatial.distance({
+      definition: "point-to-point",
+      pointA: { kind: "landmark", annotation: lmA.annotation },
+      pointB: { kind: "landmark", annotation: lmB.annotation },
+      idempotencyKey: "host-c1-pre-dist",
+    })
+  ).waitForResult()
+
+  const stop = async () => {
+    try {
+      child.stdin?.end()
+    } catch {
+      // ignore
+    }
+    await new Promise<void>((res) => {
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // ignore
+        }
+        res()
+      }, 5000)
+      child.once("exit", () => {
+        clearTimeout(killTimer)
+        res()
+      })
+    })
+    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(importDir, { recursive: true, force: true })
+  }
+
+  return {
+    baseUrl,
+    workspaceId,
+    projectId: projCreate.projectId,
+    sessionToken: token,
+    origin: browserOrigin,
+    volumeRef: volImp.volume,
+    frameId,
+    preExistingMeasurementRef: preDist.measurement,
+    stop,
+  }
+}
 
 const SHA_A = "a".repeat(64)
 const SHA_B = "b".repeat(64)
@@ -792,4 +1009,117 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
       container.remove()
     }
   })
+
+  it(
+    "live Core E2E: Native Host openCore() auto-loads pre-existing 5.000000 mm measurement, commits new measurements across reload without 409 conflict, and releases Cornerstone ToolGroup/annotations cleanly on unmount",
+    async () => {
+      const live = await startLiveCoreForHostTest()
+      const container1 = document.createElement("div")
+      const container2 = document.createElement("div")
+      document.body.append(container1, container2)
+
+      const host1 = mountMprHostView(container1, {
+        sourceMode: "core",
+        autoOpen: false,
+      })
+      const host2 = mountMprHostView(container2, {
+        sourceMode: "core",
+        autoOpen: false,
+      })
+
+      try {
+        // 1. Open Core study -> auto-loads pre-existing SDK 5.000000 mm measurement immediately!
+        const opened1 = await host1.openCore({
+          baseUrl: live.baseUrl,
+          workspaceId: live.workspaceId,
+          projectId: live.projectId,
+          sessionToken: live.sessionToken,
+          origin: live.origin,
+          volumeRef: live.volumeRef,
+          waitForMpr: true,
+        })
+        expect(opened1).toBeTruthy()
+        expect(opened1!.distanceMeasurements.length).toBe(1)
+        const autoLoaded = opened1!.distanceMeasurements[0]!
+        expect(autoLoaded.measurementRef).toEqual(live.preExistingMeasurementRef)
+        expect(Math.abs(autoLoaded.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+        expect(autoLoaded.pointALps).toEqual([3, -12, 4])
+        expect(autoLoaded.pointBLps).toEqual([7, -15, 4])
+
+        // 2. Create a new 3D oblique 5.000000 mm measurement via Native Host -> Core!
+        const created1 = await host1.createCoreDistanceMeasurement(
+          [3, -12, 4],
+          [6, -12, 8],
+          { labelA: "Host_Oblique_A", labelB: "Host_Oblique_B" },
+        )
+        expect(created1).toBeTruthy()
+        expect(Math.abs(created1!.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+        expect(created1!.measurementRef).toBeTruthy()
+
+        // Unmount host1 -> honest live telemetry drops strictly to 0!
+        const viewer1 = host1.getViewer()!
+        host1.unmount()
+        const tel1 = viewer1.snapshot().telemetry
+        expect(tel1.activeListenerCount).toBe(0)
+        expect(tel1.activeToolAnnotationCount).toBe(0)
+        expect(tel1.activeToolGroupCount).toBe(0)
+
+        // 3. Reload a fresh host2 on the SAME volume -> auto-loads BOTH persisted measurements
+        //    AND creates another measurement WITHOUT hitting 409 IDEMPOTENCY_CONFLICT!
+        const opened2 = await host2.openCore({
+          baseUrl: live.baseUrl,
+          workspaceId: live.workspaceId,
+          projectId: live.projectId,
+          sessionToken: live.sessionToken,
+          origin: live.origin,
+          volumeRef: live.volumeRef,
+          waitForMpr: true,
+        })
+        expect(opened2!.distanceMeasurements.length).toBeGreaterThanOrEqual(2)
+        const reloadedMatch = opened2!.distanceMeasurements.find(
+          (m) => m.measurementRef?.id === created1!.measurementRef!.id,
+        )
+        expect(reloadedMatch).toBeTruthy()
+        expect(Math.abs(reloadedMatch!.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+
+        // Create a third distinct 5.000000 mm measurement after reload -> must succeed (zero 409!)
+        const createdAfterReload = await host2.createCoreDistanceMeasurement(
+          [0, -20, 0],
+          [3, -16, 0],
+          { labelA: "Host_Reload_A", labelB: "Host_Reload_B" },
+        )
+        expect(createdAfterReload).toBeTruthy()
+        expect(Math.abs(createdAfterReload!.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+
+        // Verify zero leaks on host2 unmount too — including real @cornerstonejs/tools global ToolGroup & annotation state!
+        const viewer2 = host2.getViewer()!
+        // Also verify switching studies mid-load cleanly aborts pending study ops without leaking
+        const pendingSwitch = host2.switchStudyCore({
+          baseUrl: live.baseUrl,
+          workspaceId: live.workspaceId,
+          projectId: live.projectId,
+          sessionToken: live.sessionToken,
+          origin: live.origin,
+          volumeRef: live.volumeRef,
+          waitForMpr: true,
+        })
+        host2.unmount()
+        await pendingSwitch.catch(() => {})
+
+        const tel2 = viewer2.snapshot().telemetry
+        expect(tel2.activeListenerCount).toBe(0)
+        expect(tel2.activeToolAnnotationCount).toBe(0)
+        expect(tel2.activeToolGroupCount).toBe(0)
+        expect(getGlobalCornerstoneToolGroupCount()).toBe(0)
+        expect(getGlobalCornerstoneAnnotationCount()).toBe(0)
+      } finally {
+        host1.unmount()
+        host2.unmount()
+        container1.remove()
+        container2.remove()
+        await live.stop()
+      }
+    },
+    120_000,
+  )
 })

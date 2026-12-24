@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process"
-import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { execFile, execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -12,8 +11,6 @@ import {
   SpatialDistanceOutputSchema,
   SpatialInspectDistanceOutputSchema,
   containsLocalFilesystemPath,
-  type ArtifactRef,
-  type RegularGrid,
   type Vec3,
 } from "@medical-spatial/contracts"
 import { createClient } from "@medical-spatial/sdk"
@@ -26,6 +23,7 @@ import {
 const execFileAsync = promisify(execFile)
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..")
+const ENGINE_DIR = resolve(REPO_ROOT, "engine", "spatial")
 const CLI_DIST = resolve(REPO_ROOT, "packages", "cli", "dist", "index.js")
 const PY_SDK_DIR = resolve(REPO_ROOT, "packages", "sdk-python")
 const STUDIO_TOOL_REGISTRY_PATH = resolve(
@@ -54,8 +52,37 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-function sha256Hex(bytes: Uint8Array | string): string {
-  return createHash("sha256").update(bytes).digest("hex")
+function resolveEnginePython(): string {
+  const winPy = resolve(ENGINE_DIR, ".venv", "Scripts", "python.exe")
+  if (existsSync(winPy)) return winPy
+  const posixPy = resolve(ENGINE_DIR, ".venv", "bin", "python")
+  if (existsSync(posixPy)) return posixPy
+  return "python"
+}
+
+/**
+ * Generates an anisotropic CRLM-compatible synthetic NIfTI volume (32x32x24,
+ * spacing 0.75 x 0.75 x 2.0 mm, LPS origin [-100, -120, -250]) for import via
+ * public Core `nifti.importVolume` (zero private SQLite/store writes).
+ */
+function generateAnisotropicCrlmNiftiFixture(outDir: string): string {
+  mkdirSync(outDir, { recursive: true })
+  const outPath = join(outDir, "crlm-anisotropic-oblique.nii.gz")
+  const pyScript = `
+import numpy as np, SimpleITK as sitk
+arr = np.full((24, 32, 32), -100, dtype=np.int16)
+arr[4:12, 8:24, 8:24] = 77
+img = sitk.GetImageFromArray(arr)
+img.SetSpacing((0.75, 0.75, 2.0))
+img.SetOrigin((-100.0, -120.0, -250.0))
+sitk.WriteImage(img, ${JSON.stringify(outPath)})
+`
+  execFileSync(resolveEnginePython(), ["-c", pyScript], {
+    cwd: ENGINE_DIR,
+    stdio: "pipe",
+    timeout: 60_000,
+  })
+  return outPath
 }
 
 function resolvePythonSdkExecutable(): { command: string; prefixArgs: string[] } {
@@ -268,52 +295,6 @@ process.stdout.write(JSON.stringify({
   return JSON.parse(stdout.trim()) as Record<string, unknown>
 }
 
-function seedVolumeArtifact(
-  svc: OwnedWorkspaceService,
-  workspaceId: string,
-  projectId: string,
-  volumeId: string,
-  grid: RegularGrid,
-): ArtifactRef {
-  const store = svc.runtime.workspaceRegistry.getMountedWorkspace(workspaceId).store
-  const [nx, ny, nz] = grid.dimensionsXYZ
-  const rawBytes = new Uint8Array(nx * ny * nz * 2)
-  const sha = sha256Hex(rawBytes)
-  const res = store.putArtifact({
-    projectId,
-    artifactId: volumeId,
-    kind: "volume",
-    name: `Seed Volume ${volumeId}`,
-    actorId: "seed-actor",
-    idempotencyKey: `seed-vol-${volumeId}`,
-    operationName: "study.import",
-    bytes: rawBytes,
-    mediaType: "application/octet-stream",
-    assetRole: "volume-data",
-    spatial: grid.spatial,
-    payload: {
-      schemaVersion: 1,
-      kind: "volume",
-      grid,
-      regularGrid: grid,
-      arrayDescriptor: {
-        schemaVersion: 1,
-        dtype: "int16",
-        endianness: "little",
-        memoryOrder: "zyx",
-        storageOrder: "x-fastest",
-        shapeZYX: [nz, ny, nx],
-        byteOffset: 0,
-        byteLength: rawBytes.byteLength,
-      },
-      computeAssetId: `asset-${sha}`,
-      rescaleSlope: 1,
-      rescaleIntercept: -1024,
-    },
-  })
-  return { id: res.revision.id, revision: res.revision.revision }
-}
-
 afterEach(async () => {
   while (runningServices.length > 0) {
     try {
@@ -337,6 +318,8 @@ describe("C1: Cross-Entry 5.000000 mm Landmark Distance Parity (CLI / TS SDK / P
     async () => {
       const wsDir = makeTempDir("c1-parity-ws-")
       const runnerDir = makeTempDir("c1-parity-run-")
+      const importDir = makeTempDir("c1-parity-import-")
+      const niftiVolPath = generateAnisotropicCrlmNiftiFixture(importDir)
       const workspaceId = "ws-c1-parity"
       const writerToken = "c1-parity-writer-token"
       const readerToken = "c1-parity-reader-token"
@@ -385,6 +368,7 @@ describe("C1: Cross-Entry 5.000000 mm Landmark Distance Parity (CLI / TS SDK / P
         mode: "standalone",
         port: 0,
         persistentWorker: true,
+        allowedImportRoots: [importDir],
         initialCredentials: credentials,
       })
       if (!svc1.isOwner) throw new Error("Expected owned Core service")
@@ -403,35 +387,15 @@ describe("C1: Cross-Entry 5.000000 mm Landmark Distance Parity (CLI / TS SDK / P
       const projectId = createdProj.projectId
       const tsProj = tsWriter.projects.open(projectId)
 
-      // Seed CRLM-compatible anisotropic volume (spacing 0.75 x 0.75 x 2.0 mm) for oblique 3D 5.000000 mm landmarks:
+      // Import CRLM-compatible anisotropic volume (spacing 0.75 x 0.75 x 2.0 mm,
+      // LPS origin [-100, -120, -250]) via public Core `nifti.importVolume` (zero private store writes!).
       // Point A = [-100, -120, -250], Point B = [-97, -120, -246] -> delta = [3, 0, 4] (spans 2 axial slices!) -> exact 5.000000 mm!
-      const CRLM_FRAME = "frame-crlm-oblique"
-      const crlmGrid: RegularGrid = {
-        schemaVersion: 1,
-        spatial: {
-          kind: "patient",
-          frameId: CRLM_FRAME,
-          dicomFrameOfReferenceUID: "1.2.826.0.1.3680043.8.498.1005",
-          coordinateSystem: "LPS",
-          unit: "mm",
-        },
-        dimensionsXYZ: [32, 32, 24],
-        voxelToWorld: [
-          0.75, 0, 0, -100,
-          0, 0.75, 0, -120,
-          0, 0, 2.0, -250,
-          0, 0, 0, 1,
-        ],
-        storageOrder: "x-fastest",
-        dtype: "int16",
-      }
-      const crlmVolRef = seedVolumeArtifact(
-        svc1,
-        workspaceId,
-        projectId,
-        "vol-crlm-1005-syn",
-        crlmGrid,
-      )
+      const volImp = await tsProj.nifti.importVolume({
+        source: { kind: "path", path: niftiVolPath },
+        idempotencyKey: "c1-import-crlm-vol",
+      })
+      const crlmVolRef = volImp.volume
+      const CRLM_FRAME = volImp.regularGrid.spatial.frameId
 
       const SLICER_FRAME = "frame-slicer-world"
       const SLICER_A: Vec3 = [3, -12, 4]

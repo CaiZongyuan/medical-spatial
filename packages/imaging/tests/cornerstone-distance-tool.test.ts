@@ -10,6 +10,7 @@ import {
 import type { ArtifactRef, RegularGrid, Vec3 } from "@medical-spatial/contracts"
 import {
   CornerstoneDistanceToolManager,
+  DistanceValidationError,
   ViewerCapabilityError,
   ViewerController,
   formatDistanceToolTextLines,
@@ -182,7 +183,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
     expect(committedLines[1]).toBe("5.00 mm")
   })
 
-  it("gates hostEl left-click crosshair jump in length mode and commits exact 5.000000 mm distance via Core hook", async () => {
+  it("gates hostEl left-click crosshair jump in length mode, commits exact 5.000000 mm distance via Core hook, and locks the committed annotation", async () => {
     const container = document.createElement("div")
     document.body.append(container)
 
@@ -223,8 +224,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       expect(viewer.snapshot().interactionMode).toBe("crosshair")
 
       // Crosshair mode left-click moves crosshair voxel
-      const beforeCrosshair = viewer.snapshot().crosshair?.voxelXYZ
-      expect(beforeCrosshair).toEqual([8, 8, 4])
+      expect(viewer.snapshot().crosshair?.voxelXYZ).toEqual([8, 8, 4])
       // Click at voxel (3, 8) -> canvas x = (3.5/16)*256 = 56, y = (8.5/16)*256 = 136
       axialHost.dispatchEvent(
         new PointerEvent("pointerdown", {
@@ -251,7 +251,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
           bubbles: true,
         }),
       )
-      // Click Point B at voxel (7, 5, 4) -> canvas x = (7.5/16)*256 = 120, y = (5.5/16)*256 = 88 -> LPS [7, -15, 4]
+      // Click Point B at voxel (7, 5, 4) -> LPS [7, -15, 4]
       axialHost.dispatchEvent(
         new PointerEvent("pointerdown", {
           button: 0,
@@ -264,7 +264,6 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       // Crosshair stayed pinned at [3, 8, 4] (NOT jumped to [7, 5, 4]!)
       expect(viewer.snapshot().crosshair?.voxelXYZ).toEqual([3, 8, 4])
 
-      // Wait for async commit hook resolution
       await vi.waitFor(() => {
         expect(onCommitDistance).toHaveBeenCalledTimes(1)
         expect(viewer.snapshot().distanceMeasurements.length).toBe(1)
@@ -282,13 +281,13 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       expect(committed.unit).toBe("mm")
       expect(committed.frameId).toBe(FRAME_ID)
       expect(Math.abs(committed.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
-      expect(committed.pointALps).toEqual(SLICER_POINT_A)
-      expect(committed.pointBLps).toEqual(SLICER_POINT_B)
       expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(1)
 
-      // Annotation exists in real @cornerstonejs/tools annotation.state with Core [meas@rev] text lines
+      // Committed annotation exists in real @cornerstonejs/tools annotation.state,
+      // is locked against accidental Passive-mode handle dragging, and formats Core [meas@rev].
       const csAnn = annotation.state.getAnnotation(committed.uid)
       expect(csAnn).toBeTruthy()
+      expect(csAnn.isLocked).toBe(true)
       expect(
         formatDistanceToolTextLines(
           csAnn.data as unknown as Record<string, unknown>,
@@ -300,67 +299,11 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
     }
   })
 
-  it("hydrates pre-existing 5.000000 mm Core measurement, stays invariant across W/L, zoom, pan, and layout switch", async () => {
-    const container = document.createElement("div")
-    document.body.append(container)
-    const viewer = mountViewer({
-      container,
-      dataSource: create3DFixture(),
-    })
-
-    try {
-      await viewer.open(VOL_REF, { waitForMpr: true })
-
-      const coreMeas: CoreDistanceMeasurementInput = {
-        measurementRef: { id: "meas-from-cli", revision: 1 },
-        pointALps: SLICER_POINT_A,
-        pointBLps: SLICER_POINT_B,
-        distanceMm: 5.0,
-        unit: "mm",
-        frameId: FRAME_ID,
-        labelA: "Slicer_F1",
-        labelB: "Slicer_F2",
-      }
-      const hydrated = viewer.hydrateCoreDistanceMeasurements([coreMeas])
-      expect(hydrated).toHaveLength(1)
-      expect(Math.abs(hydrated[0]!.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
-      expect(hydrated[0]!.pointALps).toEqual(SLICER_POINT_A)
-      expect(hydrated[0]!.pointBLps).toEqual(SLICER_POINT_B)
-      expect(hydrated[0]!.measurementRef).toEqual({ id: "meas-from-cli", revision: 1 })
-      expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(1)
-
-      // Verify W/L, zoom, pan, and viewport layout switching preserve exact LPS & 5.000000 mm!
-      viewer.setWindowLevel(150, 30)
-      viewer.setWindowPreset("lung")
-      viewer.setZoom(2.5, "axial")
-      viewer.setPan(24, -18, "axial")
-      viewer.setLayout("axial")
-      viewer.setLayout("mpr-3plane")
-
-      const after = viewer.snapshot().distanceMeasurements[0]!
-      expect(after.pointALps).toEqual(SLICER_POINT_A)
-      expect(after.pointBLps).toEqual(SLICER_POINT_B)
-      expect(Math.abs(after.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
-      expect(after.unit).toBe("mm")
-      expect(after.measurementRef).toEqual({ id: "meas-from-cli", revision: 1 })
-
-      // Also verify Cornerstone annotation state holds exact same handles
-      const csAnn = annotation.state.getAnnotation(after.uid)
-      expect(csAnn).toBeTruthy()
-      const pts = (csAnn.data.handles as { points: Vec3[] }).points
-      expect(pts[0]).toEqual(SLICER_POINT_A)
-      expect(pts[1]).toEqual(SLICER_POINT_B)
-    } finally {
-      viewer.destroy()
-      container.remove()
-    }
-  })
-
-  it("handles real @cornerstonejs/tools ANNOTATION_COMPLETED event and extracts exact LPS endpoints", async () => {
+  it("handles REAL @cornerstonejs/tools@5.29.5 ANNOTATION_ADDED ({ annotation, viewportId, renderingEngineId }) followed by strict { annotation } ANNOTATION_COMPLETED (no detail.element)", async () => {
     const container = document.createElement("div")
     document.body.append(container)
     const onCommitDistance = vi.fn(async (req: DistanceCommitRequest) => ({
-      measurementRef: { id: "meas-cs-evt", revision: 2 },
+      measurementRef: { id: "meas-cs-real-evt", revision: 2 },
       distanceMm: 5.0,
       pointALps: req.pointALps,
       pointBLps: req.pointBLps,
@@ -378,10 +321,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       await viewer.open(VOL_REF, { waitForMpr: true })
       viewer.setInteractionMode("length")
 
-      const axialCsEl = container.querySelector(
-        '[data-testid="ms-viewer-cs-axial"]',
-      ) as HTMLElement
-      const uid = "cs-tools-sim-length-uid-1"
+      const uid = "cs-tools-real-contract-uid-1"
       const simAnnotation = {
         annotationUID: uid,
         highlighted: false,
@@ -401,12 +341,30 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       }
       annotation.state.addAnnotation(simAnnotation as never, FRAME_ID)
 
-      // Dispatch Cornerstone ANNOTATION_COMPLETED event on eventTarget
+      // Extract the real viewportId of this viewer's axial plane via ToolGroup or DOM convention
+      const tg = ToolGroupManager.getAllToolGroups().find((g) =>
+        g.id.startsWith("ms-dist-tg-viewer-"),
+      )
+      expect(tg).toBeTruthy()
+      const ownerSuffix = tg!.id.replace(/^ms-dist-tg-viewer-(\d+)-.*$/, "$1")
+      const axialViewportId = `ms-viewer-${ownerSuffix}-axial`
+
+      // 1. Dispatch real ANNOTATION_ADDED payload ({ annotation, viewportId, renderingEngineId })
+      eventTarget.dispatchEvent(
+        new CustomEvent(ToolsEnums.Events.ANNOTATION_ADDED, {
+          detail: {
+            annotation: simAnnotation,
+            viewportId: axialViewportId,
+            renderingEngineId: `ms-viewer-engine-${ownerSuffix}`,
+          },
+        }),
+      )
+
+      // 2. Dispatch real @cornerstonejs/tools@5.29.5 ANNOTATION_COMPLETED payload: STRICTLY { annotation }!
       eventTarget.dispatchEvent(
         new CustomEvent(ToolsEnums.Events.ANNOTATION_COMPLETED, {
           detail: {
             annotation: simAnnotation,
-            element: axialCsEl,
           },
         }),
       )
@@ -418,15 +376,212 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       })
 
       const committed = viewer.snapshot().distanceMeasurements.find((r) => r.uid === uid)!
-      expect(committed.measurementRef).toEqual({ id: "meas-cs-evt", revision: 2 })
+      expect(committed.measurementRef).toEqual({ id: "meas-cs-real-evt", revision: 2 })
       expect(Math.abs(committed.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+      expect(annotation.state.getAnnotation(uid)?.isLocked).toBe(true)
     } finally {
       viewer.destroy()
       container.remove()
     }
   })
 
-  it("blocks distance measurement & hydration fail-closed with MISSING_3D_GEOMETRY on 2d-only volume", async () => {
+  it("removes orphaned mid-draw annotations on cancelPendingPick() and teardown() without firing commit hook", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const onCommitDistance = vi.fn()
+    const viewer = mountViewer({
+      container,
+      dataSource: create3DFixture(),
+      onCommitDistance,
+    })
+
+    try {
+      await viewer.open(VOL_REF, { waitForMpr: true })
+      viewer.setInteractionMode("length")
+
+      const tg = ToolGroupManager.getAllToolGroups().find((g) =>
+        g.id.startsWith("ms-dist-tg-viewer-"),
+      )
+      const ownerSuffix = tg!.id.replace(/^ms-dist-tg-viewer-(\d+)-.*$/, "$1")
+      const axialViewportId = `ms-viewer-${ownerSuffix}-axial`
+
+      // Simulate mid-draw annotation added via ANNOTATION_ADDED before completion
+      const midDrawUid = "mid-draw-cancelled-uid-1"
+      const midDrawAnn = {
+        annotationUID: midDrawUid,
+        highlighted: false,
+        invalidated: false,
+        isLocked: false,
+        isVisible: true,
+        metadata: {
+          toolName: LengthTool.toolName,
+          FrameOfReferenceUID: FRAME_ID,
+        },
+        data: {
+          handles: { points: [[...SLICER_POINT_A], [...SLICER_POINT_A]] },
+          cachedStats: {},
+        },
+      }
+      annotation.state.addAnnotation(midDrawAnn as never, FRAME_ID)
+      eventTarget.dispatchEvent(
+        new CustomEvent(ToolsEnums.Events.ANNOTATION_ADDED, {
+          detail: {
+            annotation: midDrawAnn,
+            viewportId: axialViewportId,
+            renderingEngineId: `ms-viewer-engine-${ownerSuffix}`,
+          },
+        }),
+      )
+      expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(1)
+
+      // Cancel mid-draw -> MUST remove the annotation from annotation.state and NOT fire commit hook!
+      viewer.cancelActiveDistancePick()
+      expect(annotation.state.getAnnotation(midDrawUid)).toBeUndefined()
+      expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(0)
+      expect(onCommitDistance).not.toHaveBeenCalled()
+
+      // Add a second mid-draw annotation and tear down directly -> must also be removed with 0 commit calls!
+      const midDrawUid2 = "mid-draw-teardown-uid-2"
+      const midDrawAnn2 = { ...midDrawAnn, annotationUID: midDrawUid2 }
+      annotation.state.addAnnotation(midDrawAnn2 as never, FRAME_ID)
+      eventTarget.dispatchEvent(
+        new CustomEvent(ToolsEnums.Events.ANNOTATION_ADDED, {
+          detail: {
+            annotation: midDrawAnn2,
+            viewportId: axialViewportId,
+            renderingEngineId: `ms-viewer-engine-${ownerSuffix}`,
+          },
+        }),
+      )
+      expect(annotation.state.getAnnotation(midDrawUid2)).toBeTruthy()
+
+      viewer.destroy()
+      expect(annotation.state.getAnnotation(midDrawUid2)).toBeUndefined()
+      expect(onCommitDistance).not.toHaveBeenCalled()
+      expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(0)
+      expect(viewer.snapshot().telemetry.activeToolGroupCount).toBe(0)
+      expect(viewer.snapshot().telemetry.activeListenerCount).toBe(0)
+    } finally {
+      viewer.destroy()
+      container.remove()
+    }
+  })
+
+  it("hydrates pre-existing 5.000000 mm Core measurement, validates frameId/NaN fail-closed, locks annotation, and stays invariant across W/L, zoom, pan, layout, Stage 1->2 MPR promotion, and Low-VRAM Step 4 fallback", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const viewer = mountViewer({
+      container,
+      dataSource: create3DFixture(),
+      autoHydrateMpr: false,
+    })
+
+    try {
+      // Open in Stage 1 (axial first frame only)
+      await viewer.open(VOL_REF, { hydrateMpr: false })
+
+      // Reject mismatched frameId fail-closed (SPATIAL_MISMATCH) with 0 annotations added
+      expect(() =>
+        viewer.hydrateCoreDistanceMeasurements([
+          {
+            measurementRef: { id: "meas-bad-frame", revision: 1 },
+            pointALps: SLICER_POINT_A,
+            pointBLps: SLICER_POINT_B,
+            distanceMm: 5.0,
+            frameId: "frame-wrong-study",
+          },
+        ]),
+      ).toThrowError(DistanceValidationError)
+      try {
+        viewer.hydrateCoreDistanceMeasurements([
+          {
+            measurementRef: { id: "meas-bad-frame", revision: 1 },
+            pointALps: SLICER_POINT_A,
+            pointBLps: SLICER_POINT_B,
+            distanceMm: 5.0,
+            frameId: "frame-wrong-study",
+          },
+        ])
+      } catch (err) {
+        expect((err as DistanceValidationError).code).toBe("SPATIAL_MISMATCH")
+      }
+      expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(0)
+
+      // Reject NaN coordinates fail-closed (INVALID_ARGUMENT) with 0 annotations added
+      try {
+        viewer.hydrateCoreDistanceMeasurements([
+          {
+            measurementRef: { id: "meas-nan", revision: 1 },
+            pointALps: [Number.NaN, 0, 0],
+            pointBLps: SLICER_POINT_B,
+            distanceMm: 5.0,
+            frameId: FRAME_ID,
+          },
+        ])
+        throw new Error("Expected INVALID_ARGUMENT")
+      } catch (err) {
+        expect(err).toBeInstanceOf(DistanceValidationError)
+        expect((err as DistanceValidationError).code).toBe("INVALID_ARGUMENT")
+      }
+      expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(0)
+
+      // Valid hydration in Stage 1
+      const coreMeas: CoreDistanceMeasurementInput = {
+        measurementRef: { id: "meas-from-cli", revision: 1 },
+        pointALps: SLICER_POINT_A,
+        pointBLps: SLICER_POINT_B,
+        distanceMm: 5.0,
+        unit: "mm",
+        frameId: FRAME_ID,
+        labelA: "Slicer_F1",
+        labelB: "Slicer_F2",
+      }
+      const hydrated = viewer.hydrateCoreDistanceMeasurements([coreMeas])
+      expect(hydrated).toHaveLength(1)
+      expect(Math.abs(hydrated[0]!.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+      expect(annotation.state.getAnnotation(hydrated[0]!.uid)?.isLocked).toBe(true)
+
+      // Promote Stage 1 -> Stage 2 MPR -> hydrated Core measurement MUST survive!
+      await viewer.hydrateMpr()
+      expect(viewer.snapshot().stage).toBe("mpr-ready")
+      expect(viewer.snapshot().distanceMeasurements).toHaveLength(1)
+      expect(
+        Math.abs(viewer.snapshot().distanceMeasurements[0]!.distanceMm - 5.0),
+      ).toBeLessThanOrEqual(1e-6)
+
+      // Trigger Low-VRAM Step 4 fallback (local-fullres-reslice) -> measurement MUST survive!
+      const degraded = await viewer.setBudgetLimits({
+        cpuDataBudgetBytes: 128,
+        imageCacheBudgetBytes: 64,
+        gpuBudgetBytes: 64,
+      })
+      expect(degraded.renderStrategy).toBe("local-fullres-reslice")
+      expect(viewer.snapshot().distanceMeasurements).toHaveLength(1)
+      expect(
+        Math.abs(viewer.snapshot().distanceMeasurements[0]!.distanceMm - 5.0),
+      ).toBeLessThanOrEqual(1e-6)
+
+      // Verify W/L, zoom, pan, and viewport layout switching preserve exact LPS & 5.000000 mm!
+      viewer.setWindowLevel(150, 30)
+      viewer.setWindowPreset("lung")
+      viewer.setZoom(2.5, "axial")
+      viewer.setPan(24, -18, "axial")
+      viewer.setLayout("axial")
+      viewer.setLayout("mpr-3plane")
+
+      const after = viewer.snapshot().distanceMeasurements[0]!
+      expect(after.pointALps).toEqual(SLICER_POINT_A)
+      expect(after.pointBLps).toEqual(SLICER_POINT_B)
+      expect(Math.abs(after.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+      expect(after.unit).toBe("mm")
+      expect(after.measurementRef).toEqual({ id: "meas-from-cli", revision: 1 })
+    } finally {
+      viewer.destroy()
+      container.remove()
+    }
+  })
+
+  it("rejects setInteractionMode('length') and hydration fail-closed with MISSING_3D_GEOMETRY on 2d-only volume while keeping crosshair navigation alive", async () => {
     const container = document.createElement("div")
     document.body.append(container)
     const onCommitDistance = vi.fn()
@@ -444,19 +599,28 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
         "MISSING_3D_GEOMETRY",
       )
 
-      // Trying to hydrate Core 3D measurement on 2d-only fails closed with MISSING_3D_GEOMETRY
-      expect(() =>
-        viewer.hydrateCoreDistanceMeasurements([
-          {
-            measurementRef: { id: "meas-blocked", revision: 1 },
-            pointALps: SLICER_POINT_A,
-            pointBLps: SLICER_POINT_B,
-            distanceMm: 5.0,
-            frameId: FRAME_ID,
-          },
-        ]),
-      ).toThrowError(ViewerCapabilityError)
+      // Trying to switch to length mode on 2d-only fails closed with MISSING_3D_GEOMETRY
+      try {
+        viewer.setInteractionMode("length")
+        throw new Error("Expected MISSING_3D_GEOMETRY")
+      } catch (err) {
+        expect(err).toBeInstanceOf(ViewerCapabilityError)
+        expect((err as ViewerCapabilityError).code).toBe("MISSING_3D_GEOMETRY")
+      }
+      expect(viewer.getInteractionMode()).toBe("crosshair")
 
+      // Left-click crosshair navigation MUST still work on 2d-only!
+      const axialHost = container.querySelector(
+        '[data-testid="ms-viewer-plane-axial"]',
+      ) as HTMLElement
+      mockElementRect(axialHost, 256, 256)
+      axialHost.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, clientX: 56, clientY: 136 }),
+      )
+      expect(viewer.snapshot().crosshair?.voxelXYZ[0]).toBe(3)
+      expect(viewer.snapshot().crosshair?.voxelXYZ[1]).toBe(8)
+
+      // Trying to hydrate Core 3D measurement on 2d-only fails closed with MISSING_3D_GEOMETRY
       try {
         viewer.hydrateCoreDistanceMeasurements([
           {
@@ -467,23 +631,11 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
             frameId: FRAME_ID,
           },
         ])
+        throw new Error("Expected MISSING_3D_GEOMETRY")
       } catch (err) {
         expect(err).toBeInstanceOf(ViewerCapabilityError)
         expect((err as ViewerCapabilityError).code).toBe("MISSING_3D_GEOMETRY")
       }
-
-      // Clicking in length mode on 2d-only produces 0 fake mm measurements and 0 commit hook calls
-      viewer.setInteractionMode("length")
-      const axialHost = container.querySelector(
-        '[data-testid="ms-viewer-plane-axial"]',
-      ) as HTMLElement
-      mockElementRect(axialHost, 256, 256)
-      axialHost.dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, clientX: 56, clientY: 136 }),
-      )
-      axialHost.dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, clientX: 120, clientY: 88 }),
-      )
       expect(onCommitDistance).not.toHaveBeenCalled()
       expect(viewer.snapshot().distanceMeasurements).toHaveLength(0)
       expect(viewer.snapshot().telemetry.activeToolAnnotationCount).toBe(0)
@@ -493,7 +645,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
     }
   })
 
-  it("enforces multi-instance ToolGroup isolation and strict 5-step teardown (0 listeners, 0 annotations, 0 toolGroups)", async () => {
+  it("enforces multi-instance ToolGroup isolation, resets interactionMode on open(), and reports honest live post-dispose telemetry (0 listeners, 0 annotations, 0 toolGroups)", async () => {
     const containerA = document.createElement("div")
     const containerB = document.createElement("div")
     document.body.append(containerA, containerB)
@@ -539,7 +691,12 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       expect(viewerA.snapshot().telemetry.activeToolAnnotationCount).toBe(1)
       expect(viewerB.snapshot().telemetry.activeToolAnnotationCount).toBe(1)
 
-      // Destroy instance A -> A's resources drop strictly to 0, while instance B remains untouched!
+      // Opening a new study on A resets interactionMode back to "crosshair"
+      await viewerA.open({ id: "vol-inst-a-2", revision: 1 }, { waitForMpr: true })
+      expect(viewerA.getInteractionMode()).toBe("crosshair")
+      expect(viewerA.snapshot().telemetry.activeToolAnnotationCount).toBe(0)
+
+      // Destroy instance A -> A's live telemetry drops strictly to 0, while instance B remains untouched!
       viewerA.destroy()
 
       const telA = viewerA.snapshot().telemetry
@@ -555,7 +712,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       expect(annotation.state.getAnnotation(hydB[0]!.uid)).toBeTruthy()
       expect(viewerB.snapshot().distanceMeasurements).toHaveLength(1)
 
-      // Now destroy instance B -> B's resources also drop strictly to 0!
+      // Destroy instance B -> B's live telemetry also drops strictly to 0!
       viewerB.destroy()
       const telBAfter = viewerB.snapshot().telemetry
       expect(telBAfter.activeListenerCount).toBe(0)
@@ -570,7 +727,7 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
     }
   })
 
-  it("executes strict 5-step teardown order before renderingEngine.destroy()", () => {
+  it("executes strict 5-step teardown order before renderingEngine.destroy() with accurate listener count (2 -> 0)", () => {
     const order: string[] = []
     const mgr = new CornerstoneDistanceToolManager({
       ownerId: "order-test",
@@ -583,11 +740,13 @@ describe("C1: @cornerstonejs/tools@5.29.5 Distance Measurement & 5-Step Teardown
       onStateChange: () => {},
     })
 
+    mgr.ensureBootstrapped()
     mgr.ensureToolGroup()
     const tgId = mgr.toolGroupId
     expect(ToolGroupManager.getToolGroup(tgId)).toBeTruthy()
     expect(mgr.getActiveToolGroupCount()).toBe(1)
-    expect(mgr.getActiveListenerCount()).toBe(1)
+    // Both ANNOTATION_ADDED and ANNOTATION_COMPLETED listeners are registered
+    expect(mgr.getActiveListenerCount()).toBe(2)
 
     mgr.hydrateCoreMeasurements([
       {

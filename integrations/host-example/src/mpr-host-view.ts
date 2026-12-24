@@ -237,8 +237,13 @@ export function mountMprHostView(
   const listenerOpts = { signal: lifecycleAbort.signal }
 
   let hostAbort: AbortController | null = null
+  let studyOpsAbort: AbortController | null = null
   let viewer: ViewerController | null = null
   let activeProjectClient: ProjectClient | null = null
+  const hostMountNonce =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 8)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
   let distanceCommitSeq = 0
   let surfaceViewport: Surface3DViewport | null = null
   let surfacePaneEl: HTMLDivElement | null = null
@@ -1082,6 +1087,15 @@ export function mountMprHostView(
     options.onStateChange?.(state)
   }
 
+  const formatCoordKey6 = (pt: Vec3): string =>
+    pt.map((n) => (Number.isFinite(n) ? n.toFixed(6) : "0.000000")).join("_")
+
+  const resetStudyOpsAbort = (): AbortController => {
+    studyOpsAbort?.abort()
+    studyOpsAbort = new AbortController()
+    return studyOpsAbort
+  }
+
   const submitCorePointDistance = async (params: {
     readonly pointALps: Vec3
     readonly pointBLps: Vec3
@@ -1091,28 +1105,49 @@ export function mountMprHostView(
     readonly labelB: string
     readonly idempotencyKeyBase: string
   }): Promise<DistanceCommitResult | null> => {
-    if (disposed || !activeProjectClient) return null
-    const lmA = await activeProjectClient.annotations.createPoint({
+    const project = activeProjectClient
+    const activeViewer = viewer
+    if (disposed || !project || !activeViewer) return null
+    const startGen = activeViewer.snapshot().openGeneration
+    const signal = studyOpsAbort?.signal
+    const isStillCurrent = (): boolean =>
+      !disposed &&
+      !signal?.aborted &&
+      viewer === activeViewer &&
+      activeViewer.snapshot().openGeneration === startGen
+
+    const lmA = await project.annotations.createPoint({
       label: params.labelA,
       pointLPS: params.pointALps,
       frameId: params.frameId,
       referenceArtifact: params.volumeRef,
       idempotencyKey: `${params.idempotencyKeyBase}:pt-a`,
+      signal,
     })
-    const lmB = await activeProjectClient.annotations.createPoint({
+    if (!isStillCurrent()) return null
+
+    const lmB = await project.annotations.createPoint({
       label: params.labelB,
       pointLPS: params.pointBLps,
       frameId: params.frameId,
       referenceArtifact: params.volumeRef,
       idempotencyKey: `${params.idempotencyKeyBase}:pt-b`,
+      signal,
     })
-    const handle = await activeProjectClient.spatial.distance({
+    if (!isStillCurrent()) return null
+
+    const handle = await project.spatial.distance({
       definition: "point-to-point",
       pointA: { kind: "landmark", annotation: lmA.annotation },
       pointB: { kind: "landmark", annotation: lmB.annotation },
       idempotencyKey: `${params.idempotencyKeyBase}:dist`,
+      signal,
     })
-    const res = await handle.waitForResult()
+    if (!isStillCurrent()) return null
+
+    const res = await handle.waitForResult({ signal })
+    if (!isStillCurrent()) return null
+
     return {
       measurementRef: { ...res.measurement },
       distanceMm: res.distanceMm,
@@ -1136,7 +1171,7 @@ export function mountMprHostView(
       volumeRef: req.volumeRef,
       labelA: `Host_A_${seq}`,
       labelB: `Host_B_${seq}`,
-      idempotencyKeyBase: `host-dist-${req.volumeRef.id}-r${req.volumeRef.revision}-${seq}`,
+      idempotencyKeyBase: `host-dist:${hostMountNonce}:${req.volumeRef.id}@${req.volumeRef.revision}:${formatCoordKey6(req.pointALps)}:${formatCoordKey6(req.pointBLps)}:s${seq}`,
     })
   }
 
@@ -1222,6 +1257,7 @@ export function mountMprHostView(
     },
   ): Promise<ViewerState | null> => {
     if (disposed) return null
+    resetStudyOpsAbort()
     const ctrl =
       openOpts?.reuseViewer && viewer && !viewer.snapshot().disposed
         ? viewer
@@ -1364,7 +1400,7 @@ export function mountMprHostView(
         ignoreAbortOnDelay: cfg.ignoreAbortOnDelay,
       })
 
-      return await openWithDataSource(dataSource, volRef, {
+      const openedState = await openWithDataSource(dataSource, volRef, {
         segmentationRef: segRef,
         initialCrosshairVoxel: cfg.landmarkVoxel,
         initialSliceIndex: cfg.initialSliceIndex,
@@ -1382,6 +1418,19 @@ export function mountMprHostView(
         permissions: cfg.permissions,
         authSessionId: cfg.authSessionId,
       })
+      if (
+        !disposed &&
+        openedState &&
+        openedState.capabilities.canMeasure3D &&
+        openedState.grid
+      ) {
+        try {
+          await loadCoreDistanceMeasurements()
+        } catch {
+          // Non-fatal: study remains usable even if listing historical measurements fails
+        }
+      }
+      return viewer?.snapshot() ?? openedState
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Failed to connect Core MPR."
@@ -1514,6 +1563,7 @@ export function mountMprHostView(
   const switchStudyCore = (
     override: Partial<MprHostConnectionConfig>,
   ): Promise<ViewerState | null> => {
+    studyOpsAbort?.abort()
     clearSurfaceMesh()
     return openCore({ ...override, reuseViewer: true })
   }
@@ -1712,7 +1762,12 @@ export function mountMprHostView(
   }
 
   const setInteractionMode = (mode: ViewerInteractionMode): void => {
-    viewer?.setInteractionMode(mode)
+    if (!viewer) return
+    if (mode === "length" && !viewer.snapshot().capabilities.canMeasure3D) {
+      tryQuantitativeAction("measure-3d")
+      return
+    }
+    viewer.setInteractionMode(mode)
   }
 
   const getInteractionMode = (): ViewerInteractionMode =>
@@ -1730,10 +1785,18 @@ export function mountMprHostView(
   const loadCoreDistanceMeasurements = async (
     override?: Partial<MprHostConnectionConfig>,
   ): Promise<readonly ViewerDistanceMeasurementRecord[]> => {
-    if (disposed || !viewer) return []
-    const state = viewer.snapshot()
+    const activeViewer = viewer
+    if (disposed || !activeViewer) return []
+    const state = activeViewer.snapshot()
+    const startGen = state.openGeneration
     const frameId = state.grid?.spatial.frameId
-    if (!frameId) return []
+    if (!frameId || !state.capabilities.canMeasure3D) return []
+    const signal = studyOpsAbort?.signal
+    const isStillCurrent = (): boolean =>
+      !disposed &&
+      !signal?.aborted &&
+      viewer === activeViewer &&
+      activeViewer.snapshot().openGeneration === startGen
 
     let project = activeProjectClient
     if (!project || override) {
@@ -1759,34 +1822,54 @@ export function mountMprHostView(
         ...(override?.fetchImpl ? { fetch: override.fetchImpl } : {}),
       })
       project = client.projects.open(projectId, { workspaceId })
-      activeProjectClient = project
-    }
-
-    const listed = await project.artifacts.list({ kind: "measurement", limit: 100 })
-    const toHydrate: CoreDistanceMeasurementInput[] = []
-    for (const item of listed.items) {
-      try {
-        const rev = await project.artifacts.getRevision(item.id, item.latestRevision)
-        const parsed = DistanceMeasurementPayloadSchema.safeParse(
-          rev.payload ?? rev.revision?.payload,
-        )
-        if (!parsed.success) continue
-        if (parsed.data.frameId !== frameId) continue
-        toHydrate.push({
-          measurementRef: { id: item.id, revision: item.latestRevision },
-          pointALps: parsed.data.pointA,
-          pointBLps: parsed.data.pointB,
-          distanceMm: parsed.data.distanceMm,
-          unit: parsed.data.unit,
-          frameId: parsed.data.frameId,
-          labelA: parsed.data.endpointA.label,
-          labelB: parsed.data.endpointB.label,
-        })
-      } catch {
-        // Ignore non-distance or unreadable measurement artifacts
+      if (!override) {
+        activeProjectClient = project
       }
     }
-    if (toHydrate.length === 0) return []
+
+    const toHydrate: CoreDistanceMeasurementInput[] = []
+    let cursor: string | undefined
+    const maxPages = 10
+    for (let page = 0; page < maxPages; page += 1) {
+      if (!isStillCurrent()) return []
+      const listed = await project.artifacts.list({
+        kind: "measurement",
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+        signal,
+      })
+      if (!isStillCurrent()) return []
+      for (const item of listed.items) {
+        if (!isStillCurrent()) return []
+        try {
+          const rev = await project.artifacts.getRevision(
+            item.id,
+            item.latestRevision,
+            { signal },
+          )
+          if (!isStillCurrent()) return []
+          const parsed = DistanceMeasurementPayloadSchema.safeParse(
+            rev.payload ?? rev.revision?.payload,
+          )
+          if (!parsed.success || parsed.data.frameId !== frameId) continue
+          toHydrate.push({
+            measurementRef: { id: item.id, revision: item.latestRevision },
+            pointALps: parsed.data.pointA,
+            pointBLps: parsed.data.pointB,
+            distanceMm: parsed.data.distanceMm,
+            unit: parsed.data.unit,
+            frameId: parsed.data.frameId,
+            labelA: parsed.data.endpointA.label,
+            labelB: parsed.data.endpointB.label,
+          })
+        } catch {
+          // Ignore non-distance or unreadable measurement artifacts
+        }
+      }
+      if (!listed.nextCursor) break
+      cursor = listed.nextCursor
+    }
+    if (!isStillCurrent() || toHydrate.length === 0) return []
     return hydrateCoreDistanceMeasurements(toHydrate)
   }
 
@@ -1799,10 +1882,12 @@ export function mountMprHostView(
       readonly idempotencyKey?: string
     },
   ): Promise<ViewerDistanceMeasurementRecord | null> => {
-    if (disposed || !viewer || !activeProjectClient) return null
-    viewer.assertQuantitativeActionAllowed("measure-3d")
-    const state = viewer.snapshot()
+    const activeViewer = viewer
+    if (disposed || !activeViewer || !activeProjectClient) return null
+    activeViewer.assertQuantitativeActionAllowed("measure-3d")
+    const state = activeViewer.snapshot()
     if (!state.grid || !state.volumeRef) return null
+    const startGen = state.openGeneration
     const seq = ++distanceCommitSeq
     const committed = await submitCorePointDistance({
       pointALps,
@@ -1812,9 +1897,17 @@ export function mountMprHostView(
       labelA: opts?.labelA ?? `Host_A_${seq}`,
       labelB: opts?.labelB ?? `Host_B_${seq}`,
       idempotencyKeyBase:
-        opts?.idempotencyKey ?? `host-create-dist-${state.volumeRef.id}-${seq}`,
+        opts?.idempotencyKey ??
+        `host-create-dist:${hostMountNonce}:${state.volumeRef.id}@${state.volumeRef.revision}:${formatCoordKey6(pointALps)}:${formatCoordKey6(pointBLps)}:s${seq}`,
     })
-    if (!committed) return null
+    if (
+      !committed ||
+      disposed ||
+      viewer !== activeViewer ||
+      activeViewer.snapshot().openGeneration !== startGen
+    ) {
+      return null
+    }
     const hydrated = hydrateCoreDistanceMeasurements([committed])
     return hydrated[0] ?? null
   }
@@ -2044,11 +2137,13 @@ export function mountMprHostView(
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT")
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
       ) {
         return
       }
       if (ev.key.toLowerCase() === "r" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (!viewer?.snapshot().capabilities.canMeasure3D) return
         ev.preventDefault()
         setInteractionMode("length")
       } else if (ev.key === "Escape") {
@@ -2071,6 +2166,9 @@ export function mountMprHostView(
   const unmount = () => {
     if (disposed) return
     disposed = true
+    studyOpsAbort?.abort()
+    studyOpsAbort = null
+    activeProjectClient = null
     lifecycleAbort.abort()
     hostAbort?.abort()
     if (viewer) {

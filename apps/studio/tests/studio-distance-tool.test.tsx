@@ -1,4 +1,9 @@
 // @vitest-environment happy-dom
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import * as React from "react"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
@@ -12,7 +17,34 @@ import {
   type SpatialDistanceOutput,
   type Vec3,
 } from "@medical-spatial/contracts"
-import type { MedicalSpatialClient } from "@medical-spatial/sdk"
+import { createClient, type MedicalSpatialClient } from "@medical-spatial/sdk"
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..")
+const ENGINE_DIR = resolve(REPO_ROOT, "engine", "spatial")
+const SERVER_MANAGER_URL = pathToFileURL(
+  resolve(REPO_ROOT, "apps", "server", "dist", "service-manager.js"),
+).href
+const CONTRACTS_URL = pathToFileURL(
+  resolve(REPO_ROOT, "packages", "contracts", "dist", "index.js"),
+).href
+
+function resolveEnginePython(): string {
+  const winPy = resolve(ENGINE_DIR, ".venv", "Scripts", "python.exe")
+  if (existsSync(winPy)) return winPy
+  const posixPy = resolve(ENGINE_DIR, ".venv", "bin", "python")
+  if (existsSync(posixPy)) return posixPy
+  return "python"
+}
+
+function hasHiddenAncestor(el: HTMLElement | null): boolean {
+  let cur: HTMLElement | null = el
+  while (cur) {
+    if (cur.classList.contains("hidden")) return true
+    cur = cur.parentElement
+  }
+  return false
+}
 import { StudyWorkspaceView } from "../src/components/StudyWorkspaceView.js"
 import {
   computeDistance3DLPSMm,
@@ -925,19 +957,20 @@ describe("C1: Studio Canvas 2D Interactive 2-Point Distance Tool (Hotkey R)", ()
     expect(mock.createPointCalls[4]?.pointLPS).toEqual([3, -12, 8])
     expect(mock.createPointCalls[5]?.pointLPS).toEqual([6, -12, 4])
 
-    // Open inspector Measurements tab and verify GeometryWorkbenchPanel lists all 5.000000 mm records
+    // Open Inspector Tab 2 ("测量与 3D") and verify GeometryWorkbenchPanel visibly lists all 5.000000 mm records (NO hidden ancestor!)
     const geomTabBtn = host.querySelector(
       '[data-testid="inspector-rail-tab-analysis"]',
     ) as HTMLButtonElement | null
-    if (geomTabBtn) {
-      await act(async () => {
-        geomTabBtn.click()
-      })
-    }
+    expect(geomTabBtn).toBeTruthy()
+    expect(geomTabBtn!.textContent).toContain("测量与 3D")
+    await act(async () => {
+      geomTabBtn!.click()
+    })
     const historyItem = host.querySelector(
       '[data-testid="distance-history-item-meas-studio-3"]',
     ) as HTMLElement | null
     expect(historyItem).toBeTruthy()
+    expect(hasHiddenAncestor(historyItem)).toBe(false)
     expect(
       Math.abs(Number(historyItem?.getAttribute("data-distance-mm")) - 5.0),
     ).toBeLessThanOrEqual(1e-6)
@@ -1062,4 +1095,355 @@ describe("C1: Studio Canvas 2D Interactive 2-Point Distance Tool (Hotkey R)", ()
       ),
     ).toBe(true)
   })
+
+  it("guards against concurrent distance picks while a commit is in-flight and clears stuck preview on failed commit", async () => {
+    const grid = makeC1Grid()
+    const study = makeStudyItem(grid)
+    const mock = createMockStudioClient()
+
+    let rejectFirstDistance!: (err: Error) => void
+    const openedPc = (mock.client.projects.open as ReturnType<typeof vi.fn>)()
+    openedPc.spatial.distance = vi.fn(
+      () =>
+        new Promise((_res, rej) => {
+          rejectFirstDistance = rej
+        }),
+    )
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={mock.client}
+          workspaceId="ws-c1-studio"
+          study={study}
+          sliceIndex={4}
+          activeDraftId={null}
+          onSliceChange={vi.fn()}
+          onSelectDraft={vi.fn()}
+          onCreateDraft={vi.fn()}
+          onOpenImportSeg={vi.fn()}
+          onReturnToProject={vi.fn()}
+          onRefreshStudy={vi.fn(async () => {})}
+        />,
+      )
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    // Switch to Tab 2 ("测量与 3D") so geometry overlay status badge is mounted & visible
+    const tab2Btn = host.querySelector(
+      '[data-testid="inspector-rail-tab-analysis"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      tab2Btn.click()
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true }))
+    })
+
+    const axialCanvas = host.querySelector(
+      '[data-testid="axial-slice-canvas"]',
+    ) as HTMLCanvasElement
+    const ptA = getCanvasClickCoordsForVoxel(axialCanvas, grid, "axial", 3, 8)
+    const ptB = getCanvasClickCoordsForVoxel(axialCanvas, grid, "axial", 7, 5)
+
+    // Pick 1 -> starts Core commit (held pending in spatial.distance)
+    await act(async () => {
+      axialCanvas.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, pointerId: 1, clientX: ptA.clientX, clientY: ptA.clientY, bubbles: true }),
+      )
+    })
+    await act(async () => {
+      axialCanvas.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, pointerId: 1, clientX: ptB.clientX, clientY: ptB.clientY, bubbles: true }),
+      )
+    })
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    expect(mock.createPointCalls).toHaveLength(2)
+    expect(openedPc.spatial.distance).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('[data-testid="geometry-overlay-status-badge"]')).toBeTruthy()
+
+    // Attempt a competing concurrent Pick 2 while Pick 1 is in-flight -> MUST be guarded (0 extra createPoint calls!)
+    await act(async () => {
+      axialCanvas.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, pointerId: 2, clientX: ptA.clientX, clientY: ptA.clientY, bubbles: true }),
+      )
+      axialCanvas.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, pointerId: 2, clientX: ptB.clientX, clientY: ptB.clientY, bubbles: true }),
+      )
+    })
+    expect(mock.createPointCalls).toHaveLength(2)
+
+    // Fail the in-flight commit -> stuck "提交中预览" overlay MUST be cleared and error alert rendered!
+    await act(async () => {
+      rejectFirstDistance(new Error("Simulated Core write failure"))
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(host.querySelector('[data-testid="geometry-overlay-status-badge"]')).toBeNull()
+    expect(host.querySelector('[data-testid="geometry-error-alert"]')).toBeTruthy()
+  })
+
+  it(
+    "live Core E2E: Studio hydrates a real SDK-committed 5.000000 mm measurement visibly in Tab 2 (测量与 3D) and commits a new interactive 2-point 5.000000 mm distance directly to live Core",
+    async () => {
+      const wsDir = mkdtempSync(join(tmpdir(), "ms-studio-c1-live-ws-"))
+      const impDir = mkdtempSync(join(tmpdir(), "ms-studio-c1-live-imp-"))
+      mkdirSync(impDir, { recursive: true })
+      const niftiPath = join(impDir, "studio-c1-ct.nii.gz")
+      execFileSync(
+        resolveEnginePython(),
+        [
+          "-c",
+          `import numpy as np, SimpleITK as sitk
+arr = np.full((12, 16, 16), -100, dtype=np.int16)
+arr[4:8, 4:12, 4:12] = 77
+img = sitk.GetImageFromArray(arr)
+img.SetSpacing((1.0, 1.0, 1.0))
+img.SetOrigin((0.0, -20.0, 0.0))
+sitk.WriteImage(img, ${JSON.stringify(niftiPath)})`,
+        ],
+        { cwd: ENGINE_DIR, stdio: "pipe", timeout: 60_000 },
+      )
+
+      const token = "studio-c1-live-session-token"
+      const workspaceId = "ws-studio-c1-live"
+      const browserOrigin =
+        typeof window !== "undefined" &&
+        window.location?.origin &&
+        window.location.origin !== "null"
+          ? window.location.origin
+          : "http://localhost:3000"
+      const script = `
+import { ensureWorkspaceService } from ${JSON.stringify(SERVER_MANAGER_URL)};
+import { SERVICE_PERMISSIONS } from ${JSON.stringify(CONTRACTS_URL)};
+const svc = await ensureWorkspaceService({
+  workspaceDir: process.env.MS_LIVE_WS_DIR,
+  workspaceId: ${JSON.stringify(workspaceId)},
+  hostName: "studio-c1-live",
+  mode: "standalone",
+  port: 0,
+  persistentWorker: true,
+  allowedOrigins: [${JSON.stringify(browserOrigin)}],
+  allowedImportRoots: [process.env.MS_LIVE_IMP_DIR],
+  initialCredentials: [{
+    token: ${JSON.stringify(token)},
+    principal: {
+      schemaVersion: 1,
+      actorId: "studio-c1-tester",
+      principalKind: "browser",
+      origin: ${JSON.stringify(browserOrigin)},
+      allowedWorkspaces: [${JSON.stringify(workspaceId)}],
+      allowedProjects: ["*"],
+      permissions: Object.values(SERVICE_PERMISSIONS),
+    },
+  }],
+});
+process.stdout.write(JSON.stringify({ baseUrl: svc.baseUrl }) + "\\n");
+process.stdin.resume();
+process.stdin.on("end", async () => {
+  await svc.stop();
+  process.exit(0);
+});
+`
+      const child: ChildProcess = spawn(process.execPath, ["--input-type=module", "-e", script], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, MS_LIVE_WS_DIR: wsDir, MS_LIVE_IMP_DIR: impDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+
+      try {
+        const baseUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+          let buf = ""
+          let errBuf = ""
+          const timer = setTimeout(() => rejectUrl(new Error(`Timeout: ${errBuf}`)), 30_000)
+          child.stdout!.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8")
+            const nl = buf.indexOf("\n")
+            if (nl !== -1) {
+              clearTimeout(timer)
+              resolveUrl((JSON.parse(buf.slice(0, nl)) as { baseUrl: string }).baseUrl)
+            }
+          })
+          child.stderr!.on("data", (c: Buffer) => {
+            errBuf += c.toString("utf8")
+          })
+        })
+
+        const liveClient = createClient({
+          baseUrl,
+          sessionToken: token,
+          origin: browserOrigin,
+          workspaceId,
+        })
+        const projRes = await liveClient.projects.create({
+          name: "Studio Live C1",
+          projectId: "proj-studio-c1-live",
+          idempotencyKey: "studio-c1-live-proj",
+        })
+        const pc = liveClient.projects.open(projRes.projectId)
+        const volImp = await pc.nifti.importVolume({
+          source: { kind: "path", path: niftiPath },
+          idempotencyKey: "studio-c1-live-vol",
+        })
+
+        // Submit pre-existing 5.000000 mm measurement via SDK before Studio mounts!
+        const lmA = await pc.annotations.createPoint({
+          label: "Live_SDK_A",
+          pointLPS: [3, -12, 4],
+          referenceArtifact: volImp.volume,
+          idempotencyKey: "studio-c1-live-pre-a",
+        })
+        const lmB = await pc.annotations.createPoint({
+          label: "Live_SDK_B",
+          pointLPS: [7, -15, 4],
+          referenceArtifact: volImp.volume,
+          idempotencyKey: "studio-c1-live-pre-b",
+        })
+        const preDist = await (
+          await pc.spatial.distance({
+            definition: "point-to-point",
+            pointA: { kind: "landmark", annotation: lmA.annotation },
+            pointB: { kind: "landmark", annotation: lmB.annotation },
+            idempotencyKey: "studio-c1-live-pre-dist",
+          })
+        ).waitForResult()
+
+        const liveGrid = volImp.regularGrid
+        const liveStudy: StudioStudyItem = {
+          key: `${projRes.projectId}:${volImp.volume.id}@${volImp.volume.revision}`,
+          projectId: projRes.projectId,
+          projectName: "Studio Live C1",
+          name: "Studio Live CT",
+          modality: "CT",
+          studyRef: null,
+          volumeRef: volImp.volume,
+          dimensionsXYZ: liveGrid.dimensionsXYZ,
+          sliceCount: liveGrid.dimensionsXYZ[2],
+          spacingMm: [1, 1, 1],
+          frameId: liveGrid.spatial.frameId,
+          regularGrid: liveGrid,
+          huRange: { min: -1024, max: 1000 },
+          sourceSeriesDigestSha256: SHA_A,
+          segmentations: [],
+          drafts: [],
+          status: "volume-only",
+          updatedAt: NOW,
+        }
+
+        await act(async () => {
+          root.render(
+            <StudyWorkspaceView
+              client={liveClient}
+              workspaceId={workspaceId}
+              study={liveStudy}
+              sliceIndex={4}
+              activeDraftId={null}
+              onSliceChange={vi.fn()}
+              onSelectDraft={vi.fn()}
+              onCreateDraft={vi.fn()}
+              onOpenImportSeg={vi.fn()}
+              onReturnToProject={vi.fn()}
+              onRefreshStudy={vi.fn(async () => {})}
+            />,
+          )
+        })
+
+        // Open Tab 2 ("测量与 3D") and wait for live Core hydration of pre-existing 5.000000 mm measurement!
+        const tab2Btn = host.querySelector(
+          '[data-testid="inspector-rail-tab-analysis"]',
+        ) as HTMLButtonElement
+        await act(async () => {
+          tab2Btn.click()
+        })
+
+        await vi.waitFor(
+          () => {
+            const el = host.querySelector(
+              `[data-testid="distance-history-item-${preDist.measurement.id}"]`,
+            ) as HTMLElement | null
+            expect(el).toBeTruthy()
+            expect(hasHiddenAncestor(el)).toBe(false)
+            expect(
+              Math.abs(Number(el!.getAttribute("data-distance-mm")) - 5.0),
+            ).toBeLessThanOrEqual(1e-6)
+          },
+          { timeout: 10_000 },
+        )
+
+        // Pick a NEW 2-point 5.000000 mm measurement on the Studio canvas -> commits directly to live Core!
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true }))
+        })
+        const axialCanvas = host.querySelector(
+          '[data-testid="axial-slice-canvas"]',
+        ) as HTMLCanvasElement
+        const ptA = getCanvasClickCoordsForVoxel(axialCanvas, liveGrid, "axial", 3, 8)
+        const ptB = getCanvasClickCoordsForVoxel(axialCanvas, liveGrid, "axial", 7, 5)
+        await act(async () => {
+          axialCanvas.dispatchEvent(
+            new PointerEvent("pointerdown", { button: 0, pointerId: 11, clientX: ptA.clientX, clientY: ptA.clientY, bubbles: true }),
+          )
+        })
+        await act(async () => {
+          axialCanvas.dispatchEvent(
+            new PointerEvent("pointerdown", { button: 0, pointerId: 11, clientX: ptB.clientX, clientY: ptB.clientY, bubbles: true }),
+          )
+        })
+
+        await vi.waitFor(
+          () => {
+            const items = host.querySelectorAll('[data-testid^="distance-history-item-"]')
+            expect(items.length).toBeGreaterThanOrEqual(2)
+          },
+          { timeout: 10_000 },
+        )
+
+        // Verify the newly Studio-committed measurement directly in live Core via spatial.inspectDistance!
+        const allItems = Array.from(
+          host.querySelectorAll('[data-testid^="distance-history-item-"]'),
+        ) as HTMLElement[]
+        const newRefStr = allItems
+          .map((el) => el.getAttribute("data-measurement-ref") ?? "")
+          .find((ref) => ref && !ref.startsWith(`${preDist.measurement.id}@`))
+        expect(newRefStr).toBeTruthy()
+        const [newId, newRevStr] = newRefStr!.split("@")
+        const inspectedInCore = await pc.spatial.inspectDistance({
+          id: newId,
+          revision: Number(newRevStr),
+        })
+        expect(Math.abs(inspectedInCore.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+        expect(inspectedInCore.unit).toBe("mm")
+        expect(inspectedInCore.frameId).toBe(liveGrid.spatial.frameId)
+      } finally {
+        await act(async () => {
+          root.unmount()
+        })
+        await new Promise((r) => setTimeout(r, 80))
+        try {
+          child.stdin?.end()
+        } catch {
+          // ignore
+        }
+        await new Promise<void>((res) => {
+          const t = setTimeout(() => {
+            try {
+              child.kill("SIGKILL")
+            } catch {
+              // ignore
+            }
+            res()
+          }, 5000)
+          child.once("exit", () => {
+            clearTimeout(t)
+            res()
+          })
+        })
+        rmSync(wsDir, { recursive: true, force: true })
+        rmSync(impDir, { recursive: true, force: true })
+      }
+    },
+    120_000,
+  )
 })

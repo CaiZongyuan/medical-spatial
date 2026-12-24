@@ -685,72 +685,92 @@ export class StudioGeometryController {
   async hydratePersistedDistances(): Promise<void> {
     if (
       this.disposed ||
+      this.lifecycleAbort.signal.aborted ||
       typeof this.projectClient.artifacts?.list !== "function"
     ) {
       return
     }
-    try {
-      const listed = await this.projectClient.artifacts.list({
-        kind: "measurement",
-        limit: 100,
-        signal: this.lifecycleAbort.signal,
-      })
-      if (this.disposed) return
+    const maxPages = 10
+    const hydrated: StudioGeometryFormalDistanceRecord[] = []
+    const seenKeys = new Set(this.distanceHistory.map((item) => item.key))
+    let cursor: string | undefined
 
-      const hydrated: StudioGeometryFormalDistanceRecord[] = []
-      for (const art of listed.items) {
-        const ref: ArtifactRef = { id: art.id, revision: art.latestRevision }
-        const key = refKey(ref)
-        if (this.distanceHistory.some((item) => item.key === key)) continue
-        try {
-          const rev = await this.projectClient.artifacts.getRevision(
-            art.id,
-            art.latestRevision,
-            { signal: this.lifecycleAbort.signal },
-          )
-          if (this.disposed) return
-          const parsed = DistanceMeasurementPayloadSchema.safeParse(
-            rev.payload ?? rev.revision?.payload,
-          )
-          if (!parsed.success || parsed.data.frameId !== this.grid.spatial.frameId) {
-            continue
+    try {
+      for (let page = 0; page < maxPages; page += 1) {
+        if (this.disposed || this.lifecycleAbort.signal.aborted) break
+        const listed = await this.projectClient.artifacts.list({
+          kind: "measurement",
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+          signal: this.lifecycleAbort.signal,
+        })
+        if (this.disposed || this.lifecycleAbort.signal.aborted) break
+
+        for (const art of listed.items) {
+          if (this.disposed || this.lifecycleAbort.signal.aborted) break
+          const ref: ArtifactRef = { id: art.id, revision: art.latestRevision }
+          const key = refKey(ref)
+          if (seenKeys.has(key)) continue
+          seenKeys.add(key)
+          try {
+            const rev = await this.projectClient.artifacts.getRevision(
+              art.id,
+              art.latestRevision,
+              { signal: this.lifecycleAbort.signal },
+            )
+            if (this.disposed || this.lifecycleAbort.signal.aborted) break
+            const parsed = DistanceMeasurementPayloadSchema.safeParse(
+              rev.payload ?? rev.revision?.payload,
+            )
+            if (!parsed.success || parsed.data.frameId !== this.grid.spatial.frameId) {
+              continue
+            }
+            const output: SpatialDistanceOutput =
+              typeof this.projectClient.spatial?.inspectDistance === "function"
+                ? await this.projectClient.spatial.inspectDistance(ref, {
+                    signal: this.lifecycleAbort.signal,
+                  })
+                : {
+                    ...parsed.data,
+                    workspaceId: this.workspaceId,
+                    projectId: this.projectId,
+                    measurement: ref,
+                    measurementAsset: {
+                      assetId: `asset-${ref.id}-r${ref.revision}`,
+                      sha256: parsed.data.resultDigestSha256,
+                      mediaType: "application/json",
+                      byteLength: 0,
+                    },
+                    contentSha256: parsed.data.resultDigestSha256,
+                    isHistorical: parsed.data.isHistoricalAtComputation,
+                    staleSources: parsed.data.staleSourcesAtComputation,
+                    diagnostics: parsed.data.diagnosticsAtComputation,
+                  }
+            if (this.disposed || this.lifecycleAbort.signal.aborted) break
+            if (output.frameId !== this.grid.spatial.frameId) continue
+            hydrated.push({
+              key,
+              resultKind: "formal",
+              measurementRef: { ...output.measurement },
+              output,
+            })
+          } catch (itemErr) {
+            if (isAbortError(itemErr) || this.disposed || this.lifecycleAbort.signal.aborted) {
+              break
+            }
+            // Non-distance measurement artifacts (e.g. spatial.volume) are skipped cleanly
           }
-          const output: SpatialDistanceOutput =
-            typeof this.projectClient.spatial?.inspectDistance === "function"
-              ? await this.projectClient.spatial.inspectDistance(ref, {
-                  signal: this.lifecycleAbort.signal,
-                })
-              : {
-                  ...parsed.data,
-                  workspaceId: this.workspaceId,
-                  projectId: this.projectId,
-                  measurement: ref,
-                  measurementAsset: {
-                    assetId: `asset-${ref.id}-r${ref.revision}`,
-                    sha256: parsed.data.resultDigestSha256,
-                    mediaType: "application/json",
-                    byteLength: 0,
-                  },
-                  contentSha256: parsed.data.resultDigestSha256,
-                  isHistorical: parsed.data.isHistoricalAtComputation,
-                  staleSources: parsed.data.staleSourcesAtComputation,
-                  diagnostics: parsed.data.diagnosticsAtComputation,
-                }
-          if (this.disposed || output.frameId !== this.grid.spatial.frameId) {
-            continue
-          }
-          hydrated.push({
-            key,
-            resultKind: "formal",
-            measurementRef: { ...output.measurement },
-            output,
-          })
-        } catch {
-          // Skip non-distance measurements (e.g. spatial.volume, segmentation.components)
         }
+
+        if (!listed.nextCursor || this.disposed || this.lifecycleAbort.signal.aborted) {
+          break
+        }
+        cursor = listed.nextCursor
       }
 
-      if (this.disposed || hydrated.length === 0) return
+      if (this.disposed || this.lifecycleAbort.signal.aborted || hydrated.length === 0) {
+        return
+      }
       const existingKeys = new Set(this.distanceHistory.map((item) => item.key))
       const merged = [
         ...this.distanceHistory,
@@ -762,7 +782,11 @@ export class StudioGeometryController {
       }
       this.emit()
     } catch (err) {
-      if (isAbortError(err) || this.disposed) return
+      if (isAbortError(err) || this.disposed || this.lifecycleAbort.signal.aborted) {
+        return
+      }
+      this.lastError = classifyGeometryError(err, "distance")
+      this.emit()
     }
   }
 
@@ -895,6 +919,13 @@ export class StudioGeometryController {
       })
       return record
     } catch (err) {
+      if (
+        !this.disposed &&
+        this.previewOverlay?.kind === "distance" &&
+        this.previewOverlay.badgeKind === "preview"
+      ) {
+        this.previewOverlay = null
+      }
       if (isAbortError(err) || !this.isCurrentRequest(family, reqGen)) {
         return null
       }

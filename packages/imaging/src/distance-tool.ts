@@ -11,6 +11,7 @@ import {
   annotation,
   cancelActiveManipulations,
   init as initCornerstoneTools,
+  utilities as csToolsUtilities,
 } from "@cornerstonejs/tools"
 import type { ArtifactRef, Vec3 } from "@medical-spatial/contracts"
 import type {
@@ -29,6 +30,18 @@ interface CoreMeasurementAnnotationMeta {
   readonly frameId: string
   readonly labelA?: string
   readonly labelB?: string
+}
+
+export type DistanceValidationErrorCode = "INVALID_ARGUMENT" | "SPATIAL_MISMATCH"
+
+export class DistanceValidationError extends Error {
+  readonly code: DistanceValidationErrorCode
+
+  constructor(code: DistanceValidationErrorCode, message: string) {
+    super(message)
+    this.name = "DistanceValidationError"
+    this.code = code
+  }
 }
 
 export type TeardownStepName =
@@ -87,6 +100,14 @@ export function computeEuclideanDistanceLPSMm(a: Vec3, b: Vec3): number {
   return Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2])
 }
 
+export function getGlobalCornerstoneToolGroupCount(): number {
+  return ToolGroupManager.getAllToolGroups().length
+}
+
+export function getGlobalCornerstoneAnnotationCount(): number {
+  return annotation.state.getAllAnnotations().length
+}
+
 /**
  * Custom `LengthTool` `getTextLines` callback separating ephemeral interactive
  * `Preview` measurements from authoritative persisted `Core [meas@rev]` results.
@@ -139,10 +160,13 @@ export function formatDistanceToolTextLines(
  * Per-viewer-instance manager for `@cornerstonejs/tools@5.29.5` `LengthTool`.
  *
  * Enforces:
- * - Multi-instance isolation via unique `toolGroupId` & owned annotation UID registry
- *   (never invokes global `csTools.destroy()`).
- * - Strict separation between interactive `Preview` and Core-committed `Core [meas@rev]`.
- * - Fail-closed `MISSING_3D_GEOMETRY` gating when no valid 3D `RegularGrid` is active.
+ * - Bootstrapping `initCornerstoneTools()` + `addTool(LengthTool)` strictly BEFORE
+ *   `renderingEngine.setViewports(...)` so `ELEMENT_ENABLED` creates SVG layers.
+ * - Multi-instance isolation via unique `toolGroupId`, `ANNOTATION_ADDED` UID ownership
+ *   tracking (matching real `@cornerstonejs/tools@5.29.5` `{ annotation }` completion events),
+ *   and zero global `csTools.destroy()` calls.
+ * - Strict separation between interactive `Preview` and locked Core-committed `Core [meas@rev]`.
+ * - Fail-closed `MISSING_3D_GEOMETRY` and `SPATIAL_MISMATCH` / `INVALID_ARGUMENT` gating.
  * - Strict 5-step teardown order strictly BEFORE `renderingEngine.destroy()`.
  */
 export class CornerstoneDistanceToolManager {
@@ -152,14 +176,22 @@ export class CornerstoneDistanceToolManager {
   private readonly ownedAnnotationUids = new Set<string>()
   private readonly recordsByUid = new Map<string, ViewerDistanceMeasurementRecord>()
   private readonly attachedViewportKeys = new Set<string>()
+  private readonly registeredListeners: Array<{
+    readonly event: string
+    readonly handler: EventListener
+  }> = []
 
+  private preservedCommittedForRebuild: CoreDistanceMeasurementInput[] = []
   private interactionMode: ViewerInteractionMode = "crosshair"
   private pendingFallbackStartLPS: Vec3 | null = null
-  private listenerAttached = false
   private tearingDown = false
   private commitGeneration = 0
 
-  private readonly onAnnotationCompleted = (evt: Event): void => {
+  private readonly onAnnotationAdded: EventListener = (evt: Event) => {
+    this.handleAnnotationAddedEvent(evt as CustomEvent)
+  }
+
+  private readonly onAnnotationCompleted: EventListener = (evt: Event) => {
     this.handleAnnotationCompletedEvent(evt as CustomEvent)
   }
 
@@ -168,8 +200,23 @@ export class CornerstoneDistanceToolManager {
     this.toolGroupId = `ms-dist-tg-${options.ownerId}-${nextToolGroupSeq++}`
   }
 
+  /**
+   * Must be invoked BEFORE `renderingEngine.setViewports(...)` so Cornerstone Tools
+   * intercepts `ELEMENT_ENABLED`, attaches `<svg class="svg-layer">`, and binds
+   * mouse tool dispatchers on newly enabled WebGL2 viewports.
+   */
+  ensureBootstrapped(): void {
+    ensureCornerstoneToolsBootstrapped()
+  }
+
   getInteractionMode(): ViewerInteractionMode {
     return this.interactionMode
+  }
+
+  resetInteractionModeToCrosshair(): void {
+    this.interactionMode = "crosshair"
+    this.pendingFallbackStartLPS = null
+    this.applyToolModeToGroup()
   }
 
   getPendingFallbackStartLPS(): Vec3 | null {
@@ -181,7 +228,7 @@ export class CornerstoneDistanceToolManager {
   }
 
   getActiveListenerCount(): number {
-    return this.listenerAttached ? 1 : 0
+    return this.registeredListeners.length
   }
 
   getActiveToolGroupCount(): number {
@@ -199,7 +246,7 @@ export class CornerstoneDistanceToolManager {
   }
 
   ensureToolGroup(): void {
-    ensureCornerstoneToolsBootstrapped()
+    this.ensureBootstrapped()
     let toolGroup = ToolGroupManager.getToolGroup(this.toolGroupId)
     if (!toolGroup) {
       toolGroup = ToolGroupManager.createToolGroup(this.toolGroupId)
@@ -212,14 +259,7 @@ export class CornerstoneDistanceToolManager {
       })
     }
 
-    if (!this.listenerAttached) {
-      eventTarget.addEventListener(
-        ToolsEnums.Events.ANNOTATION_COMPLETED,
-        this.onAnnotationCompleted,
-      )
-      this.listenerAttached = true
-    }
-
+    this.ensureEventListenersAttached()
     this.applyToolModeToGroup()
   }
 
@@ -242,9 +282,26 @@ export class CornerstoneDistanceToolManager {
       }
     }
     this.applyToolModeToGroup()
+
+    // Re-hydrate any committed measurements preserved across a same-volume engine rebuild
+    if (this.preservedCommittedForRebuild.length > 0) {
+      const toRestore = this.preservedCommittedForRebuild
+      this.preservedCommittedForRebuild = []
+      try {
+        this.hydrateCoreMeasurements(toRestore)
+      } catch {
+        // Ignore if volume became invalid mid-rebuild
+      }
+    } else if (this.recordsByUid.size > 0) {
+      this.triggerSvgAnnotationRender()
+    }
   }
 
   setInteractionMode(mode: ViewerInteractionMode): void {
+    if (mode === "length") {
+      // Fail-closed: reject length mode when volume lacks 3D geometry / verified frames
+      this.options.assertCanMeasure3D()
+    }
     if (this.interactionMode === mode) return
     this.interactionMode = mode
     if (mode === "crosshair") {
@@ -260,16 +317,23 @@ export class CornerstoneDistanceToolManager {
     this.pendingFallbackStartLPS = null
     this.tearingDown = true
     try {
-      for (const el of this.options.getViewportElements()) {
-        try {
-          cancelActiveManipulations(el)
-        } catch {
-          // Element may not have an active Cornerstone enabled viewport
+      const cancelledUids = this.cancelActiveManipulationsOnViewports()
+      // Remove any mid-draw annotation returned by cancel() OR added via ANNOTATION_ADDED
+      // that has not yet been registered as a completed preview/committed record.
+      for (const uid of [...this.ownedAnnotationUids]) {
+        if (!this.recordsByUid.has(uid)) {
+          cancelledUids.add(uid)
         }
+      }
+      for (const uid of cancelledUids) {
+        this.removeSingleAnnotation(uid)
+        this.ownedAnnotationUids.delete(uid)
+        this.recordsByUid.delete(uid)
       }
     } finally {
       this.tearingDown = false
     }
+    this.triggerSvgAnnotationRender()
     this.options.onStateChange()
   }
 
@@ -308,6 +372,7 @@ export class CornerstoneDistanceToolManager {
       pointA,
       pointB,
       frameId,
+      locked: false,
       coreMeta: {
         status: "preview",
         distanceMm,
@@ -323,15 +388,42 @@ export class CornerstoneDistanceToolManager {
   /**
    * Projects pre-existing authoritative Core distance measurements (from CLI /
    * TS SDK / Python SDK / Agent / Studio) into `@cornerstonejs/tools` state.
+   *
+   * Validates ALL inputs fail-closed (3D geometry capability, finite LPS coords,
+   * active `frameId` match) BEFORE mutating Cornerstone annotation state, locks
+   * every committed annotation so Passive mode cannot drag immutable Core handles,
+   * and triggers immediate WebGL2 SVG re-rendering.
    */
   hydrateCoreMeasurements(
     measurements: readonly CoreDistanceMeasurementInput[],
   ): readonly ViewerDistanceMeasurementRecord[] {
-    // Fail closed if active volume lacks valid 3D geometry (throws ViewerCapabilityError)
+    // 1. Fail closed if active volume lacks valid 3D geometry (throws ViewerCapabilityError)
     this.options.assertCanMeasure3D()
+    const activeFrameId = this.options.getFrameId()
+
+    // 2. Atomic fail-closed validation across all items before adding any annotation
+    for (const item of measurements) {
+      if (
+        !isFiniteVec3(item.pointALps) ||
+        !isFiniteVec3(item.pointBLps) ||
+        !Number.isFinite(item.distanceMm) ||
+        item.distanceMm < 0
+      ) {
+        throw new DistanceValidationError(
+          "INVALID_ARGUMENT",
+          `Core distance measurement "${item.measurementRef?.id ?? "unknown"}" contains non-finite LPS coordinates or invalid distanceMm.`,
+        )
+      }
+      if (!item.frameId || (activeFrameId && item.frameId !== activeFrameId)) {
+        throw new DistanceValidationError(
+          "SPATIAL_MISMATCH",
+          `Core distance measurement "${item.measurementRef.id}@${item.measurementRef.revision}" frameId "${item.frameId}" does not match active volume frameId "${activeFrameId ?? "none"}".`,
+        )
+      }
+    }
+
     this.ensureToolGroup()
 
-    const fallbackFrameId = this.options.getFrameId()
     const targetViewportId = this.options.getViewportIds()[0] ?? null
     const hydratedRecords: ViewerDistanceMeasurementRecord[] = []
 
@@ -339,7 +431,7 @@ export class CornerstoneDistanceToolManager {
       const uid = `ms-core-${this.toolGroupId}-${item.measurementRef.id}@${item.measurementRef.revision}`
       const pointA: Vec3 = [...item.pointALps]
       const pointB: Vec3 = [...item.pointBLps]
-      const frameId = item.frameId || fallbackFrameId || "unknown-frame"
+      const frameId = item.frameId
       const unit: "mm" = item.unit ?? "mm"
       const coreMeta: CoreMeasurementAnnotationMeta = {
         status: "committed",
@@ -352,13 +444,7 @@ export class CornerstoneDistanceToolManager {
       }
 
       // Remove existing annotation with same UID before re-hydrating cleanly
-      if (annotation.state.getAnnotation(uid)) {
-        try {
-          annotation.state.removeAnnotation(uid)
-        } catch {
-          // Best-effort replacement
-        }
-      }
+      this.removeSingleAnnotation(uid)
 
       let hydratedViaCornerstone = false
       if (targetViewportId && getEnabledElementByViewportId(targetViewportId)) {
@@ -378,6 +464,7 @@ export class CornerstoneDistanceToolManager {
                 : {}),
               core: { length: item.distanceMm, unit },
             }
+            this.lockCommittedAnnotation(uid, existing)
             hydratedViaCornerstone = true
           }
         } catch {
@@ -391,9 +478,11 @@ export class CornerstoneDistanceToolManager {
           pointA,
           pointB,
           frameId,
+          locked: true,
           coreMeta,
         })
         annotation.state.addAnnotation(csAnnotation as never, frameId)
+        this.lockCommittedAnnotation(uid, csAnnotation)
       }
 
       this.ownedAnnotationUids.add(uid)
@@ -413,14 +502,52 @@ export class CornerstoneDistanceToolManager {
       hydratedRecords.push(record)
     }
 
+    this.triggerSvgAnnotationRender()
     this.options.onStateChange()
     return hydratedRecords
   }
 
   /**
+   * Detaches old Cornerstone viewports and destroys the old ToolGroup strictly BEFORE
+   * `renderingEngine.destroy()` during a same-volume engine rebuild (Stage 1 -> Stage 2
+   * MPR promotion or Low-VRAM Step 4 fallback), while preserving committed measurements
+   * so they survive seamlessly on Canvas2D fallback or re-attach onto the new engine.
+   */
+  detachEngineForRebuild(options?: {
+    readonly keepFallbackAnnotations?: boolean
+  }): void {
+    const committedSnapshot: CoreDistanceMeasurementInput[] = []
+    for (const rec of this.recordsByUid.values()) {
+      if (rec.status === "committed" && rec.measurementRef) {
+        committedSnapshot.push({
+          measurementRef: { ...rec.measurementRef },
+          pointALps: [...rec.pointALps],
+          pointBLps: [...rec.pointBLps],
+          distanceMm: rec.distanceMm,
+          unit: rec.unit,
+          frameId: rec.frameId,
+          ...(rec.labelA ? { labelA: rec.labelA } : {}),
+          ...(rec.labelB ? { labelB: rec.labelB } : {}),
+        })
+      }
+    }
+
+    this.teardownInternal({ clearPreserved: false })
+    this.preservedCommittedForRebuild = committedSnapshot
+
+    if (options?.keepFallbackAnnotations && committedSnapshot.length > 0) {
+      try {
+        this.hydrateCoreMeasurements(committedSnapshot)
+      } catch {
+        // Keep preserved list intact for next attach if temporarily blocked
+      }
+    }
+  }
+
+  /**
    * Strict 5-step multi-instance-safe teardown. MUST run BEFORE `renderingEngine.destroy()`.
-   *   1. Cancel active tool drawing
-   *   2. Remove all owned tool annotations
+   *   1. Cancel active tool drawing (and collect any cancelled UIDs)
+   *   2. Remove all owned & cancelled tool annotations from Cornerstone `annotation.state`
    *   3. Remove all registered Cornerstone event listeners
    *   4. `toolGroup.removeViewports(...)`
    *   5. `ToolGroupManager.destroyToolGroup(toolGroupId)`
@@ -428,61 +555,51 @@ export class CornerstoneDistanceToolManager {
   teardown(opts?: {
     readonly onStep?: (step: TeardownStepName) => void
   }): TeardownStepName[] {
+    return this.teardownInternal({ onStep: opts?.onStep, clearPreserved: true })
+  }
+
+  private teardownInternal(opts: {
+    readonly onStep?: (step: TeardownStepName) => void
+    readonly clearPreserved: boolean
+  }): TeardownStepName[] {
     const executed: TeardownStepName[] = []
     this.tearingDown = true
     this.commitGeneration += 1
     this.pendingFallbackStartLPS = null
+    if (opts.clearPreserved) {
+      this.preservedCommittedForRebuild = []
+    }
 
     try {
-      // Step 1: Cancel active tool drawing / manipulations
+      // Step 1: Cancel active tool drawing / manipulations and capture cancelled UIDs
       executed.push("1:cancel-active")
-      opts?.onStep?.("1:cancel-active")
-      const toolGroup = ToolGroupManager.getToolGroup(this.toolGroupId)
-      const lengthInstance = toolGroup?.getToolInstance(LengthTool.toolName) as
-        | { cancel?: (el: HTMLDivElement) => unknown }
-        | undefined
-      for (const el of this.options.getViewportElements()) {
-        try {
-          cancelActiveManipulations(el)
-        } catch {
-          // Element may not have an active enabled viewport
-        }
-        try {
-          lengthInstance?.cancel?.(el)
-        } catch {
-          // Best-effort active draw cancellation
-        }
+      opts.onStep?.("1:cancel-active")
+      const cancelledUids = this.cancelActiveManipulationsOnViewports()
+      for (const uid of cancelledUids) {
+        this.ownedAnnotationUids.add(uid)
       }
 
-      // Step 2: Remove all owned annotations from global Cornerstone annotation.state
+      // Step 2: Remove all owned & cancelled annotations from global Cornerstone annotation.state
       executed.push("2:remove-annotations")
-      opts?.onStep?.("2:remove-annotations")
+      opts.onStep?.("2:remove-annotations")
       for (const uid of [...this.ownedAnnotationUids]) {
-        try {
-          if (annotation.state.getAnnotation(uid)) {
-            annotation.state.removeAnnotation(uid)
-          }
-        } catch {
-          // Already removed
-        }
+        this.removeSingleAnnotation(uid)
       }
       this.ownedAnnotationUids.clear()
       this.recordsByUid.clear()
 
       // Step 3: Remove all registered Cornerstone eventTarget listeners
       executed.push("3:remove-listeners")
-      opts?.onStep?.("3:remove-listeners")
-      if (this.listenerAttached) {
-        eventTarget.removeEventListener(
-          ToolsEnums.Events.ANNOTATION_COMPLETED,
-          this.onAnnotationCompleted,
-        )
-        this.listenerAttached = false
+      opts.onStep?.("3:remove-listeners")
+      while (this.registeredListeners.length > 0) {
+        const entry = this.registeredListeners.pop()!
+        eventTarget.removeEventListener(entry.event, entry.handler)
       }
 
       // Step 4: Remove viewports from this instance's ToolGroup
       executed.push("4:remove-viewports")
-      opts?.onStep?.("4:remove-viewports")
+      opts.onStep?.("4:remove-viewports")
+      const toolGroup = ToolGroupManager.getToolGroup(this.toolGroupId)
       if (toolGroup) {
         const engineIds = new Set<string>()
         const activeEngineId = this.options.getRenderingEngineId()
@@ -503,7 +620,7 @@ export class CornerstoneDistanceToolManager {
 
       // Step 5: Destroy ONLY this instance's ToolGroup (multi-instance safe!)
       executed.push("5:destroy-tool-group")
-      opts?.onStep?.("5:destroy-tool-group")
+      opts.onStep?.("5:destroy-tool-group")
       if (ToolGroupManager.getToolGroup(this.toolGroupId)) {
         try {
           ToolGroupManager.destroyToolGroup(this.toolGroupId)
@@ -516,6 +633,89 @@ export class CornerstoneDistanceToolManager {
     }
 
     return executed
+  }
+
+  private ensureEventListenersAttached(): void {
+    if (this.registeredListeners.length > 0) return
+    const entries: Array<{ readonly event: string; readonly handler: EventListener }> = [
+      {
+        event: ToolsEnums.Events.ANNOTATION_ADDED,
+        handler: this.onAnnotationAdded,
+      },
+      {
+        event: ToolsEnums.Events.ANNOTATION_COMPLETED,
+        handler: this.onAnnotationCompleted,
+      },
+    ]
+    for (const entry of entries) {
+      eventTarget.addEventListener(entry.event, entry.handler)
+      this.registeredListeners.push(entry)
+    }
+  }
+
+  private cancelActiveManipulationsOnViewports(): Set<string> {
+    const cancelledUids = new Set<string>()
+    const toolGroup = ToolGroupManager.getToolGroup(this.toolGroupId)
+    const lengthInstance = toolGroup?.getToolInstance(LengthTool.toolName) as
+      | { cancel?: (el: HTMLDivElement) => unknown }
+      | undefined
+    for (const el of this.options.getViewportElements()) {
+      try {
+        const uid = cancelActiveManipulations(el)
+        if (typeof uid === "string" && uid.length > 0) {
+          cancelledUids.add(uid)
+        }
+      } catch {
+        // Element may not have an active enabled viewport
+      }
+      try {
+        const uid = lengthInstance?.cancel?.(el)
+        if (typeof uid === "string" && uid.length > 0) {
+          cancelledUids.add(uid)
+        }
+      } catch {
+        // Best-effort active draw cancellation
+      }
+    }
+    return cancelledUids
+  }
+
+  private removeSingleAnnotation(uid: string): void {
+    try {
+      if (annotation.state.getAnnotation(uid)) {
+        annotation.locking.setAnnotationLocked(uid, false)
+        annotation.state.removeAnnotation(uid)
+      }
+    } catch {
+      try {
+        if (annotation.state.getAnnotation(uid)) {
+          annotation.state.removeAnnotation(uid)
+        }
+      } catch {
+        // Already removed
+      }
+    }
+  }
+
+  private lockCommittedAnnotation(uid: string, ann: { isLocked?: boolean }): void {
+    ann.isLocked = true
+    try {
+      annotation.locking.setAnnotationLocked(uid, true)
+    } catch {
+      // Fallback when annotation locking registry is unavailable
+    }
+  }
+
+  private triggerSvgAnnotationRender(): void {
+    const enabledIds = this.options
+      .getViewportIds()
+      .filter((id) => Boolean(getEnabledElementByViewportId(id)))
+    if (enabledIds.length === 0) return
+    try {
+      csToolsUtilities.triggerAnnotationRenderForViewportIds(enabledIds)
+    } catch {
+      // Best-effort SVG re-render
+    }
   }
 
   private applyToolModeToGroup(): void {
@@ -539,6 +739,7 @@ export class CornerstoneDistanceToolManager {
     readonly pointA: Vec3
     readonly pointB: Vec3
     readonly frameId: string
+    readonly locked: boolean
     readonly coreMeta: CoreMeasurementAnnotationMeta
   }) {
     return {
@@ -546,7 +747,7 @@ export class CornerstoneDistanceToolManager {
       highlighted: false,
       autoGenerated: false,
       invalidated: false,
-      isLocked: false,
+      isLocked: params.locked,
       isVisible: true,
       metadata: {
         toolName: LengthTool.toolName,
@@ -569,13 +770,46 @@ export class CornerstoneDistanceToolManager {
     }
   }
 
+  private handleAnnotationAddedEvent(evt: CustomEvent): void {
+    if (this.tearingDown) return
+    const detail = evt.detail as
+      | {
+          readonly annotation?: {
+            readonly annotationUID?: string
+            readonly metadata?: { readonly toolName?: string }
+          }
+          readonly viewportId?: string
+          readonly renderingEngineId?: string
+        }
+      | undefined
+    const ann = detail?.annotation
+    if (!ann?.annotationUID || ann.metadata?.toolName !== LengthTool.toolName) {
+      return
+    }
+    const myViewportIds = this.options.getViewportIds()
+    const myEngineId = this.options.getRenderingEngineId()
+    const matchesViewport =
+      typeof detail?.viewportId === "string" &&
+      myViewportIds.includes(detail.viewportId)
+    const matchesEngine =
+      typeof detail?.renderingEngineId === "string" &&
+      myEngineId !== null &&
+      detail.renderingEngineId === myEngineId
+    if (!matchesViewport && !matchesEngine) return
+
+    this.ownedAnnotationUids.add(ann.annotationUID)
+  }
+
   private handleAnnotationCompletedEvent(evt: CustomEvent): void {
     if (this.tearingDown) return
     const detail = evt.detail as
       | {
           readonly annotation?: {
             readonly annotationUID?: string
-            readonly metadata?: { readonly toolName?: string; readonly FrameOfReferenceUID?: string }
+            readonly metadata?: {
+              readonly toolName?: string
+              readonly FrameOfReferenceUID?: string
+            }
             readonly data?: {
               readonly handles?: { readonly points?: unknown[] }
               coreMeasurement?: CoreMeasurementAnnotationMeta
@@ -584,24 +818,39 @@ export class CornerstoneDistanceToolManager {
           }
           readonly element?: HTMLElement
           readonly viewportId?: string
+          readonly renderingEngineId?: string
         }
       | undefined
     const ann = detail?.annotation
     if (!ann || !ann.annotationUID) return
     if (ann.metadata?.toolName !== LengthTool.toolName) return
 
-    // Enforce multi-instance isolation: only process annotations belonging to THIS viewer's elements/viewports
-    const myElements = this.options.getViewportElements()
-    const myViewportIds = this.options.getViewportIds()
-    const matchesElement =
-      detail?.element !== undefined &&
-      myElements.includes(detail.element as HTMLDivElement)
-    const matchesViewportId =
-      detail?.viewportId !== undefined &&
-      myViewportIds.includes(detail.viewportId)
-    if (!matchesElement && !matchesViewportId) return
-
     const uid = ann.annotationUID
+    // Real @cornerstonejs/tools@5.29.5 `triggerAnnotationCompleted` emits `{ annotation }` only
+    // (no `element`/`viewportId`), so ownership is tracked via `ANNOTATION_ADDED` in `ownedAnnotationUids`.
+    // Keep optional `element`/`viewportId`/`renderingEngineId` fallback only for synthetic events.
+    const isOwnedViaAdded = this.ownedAnnotationUids.has(uid)
+    const matchesSyntheticElement =
+      detail?.element !== undefined &&
+      this.options.getViewportElements().includes(detail.element as HTMLDivElement)
+    const matchesSyntheticViewport =
+      typeof detail?.viewportId === "string" &&
+      this.options.getViewportIds().includes(detail.viewportId)
+    const myEngineId = this.options.getRenderingEngineId()
+    const matchesSyntheticEngine =
+      typeof detail?.renderingEngineId === "string" &&
+      myEngineId !== null &&
+      detail.renderingEngineId === myEngineId
+
+    if (
+      !isOwnedViaAdded &&
+      !matchesSyntheticElement &&
+      !matchesSyntheticViewport &&
+      !matchesSyntheticEngine
+    ) {
+      return
+    }
+
     const pts = ann.data?.handles?.points
     if (!Array.isArray(pts) || pts.length < 2 || !isFiniteVec3(pts[0]) || !isFiniteVec3(pts[1])) {
       return
@@ -611,11 +860,8 @@ export class CornerstoneDistanceToolManager {
     try {
       this.options.assertCanMeasure3D()
     } catch {
-      try {
-        annotation.state.removeAnnotation(uid)
-      } catch {
-        // Ignore cleanup failure
-      }
+      this.removeSingleAnnotation(uid)
+      this.ownedAnnotationUids.delete(uid)
       return
     }
 
@@ -657,6 +903,7 @@ export class CornerstoneDistanceToolManager {
       frameId,
       measurementRef: null,
     })
+    this.triggerSvgAnnotationRender()
     this.options.onStateChange()
 
     const volumeRef = this.options.getVolumeRef()
@@ -717,7 +964,9 @@ export class CornerstoneDistanceToolManager {
               : {}),
             core: { length: committed.distanceMm, unit },
           }
+          this.lockCommittedAnnotation(uid, csAnn)
         }
+        this.triggerSvgAnnotationRender()
         this.options.onStateChange()
       })
       .catch(() => {

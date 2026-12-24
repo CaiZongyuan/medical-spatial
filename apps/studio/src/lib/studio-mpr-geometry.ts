@@ -162,13 +162,20 @@ export function pickPointLPSOnPlane(
   sliceIndex: number,
   pixel: Vec2,
 ): PickedPlanePointLPS {
-  const rawVoxel = planePixelToVoxel(grid, plane, sliceIndex, pixel[0], pixel[1])
+  const desc = describePlaneGeometry(grid, plane)
+  const clampedSlice = Math.max(
+    0,
+    Math.min(desc.sliceCount - 1, Math.round(sliceIndex)),
+  )
+  const clampedU = Math.max(0, Math.min(desc.width - 1, pixel[0]))
+  const clampedV = Math.max(0, Math.min(desc.height - 1, pixel[1]))
+  const rawVoxel = planePixelToVoxel(grid, plane, clampedSlice, clampedU, clampedV)
   const voxelIjk = clampVoxel(grid, rawVoxel)
-  const pointLPS = planePixelToWorldLPS(grid, plane, sliceIndex, pixel[0], pixel[1])
+  const pointLPS = planePixelToWorldLPS(grid, plane, clampedSlice, clampedU, clampedV)
   return {
     plane,
-    sliceIndex,
-    pixel: [roundCoord(pixel[0]), roundCoord(pixel[1])],
+    sliceIndex: clampedSlice,
+    pixel: [roundCoord(clampedU), roundCoord(clampedV)],
     voxelIjk,
     pointLPS,
   }
@@ -218,7 +225,7 @@ export function createDistanceIdempotencyKey(
   pointB: Vec3,
   sequence = 1,
 ): string {
-  const fmt = (v: Vec3) => v.map((n) => roundCoord(n).toFixed(3)).join("_")
+  const fmt = (v: Vec3) => v.map((n) => roundCoord(n).toFixed(6)).join("_")
   return `studio-dist:${projectId}:${volumeRef.id}@${volumeRef.revision}:${fmt(pointA)}:${fmt(pointB)}:s${sequence}`
 }
 

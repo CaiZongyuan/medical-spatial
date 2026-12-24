@@ -1633,7 +1633,12 @@ export class ViewerController {
       cancelPrefetch: () => this.scheduler.cancelBackgroundRequests(),
       onFallbackLocalReslice: () => {
         if (this.renderMode === "cornerstone-webgl2" || this.renderingEngine) {
-          this.releaseCornerstoneResources()
+          // Same-volume Low-VRAM Step 4 fallback: destroy old WebGL2 engine while
+          // preserving committed Core distance measurements on the Canvas2D overlay.
+          this.releaseCornerstoneResources({
+            preserveMeasurements: true,
+            keepFallbackAnnotations: true,
+          })
         }
         if (this.interactive && !this.contextLost) {
           this.renderMode = "canvas2d-fallback"
@@ -2104,6 +2109,7 @@ export class ViewerController {
       this.budgetManager.getLimits().imageCacheBudgetBytes,
     )
     this.budgetManager.resetForRelease()
+    this.distanceTool.resetInteractionModeToCrosshair()
     this.resetMprReadyPromise()
 
     for (const binding of this.planeBindings.values()) {
@@ -3177,7 +3183,13 @@ export class ViewerController {
       return
     }
 
-    this.releaseCornerstoneResources()
+    // Same-volume RenderingEngine rebuild (Stage 1 -> Stage 2 MPR promotion or
+    // budget recovery): preserve committed measurements across engine teardown.
+    this.releaseCornerstoneResources({ preserveMeasurements: true })
+
+    // Bootstrap @cornerstonejs/tools strictly BEFORE engine.setViewports(...) so
+    // ELEMENT_ENABLED creates <svg class="svg-layer"> and binds mouse dispatchers!
+    this.distanceTool.ensureBootstrapped()
 
     const geom = decomposeGridForCornerstone(grid)
     const volumeId = `ms-shared-volume-${this.instanceId}-${gen}-${Date.now()}`
@@ -3316,6 +3328,10 @@ export class ViewerController {
 
   setInteractionMode(mode: ViewerInteractionMode): void {
     if (this.disposed) return
+    if (mode === "length") {
+      // Fail-closed on 2d-only / non-quantitative views so left-click crosshair navigation stays alive.
+      this.assertQuantitativeActionAllowed("measure-3d")
+    }
     this.distanceTool.setInteractionMode(mode)
   }
 
@@ -4785,7 +4801,10 @@ export class ViewerController {
   }
 
   private countActiveListeners(): number {
-    if (this.disposed) return 0
+    if (this.disposed) {
+      // Report live Cornerstone tool listeners honestly even post-dispose so leaks fail assertions.
+      return this.distanceTool.getActiveListenerCount()
+    }
     let count = this.listeners.size
     if (this.documentVisibilityListenerAttached) count += 1
     if (this.hostAbortListenerAttached) count += 1
@@ -4872,12 +4891,8 @@ export class ViewerController {
       gpuUtilizationRatio: budgetSnap.gpuUtilizationRatio,
       activeViewportCount,
       activeListenerCount: this.countActiveListeners(),
-      activeToolAnnotationCount: this.disposed
-        ? 0
-        : this.distanceTool.getActiveAnnotationCount(),
-      activeToolGroupCount: this.disposed
-        ? 0
-        : this.distanceTool.getActiveToolGroupCount(),
+      activeToolAnnotationCount: this.distanceTool.getActiveAnnotationCount(),
+      activeToolGroupCount: this.distanceTool.getActiveToolGroupCount(),
       contextLossCount: this.contextLossCount,
       contextRecoveryCount: this.contextRecoveryCount,
       hydratedSliceCount: this.getLoadedSliceCount(),
@@ -5046,11 +5061,20 @@ export class ViewerController {
     this.rejectCurrentMprReady(createAbortError(reason))
   }
 
-  private releaseCornerstoneResources(): void {
+  private releaseCornerstoneResources(options?: {
+    readonly preserveMeasurements?: boolean
+    readonly keepFallbackAnnotations?: boolean
+  }): void {
     this.orientationLabelsSyncedForVolume = false
     this.detachWebglContextListeners()
     // Strict 5-step @cornerstonejs/tools teardown MUST execute BEFORE renderingEngine.destroy()
-    this.distanceTool.teardown()
+    if (options?.preserveMeasurements) {
+      this.distanceTool.detachEngineForRebuild({
+        keepFallbackAnnotations: options.keepFallbackAnnotations,
+      })
+    } else {
+      this.distanceTool.teardown()
+    }
     if (this.renderingEngine) {
       try {
         this.renderingEngine.destroy()

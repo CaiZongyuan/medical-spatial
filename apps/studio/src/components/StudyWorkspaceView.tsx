@@ -2156,6 +2156,10 @@ export function StudyWorkspaceView({
 
   const handlePickDistancePoint = React.useCallback(
     (picked: PickedPlanePointLPS) => {
+      if (!isReadOnly && geometryState.inFlightFamilies.includes("distance")) {
+        setLiveAnnouncement("上一条测距正在提交 Core，请稍候完成后再选取下一条。")
+        return
+      }
       if (!activeDistanceStart) {
         setActiveDistanceStart(picked)
         setLiveAnnouncement(
@@ -2224,6 +2228,7 @@ export function StudyWorkspaceView({
           sliceB: picked.sliceIndex,
         })
         .then((committed) => {
+          if (!mountedRef.current) return
           if (committed) {
             void spatialController.refreshLandmarks()
             setLiveAnnouncement(
@@ -2232,7 +2237,13 @@ export function StudyWorkspaceView({
           }
         })
     },
-    [activeDistanceStart, isReadOnly, geometryController, spatialController],
+    [
+      activeDistanceStart,
+      isReadOnly,
+      geometryState.inFlightFamilies,
+      geometryController,
+      spatialController,
+    ],
   )
 
   const applyHangingLayout = React.useCallback(
@@ -6224,7 +6235,7 @@ export function StudyWorkspaceView({
             {(
               [
                 { id: "layers" as const, label: "图层", title: "图层与显示操控", badge: 0 },
-                { id: "analysis" as const, label: "定量 3D", title: "定量体积与 3D 表面", badge: 0 },
+                { id: "analysis" as const, label: "测量与 3D", title: "距离测量、几何算子、定量体积与 3D 表面", badge: 0 },
                 {
                   id: "review" as const,
                   label: "批注",
@@ -7301,6 +7312,40 @@ export function StudyWorkspaceView({
           )}
         </section>
 
+        <Separator />
+
+        {/* MS-62 / Phase 3 C1: Geometry Research Workbench (Distance History, Components, Boolean, Resample & Plane Split) in Tab 2 (测量与 3D) */}
+        <GeometryWorkbenchPanel
+          key={geometryState.studySessionId}
+          controller={geometryController}
+          state={geometryState}
+          volumeRef={study.volumeRef}
+          grid={study.regularGrid}
+          crosshairVoxel={crosshairVoxel}
+          activeSegmentationRef={effectiveSegRef}
+          activeDraftId={
+            activeDraft?.status === "open"
+              ? (draftState.draftId ?? activeDraft.draftId)
+              : null
+          }
+          activeDraftHead={
+            activeDraft?.status === "open"
+              ? (draftState.confirmedHead ?? activeDraft.head)
+              : null
+          }
+          segmentations={study.segmentations}
+          selectedSegmentId={selectedSegmentId}
+          formalMeshes={spatialState.meshes}
+          landmarks={spatialState.landmarks}
+          onFocusPointLPS={(ptLps) => {
+            const vox = clampVoxel(
+              study.regularGrid,
+              worldLPSToVoxel(study.regularGrid, ptLps),
+            )
+            updateCrosshair(vox)
+          }}
+        />
+
         </div>
 
         {/* TAB 4: Saved Scenes, Drafts & History, LPS Metadata & Exchange */}
@@ -7666,38 +7711,6 @@ export function StudyWorkspaceView({
         </section>
 
         <Separator />
-
-        {/* MS-62 (WEB-01.a) Geometry Research Workbench: Distance, Components, Boolean, Resample & Plane Split */}
-        <GeometryWorkbenchPanel
-          key={geometryState.studySessionId}
-          controller={geometryController}
-          state={geometryState}
-          volumeRef={study.volumeRef}
-          grid={study.regularGrid}
-          crosshairVoxel={crosshairVoxel}
-          activeSegmentationRef={effectiveSegRef}
-          activeDraftId={
-            activeDraft?.status === "open"
-              ? (draftState.draftId ?? activeDraft.draftId)
-              : null
-          }
-          activeDraftHead={
-            activeDraft?.status === "open"
-              ? (draftState.confirmedHead ?? activeDraft.head)
-              : null
-          }
-          segmentations={study.segmentations}
-          selectedSegmentId={selectedSegmentId}
-          formalMeshes={spatialState.meshes}
-          landmarks={spatialState.landmarks}
-          onFocusPointLPS={(ptLps) => {
-            const vox = clampVoxel(
-              study.regularGrid,
-              worldLPSToVoxel(study.regularGrid, ptLps),
-            )
-            updateCrosshair(vox)
-          }}
-        />
 
         {/* MS-62 (WEB-01.a) Restricted Export, Project Snapshot & Imported Provenance */}
         <ProjectExchangePanel
