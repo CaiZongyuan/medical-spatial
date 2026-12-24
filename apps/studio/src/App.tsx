@@ -24,12 +24,13 @@ import {
   SunIcon,
   UploadIcon,
 } from "lucide-react"
-import type {
-  ArtifactRef,
-  CasePackageSummary,
-  DraftRecord,
-  ProjectSummary,
-  ReviewRequestRecord,
+import {
+  type ArtifactRef,
+  type CasePackageSummary,
+  type DraftRecord,
+  type ProjectSummary,
+  type ReviewRequestRecord,
+  sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { ConnectionDialog } from "@/components/ConnectionDialog"
 import { CreateProjectDialog } from "@/components/CreateProjectDialog"
@@ -1264,7 +1265,10 @@ function StudioWorkbenchShell({
           .catch((err) => {
             console.warn(
               "Background case package prepare could not start:",
-              err instanceof Error ? err.message : String(err),
+              sanitizePublicMessage(
+                err instanceof Error ? err.message : String(err),
+                "Background prepare failed.",
+              ),
             )
           })
       }

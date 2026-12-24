@@ -283,6 +283,14 @@ function createDirectoryMockFetch(options: {
       description: string
       scriptFile: string
       cliPreview: string
+      params?: Array<{
+        name: string
+        label: string
+        type: "select" | "text"
+        default?: string
+        placeholder?: string
+        options?: Array<{ value: string; label: string }>
+      }>
     }>
   }>
   onCaseAction?: (
@@ -306,7 +314,8 @@ function createDirectoryMockFetch(options: {
   onScriptJobPoll?: (
     jobId: string,
     callIndex: number,
-  ) => Response | null | undefined
+    signal?: AbortSignal | null,
+  ) => Response | Promise<Response> | null | undefined
   onProjectCreate?: (
     input: Record<string, unknown>,
     callIndex: number,
@@ -524,9 +533,10 @@ function createDirectoryMockFetch(options: {
     const scriptJobMatch = /^\/v1\/cases\/jobs\/([^/]+)$/.exec(url.pathname)
     if (method === "GET" && scriptJobMatch) {
       scriptJobPollCount += 1
-      const custom = options.onScriptJobPoll?.(
+      const custom = await options.onScriptJobPoll?.(
         decodeURIComponent(scriptJobMatch[1]),
         scriptJobPollCount,
+        init?.signal ?? null,
       )
       if (custom) return custom
       return json({
@@ -2589,6 +2599,231 @@ describe("B1 Unified Research Directory Home (Prototype C) & Launcher Alignment"
         container.querySelector('[data-testid="directory-script-row-case-b"]')
           ?.textContent,
       ).toContain("已就绪")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("preserves drawer input focus and in-flight job polling across background CasePackage poll re-renders and retries transient 5xx job polls", async () => {
+    vi.useFakeTimers()
+    let pollAbortedCount = 0
+    let releasePoll1!: () => void
+    const poll1Deferred = new Promise<void>((resolve) => {
+      releasePoll1 = resolve
+    })
+    let caseListVersion = 0
+
+    const mock = createDirectoryMockFetch({
+      projects: [],
+      casePackages: [
+        makeCrlmCasePackage({
+          cacheStatus: "downloading",
+          progress: {
+            ...makeCrlmCasePackage().progress,
+            verifiedFiles: 50,
+            percent: 35,
+          },
+        }),
+        makeSyntheticCasePackage(),
+      ],
+      aiScripts: [
+        {
+          id: "case-focus",
+          title: "焦点保活脚本案例",
+          organ: "肝脏",
+          modality: "CT",
+          source: "examples/case-focus",
+          summary: "验证后台轮询重渲染不打断焦点与脚本作业轮询",
+          uvEnv: "env-focus",
+          studyReady: false,
+          studioProjectId: null,
+          studioVolumeId: null,
+          meshCount: 0,
+          scripts: [
+            {
+              id: "run-focus",
+              stage: "predict",
+              label: "运行焦点测试脚本",
+              description: "带文本参数的 uv 脚本",
+              scriptFile: "focus.py",
+              cliPreview: "uv run focus.py",
+              params: [
+                {
+                  name: "tag",
+                  label: "运行标签",
+                  type: "text",
+                  default: "baseline",
+                  placeholder: "输入标签",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      onListCasePackages: () => {
+        caseListVersion += 1
+        const pct = Math.min(90, 35 + (caseListVersion - 1) * 15)
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            operationId: "casePackages.list",
+            data: {
+              schemaVersion: 1,
+              items: [
+                makeCrlmCasePackage({
+                  cacheStatus: "downloading",
+                  progress: {
+                    ...makeCrlmCasePackage().progress,
+                    verifiedFiles: 50 + caseListVersion * 10,
+                    percent: pct,
+                  },
+                }),
+                makeSyntheticCasePackage(),
+              ],
+              totalCount: 2,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      },
+      onScriptRun: (caseId, scriptId) =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              jobId: "job-focus-1",
+              kind: "case-script",
+              caseId,
+              scriptId,
+              status: "running",
+              progress: 20,
+              phase: "predict",
+              message: "Running",
+              logs: ["[focus] started"],
+              result: null,
+              error: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      onScriptJobPoll: async (jobId, idx, signal) => {
+        let settled = false
+        signal?.addEventListener("abort", () => {
+          if (!settled) pollAbortedCount += 1
+        })
+        if (idx === 1) {
+          await poll1Deferred
+          settled = true
+          // Return transient 503 to verify retry continues polling
+          return new Response(
+            JSON.stringify({ ok: false, error: { message: "Temporary 503" } }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          )
+        }
+        settled = true
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              jobId,
+              kind: "case-script",
+              caseId: "case-focus",
+              scriptId: "run-focus",
+              status: "succeeded",
+              progress: 100,
+              phase: "done",
+              message: "Done",
+              logs: ["[focus] started", "[focus] succeeded after 503 retry"],
+              result: null,
+              error: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      },
+    })
+
+    const pump = async (rounds = 6) => {
+      for (let i = 0; i < rounds; i += 1) {
+        await act(async () => {
+          await Promise.resolve()
+        })
+      }
+    }
+
+    try {
+      window.history.replaceState(null, "", "/?filter=scripts")
+      await act(async () => {
+        root.render(
+          <App
+            apiBaseUrl="http://127.0.0.1:43221"
+            initialWorkspaceId="ws-b1-test"
+            initialToken="tok-b1"
+            fetchImpl={mock.fetchImpl}
+          />,
+        )
+      })
+      await pump(10)
+
+      // Open drawer & move focus into the script's text <input>
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="directory-script-open-drawer-case-focus"]',
+          )
+          ?.click()
+      })
+      await pump()
+
+      const paramInput = container.querySelector<HTMLInputElement>(
+        '[data-testid="ai-script-card-run-focus"] input',
+      )
+      expect(paramInput).not.toBeNull()
+      paramInput!.focus()
+      expect(document.activeElement).toBe(paramInput)
+
+      // Start running job -> first poll starts at 650ms and stays in-flight across the 1200ms CasePackage poll tick
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="ai-script-run-run-focus"]',
+          )
+          ?.click()
+      })
+      await pump()
+      paramInput!.focus()
+      expect(document.activeElement).toBe(paramInput)
+
+      // Advance to 700ms so job poll #1 is in-flight, then advance to 1400ms so background CasePackage poll triggers a parent re-render
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700)
+      })
+      expect(mock.getScriptJobPollCount()).toBe(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700)
+      })
+      expect(mock.getListCasePackagesCount()).toBeGreaterThanOrEqual(2)
+
+      // Focus MUST remain on paramInput (never yanked back to close button) and job poll #1 MUST NOT have been aborted!
+      expect(document.activeElement).toBe(paramInput)
+      expect(pollAbortedCount).toBe(0)
+
+      // Release job poll #1 (returns transient 503) -> drawer MUST retry poll #2 and complete cleanly
+      releasePoll1()
+      await pump()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700)
+      })
+      await pump(10)
+
+      expect(mock.getScriptJobPollCount()).toBe(2)
+      expect(pollAbortedCount).toBe(0)
+      expect(document.activeElement).toBe(paramInput)
+      expect(
+        container.querySelector('[data-testid="ai-script-drawer-logs"]')
+          ?.textContent,
+      ).toContain("succeeded after 503 retry")
     } finally {
       vi.useRealTimers()
     }

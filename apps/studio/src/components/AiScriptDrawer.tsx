@@ -146,10 +146,23 @@ export function AiScriptDrawer({
   const requestAbortRef = React.useRef<AbortController | null>(null)
   const activeScopeRef = React.useRef<string>(caseScopeKey)
   const startingScriptRef = React.useRef(false)
+  const onCloseRef = React.useRef(onClose)
+  onCloseRef.current = onClose
 
   const buildHeaders = React.useCallback(
-    (json = false) => buildStudioAuthHeaders(connection, json),
-    [connection],
+    (json = false) =>
+      buildStudioAuthHeaders(
+        {
+          baseUrl,
+          workspaceId,
+          ...(connection.token ? { token: connection.token } : {}),
+          ...(connection.sessionToken
+            ? { sessionToken: connection.sessionToken }
+            : {}),
+        },
+        json,
+      ),
+    [baseUrl, workspaceId, connection.token, connection.sessionToken],
   )
 
   // Clear source cache and params when workspace or auth scope changes
@@ -190,7 +203,7 @@ export function AiScriptDrawer({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault()
-        onClose()
+        onCloseRef.current()
         return
       }
       if (event.key !== "Tab") return
@@ -228,12 +241,14 @@ export function AiScriptDrawer({
         prev.focus({ preventScroll: true })
       }
     }
-  }, [open, caseItem?.id, onClose])
+  }, [open, caseItem?.id])
 
   const notifyJobSucceeded = React.useCallback(async () => {
     await onWorkspaceMutated()
     await onScriptCompleted?.()
   }, [onScriptCompleted, onWorkspaceMutated])
+  const notifyJobSucceededRef = React.useRef(notifyJobSucceeded)
+  notifyJobSucceededRef.current = notifyJobSucceeded
 
   const jobForCurrentCase =
     caseItem && activeJob && activeJob.caseId === caseItem.id ? activeJob : null
@@ -260,29 +275,34 @@ export function AiScriptDrawer({
           `${baseUrl}/v1/cases/jobs/${encodeURIComponent(jobId)}`,
           { headers: buildHeaders(), signal: controller.signal },
         )
-        if (!res.ok || controller.signal.aborted) return
-        const body = (await res.json()) as {
-          ok?: boolean
-          data?: AiScriptJobRecord
-        }
-        if (
-          !body.ok ||
-          !body.data ||
-          controller.signal.aborted ||
-          activeScopeRef.current !== capturedScope
-        ) {
-          return
-        }
-        setActiveJob(body.data)
-        if (body.data.status === "succeeded") {
-          await notifyJobSucceeded()
-          return
-        }
-        if (
-          body.data.status === "failed" ||
-          body.data.status === "cancelled"
-        ) {
-          return
+        if (controller.signal.aborted) return
+        if (!res.ok) {
+          // Stop polling on 4xx client/auth errors; retry transient 5xx responses
+          if (res.status >= 400 && res.status < 500) return
+        } else {
+          const body = (await res.json()) as {
+            ok?: boolean
+            data?: AiScriptJobRecord
+          }
+          if (
+            !body.ok ||
+            !body.data ||
+            controller.signal.aborted ||
+            activeScopeRef.current !== capturedScope
+          ) {
+            return
+          }
+          setActiveJob(body.data)
+          if (body.data.status === "succeeded") {
+            await notifyJobSucceededRef.current()
+            return
+          }
+          if (
+            body.data.status === "failed" ||
+            body.data.status === "cancelled"
+          ) {
+            return
+          }
         }
       } catch (err) {
         if (controller.signal.aborted || isAbortError(err)) return
@@ -314,7 +334,6 @@ export function AiScriptDrawer({
     baseUrl,
     buildHeaders,
     fetchFn,
-    notifyJobSucceeded,
   ])
 
   React.useEffect(() => {
