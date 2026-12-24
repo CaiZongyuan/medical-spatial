@@ -579,6 +579,11 @@ export class ViewerController {
 
   private segments: InternalSegment[] = []
   private selectedSegmentId: string | null = null
+  private pendingRecoverySegmentOverrides: {
+    readonly openGeneration: number
+    readonly overrides: PinnedRecoverySnapshot["segmentOverrides"]
+    readonly selectedSegmentId: string | null
+  } | null = null
   private overlayRevision = 0
   private orientationLabelsSyncedForVolume = false
 
@@ -1125,6 +1130,7 @@ export class ViewerController {
       existing.overlayCanvas.width = 0
       existing.overlayCanvas.height = 0
       this.releasePlanePool(existing)
+      this.lastRenderedStageRgba[config.plane] = null
     }
     const nextBinding = this.createPlaneBinding(config.plane, config.element)
     if (existing) {
@@ -1834,11 +1840,19 @@ export class ViewerController {
     const gen = this.openGeneration
     const signal = this.activeOpenAbort?.signal
 
-    // Fast path: pinned sharedVolumeData is still intact in CPU memory for the exact pinned revision
+    // Fast path: pinned CPU data (shared volume OR intact active slice in axial-bounded mode)
+    // is still intact for the exact pinned revision — recover without re-opening or re-fetching.
+    const targetZ =
+      pinned.crosshairVoxel?.[2] ?? this.crosshairVoxel?.[2] ?? null
+    const hasIntactCpuState =
+      this.sharedVolumeData !== null ||
+      (this.volumeBackingStage === "axial-bounded" &&
+        targetZ !== null &&
+        this.isAxialSliceAvailable(targetZ))
     const samePinnedVolume =
       this.volumeRef?.id === pinned.session.volume.id &&
       this.volumeRef?.revision === pinned.session.volume.revision &&
-      this.sharedVolumeData !== null &&
+      hasIntactCpuState &&
       this.dimensionsXYZ !== null
 
     if (samePinnedVolume) {
@@ -1859,6 +1873,7 @@ export class ViewerController {
         }
       }
       this.selectedSegmentId = pinned.selectedSegmentId
+      this.overlayRevision += 1
 
       this.interactive = true
       this.stage = pinned.wasMprReady ? "mpr-ready" : "first-frame-ready"
@@ -1918,15 +1933,27 @@ export class ViewerController {
     this.windowPresetId = pinned.windowPresetId
     this.layout = pinned.layout
     this.applyLayoutToDom()
-    for (const ov of pinned.segmentOverrides) {
-      const seg = this.findSegment(ov.segmentId)
-      if (seg) {
-        seg.visible = ov.visible
-        seg.opacity = ov.opacity
-        seg.colorRgb = [...ov.colorRgb]
+    if (this.segments.length > 0) {
+      for (const ov of pinned.segmentOverrides) {
+        const seg = this.findSegment(ov.segmentId)
+        if (seg) {
+          seg.visible = ov.visible
+          seg.opacity = ov.opacity
+          seg.colorRgb = [...ov.colorRgb]
+        }
+      }
+      this.selectedSegmentId = pinned.selectedSegmentId
+      this.overlayRevision += 1
+    } else if (
+      pinned.segmentationRef &&
+      (pinned.segmentOverrides.length > 0 || pinned.selectedSegmentId !== null)
+    ) {
+      this.pendingRecoverySegmentOverrides = {
+        openGeneration: this.openGeneration,
+        overrides: pinned.segmentOverrides,
+        selectedSegmentId: pinned.selectedSegmentId,
       }
     }
-    this.selectedSegmentId = pinned.selectedSegmentId
     this.applyWindowLevelToViewports()
     this.syncCrosshairToViewports()
     this.emit()
@@ -2421,6 +2448,9 @@ export class ViewerController {
     if (this.stage === "hydrating-mpr" && this.mprReadyPromise) {
       return this.mprReadyPromise
     }
+    if (!this.resolveMprReady) {
+      this.resetMprReadyPromise()
+    }
     void this.runStage2Hydration(
       this.activeSession,
       this.activeOpenAbort.signal,
@@ -2527,7 +2557,8 @@ export class ViewerController {
     }
 
     const activeZ = this.crosshairVoxel?.[2] ?? null
-    this.scheduler.reset({ clearCache: true })
+    this.scheduler.cancelBackgroundRequests()
+    this.scheduler.clearCache()
     this.scheduler.setCacheEnabled(false)
     if (activeZ !== null) {
       this.scheduler.markDisplayed(activeZ)
@@ -2570,6 +2601,7 @@ export class ViewerController {
     const grid = this.grid
     const [nx, ny, nz] = grid.dimensionsXYZ
 
+    this.lastError = null
     this.stage = "hydrating-mpr"
     this.emit()
 
@@ -2900,7 +2932,7 @@ export class ViewerController {
                   signal,
                 }),
             )
-            if (this.isStaleOrAborted(gen, signal)) return
+            if (this.isStaleOrAborted(gen, signal) || seg.volumeMask) return
             seg.axialSliceMasks.set(zSlice, sliceMask.maskU8)
           }),
         )
@@ -2972,6 +3004,7 @@ export class ViewerController {
             )
             if (this.isStaleOrAborted(gen, signal)) return
             seg.volumeMask = volMask
+            seg.axialSliceMasks.clear()
           }),
         )
       }
@@ -3021,15 +3054,35 @@ export class ViewerController {
       (segDesc.approvedHead ? "approved-segmentation" : "reference-segmentation")
 
     const prevById = new Map(this.segments.map((s) => [s.segmentId, s]))
+    const pendingOverrides =
+      this.pendingRecoverySegmentOverrides &&
+      this.pendingRecoverySegmentOverrides.openGeneration === this.openGeneration
+        ? this.pendingRecoverySegmentOverrides
+        : null
+    const overrideById = pendingOverrides
+      ? new Map(pendingOverrides.overrides.map((o) => [o.segmentId, o]))
+      : null
+    if (pendingOverrides) {
+      this.selectedSegmentId = pendingOverrides.selectedSegmentId
+      this.pendingRecoverySegmentOverrides = null
+    }
+
     this.segments = segDesc.segments.map((desc) => {
       const prev = prevById.get(desc.segmentId)
+      const ov = overrideById?.get(desc.segmentId)
+      const volumeMask = prev?.volumeMask ?? null
       return {
         segmentId: desc.segmentId,
         segmentNumber: desc.segmentNumber,
         label: desc.label,
-        colorRgb: prev ? [...prev.colorRgb] : [...desc.colorRgb],
-        visible: prev ? prev.visible : (desc.visible ?? true),
+        colorRgb: ov
+          ? [...ov.colorRgb]
+          : prev
+            ? [...prev.colorRgb]
+            : [...desc.colorRgb],
+        visible: ov ? ov.visible : prev ? prev.visible : (desc.visible ?? true),
         opacity:
+          ov?.opacity ??
           prev?.opacity ??
           desc.opacity ??
           (desc.segmentNumber === 1 ? 0.36 : 0.76),
@@ -3038,14 +3091,17 @@ export class ViewerController {
         volumeMl: desc.volumeMl,
         bboxIjk: desc.bboxIjk ? [...desc.bboxIjk] : null,
         previewMeshBytes: desc.previewMeshBytes ?? null,
-        volumeMask: prev?.volumeMask ?? null,
-        axialSliceMasks: prev?.axialSliceMasks ?? new Map(),
+        volumeMask,
+        axialSliceMasks: volumeMask
+          ? new Map<number, Uint8Array>()
+          : (prev?.axialSliceMasks ?? new Map()),
       }
     })
     this.overlayRevision += 1
   }
 
   private commitAxialSliceIntoSharedVolume(slice: ViewerAxialSliceData): void {
+    this.applySliceQuality(slice)
     if (!this.dimensionsXYZ || !this.sharedVolumeData || !this.hydratedSlices) return
     const [nx, ny] = this.dimensionsXYZ
     const z = slice.sliceIndex
@@ -3306,7 +3362,11 @@ export class ViewerController {
     }
 
     if (!this.sharedVolumeData) {
-      this.scheduler.getCachedSlice(nextZ)
+      const cached = this.scheduler.getCachedSlice(nextZ)
+      if (cached) {
+        this.applySliceQuality(cached)
+        this.recordAxialSlice(cached)
+      }
     }
     this.scheduler.cancelSupersededUserRequests(nextZ)
     this.syncCrosshairToViewports()
@@ -3409,8 +3469,9 @@ export class ViewerController {
       this.applySliceQuality(validSlice)
       this.recordAxialSlice(validSlice)
 
+      let loadedNewMasks = false
       if (this.segmentationRef && dataSource.readSegmentMaskSlice) {
-        await this.loadMissingAxialMaskSlices(
+        loadedNewMasks = await this.loadMissingAxialMaskSlices(
           session,
           this.segmentationRef,
           targetZ,
@@ -3430,11 +3491,9 @@ export class ViewerController {
         this.crosshairVoxel[1],
         targetZ,
       ]
-      if (!cachedHit) {
-        this.scheduler.markDisplayed(targetZ)
-      }
+      this.scheduler.markDisplayed(targetZ)
       this.capturePinnedRecoverySnapshot()
-      if (!cachedHit) {
+      if (!cachedHit || loadedNewMasks) {
         this.evaluateResourceBudget()
       }
       this.syncCrosshairToViewports()
@@ -3461,9 +3520,10 @@ export class ViewerController {
     segRef: ArtifactRef,
     targetZ: number,
     gen: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const readMaskSlice = session.dataSource.readSegmentMaskSlice
-    if (!readMaskSlice) return
+    if (!readMaskSlice) return false
+    let loadedAny = false
     await Promise.all(
       this.segments.map(async (seg) => {
         if (seg.volumeMask || seg.axialSliceMasks.has(targetZ)) return
@@ -3477,15 +3537,17 @@ export class ViewerController {
                 signal: this.activeOpenAbort?.signal,
               }),
           )
-          if (gen === this.openGeneration && !this.disposed) {
+          if (gen === this.openGeneration && !this.disposed && !seg.volumeMask) {
             seg.axialSliceMasks.set(targetZ, maskSlice.maskU8)
             this.overlayRevision += 1
+            loadedAny = true
           }
         } catch {
           // Non-fatal if mask slice read is aborted by a newer jump
         }
       }),
     )
+    return loadedAny
   }
 
   private prefetchAdjacentSlices(
@@ -3528,8 +3590,14 @@ export class ViewerController {
             ) {
               return
             }
+            const prevQuality = this.frameQuality
+            this.applySliceQuality(valid)
             this.recordAxialSlice(valid)
             this.evaluateResourceBudget()
+            if (this.frameQuality !== prevQuality) {
+              this.renderOverlays()
+              this.emit()
+            }
           })
           .catch(() => {})
       }
@@ -4035,13 +4103,14 @@ export class ViewerController {
           : "rgba(150, 174, 200, 0.85)"
       ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace"
       ctx.textAlign = "center"
-      ctx.fillText(
+      const inactiveLabel =
         this.geometryCapability === "2d-only"
           ? `${plane.toUpperCase()} · 2D Only — 3D Quantitative Disabled`
-          : `${plane.toUpperCase()} · Hydrating shared volume (${this.hydratedSliceCount}/${nz})...`,
-        width / 2,
-        height / 2,
-      )
+          : this.volumeBackingStage === "axial-bounded" &&
+              this.stage !== "hydrating-mpr"
+            ? `${plane.toUpperCase()} · MPR paused (axial-bounded)`
+            : `${plane.toUpperCase()} · Hydrating shared volume (${this.hydratedSliceCount}/${nz})...`
+      ctx.fillText(inactiveLabel, width / 2, height / 2)
       return
     }
 
@@ -4907,6 +4976,7 @@ export class ViewerController {
     this.sliceRescale = []
     this.segments = []
     this.selectedSegmentId = null
+    this.pendingRecoverySegmentOverrides = null
     this.overlayRevision += 1
     this.orientationLabelsSyncedForVolume = false
     this.crosshairVoxel = null

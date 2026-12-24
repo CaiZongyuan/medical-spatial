@@ -500,6 +500,21 @@ function buildMprUrl(hostOrigin, cfg) {
   url.searchParams.set("segRef", `${cfg.segmentationRef.id}@${cfg.segmentationRef.revision}`)
   url.searchParams.set("landmark", cfg.landmarkVoxel.join(","))
   url.searchParams.set("sessionToken", cfg.sessionToken)
+  if (cfg.hydrateMpr === false) {
+    url.searchParams.set("hydrateMpr", "false")
+  }
+  if (cfg.layout) {
+    url.searchParams.set("layout", cfg.layout)
+  }
+  if (cfg.volumeBackingMode) {
+    url.searchParams.set("volumeBackingMode", cfg.volumeBackingMode)
+  }
+  if (cfg.axialSliceCacheBudgetBytes) {
+    url.searchParams.set(
+      "axialSliceCacheBudgetBytes",
+      String(cfg.axialSliceCacheBudgetBytes),
+    )
+  }
   return url.toString()
 }
 
@@ -2020,21 +2035,47 @@ async function runPressureControlsSuite({
 }) {
   console.log("[ms60] PHASE 5: Resource Pressure Controls (80% eviction / foreground reserve / 2 GiB floor)...")
 
-  // 5A. 80% Cache Eviction Watermark on live ViewerController
+  // 5A. 80% Cache Eviction Watermark on live ViewerController (bounded-lazy-mpr axial cache)
+  // After C2 eliminated 2x scheduler slice duplication in shared-volume MPR, unpinned slice
+  // caches live in bounded-lazy-mpr Stage 1, so we populate 24 real CT slices and trigger 80% eviction.
   const ctx = await browser.newContext({
     viewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
     deviceScaleFactor: DEVICE_SCALE_FACTOR,
   })
   const page = await ctx.newPage()
-  await page.goto(buildMprUrl(hostOrigin, basicConfig), { waitUntil: "domcontentloaded" })
-  await waitForMprReady(page)
+  await page.goto(
+    buildMprUrl(hostOrigin, {
+      ...basicConfig,
+      hydrateMpr: false,
+      layout: "axial",
+      volumeBackingMode: "bounded-lazy-mpr",
+    }),
+    { waitUntil: "domcontentloaded" },
+  )
+  await page.waitForFunction(
+    () => {
+      const st = window.__MS_HOST_MPR__?.getState()
+      return st && (st.stage === "first-frame-ready" || st.stage === "error")
+    },
+    null,
+    { timeout: 60_000 },
+  )
 
   const cacheEviction80Pct = await page.evaluate(async () => {
+    const initSt = window.__MS_HOST_MPR__.getState()
+    const totalSlices = initSt.planes.axial.sliceCount
+    const activeZ = initSt.planes.axial.sliceIndex
+    const sliceCountToPopulate = Math.min(24, totalSlices)
+    const startZ = Math.max(0, Math.min(activeZ - 12, totalSlices - sliceCountToPopulate))
+    for (let z = startZ; z < startZ + sliceCountToPopulate; z += 1) {
+      await window.__MS_HOST_MPR__.setSlice("axial", z)
+    }
+    await window.__MS_HOST_MPR__.setSlice("axial", activeZ)
+
     const beforeSt = window.__MS_HOST_MPR__.getState()
     const beforeCache = beforeSt.telemetry.imageCacheBytes
-    const activeZ = beforeSt.planes.axial.sliceIndex
     // Set imageCacheBudgetBytes so current cache exceeds 80% watermark while keeping CPU/GPU comfortable
-    const tightCacheBudget = Math.max(4 * 1024 * 1024, Math.floor(beforeCache * 0.6))
+    const tightCacheBudget = Math.max(2 * 1024 * 1024, Math.floor(beforeCache * 0.6))
     const snap = await window.__MS_HOST_MPR__.setBudgetLimits({
       imageCacheBudgetBytes: tightCacheBudget,
       watermarkHighRatio: 0.8,
@@ -2052,6 +2093,8 @@ async function runPressureControlsSuite({
         typeof afterSt.crosshair?.hu === "number" &&
         Number.isFinite(afterSt.crosshair.hu),
       passed:
+        beforeSt.telemetry.sharedVolumeBytes === 0 &&
+        beforeCache > 0 &&
         snap.evictedUnpinnedCount > 0 &&
         snap.imageCacheBytes < beforeCache &&
         afterSt.planes.axial.sliceIndex === activeZ,

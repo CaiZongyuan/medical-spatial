@@ -176,7 +176,8 @@ export class SliceFetchScheduler<TSlice> {
 
   /**
    * Synchronous fast path for an axial cache hit: cancels superseded in-flight reads,
-   * updates target/displayed/pinned markers, touches LRU order, and returns the cached slice.
+   * updates target/pinned markers, touches LRU order, and returns the cached slice.
+   * Callers should invoke `markDisplayed(sliceIndex)` once any async overlay work settles.
    */
   consumeCachedTarget(sliceIndex: number): TSlice | undefined {
     if (this.disposed || this.lifecycleAbort.signal.aborted) {
@@ -189,7 +190,6 @@ export class SliceFetchScheduler<TSlice> {
     this.requestedCount += 1
     this.cacheHitCount += 1
     this.targetSlice = sliceIndex
-    this.finalDisplayedSlice = sliceIndex
     this.pinnedSlice = sliceIndex
     this.abortStaleInFlightExcept(sliceIndex)
     return cached

@@ -26,6 +26,20 @@ interface ProceduralVolumeOptions {
   readonly geometryCapability?: "3d-regular-grid" | "2d-only"
   readonly sliceQualityByZ?: ReadonlyMap<number, "verified-lossless" | "lossy-placeholder">
   readonly includeSegmentation?: boolean
+  readonly failSlicePredicate?: (z: number) => boolean
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 1500,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`waitForCondition timed out after ${timeoutMs}ms`)
+    }
+    await new Promise((r) => setTimeout(r, 2))
+  }
 }
 
 /**
@@ -163,6 +177,9 @@ function createProceduralFixture(opts: ProceduralVolumeOptions = {}) {
     },
     async readAxialSlice(_vol, z) {
       fetchedSlices.push(z)
+      if (opts.failSlicePredicate?.(z)) {
+        throw new Error(`Simulated transient failure at z=${z}`)
+      }
       return buildSlice(z)
     },
     ...(opts.useBatchReader
@@ -171,6 +188,9 @@ function createProceduralFixture(opts: ProceduralVolumeOptions = {}) {
             for (const z of indices) {
               fetchedSlices.push(z)
               batchFetchedSlices.push(z)
+              if (opts.failSlicePredicate?.(z)) {
+                throw new Error(`Simulated transient batch failure at z=${z}`)
+              }
             }
             return indices.map((z) => buildSlice(z))
           },
@@ -511,10 +531,15 @@ describe("@medical-spatial/imaging C2 zero-2x duplication & bounded-lazy-mpr", (
     // Only the 24 - 8 = 16 missing slices were fetched during promotion!
     expect(fixLazy.fetchedSlices.length - fetchesBeforePromotion).toBe(24 - 8)
 
-    // Exact pixel, HU, landmark, and integrity digest parity vs eager-shared!
+    // Exact pixel, HU, landmark, maskBufferBytes, and integrity digest parity vs eager-shared!
     const lazyProbes = lazyViewer.probePlaneLandmarks()
     const lazyDigest = lazyViewer.getDataIntegrityDigest()
     expect(lazyDigest).toEqual(eagerDigest)
+    // Dead 2D axialSliceMasks MUST be cleared once 3D volumeMask is loaded!
+    expect(tel.maskBufferBytes).toBe(eagerViewer.snapshot().telemetry.maskBufferBytes)
+    // Cumulative fetchMetrics (hits, evictions, completions) survive promotion without reset
+    expect(tel.fetchMetrics.evictedSliceCount).toBeGreaterThanOrEqual(2)
+    expect(tel.fetchMetrics.completedCount).toBeGreaterThanOrEqual(10)
     for (const plane of ["axial", "coronal", "sagittal"] as const) {
       expect(lazyProbes[plane].active).toBe(true)
       expect(lazyProbes[plane].worldLPS).toEqual(eagerProbes[plane].worldLPS)
@@ -661,7 +686,7 @@ describe("@medical-spatial/imaging C2 zero-2x duplication & bounded-lazy-mpr", (
     for (let z = 1; z <= 9; z += 1) {
       await viewer.setSlice("axial", z)
     }
-    await new Promise((r) => setTimeout(r, 15))
+    await waitForCondition(() => viewer.snapshot().telemetry.fetchMetrics.inFlightCount === 0)
     expect(viewer.snapshot().telemetry.sharedVolumeBytes).toBe(0)
     expect(viewer.snapshot().telemetry.imageCacheBytes).toBeLessThanOrEqual(
       budgetFor4Slices,
@@ -675,7 +700,12 @@ describe("@medical-spatial/imaging C2 zero-2x duplication & bounded-lazy-mpr", (
       -200,
     ]
     viewer.setCrosshair(worldZ0)
-    await new Promise((r) => setTimeout(r, 15))
+    await waitForCondition(
+      () =>
+        viewer.snapshot().crosshair?.voxelXYZ[2] === 0 &&
+        viewer.snapshot().crosshair?.hu === fix.expectedHuAt(fix.cx, fix.cy, 0) &&
+        viewer.snapshot().telemetry.fetchMetrics.inFlightCount === 0,
+    )
     expect(viewer.snapshot().crosshair?.voxelXYZ).toEqual([fix.cx, fix.cy, 0])
     expect(viewer.snapshot().crosshair?.hu).toBe(fix.expectedHuAt(fix.cx, fix.cy, 0))
     expect(viewer.snapshot().telemetry.sharedVolumeBytes).toBe(0)
@@ -683,22 +713,303 @@ describe("@medical-spatial/imaging C2 zero-2x duplication & bounded-lazy-mpr", (
       budgetFor4Slices,
     )
 
-    // Context loss & restore in axial-bounded mode preserves bounded backing stage (0 sharedVolumeBytes)
-    viewer.simulateContextLoss()
-    expect(viewer.snapshot().stage).toBe("context-lost")
-    const recovered = await viewer.restoreContext()
-    expect(recovered.stage).toBe("first-frame-ready")
-    expect(recovered.telemetry.volumeBackingMode).toBe("bounded-lazy-mpr")
-    expect(recovered.telemetry.volumeBackingStage).toBe("axial-bounded")
-    expect(recovered.telemetry.sharedVolumeBytes).toBe(0)
-    expect(recovered.crosshair?.voxelXYZ).toEqual([fix.cx, fix.cy, 0])
-    expect(recovered.crosshair?.hu).toBe(fix.expectedHuAt(fix.cx, fix.cy, 0))
-
     // Extreme tiny budget (< 1 slice): active displayed slice is NEVER evicted
     await viewer.setBudgetLimits({ imageCacheBudgetBytes: 64 })
     expect(viewer.snapshot().telemetry.pinnedResourceCount).toBe(1)
     expect(viewer.snapshot().telemetry.unpinnedResourceCount).toBe(0)
     expect(viewer.snapshot().crosshair?.hu).toBe(fix.expectedHuAt(fix.cx, fix.cy, 0))
+
+    viewer.dispose()
+    container.remove()
+  })
+
+  it("reuses Canvas2D binding.stageImgData.data directly with zero extra ImageData or Uint8ClampedArray allocations and paints exact axial-bounded overlay text", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    let createImageDataCalls = 0
+    const putImageDataByCanvas = new WeakMap<HTMLCanvasElement, ImageData>()
+    const overlayTexts: string[] = []
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+
+    HTMLCanvasElement.prototype.getContext = function patchedGetContext(
+      this: HTMLCanvasElement,
+      contextId: string,
+    ): unknown {
+      if (contextId !== "2d") return null
+      const canvas = this
+      return {
+        imageSmoothingEnabled: true,
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        font: "",
+        textAlign: "left",
+        clearRect() {},
+        fillRect() {},
+        save() {},
+        restore() {},
+        translate() {},
+        scale() {},
+        setTransform() {},
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fillText(text: string) {
+          overlayTexts.push(text)
+        },
+        createImageData(w: number, h: number) {
+          createImageDataCalls += 1
+          return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }
+        },
+        putImageData(imgData: ImageData) {
+          putImageDataByCanvas.set(canvas, imgData)
+        },
+        drawImage() {},
+      }
+    } as typeof HTMLCanvasElement.prototype.getContext
+
+    try {
+      const fix = createProceduralFixture({ dims: [32, 32, 8] })
+      const viewer = mountViewer({
+        container,
+        dataSource: fix.dataSource,
+        layout: "axial",
+        volumeBackingMode: "bounded-lazy-mpr",
+        prefetchRadius: 0,
+      })
+
+      await viewer.open(VOL_REF, { initialSliceIndex: 0 })
+      expect(createImageDataCalls).toBe(1)
+      expect(
+        overlayTexts.some((t) => t.includes("MPR paused (axial-bounded)")),
+      ).toBe(true)
+
+      let extraClampedAllocations = 0
+      const OrigUint8ClampedArray = globalThis.Uint8ClampedArray
+      globalThis.Uint8ClampedArray = new Proxy(OrigUint8ClampedArray, {
+        construct(target, args, newTarget) {
+          extraClampedAllocations += 1
+          return Reflect.construct(target, args, newTarget)
+        },
+      })
+
+      try {
+        for (let i = 0; i < 20; i += 1) {
+          viewer.setWindowLevel(400 + i * 10, 40 + i)
+        }
+        await viewer.setSlice("axial", 4)
+      } finally {
+        globalThis.Uint8ClampedArray = OrigUint8ClampedArray
+      }
+
+      expect(createImageDataCalls).toBe(1)
+      expect(extraClampedAllocations).toBe(0)
+
+      const hu4 = fix.expectedHuAt(fix.cx, fix.cy, 4)
+      const lowHu = 59 - 590 / 2
+      const expectedGray = Math.round(
+        Math.max(0, Math.min(1, (hu4 - lowHu) / 590)) * 255,
+      )
+      expect(viewer.getCanvasPixelRgba("axial", fix.cx, fix.cy)).toEqual([
+        expectedGray,
+        expectedGray,
+        expectedGray,
+        255,
+      ])
+
+      viewer.dispose()
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext
+      container.remove()
+    }
+  })
+
+  it("preserves frame-quality quantitative guards on prefetched lossy-placeholder slices across setCrosshairVoxel and hydrateMpr promotion", async () => {
+    // Case A: bounded-lazy-mpr with prefetchRadius=2 -> setCrosshairVoxel activates prefetched lossy slice
+    {
+      const container = document.createElement("div")
+      document.body.append(container)
+      const fix = createProceduralFixture({
+        dims: [16, 16, 12],
+        sliceQualityByZ: new Map([[4, "lossy-placeholder"]]),
+      })
+      const viewer = mountViewer({
+        container,
+        dataSource: fix.dataSource,
+        layout: "axial",
+        volumeBackingMode: "bounded-lazy-mpr",
+        prefetchRadius: 2,
+      })
+      await viewer.open(VOL_REF, { initialSliceIndex: 0 })
+      expect(viewer.snapshot().frameQuality).toBe("verified-lossless")
+
+      // Move to z=2 -> triggers background prefetch of z=3 and z=4 (lossy!)
+      await viewer.setSlice("axial", 2)
+      await waitForCondition(
+        () =>
+          fix.fetchedSlices.includes(4) &&
+          viewer.snapshot().telemetry.fetchMetrics.inFlightCount === 0,
+      )
+
+      // Activating cached slice z=4 via setCrosshairVoxel MUST keep quantitative ops blocked
+      viewer.setCrosshairVoxel([fix.cx, fix.cy, 4])
+      expect(viewer.snapshot().frameQuality).toBe("lossy-placeholder")
+      expect(
+        viewer.tryQuantitativeAction("measure-3d", () => 1).code,
+      ).toBe("FRAME_QUALITY_BLOCKED")
+
+      viewer.dispose()
+      container.remove()
+    }
+
+    // Case B: bounded-lazy-mpr with prefetchRadius=2 -> hydrateMpr() promotes prefetched lossy slice into sharedVolumeData
+    {
+      const container = document.createElement("div")
+      document.body.append(container)
+      const fix = createProceduralFixture({
+        dims: [16, 16, 12],
+        sliceQualityByZ: new Map([[4, "lossy-placeholder"]]),
+      })
+      const viewer = mountViewer({
+        container,
+        dataSource: fix.dataSource,
+        layout: "axial",
+        volumeBackingMode: "bounded-lazy-mpr",
+        prefetchRadius: 2,
+      })
+      await viewer.open(VOL_REF, { initialSliceIndex: 0 })
+      await viewer.setSlice("axial", 2)
+      await waitForCondition(
+        () =>
+          fix.fetchedSlices.includes(4) &&
+          viewer.snapshot().telemetry.fetchMetrics.inFlightCount === 0,
+      )
+
+      // Promote to MPR while staying on z=2 (z=4 is promoted from scheduler cache into sharedVolumeData)
+      await viewer.hydrateMpr()
+      expect(viewer.snapshot().stage).toBe("mpr-ready")
+      expect(viewer.snapshot().frameQuality).toBe("lossy-placeholder")
+      expect(
+        viewer.tryQuantitativeAction("measure-3d", () => 1).code,
+      ).toBe("FRAME_QUALITY_BLOCKED")
+
+      viewer.dispose()
+      container.remove()
+    }
+  })
+
+  it("fast-path restoreContext() in axial-bounded and 2d-only preserves segment overrides, openGeneration, firstFrameCount===1, and performs 0 extra fetches", async () => {
+    for (const geometryCapability of ["3d-regular-grid", "2d-only"] as const) {
+      const container = document.createElement("div")
+      document.body.append(container)
+
+      const hasSeg = geometryCapability === "3d-regular-grid"
+      const fix = createProceduralFixture({
+        dims: [16, 16, 10],
+        geometryCapability,
+        includeSegmentation: hasSeg,
+      })
+      let firstFrameCallbacks = 0
+      const viewer = mountViewer({
+        container,
+        dataSource: fix.dataSource,
+        layout: "axial",
+        volumeBackingMode: "bounded-lazy-mpr",
+        prefetchRadius: 0,
+        onFirstFrame: () => {
+          firstFrameCallbacks += 1
+        },
+      })
+
+      await viewer.open(VOL_REF, {
+        segmentation: hasSeg ? SEG_REF : null,
+        initialCrosshairVoxel: [fix.cx, fix.cy, 3],
+      })
+      if (hasSeg) {
+        await waitForCondition(() => viewer.snapshot().segments.length === 1)
+        viewer.setSegmentVisibility("seg-center", false)
+        viewer.setSegmentOpacity("seg-center", 0.42)
+        viewer.setSegmentColor("seg-center", [12, 220, 180])
+        viewer.setSelectedSegment("seg-center")
+      }
+      viewer.setWindowLevel(320, 45)
+
+      const genBefore = viewer.snapshot().openGeneration
+      const fetchesBefore = fix.fetchedSlices.length
+
+      viewer.simulateContextLoss()
+      expect(viewer.snapshot().stage).toBe("context-lost")
+
+      const recovered = await viewer.restoreContext()
+      expect(recovered.stage).toBe("first-frame-ready")
+      expect(recovered.geometryCapability).toBe(geometryCapability)
+      expect(recovered.telemetry.volumeBackingStage).toBe("axial-bounded")
+      expect(recovered.telemetry.sharedVolumeBytes).toBe(0)
+      expect(recovered.openGeneration).toBe(genBefore)
+      expect(recovered.firstFrameCount).toBe(1)
+      expect(firstFrameCallbacks).toBe(1)
+      expect(fix.fetchedSlices.length).toBe(fetchesBefore)
+      expect(recovered.windowLevel).toEqual({
+        presetId: "custom",
+        width: 320,
+        level: 45,
+      })
+      expect(recovered.crosshair?.voxelXYZ).toEqual([fix.cx, fix.cy, 3])
+      expect(recovered.crosshair?.hu).toBe(fix.expectedHuAt(fix.cx, fix.cy, 3))
+      if (hasSeg) {
+        expect(recovered.selectedSegmentId).toBe("seg-center")
+        const seg = recovered.segments.find((s) => s.segmentId === "seg-center")
+        expect(seg?.visible).toBe(false)
+        expect(seg?.opacity).toBeCloseTo(0.42, 4)
+        expect(seg?.colorRgb).toEqual([12, 220, 180])
+      } else {
+        expect(recovered.capabilities.blockReasonCode).toBe("MISSING_3D_GEOMETRY")
+      }
+
+      viewer.dispose()
+      container.remove()
+    }
+  })
+
+  it("retries hydrateMpr() cleanly after a transient slice failure and resolves mpr-ready", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    let failSlice7 = true
+    const fix = createProceduralFixture({
+      dims: [16, 16, 12],
+      failSlicePredicate: (z) => failSlice7 && z === 7,
+    })
+
+    const viewer = mountViewer({
+      container,
+      dataSource: fix.dataSource,
+      layout: "axial",
+      volumeBackingMode: "bounded-lazy-mpr",
+      prefetchRadius: 0,
+    })
+
+    await viewer.open(VOL_REF, { initialSliceIndex: 2 })
+    expect(viewer.snapshot().telemetry.volumeBackingStage).toBe("axial-bounded")
+
+    // First hydrateMpr() fails transiently at z=7
+    await expect(viewer.hydrateMpr()).rejects.toThrow(/Simulated transient failure/)
+    expect(viewer.snapshot().stage).toBe("error")
+    expect(viewer.snapshot().lastError?.code).toBe("MPR_HYDRATION_FAILED")
+
+    // Clear transient fault and retry hydrateMpr() -> must reset stale rejected promise and succeed!
+    failSlice7 = false
+    const mprEv = await viewer.hydrateMpr()
+    const st = viewer.snapshot()
+    expect(mprEv.sliceCount).toBe(12)
+    expect(st.stage).toBe("mpr-ready")
+    expect(st.lastError).toBeNull()
+    expect(st.telemetry.volumeBackingStage).toBe("shared-volume")
+    expect(st.telemetry.sharedVolumeBytes).toBe(fix.fullVolumeBytes)
+    expect(st.telemetry.imageCacheBytes).toBe(0)
+    expect(st.crosshair?.hu).toBe(fix.expectedHuAt(fix.cx, fix.cy, 2))
 
     viewer.dispose()
     container.remove()

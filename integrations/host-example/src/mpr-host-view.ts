@@ -20,8 +20,10 @@ import {
   type ViewerController,
   type ViewerDataSource,
   type ViewerErrorEvent,
+  type ViewerLayout,
   type ViewerProgressEvent,
   type ViewerState,
+  type VolumeBackingMode,
   type VolumeDataIntegritySummary,
   mountViewer,
 } from "@medical-spatial/imaging"
@@ -44,6 +46,9 @@ export interface MprHostConnectionConfig {
   readonly landmarkVoxel?: readonly [number, number, number]
   readonly initialSliceIndex?: number
   readonly hydrateMpr?: boolean
+  readonly layout?: ViewerLayout
+  readonly volumeBackingMode?: VolumeBackingMode
+  readonly axialSliceCacheBudgetBytes?: number
   readonly enableBatchRangeHydration?: boolean
   readonly windowWidth?: number
   readonly windowLevel?: number
@@ -129,6 +134,9 @@ export interface MprHostViewHandle {
       readonly initialSliceIndex?: number
       readonly hydrateMpr?: boolean
       readonly waitForMpr?: boolean
+      readonly layout?: ViewerLayout
+      readonly volumeBackingMode?: VolumeBackingMode
+      readonly axialSliceCacheBudgetBytes?: number
       readonly reuseViewer?: boolean
       readonly studySessionId?: string
       readonly projectId?: string | null
@@ -987,7 +995,14 @@ export function mountMprHostView(
 
   const mountFreshViewer = (
     dataSource: ViewerDataSource,
-    cfg?: { windowWidth?: number; windowLevel?: number; hydrateMpr?: boolean },
+    cfg?: {
+      windowWidth?: number
+      windowLevel?: number
+      hydrateMpr?: boolean
+      layout?: ViewerLayout
+      volumeBackingMode?: VolumeBackingMode
+      axialSliceCacheBudgetBytes?: number
+    },
   ): ViewerController => {
     if (viewer) {
       viewer.dispose()
@@ -1004,8 +1019,13 @@ export function mountMprHostView(
       container: viewerMountContainer,
       dataSource,
       signal: hostAbort.signal,
-      layout: "mpr-3plane",
+      layout: cfg?.layout ?? options.initialConfig?.layout ?? "mpr-3plane",
       autoHydrateMpr: cfg?.hydrateMpr ?? true,
+      volumeBackingMode:
+        cfg?.volumeBackingMode ?? options.initialConfig?.volumeBackingMode,
+      axialSliceCacheBudgetBytes:
+        cfg?.axialSliceCacheBudgetBytes ??
+        options.initialConfig?.axialSliceCacheBudgetBytes,
       windowWidth: cfg?.windowWidth ?? options.initialConfig?.windowWidth ?? 400,
       windowLevel: cfg?.windowLevel ?? options.initialConfig?.windowLevel ?? 40,
       onFirstFrame: (ev) => {
@@ -1040,6 +1060,9 @@ export function mountMprHostView(
       readonly initialSliceIndex?: number
       readonly hydrateMpr?: boolean
       readonly waitForMpr?: boolean
+      readonly layout?: ViewerLayout
+      readonly volumeBackingMode?: VolumeBackingMode
+      readonly axialSliceCacheBudgetBytes?: number
       readonly windowWidth?: number
       readonly windowLevel?: number
       readonly reuseViewer?: boolean
@@ -1056,6 +1079,9 @@ export function mountMprHostView(
         ? viewer
         : mountFreshViewer(dataSource, {
             hydrateMpr: openOpts?.hydrateMpr ?? true,
+            layout: openOpts?.layout,
+            volumeBackingMode: openOpts?.volumeBackingMode,
+            axialSliceCacheBudgetBytes: openOpts?.axialSliceCacheBudgetBytes,
             windowWidth: openOpts?.windowWidth,
             windowLevel: openOpts?.windowLevel,
           })
@@ -1072,6 +1098,8 @@ export function mountMprHostView(
         initialSliceIndex: openOpts?.initialSliceIndex,
         hydrateMpr: openOpts?.hydrateMpr ?? true,
         waitForMpr: openOpts?.waitForMpr ?? false,
+        volumeBackingMode: openOpts?.volumeBackingMode,
+        axialSliceCacheBudgetBytes: openOpts?.axialSliceCacheBudgetBytes,
       })
       renderStateToDom(state)
       return state
@@ -1119,6 +1147,12 @@ export function mountMprHostView(
       initialSliceIndex:
         override?.initialSliceIndex ?? options.initialConfig?.initialSliceIndex,
       hydrateMpr: override?.hydrateMpr ?? options.initialConfig?.hydrateMpr ?? true,
+      layout: override?.layout ?? options.initialConfig?.layout,
+      volumeBackingMode:
+        override?.volumeBackingMode ?? options.initialConfig?.volumeBackingMode,
+      axialSliceCacheBudgetBytes:
+        override?.axialSliceCacheBudgetBytes ??
+        options.initialConfig?.axialSliceCacheBudgetBytes,
       enableBatchRangeHydration:
         override?.enableBatchRangeHydration ??
         options.initialConfig?.enableBatchRangeHydration ??
@@ -1187,6 +1221,9 @@ export function mountMprHostView(
         initialSliceIndex: cfg.initialSliceIndex,
         hydrateMpr: cfg.hydrateMpr,
         waitForMpr: cfg.waitForMpr,
+        layout: cfg.layout,
+        volumeBackingMode: cfg.volumeBackingMode,
+        axialSliceCacheBudgetBytes: cfg.axialSliceCacheBudgetBytes,
         windowWidth: cfg.windowWidth,
         windowLevel: cfg.windowLevel,
         reuseViewer: cfg.reuseViewer,

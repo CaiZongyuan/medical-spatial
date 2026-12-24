@@ -86,6 +86,18 @@ const isCoreModeInitial = rawMode === "core"
 const isMprModeInitial = rawMode === "mpr"
 const mprSourceParam = params.get("source") === "synthetic" ? "synthetic" : "core"
 const mprHydrateParam = params.get("hydrateMpr") !== "false"
+const mprLayoutParam =
+  params.get("layout") === "axial" || params.get("layout") === "mpr-3plane"
+    ? (params.get("layout") as "axial" | "mpr-3plane")
+    : undefined
+const mprBackingModeParam =
+  params.get("volumeBackingMode") === "bounded-lazy-mpr" ||
+  params.get("volumeBackingMode") === "eager-shared"
+    ? (params.get("volumeBackingMode") as "bounded-lazy-mpr" | "eager-shared")
+    : undefined
+const mprAxialBudgetParam = params.get("axialSliceCacheBudgetBytes")
+  ? Number(params.get("axialSliceCacheBudgetBytes"))
+  : undefined
 const embedLazyParam = params.get("lazy") === "true"
 const embedAutoOpenParam =
   params.get("autoOpen") === "true" ||
@@ -126,6 +138,13 @@ const initialCoreConfig: Partial<CoreHostConnectionConfig> = {
 const initialMprConfig: Partial<MprHostConnectionConfig> = {
   ...initialCoreConfig,
   hydrateMpr: mprHydrateParam,
+  ...(mprLayoutParam ? { layout: mprLayoutParam } : {}),
+  ...(mprBackingModeParam ? { volumeBackingMode: mprBackingModeParam } : {}),
+  ...(mprAxialBudgetParam !== undefined &&
+  Number.isFinite(mprAxialBudgetParam) &&
+  mprAxialBudgetParam > 0
+    ? { axialSliceCacheBudgetBytes: mprAxialBudgetParam }
+    : {}),
 }
 
 const initialEmbedConfig: Partial<EmbedHostConnectionConfig> = {
