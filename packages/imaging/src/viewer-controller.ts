@@ -20,6 +20,7 @@ import {
   ResourceBudgetManager,
   type ResourceUsageInput,
 } from "./resource-budget.js"
+import { CornerstoneDistanceToolManager } from "./distance-tool.js"
 import { SliceFetchScheduler, isAbortLikeError } from "./slice-scheduler.js"
 import {
   DEFAULT_WINDOW_LEVEL_PRESETS,
@@ -31,6 +32,7 @@ import {
 import {
   DEFAULT_AXIAL_SLICE_CACHE_BUDGET_BYTES,
   type CapabilityBlockReasonCode,
+  type CoreDistanceMeasurementInput,
   type FirstFrameEvent,
   type FrameQuality,
   type GeometryCapability,
@@ -50,7 +52,9 @@ import {
   type ViewerCapabilities,
   type ViewerCrosshairState,
   type ViewerDataSource,
+  type ViewerDistanceMeasurementRecord,
   type ViewerErrorEvent,
+  type ViewerInteractionMode,
   type ViewerLayout,
   type ViewerLifecycleStage,
   type ViewerMaskVolumeData,
@@ -510,6 +514,7 @@ export class ViewerController {
   private readonly lifecycleAbort = new AbortController()
   private readonly scheduler: SliceFetchScheduler<ViewerAxialSliceData>
   private readonly budgetManager: ResourceBudgetManager
+  private readonly distanceTool: CornerstoneDistanceToolManager
   private readonly listeners = new Set<(state: ViewerState) => void>()
   private readonly driverLimits: WebGL2DriverLimits
   private readonly rootEl: HTMLDivElement
@@ -660,6 +665,27 @@ export class ViewerController {
       maxCacheBytes: this.budgetManager.getLimits().imageCacheBudgetBytes,
     })
     this.driverLimits = probeWebGL2DriverLimits()
+    this.distanceTool = new CornerstoneDistanceToolManager({
+      ownerId: `viewer-${this.instanceId}`,
+      getFrameId: () => this.grid?.spatial.frameId ?? null,
+      getVolumeRef: () => (this.volumeRef ? { ...this.volumeRef } : null),
+      getViewportElements: () =>
+        MPR_PLANES.map((p) => this.planeBindings.get(p)?.csEl).filter(
+          (el): el is HTMLDivElement => Boolean(el),
+        ),
+      getViewportIds: () =>
+        MPR_PLANES.map((p) => this.planeBindings.get(p)?.viewportId).filter(
+          (id): id is string => Boolean(id),
+        ),
+      getRenderingEngineId: () => this.renderingEngine?.id ?? null,
+      assertCanMeasure3D: () => this.assertQuantitativeActionAllowed("measure-3d"),
+      onCommitDistance: options.onCommitDistance,
+      onStateChange: () => {
+        if (this.disposed) return
+        this.renderOverlays()
+        this.emit()
+      },
+    })
 
     this.rootEl = document.createElement("div")
     this.rootEl.className = "ms-viewer-root"
@@ -970,6 +996,21 @@ export class ViewerController {
           dragStartY = ev.clientY
           startWidth = this.windowWidth
           startLevel = this.windowLevel
+          return
+        }
+
+        // In "length" interaction mode, suppress hostEl left-click crosshair jump so it
+        // NEVER conflicts with @cornerstonejs/tools LengthTool mousedown + 400ms double-click tolerance.
+        if (this.distanceTool.getInteractionMode() === "length") {
+          if (this.renderMode !== "cornerstone-webgl2" && this.grid) {
+            const rect = binding.hostEl.getBoundingClientRect()
+            const cx = ev.clientX - rect.left
+            const cy = ev.clientY - rect.top
+            const world = this.canvasPointToWorldLPS(binding, cx, cy)
+            if (world) {
+              this.distanceTool.handleFallbackPointPick(world)
+            }
+          }
           return
         }
 
@@ -3247,6 +3288,7 @@ export class ViewerController {
 
     this.renderMode = "cornerstone-webgl2"
     this.attachWebglContextListeners()
+    this.distanceTool.attachCornerstoneViewports(engine.id, viewportIds)
     engine.resize(true, false)
 
     const worldLPS = this.crosshairVoxel
@@ -3271,6 +3313,33 @@ export class ViewerController {
   }
 
   // --- Public View & Interaction Controls (all strictly non-mutating) ---
+
+  setInteractionMode(mode: ViewerInteractionMode): void {
+    if (this.disposed) return
+    this.distanceTool.setInteractionMode(mode)
+  }
+
+  getInteractionMode(): ViewerInteractionMode {
+    return this.distanceTool.getInteractionMode()
+  }
+
+  cancelActiveDistancePick(): void {
+    if (this.disposed) return
+    this.distanceTool.cancelPendingPick()
+  }
+
+  hydrateCoreDistanceMeasurements(
+    measurements: readonly CoreDistanceMeasurementInput[],
+  ): readonly ViewerDistanceMeasurementRecord[] {
+    if (this.disposed) {
+      throw new ViewerCapabilityError(
+        "VIEWER_NOT_READY",
+        "measure-3d",
+        "Viewer has been disposed.",
+      )
+    }
+    return this.distanceTool.hydrateCoreMeasurements(measurements)
+  }
 
   setWindowLevel(width: number, level: number): void
   setWindowLevel(viewportId: string, width: number, level: number): void
@@ -4427,6 +4496,64 @@ export class ViewerController {
     ctx.lineTo(width, cy)
     ctx.stroke()
 
+    // Draw Preview & Core-committed distance measurements on overlayCanvas in Canvas2D fallback mode
+    if (this.grid && this.renderMode !== "cornerstone-webgl2") {
+      const worldToOverlayPx = (worldPt: Vec3): [number, number] => {
+        const vox = worldLPSToVoxel(this.grid!, worldPt)
+        const u = plane === "sagittal" ? vox[1] : vox[0]
+        const v = plane === "axial" ? vox[1] : nz - 1 - vox[2]
+        return [
+          width / 2 + binding.pan[0] + ((u + 0.5) / sliceW - 0.5) * width * binding.zoom,
+          height / 2 + binding.pan[1] + ((v + 0.5) / sliceH - 0.5) * height * binding.zoom,
+        ]
+      }
+      for (const meas of this.distanceTool.getMeasurements()) {
+        const [ax, ay] = worldToOverlayPx(meas.pointALps)
+        const [bx, by] = worldToOverlayPx(meas.pointBLps)
+        const isCommitted = meas.status === "committed"
+        ctx.save()
+        ctx.strokeStyle = isCommitted ? "#34d399" : "#f59e0b"
+        ctx.fillStyle = isCommitted ? "#34d399" : "#f59e0b"
+        ctx.lineWidth = 2
+        ctx.setLineDash(isCommitted ? [] : [6, 4])
+        ctx.beginPath()
+        ctx.moveTo(ax, ay)
+        ctx.lineTo(bx, by)
+        ctx.stroke()
+        ctx.setLineDash([])
+        for (const [px, py] of [
+          [ax, ay],
+          [bx, by],
+        ] as const) {
+          ctx.beginPath()
+          ctx.arc(px, py, 3.5, 0, Math.PI * 2)
+          ctx.fill()
+        }
+        const tag =
+          isCommitted && meas.measurementRef
+            ? `Core [${meas.measurementRef.id}@${meas.measurementRef.revision}]`
+            : "Preview"
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace"
+        ctx.textAlign = "left"
+        ctx.fillText(
+          `${tag} ${meas.distanceMm.toFixed(2)} ${meas.unit}`,
+          (ax + bx) / 2 + 6,
+          (ay + by) / 2 - 6,
+        )
+        ctx.restore()
+      }
+      const pendingA = this.distanceTool.getPendingFallbackStartLPS()
+      if (pendingA) {
+        const [ax, ay] = worldToOverlayPx(pendingA)
+        ctx.save()
+        ctx.fillStyle = "#f59e0b"
+        ctx.beginPath()
+        ctx.arc(ax, ay, 4, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+      }
+    }
+
     // Orientation markers
     ctx.fillStyle = "#ffe596"
     ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace"
@@ -4666,6 +4793,7 @@ export class ViewerController {
       if (!binding.listenerAbort.signal.aborted) count += 1
     }
     count += this.attachedWebglCanvases.length + this.pendingContextRestoreCount
+    count += this.distanceTool.getActiveListenerCount()
     return count
   }
 
@@ -4744,6 +4872,12 @@ export class ViewerController {
       gpuUtilizationRatio: budgetSnap.gpuUtilizationRatio,
       activeViewportCount,
       activeListenerCount: this.countActiveListeners(),
+      activeToolAnnotationCount: this.disposed
+        ? 0
+        : this.distanceTool.getActiveAnnotationCount(),
+      activeToolGroupCount: this.disposed
+        ? 0
+        : this.distanceTool.getActiveToolGroupCount(),
       contextLossCount: this.contextLossCount,
       contextRecoveryCount: this.contextRecoveryCount,
       hydratedSliceCount: this.getLoadedSliceCount(),
@@ -4839,6 +4973,8 @@ export class ViewerController {
     return {
       stage: this.stage,
       layout: this.layout,
+      interactionMode: this.distanceTool.getInteractionMode(),
+      distanceMeasurements: this.distanceTool.getMeasurements(),
       interactive: this.interactive,
       mounted: !this.disposed,
       disposed: this.disposed,
@@ -4913,6 +5049,8 @@ export class ViewerController {
   private releaseCornerstoneResources(): void {
     this.orientationLabelsSyncedForVolume = false
     this.detachWebglContextListeners()
+    // Strict 5-step @cornerstonejs/tools teardown MUST execute BEFORE renderingEngine.destroy()
+    this.distanceTool.teardown()
     if (this.renderingEngine) {
       try {
         this.renderingEngine.destroy()
@@ -4987,6 +5125,10 @@ export class ViewerController {
     for (const binding of this.planeBindings.values()) {
       this.releasePlanePool(binding)
     }
+  }
+
+  destroy(): void {
+    this.dispose()
   }
 
   dispose(): void {

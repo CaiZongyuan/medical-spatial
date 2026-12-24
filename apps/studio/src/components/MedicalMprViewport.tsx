@@ -18,13 +18,18 @@ import type {
   StudioContourPreview,
   StudioUnconfirmedPreview,
 } from "@/lib/studio-draft-controller"
-import type { GeometryPreviewOverlaySpec } from "@/lib/studio-geometry-controller"
+import type {
+  GeometryPreviewOverlaySpec,
+  StudioGeometryFormalDistanceRecord,
+} from "@/lib/studio-geometry-controller"
 import {
   type MprPlane,
   PLANE_ACCENT_HEX,
   PLANE_LABEL_ZH,
+  type PickedPlanePointLPS,
   type StudioToolId,
   clampVoxel,
+  computeDistance3DLPSMm,
   computePhysicalScaleBar,
   computePlaneObservationMapping,
   computePointRoiBoundsLPS,
@@ -33,10 +38,13 @@ import {
   getSliceIndexForPlane,
   isCommentAnchorTool,
   isContourTool,
+  isDistanceTool,
   mapImagePixelToLocalPoint,
   mapLocalPointToImagePixel,
+  pickPointLPSOnPlane,
   planePixelToVoxel,
   planePixelToWorldLPS,
+  projectDistanceSegmentToPlane,
   rasterizeStrokeSegmentPreviewMm,
   voxelToPlanePixel,
 } from "@/lib/studio-mpr-geometry"
@@ -80,6 +88,13 @@ export interface ReviewDiffOverlaySpec {
   readonly mode: ReviewDiffOverlayMode
 }
 
+export interface EphemeralLocalDistanceRecord {
+  readonly id: string
+  readonly pointALps: Vec3
+  readonly pointBLps: Vec3
+  readonly distanceMm: number
+}
+
 export type MprOverlayRenderMode = "both" | "contour" | "fill"
 
 export interface MedicalMprViewportProps {
@@ -108,6 +123,9 @@ export interface MedicalMprViewportProps {
   readonly relocatedCommentAnchor?: ActiveRelocatedAnchorState | null
   readonly reviewDiffOverlay?: ReviewDiffOverlaySpec | null
   readonly geometryPreviewOverlay?: GeometryPreviewOverlaySpec | null
+  readonly activeDistanceStart?: PickedPlanePointLPS | null
+  readonly committedDistances?: readonly StudioGeometryFormalDistanceRecord[]
+  readonly ephemeralLocalDistances?: readonly EphemeralLocalDistanceRecord[]
   readonly storeRevision: number
   readonly viewportRevision: number
   readonly presenceEdgeHighlight?: "none" | "navigate"
@@ -132,6 +150,7 @@ export interface MedicalMprViewportProps {
     pointPixel: Vec2,
   ) => void
   readonly onFinalizeCommentRoi?: (plane: MprPlane, sliceIndex: number) => void
+  readonly onPickDistancePoint?: (payload: PickedPlanePointLPS) => void
   readonly onRegisterRenderLayerCapture?: (
     plane: MprPlane,
     capture:
@@ -205,6 +224,9 @@ export function MedicalMprViewport({
   relocatedCommentAnchor = null,
   reviewDiffOverlay = null,
   geometryPreviewOverlay = null,
+  activeDistanceStart = null,
+  committedDistances = [],
+  ephemeralLocalDistances = [],
   storeRevision,
   viewportRevision,
   presenceEdgeHighlight = "none",
@@ -225,6 +247,7 @@ export function MedicalMprViewport({
   onPlaceCommentPoint,
   onAddCommentRoiPoint,
   onFinalizeCommentRoi,
+  onPickDistancePoint,
   onRegisterRenderLayerCapture,
   onFrameRendered,
 }: MedicalMprViewportProps) {
@@ -921,6 +944,58 @@ export function MedicalMprViewport({
       ctx.restore()
     }
 
+    const drawProjectedDistanceSegment = (params: {
+      readonly pointALps: Vec3
+      readonly pointBLps: Vec3
+      readonly color: string
+      readonly dashed: boolean
+      readonly labelText: string
+      readonly endpointRadius?: number
+    }) => {
+      const proj = projectDistanceSegmentToPlane(
+        store.grid,
+        plane,
+        sliceIndex,
+        params.pointALps,
+        params.pointBLps,
+      )
+      const [ax, ay] = mapImagePixelToLocalPoint(
+        proj.pixelA[0],
+        proj.pixelA[1],
+        drawRect,
+        planeDesc,
+      )
+      const [bx, by] = mapImagePixelToLocalPoint(
+        proj.pixelB[0],
+        proj.pixelB[1],
+        drawRect,
+        planeDesc,
+      )
+      const r = params.endpointRadius ?? 3.5
+      ctx.save()
+      ctx.strokeStyle = params.color
+      ctx.fillStyle = params.color
+      ctx.lineWidth = 2
+      ctx.setLineDash(params.dashed ? [6, 4] : [])
+      ctx.beginPath()
+      ctx.moveTo(ax, ay)
+      ctx.lineTo(bx, by)
+      ctx.stroke()
+      ctx.setLineDash([])
+      for (const [px, py, onSlice] of [
+        [ax, ay, proj.endpointAOnCurrentSlice],
+        [bx, by, proj.endpointBOnCurrentSlice],
+      ] as const) {
+        ctx.beginPath()
+        ctx.arc(px, py, r, 0, Math.PI * 2)
+        if (onSlice) ctx.fill()
+        else ctx.stroke()
+      }
+      ctx.font = "11px ui-monospace, monospace"
+      ctx.fillText(params.labelText, (ax + bx) / 2 + 6, (ay + by) / 2 - 6)
+      ctx.restore()
+    }
+
     // Draw MS-62 display-only Geometry Workbench spatial previews (STRICTLY canvasRef only, NEVER offscreenRef!)
     if (geometryPreviewOverlay && geometryPreviewOverlay.kind !== "none") {
       ctx.save()
@@ -933,47 +1008,20 @@ export function MedicalMprViewport({
         geometryPreviewOverlay.kind === "distance" &&
         geometryPreviewOverlay.distance
       ) {
-        const { pointALps, pointBLps, distanceMm } =
+        const { pointALps, pointBLps, distanceMm, measurementRef } =
           geometryPreviewOverlay.distance
-        const voxA = worldLPSToVoxel(store.grid, pointALps)
-        const voxB = worldLPSToVoxel(store.grid, pointBLps)
-        const pxA = voxelToPlanePixel(store.grid, plane, voxA)
-        const pxB = voxelToPlanePixel(store.grid, plane, voxB)
-        const [ax, ay] = mapImagePixelToLocalPoint(
-          pxA[0],
-          pxA[1],
-          drawRect,
-          planeDesc,
-        )
-        const [bx, by] = mapImagePixelToLocalPoint(
-          pxB[0],
-          pxB[1],
-          drawRect,
-          planeDesc,
-        )
-        ctx.lineWidth = 2
-        ctx.setLineDash(
-          geometryPreviewOverlay.badgeKind === "formal" ? [] : [6, 4],
-        )
-        ctx.beginPath()
-        ctx.moveTo(ax, ay)
-        ctx.lineTo(bx, by)
-        ctx.stroke()
-        ctx.setLineDash([])
-        for (const [px, py] of [
-          [ax, ay],
-          [bx, by],
-        ] as const) {
-          ctx.beginPath()
-          ctx.arc(px, py, 4, 0, Math.PI * 2)
-          ctx.fill()
-        }
-        ctx.font = "11px ui-monospace, monospace"
-        ctx.fillText(
-          `${geometryPreviewOverlay.badgeKind === "formal" ? "正式" : "预览"} ${distanceMm.toFixed(2)} mm`,
-          (ax + bx) / 2 + 6,
-          (ay + by) / 2 - 6,
-        )
+        const badgeText =
+          geometryPreviewOverlay.badgeKind === "formal" && measurementRef
+            ? `Core [${measurementRef.id}@${measurementRef.revision}] · ${distanceMm.toFixed(2)} mm`
+            : `${geometryPreviewOverlay.badgeKind === "formal" ? "正式" : "预览"} ${distanceMm.toFixed(2)} mm`
+        drawProjectedDistanceSegment({
+          pointALps,
+          pointBLps,
+          color: accentColor,
+          dashed: geometryPreviewOverlay.badgeKind !== "formal",
+          labelText: badgeText,
+          endpointRadius: 4,
+        })
       } else if (
         geometryPreviewOverlay.kind === "components" &&
         geometryPreviewOverlay.component
@@ -1092,6 +1140,91 @@ export function MedicalMprViewport({
       ctx.restore()
     }
 
+    // Draw all persisted / committed Core distance measurements (solid emerald, canvasRef ONLY, NEVER offscreenRef!)
+    const overlayFormalRefKey =
+      geometryPreviewOverlay?.kind === "distance" &&
+      geometryPreviewOverlay.badgeKind === "formal" &&
+      geometryPreviewOverlay.distance?.measurementRef
+        ? `${geometryPreviewOverlay.distance.measurementRef.id}@${geometryPreviewOverlay.distance.measurementRef.revision}`
+        : null
+    for (const rec of committedDistances) {
+      if (rec.output.definition !== "point-to-point" || rec.key === overlayFormalRefKey) {
+        continue
+      }
+      drawProjectedDistanceSegment({
+        pointALps: rec.output.pointA,
+        pointBLps: rec.output.pointB,
+        color: "#34d399",
+        dashed: false,
+        labelText: `Core [${rec.measurementRef.id}@${rec.measurementRef.revision}] · ${rec.output.distanceMm.toFixed(2)} mm`,
+      })
+    }
+
+    // Draw Read-Only ephemeral local distance previews (dashed amber, canvasRef ONLY!)
+    for (const item of ephemeralLocalDistances) {
+      drawProjectedDistanceSegment({
+        pointALps: item.pointALps,
+        pointBLps: item.pointBLps,
+        color: "#f59e0b",
+        dashed: true,
+        labelText: `Preview (RO) · ${item.distanceMm.toFixed(2)} mm`,
+      })
+    }
+
+    // Draw in-progress interactive 2-point distance pick (Point A -> live hover amber dashed preview strictly on canvasRef!)
+    if (isDistanceTool(activeTool) && activeDistanceStart) {
+      const hoverLPS = hoverPixel
+        ? planePixelToWorldLPS(store.grid, plane, sliceIndex, hoverPixel[0], hoverPixel[1])
+        : activeDistanceStart.pointLPS
+      const proj = projectDistanceSegmentToPlane(
+        store.grid,
+        plane,
+        sliceIndex,
+        activeDistanceStart.pointLPS,
+        hoverLPS,
+      )
+      const [ax, ay] = mapImagePixelToLocalPoint(
+        proj.pixelA[0],
+        proj.pixelA[1],
+        drawRect,
+        planeDesc,
+      )
+      ctx.save()
+      ctx.strokeStyle = "#f59e0b"
+      ctx.fillStyle = "#f59e0b"
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.arc(ax, ay, 4.5, 0, Math.PI * 2)
+      if (proj.endpointAOnCurrentSlice) ctx.fill()
+      else ctx.stroke()
+
+      if (hoverPixel) {
+        const [bx, by] = mapImagePixelToLocalPoint(
+          hoverPixel[0],
+          hoverPixel[1],
+          drawRect,
+          planeDesc,
+        )
+        const liveMm = computeDistance3DLPSMm(activeDistanceStart.pointLPS, hoverLPS)
+        ctx.setLineDash([6, 4])
+        ctx.beginPath()
+        ctx.moveTo(ax, ay)
+        ctx.lineTo(bx, by)
+        ctx.stroke()
+        ctx.setLineDash([])
+        ctx.beginPath()
+        ctx.arc(bx, by, 3.5, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.font = "11px ui-monospace, monospace"
+        ctx.fillText(
+          `Preview · ${liveMm.toFixed(2)} mm`,
+          (ax + bx) / 2 + 6,
+          (ay + by) / 2 - 6,
+        )
+      }
+      ctx.restore()
+    }
+
     // Draw physical-mm brush / erase cursor ring on canvas (never occludes edge markers)
     if (
       hoverPixel &&
@@ -1139,6 +1272,9 @@ export function MedicalMprViewport({
     relocatedCommentAnchor,
     reviewDiffOverlay,
     geometryPreviewOverlay,
+    activeDistanceStart,
+    committedDistances,
+    ephemeralLocalDistances,
     activeTool,
     hoverPixel,
     brushRadiusMm,
@@ -1233,6 +1369,12 @@ export function MedicalMprViewport({
         startWL: windowLevel,
       }
       event.currentTarget.setPointerCapture?.(event.pointerId)
+      return
+    }
+
+    if (activeTool === "measure-distance") {
+      const picked = pickPointLPSOnPlane(store.grid, plane, sliceIndex, pixel)
+      onPickDistancePoint?.(picked)
       return
     }
 
@@ -1596,6 +1738,7 @@ export function MedicalMprViewport({
       {isPrimary &&
       (activeTool === "brush" ||
         activeTool === "erase" ||
+        isDistanceTool(activeTool) ||
         isContourTool(activeTool) ||
         isCommentAnchorTool(activeTool)) ? (
         <div
@@ -1606,7 +1749,11 @@ export function MedicalMprViewport({
             ? `画笔 · R=${brushRadiusMm.toFixed(1)}mm`
             : activeTool === "erase"
               ? `擦除 · R=${brushRadiusMm.toFixed(1)}mm`
-              : activeTool === "comment-point"
+              : activeTool === "measure-distance"
+                ? activeDistanceStart
+                  ? `测距 (R) · 点 A 已选，点击点 B 完成 (Esc 取消)`
+                  : `测距 (R) · 点击放置点 A（支持跨层/跨平面 3D 斜距）`
+                : activeTool === "comment-point"
                 ? "空间评论 · 点击放置点锚点"
                 : activeTool === "comment-roi"
                   ? `空间评论 ROI · ${activeCommentRoiPoints.length} 点`

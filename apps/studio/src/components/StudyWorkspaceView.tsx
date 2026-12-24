@@ -34,6 +34,7 @@ import {
   Redo2Icon,
   RefreshCwIcon,
   RotateCcwIcon,
+  RulerIcon,
   SaveIcon,
   ScanSearchIcon,
   ScissorsIcon,
@@ -72,6 +73,7 @@ import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
 import { StudioAssistantHostPanel } from "@/components/StudioAssistantHostPanel"
 import {
   type ContourCommitPayload,
+  type EphemeralLocalDistanceRecord,
   MedicalMprViewport,
   type MprOverlayRenderMode,
   type ReviewDiffOverlaySpec,
@@ -135,16 +137,19 @@ import type {
 } from "@/lib/studio-embed-bridge"
 import {
   type MprPlane,
+  type PickedPlanePointLPS,
   STUDIO_WINDOW_PRESETS,
   type StudioToolId,
   type StudioViewMode,
   clampVoxel,
+  computeDistance3DLPSMm,
   computePhysicalBoundsFromPolygonLPS,
   computePlaneObservationMapping,
   describePlaneGeometry,
   getSegmentColorRgb,
   getSliceIndexForPlane,
   isContourTool,
+  isDistanceTool,
   isEditingTool,
   planePixelToWorldLPS,
   validateSliceRoiPolygonPixels,
@@ -430,6 +435,11 @@ export function StudyWorkspaceView({
     () => resumedViewport?.activePlane ?? "axial",
   )
   const [activeTool, setActiveTool] = React.useState<StudioToolId>("crosshair")
+  const [activeDistanceStart, setActiveDistanceStart] =
+    React.useState<PickedPlanePointLPS | null>(null)
+  const [ephemeralLocalDistances, setEphemeralLocalDistances] = React.useState<
+    EphemeralLocalDistanceRecord[]
+  >([])
   const [crosshairVoxel, setCrosshairVoxel] = React.useState<[number, number, number]>(() =>
     resumedViewport?.crosshairVoxel
       ? clampVoxel(study.regularGrid, [
@@ -1180,6 +1190,9 @@ export function StudyWorkspaceView({
   )
 
   React.useEffect(() => {
+    void geometryController.hydratePersistedDistances()
+    setActiveDistanceStart(null)
+    setEphemeralLocalDistances([])
     return () => {
       geometryController.dispose()
     }
@@ -2131,12 +2144,96 @@ export function StudyWorkspaceView({
     if (!isContourTool(nextTool)) {
       setActiveContourPoints([])
     }
+    if (!isDistanceTool(nextTool)) {
+      setActiveDistanceStart(null)
+    }
     if (isEditingTool(nextTool)) {
       setViewMode("refine")
       setHangingLayout("refine")
       setLiveAnnouncement("已自动切换至单层与连续切片带精修模式")
     }
   }, [])
+
+  const handlePickDistancePoint = React.useCallback(
+    (picked: PickedPlanePointLPS) => {
+      if (!activeDistanceStart) {
+        setActiveDistanceStart(picked)
+        setLiveAnnouncement(
+          `已选取测距点 A (${picked.plane} 层 ${picked.sliceIndex + 1}, LPS ${picked.pointLPS.map((v) => v.toFixed(2)).join(", ")} mm)，请点击点 B 完成或按 Esc 取消。`,
+        )
+        return
+      }
+
+      const startPoint = activeDistanceStart
+      setActiveDistanceStart(null)
+      const previewMm = computeDistance3DLPSMm(startPoint.pointLPS, picked.pointLPS)
+      const isOblique3D =
+        startPoint.plane !== picked.plane ||
+        startPoint.sliceIndex !== picked.sliceIndex
+
+      if (isReadOnly) {
+        const localRec: EphemeralLocalDistanceRecord = {
+          id: `ro-dist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          pointALps: startPoint.pointLPS,
+          pointBLps: picked.pointLPS,
+          distanceMm: previewMm,
+        }
+        setEphemeralLocalDistances((prev) => [localRec, ...prev.slice(0, 19)])
+        geometryController.setPreviewOverlay({
+          kind: "distance",
+          badgeKind: "preview",
+          label: `只读本地预览 · ${previewMm.toFixed(2)} mm`,
+          distance: {
+            pointALps: startPoint.pointLPS,
+            pointBLps: picked.pointLPS,
+            labelA: "Point A",
+            labelB: "Point B",
+            distanceMm: previewMm,
+            isFormal: false,
+            isOblique3D,
+          },
+        })
+        setLiveAnnouncement(
+          `只读模式本地测距预览 ${previewMm.toFixed(2)} mm（未写入 Core）。`,
+        )
+        return
+      }
+
+      geometryController.setPreviewOverlay({
+        kind: "distance",
+        badgeKind: "preview",
+        label: `提交中预览 · ${previewMm.toFixed(2)} mm`,
+        distance: {
+          pointALps: startPoint.pointLPS,
+          pointBLps: picked.pointLPS,
+          labelA: "Point A",
+          labelB: "Point B",
+          distanceMm: previewMm,
+          isFormal: false,
+          isOblique3D,
+        },
+      })
+
+      void geometryController
+        .commitInteractivePointDistance({
+          pointALps: startPoint.pointLPS,
+          pointBLps: picked.pointLPS,
+          planeA: startPoint.plane,
+          sliceA: startPoint.sliceIndex,
+          planeB: picked.plane,
+          sliceB: picked.sliceIndex,
+        })
+        .then((committed) => {
+          if (committed) {
+            void spatialController.refreshLandmarks()
+            setLiveAnnouncement(
+              `已提交 Core 正式 3D 测距 ${committed.output.distanceMm.toFixed(2)} mm (${committed.measurementRef.id}@${committed.measurementRef.revision})。`,
+            )
+          }
+        })
+    },
+    [activeDistanceStart, isReadOnly, geometryController, spatialController],
+  )
 
   const applyHangingLayout = React.useCallback(
     (layout: StudyHangingLayout) => {
@@ -2391,6 +2488,9 @@ export function StudyWorkspaceView({
       } else if (lower === "w") {
         event.preventDefault()
         selectTool("window-level")
+      } else if (lower === "r") {
+        event.preventDefault()
+        selectTool("measure-distance")
       } else if (lower === "b" && activeSeg) {
         event.preventDefault()
         selectTool("brush")
@@ -2431,6 +2531,10 @@ export function StudyWorkspaceView({
       } else if (key === "Enter" && isContourTool(activeTool) && activeContourPoints.length >= 3) {
         event.preventDefault()
         commitActiveContourPoints()
+      } else if (key === "Escape" && activeDistanceStart !== null) {
+        event.preventDefault()
+        setActiveDistanceStart(null)
+        setLiveAnnouncement("已取消当前测距起点拾取")
       } else if (key === "Escape" && activeContourPoints.length > 0) {
         event.preventDefault()
         setActiveContourPoints([])
@@ -2448,6 +2552,7 @@ export function StudyWorkspaceView({
     stepPlaneSlice,
     activePlane,
     activeTool,
+    activeDistanceStart,
     activeContourPoints.length,
     commitActiveContourPoints,
   ])
@@ -4451,6 +4556,9 @@ export function StudyWorkspaceView({
       relocatedCommentAnchor={commentReviewState.relocatedAnchor}
       reviewDiffOverlay={reviewDiffOverlaySpec}
       geometryPreviewOverlay={geometryState.previewOverlay}
+      activeDistanceStart={activeDistanceStart}
+      committedDistances={geometryState.distanceHistory}
+      ephemeralLocalDistances={ephemeralLocalDistances}
       storeRevision={storeRevision}
       viewportRevision={viewportRevision}
       presenceEdgeHighlight={isPrimary ? presenceState.edgeHighlightPhase : "none"}
@@ -4488,6 +4596,7 @@ export function StudyWorkspaceView({
         }
       }}
       onFinalizeCommentRoi={finalizeCommentRoi}
+      onPickDistancePoint={handlePickDistancePoint}
       onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
       onFrameRendered={(frameInfo) => {
         onFrameShown?.({
@@ -4910,6 +5019,18 @@ export function StudyWorkspaceView({
                 title="拖拽调窗 W/L (W，或任意工具右键拖拽)"
               >
                 <SlidersHorizontalIcon className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                variant={activeTool === "measure-distance" ? "secondary" : "ghost"}
+                size="icon-xs"
+                aria-label="两点测距"
+                aria-pressed={activeTool === "measure-distance"}
+                onClick={() => selectTool("measure-distance")}
+                data-testid="tool-measure-distance-btn"
+                title="两点 3D 物理测距 (R · 支持同层及跨层/跨平面斜距，Esc 取消)"
+              >
+                <RulerIcon className="size-3.5" aria-hidden="true" />
               </Button>
             </div>
 

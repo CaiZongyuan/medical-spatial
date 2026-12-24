@@ -56,6 +56,11 @@
       "types": "./dist/slice-overlay.d.ts",
       "import": "./dist/slice-overlay.js",
       "default": "./dist/slice-overlay.js"
+    },
+    "./distance-tool": {
+      "types": "./dist/distance-tool.d.ts",
+      "import": "./dist/distance-tool.js",
+      "default": "./dist/distance-tool.js"
     }
   },
   "files": [
@@ -68,6 +73,7 @@
   },
   "dependencies": {
     "@cornerstonejs/core": "5.29.5",
+    "@cornerstonejs/tools": "5.29.5",
     "@medical-spatial/contracts": "workspace:*",
     "@medical-spatial/spatial": "workspace:*",
     "dcmjs": "0.52.0",

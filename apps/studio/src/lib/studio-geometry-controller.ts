@@ -5,6 +5,7 @@ import {
   type ConnectedComponentRecord,
   type ConnectivityRule,
   type DistanceDefinition,
+  DistanceMeasurementPayloadSchema,
   type DistancePointOperand,
   type PlaneOnPlaneSide,
   type RegularGrid,
@@ -26,6 +27,7 @@ import {
   type ProjectClient,
 } from "@medical-spatial/sdk"
 import { isAbortError } from "./studio-core"
+import { createDistanceIdempotencyKey, type MprPlane } from "./studio-mpr-geometry"
 
 export type GeometryWorkbenchTab =
   | "distance"
@@ -77,6 +79,8 @@ export interface GeometryDistancePreviewSpec {
   readonly labelB: string
   readonly distanceMm: number
   readonly isFormal: boolean
+  readonly measurementRef?: ArtifactRef
+  readonly isOblique3D?: boolean
 }
 
 export interface GeometryComponentPreviewSpec {
@@ -572,6 +576,7 @@ export class StudioGeometryController {
   private splitHistory: StudioGeometryFormalSplitRecord[] = []
   private lastError: StudioGeometryError | null = null
   private discardedLateResultCount = 0
+  private interactiveDistanceSeq = 0
 
   constructor(options: StudioGeometryControllerOptions) {
     this.workspaceId = options.workspaceId
@@ -670,6 +675,242 @@ export class StudioGeometryController {
       return false
     }
     return true
+  }
+
+  /**
+   * Hydrates pre-existing persisted `spatial.distance` measurements from Core
+   * (e.g. created via CLI, TS/Python SDK, Agent, or prior Studio session) so
+   * they appear immediately in GeometryWorkbenchPanel and on MPR viewports.
+   */
+  async hydratePersistedDistances(): Promise<void> {
+    if (
+      this.disposed ||
+      typeof this.projectClient.artifacts?.list !== "function"
+    ) {
+      return
+    }
+    try {
+      const listed = await this.projectClient.artifacts.list({
+        kind: "measurement",
+        limit: 100,
+        signal: this.lifecycleAbort.signal,
+      })
+      if (this.disposed) return
+
+      const hydrated: StudioGeometryFormalDistanceRecord[] = []
+      for (const art of listed.items) {
+        const ref: ArtifactRef = { id: art.id, revision: art.latestRevision }
+        const key = refKey(ref)
+        if (this.distanceHistory.some((item) => item.key === key)) continue
+        try {
+          const rev = await this.projectClient.artifacts.getRevision(
+            art.id,
+            art.latestRevision,
+            { signal: this.lifecycleAbort.signal },
+          )
+          if (this.disposed) return
+          const parsed = DistanceMeasurementPayloadSchema.safeParse(
+            rev.payload ?? rev.revision?.payload,
+          )
+          if (!parsed.success || parsed.data.frameId !== this.grid.spatial.frameId) {
+            continue
+          }
+          const output: SpatialDistanceOutput =
+            typeof this.projectClient.spatial?.inspectDistance === "function"
+              ? await this.projectClient.spatial.inspectDistance(ref, {
+                  signal: this.lifecycleAbort.signal,
+                })
+              : {
+                  ...parsed.data,
+                  workspaceId: this.workspaceId,
+                  projectId: this.projectId,
+                  measurement: ref,
+                  measurementAsset: {
+                    assetId: `asset-${ref.id}-r${ref.revision}`,
+                    sha256: parsed.data.resultDigestSha256,
+                    mediaType: "application/json",
+                    byteLength: 0,
+                  },
+                  contentSha256: parsed.data.resultDigestSha256,
+                  isHistorical: parsed.data.isHistoricalAtComputation,
+                  staleSources: parsed.data.staleSourcesAtComputation,
+                  diagnostics: parsed.data.diagnosticsAtComputation,
+                }
+          if (this.disposed || output.frameId !== this.grid.spatial.frameId) {
+            continue
+          }
+          hydrated.push({
+            key,
+            resultKind: "formal",
+            measurementRef: { ...output.measurement },
+            output,
+          })
+        } catch {
+          // Skip non-distance measurements (e.g. spatial.volume, segmentation.components)
+        }
+      }
+
+      if (this.disposed || hydrated.length === 0) return
+      const existingKeys = new Set(this.distanceHistory.map((item) => item.key))
+      const merged = [
+        ...this.distanceHistory,
+        ...hydrated.filter((item) => !existingKeys.has(item.key)),
+      ]
+      this.distanceHistory = merged
+      if (!this.latestDistance && merged.length > 0) {
+        this.latestDistance = merged[0]
+      }
+      this.emit()
+    } catch (err) {
+      if (isAbortError(err) || this.disposed) return
+    }
+  }
+
+  /**
+   * Serial interactive 2-point distance commit for Studio Canvas 2D picking:
+   *   1. `annotation.createPoint` (Point A, `:pt-a`)
+   *   2. `annotation.createPoint` (Point B, `:pt-b`)
+   *   3. `spatial.distance` (`:dist`)
+   */
+  async commitInteractivePointDistance(params: {
+    readonly pointALps: Vec3
+    readonly pointBLps: Vec3
+    readonly labelA?: string
+    readonly labelB?: string
+    readonly planeA?: MprPlane
+    readonly sliceA?: number
+    readonly planeB?: MprPlane
+    readonly sliceB?: number
+    readonly idempotencyKey?: string
+  }): Promise<StudioGeometryFormalDistanceRecord | null> {
+    const family: GeometryWorkbenchTab = "distance"
+    if (this.disposed || this.inFlightFamilies.has(family)) return null
+    if (!isFiniteVec3(params.pointALps) || !isFiniteVec3(params.pointBLps)) {
+      this.reportValidationError(
+        family,
+        "交互拾取端点 A / B 的 LPS 坐标必须均为有限数值（mm）。",
+      )
+      return null
+    }
+    const reqGen = ++this.requestGenByFamily[family]
+    const seq = ++this.interactiveDistanceSeq
+    const baseKey =
+      params.idempotencyKey ??
+      createDistanceIdempotencyKey(
+        this.projectId,
+        this.volumeRef,
+        params.pointALps,
+        params.pointBLps,
+        seq,
+      )
+    const labelA = params.labelA ?? `Dist_${seq}_A`
+    const labelB = params.labelB ?? `Dist_${seq}_B`
+    const isOblique3D =
+      params.planeA !== undefined &&
+      params.planeB !== undefined &&
+      (params.planeA !== params.planeB || params.sliceA !== params.sliceB)
+
+    this.inFlightFamilies.add(family)
+    this.lastError = null
+    this.activeProgress[family] = {
+      family,
+      jobId: null,
+      operationId: "spatial.distance",
+      status: "submitting",
+      percent: 0,
+      message: "正在串行提交 Core 标志点 A / B 与正式 3D 距离计算…",
+    }
+    this.emit()
+
+    try {
+      const lmA = await this.projectClient.annotations.createPoint({
+        label: labelA,
+        pointLPS: params.pointALps,
+        frameId: this.grid.spatial.frameId,
+        dicomFrameOfReferenceUID:
+          this.grid.spatial.dicomFrameOfReferenceUID ?? undefined,
+        referenceArtifact: this.volumeRef,
+        idempotencyKey: `${baseKey}:pt-a`,
+        signal: this.lifecycleAbort.signal,
+      })
+      if (!this.isCurrentRequest(family, reqGen)) return null
+
+      const lmB = await this.projectClient.annotations.createPoint({
+        label: labelB,
+        pointLPS: params.pointBLps,
+        frameId: this.grid.spatial.frameId,
+        dicomFrameOfReferenceUID:
+          this.grid.spatial.dicomFrameOfReferenceUID ?? undefined,
+        referenceArtifact: this.volumeRef,
+        idempotencyKey: `${baseKey}:pt-b`,
+        signal: this.lifecycleAbort.signal,
+      })
+      if (!this.isCurrentRequest(family, reqGen)) return null
+
+      const handle = await this.projectClient.spatial.distance({
+        definition: "point-to-point",
+        pointA: { kind: "landmark", annotation: lmA.annotation },
+        pointB: { kind: "landmark", annotation: lmB.annotation },
+        idempotencyKey: `${baseKey}:dist`,
+        signal: this.lifecycleAbort.signal,
+      })
+      if (!this.isCurrentRequest(family, reqGen)) return null
+
+      const res = await handle.waitForResult({
+        pollIntervalMs: 60,
+        timeoutMs: 120_000,
+        signal: this.lifecycleAbort.signal,
+      })
+      if (!this.isCurrentRequest(family, reqGen)) return null
+
+      const record: StudioGeometryFormalDistanceRecord = {
+        key: refKey(res.output.measurement),
+        resultKind: "formal",
+        measurementRef: { ...res.output.measurement },
+        output: res.output,
+      }
+      this.latestDistance = record
+      this.distanceHistory = [
+        record,
+        ...this.distanceHistory.filter((item) => item.key !== record.key),
+      ]
+      this.previewOverlay = {
+        kind: "distance",
+        badgeKind: "formal",
+        label: `Core [${refKey(res.output.measurement)}] · ${res.output.distanceMm.toFixed(2)} mm`,
+        distance: {
+          pointALps: res.output.pointA,
+          pointBLps: res.output.pointB,
+          labelA: res.output.endpointA.label,
+          labelB: res.output.endpointB.label,
+          distanceMm: res.output.distanceMm,
+          isFormal: true,
+          measurementRef: { ...res.output.measurement },
+          isOblique3D,
+        },
+      }
+      this.onArtifactCreated?.({
+        family,
+        artifactRef: record.measurementRef,
+      })
+      return record
+    } catch (err) {
+      if (isAbortError(err) || !this.isCurrentRequest(family, reqGen)) {
+        return null
+      }
+      this.lastError = classifyGeometryError(err, family)
+      return null
+    } finally {
+      if (!this.disposed && this.requestGenByFamily[family] === reqGen) {
+        this.inFlightFamilies.delete(family)
+        delete this.activeProgress[family]
+        this.emit()
+      } else {
+        this.inFlightFamilies.delete(family)
+        delete this.activeProgress[family]
+        this.cachedState = null
+      }
+    }
   }
 
   /**
@@ -774,7 +1015,7 @@ export class StudioGeometryController {
       this.previewOverlay = {
         kind: "distance",
         badgeKind: "formal",
-        label: `正式结果 · ${res.output.distanceMm.toFixed(2)} mm`,
+        label: `Core [${refKey(res.output.measurement)}] · ${res.output.distanceMm.toFixed(2)} mm`,
         distance: {
           pointALps: res.output.pointA,
           pointBLps: res.output.pointB,
@@ -782,6 +1023,7 @@ export class StudioGeometryController {
           labelB: res.output.endpointB.label,
           distanceMm: res.output.distanceMm,
           isFormal: true,
+          measurementRef: { ...res.output.measurement },
         },
       }
       this.onArtifactCreated?.({

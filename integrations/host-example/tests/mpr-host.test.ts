@@ -729,4 +729,67 @@ describe("@medical-spatial/host-example M2 3-Plane MPR Native Host", () => {
     expect(container.children.length).toBe(0)
     container.remove()
   })
+
+  it("supports Crosshair/Length (R) interaction mode, hydrates Core 5.000000 mm distances, and tears down cleanly", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+
+    const handle = mountMprHostView(container, {
+      sourceMode: "synthetic",
+      autoOpen: false,
+    })
+
+    try {
+      await handle.openSynthetic({
+        waitForMpr: true,
+        initialCrosshairVoxel: [28, 30, 24],
+      })
+      const frameId = handle.getState()?.grid?.spatial.frameId
+      expect(frameId).toBeTruthy()
+      expect(handle.getInteractionMode()).toBe("crosshair")
+
+      const lengthBtn = container.querySelector(
+        '[data-testid="mpr-mode-length-btn"]',
+      ) as HTMLButtonElement
+      const crosshairBtn = container.querySelector(
+        '[data-testid="mpr-mode-crosshair-btn"]',
+      ) as HTMLButtonElement
+      expect(lengthBtn.disabled).toBe(false)
+
+      lengthBtn.click()
+      expect(handle.getInteractionMode()).toBe("length")
+      expect(lengthBtn.getAttribute("aria-pressed")).toBe("true")
+      expect(crosshairBtn.getAttribute("aria-pressed")).toBe("false")
+
+      const hydrated = handle.hydrateCoreDistanceMeasurements([
+        {
+          measurementRef: { id: "meas-host-5mm", revision: 1 },
+          pointALps: [3, -12, 4],
+          pointBLps: [7, -15, 4],
+          distanceMm: 5.0,
+          unit: "mm",
+          frameId: frameId!,
+          labelA: "Slicer_F1",
+          labelB: "Slicer_F2",
+        },
+      ])
+      expect(hydrated).toHaveLength(1)
+      expect(Math.abs(hydrated[0]!.distanceMm - 5.0)).toBeLessThanOrEqual(1e-6)
+
+      const distListText =
+        container.querySelector('[data-testid="mpr-distance-list"]')?.textContent ?? ""
+      expect(distListText).toContain("Core [meas-host-5mm@1]")
+      expect(distListText).toContain("5.000000 mm")
+
+      const viewer = handle.getViewer()!
+      handle.unmount()
+      const disposedTel = viewer.snapshot().telemetry
+      expect(disposedTel.activeListenerCount).toBe(0)
+      expect(disposedTel.activeToolAnnotationCount).toBe(0)
+      expect(disposedTel.activeToolGroupCount).toBe(0)
+    } finally {
+      handle.unmount()
+      container.remove()
+    }
+  })
 })

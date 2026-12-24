@@ -1,10 +1,15 @@
 import {
   type ArtifactRef,
+  DistanceMeasurementPayloadSchema,
   MeshPayloadSchema,
+  type Vec3,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
+  type CoreDistanceMeasurementInput,
   DEFAULT_WINDOW_LEVEL_PRESETS,
+  type DistanceCommitRequest,
+  type DistanceCommitResult,
   type FirstFrameEvent,
   type FrameQuality,
   type IsolatedLateEvent,
@@ -19,7 +24,9 @@ import {
   type SurfaceMeshInput,
   type ViewerController,
   type ViewerDataSource,
+  type ViewerDistanceMeasurementRecord,
   type ViewerErrorEvent,
+  type ViewerInteractionMode,
   type ViewerLayout,
   type ViewerProgressEvent,
   type ViewerState,
@@ -27,7 +34,11 @@ import {
   type VolumeDataIntegritySummary,
   mountViewer,
 } from "@medical-spatial/imaging"
-import { createClient, decodeSurfaceBinaryGeometry } from "@medical-spatial/sdk"
+import {
+  type ProjectClient,
+  createClient,
+  decodeSurfaceBinaryGeometry,
+} from "@medical-spatial/sdk"
 import {
   createCoreViewerDataSource,
   createSyntheticViewerDataSource,
@@ -159,6 +170,23 @@ export interface MprHostViewHandle {
   invalidateSpatialMapping(reason?: string): void
   revalidateSpatialMapping(): void
   tryQuantitativeAction(action: QuantitativeActionKind): QuantitativeActionResult
+  setInteractionMode(mode: ViewerInteractionMode): void
+  getInteractionMode(): ViewerInteractionMode
+  hydrateCoreDistanceMeasurements(
+    measurements: readonly CoreDistanceMeasurementInput[],
+  ): readonly ViewerDistanceMeasurementRecord[]
+  loadCoreDistanceMeasurements(
+    override?: Partial<MprHostConnectionConfig>,
+  ): Promise<readonly ViewerDistanceMeasurementRecord[]>
+  createCoreDistanceMeasurement(
+    pointALps: Vec3,
+    pointBLps: Vec3,
+    options?: {
+      readonly labelA?: string
+      readonly labelB?: string
+      readonly idempotencyKey?: string
+    },
+  ): Promise<ViewerDistanceMeasurementRecord | null>
   whenMprReady(): Promise<MprReadyEvent>
   getViewer(): ViewerController | null
   getState(): ViewerState | null
@@ -210,6 +238,8 @@ export function mountMprHostView(
 
   let hostAbort: AbortController | null = null
   let viewer: ViewerController | null = null
+  let activeProjectClient: ProjectClient | null = null
+  let distanceCommitSeq = 0
   let surfaceViewport: Surface3DViewport | null = null
   let surfacePaneEl: HTMLDivElement | null = null
   let surfaceMeshRef: ArtifactRef | null = null
@@ -480,12 +510,36 @@ export function mountMprHostView(
   resetViewBtn.setAttribute("data-testid", "mpr-reset-view-btn")
   transformRow.append(zoomOutBtn, zoomInBtn, panBtn, resetViewBtn)
 
+  const interactionModeRow = document.createElement("div")
+  interactionModeRow.className = "ms-core-actions"
+  const crosshairModeBtn = document.createElement("button")
+  crosshairModeBtn.type = "button"
+  crosshairModeBtn.textContent = "Crosshair"
+  crosshairModeBtn.setAttribute("data-testid", "mpr-mode-crosshair-btn")
+  crosshairModeBtn.setAttribute("aria-pressed", "true")
+  const lengthModeBtn = document.createElement("button")
+  lengthModeBtn.type = "button"
+  lengthModeBtn.textContent = "Length (R)"
+  lengthModeBtn.setAttribute("data-testid", "mpr-mode-length-btn")
+  lengthModeBtn.setAttribute("aria-pressed", "false")
+  interactionModeRow.append(crosshairModeBtn, lengthModeBtn)
+
+  const distanceCard = document.createElement("section")
+  distanceCard.className = "ms-card"
+  distanceCard.setAttribute("data-testid", "mpr-distance-card")
+  const distanceH2 = document.createElement("h2")
+  distanceH2.textContent = "3D Distance Measurements (Core [meas@rev])"
+  const distanceList = document.createElement("div")
+  distanceList.className = "ms-segments-list"
+  distanceList.setAttribute("data-testid", "mpr-distance-list")
+  distanceCard.append(distanceH2, distanceList)
+
   const transformReadout = document.createElement("div")
   transformReadout.className = "ms-seg-metrics"
   transformReadout.setAttribute("data-testid", "mpr-transform-readout")
   transformReadout.textContent = "W/L=400/40 · Zoom=1.00x · Pan=[0,0]"
 
-  viewCard.append(viewH2, wlSelect, transformRow, transformReadout)
+  viewCard.append(viewH2, wlSelect, transformRow, interactionModeRow, transformReadout)
 
   // Overlapping Segments Control Card
   const segCard = document.createElement("section")
@@ -646,6 +700,7 @@ export function mountMprHostView(
     timingCard.card,
     crosshairCard.card,
     viewCard,
+    distanceCard,
     segCard,
   )
   mainGrid.append(viewerCard, sidebar)
@@ -750,6 +805,40 @@ export function mountMprHostView(
     editToolBtn.disabled = !caps.canEdit
     measureToolBtn.disabled = !caps.canMeasure3D
     observeToolBtn.disabled = !caps.canObserveQuantitative
+    lengthModeBtn.disabled = !caps.canMeasure3D
+    crosshairModeBtn.setAttribute(
+      "aria-pressed",
+      String(state.interactionMode === "crosshair"),
+    )
+    lengthModeBtn.setAttribute(
+      "aria-pressed",
+      String(state.interactionMode === "length"),
+    )
+
+    if (state.distanceMeasurements.length === 0) {
+      const empty = document.createElement("p")
+      empty.className = "ms-muted"
+      empty.textContent = "No 3D distance measurements."
+      distanceList.replaceChildren(empty)
+    } else {
+      const rows = state.distanceMeasurements.map((m) => {
+        const row = document.createElement("div")
+        row.className = "ms-seg-row"
+        row.setAttribute("data-testid", `mpr-distance-row-${m.uid}`)
+        row.setAttribute("data-distance-status", m.status)
+        row.setAttribute("data-distance-mm", m.distanceMm.toFixed(6))
+        if (m.measurementRef) {
+          row.setAttribute("data-measurement-ref", formatRef(m.measurementRef))
+        }
+        const tag =
+          m.status === "committed" && m.measurementRef
+            ? `Core [${formatRef(m.measurementRef)}]`
+            : "Preview"
+        row.textContent = `${tag} · ${m.distanceMm.toFixed(6)} ${m.unit} · A(${m.pointALps.map((v) => v.toFixed(2)).join(",")}) -> B(${m.pointBLps.map((v) => v.toFixed(2)).join(",")})`
+        return row
+      })
+      distanceList.replaceChildren(...rows)
+    }
 
     // MS-18 Resource Budget & Staged Degradation HUD
     const tel = state.telemetry
@@ -783,7 +872,7 @@ export function mountMprHostView(
     budgetCard.fields["mpr-tel-degradation"].textContent =
       `L${tel.degradationLevel} · ${tel.renderStrategy} · prefetchPaused=${tel.prefetchPaused}`
     budgetCard.fields["mpr-tel-lifecycle"].textContent =
-      `hidden=${state.visibilityPaused} · ctxLoss=${tel.contextLossCount}/${tel.contextRecoveryCount} · listeners=${tel.activeListenerCount}`
+      `hidden=${state.visibilityPaused} · ctxLoss=${tel.contextLossCount}/${tel.contextRecoveryCount} · listeners=${tel.activeListenerCount} · toolAnns=${tel.activeToolAnnotationCount} · toolGroups=${tel.activeToolGroupCount}`
 
     // Timing & telemetry
     timingCard.fields["mpr-stage"].textContent = state.stage
@@ -993,6 +1082,64 @@ export function mountMprHostView(
     options.onStateChange?.(state)
   }
 
+  const submitCorePointDistance = async (params: {
+    readonly pointALps: Vec3
+    readonly pointBLps: Vec3
+    readonly frameId: string
+    readonly volumeRef: ArtifactRef
+    readonly labelA: string
+    readonly labelB: string
+    readonly idempotencyKeyBase: string
+  }): Promise<DistanceCommitResult | null> => {
+    if (disposed || !activeProjectClient) return null
+    const lmA = await activeProjectClient.annotations.createPoint({
+      label: params.labelA,
+      pointLPS: params.pointALps,
+      frameId: params.frameId,
+      referenceArtifact: params.volumeRef,
+      idempotencyKey: `${params.idempotencyKeyBase}:pt-a`,
+    })
+    const lmB = await activeProjectClient.annotations.createPoint({
+      label: params.labelB,
+      pointLPS: params.pointBLps,
+      frameId: params.frameId,
+      referenceArtifact: params.volumeRef,
+      idempotencyKey: `${params.idempotencyKeyBase}:pt-b`,
+    })
+    const handle = await activeProjectClient.spatial.distance({
+      definition: "point-to-point",
+      pointA: { kind: "landmark", annotation: lmA.annotation },
+      pointB: { kind: "landmark", annotation: lmB.annotation },
+      idempotencyKey: `${params.idempotencyKeyBase}:dist`,
+    })
+    const res = await handle.waitForResult()
+    return {
+      measurementRef: { ...res.measurement },
+      distanceMm: res.distanceMm,
+      pointALps: [...res.pointA],
+      pointBLps: [...res.pointB],
+      frameId: res.output.frameId,
+      unit: res.output.unit,
+      labelA: res.output.endpointA.label,
+      labelB: res.output.endpointB.label,
+    }
+  }
+
+  const commitDistanceViaCore = async (
+    req: DistanceCommitRequest,
+  ): Promise<DistanceCommitResult | null> => {
+    const seq = ++distanceCommitSeq
+    return submitCorePointDistance({
+      pointALps: req.pointALps,
+      pointBLps: req.pointBLps,
+      frameId: req.frameId,
+      volumeRef: req.volumeRef,
+      labelA: `Host_A_${seq}`,
+      labelB: `Host_B_${seq}`,
+      idempotencyKeyBase: `host-dist-${req.volumeRef.id}-r${req.volumeRef.revision}-${seq}`,
+    })
+  }
+
   const mountFreshViewer = (
     dataSource: ViewerDataSource,
     cfg?: {
@@ -1045,6 +1192,7 @@ export function mountMprHostView(
       onIsolatedLateEvent: (ev) => {
         isolatedLateEvents.push(ev)
       },
+      onCommitDistance: commitDistanceViaCore,
       onStateChange: (next) => renderStateToDom(next),
     })
     viewer = ctrl
@@ -1186,6 +1334,7 @@ export function mountMprHostView(
       const project = client.projects.open(cfg.projectId, {
         workspaceId: cfg.workspaceId,
       })
+      activeProjectClient = project
 
       let volRef = cfg.volumeRef ?? null
       let segRef = cfg.segmentationRef ?? null
@@ -1562,6 +1711,114 @@ export function mountMprHostView(
     viewer?.revalidateSpatialMapping()
   }
 
+  const setInteractionMode = (mode: ViewerInteractionMode): void => {
+    viewer?.setInteractionMode(mode)
+  }
+
+  const getInteractionMode = (): ViewerInteractionMode =>
+    viewer?.getInteractionMode() ?? "crosshair"
+
+  const hydrateCoreDistanceMeasurements = (
+    measurements: readonly CoreDistanceMeasurementInput[],
+  ): readonly ViewerDistanceMeasurementRecord[] => {
+    if (!viewer) return []
+    const hydrated = viewer.hydrateCoreDistanceMeasurements(measurements)
+    renderStateToDom(viewer.snapshot())
+    return hydrated
+  }
+
+  const loadCoreDistanceMeasurements = async (
+    override?: Partial<MprHostConnectionConfig>,
+  ): Promise<readonly ViewerDistanceMeasurementRecord[]> => {
+    if (disposed || !viewer) return []
+    const state = viewer.snapshot()
+    const frameId = state.grid?.spatial.frameId
+    if (!frameId) return []
+
+    let project = activeProjectClient
+    if (!project || override) {
+      const baseUrl = override?.baseUrl ?? baseUrlInput.value.trim()
+      const workspaceId = override?.workspaceId ?? workspaceInput.value.trim()
+      const projectId = override?.projectId ?? projectInput.value.trim()
+      if (!baseUrl || !workspaceId || !projectId) return []
+      const sessionToken =
+        override && "sessionToken" in override
+          ? override.sessionToken
+          : sessionInput.value.trim() || undefined
+      const token =
+        override && "token" in override
+          ? override.token
+          : options.initialConfig?.token
+      const client = createClient({
+        baseUrl,
+        workspaceId,
+        projectId,
+        ...(token ? { token } : {}),
+        ...(sessionToken ? { sessionToken } : {}),
+        ...(override?.origin ? { origin: override.origin } : {}),
+        ...(override?.fetchImpl ? { fetch: override.fetchImpl } : {}),
+      })
+      project = client.projects.open(projectId, { workspaceId })
+      activeProjectClient = project
+    }
+
+    const listed = await project.artifacts.list({ kind: "measurement", limit: 100 })
+    const toHydrate: CoreDistanceMeasurementInput[] = []
+    for (const item of listed.items) {
+      try {
+        const rev = await project.artifacts.getRevision(item.id, item.latestRevision)
+        const parsed = DistanceMeasurementPayloadSchema.safeParse(
+          rev.payload ?? rev.revision?.payload,
+        )
+        if (!parsed.success) continue
+        if (parsed.data.frameId !== frameId) continue
+        toHydrate.push({
+          measurementRef: { id: item.id, revision: item.latestRevision },
+          pointALps: parsed.data.pointA,
+          pointBLps: parsed.data.pointB,
+          distanceMm: parsed.data.distanceMm,
+          unit: parsed.data.unit,
+          frameId: parsed.data.frameId,
+          labelA: parsed.data.endpointA.label,
+          labelB: parsed.data.endpointB.label,
+        })
+      } catch {
+        // Ignore non-distance or unreadable measurement artifacts
+      }
+    }
+    if (toHydrate.length === 0) return []
+    return hydrateCoreDistanceMeasurements(toHydrate)
+  }
+
+  const createCoreDistanceMeasurement = async (
+    pointALps: Vec3,
+    pointBLps: Vec3,
+    opts?: {
+      readonly labelA?: string
+      readonly labelB?: string
+      readonly idempotencyKey?: string
+    },
+  ): Promise<ViewerDistanceMeasurementRecord | null> => {
+    if (disposed || !viewer || !activeProjectClient) return null
+    viewer.assertQuantitativeActionAllowed("measure-3d")
+    const state = viewer.snapshot()
+    if (!state.grid || !state.volumeRef) return null
+    const seq = ++distanceCommitSeq
+    const committed = await submitCorePointDistance({
+      pointALps,
+      pointBLps,
+      frameId: state.grid.spatial.frameId,
+      volumeRef: state.volumeRef,
+      labelA: opts?.labelA ?? `Host_A_${seq}`,
+      labelB: opts?.labelB ?? `Host_B_${seq}`,
+      idempotencyKeyBase:
+        opts?.idempotencyKey ?? `host-create-dist-${state.volumeRef.id}-${seq}`,
+    })
+    if (!committed) return null
+    const hydrated = hydrateCoreDistanceMeasurements([committed])
+    return hydrated[0] ?? null
+  }
+
   const tryQuantitativeAction = (
     action: QuantitativeActionKind,
   ): QuantitativeActionResult => {
@@ -1765,6 +2022,41 @@ export function mountMprHostView(
     },
     listenerOpts,
   )
+  crosshairModeBtn.addEventListener(
+    "click",
+    () => {
+      setInteractionMode("crosshair")
+    },
+    listenerOpts,
+  )
+  lengthModeBtn.addEventListener(
+    "click",
+    () => {
+      setInteractionMode("length")
+    },
+    listenerOpts,
+  )
+  root.addEventListener(
+    "keydown",
+    (ev) => {
+      const target = ev.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      ) {
+        return
+      }
+      if (ev.key.toLowerCase() === "r" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault()
+        setInteractionMode("length")
+      } else if (ev.key === "Escape") {
+        viewer?.cancelActiveDistancePick()
+      }
+    },
+    listenerOpts,
+  )
   lmJumpBtn.addEventListener(
     "click",
     () => {
@@ -1825,6 +2117,11 @@ export function mountMprHostView(
     invalidateSpatialMapping,
     revalidateSpatialMapping,
     tryQuantitativeAction,
+    setInteractionMode,
+    getInteractionMode,
+    hydrateCoreDistanceMeasurements,
+    loadCoreDistanceMeasurements,
+    createCoreDistanceMeasurement,
     whenMprReady: () => {
       if (!viewer) return Promise.reject(new Error("Viewer not mounted."))
       return viewer.whenMprReady()
