@@ -145,6 +145,7 @@ export interface StudioSpatialNotice {
 export interface StudioSpatialControllerState {
   readonly activeSourceRef: ArtifactRef | null
   readonly hydratedSourceKey: string | null
+  readonly meshHydrationError: string | null
   readonly activeSegmentationLogicalDigestSha256: string | null
   readonly activeSegmentLogicalMaskSha256ById: Readonly<Record<string, string>>
   readonly measurements: readonly StudioVolumeMeasurementRecord[]
@@ -175,6 +176,136 @@ export interface StudioSpatialControllerOptions {
   readonly volumeRef: ArtifactRef
   readonly grid: RegularGrid
   readonly initialSourceRef: ArtifactRef | null
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+])
+
+function sha256HexSync(input: string): string {
+  const bytes = new TextEncoder().encode(input)
+  const bitLen = bytes.length * 8
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64
+  const buf = new Uint8Array(paddedLen)
+  buf.set(bytes)
+  buf[bytes.length] = 0x80
+  const view = new DataView(buf.buffer)
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false)
+
+  let h0 = 0x6a09e667
+  let h1 = 0xbb67ae85
+  let h2 = 0x3c6ef372
+  let h3 = 0xa54ff53a
+  let h4 = 0x510e527f
+  let h5 = 0x9b05688c
+  let h6 = 0x1f83d9ab
+  let h7 = 0x5be0cd19
+  const w = new Uint32Array(64)
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false)
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 =
+        ((w[i - 15]! >>> 7) | (w[i - 15]! << 25)) ^
+        ((w[i - 15]! >>> 18) | (w[i - 15]! << 14)) ^
+        (w[i - 15]! >>> 3)
+      const s1 =
+        ((w[i - 2]! >>> 17) | (w[i - 2]! << 15)) ^
+        ((w[i - 2]! >>> 19) | (w[i - 2]! << 13)) ^
+        (w[i - 2]! >>> 10)
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0
+    }
+
+    let a = h0
+    let b = h1
+    let c = h2
+    let d = h3
+    let e = h4
+    let f = h5
+    let g = h6
+    let h = h7
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 =
+        ((e >>> 6) | (e << 26)) ^
+        ((e >>> 11) | (e << 21)) ^
+        ((e >>> 25) | (e << 7))
+      const ch = (e & f) ^ (~e & g)
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0
+      const S0 =
+        ((a >>> 2) | (a << 30)) ^
+        ((a >>> 13) | (a << 19)) ^
+        ((a >>> 22) | (a << 10))
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const temp2 = (S0 + maj) >>> 0
+
+      h = g
+      g = f
+      f = e
+      e = (d + temp1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (temp1 + temp2) >>> 0
+    }
+
+    h0 = (h0 + a) >>> 0
+    h1 = (h1 + b) >>> 0
+    h2 = (h2 + c) >>> 0
+    h3 = (h3 + d) >>> 0
+    h4 = (h4 + e) >>> 0
+    h5 = (h5 + f) >>> 0
+    h6 = (h6 + g) >>> 0
+    h7 = (h7 + h) >>> 0
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, "0"))
+    .join("")
+}
+
+/**
+ * Computes a collision-free SHA-256-based idempotencyKey over the FULL canonical
+ * reconstruction tuple (never truncating segmentId, omitting smoothingPassBand,
+ * or rounding sub-percent decimationTargetReduction).
+ */
+export function computeSurfaceQueueIdempotencyKey(params: {
+  readonly projectId: string
+  readonly segmentationRef: ArtifactRef
+  readonly segmentId: string
+  readonly algorithm: string
+  readonly smoothingIterations: number
+  readonly smoothingPassBand: number
+  readonly decimationTargetReduction: number
+  readonly attempt: number
+  readonly retryNonce?: string
+}): string {
+  const canonical = JSON.stringify([
+    params.projectId,
+    params.segmentationRef.id,
+    params.segmentationRef.revision,
+    params.segmentId,
+    params.algorithm,
+    params.smoothingIterations,
+    params.smoothingPassBand,
+    params.decimationTargetReduction,
+    params.attempt,
+    params.retryNonce ?? "",
+  ])
+  return `b4q-${sha256HexSync(canonical).slice(0, 48)}`
 }
 
 function generateId(prefix: string): string {
@@ -278,12 +409,13 @@ export class StudioSpatialController {
   private readonly projectClient: ProjectClient
 
   private readonly listeners = new Set<() => void>()
-  private readonly lifecycleAbort = new AbortController()
+  private lifecycleAbort = new AbortController()
   private disposed = false
   private cachedState: StudioSpatialControllerState | null = null
 
   private activeSourceRef: ArtifactRef | null
   private hydratedSourceKey: string | null = null
+  private meshHydrationError: string | null = null
   private hydrateGeneration = 0
   private activeSegmentationLogicalDigestSha256: string | null = null
   private activeSegmentLogicalMaskSha256ById: Record<string, string> = {}
@@ -349,6 +481,17 @@ export class StudioSpatialController {
   }
 
   /**
+   * Restores controller lifecycle state after a React 19 <StrictMode> simulated unmount -> remount
+   * cycle when the same memoized controller instance is reused.
+   */
+  ensureActive(): void {
+    if (!this.disposed) return
+    this.disposed = false
+    this.lifecycleAbort = new AbortController()
+    this.cachedState = null
+  }
+
+  /**
    * Updates the active pinned segmentation revision (e.g. when user edits `@1 -> @2`).
    * Automatically marks older measurements/surfaces historical (via `isArtifactRefHistorical`)
    * and refreshes before/after voxel deltas if a baseline measurement exists!
@@ -364,6 +507,7 @@ export class StudioSpatialController {
     }
     this.activeSourceRef = nextRef ? { ...nextRef } : null
     this.hydratedSourceKey = null
+    this.meshHydrationError = null
     // Recompute delta cards for segments with baseline measurements if revision advanced
     if (nextRef && prev && nextRef.id === prev.id && nextRef.revision > prev.revision) {
       this.recomputeAllDeltas(nextRef)
@@ -547,16 +691,33 @@ export class StudioSpatialController {
     }
   }
 
+  async retryMeshHydration(): Promise<void> {
+    if (this.disposed || !this.activeSourceRef) return
+    this.meshHydrationError = null
+    this.hydratedSourceKey = null
+    this.emit()
+    await this.loadPersistedArtifacts()
+  }
+
   private async loadPersistedArtifacts(): Promise<void> {
     if (this.disposed || !this.activeSourceRef) return
     const targetRef: ArtifactRef = { ...this.activeSourceRef }
     const segId = targetRef.id
     const gen = ++this.hydrateGeneration
+    let meshListError: string | null = null
     try {
       const [meshList, measList] = await Promise.all([
         this.projectClient.artifacts
           .list({ kind: "mesh", limit: 100, signal: this.lifecycleAbort.signal })
-          .catch(() => null),
+          .catch((err) => {
+            if (!isAbortError(err)) {
+              meshListError = sanitizePublicMessage(
+                err instanceof Error ? err.message : String(err),
+                "读取已有 3D 表面列表失败，已暂停自动重建以避免重复计算。",
+              )
+            }
+            return null
+          }),
         this.projectClient.artifacts
           .list({
             kind: "measurement",
@@ -640,7 +801,16 @@ export class StudioSpatialController {
         this.activeSourceRef?.id === targetRef.id &&
         this.activeSourceRef?.revision === targetRef.revision
       ) {
-        this.hydratedSourceKey = `${targetRef.id}@${targetRef.revision}`
+        if (meshList !== null) {
+          // Only mark hydrated when mesh inventory lookup actually succeeded (fail-closed!)
+          this.hydratedSourceKey = `${targetRef.id}@${targetRef.revision}`
+          this.meshHydrationError = null
+        } else {
+          this.hydratedSourceKey = null
+          this.meshHydrationError =
+            meshListError ??
+            "读取已有 3D 表面列表失败，已暂停自动重建以避免重复计算。"
+        }
         this.recomputeAllDeltas(this.activeSourceRef)
         this.emit()
       }
@@ -652,7 +822,7 @@ export class StudioSpatialController {
   /**
    * Strict mesh reuse lookup across all loaded meshes in this project.
    * Returns a mesh record ONLY when project, sourceSegmentation id/revision,
-   * segmentId, algorithm, smoothingIterations, smoothingPassBand, and decimationTargetRatio all match.
+   * segmentId, algorithm, smoothingIterations, smoothingPassBand, and decimationTargetReduction all match.
    */
   findReusableMesh(
     criteria: SurfaceReconstructionCriteria,
@@ -691,17 +861,19 @@ export class StudioSpatialController {
 
   /**
    * Executes a single formal 3D surface reconstruction on behalf of the background ordered queue.
-   * Respects both controller lifecycle and per-batch AbortSignals, and throws sanitized errors
-   * without clobbering the global manual spatial notice banner.
+   * Respects both controller lifecycle and per-batch AbortSignals, cancels orphaned Core worker jobs
+   * on abort, and throws sanitized errors without clobbering the global manual spatial notice banner.
    */
   async reconstructSurfaceForQueue(params: {
     readonly segmentationRef: ArtifactRef
     readonly segmentId: string
     readonly segmentLabel: string
+    readonly algorithm: string
     readonly smoothingIterations: number
     readonly smoothingPassBand: number
     readonly decimationTargetReduction: number
     readonly attempt: number
+    readonly retryNonce?: string
     readonly signal: AbortSignal
   }): Promise<StudioFormalMeshRecord> {
     if (this.disposed || params.signal.aborted) {
@@ -717,20 +889,49 @@ export class StudioSpatialController {
       params.signal.addEventListener("abort", onAbort, { once: true })
     }
 
-    const cleanPart = (raw: string, maxLen: number) =>
-      raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, maxLen)
-    const idempotencyKey = [
-      "b4q",
-      cleanPart(this.projectId, 20),
-      cleanPart(targetRef.id, 20),
-      `r${targetRef.revision}`,
-      cleanPart(params.segmentId, 24),
-      `s${params.smoothingIterations}`,
-      `d${Math.round(params.decimationTargetReduction * 100)}`,
-      `a${params.attempt}`,
-    ].join("-")
+    const idempotencyKey = computeSurfaceQueueIdempotencyKey({
+      projectId: this.projectId,
+      segmentationRef: targetRef,
+      segmentId: params.segmentId,
+      algorithm: params.algorithm,
+      smoothingIterations: params.smoothingIterations,
+      smoothingPassBand: params.smoothingPassBand,
+      decimationTargetReduction: params.decimationTargetReduction,
+      attempt: params.attempt,
+      retryNonce: params.retryNonce,
+    })
 
     let submittedJobId: string | null = null
+    let activeHandle:
+      | { cancel: (opts?: { signal?: AbortSignal }) => Promise<JobRecord> }
+      | null = null
+    let cancelPromise: Promise<void> | null = null
+    let jobTerminal = false
+
+    const dispatchBestEffortCancel = (): Promise<void> => {
+      if (jobTerminal || !activeHandle) return Promise.resolve()
+      if (cancelPromise) return cancelPromise
+      const handleToCancel = activeHandle
+      cancelPromise = new Promise<void>((resolveCancel) => {
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolveCancel()
+        }
+        const timer = setTimeout(finish, 1500)
+        // Fresh unaborted request so Core actually cancels the VTK Python worker job
+        void handleToCancel.cancel().catch(() => {}).finally(finish)
+      })
+      return cancelPromise
+    }
+
+    const onCombinedAbort = () => {
+      void dispatchBestEffortCancel()
+    }
+    combined.signal.addEventListener("abort", onCombinedAbort, { once: true })
+
     try {
       const handle = await this.projectClient.spatial.reconstruct({
         segmentation: targetRef,
@@ -745,6 +946,12 @@ export class StudioSpatialController {
         signal: combined.signal,
       })
       submittedJobId = handle.jobId
+      activeHandle = handle
+
+      if (this.disposed || combined.signal.aborted) {
+        await dispatchBestEffortCancel()
+        throw new DOMException("Aborted", "AbortError")
+      }
 
       const startedAtMs = Date.now()
       this.registerActiveJob(
@@ -762,7 +969,7 @@ export class StudioSpatialController {
           elapsedMs: 0,
           cancelRequested: false,
         },
-        () => handle.cancel({ signal: this.lifecycleAbort.signal }),
+        () => handle.cancel(),
       )
 
       const result = await handle.waitForResult({
@@ -774,6 +981,7 @@ export class StudioSpatialController {
         },
       })
 
+      jobTerminal = true
       this.finishActiveJob(handle.jobId)
       if (this.disposed || combined.signal.aborted) {
         throw new DOMException("Aborted", "AbortError")
@@ -790,12 +998,16 @@ export class StudioSpatialController {
       this.emit()
       return record
     } catch (err) {
+      if (combined.signal.aborted || this.disposed) {
+        await dispatchBestEffortCancel()
+      }
       if (submittedJobId) {
         this.finishActiveJob(submittedJobId)
         this.emit()
       }
       throw err
     } finally {
+      combined.signal.removeEventListener("abort", onCombinedAbort)
       this.lifecycleAbort.signal.removeEventListener("abort", onAbort)
       params.signal.removeEventListener("abort", onAbort)
     }
@@ -1495,6 +1707,7 @@ export class StudioSpatialController {
     this.cachedState = {
       activeSourceRef: this.activeSourceRef ? { ...this.activeSourceRef } : null,
       hydratedSourceKey: this.hydratedSourceKey,
+      meshHydrationError: this.meshHydrationError,
       activeSegmentationLogicalDigestSha256:
         this.activeSegmentationLogicalDigestSha256,
       activeSegmentLogicalMaskSha256ById: {
@@ -1533,7 +1746,6 @@ export class StudioSpatialController {
     }
     this.jobsById.clear()
     this.cancelHandlersByJobId.clear()
-    this.listeners.clear()
   }
 
   /**

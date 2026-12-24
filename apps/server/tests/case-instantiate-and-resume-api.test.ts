@@ -811,7 +811,15 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
       token: "tok-b3-dicom",
     })
 
-    // 1. Uncached real default CRLM pack fails cleanly without creating any orphan project
+    // 1. Uncached real default CRLM pack (both 1.1.0 default and 1.0.0 legacy) fails cleanly without creating any orphan project
+    await expect(
+      client.casePackages.instantiate("default-case-crlm-ct-1005", "1.1.0", {
+        creationRequestKey: "req-uncached-crlm-110",
+      }),
+    ).rejects.toMatchObject({
+      httpStatus: 409,
+      code: "REVISION_CONFLICT",
+    })
     await expect(
       client.casePackages.instantiate("default-case-crlm-ct-1005", "1.0.0", {
         creationRequestKey: "req-uncached-crlm",
@@ -932,6 +940,7 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
     expect(sceneOut.viewport.selectedSegmentId).toBe(
       resumed.caseOrigin.segmentNumberMap["5"],
     )
+    expect(sceneOut.viewport.reconstructionOrder).toEqual([1, 5, 3, 4, 2])
     const bySegId = new Map(
       sceneOut.viewport.segmentAppearance.map((item) => [item.segmentId, item]),
     )

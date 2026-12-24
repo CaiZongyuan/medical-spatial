@@ -12,9 +12,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import {
+  DEFAULT_LEGACY_V1_0_0_MANIFEST_PATH,
   DEFAULT_LICENSE_NOTICE_PATH,
   DEFAULT_LOCKED_MANIFEST_PATH,
   DEFAULT_PACK_FIXTURE_DIR,
+  LEGACY_PACK_VERSION,
   PACK_ERROR_CODES,
   SUPPORTED_MANIFEST_SCHEMA_VERSION,
   SUPPORTED_PACK_VERSION,
@@ -22,11 +24,12 @@ import {
   computeAggregateInventorySha256,
   computeFileDigest,
   containsLocalPathLeak,
+  validateInitialDisplayScene,
   validateLockedManifestObject,
   verifyDefaultCasePack,
 } from "./default-case-pack.mjs"
 
-function createSyntheticFixture(rootDir) {
+function createSyntheticFixture(rootDir, packVersion = SUPPORTED_PACK_VERSION) {
   const rawDir = join(rootDir, "raw-source")
   mkdirSync(join(rawDir, "ct"), { recursive: true })
   mkdirSync(join(rawDir, "seg"), { recursive: true })
@@ -84,7 +87,7 @@ function createSyntheticFixture(rootDir) {
   const manifest = {
     manifestSchemaVersion: SUPPORTED_MANIFEST_SCHEMA_VERSION,
     packId: "synthetic-default-case-test",
-    packVersion: SUPPORTED_PACK_VERSION,
+    packVersion,
     role: "alpha1-default-clinical-case-pack",
     sourceFixtureRef: "synthetic",
     source: {
@@ -184,13 +187,13 @@ function createSyntheticFixture(rootDir) {
   return { rawDir, manifestPath, licensePath }
 }
 
-test("locked fixtures/default-case-crlm-ct-1005 manifest, README & LICENSE-NOTICE are valid with zero path leaks", () => {
+test("locked fixtures/default-case-crlm-ct-1005 v1.1.0 & v1.0.0 manifests, README & LICENSE-NOTICE are valid with zero path leaks", () => {
   const manifest = JSON.parse(readFileSync(DEFAULT_LOCKED_MANIFEST_PATH, "utf8"))
   const issues = validateLockedManifestObject(manifest)
-  assert.deepEqual(issues, [], `Locked manifest issues: ${JSON.stringify(issues)}`)
+  assert.deepEqual(issues, [], `Locked v1.1.0 manifest issues: ${JSON.stringify(issues)}`)
 
   assert.equal(manifest.manifestSchemaVersion, 1)
-  assert.equal(manifest.packVersion, "1.0.0")
+  assert.equal(manifest.packVersion, "1.1.0")
   assert.equal(manifest.case.patientId, "CRLM-CT-1005")
   assert.equal(manifest.source.doi, "10.7937/QXK2-QG03")
   assert.equal(manifest.source.licenseId, "CC-BY-4.0")
@@ -198,6 +201,24 @@ test("locked fixtures/default-case-crlm-ct-1005 manifest, README & LICENSE-NOTIC
   assert.equal(manifest.files.seg.length, 1)
   assert.equal(manifest.files.counts.totalDicomFiles, 142)
   assert.equal(manifest.files.counts.totalDicomByteLength, 87_112_054)
+  assert.deepEqual(manifest.initialDisplayScene.reconstructionOrder, [1, 5, 3, 4, 2])
+  assert.equal(manifest.initialDisplayScene.segmentAppearance[0].color, "#C96D53")
+  assert.equal(manifest.initialDisplayScene.segmentAppearance[0].opacity3D, 0.34)
+  assert.equal(manifest.initialDisplayScene.segmentAppearance[1].visible3D, false)
+
+  // Frozen backward-compatible 1.0.0 manifest remains intact with identical DICOM inventory SHA-256
+  const manifestV100 = JSON.parse(
+    readFileSync(DEFAULT_LEGACY_V1_0_0_MANIFEST_PATH, "utf8"),
+  )
+  const v100Issues = validateLockedManifestObject(manifestV100)
+  assert.deepEqual(v100Issues, [], `Locked v1.0.0 manifest issues: ${JSON.stringify(v100Issues)}`)
+  assert.equal(manifestV100.packVersion, LEGACY_PACK_VERSION)
+  assert.equal(
+    manifestV100.files.aggregateInventorySha256,
+    manifest.files.aggregateInventorySha256,
+  )
+  assert.equal(manifestV100.initialDisplayScene.reconstructionOrder, undefined)
+  assert.equal(manifestV100.initialDisplayScene.segmentAppearance[0].color, undefined)
 
   const licenseDigest = computeFileDigest(DEFAULT_LICENSE_NOTICE_PATH)
   assert.equal(manifest.files.licenseNotice.sha256, licenseDigest.sha256)
@@ -206,8 +227,112 @@ test("locked fixtures/default-case-crlm-ct-1005 manifest, README & LICENSE-NOTIC
   const readmeText = readFileSync(join(DEFAULT_PACK_FIXTURE_DIR, "README.md"), "utf8")
   const licenseText = readFileSync(DEFAULT_LICENSE_NOTICE_PATH, "utf8")
   assert.equal(containsLocalPathLeak(manifest), false)
+  assert.equal(containsLocalPathLeak(manifestV100), false)
   assert.equal(containsLocalPathLeak(readmeText), false)
   assert.equal(containsLocalPathLeak(licenseText), false)
+
+  // Validate new optional initialDisplayScene rules (color, visible3D, opacity3D, reconstructionOrder)
+  const baseScene = structuredClone(manifest.initialDisplayScene)
+  assert.deepEqual(validateInitialDisplayScene(baseScene, [512, 512, 141]), [])
+
+  const badColor = structuredClone(baseScene)
+  badColor.segmentAppearance[0].color = "not-hex"
+  assert.ok(
+    validateInitialDisplayScene(badColor).some(
+      (i) => i.code === PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+    ),
+  )
+
+  const badVisible3D = structuredClone(baseScene)
+  badVisible3D.segmentAppearance[0].visible3D = "yes"
+  assert.ok(
+    validateInitialDisplayScene(badVisible3D).some(
+      (i) => i.code === PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+    ),
+  )
+
+  const badOpacity3D = structuredClone(baseScene)
+  badOpacity3D.segmentAppearance[0].opacity3D = 1.5
+  assert.ok(
+    validateInitialDisplayScene(badOpacity3D).some(
+      (i) => i.code === PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+    ),
+  )
+
+  const badOrder = structuredClone(baseScene)
+  badOrder.reconstructionOrder = [0, 1]
+  assert.ok(
+    validateInitialDisplayScene(badOrder).some(
+      (i) => i.code === PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+    ),
+  )
+
+  const badItemOrder = structuredClone(baseScene)
+  badItemOrder.segmentAppearance[0].reconstructionOrder = -1
+  assert.ok(
+    validateInitialDisplayScene(badItemOrder).some(
+      (i) => i.code === PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+    ),
+  )
+})
+
+test("buildDefaultCasePack & verifyDefaultCasePack support 1.0.0 backward compatibility and reject cross-version scene swaps", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "ms32-pack-v100-test-"))
+  try {
+    const v100 = createSyntheticFixture(join(tempRoot, "v100"), "1.0.0")
+    const v110 = createSyntheticFixture(join(tempRoot, "v110"), "1.1.0")
+    const packV100Dir = join(tempRoot, "built-v100")
+
+    const builtV100 = buildDefaultCasePack({
+      sourceDir: v100.rawDir,
+      outDir: packV100Dir,
+      manifestPath: v100.manifestPath,
+      licenseNoticePath: v100.licensePath,
+    })
+    assert.equal(builtV100.ok, true)
+    assert.equal(builtV100.packVersion, "1.0.0")
+
+    // Verifying 1.0.0 pack against 1.1.0 locked manifest must fail with PACK_VERSION_MISMATCH
+    const crossVer = verifyDefaultCasePack({
+      packDir: packV100Dir,
+      lockedManifestPath: v110.manifestPath,
+    })
+    assert.equal(crossVer.ok, false)
+    assert.ok(
+      crossVer.issues.some((i) => i.code === PACK_ERROR_CODES.PACK_VERSION_MISMATCH),
+    )
+
+    // Dual-tampering initial-display-scene.json + its digest against locked manifest must fail with FILE_DIGEST_MISMATCH
+    const scenePath = join(packV100Dir, "initial-display-scene.json")
+    const sceneObj = JSON.parse(readFileSync(scenePath, "utf8"))
+    sceneObj.windowWidth = 400
+    const sceneBuf = Buffer.from(`${JSON.stringify(sceneObj, null, 2)}\n`, "utf8")
+    writeFileSync(scenePath, sceneBuf)
+    const pmPath = join(packV100Dir, "pack-manifest.json")
+    const pm = JSON.parse(readFileSync(pmPath, "utf8"))
+    const sceneDigest = computeFileDigest(scenePath)
+    pm.files.initialDisplayScene = {
+      relativePath: "initial-display-scene.json",
+      byteLength: sceneDigest.byteLength,
+      sha256: sceneDigest.sha256,
+    }
+    writeFileSync(pmPath, `${JSON.stringify(pm, null, 2)}\n`, "utf8")
+
+    const tamperedRes = verifyDefaultCasePack({
+      packDir: packV100Dir,
+      lockedManifestPath: v100.manifestPath,
+    })
+    assert.equal(tamperedRes.ok, false)
+    assert.ok(
+      tamperedRes.issues.some(
+        (i) =>
+          i.code === PACK_ERROR_CODES.FILE_DIGEST_MISMATCH &&
+          i.relativePath === "initial-display-scene.json",
+      ),
+    )
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true })
+  }
 })
 
 test("buildDefaultCasePack & verifyDefaultCasePack succeed on intact pack and reject corruptions/tampering", () => {

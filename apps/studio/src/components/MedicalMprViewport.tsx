@@ -36,6 +36,7 @@ import {
   isContourTool,
   mapImagePixelToLocalPoint,
   mapLocalPointToImagePixel,
+  parseHexColorRgb,
   planePixelToVoxel,
   planePixelToWorldLPS,
   rasterizeStrokeSegmentPreviewMm,
@@ -498,7 +499,7 @@ export function MedicalMprViewport({
               sliceIndex,
             )
             if (!mask) continue
-            const [r, g, b] = layer.colorRgb
+            const [r, g, b] = parseHexColorRgb(layer.color) ?? layer.colorRgb
             const isSelected = layer.segmentId === selectedSegmentId
             const fillAlpha =
               overlayRenderMode === "contour"

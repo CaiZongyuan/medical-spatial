@@ -23,13 +23,35 @@ export const DEFAULT_LOCKED_MANIFEST_PATH = join(
   DEFAULT_PACK_FIXTURE_DIR,
   "manifest.json",
 )
+export const DEFAULT_LEGACY_V1_0_0_MANIFEST_PATH = join(
+  DEFAULT_PACK_FIXTURE_DIR,
+  "manifest.v1.0.0.json",
+)
 export const DEFAULT_LICENSE_NOTICE_PATH = join(
   DEFAULT_PACK_FIXTURE_DIR,
   "LICENSE-NOTICE.md",
 )
 
 export const SUPPORTED_MANIFEST_SCHEMA_VERSION = 1
-export const SUPPORTED_PACK_VERSION = "1.0.0"
+export const LEGACY_PACK_VERSION = "1.0.0"
+export const SUPPORTED_PACK_VERSION = "1.1.0"
+export const SUPPORTED_PACK_VERSIONS = new Set([
+  LEGACY_PACK_VERSION,
+  SUPPORTED_PACK_VERSION,
+])
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort()
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`
+}
 
 export const REQUIRED_CONTENT_ORIGIN_CATEGORIES = Object.freeze([
   "original-imaging",
@@ -392,15 +414,16 @@ export function validateLockedManifestObject(manifest) {
 
   if (
     manifest.manifestSchemaVersion !== SUPPORTED_MANIFEST_SCHEMA_VERSION ||
-    manifest.packVersion !== SUPPORTED_PACK_VERSION
+    !SUPPORTED_PACK_VERSIONS.has(manifest.packVersion)
   ) {
     issues.push({
       code: PACK_ERROR_CODES.PACK_VERSION_MISMATCH,
       expectedSchemaVersion: SUPPORTED_MANIFEST_SCHEMA_VERSION,
       actualSchemaVersion: manifest.manifestSchemaVersion,
       expectedPackVersion: SUPPORTED_PACK_VERSION,
+      supportedPackVersions: [...SUPPORTED_PACK_VERSIONS],
       actualPackVersion: manifest.packVersion,
-      message: `Unsupported manifest version: schemaVersion=${String(manifest.manifestSchemaVersion)} (expected ${SUPPORTED_MANIFEST_SCHEMA_VERSION}), packVersion=${String(manifest.packVersion)} (expected ${SUPPORTED_PACK_VERSION}).`,
+      message: `Unsupported manifest version: schemaVersion=${String(manifest.manifestSchemaVersion)} (expected ${SUPPORTED_MANIFEST_SCHEMA_VERSION}), packVersion=${String(manifest.packVersion)} (expected one of ${[...SUPPORTED_PACK_VERSIONS].join(", ")}).`,
     })
   }
 
@@ -687,15 +710,16 @@ export function verifyDefaultCasePack({
   // 1. Version check
   if (
     manifest.manifestSchemaVersion !== SUPPORTED_MANIFEST_SCHEMA_VERSION ||
-    manifest.packVersion !== SUPPORTED_PACK_VERSION
+    !SUPPORTED_PACK_VERSIONS.has(manifest.packVersion)
   ) {
     issues.push({
       code: PACK_ERROR_CODES.PACK_VERSION_MISMATCH,
       expectedSchemaVersion: SUPPORTED_MANIFEST_SCHEMA_VERSION,
       actualSchemaVersion: manifest.manifestSchemaVersion,
       expectedPackVersion: SUPPORTED_PACK_VERSION,
+      supportedPackVersions: [...SUPPORTED_PACK_VERSIONS],
       actualPackVersion: manifest.packVersion,
-      message: `Pack version mismatch: schemaVersion=${String(manifest.manifestSchemaVersion)} (expected ${SUPPORTED_MANIFEST_SCHEMA_VERSION}), packVersion=${String(manifest.packVersion)} (expected ${SUPPORTED_PACK_VERSION}).`,
+      message: `Pack version mismatch: schemaVersion=${String(manifest.manifestSchemaVersion)} (expected ${SUPPORTED_MANIFEST_SCHEMA_VERSION}), packVersion=${String(manifest.packVersion)} (expected one of ${[...SUPPORTED_PACK_VERSIONS].join(", ")}).`,
     })
   }
 
@@ -720,7 +744,7 @@ export function verifyDefaultCasePack({
     } else {
       lockedManifest = loadedLocked.data
       if (
-        manifest.packVersion === SUPPORTED_PACK_VERSION &&
+        SUPPORTED_PACK_VERSIONS.has(manifest.packVersion) &&
         lockedManifest.packVersion !== manifest.packVersion
       ) {
         issues.push({
@@ -783,6 +807,19 @@ export function verifyDefaultCasePack({
           manifest.regularGrid?.dimensionsXYZ ?? null,
         ),
       )
+      // Strict per-version scene parity against locked manifest (blocks dual-tampering and cross-version scene swaps)
+      if (
+        lockedManifest?.initialDisplayScene &&
+        canonicalJson(parsedScene) !==
+          canonicalJson(lockedManifest.initialDisplayScene)
+      ) {
+        issues.push({
+          code: PACK_ERROR_CODES.FILE_DIGEST_MISMATCH,
+          relativePath: sceneRel,
+          message:
+            "initial-display-scene.json does not match locked manifest initialDisplayScene for this pack version.",
+        })
+      }
     } catch (err) {
       issues.push({
         code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,

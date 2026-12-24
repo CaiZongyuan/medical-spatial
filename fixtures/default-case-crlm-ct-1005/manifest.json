@@ -1,7 +1,7 @@
 {
   "manifestSchemaVersion": 1,
   "packId": "default-case-crlm-ct-1005",
-  "packVersion": "1.0.0",
+  "packVersion": "1.1.0",
   "role": "alpha1-default-clinical-case-pack",
   "sourceFixtureRef": "fixtures/tcia-crlm/manifest.json",
   "source": {

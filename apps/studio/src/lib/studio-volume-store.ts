@@ -105,7 +105,7 @@ export class StudioVolumeStore {
   readonly volumeRef: ArtifactRef
   readonly grid: RegularGrid
   private readonly projectClient: ProjectClient
-  private readonly abortController = new AbortController()
+  private abortController = new AbortController()
   private readonly listeners = new Set<() => void>()
 
   private readonly nx: number
@@ -167,6 +167,22 @@ export class StudioVolumeStore {
     return () => {
       this.listeners.delete(listener)
     }
+  }
+
+  /**
+   * Restores store lifecycle after a React 19 <StrictMode> simulated unmount -> remount
+   * when the same memoized store instance is reused.
+   */
+  ensureActive(): void {
+    if (!this.disposed) return
+    this.disposed = false
+    this.abortController = new AbortController()
+    this.sliceLoaded.fill(0)
+    this.hydratedCount = 0
+    this.firstSliceReady = false
+    this.volumeReady = false
+    this.fatalError = null
+    this.cachedSnapshot = null
   }
 
   getSnapshot(): StudioVolumeStoreSnapshot {
@@ -794,7 +810,6 @@ export class StudioVolumeStore {
     if (this.disposed) return
     this.disposed = true
     this.abortController.abort()
-    this.listeners.clear()
     this.axialMaskSlices.clear()
     this.inFlightAxialMasks.clear()
     this.fullMasks3D.clear()

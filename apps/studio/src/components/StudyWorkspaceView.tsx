@@ -840,6 +840,10 @@ export function StudyWorkspaceView({
   const [layerPrefs, setLayerPrefs] = React.useState<Record<string, SegmentLayerPref>>(() =>
     buildInitialLayerPrefs(activeSeg, resumedViewport?.segmentAppearance),
   )
+  const [sceneReconstructionOrder, setSceneReconstructionOrder] =
+    React.useState<readonly number[] | undefined>(
+      () => resumedViewport?.reconstructionOrder,
+    )
 
   // Auto-populate layerPrefs & switch CT-only view into 2x2 MPR + 3D whenever a brand-new AI segmentation arrives!
   const prevActiveSegIdRef = React.useRef<string | null>(activeSeg?.ref.id ?? null)
@@ -901,6 +905,7 @@ export function StudyWorkspaceView({
     (storeSnap.volumeReady ? 1 : 0)
 
   React.useEffect(() => {
+    volumeStore.ensureActive()
     void volumeStore.startHydration(initialClampedZ)
     return () => {
       volumeStore.dispose()
@@ -1146,6 +1151,7 @@ export function StudyWorkspaceView({
         nextMatched?.viewportState?.segmentAppearance,
       ),
     )
+    setSceneReconstructionOrder(nextMatched?.viewportState?.reconstructionOrder)
     setShow3DPanel(
       nextMatched?.viewportState?.show3DPanel ?? Boolean(nextSeg),
     )
@@ -1215,6 +1221,7 @@ export function StudyWorkspaceView({
   )
 
   React.useEffect(() => {
+    spatialController.ensureActive()
     if (!effectiveSegRef) {
       void spatialController.hydrateFromCore()
     }
@@ -1225,6 +1232,7 @@ export function StudyWorkspaceView({
   }, [spatialController])
 
   React.useEffect(() => {
+    spatialController.ensureActive()
     spatialController.setActiveSourceRef(effectiveSegRef)
     if (effectiveSegRef) {
       void spatialController.hydrateFromCore()
@@ -1243,10 +1251,12 @@ export function StudyWorkspaceView({
             segmentationRef: req.sourceSegmentation,
             segmentId: req.segmentId,
             segmentLabel: req.segmentLabel,
+            algorithm: req.algorithm,
             smoothingIterations: req.smoothingIterations,
             smoothingPassBand: req.smoothingPassBand,
-            decimationTargetReduction: req.decimationTargetRatio,
+            decimationTargetReduction: req.decimationTargetReduction,
             attempt: req.attempt,
+            retryNonce: req.retryNonce,
             signal: req.signal,
           }),
       }),
@@ -1258,9 +1268,10 @@ export function StudyWorkspaceView({
     React.useCallback(() => surfaceQueue.getState(), [surfaceQueue]),
   )
 
+  // Use cancel() instead of irreversible dispose() so React 19 <StrictMode> mount -> cleanup -> remount never bricks the queue
   React.useEffect(() => {
     return () => {
-      surfaceQueue.dispose()
+      surfaceQueue.cancel()
     }
   }, [surfaceQueue])
 
@@ -1270,6 +1281,9 @@ export function StudyWorkspaceView({
       availableOperationIds.length === 0 ||
       availableOperationIds.includes("spatial.reconstruct"))
 
+  const effectiveReconstructionOrder =
+    surfaceReconstructionOrder ?? sceneReconstructionOrder
+
   const activeSegSegmentsKey = activeSeg
     ? activeSeg.segments
         .map((s) => `${s.segmentNumber}:${s.segmentId}:${s.label}`)
@@ -1278,6 +1292,9 @@ export function StudyWorkspaceView({
   const effectiveSegKey = effectiveSegRef
     ? `${effectiveSegRef.id}@${effectiveSegRef.revision}`
     : null
+  const reconstructionOrderKey = effectiveReconstructionOrder
+    ? effectiveReconstructionOrder.join(",")
+    : ""
 
   React.useEffect(() => {
     if (
@@ -1304,7 +1321,7 @@ export function StudyWorkspaceView({
         label: s.label,
       })),
       params: surfaceQueueParams,
-      reconstructionOrder: surfaceReconstructionOrder,
+      reconstructionOrder: effectiveReconstructionOrder,
       readOnly: !canAutoReconstruct3D,
     })
   }, [
@@ -1321,7 +1338,8 @@ export function StudyWorkspaceView({
     canAutoReconstruct3D,
     surfaceQueue,
     surfaceQueueParams,
-    surfaceReconstructionOrder,
+    effectiveReconstructionOrder,
+    reconstructionOrderKey,
   ])
 
   React.useEffect(() => {
@@ -3020,6 +3038,9 @@ export function StudyWorkspaceView({
         selectedSegmentId,
         camera3D: { ...camera3D },
         segmentAppearance: serializeSegmentAppearance(segmentLayers),
+        ...(effectiveReconstructionOrder
+          ? { reconstructionOrder: [...effectiveReconstructionOrder] }
+          : {}),
       },
     })
     if (saved) {
@@ -3046,6 +3067,7 @@ export function StudyWorkspaceView({
     selectedSegmentId,
     camera3D,
     segmentLayers,
+    effectiveReconstructionOrder,
   ])
 
   const handleSaveLandmark = React.useCallback(async () => {
@@ -3097,6 +3119,7 @@ export function StudyWorkspaceView({
       if (vp.selectedSegmentId) {
         setSelectedSegmentPref(vp.selectedSegmentId)
       }
+      setSceneReconstructionOrder(vp.reconstructionOrder)
       if (vp.camera3D && (!respectManualEdits || !userEditedCamera3DRef.current)) {
         setCamera3D({
           azimuthRad: vp.camera3D.azimuthRad,
@@ -3162,19 +3185,30 @@ export function StudyWorkspaceView({
       return
     }
     if (appliedEntrySceneRef.current === key) {
-      // Still in-flight from mount: keep entryScenePending=true until .finally() resolves!
+      // Still in-flight from mount: keep entryScenePending=true until it resolves!
       return
     }
+    let cancelled = false
     appliedEntrySceneRef.current = key
     setEntryScenePending(true)
     void handleReopenSceneRef
       .current(initialEntrySceneRef, { respectManualEdits: true })
       .finally(() => {
+        if (cancelled) return
         appliedEntrySceneDoneRef.current = key
         if (mountedRef.current) {
           setEntryScenePending(false)
         }
       })
+    return () => {
+      cancelled = true
+      if (
+        appliedEntrySceneDoneRef.current !== key &&
+        appliedEntrySceneRef.current === key
+      ) {
+        appliedEntrySceneRef.current = null
+      }
+    }
   }, [
     initialEntrySceneRef?.id,
     initialEntrySceneRef?.revision,
@@ -3234,6 +3268,9 @@ export function StudyWorkspaceView({
         selectedSegmentId,
         camera3D: { ...camera3D },
         segmentAppearance: serializeSegmentAppearance(segmentLayers),
+        ...(effectiveReconstructionOrder
+          ? { reconstructionOrder: [...effectiveReconstructionOrder] }
+          : {}),
       },
       linkedMeshRefs: mergedMeshRefs,
       linkedMeasurementRefs: mergedMeasRefs,
@@ -3247,6 +3284,7 @@ export function StudyWorkspaceView({
     displayedSegRef,
     draftState.confirmedHead?.revision,
     draftState.draftId,
+    effectiveReconstructionOrder,
     entryScenePending,
     inspectorTab,
     isReadOnly,
@@ -5267,7 +5305,13 @@ export function StudyWorkspaceView({
       shellOpacityPct={surfaceShellOpacityPct}
       onShellOpacityPctChange={setSurfaceShellOpacityPct}
       queueItems={surfaceQueueState.items}
-      onRetryQueueSegment={(segId) => surfaceQueue.retrySegment(segId)}
+      onRetryQueueSegment={
+        canAutoReconstruct3D
+          ? (segId) => surfaceQueue.retrySegment(segId)
+          : undefined
+      }
+      meshHydrationError={spatialState.meshHydrationError}
+      onRetryMeshHydration={() => void spatialController.retryMeshHydration()}
     />
   )
 
@@ -7531,7 +7575,7 @@ export function StudyWorkspaceView({
                                         : "3D 就绪"
                                       : "3D 失败"}
                               </span>
-                              {queueItem.status === "failed" && !isReadOnly ? (
+                              {queueItem.status === "failed" && canAutoReconstruct3D ? (
                                 <button
                                   type="button"
                                   data-testid={`layer-queue-retry-${layer.segmentId}`}

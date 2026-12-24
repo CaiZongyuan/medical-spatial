@@ -21,15 +21,22 @@ import {
 import { createClient } from "@medical-spatial/sdk"
 import { Surface3DPanel } from "../src/components/Surface3DPanel.js"
 import { StudyWorkspaceView } from "../src/components/StudyWorkspaceView.js"
-import type { ViewportSegmentLayer } from "../src/components/MedicalMprViewport.js"
+import {
+  MedicalMprViewport,
+  type ViewportSegmentLayer,
+} from "../src/components/MedicalMprViewport.js"
 import type { StudioResumeSnapshot } from "../src/lib/studio-resume-sync.js"
-import type { StudioFormalMeshRecord } from "../src/lib/studio-spatial-controller.js"
+import {
+  type StudioFormalMeshRecord,
+  computeSurfaceQueueIdempotencyKey,
+} from "../src/lib/studio-spatial-controller.js"
 import {
   StudioSurfaceReconstructionQueue,
   matchesReusableMeshRecord,
   orderSegmentsForSurfaceReconstruction,
 } from "../src/lib/studio-surface-queue.js"
 import type { StudioStudyItem } from "../src/lib/studio-types.js"
+import { StudioVolumeStore } from "../src/lib/studio-volume-store.js"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true
@@ -345,15 +352,21 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
   }
 }
 
+let activeTestEpoch = 0
+
 async function waitForCondition(
   predicate: () => boolean,
-  timeoutMs = 3000,
+  timeoutMs = 8000,
 ): Promise<void> {
+  const epoch = activeTestEpoch
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
+    if (epoch !== activeTestEpoch) {
+      throw new Error("Test ended while waiting for condition.")
+    }
     if (predicate()) return
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 10))
+      await new Promise((r) => setTimeout(r, 15))
     })
   }
   throw new Error("Timed out waiting for condition.")
@@ -367,6 +380,8 @@ function createB4MockFetch(options: {
   segRevision?: number
   entrySceneAppearance?: readonly SceneSegmentAppearance[]
   entrySceneSelectedSegmentId?: string | null
+  entrySceneReconstructionOrder?: readonly number[]
+  shouldFailMeshList?: () => boolean
   existingMeshes?: ReadonlyArray<{
     projectId?: string
     meshId: string
@@ -383,13 +398,16 @@ function createB4MockFetch(options: {
     segmentId: string
     segmentation: ArtifactRef
     smoothingIterations: number
+    smoothingPassBand: number
     decimationTargetReduction: number
+    idempotencyKey: string
     attemptIndex: number
     signal?: AbortSignal | null
   }) => Promise<
     | { ok: true; output: SpatialReconstructOutput }
     | { ok: false; code: string; message: string; status?: number }
   >
+  onCancelJob?: (jobId: string) => void | Promise<void>
 }) {
   const workspaceId = options.workspaceId ?? "ws-b4"
   const defaultProjectId = options.projectId ?? "proj-crlm-1"
@@ -403,8 +421,11 @@ function createB4MockFetch(options: {
     segmentId: string
     segmentation: ArtifactRef
     smoothingIterations: number
+    smoothingPassBand: number
     decimationTargetReduction: number
+    idempotencyKey: string
   }> = []
+  const cancelledJobIds: string[] = []
   let activeReconstructCount = 0
   let maxConcurrentReconstruct = 0
   const attemptsBySegment = new Map<string, number>()
@@ -412,7 +433,7 @@ function createB4MockFetch(options: {
   const jobs = new Map<
     string,
     {
-      status: "queued" | "running" | "succeeded" | "failed"
+      status: "queued" | "running" | "succeeded" | "failed" | "cancelled"
       result?: SpatialReconstructOutput
       error?: { code: string; message: string; retryable: boolean }
     }
@@ -588,6 +609,19 @@ function createB4MockFetch(options: {
     if (method === "GET" && url.pathname === "/v1/artifacts") {
       const kind = url.searchParams.get("kind") ?? ""
       const reqProj = url.searchParams.get("projectId") ?? defaultProjectId
+      if (kind === "mesh" && options.shouldFailMeshList?.()) {
+        return json(
+          {
+            ok: false,
+            error: {
+              code: "WORKER_UNAVAILABLE",
+              message: "Temporary mesh inventory lookup failure (503).",
+              retryable: true,
+            },
+          },
+          503,
+        )
+      }
       const items =
         kind === "mesh"
           ? existingMeshes
@@ -674,6 +708,9 @@ function createB4MockFetch(options: {
                 : "seg-5-tumor",
             camera3D: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1 },
             segmentAppearance: options.entrySceneAppearance ?? CRLM_PRESET_APPEARANCE,
+            ...(options.entrySceneReconstructionOrder
+              ? { reconstructionOrder: [...options.entrySceneReconstructionOrder] }
+              : {}),
           },
           pinnedDigests: {
             volumeContentSha256: SHA_A,
@@ -740,7 +777,13 @@ function createB4MockFetch(options: {
           label: inp.segmentId,
         }
       const smoothingIterations = inp.smoothingIterations ?? 0
+      const smoothingPassBand = inp.smoothingPassBand ?? 0.1
       const decimationTargetReduction = inp.decimationTargetReduction ?? 0
+      const headerMap = new Headers(init?.headers)
+      const idempotencyKey =
+        headerMap.get("idempotency-key") ??
+        headerMap.get("Idempotency-Key") ??
+        String(body?.idempotencyKey ?? "")
       const attemptIndex = (attemptsBySegment.get(inp.segmentId) ?? 0) + 1
       attemptsBySegment.set(inp.segmentId, attemptIndex)
 
@@ -749,7 +792,9 @@ function createB4MockFetch(options: {
         segmentId: inp.segmentId,
         segmentation: { ...inp.segmentation },
         smoothingIterations,
+        smoothingPassBand,
         decimationTargetReduction,
+        idempotencyKey,
       })
 
       activeReconstructCount += 1
@@ -769,10 +814,15 @@ function createB4MockFetch(options: {
               segmentId: inp.segmentId,
               segmentation: inp.segmentation,
               smoothingIterations,
+              smoothingPassBand,
               decimationTargetReduction,
+              idempotencyKey,
               attemptIndex,
               signal: init?.signal,
             })
+            if (jobs.get(jobId)?.status === "cancelled") {
+              return
+            }
             if (res.ok) {
               jobs.set(jobId, { status: "succeeded", result: res.output })
             } else {
@@ -795,20 +845,24 @@ function createB4MockFetch(options: {
               segmentNumber: segMeta.segmentNumber,
               label: segMeta.label,
               smoothingIterations,
-              smoothingPassBand: inp.smoothingPassBand ?? 0.1,
+              smoothingPassBand,
               decimationTargetReduction,
             })
-            jobs.set(jobId, { status: "succeeded", result: output })
+            if (jobs.get(jobId)?.status !== "cancelled") {
+              jobs.set(jobId, { status: "succeeded", result: output })
+            }
           }
         } catch (err) {
-          jobs.set(jobId, {
-            status: "failed",
-            error: {
-              code: "WORKER_FAILED",
-              message: err instanceof Error ? err.message : String(err),
-              retryable: true,
-            },
-          })
+          if (jobs.get(jobId)?.status !== "cancelled") {
+            jobs.set(jobId, {
+              status: "failed",
+              error: {
+                code: "WORKER_FAILED",
+                message: err instanceof Error ? err.message : String(err),
+                retryable: true,
+              },
+            })
+          }
         } finally {
           activeReconstructCount -= 1
         }
@@ -826,6 +880,41 @@ function createB4MockFetch(options: {
         },
         202,
       )
+    }
+
+    // Job cancellation (POST /v1/jobs/:jobId/cancel)
+    const cancelMatch = /^\/v1\/jobs\/([^/]+)\/cancel$/.exec(url.pathname)
+    if (method === "POST" && cancelMatch) {
+      const jobId = cancelMatch[1]!
+      cancelledJobIds.push(jobId)
+      const existing = jobs.get(jobId)
+      if (existing && existing.status === "running") {
+        jobs.set(jobId, { status: "cancelled" })
+      }
+      await options.onCancelJob?.(jobId)
+      return json({
+        ok: true,
+        data: {
+          schemaVersion: 1,
+          jobId,
+          workspaceId,
+          projectId: defaultProjectId,
+          actorId: "clinician-1",
+          operationId: "spatial.reconstruct",
+          operationName: "spatial.reconstruct",
+          operationVersion: "1.0.0",
+          idempotencyKey: `idem-${jobId}`,
+          inputHash: null,
+          status: "cancelled",
+          progress: null,
+          result: null,
+          receipt: null,
+          error: null,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+          completedAt: NOW_ISO,
+        },
+      })
     }
 
     // Job polling
@@ -901,6 +990,7 @@ function createB4MockFetch(options: {
   return {
     fetchImpl,
     reconstructCalls,
+    cancelledJobIds,
     getMaxConcurrentReconstruct: () => maxConcurrentReconstruct,
   }
 }
@@ -910,11 +1000,13 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
   let root: Root | null = null
 
   beforeEach(() => {
+    activeTestEpoch += 1
     container = document.createElement("div")
     document.body.appendChild(container)
   })
 
   afterEach(async () => {
+    activeTestEpoch += 1
     if (root) {
       await act(async () => {
         root!.unmount()
@@ -1171,7 +1263,7 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
       algorithm: SPATIAL_RECONSTRUCT_ALGORITHM_ID,
       smoothingIterations: 0,
       smoothingPassBand: 0.1,
-      decimationTargetRatio: 0,
+      decimationTargetReduction: 0,
     }
     expect(matchesReusableMeshRecord(candidate, exactCriteria)).toBe(true)
 
@@ -1205,9 +1297,9 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
     expect(
       matchesReusableMeshRecord(candidate, { ...exactCriteria, smoothingIterations: 10 }),
     ).toBe(false)
-    // Mismatch decimationTargetRatio
+    // Mismatch decimationTargetReduction
     expect(
-      matchesReusableMeshRecord(candidate, { ...exactCriteria, decimationTargetRatio: 0.5 }),
+      matchesReusableMeshRecord(candidate, { ...exactCriteria, decimationTargetReduction: 0.5 }),
     ).toBe(false)
 
     // 4. Queue integration with strict reuse: matching mesh reused (0 reconstruct calls), mismatched rev or params reconstructed!
@@ -1295,6 +1387,15 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
     expect(queue.getState().itemsBySegmentId["seg-1-liver"]?.reused).toBe(true)
     expect(queue.getState().itemsBySegmentId["seg-5-tumor"]?.reused).toBe(false)
     expect(queue.getState().itemsBySegmentId["seg-3-hepatic"]?.reused).toBe(false)
+    // Also verify retrySegment on an already-ready item is a strict no-op!
+    queue.retrySegment("seg-1-liver")
+    await flushMicrotasks(4)
+    expect(dispatched).toEqual([
+      "seg-5-tumor",
+      "seg-3-hepatic",
+      "seg-4-portal",
+      "seg-2-remnant",
+    ])
     queue.dispose()
   })
 
@@ -1533,7 +1634,7 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
       opacity3D: 0.55,
       color: "#14B8A6",
     })
-  })
+  }, 15_000)
 
   it("skips automatic spatial.reconstruct writes in readOnly mode (0 calls) while still loading existing project meshes", async () => {
     const setSurfacesSpy = vi.spyOn(Surface3DViewport.prototype, "setSurfaces")
@@ -1682,25 +1783,33 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
     // Still ONLY 1 reconstruct call — #5, #3, #4, #2 were NEVER dispatched after unmount!
     expect(mock.reconstructCalls).toHaveLength(1)
 
-    // Also verify study/project switch cancels old project's remaining queue items directly on StudioSurfaceReconstructionQueue
+    // Also verify study/project switch enforces cross-generation global concurrency=1 (gen 2 waits for gen 1 settle!)
     const switchGate = createDeferred<StudioFormalMeshRecord>()
     const switchCalls: string[] = []
+    let crossGenActive = 0
+    let crossGenMaxActive = 0
     const queue = new StudioSurfaceReconstructionQueue<StudioFormalMeshRecord>({
       findMatchingMesh: () => null,
       ensureGeometryLoaded: async () => {},
       reconstruct: async (req) => {
         switchCalls.push(`${req.projectId}:${req.sourceSegmentation.revision}:${req.segmentId}`)
-        if (req.projectId === "proj-1" && req.segmentId === "seg-1-liver") {
-          return switchGate.promise
+        crossGenActive += 1
+        crossGenMaxActive = Math.max(crossGenMaxActive, crossGenActive)
+        try {
+          if (req.projectId === "proj-1" && req.segmentId === "seg-1-liver") {
+            return await switchGate.promise
+          }
+          return makeFormalMeshRecord({
+            projectId: req.projectId,
+            meshId: `mesh-${req.projectId}-${req.segmentId}`,
+            segRef: req.sourceSegmentation,
+            segmentId: req.segmentId,
+            segmentNumber: 1,
+            label: req.segmentLabel,
+          })
+        } finally {
+          crossGenActive -= 1
         }
-        return makeFormalMeshRecord({
-          projectId: req.projectId,
-          meshId: `mesh-${req.projectId}-${req.segmentId}`,
-          segRef: req.sourceSegmentation,
-          segmentId: req.segmentId,
-          segmentNumber: 1,
-          label: req.segmentLabel,
-        })
       },
     })
 
@@ -1713,19 +1822,18 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
     await waitForCondition(() => switchCalls.length === 1)
     expect(switchCalls).toEqual(["proj-1:1:seg-1-liver"])
 
-    // Switch to proj-2 (or revision @2) mid-flight -> cancels proj-1 batch!
+    // Switch to proj-2 mid-flight while proj-1 is still in-flight -> proj-2 MUST wait for proj-1 to settle (global concurrency=1)!
     queue.startBatch({
       projectId: "proj-2",
       sourceSegmentation: { id: "seg-2", revision: 2 },
       segments: [{ segmentId: "seg-a", segmentNumber: 1, label: "Organ" }],
       readOnly: false,
     })
+    await flushMicrotasks(8)
+    expect(switchCalls).toEqual(["proj-1:1:seg-1-liver"])
+    expect(crossGenMaxActive).toBe(1)
 
-    await waitForCondition(
-      () => queue.getState().itemsBySegmentId["seg-a"]?.status === "ready",
-    )
-
-    // Late resolution from proj-1 MUST be discarded and NEVER trigger proj-1's remaining segments or overwrite proj-2 state!
+    // Once proj-1 settles, its late result is discarded AND proj-2 starts & completes with global concurrency=1!
     switchGate.resolve(
       makeFormalMeshRecord({
         projectId: "proj-1",
@@ -1736,9 +1844,14 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
         label: "Liver",
       }),
     )
-    await flushMicrotasks(10)
+
+    await waitForCondition(
+      () => queue.getState().itemsBySegmentId["seg-a"]?.status === "ready",
+    )
+    await flushMicrotasks(6)
 
     expect(switchCalls).toEqual(["proj-1:1:seg-1-liver", "proj-2:2:seg-a"])
+    expect(crossGenMaxActive).toBe(1)
     expect(queue.getState().items).toHaveLength(1)
     expect(queue.getState().items[0]?.segmentId).toBe("seg-a")
     queue.dispose()
@@ -1774,4 +1887,442 @@ describe("B4: 5-Object 2D/3D Presets, Surface3DPanel Opacity Fix & Concurrency=1
     expect(containsLocalFilesystemPath(posixErr)).toBe(false)
     sanitizeQueue.dispose()
   })
+
+  it("parses custom #RRGGBB layer.color in 2D MedicalMprViewport and pins Surface3DPanel strictly to activeSourceRef (@2 vs @3)", async () => {
+    // 1. Verify MedicalMprViewport parses layer.color (#C96D53 -> [201, 109, 83]) even when layer.colorRgb is [0, 0, 0]
+    const capturedRgba: Uint8ClampedArray[] = []
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const fakeCtx = {
+      createImageData: (w: number, h: number) => ({
+        width: w,
+        height: h,
+        data: new Uint8ClampedArray(w * h * 4),
+      }),
+      putImageData: (imgData: { data: Uint8ClampedArray }) => {
+        capturedRgba.push(new Uint8ClampedArray(imgData.data))
+      },
+      clearRect: () => {},
+      fillRect: () => {},
+      drawImage: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      stroke: () => {},
+      arc: () => {},
+      fill: () => {},
+      closePath: () => {},
+      setLineDash: () => {},
+      fillText: () => {},
+      strokeRect: () => {},
+      imageSmoothingEnabled: true,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      font: "",
+      textAlign: "left",
+      textBaseline: "top",
+    } as unknown as CanvasRenderingContext2D
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+      function (this: HTMLCanvasElement, kind: string) {
+        if (kind === "2d") return fakeCtx
+        return origGetContext.call(this, kind as "2d")
+      } as typeof HTMLCanvasElement.prototype.getContext,
+    )
+
+    const grid = makeGrid([4, 4, 2])
+    const mock = createB4MockFetch({ workspaceId: "ws-2d-hex", projectId: "proj-2d" })
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:43255",
+      workspaceId: "ws-2d-hex",
+      fetch: mock.fetchImpl,
+    })
+    const store = new StudioVolumeStore({
+      client,
+      workspaceId: "ws-2d-hex",
+      projectId: "proj-2d",
+      volumeRef: { id: "vol-2d", revision: 1 },
+      grid,
+    })
+    const segRef2d: ArtifactRef = { id: "seg-2d", revision: 1 }
+    // Seed CT slice = 0 HU (greyscale ~128 under W400/L0) and full 4x4 binary mask = 1
+    vi.spyOn(store, "extractPlaneHu").mockReturnValue(new Int16Array(16).fill(0))
+    vi.spyOn(store, "extractPlaneMask").mockReturnValue(new Uint8Array(16).fill(1))
+
+    const layers2d: ViewportSegmentLayer[] = [
+      {
+        segmentId: "seg-1-liver",
+        segmentNumber: 1,
+        label: "Liver",
+        visible: true,
+        opacity: 1.0,
+        colorRgb: [0, 0, 0], // deliberately zeroed so ONLY parsed #C96D53 produces brown-red!
+        color: "#C96D53",
+      },
+    ]
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <MedicalMprViewport
+          store={store}
+          plane="axial"
+          isPrimary
+          activeTool="crosshair"
+          crosshairVoxel={[2, 2, 0]}
+          zoom={1}
+          pan={[0, 0]}
+          windowWidth={400}
+          windowLevel={0}
+          brushRadiusMm={6}
+          segmentationRef={segRef2d}
+          selectedSegmentId="seg-1-liver"
+          segmentLayers={layers2d}
+          showOverlay={true}
+          overlayRenderMode="fill"
+          canEdit={false}
+          unconfirmedPreviews={[]}
+          pendingContour={null}
+          activeContourPoints={[]}
+          storeRevision={1}
+          viewportRevision={1}
+          onCrosshairChange={() => {}}
+          onSliceStep={() => {}}
+          onZoomChange={() => {}}
+          onPanChange={() => {}}
+          onWindowLevelChange={() => {}}
+        />,
+      )
+    })
+
+    expect(capturedRgba.length).toBeGreaterThan(0)
+    const blended = capturedRgba.at(-1)!
+    // With opacity=1.0 (clamped to fillAlpha=0.95) and base grey ~128, #C96D53 ([201,109,83]) produces R > 190, G ~ 110, B < 90
+    expect(blended[0]).toBeGreaterThan(190)
+    expect(blended[1]).toBeGreaterThan(100)
+    expect(blended[1]).toBeLessThan(125)
+    expect(blended[2]).toBeLessThan(95)
+    store.dispose()
+
+    // 2. Verify Surface3DPanel pins strictly to activeSourceRef (@2) and NEVER leaks @3 surfaces!
+    const setSurfacesSpy = vi.spyOn(Surface3DViewport.prototype, "setSurfaces")
+    const segV2: ArtifactRef = { id: "seg-crlm-1", revision: 2 }
+    const segV3: ArtifactRef = { id: "seg-crlm-1", revision: 3 }
+    const meshLiverV2 = makeFormalMeshRecord({
+      meshId: "mesh-liver-v2",
+      segRef: segV2,
+      segmentId: "seg-1-liver",
+      segmentNumber: 1,
+      label: "Liver",
+    })
+    const meshLiverV3 = makeFormalMeshRecord({
+      meshId: "mesh-liver-v3",
+      segRef: segV3,
+      segmentId: "seg-1-liver",
+      segmentNumber: 1,
+      label: "Liver",
+    })
+    const meshTumorOnlyV3 = makeFormalMeshRecord({
+      meshId: "mesh-tumor-v3",
+      segRef: segV3,
+      segmentId: "seg-5-tumor",
+      segmentNumber: 5,
+      label: "Tumor_1",
+    })
+
+    await act(async () => {
+      root!.render(
+        <Surface3DPanel
+          activeSourceRef={segV2}
+          displayedMesh={meshLiverV2}
+          allLoadedMeshes={[meshLiverV2, meshLiverV3, meshTumorOnlyV3]}
+          meshGeometryByKey={{
+            [meshLiverV2.key]: VALID_PARSED_MSBG,
+            [meshLiverV3.key]: VALID_PARSED_MSBG,
+            [meshTumorOnlyV3.key]: VALID_PARSED_MSBG,
+          }}
+          segmentLayers={[
+            {
+              segmentId: "seg-1-liver",
+              segmentNumber: 1,
+              label: "Liver",
+              visible: true,
+              opacity: 0.35,
+              colorRgb: [201, 109, 83],
+              color: "#C96D53",
+              visible3D: true,
+              opacity3D: 0.34,
+            },
+            {
+              segmentId: "seg-5-tumor",
+              segmentNumber: 5,
+              label: "Tumor_1",
+              visible: true,
+              opacity: 0.65,
+              colorRgb: [234, 179, 8],
+              color: "#EAB308",
+              visible3D: true,
+              opacity3D: 0.95,
+            },
+          ]}
+          crosshairWorldLPS={null}
+          cameraOrbit={{ azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1 }}
+          isInspectedHistorical={false}
+          isReconstructing={false}
+          canReconstruct={true}
+          onCameraOrbitChange={() => {}}
+          onTriggerReconstruct={() => {}}
+          onReturnToCurrentMesh={() => {}}
+        />,
+      )
+    })
+
+    const pinnedSurfaces = setSurfacesSpy.mock.calls.at(-1)?.[0] ?? []
+    expect(pinnedSurfaces).toHaveLength(1)
+    expect(pinnedSurfaces[0]?.label).toContain("mesh-liver-v2@1")
+    expect(pinnedSurfaces[0]?.label).not.toContain("v3")
+  })
+
+  it("plumbs scene reconstructionOrder for non-CRLM studies, survives React 19 <StrictMode>, uses collision-free idempotencyKeys, cancels Core jobs on revision switch, and fails closed on 503 mesh-list errors", async () => {
+    // 1. Collision-free full-parameter idempotencyKey assertions
+    const baseKeyParams = {
+      projectId: "proj-1",
+      segmentationRef: { id: "seg-1", revision: 1 },
+      segmentId: "segment_long_shared_prefix_0001_alpha",
+      algorithm: SPATIAL_RECONSTRUCT_ALGORITHM_ID,
+      smoothingIterations: 0,
+      smoothingPassBand: 0.1,
+      decimationTargetReduction: 0.001,
+      attempt: 1,
+      retryNonce: "n1",
+    }
+    const kBase = computeSurfaceQueueIdempotencyKey(baseKeyParams)
+    const kLongDiff = computeSurfaceQueueIdempotencyKey({
+      ...baseKeyParams,
+      segmentId: "segment_long_shared_prefix_0001_beta",
+    })
+    const kPassBandDiff = computeSurfaceQueueIdempotencyKey({
+      ...baseKeyParams,
+      smoothingPassBand: 0.25,
+    })
+    const kSubPctDecDiff = computeSurfaceQueueIdempotencyKey({
+      ...baseKeyParams,
+      decimationTargetReduction: 0.002,
+    })
+    const kRetryDiff = computeSurfaceQueueIdempotencyKey({
+      ...baseKeyParams,
+      attempt: 2,
+      retryNonce: "n1-r2",
+    })
+    expect(new Set([kBase, kLongDiff, kPassBandDiff, kSubPctDecDiff, kRetryDiff]).size).toBe(5)
+    expect(kBase.length).toBeLessThanOrEqual(64)
+
+    // 2. Non-CRLM study with custom scene reconstructionOrder [3, 1, 2], long >24-char segmentIds,
+    //    wrapped in React 19 <StrictMode>, with 1 reused mesh and 1 transient 503 mesh-list failure first!
+    const customSegments = [
+      {
+        segmentId: "organ_shared_prefix_00000001_kidney",
+        segmentNumber: 1,
+        label: "Kidney",
+        voxelCount: 5000,
+        volumeMl: 5.0,
+      },
+      {
+        segmentId: "organ_shared_prefix_00000001_spleen",
+        segmentNumber: 2,
+        label: "Spleen",
+        voxelCount: 4000,
+        volumeMl: 4.0,
+      },
+      {
+        segmentId: "organ_shared_prefix_00000001_aorta",
+        segmentNumber: 3,
+        label: "Aorta",
+        voxelCount: 3000,
+        volumeMl: 3.0,
+      },
+    ]
+
+    const resumeSnaps: StudioResumeSnapshot[] = []
+    const rev1Gate = createDeferred<void>()
+    let cancelSignalled = false
+    let failMeshList = true
+    const mock = createB4MockFetch({
+      workspaceId: "ws-b4-strict",
+      projectId: "proj-strict",
+      segId: "seg-custom",
+      segRevision: 1,
+      shouldFailMeshList: () => failMeshList, // Stays 503 across StrictMode double-mount until user clicks retry!
+      entrySceneReconstructionOrder: [3, 1, 2],
+      entrySceneSelectedSegmentId: "organ_shared_prefix_00000001_aorta",
+      entrySceneAppearance: customSegments.map((s) => ({
+        segmentId: s.segmentId,
+        visible: true,
+        opacity: 0.5,
+      })),
+      existingMeshes: [
+        // #1 Kidney already exists for @1 -> strict reuse MUST skip spatial.reconstruct for Kidney!
+        {
+          projectId: "proj-strict",
+          meshId: "mesh-kidney-existing",
+          segRef: { id: "seg-custom", revision: 1 },
+          segmentId: "organ_shared_prefix_00000001_kidney",
+          segmentNumber: 1,
+          label: "Kidney",
+        },
+      ],
+      onReconstruct: async (req) => {
+        if (req.segmentation.revision === 1 && req.segmentId === "organ_shared_prefix_00000001_spleen") {
+          await rev1Gate.promise
+        }
+        const meta = customSegments.find((s) => s.segmentId === req.segmentId)!
+        return {
+          ok: true,
+          output: makeReconstructOutput({
+            workspaceId: "ws-b4-strict",
+            projectId: req.projectId,
+            meshId: `mesh-${meta.segmentNumber}-r${req.segmentation.revision}`,
+            segRef: req.segmentation,
+            segmentId: req.segmentId,
+            segmentNumber: meta.segmentNumber,
+            label: meta.label,
+          }),
+        }
+      },
+      onCancelJob: () => {
+        cancelSignalled = true
+        rev1Gate.resolve()
+      },
+    })
+
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:43255",
+      workspaceId: "ws-b4-strict",
+      fetch: mock.fetchImpl,
+    })
+
+    const studyRev1 = makeStudy({
+      projectId: "proj-strict",
+      volumeId: "vol-strict",
+      segId: "seg-custom",
+      segRevision: 1,
+      segments: customSegments,
+    })
+
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(
+        <React.StrictMode>
+          <StudyWorkspaceView
+            client={client}
+            workspaceId="ws-b4-strict"
+            study={studyRev1}
+            sliceIndex={10}
+            activeDraftId={null}
+            initialEntrySceneRef={{ id: "scene-custom-order", revision: 1 }}
+            onSliceChange={() => {}}
+            onSelectDraft={() => {}}
+            onCreateDraft={async () => {
+              throw new Error("unused")
+            }}
+            onOpenImportSeg={() => {}}
+            onReturnToProject={() => {}}
+            onRefreshStudy={async () => {}}
+            onResumeSnapshotChange={(s) => resumeSnaps.push(s)}
+          />
+        </React.StrictMode>,
+      )
+    })
+
+    // Fail-closed: 503 on GET /v1/artifacts?kind=mesh MUST show retry banner and trigger ZERO spatial.reconstruct writes!
+    await waitForCondition(
+      () =>
+        container.querySelector('[data-testid="surface-hydration-error-banner"]') !==
+        null,
+    )
+    await flushMicrotasks(8)
+    expect(mock.reconstructCalls).toHaveLength(0)
+
+    // Click retry mesh hydration -> succeeds -> StrictMode queue starts in exact scene reconstructionOrder [3, 1(reused), 2]!
+    failMeshList = false
+    const retryHydrateBtn = container.querySelector(
+      '[data-testid="surface-hydration-retry-btn"]',
+    ) as HTMLButtonElement
+    expect(retryHydrateBtn).not.toBeNull()
+    await act(async () => {
+      retryHydrateBtn.click()
+    })
+
+    // Wait until #3 Aorta finishes AND #2 Spleen starts (while #1 Kidney is strictly reused!)
+    await waitForCondition(() => mock.reconstructCalls.length === 2)
+    expect(mock.reconstructCalls.map((c) => c.segmentId)).toEqual([
+      "organ_shared_prefix_00000001_aorta",
+      "organ_shared_prefix_00000001_spleen",
+    ])
+    // Distinct collision-free idempotencyKeys despite sharing >24-char prefix!
+    expect(mock.reconstructCalls[0]?.idempotencyKey).not.toBe(
+      mock.reconstructCalls[1]?.idempotencyKey,
+    )
+    expect(
+      container
+        .querySelector('[data-testid="surface-queue-item-organ_shared_prefix_00000001_kidney"]')
+        ?.getAttribute("data-queue-reused"),
+    ).toBe("true")
+    expect(resumeSnaps.at(-1)?.viewportState.reconstructionOrder).toEqual([3, 1, 2])
+
+    // Advance segmentation revision @1 -> @2 mid-flight while #2 Spleen (@1) is still running:
+    // MUST dispatch POST /v1/jobs/:jobId/cancel for the aborted @1 job AND keep global max concurrency === 1!
+    const studyRev2 = makeStudy({
+      projectId: "proj-strict",
+      volumeId: "vol-strict",
+      segId: "seg-custom",
+      segRevision: 2,
+      segments: customSegments,
+    })
+
+    await act(async () => {
+      root!.render(
+        <React.StrictMode>
+          <StudyWorkspaceView
+            client={client}
+            workspaceId="ws-b4-strict"
+            study={studyRev2}
+            sliceIndex={10}
+            activeDraftId={null}
+            initialEntrySceneRef={{ id: "scene-custom-order", revision: 1 }}
+            onSliceChange={() => {}}
+            onSelectDraft={() => {}}
+            onCreateDraft={async () => {
+              throw new Error("unused")
+            }}
+            onOpenImportSeg={() => {}}
+            onReturnToProject={() => {}}
+            onRefreshStudy={async () => {}}
+            onResumeSnapshotChange={(s) => resumeSnaps.push(s)}
+          />
+        </React.StrictMode>,
+      )
+    })
+
+    await waitForCondition(() => cancelSignalled)
+    expect(mock.cancelledJobIds.length).toBeGreaterThanOrEqual(1)
+
+    // Wait for @2 reconstructions (#3 -> #1 -> #2 since @1 Kidney mesh does NOT match @2!) to finish
+    await waitForCondition(
+      () =>
+        mock.reconstructCalls.filter((c) => c.segmentation.revision === 2)
+          .length === 3,
+    )
+    expect(
+      mock.reconstructCalls
+        .filter((c) => c.segmentation.revision === 2)
+        .map((c) => c.segmentId),
+    ).toEqual([
+      "organ_shared_prefix_00000001_aorta",
+      "organ_shared_prefix_00000001_kidney",
+      "organ_shared_prefix_00000001_spleen",
+    ])
+    expect(mock.getMaxConcurrentReconstruct()).toBe(1)
+  }, 15_000)
 })

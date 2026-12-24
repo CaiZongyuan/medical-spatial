@@ -44,7 +44,8 @@ import {
 } from "./case-package-archive.js"
 
 export const DEFAULT_CLINICAL_CASE_ID = "default-case-crlm-ct-1005" as const
-export const DEFAULT_CLINICAL_CASE_VERSION = "1.0.0" as const
+export const DEFAULT_CLINICAL_CASE_VERSION = "1.1.0" as const
+export const LEGACY_CLINICAL_CASE_VERSION = "1.0.0" as const
 export const SYNTHETIC_FALLBACK_CASE_ID = "synthetic-liver-phantom" as const
 export const SYNTHETIC_FALLBACK_CASE_VERSION = "1.0.0" as const
 
@@ -156,7 +157,6 @@ interface ResolvedCasePackageDefinition {
   readonly referenceMetrics: readonly CasePackageReferenceMetric[]
   readonly initialDisplayScene: CasePackageInitialDisplayScene
   readonly initialDisplaySceneCanonicalJson: string
-  readonly legacyInitialDisplaySceneCanonicalJson: string | null
   readonly regularGridDimensionsXYZ: readonly [number, number, number] | null
   readonly licenseNoticeText: string
   readonly licenseNoticeByteLength: number
@@ -273,36 +273,6 @@ function canonicalJson(value: unknown): string {
     .filter((k) => obj[k] !== undefined)
     .sort()
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`
-}
-
-function stripOptionalB4SceneFieldsCanonical(
-  scene: CasePackageInitialDisplayScene,
-): string | null {
-  const { reconstructionOrder: _topOrder, segmentAppearance, ...rest } = scene
-  let strippedAny = _topOrder !== undefined
-  const strippedAppearance = segmentAppearance.map((entry) => {
-    const {
-      color: _c,
-      visible3D: _v3,
-      opacity3D: _o3,
-      reconstructionOrder: _r,
-      ...legacyEntry
-    } = entry
-    if (
-      _c !== undefined ||
-      _v3 !== undefined ||
-      _o3 !== undefined ||
-      _r !== undefined
-    ) {
-      strippedAny = true
-    }
-    return legacyEntry
-  })
-  if (!strippedAny) return null
-  return canonicalJson({
-    ...rest,
-    segmentAppearance: strippedAppearance,
-  })
 }
 
 function compareSemver(a: string, b: string): number {
@@ -796,10 +766,14 @@ interface RawDefaultCaseManifest {
   }
 }
 
-function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
+function loadClinicalManifestDefinition(
+  manifestFileName: string,
+  options: { readonly isDefault: boolean },
+): ResolvedCasePackageDefinition | null {
   const fixturesRoot = findFixturesRoot()
   const packFixtureDir = join(fixturesRoot, "default-case-crlm-ct-1005")
-  const manifestPath = join(packFixtureDir, "manifest.json")
+  const manifestPath = join(packFixtureDir, manifestFileName)
+  if (!existsSync(manifestPath)) return null
   const licensePath = join(packFixtureDir, "LICENSE-NOTICE.md")
 
   const rawManifestText = normalizeLf(readFileSync(manifestPath, "utf8"))
@@ -844,7 +818,7 @@ function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
     modality: "CT + DICOM SEG",
     organ: "Liver",
     isSynthetic: false,
-    isDefault: true,
+    isDefault: options.isDefault,
     licenseId: parsed.source.licenseId,
     attribution: parsed.source.attribution,
     doiUrl: parsed.source.doiUrl,
@@ -868,8 +842,6 @@ function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
     })),
     initialDisplayScene,
     initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
-    legacyInitialDisplaySceneCanonicalJson:
-      stripOptionalB4SceneFieldsCanonical(initialDisplayScene),
     regularGridDimensionsXYZ: extractDimensionsXYZ(parsed.regularGrid),
     licenseNoticeText,
     licenseNoticeByteLength:
@@ -891,6 +863,22 @@ function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
       landmarks: parsed.landmarks,
     },
   }
+}
+
+function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
+  const def = loadClinicalManifestDefinition("manifest.json", { isDefault: true })
+  if (!def) {
+    throw new Error(
+      "Authoritative fixtures/default-case-crlm-ct-1005/manifest.json not found.",
+    )
+  }
+  return def
+}
+
+function loadLegacyV100ClinicalDefinition(): ResolvedCasePackageDefinition | null {
+  return loadClinicalManifestDefinition("manifest.v1.0.0.json", {
+    isDefault: false,
+  })
 }
 
 function buildSyntheticFallbackDefinition(): ResolvedCasePackageDefinition {
@@ -1007,8 +995,6 @@ function buildSyntheticFallbackDefinition(): ResolvedCasePackageDefinition {
     referenceMetrics,
     initialDisplayScene,
     initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
-    legacyInitialDisplaySceneCanonicalJson:
-      stripOptionalB4SceneFieldsCanonical(initialDisplayScene),
     regularGridDimensionsXYZ: [64, 64, 32],
     licenseNoticeText,
     licenseNoticeByteLength: licenseBuf.byteLength,
@@ -1098,8 +1084,6 @@ function applyManifestOverride(
     referenceMetrics,
     initialDisplayScene,
     initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
-    legacyInitialDisplaySceneCanonicalJson:
-      stripOptionalB4SceneFieldsCanonical(initialDisplayScene),
     licenseNoticeText,
     licenseNoticeByteLength: licenseBuf.byteLength,
     licenseNoticeSha256: sha256Buffer(licenseBuf),
@@ -1233,6 +1217,7 @@ export class CasePackageManager {
       options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS
 
     const defaultClinical = loadDefaultClinicalDefinition()
+    const legacyClinicalV100 = loadLegacyV100ClinicalDefinition()
     const syntheticFallback = buildSyntheticFallbackDefinition()
 
     const baseByCaseId = new Map<string, ResolvedCasePackageDefinition>([
@@ -1240,12 +1225,15 @@ export class CasePackageManager {
       [syntheticFallback.caseId, syntheticFallback],
     ])
 
-    this.registerDefinition(defaultClinical)
-    this.registerDefinition(syntheticFallback)
+    this.registerDefinition(defaultClinical, { listed: true })
+    if (legacyClinicalV100 && legacyClinicalV100.key !== defaultClinical.key) {
+      this.registerDefinition(legacyClinicalV100, { listed: false })
+    }
+    this.registerDefinition(syntheticFallback, { listed: true })
 
     for (const override of options.manifestOverrides ?? []) {
       const resolvedDef = applyManifestOverride(override, baseByCaseId)
-      this.registerDefinition(resolvedDef)
+      this.registerDefinition(resolvedDef, { listed: true })
     }
 
     this.reconcileOnBoot()
@@ -1265,8 +1253,12 @@ export class CasePackageManager {
     }
   }
 
-  private registerDefinition(def: ResolvedCasePackageDefinition): void {
-    if (!this.definitions.has(def.key)) {
+  private registerDefinition(
+    def: ResolvedCasePackageDefinition,
+    options?: { readonly listed?: boolean },
+  ): void {
+    const listed = options?.listed ?? true
+    if (listed && !this.definitionOrder.includes(def.key)) {
       this.definitionOrder.push(def.key)
     }
     this.definitions.set(def.key, def)
@@ -1432,7 +1424,7 @@ export class CasePackageManager {
 
     let stateDirty = false
 
-    for (const key of this.definitionOrder) {
+    for (const key of this.definitions.keys()) {
       const def = this.definitions.get(key)!
       if (def.isSynthetic) {
         this.states.set(key, this.makeDefaultState(def))
@@ -2088,15 +2080,11 @@ export class CasePackageManager {
               }
             }
           }
-          // Verify exact parity with locked definition initialDisplayScene
-          // (also accepting pre-B4 1.0.0 packs omitting optional color/3D/order fields)
-          const actualSceneCanonical = canonicalJson(sceneValid.data)
-          const matchesLockedScene =
-            actualSceneCanonical === def.initialDisplaySceneCanonicalJson ||
-            (def.legacyInitialDisplaySceneCanonicalJson !== null &&
-              actualSceneCanonical ===
-                def.legacyInitialDisplaySceneCanonicalJson)
-          if (!matchesLockedScene) {
+          // Verify exact strict per-version parity with locked definition initialDisplayScene
+          if (
+            canonicalJson(sceneValid.data) !==
+            def.initialDisplaySceneCanonicalJson
+          ) {
             issues.push({
               code: "FILE_DIGEST_MISMATCH",
               message:

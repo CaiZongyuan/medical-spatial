@@ -17,14 +17,14 @@ export interface SurfaceQueueReconstructParams {
   readonly algorithm: string
   readonly smoothingIterations: number
   readonly smoothingPassBand: number
-  readonly decimationTargetRatio: number
+  readonly decimationTargetReduction: number
 }
 
 export const DEFAULT_SURFACE_QUEUE_PARAMS: SurfaceQueueReconstructParams = {
   algorithm: SPATIAL_RECONSTRUCT_ALGORITHM_ID,
   smoothingIterations: 0,
   smoothingPassBand: 0.1,
-  decimationTargetRatio: 0,
+  decimationTargetReduction: 0,
 }
 
 export interface SurfaceReconstructionCriteria extends SurfaceQueueReconstructParams {
@@ -96,8 +96,9 @@ export interface SurfaceQueueExecutor<
     readonly algorithm: string
     readonly smoothingIterations: number
     readonly smoothingPassBand: number
-    readonly decimationTargetRatio: number
+    readonly decimationTargetReduction: number
     readonly attempt: number
+    readonly retryNonce: string
     readonly signal: AbortSignal
   }) => Promise<TMesh>
 }
@@ -170,7 +171,7 @@ export function orderSegmentsForSurfaceReconstruction<
 /**
  * Strict formal mesh reuse predicate: ALL of
  * (projectId, sourceSegmentation.id, sourceSegmentation.revision, segmentId,
- * algorithm, smoothingIterations, smoothingPassBand, decimationTargetRatio)
+ * algorithm, smoothingIterations, smoothingPassBand, decimationTargetReduction)
  * must match before skipping `spatial.reconstruct`.
  */
 export function matchesReusableMeshRecord(
@@ -196,7 +197,8 @@ export function matchesReusableMeshRecord(
   }
   if (
     Math.abs(
-      mesh.parameters.decimationTargetReduction - criteria.decimationTargetRatio,
+      mesh.parameters.decimationTargetReduction -
+        criteria.decimationTargetReduction,
     ) > 1e-6
   ) {
     return false
@@ -204,8 +206,16 @@ export function matchesReusableMeshRecord(
   return true
 }
 
+function makeQueueNonce(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 interface ActiveBatchConfig {
   readonly key: string
+  readonly nonce: string
   readonly projectId: string
   readonly sourceSegmentation: ArtifactRef
   readonly params: SurfaceQueueReconstructParams
@@ -233,6 +243,7 @@ export class StudioSurfaceReconstructionQueue<
   private items: SurfaceQueueItemState[] = []
   private inFlightSegmentId: string | null = null
   private drainingGeneration: number | null = null
+  private activeInFlightPromise: Promise<void> | null = null
   private cachedState: SurfaceQueueState | null = null
 
   constructor(executor: SurfaceQueueExecutor<TMesh>) {
@@ -274,9 +285,9 @@ export class StudioSurfaceReconstructionQueue<
       smoothingPassBand:
         input.params?.smoothingPassBand ??
         DEFAULT_SURFACE_QUEUE_PARAMS.smoothingPassBand,
-      decimationTargetRatio:
-        input.params?.decimationTargetRatio ??
-        DEFAULT_SURFACE_QUEUE_PARAMS.decimationTargetRatio,
+      decimationTargetReduction:
+        input.params?.decimationTargetReduction ??
+        DEFAULT_SURFACE_QUEUE_PARAMS.decimationTargetReduction,
     }
     const ordered = orderSegmentsForSurfaceReconstruction(
       input.segments,
@@ -288,7 +299,7 @@ export class StudioSurfaceReconstructionQueue<
       params.algorithm,
       params.smoothingIterations,
       params.smoothingPassBand,
-      params.decimationTargetRatio,
+      params.decimationTargetReduction,
       input.readOnly ? "ro" : "rw",
       ordered.map((s) => `${s.segmentNumber}:${s.segmentId}`).join(","),
     ].join("::")
@@ -303,6 +314,7 @@ export class StudioSurfaceReconstructionQueue<
     this.batchAbort = controller
     this.activeBatch = {
       key: batchKey,
+      nonce: makeQueueNonce(),
       projectId: input.projectId,
       sourceSegmentation: { ...input.sourceSegmentation },
       params,
@@ -368,7 +380,7 @@ export class StudioSurfaceReconstructionQueue<
     const idx = this.items.findIndex((item) => item.segmentId === segmentId)
     if (idx === -1) return
     const current = this.items[idx]!
-    if (current.status === "running" || current.status === "queued") return
+    if (current.status !== "failed") return
 
     this.items[idx] = {
       ...current,
@@ -499,6 +511,19 @@ export class StudioSurfaceReconstructionQueue<
           continue
         }
 
+        // Enforce strict global concurrency = 1 across superseded batch generations:
+        // wait for any prior generation's in-flight reconstruct/cancel to settle BEFORE launching next!
+        if (this.activeInFlightPromise) {
+          await this.activeInFlightPromise.catch(() => {})
+          if (
+            this.disposed ||
+            generation !== this.batchGeneration ||
+            controller.signal.aborted
+          ) {
+            return
+          }
+        }
+
         const attempt = current.attempts + 1
         this.items[nextIdx] = {
           ...current,
@@ -509,19 +534,27 @@ export class StudioSurfaceReconstructionQueue<
         this.inFlightSegmentId = current.segmentId
         this.emit()
 
+        const runPromise = this.executor.reconstruct({
+          projectId: batch.projectId,
+          sourceSegmentation: batch.sourceSegmentation,
+          segmentId: current.segmentId,
+          segmentLabel: current.label,
+          algorithm: batch.params.algorithm,
+          smoothingIterations: batch.params.smoothingIterations,
+          smoothingPassBand: batch.params.smoothingPassBand,
+          decimationTargetReduction: batch.params.decimationTargetReduction,
+          attempt,
+          retryNonce: attempt > 1 ? `${batch.nonce}-r${attempt}` : batch.nonce,
+          signal: controller.signal,
+        })
+        const trackedSettlement = runPromise.then(
+          () => undefined,
+          () => undefined,
+        )
+        this.activeInFlightPromise = trackedSettlement
+
         try {
-          const record = await this.executor.reconstruct({
-            projectId: batch.projectId,
-            sourceSegmentation: batch.sourceSegmentation,
-            segmentId: current.segmentId,
-            segmentLabel: current.label,
-            algorithm: batch.params.algorithm,
-            smoothingIterations: batch.params.smoothingIterations,
-            smoothingPassBand: batch.params.smoothingPassBand,
-            decimationTargetRatio: batch.params.decimationTargetRatio,
-            attempt,
-            signal: controller.signal,
-          })
+          const record = await runPromise
 
           if (
             this.disposed ||
@@ -560,6 +593,10 @@ export class StudioSurfaceReconstructionQueue<
           this.inFlightSegmentId = null
           this.emit()
           // Continue draining remaining queued objects despite single-object failure
+        } finally {
+          if (this.activeInFlightPromise === trackedSettlement) {
+            this.activeInFlightPromise = null
+          }
         }
       }
     } finally {

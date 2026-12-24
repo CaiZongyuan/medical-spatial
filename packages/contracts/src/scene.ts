@@ -111,6 +111,13 @@ export const SceneViewportStateSchema = z.looseObject({
     .optional()
     .default([])
     .describe("Per-segment display visibility and opacity overrides."),
+  reconstructionOrder: z
+    .array(z.number().int().positive())
+    .max(64)
+    .optional()
+    .describe(
+      "Optional ordered segmentNumber priority list for sequential background 3D surface reconstruction.",
+    ),
 })
 export type SceneViewportState = z.infer<typeof SceneViewportStateSchema>
 

@@ -44,6 +44,8 @@ export interface Surface3DPanelProps {
   readonly onShellOpacityPctChange?: (pct: number) => void
   readonly queueItems?: readonly SurfaceQueueItemState[]
   readonly onRetryQueueSegment?: (segmentId: string) => void
+  readonly meshHydrationError?: string | null
+  readonly onRetryMeshHydration?: () => void
 }
 
 const CAMERA_PRESETS: ReadonlyArray<{
@@ -100,6 +102,8 @@ export function Surface3DPanel({
   onShellOpacityPctChange,
   queueItems = [],
   onRetryQueueSegment,
+  meshHydrationError = null,
+  onRetryMeshHydration,
 }: Surface3DPanelProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null)
   const viewportRef = React.useRef<Surface3DViewport | null>(null)
@@ -170,26 +174,72 @@ export function Surface3DPanel({
   )
 
   // Build visible surface set: if inspecting a specific historical mesh, show it prominently;
-  // otherwise show all latest loaded meshes matching current segment visibility/opacity!
+  // otherwise select per-segment meshes strictly pinned to activeSourceRef (preferring queue-matched
+  // mesh keys when present) so resuming @2 when @3 exists NEVER leaks @3 surfaces!
   const surfacesToRender = React.useMemo(() => {
     const selectedList: StudioFormalMeshRecord[] = []
 
     if (displayedMesh && isInspectedHistorical) {
       selectedList.push(displayedMesh)
     } else {
+      const queueMeshKeyBySeg = new Map<string, string>()
+      for (const item of queueItems) {
+        if (item.status === "ready" && item.meshRef) {
+          queueMeshKeyBySeg.set(
+            item.segmentId,
+            `${item.meshRef.id}@${item.meshRef.revision}`,
+          )
+        }
+      }
+
       const bySeg = new Map<string, StudioFormalMeshRecord>()
       for (const m of allLoadedMeshes) {
         if (!meshGeometryByKey[m.key]) continue
-        const existing = bySeg.get(m.segmentId)
-        if (
-          !existing ||
-          m.sourceSegmentation.revision > existing.sourceSegmentation.revision
-        ) {
-          bySeg.set(m.segmentId, m)
+        if (activeSourceRef) {
+          if (
+            m.sourceSegmentation.id !== activeSourceRef.id ||
+            m.sourceSegmentation.revision !== activeSourceRef.revision
+          ) {
+            continue
+          }
+          const pinnedKey = queueMeshKeyBySeg.get(m.segmentId)
+          const existing = bySeg.get(m.segmentId)
+          if (pinnedKey) {
+            if (m.key === pinnedKey) {
+              bySeg.set(m.segmentId, m)
+            } else if (!existing) {
+              bySeg.set(m.segmentId, m)
+            }
+          } else if (!existing || m.computedAt > existing.computedAt) {
+            bySeg.set(m.segmentId, m)
+          }
+        } else {
+          const existing = bySeg.get(m.segmentId)
+          if (
+            !existing ||
+            m.sourceSegmentation.revision > existing.sourceSegmentation.revision
+          ) {
+            bySeg.set(m.segmentId, m)
+          }
         }
       }
+
       if (displayedMesh && meshGeometryByKey[displayedMesh.key]) {
-        bySeg.set(displayedMesh.segmentId, displayedMesh)
+        if (!activeSourceRef) {
+          bySeg.set(displayedMesh.segmentId, displayedMesh)
+        } else if (
+          displayedMesh.sourceSegmentation.id === activeSourceRef.id &&
+          displayedMesh.sourceSegmentation.revision === activeSourceRef.revision
+        ) {
+          bySeg.set(displayedMesh.segmentId, displayedMesh)
+        } else if (
+          bySeg.size === 0 &&
+          displayedMesh.sourceSegmentation.id === activeSourceRef.id &&
+          displayedMesh.sourceSegmentation.revision < activeSourceRef.revision
+        ) {
+          // Historical fallback only when older revision < activeSourceRef (never newer > activeSourceRef)
+          bySeg.set(displayedMesh.segmentId, displayedMesh)
+        }
       }
       selectedList.push(...bySeg.values())
     }
@@ -222,7 +272,15 @@ export function Surface3DPanel({
         }
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
-  }, [displayedMesh, isInspectedHistorical, allLoadedMeshes, meshGeometryByKey, layerById])
+  }, [
+    activeSourceRef,
+    displayedMesh,
+    isInspectedHistorical,
+    allLoadedMeshes,
+    meshGeometryByKey,
+    layerById,
+    queueItems,
+  ])
 
   // Upload surfaces to WebGL2 viewport whenever geometry or layer visibility/opacity/color changes
   // (strictly decoupled from cameraOrbit so late-arriving meshes NEVER overwrite user camera orbit!)
@@ -262,7 +320,7 @@ export function Surface3DPanel({
     if (!vp) return
     vp.setSurfaceStyle(surfaceStyle)
     vp.setShellOpacityScale(shellOpacityPct / 100)
-  }, [surfaceStyle, shellOpacityPct, webglActive])
+  }, [surfaceStyle, shellOpacityPct, webglActive, webglProbeEpoch])
 
   const meshIsHistorical = displayedMesh
     ? isArtifactRefHistorical(displayedMesh.sourceSegmentation, activeSourceRef)
@@ -468,6 +526,27 @@ export function Surface3DPanel({
           </div>
         ) : null}
       </div>
+
+      {/* Transient mesh-inventory lookup failure banner (fail-closed: prevents redundant 3D rebuilds) */}
+      {meshHydrationError ? (
+        <div
+          className="flex items-center justify-between gap-2 border-t border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[10px] text-amber-200"
+          data-testid="surface-hydration-error-banner"
+        >
+          <span className="truncate">{meshHydrationError}</span>
+          {onRetryMeshHydration ? (
+            <button
+              type="button"
+              data-testid="surface-hydration-retry-btn"
+              onClick={onRetryMeshHydration}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-300/40 bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-100 hover:bg-amber-500/35"
+            >
+              <RefreshCwIcon className="size-2.5" aria-hidden="true" />
+              重新检查
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Ordered Background 3D Surface Queue Status & Inline Retry Bar (outside WebGL canvas -> zero occlusion) */}
       {queueItems.length > 0 ? (

@@ -45,6 +45,7 @@ describe("SceneSegmentAppearance & Case Initial Display Scene 3D/Color Extension
         { segmentId: "seg-2-remnant", visible: true, opacity: 0.45 },
       ],
     })
+    expect(legacyViewport.reconstructionOrder).toBeUndefined()
     expect(legacyViewport.segmentAppearance[0]?.color).toBeUndefined()
     expect(legacyViewport.segmentAppearance[1]?.visible3D).toBeUndefined()
     expect(legacyViewport.segmentAppearance[1]?.opacity3D).toBeUndefined()
@@ -107,6 +108,7 @@ describe("SceneSegmentAppearance & Case Initial Display Scene 3D/Color Extension
         windowLevel: 30,
         selectedSegmentId: "seg-tumor",
         camera3D: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1 },
+        reconstructionOrder: [1, 5, 3, 4, 2],
         segmentAppearance: [
           {
             segmentId: "seg-liver",
@@ -144,6 +146,7 @@ describe("SceneSegmentAppearance & Case Initial Display Scene 3D/Color Extension
       },
     })
 
+    expect(parsed.viewport.reconstructionOrder).toEqual([1, 5, 3, 4, 2])
     expect(parsed.viewport.segmentAppearance[0]).toMatchObject({
       segmentId: "seg-liver",
       visible: true,
@@ -202,6 +205,16 @@ describe("SceneSegmentAppearance & Case Initial Display Scene 3D/Color Extension
         visible: true,
         opacity: 0.5,
         visible3D: "true",
+      }).success,
+    ).toBe(false)
+
+    expect(
+      SceneViewportStateSchema.safeParse({
+        layout: "mpr",
+        crosshairVoxel: [0, 0, 0],
+        windowWidth: 150,
+        windowLevel: 30,
+        reconstructionOrder: [0, 1],
       }).success,
     ).toBe(false)
   })
