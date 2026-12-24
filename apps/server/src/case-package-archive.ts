@@ -112,6 +112,7 @@ export function scanZipCentralDirectory(
   options: {
     readonly maxTotalUncompressedBytes: number
     readonly maxEntries?: number
+    readonly maxExpectedEntryBytes?: number
   },
 ): ParsedZipEntryMetadata[] {
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_ZIP_ENTRIES
@@ -340,15 +341,25 @@ export function scanZipCentralDirectory(
         )
       }
       if (method === 8) {
-        const maxByRatio = Math.max(
-          compressedSize * MAX_DEFLATE_EXPANSION_RATIO,
-          MIN_EXPANSION_RATIO_FLOOR_BYTES,
-        )
-        if (uncompressedSize > maxByRatio) {
-          throw new CasePackageArchiveError(
-            "INVALID_ARCHIVE",
-            "ZIP entry compression ratio exceeds safety limit.",
+        const isDicomEntry = normalizedName.toLowerCase().endsWith(".dcm")
+        if (options.maxExpectedEntryBytes !== undefined && isDicomEntry) {
+          if (uncompressedSize > options.maxExpectedEntryBytes) {
+            throw new CasePackageArchiveError(
+              "INVALID_ARCHIVE",
+              "ZIP DICOM entry uncompressed size exceeds expected manifest limit.",
+            )
+          }
+        } else {
+          const maxByRatio = Math.max(
+            compressedSize * MAX_DEFLATE_EXPANSION_RATIO,
+            MIN_EXPANSION_RATIO_FLOOR_BYTES,
           )
+          if (uncompressedSize > maxByRatio) {
+            throw new CasePackageArchiveError(
+              "INVALID_ARCHIVE",
+              "ZIP entry compression ratio exceeds safety limit.",
+            )
+          }
         }
       }
     }
@@ -372,6 +383,7 @@ export function decompressZipEntry(
   zipBuf: Buffer,
   entry: ParsedZipEntryMetadata,
   remainingOutputBudget: number,
+  maxExpectedEntryBytes?: number,
 ): Buffer {
   if (
     entry.localHeaderOffset + 30 > zipBuf.byteLength ||
@@ -395,11 +407,15 @@ export function decompressZipEntry(
   }
 
   const compressedSlice = zipBuf.subarray(dataStart, dataEnd)
+  const isDicomEntry = entry.normalizedName.toLowerCase().endsWith(".dcm")
   let rawData: Buffer
   if (entry.method === 0) {
     if (
       entry.compressedSize !== entry.uncompressedSize ||
-      entry.uncompressedSize > remainingOutputBudget
+      entry.uncompressedSize > remainingOutputBudget ||
+      (maxExpectedEntryBytes !== undefined &&
+        isDicomEntry &&
+        entry.uncompressedSize > maxExpectedEntryBytes)
     ) {
       throw new CasePackageArchiveError(
         "INVALID_ARCHIVE",
@@ -407,17 +423,29 @@ export function decompressZipEntry(
       )
     }
     rawData = Buffer.from(compressedSlice)
+  } else if (entry.uncompressedSize === 0) {
+    try {
+      rawData = inflateRawSync(compressedSlice, { maxOutputLength: 1 })
+    } catch {
+      throw new CasePackageArchiveError(
+        "INVALID_ARCHIVE",
+        "Failed to decompress empty DEFLATE entry.",
+      )
+    }
   } else {
-    const maxByRatio = Math.max(
-      entry.compressedSize * MAX_DEFLATE_EXPANSION_RATIO,
-      MIN_EXPANSION_RATIO_FLOOR_BYTES,
-    )
+    const entryCap =
+      maxExpectedEntryBytes !== undefined && isDicomEntry
+        ? maxExpectedEntryBytes
+        : Math.max(
+            entry.compressedSize * MAX_DEFLATE_EXPANSION_RATIO,
+            MIN_EXPANSION_RATIO_FLOOR_BYTES,
+          )
     const maxOutputLength = Math.min(
       entry.uncompressedSize,
       remainingOutputBudget,
-      maxByRatio,
+      entryCap,
     )
-    if (maxOutputLength < 0) {
+    if (maxOutputLength < 1) {
       throw new CasePackageArchiveError(
         "INVALID_ARCHIVE",
         "ZIP archive uncompressed output budget exhausted.",
@@ -726,11 +754,16 @@ export function extractAndValidateSeriesZip(params: {
     256 * 1024 * 1024,
   )
   const maxEntries = Math.max(expectedEntries.length * 4 + 32, 64)
+  const maxExpectedEntryBytes = expectedEntries.reduce(
+    (max, e) => Math.max(max, e.byteLength),
+    0,
+  )
 
   // Phase A: Validate EVERY Central Directory entry BEFORE any decompression or disk write
   const cdEntries = scanZipCentralDirectory(zipBuf, {
     maxTotalUncompressedBytes: maxUncompressed,
     maxEntries,
+    maxExpectedEntryBytes,
   })
 
   const resolvedStagingRoot = resolve(stagingRoot)
@@ -769,7 +802,12 @@ export function extractAndValidateSeriesZip(params: {
       continue
     }
 
-    const rawData = decompressZipEntry(zipBuf, entry, remainingBudget)
+    const rawData = decompressZipEntry(
+      zipBuf,
+      entry,
+      remainingBudget,
+      maxExpectedEntryBytes,
+    )
     remainingBudget -= rawData.byteLength
 
     const dicom = extractDicomSopInstanceUid(rawData)

@@ -1922,4 +1922,209 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     }
     expect(finalStatus).toBe("ready")
   })
+
+  it("extracts highly compressible sparse ~12 MB DICOM SEG (>130:1 DEFLATE ratio matching manifest) while rejecting oversized bombs", async () => {
+    const cacheDir = makeTempDir("ms-b2-sparse-seg-")
+    const ctUid = "1.2.826.0.1.3680043.8.498.5001"
+    const segUid = "1.2.826.0.1.3680043.8.498.5002"
+    const ctBuf = makeMinimalDicomPart10(ctUid, "ct-slice-sparse-test")
+    // Sparse ~12.5 MiB BINARY DICOM SEG (99.9% zeroes -> >500:1 DEFLATE compression ratio!)
+    const segHeader = makeMinimalDicomPart10(segUid, "sparse-binary-seg")
+    const segZeros = Buffer.alloc(12 * 1024 * 1024, 0x00)
+    const segBuf = Buffer.concat([segHeader, segZeros])
+
+    const segZip = createZipBuffer([
+      { name: "1-001.dcm", data: segBuf, compress: true },
+    ])
+    // Confirm the test actually exercises >130:1 compression ratio
+    expect(segBuf.byteLength / segZip.byteLength).toBeGreaterThan(130)
+
+    const ctZip = createZipBuffer([
+      { name: "1-001.dcm", data: ctBuf, compress: true },
+    ])
+
+    const ctFiles = [
+      {
+        relativePath: `ct/${ctUid}.dcm`,
+        sopInstanceUID: ctUid,
+        byteLength: ctBuf.byteLength,
+        sha256: sha256(ctBuf),
+      },
+    ]
+    const segFiles = [
+      {
+        relativePath: `seg/${segUid}.dcm`,
+        sopInstanceUID: segUid,
+        byteLength: segBuf.byteLength,
+        sha256: sha256(segBuf),
+      },
+    ]
+    const override: CasePackageManifestOverride = {
+      caseId: "default-case-crlm-ct-1005",
+      caseVersion: "1.0.0",
+      ctSeriesInstanceUID: "1.2.826.0.1.3680043.8.498.9501",
+      segSeriesInstanceUID: "1.2.826.0.1.3680043.8.498.9502",
+      ctFiles,
+      segFiles,
+      aggregateInventorySha256: computeAggregateSha256([
+        ...ctFiles,
+        ...segFiles,
+      ]),
+      initialDisplayScene: VALID_TEST_INITIAL_SCENE,
+    }
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      casePackageManifestOverrides: [override],
+      casePackageFetchImpl: async (input) => {
+        const seriesUid = new URL(String(input)).searchParams.get(
+          "SeriesInstanceUID",
+        )
+        return new Response(
+          new Uint8Array(seriesUid === override.ctSeriesInstanceUID ? ctZip : segZip),
+          { status: 200 },
+        )
+      },
+    })
+    cleanups.push(() => runtime.close())
+
+    const prepRes = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(runtime),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(prepRes.data.casePackage.cacheStatus).toBe("ready")
+    expect(prepRes.data.casePackage.publishedAvailable).toBe(true)
+
+    // Oversized bomb declaring > expected manifest file size still fails with INVALID_ARCHIVE
+    const cacheDirOversized = makeTempDir("ms-b2-oversized-bomb-")
+    const oversizedBuf = Buffer.concat([segBuf, Buffer.alloc(1024 * 1024, 0x00)])
+    const oversizedZip = createZipBuffer([
+      { name: "1-001.dcm", data: oversizedBuf, compress: true },
+    ])
+    const rtOversized = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDirOversized,
+      casePackageManifestOverrides: [override],
+      casePackageFetchImpl: async (input) => {
+        const seriesUid = new URL(String(input)).searchParams.get(
+          "SeriesInstanceUID",
+        )
+        return new Response(
+          new Uint8Array(
+            seriesUid === override.ctSeriesInstanceUID ? ctZip : oversizedZip,
+          ),
+          { status: 200 },
+        )
+      },
+    })
+    cleanups.push(() => rtOversized.close())
+
+    const bombRes = CasePackageActionResponseSchema.parse(
+      await (
+        await rtOversized.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          {
+            method: "POST",
+            headers: issueHeaders(rtOversized),
+            body: JSON.stringify({ wait: true }),
+          },
+        )
+      ).json(),
+    )
+    expect(bombRes.data.casePackage.cacheStatus).toBe("failed")
+    expect(bombRes.data.casePackage.lastError?.code).toBe("INVALID_ARCHIVE")
+  })
+
+  it("does not allow POST /verify to clobber an in-flight download recovering over a corrupt bundled pack", async () => {
+    const cacheDir = makeTempDir("ms-b2-verify-inflight-cache-")
+    const bundledDir = makeTempDir("ms-b2-verify-inflight-bundled-")
+    const fixture = createFixtureCaseOverride("1.0.0")
+    const packDir = writeValidBundledPack(bundledDir, fixture)
+
+    // Corrupt bundled pack so boot marks it corrupt
+    const ct1Bundled = join(packDir, fixture.ct1Rel)
+    const tampered = Buffer.from(readFileSync(ct1Bundled))
+    tampered[tampered.byteLength - 1] ^= 0xff
+    writeFileSync(ct1Bundled, tampered)
+
+    const ctFetchStarted = createDeferred<void>()
+    const releaseDownload = createDeferred<void>()
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      bundledCasePacksDir: bundledDir,
+      casePackageManifestOverrides: [fixture.override],
+      casePackageFetchImpl: async (input) => {
+        const seriesUid = new URL(String(input)).searchParams.get(
+          "SeriesInstanceUID",
+        )
+        if (seriesUid === fixture.ctSeriesUid) {
+          ctFetchStarted.resolve()
+          await releaseDownload.promise
+          return new Response(new Uint8Array(fixture.ctZip), { status: 200 })
+        }
+        return new Response(new Uint8Array(fixture.segZip), { status: 200 })
+      },
+    })
+    cleanups.push(() => runtime.close())
+    const headers = issueHeaders(runtime)
+
+    // Initially corrupt from tampered bundled pack
+    const initial = CasePackageDetailResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers },
+        )
+      ).json(),
+    ).data
+    expect(initial.cacheStatus).toBe("corrupt")
+
+    // Start remote recovery download (non-blocking)
+    const prepResp = await runtime.app.request(
+      "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+      { method: "POST", headers, body: JSON.stringify({}) },
+    )
+    expect(prepResp.status).toBe(202)
+    await ctFetchStarted.promise
+
+    // Call POST /verify while download is in flight -> must NOT clobber downloading state!
+    const verifyMidFlight = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/verify",
+          { method: "POST", headers },
+        )
+      ).json(),
+    )
+    expect(verifyMidFlight.data.accepted).toBe(false)
+    expect(verifyMidFlight.data.casePackage.cacheStatus).toBe("downloading")
+
+    // Release remote download and wait for completion -> transitions cleanly to ready
+    releaseDownload.resolve()
+    const finalPrep = CasePackageActionResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/prepare",
+          { method: "POST", headers, body: JSON.stringify({ wait: true }) },
+        )
+      ).json(),
+    )
+    expect(finalPrep.data.casePackage.cacheStatus).toBe("ready")
+    expect(finalPrep.data.casePackage.publishedAvailable).toBe(true)
+    expect(finalPrep.data.casePackage.sourceKind).toBe("remote-tcia-nbia")
+  })
 })

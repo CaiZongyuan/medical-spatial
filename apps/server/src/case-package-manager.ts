@@ -80,6 +80,7 @@ const STORAGE_FS_ERROR_CODES = new Set([
   "EBUSY",
   "EEXIST",
   "ELOOP",
+  "ENAMETOOLONG",
 ])
 
 export interface CasePackageFileEntry {
@@ -1471,6 +1472,12 @@ export class CasePackageManager {
           prior.cacheStatus === "downloading" ||
           prior.cacheStatus === "verifying"
         ) {
+          if (
+            prior.cacheStatus === "downloading" ||
+            prior.cacheStatus === "verifying"
+          ) {
+            stateDirty = true
+          }
           state.cacheStatus =
             anySeriesVerified || prior.cacheStatus === "paused"
               ? "paused"
@@ -2397,6 +2404,9 @@ export class CasePackageManager {
       this.runPublishCritical(def.key, async () => {
         const state = this.states.get(def.key)!
         const active = this.activeTasks.get(def.key)
+        if (active && !active.controller.signal.aborted) {
+          return this.buildActionResult("verify", false, def, [])
+        }
         const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
 
         if (existsSync(publishedDir)) {
