@@ -1379,10 +1379,14 @@ async function runRealCrlmDualCaseScenario(crlmDir, { useStudio = false, evidenc
     assert.ok(targetSeg, "CRLM-CT-1005 SEG has no non-empty segments")
     const targetSegmentId = targetSeg.segmentId
 
-    const bbox = targetSeg.boundingBoxXYZHalfOpen
-    const cx = Math.floor((bbox.minXYZ[0] + bbox.maxXYZ[0]) / 2)
-    const cy = Math.floor((bbox.minXYZ[1] + bbox.maxXYZ[1]) / 2)
-    const cz = Math.floor((bbox.minXYZ[2] + bbox.maxXYZ[2]) / 2)
+    assert.ok(
+      Array.isArray(targetSeg.bboxIjk) && targetSeg.bboxIjk.length === 6,
+      "CRLM-CT-1005 target segment missing bboxIjk [x0,x1,y0,y1,z0,z1]",
+    )
+    const [bx0, bx1, by0, by1, bz0, bz1] = targetSeg.bboxIjk
+    const cx = Math.floor((bx0 + bx1) / 2)
+    const cy = Math.floor((by0 + by1) / 2)
+    const cz = Math.floor((bz0 + bz1) / 2)
     const roi = [
       Math.max(1, cx - 10),
       Math.min(nx - 1, cx + 11),
@@ -1523,12 +1527,14 @@ async function runRealCrlmDualCaseScenario(crlmDir, { useStudio = false, evidenc
       "--comment-grant", grantId, "--idempotency-key", "probe-oob-real-crlm",
     ], agentEnv)
 
-    assert.equal((await runCli([
+    const crlmStrokeRes = await runCli([
       "draft", "stroke", "--draft", "draft-dual-real-crlm", "--expected-head", "seg-case@1",
-      "--segment", targetSegmentId, "--op", "paint", "--plane", "axial", "--slice", String(cz),
+      "--segment", targetSegmentId, "--op", "erase", "--plane", "axial", "--slice", String(cz),
       "--points", voxelToLps(grid.voxelToWorld, Math.min(roi[1] - 2, cx + 2), Math.min(roi[3] - 2, cy + 2), cz).join(","),
       "--radius-mm", "1.5", "--roi", roi.join(","), "--comment-grant", grantId, "--idempotency-key", "stroke-real-crlm",
-    ], agentEnv)).exitCode, 0)
+    ], agentEnv)
+    assert.equal(crlmStrokeRes.exitCode, 0, `Real CRLM bounded stroke failed: ${crlmStrokeRes.stderr || crlmStrokeRes.stdout}`)
+    assert.equal(crlmStrokeRes.json?.data?.changed, true, `Expected real CRLM bounded erase to produce a voxel delta: ${crlmStrokeRes.stdout}`)
 
     const verBundle = await runCli([
       "observation", "bundle", "--mode", "verification", "--volume", "vol-ct@1",
@@ -1604,7 +1610,7 @@ async function runRealCrlmDualCaseScenario(crlmDir, { useStudio = false, evidenc
           runId,
           targetSliceZ: cz,
           initialSlice: cz === 2 ? 3 : 2,
-          editVoxel: [Math.min(nx - 2, bbox.maxXYZ[0] + 1), cy],
+          editVoxel: [Math.min(nx - 2, bx1 + 1), cy],
           evidencePrefix: "real-crlm-1005-",
         },
         evidenceDir,
@@ -1623,7 +1629,8 @@ async function runRealCrlmDualCaseScenario(crlmDir, { useStudio = false, evidenc
       const edit = await caseProj2.drafts.applyStroke({
         draftId: clinicianDraftId, expectedHead: adopted.head, segmentId: targetSegmentId,
         operation: "erase", plane: "axial", sliceIndex: cz,
-        pointsLPS: [voxelToLps(grid.voxelToWorld, cx, cy, cz)], radiusMm: 1.5, idempotencyKey: "clin-edit-real-crlm",
+        pointsLPS: [voxelToLps(grid.voxelToWorld, Math.max(roi[0] + 1, cx - 2), Math.max(roi[2] + 1, cy - 2), cz)],
+        radiusMm: 1.5, idempotencyKey: "clin-edit-real-crlm",
       })
       clinicianModifiedVoxels = countTarget(await caseProj2.drafts.inspect(clinicianDraftId))
       assert.notEqual(clinicianModifiedVoxels, beforeCount)

@@ -1317,7 +1317,7 @@ window.__TIER3_HOST_READY__ = true;
                 clearTimeout(timer)
                 handle.dispose()
                 resolveDone({ ok: true, statuses, errorCount: errors.length })
-              } else if (s === "error") {
+              } else if (s === "failed") {
                 clearTimeout(timer)
                 handle.dispose()
                 rejectDone(new Error("Empty-workspace iframe errored: " + JSON.stringify(errors)))
@@ -1364,7 +1364,7 @@ window.__TIER3_HOST_READY__ = true;
               if (s === "ready") {
                 clearTimeout(timer)
                 resolveReady()
-              } else if (s === "error") {
+              } else if (s === "failed") {
                 clearTimeout(timer)
                 rejectReady(new Error("Populated iframe errored: " + JSON.stringify(errors)))
               }
@@ -1418,7 +1418,7 @@ window.__TIER3_HOST_READY__ = true;
               if (s === "ready") {
                 clearTimeout(timer)
                 resolveReady()
-              } else if (s === "error") {
+              } else if (s === "failed") {
                 clearTimeout(timer)
                 rejectReady(new Error("ReadOnly iframe errored"))
               }

@@ -787,11 +787,15 @@ async function main() {
         segInspect.segments.find((s) => s.voxelCount > 0)
       assert.ok(tumorSeg, "CRLM-CT-1005 SEG has no non-empty segments")
       targetSurfaceSegId = tumorSeg.segmentId
-      const bb = tumorSeg.boundingBoxXYZHalfOpen
+      assert.ok(
+        Array.isArray(tumorSeg.bboxIjk) && tumorSeg.bboxIjk.length === 6,
+        "CRLM-CT-1005 target segment missing bboxIjk [x0,x1,y0,y1,z0,z1]",
+      )
+      const [bx0, bx1, by0, by1, bz0, bz1] = tumorSeg.bboxIjk
       landmarkVoxelA = [
-        Math.floor((bb.minXYZ[0] + bb.maxXYZ[0]) / 2),
-        Math.floor((bb.minXYZ[1] + bb.maxXYZ[1]) / 2),
-        Math.floor((bb.minXYZ[2] + bb.maxXYZ[2]) / 2),
+        Math.floor((bx0 + bx1) / 2),
+        Math.floor((by0 + by1) / 2),
+        Math.floor((bz0 + bz1) / 2),
       ]
       const sample = await projA.imageSample({ volume: volARef, voxelsIjk: [landmarkVoxelA] })
       expectedCenterHuA = sample.samples[0].calibratedValue
