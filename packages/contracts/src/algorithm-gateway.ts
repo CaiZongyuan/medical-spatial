@@ -37,13 +37,24 @@ export const ALGORITHM_SUBMIT_OP_ID = "algorithm.submitResult" as const
 export const ALGORITHM_READ_ROI_OP_ID = "algorithm.readRoiInput" as const
 export const ALGORITHM_INSPECT_RESULT_OP_ID = "algorithm.inspectResult" as const
 export const MAX_MEASUREMENT_JSON_BYTES = 4 * 1024 * 1024
+export const MAX_DERIVED_SEGMENTATION_SET_SEGMENTS = 64
 
 export const AlgorithmResultTypeSchema = z.enum([
   "local-mask-draft",
   "derived-segmentation",
+  "derived-segmentation-set",
   "derived-measurement",
 ])
 export type AlgorithmResultType = z.infer<typeof AlgorithmResultTypeSchema>
+
+export const AlgorithmPredictionStatusSchema = z.enum([
+  "ok",
+  "partial-empty",
+  "empty",
+])
+export type AlgorithmPredictionStatus = z.infer<
+  typeof AlgorithmPredictionStatusSchema
+>
 
 export const AlgorithmMaskFormatSchema = z.enum(["raw-u8", "packed-lsb"])
 export type AlgorithmMaskFormat = z.infer<typeof AlgorithmMaskFormatSchema>
@@ -91,6 +102,33 @@ export const DeclaredAlgorithmMetadataSchema = z.looseObject({
     (s) => s.trim().length > 0 && s.length <= 256,
     { message: "environment must be 1..256 characters." },
   ).describe("Caller-declared runtime/environment summary (no local filesystem paths)."),
+  modelId: SafePublicStringSchema.refine(
+    (s) => s.trim().length > 0 && s.length <= 128,
+    { message: "modelId must be 1..128 characters." },
+  )
+    .optional()
+    .describe("Optional caller-declared specialized AI model identifier (no local paths)."),
+  modelVersion: SafePublicStringSchema.refine(
+    (s) => s.trim().length > 0 && s.length <= 64,
+    { message: "modelVersion must be 1..64 characters." },
+  )
+    .optional()
+    .describe("Optional caller-declared specialized AI model version."),
+  weightsSha256: Sha256HexSchema.optional().describe(
+    "Optional caller-declared SHA-256 digest of the AI model weights used for inference.",
+  ),
+  device: SafePublicStringSchema.refine(
+    (s) => s.trim().length > 0 && s.length <= 64,
+    { message: "device must be 1..64 characters." },
+  )
+    .optional()
+    .describe("Optional caller-declared compute device label (e.g. 'gpu', 'cpu', 'cuda:0')."),
+  durationMs: z
+    .number()
+    .finite()
+    .nonnegative()
+    .optional()
+    .describe("Optional caller-declared inference duration in milliseconds."),
   parameters: SafeJsonParametersSchema.default({}).describe(
     "Caller-declared algorithm hyperparameters (pure JSON, zero local paths).",
   ),
@@ -132,6 +170,11 @@ export const CallerDeclaredAlgorithmProvenanceSchema = z.looseObject({
   algorithmName: SafePublicStringSchema,
   algorithmVersion: SafePublicStringSchema,
   environment: SafePublicStringSchema,
+  modelId: SafePublicStringSchema.optional(),
+  modelVersion: SafePublicStringSchema.optional(),
+  weightsSha256: Sha256HexSchema.optional(),
+  device: SafePublicStringSchema.optional(),
+  durationMs: z.number().finite().nonnegative().optional(),
   parameters: z.record(z.string(), z.unknown()),
   parametersHash: Sha256HexSchema,
   description: SafePublicStringSchema.optional(),
@@ -148,16 +191,32 @@ export type CallerDeclaredAlgorithmProvenance = z.infer<
   typeof CallerDeclaredAlgorithmProvenanceSchema
 >
 
+export const CoreMeasuredSegmentSummarySchema = z.looseObject({
+  segmentId: SafeIdSchema,
+  segmentNumber: z.number().int().min(1),
+  label: SafePublicStringSchema,
+  empty: z.boolean(),
+  voxelCount: z.number().int().nonnegative(),
+  volumeMm3: z.number().finite().nonnegative(),
+  volumeMl: z.number().finite().nonnegative(),
+  bboxIjk: MaskBboxXYZHalfOpenSchema.nullable(),
+  logicalMaskSha256: Sha256HexSchema,
+  objectDigestSha256: Sha256HexSchema,
+})
+export type CoreMeasuredSegmentSummary = z.infer<
+  typeof CoreMeasuredSegmentSummarySchema
+>
+
 export const CoreMeasuredAlgorithmProvenanceSchema = z.looseObject({
   actorId: SafeIdSchema,
   actorType: ActorTypeSchema,
   principalKind: PrincipalKindSchema,
   submittedAt: z.iso.datetime(),
-  uploadSessionId: SafeIdSchema,
-  uploadFileName: SafeUploadFileNameSchema,
-  uploadExpiresAt: z.iso.datetime(),
-  measuredUploadSha256: Sha256HexSchema,
-  measuredUploadByteLength: z.number().int().positive(),
+  uploadSessionId: SafeIdSchema.nullable(),
+  uploadFileName: SafeUploadFileNameSchema.nullable(),
+  uploadExpiresAt: z.iso.datetime().nullable(),
+  measuredUploadSha256: Sha256HexSchema.nullable(),
+  measuredUploadByteLength: z.number().int().nonnegative(),
   verifiedInputDigestSha256: Sha256HexSchema,
   measuredOutputDigestSha256: Sha256HexSchema,
   changedVoxelCount: z.number().int().nonnegative().nullable(),
@@ -168,6 +227,12 @@ export const CoreMeasuredAlgorithmProvenanceSchema = z.looseObject({
   authorizedRoiIjk: MaskBboxXYZHalfOpenSchema.nullable(),
   outOfRoiChangedVoxelCount: z.number().int().nonnegative(),
   executablePluginRejectedCheckPassed: z.literal(true),
+  predictionStatus: AlgorithmPredictionStatusSchema.optional(),
+  segmentCount: z.number().int().nonnegative().optional(),
+  nonEmptySegmentCount: z.number().int().nonnegative().optional(),
+  emptySegmentCount: z.number().int().nonnegative().optional(),
+  overlapPairCount: z.number().int().nonnegative().optional(),
+  segmentSummaries: z.array(CoreMeasuredSegmentSummarySchema).optional(),
 })
 export type CoreMeasuredAlgorithmProvenance = z.infer<
   typeof CoreMeasuredAlgorithmProvenanceSchema
@@ -400,13 +465,116 @@ export type AlgorithmSubmitMeasurementPayload = z.infer<
   typeof AlgorithmSubmitMeasurementPayloadSchema
 >
 
+export const AlgorithmSubmitSegmentEntrySchema = z
+  .looseObject({
+    targetSegmentId: SafeIdSchema.describe(
+      "Unique segmentId for this entry in the multi-segment derived segmentation.",
+    ),
+    targetSegmentLabel: SafePublicStringSchema.optional().describe(
+      "Optional human-readable segment label.",
+    ),
+    targetSegmentNumber: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe("Optional positive DICOM SegmentNumber."),
+    empty: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe(
+        "Explicitly marks a legal 0-voxel empty prediction (e.g. lesion detector finding 0 lesions). When true, upload may be omitted.",
+      ),
+    upload: AlgorithmSubmitUploadRefSchema.optional().describe(
+      "Scoped upload reference for this segment's binary mask (required unless empty=true).",
+    ),
+    format: AlgorithmMaskFormatSchema.optional()
+      .default("raw-u8")
+      .describe("Uploaded binary mask format ('raw-u8' or 'packed-lsb')."),
+    dtype: SafePublicStringSchema.optional()
+      .default("uint8")
+      .describe("Declared mask voxel dtype; must be 'uint8'."),
+    dimensionsXYZ: DimensionsXYZSchema.optional().describe(
+      "Local mask subvolume dimensions [nx, ny, nz] (required when upload is provided).",
+    ),
+    offsetIjk: VoxelOffsetIjkSchema.optional()
+      .default([0, 0, 0])
+      .describe("Zero-based voxel offset [x0, y0, z0] placing the mask in targetGrid."),
+    storageOrder: z
+      .literal("x-fastest")
+      .optional()
+      .default("x-fastest")
+      .describe("Array storage order ('x-fastest')."),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.empty && !val.upload) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["upload"],
+        message: "upload is required for non-empty segment entries (or set empty=true for a 0-voxel prediction).",
+      })
+    }
+    if (val.upload && !val.dimensionsXYZ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["dimensionsXYZ"],
+        message: "dimensionsXYZ is required when upload is provided on a segment entry.",
+      })
+    }
+  })
+export type AlgorithmSubmitSegmentEntry = z.infer<
+  typeof AlgorithmSubmitSegmentEntrySchema
+>
+
+export const AlgorithmSubmitMaskSetPayloadSchema = z
+  .looseObject({
+    segments: z
+      .array(AlgorithmSubmitSegmentEntrySchema)
+      .min(1)
+      .max(MAX_DERIVED_SEGMENTATION_SET_SEGMENTS)
+      .describe(
+        `Ordered list of 1..${MAX_DERIVED_SEGMENTATION_SET_SEGMENTS} segment entries published atomically into a single segmentation artifact.`,
+      ),
+    segmentationArtifactId: SafeIdSchema.optional().describe(
+      "Optional explicit artifactId for 'derived-segmentation-set'.",
+    ),
+  })
+  .superRefine((val, ctx) => {
+    const seenIds = new Set<string>()
+    const seenNums = new Set<number>()
+    val.segments.forEach((seg, idx) => {
+      if (seenIds.has(seg.targetSegmentId)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["segments", idx, "targetSegmentId"],
+          message: `Duplicate targetSegmentId "${seg.targetSegmentId}" in maskSetPayload.segments.`,
+        })
+      }
+      seenIds.add(seg.targetSegmentId)
+      if (seg.targetSegmentNumber !== undefined) {
+        if (seenNums.has(seg.targetSegmentNumber)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["segments", idx, "targetSegmentNumber"],
+            message: `Duplicate targetSegmentNumber ${seg.targetSegmentNumber} in maskSetPayload.segments.`,
+          })
+        }
+        seenNums.add(seg.targetSegmentNumber)
+      }
+    })
+  })
+export type AlgorithmSubmitMaskSetPayload = z.infer<
+  typeof AlgorithmSubmitMaskSetPayloadSchema
+>
+
 export const AlgorithmSubmitResultInputSchema = z
   .looseObject({
-    upload: AlgorithmSubmitUploadRefSchema.describe(
-      "Scoped expiring upload reference containing the externally computed result bytes.",
+    upload: AlgorithmSubmitUploadRefSchema.optional().describe(
+      "Scoped expiring upload reference containing the externally computed result bytes (required for single-mask and measurement submissions; per-segment uploads are specified inside maskSetPayload for 'derived-segmentation-set').",
     ),
     resultType: AlgorithmResultTypeSchema.describe(
-      "Target publish mode: 'local-mask-draft', 'derived-segmentation', or 'derived-measurement'.",
+      "Target publish mode: 'local-mask-draft', 'derived-segmentation', 'derived-segmentation-set', or 'derived-measurement'.",
     ),
     declaredAlgorithm: DeclaredAlgorithmMetadataSchema.describe(
       "Caller-declared algorithm name, version, environment, and parameters (recorded separately from Core-measured provenance).",
@@ -423,6 +591,9 @@ export const AlgorithmSubmitResultInputSchema = z
     maskPayload: AlgorithmSubmitMaskPayloadSchema.optional().describe(
       "Mask layout and target draft/segment descriptor (required for 'local-mask-draft' and 'derived-segmentation').",
     ),
+    maskSetPayload: AlgorithmSubmitMaskSetPayloadSchema.optional().describe(
+      "Multi-segment (1..64) atomic submission descriptor (required for 'derived-segmentation-set').",
+    ),
     measurementPayload: AlgorithmSubmitMeasurementPayloadSchema.optional().describe(
       "Measurement descriptor (required for 'derived-measurement').",
     ),
@@ -431,6 +602,49 @@ export const AlgorithmSubmitResultInputSchema = z
     ),
   })
   .superRefine((val, ctx) => {
+    if (val.resultType === "derived-segmentation-set") {
+      if (!val.maskSetPayload) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["maskSetPayload"],
+          message:
+            'maskSetPayload is required when resultType is "derived-segmentation-set".',
+        })
+      }
+      if (val.maskPayload) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["maskPayload"],
+          message:
+            'maskPayload is not permitted when resultType is "derived-segmentation-set".',
+        })
+      }
+      if (val.measurementPayload) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["measurementPayload"],
+          message:
+            'measurementPayload is not permitted when resultType is "derived-segmentation-set".',
+        })
+      }
+      return
+    }
+
+    if (!val.upload) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["upload"],
+        message: `upload is required when resultType is "${val.resultType}".`,
+      })
+    }
+    if (val.maskSetPayload) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["maskSetPayload"],
+        message: `maskSetPayload is only permitted when resultType is "derived-segmentation-set".`,
+      })
+    }
+
     if (
       val.resultType === "local-mask-draft" ||
       val.resultType === "derived-segmentation"
@@ -553,7 +767,10 @@ export const AlgorithmSubmitResultOutputSchema = z.looseObject({
   segmentation: ArtifactRefSchema.nullable(),
   measurement: ArtifactRefSchema.nullable(),
   targetGrid: RegularGridSchema,
+  predictionStatus: AlgorithmPredictionStatusSchema.optional(),
   maskDelta: AlgorithmMaskDeltaSummarySchema.nullable(),
+  maskSetDeltas: z.array(AlgorithmMaskDeltaSummarySchema).optional(),
+  overlapSummary: z.array(SegmentationOverlapEntrySchema).optional(),
   measurementSummary: z
     .looseObject({
       measurementKind: SafePublicStringSchema,
@@ -743,4 +960,76 @@ export const WorkerAlgorithmApplyMaskResponseSchema = z.looseObject({
 })
 export type WorkerAlgorithmApplyMaskResponse = z.infer<
   typeof WorkerAlgorithmApplyMaskResponseSchema
+>
+
+export const WorkerAlgorithmApplyMaskSetSegmentInputSchema = z.looseObject({
+  targetSegmentId: SafeIdSchema,
+  targetSegmentNumber: z.number().int().min(1),
+  targetSegmentLabel: SafePublicStringSchema,
+  empty: z.boolean(),
+  stagedUploadFilePath: z.string().min(1).nullable(),
+  uploadFileName: SafeUploadFileNameSchema.nullable(),
+  expectedUploadSha256: Sha256HexSchema.nullable(),
+  expectedUploadByteLength: z.number().int().nonnegative(),
+  allowedUploadRoot: z.string().min(1).nullable().optional(),
+  maskFormat: AlgorithmMaskFormatSchema,
+  maskDtype: SafePublicStringSchema,
+  dimensionsXYZ: DimensionsXYZSchema.nullable(),
+  offsetIjk: VoxelOffsetIjkSchema,
+})
+export type WorkerAlgorithmApplyMaskSetSegmentInput = z.infer<
+  typeof WorkerAlgorithmApplyMaskSetSegmentInputSchema
+>
+
+export const WorkerAlgorithmApplyMaskSetPayloadSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  targetGrid: RegularGridSchema,
+  authorizedRoiIjk: MaskBboxXYZHalfOpenSchema.nullable(),
+  segments: z
+    .array(WorkerAlgorithmApplyMaskSetSegmentInputSchema)
+    .min(1)
+    .max(MAX_DERIVED_SEGMENTATION_SET_SEGMENTS),
+  outputDir: z.string().min(1),
+  allowedRoot: z.string().min(1).optional(),
+  allowedUploadRoot: z.string().min(1).optional(),
+  allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerResourceLimitsSchema.optional(),
+})
+export type WorkerAlgorithmApplyMaskSetPayload = z.infer<
+  typeof WorkerAlgorithmApplyMaskSetPayloadSchema
+>
+
+export const WorkerAlgorithmApplyMaskSetDataSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  predictionStatus: AlgorithmPredictionStatusSchema,
+  totalMeasuredUploadByteLength: z.number().int().nonnegative(),
+  combinedUploadDigestSha256: Sha256HexSchema.nullable(),
+  stagedSegments: z.array(WorkerStagedSegmentResultSchema),
+  deltas: z.array(AlgorithmMaskDeltaSummarySchema),
+  overlapSummary: z.array(SegmentationOverlapEntrySchema),
+})
+export type WorkerAlgorithmApplyMaskSetData = z.infer<
+  typeof WorkerAlgorithmApplyMaskSetDataSchema
+>
+
+export const WorkerAlgorithmApplyMaskSetRequestSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  type: z.literal("operation"),
+  operation: z.literal("algorithm.applyMaskSet"),
+  payload: WorkerAlgorithmApplyMaskSetPayloadSchema,
+})
+export type WorkerAlgorithmApplyMaskSetRequest = z.infer<
+  typeof WorkerAlgorithmApplyMaskSetRequestSchema
+>
+
+export const WorkerAlgorithmApplyMaskSetResponseSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  ok: z.literal(true),
+  operation: z.literal("algorithm.applyMaskSet"),
+  result: WorkerAlgorithmApplyMaskSetDataSchema,
+})
+export type WorkerAlgorithmApplyMaskSetResponse = z.infer<
+  typeof WorkerAlgorithmApplyMaskSetResponseSchema
 >

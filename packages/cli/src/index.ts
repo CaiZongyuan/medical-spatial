@@ -152,6 +152,10 @@ Commands:
   project inspect                       Inspect project metadata, entry scene, artifact catalog, and available operations
   project export [projectId]            Export a self-contained portable .msproj.tar bundle
   project import <bundlePath>           Offline-verify and import a .msproj.tar bundle into a fresh local project
+  ai list-models                        List specialized AI models, composite weight checks, GPU/VRAM & config
+  ai configure                          Update workspace AI model defaults, presets, and GPU concurrency limit
+  ai prepare-weights --model <id>       Prepare and SHA-256 verify required dataset weights (async Core job)
+  ai run --volume <v@r> --model <id>    Run Core-governed AI segmentation job (multi-segment & empty-safe)
   project provenance [projectId]        Inspect durable import provenance lineage and local vs source approval status
   project verify-bundle <bundlePath>    Verify a .msproj.tar bundle 100% offline (zero server required)
   study import                          Import a single-frame CT DICOM directory via study.import
@@ -1531,6 +1535,16 @@ export async function runMedicalCli(
         "browser-origin": { type: "string" },
         "no-persistent-worker": { type: "boolean" },
         "server-entry": { type: "string" },
+        model: { type: "string" },
+        "default-model": { type: "string" },
+        backend: { type: "string" },
+        device: { type: "string" },
+        "gpu-concurrency": { type: "string" },
+        "auto-reconstruct-3d": { type: "boolean" },
+        "model-endpoint": { type: "string" },
+        "verify-only": { type: "boolean" },
+        "fallback-to-cpu": { type: "boolean" },
+        "include-disabled": { type: "boolean" },
       },
     })
 
@@ -9362,6 +9376,270 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", "resolve", "claim-delivery", "reassign-delivery", "inspect-delivery", "list-deliveries", "wait-delivery", or "cancel-delivery".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "ai") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+
+      if (sub === "list-models") {
+        const data = await client.ai.listModels({
+          workspaceId: wsId,
+          includeDisabled: values["include-disabled"] !== false,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              { ok: true, operationId: "ai.listModels", data },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `AI Models (${data.models.length}) · default=${data.config.defaultModelId} · backend=${data.config.backend} · gpuLimit=${data.config.gpuConcurrencyLimit}\n`,
+          )
+          for (const m of data.models) {
+            const dsSummary = m.requiredDatasets
+              .map((d) => `${d.taskId}:${d.ready ? "ok" : "missing"}`)
+              .join("+")
+            io.stdout(
+              `  - ${m.id} [${m.organLabel}] weights=${m.weightsReady ? "ready" : "missing"} (${dsSummary}) license="${m.license}"\n`,
+            )
+          }
+        }
+        return 0
+      }
+
+      if (sub === "configure") {
+        const baseInput = values.input
+          ? (parseJsonInputArg(values.input) as Record<string, unknown>)
+          : {}
+        const patch: Record<string, unknown> = { ...baseInput }
+        if (values["default-model"]) patch.defaultModelId = values["default-model"].trim()
+        if (values.backend) patch.backend = values.backend.trim()
+        if (values.device) patch.device = values.device.trim()
+        if (values["gpu-concurrency"]) {
+          patch.gpuConcurrencyLimit = parseIntArg(
+            values["gpu-concurrency"],
+            "gpu-concurrency",
+          )
+        }
+        if (values["auto-reconstruct-3d"]) patch.autoReconstruct3d = true
+        if (values["model-endpoint"] !== undefined) {
+          patch.modelEndpoint = values["model-endpoint"].trim()
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() || `cli-ai-cfg-${randomUUID()}`
+        const result = await client.ai.configureModels(patch, {
+          workspaceId: wsId,
+          idempotencyKey,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "ai.configureModels",
+                data: result,
+                replayed: result.replayed,
+                ...(result.receipt ? { receipt: result.receipt } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Updated AI config: defaultModel=${result.config.defaultModelId} backend=${result.config.backend} device=${result.config.device} gpuLimit=${result.config.gpuConcurrencyLimit}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "prepare-weights") {
+        const modelId = (values.model ?? positionals[2] ?? "").trim()
+        if (!modelId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Option "--model <modelId>" is required for "medical ai prepare-weights".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "ai.prepareWeights",
+          })
+        }
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-ai-weights-${modelId}-${randomUUID()}`
+        const handle = await client.ai.prepareWeights(
+          {
+            modelId,
+            verifyOnly: Boolean(values["verify-only"]),
+          },
+          { workspaceId: wsId, idempotencyKey },
+        )
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "ai.prepareWeights",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Queued ai.prepareWeights job ${handle.jobId} for ${modelId}\n`,
+            )
+          }
+          return 0
+        }
+        const finished = await handle.waitForResult()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "ai.prepareWeights",
+                jobId: finished.jobId,
+                data: finished.output,
+                replayed: finished.replayed,
+                ...(finished.receipt ? { receipt: finished.receipt } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `Model ${finished.output.modelId} weights ready=${finished.output.ready} sha256=${finished.output.weightsSha256 ?? "none"}\n`,
+          )
+        }
+        return 0
+      }
+
+      if (sub === "run") {
+        const projId = requireProjectId(projectId)
+        const volRaw = values.volume?.trim()
+        const modelId = (values.model ?? "").trim()
+        if (!volRaw || !modelId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Options "--volume <volId>@<rev>" and "--model <modelId>" are required for "medical ai run".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "ai.runSegmentation",
+          })
+        }
+        const volume = parsePinnedArtifactRef(volRaw)
+        const resultMode = (values["result-type"]?.trim() ||
+          "derived-segmentation-set") as
+          | "derived-segmentation-set"
+          | "derived-segmentation"
+          | "local-mask-draft"
+        const expectedHead = values["expected-head"]?.trim()
+          ? parsePinnedArtifactRef(values["expected-head"].trim())
+          : undefined
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-ai-run-${modelId}-${randomUUID()}`
+
+        const handle = await client.ai.runSegmentation(
+          {
+            volume,
+            modelId,
+            ...(values.backend
+              ? {
+                  backend: values.backend.trim() as
+                    | "totalsegmentator"
+                    | "heuristic-smoke"
+                    | "http"
+                    | "external-cli"
+                    | "interactive-prompt",
+                }
+              : {}),
+            ...(values.device
+              ? { device: values.device.trim() as "auto" | "gpu" | "cpu" }
+              : {}),
+            fallbackToCpu: Boolean(values["fallback-to-cpu"]),
+            resultMode,
+            ...(values.draft ? { draftId: values.draft.trim() } : {}),
+            ...(expectedHead ? { expectedHead } : {}),
+            ...(values.segment?.[0]
+              ? { targetSegmentId: values.segment[0].trim() }
+              : {}),
+            ...(values["auto-reconstruct-3d"]
+              ? { autoReconstruct3d: true }
+              : {}),
+            ...(values.run || values["run-id"]
+              ? { runId: (values.run ?? values["run-id"])!.trim() }
+              : {}),
+            ...(values.name ? { name: values.name.trim() } : {}),
+          },
+          { workspaceId: wsId, projectId: projId, idempotencyKey },
+        )
+
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "ai.runSegmentation",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Queued ai.runSegmentation job ${handle.jobId} for ${modelId}\n`,
+            )
+          }
+          return 0
+        }
+
+        const finished = await handle.waitForResult()
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "ai.runSegmentation",
+                jobId: finished.jobId,
+                data: finished.output,
+                replayed: finished.replayed,
+                ...(finished.receipt ? { receipt: finished.receipt } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `AI segmentation ${finished.output.segmentation.id}@${finished.output.segmentation.revision} status=${finished.output.predictionStatus} (${finished.output.nonEmptySegmentCount}/${finished.output.segmentCount} non-empty)\n`,
+          )
+        }
+        return 0
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown ai subcommand "${sub ?? ""}". Expected "list-models", "configure", "prepare-weights", or "run".`,
         httpStatus: 400,
         retryable: false,
       })

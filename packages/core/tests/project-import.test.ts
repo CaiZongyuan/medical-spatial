@@ -794,11 +794,11 @@ describe("MS-55 (PROJ-02.b): Offline Project Bundle Import, Local Identity Remap
     })
     openStores.push(v10)
 
-    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(11)
+    expect(CURRENT_STORE_SCHEMA_VERSION).toBe(12)
     const info = v10.getWorkspaceInfo()
-    expect(info.sqlite.schemaUserVersion).toBe(11)
+    expect(info.sqlite.schemaUserVersion).toBe(12)
     expect(info.appliedMigrations.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
     ])
     expect(info.appliedMigrations[9]?.name).toBe("v10_project_import_provenance")
 
@@ -808,7 +808,7 @@ describe("MS-55 (PROJ-02.b): Offline Project Bundle Import, Local Identity Remap
 
     const verify = v10.verifyWorkspace()
     expect(verify.ok).toBe(true)
-    expect(verify.schemaUserVersion).toBe(11)
+    expect(verify.schemaUserVersion).toBe(12)
     expect(verify.sqliteIntegrityOk).toBe(true)
     expect(verify.foreignKeysOk).toBe(true)
     expect(verify.missingAssetCount).toBe(0)

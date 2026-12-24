@@ -43,6 +43,12 @@ interface AiModelItem {
   readonly enabled?: boolean
   readonly isDefault?: boolean
   readonly taskId: number
+  readonly requiredDatasets?: readonly {
+    readonly datasetId: number
+    readonly name: string
+    readonly ready: boolean
+  }[]
+  readonly license?: string
   readonly description: string
   readonly weightsReady: boolean
   readonly runtimeReady: boolean
@@ -58,8 +64,9 @@ interface AiBackendItem {
 interface AiModelsPayload {
   readonly config: {
     readonly backend: string
-    readonly task: string
+    readonly task?: string
     readonly device: string
+    readonly gpuConcurrencyLimit?: number
     readonly defaultModelId?: string
     readonly autoReconstruct3d?: boolean
     readonly modelEndpoint: string
@@ -73,6 +80,8 @@ interface AiModelsPayload {
     readonly totalsegmentatorInstalled: boolean
     readonly cudaAvailable?: boolean
     readonly gpuName?: string | null
+    readonly vramFreeMb?: number | null
+    readonly vramTotalMb?: number | null
     readonly installAiHint: string
   }
   readonly backends?: readonly AiBackendItem[]
@@ -81,8 +90,8 @@ interface AiModelsPayload {
 
 interface AiJobSummary {
   readonly jobId: string
-  readonly kind: "case-script" | "download-model" | "install-runtime"
-  readonly status: "queued" | "running" | "succeeded" | "failed" | "cancelled"
+  readonly kind: "core-weights" | "case-script" | "download-model" | "install-runtime"
+  readonly status: "queued" | "running" | "validating" | "cancelling" | "succeeded" | "failed" | "cancelled"
   readonly progress: number
   readonly phase: string
   readonly message: string
@@ -113,9 +122,11 @@ export function AiSegmentationModelsSettings({
   // Editable draft state
   const [backend, setBackend] = React.useState("totalsegmentator")
   const [device, setDevice] = React.useState("auto")
+  const [gpuConcurrencyLimit, setGpuConcurrencyLimit] = React.useState<number>(1)
   const [defaultModelId, setDefaultModelId] = React.useState("liver_vessels")
   const [autoReconstruct3d, setAutoReconstruct3d] = React.useState(true)
   const [modelEndpoint, setModelEndpoint] = React.useState("")
+  const [usingCoreAiOps, setUsingCoreAiOps] = React.useState(false)
   const [presetsDraft, setPresetsDraft] = React.useState<
     Record<string, { displayName: string; enabled: boolean; note: string }>
   >({})
@@ -144,6 +155,11 @@ export function AiSegmentationModelsSettings({
     setData(payload)
     setBackend(payload.config.backend || "totalsegmentator")
     setDevice(payload.config.device || "auto")
+    setGpuConcurrencyLimit(
+      typeof payload.config.gpuConcurrencyLimit === "number"
+        ? Math.max(1, Math.min(4, Math.trunc(payload.config.gpuConcurrencyLimit)))
+        : 1,
+    )
     setDefaultModelId(payload.config.defaultModelId || "liver_vessels")
     setAutoReconstruct3d(payload.config.autoReconstruct3d !== false)
     setModelEndpoint(payload.config.modelEndpoint || "")
@@ -163,10 +179,32 @@ export function AiSegmentationModelsSettings({
     setBackendLabelsDraft(nextBackends)
   }, [])
 
+  const workspaceId = connection.workspaceId?.trim() || ""
+
   const loadModels = React.useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
+      // Prefer authoritative Core `ai.listModels` when workspaceId is configured
+      if (workspaceId) {
+        const coreRes = await fetchFn(`${baseUrl}/v1/operations/ai.listModels`, {
+          method: "POST",
+          headers: buildHeaders(true),
+          body: JSON.stringify({ workspaceId, input: { includeDisabled: true } }),
+        })
+        if (coreRes.ok) {
+          const coreBody = (await coreRes.json()) as {
+            ok?: boolean
+            data?: AiModelsPayload
+          }
+          if (coreBody.ok && coreBody.data) {
+            setUsingCoreAiOps(true)
+            hydrateDraft(coreBody.data)
+            return
+          }
+        }
+      }
+
       const res = await fetchFn(`${baseUrl}/v1/cases/models`, {
         headers: buildHeaders(),
       })
@@ -176,6 +214,7 @@ export function AiSegmentationModelsSettings({
       }
       const body = (await res.json()) as { ok?: boolean; data?: AiModelsPayload }
       if (body.ok && body.data) {
+        setUsingCoreAiOps(false)
         hydrateDraft(body.data)
       }
     } catch (err) {
@@ -183,21 +222,67 @@ export function AiSegmentationModelsSettings({
     } finally {
       setLoading(false)
     }
-  }, [baseUrl, buildHeaders, fetchFn, hydrateDraft])
+  }, [baseUrl, buildHeaders, fetchFn, hydrateDraft, workspaceId])
 
   React.useEffect(() => {
     void loadModels()
   }, [loadModels])
 
-  // Poll active background install/download job
+  // Poll active background install/download job (Core Job or legacy Case Runner job)
   React.useEffect(() => {
-    if (!activeJob || (activeJob.status !== "queued" && activeJob.status !== "running")) {
+    if (
+      !activeJob ||
+      (activeJob.status !== "queued" &&
+        activeJob.status !== "running" &&
+        activeJob.status !== "validating" &&
+        activeJob.status !== "cancelling")
+    ) {
       return
     }
     let cancelled = false
     const timer = window.setInterval(() => {
       void (async () => {
         try {
+          if (activeJob.kind === "core-weights" && workspaceId) {
+            const res = await fetchFn(
+              `${baseUrl}/v1/jobs/${encodeURIComponent(activeJob.jobId)}?workspaceId=${encodeURIComponent(workspaceId)}`,
+              { headers: buildHeaders() },
+            )
+            if (!res.ok || cancelled) return
+            const body = (await res.json().catch(() => ({}))) as {
+              ok?: boolean
+              data?: {
+                jobId: string
+                status: AiJobSummary["status"]
+                progress?: { percent?: number; phase?: string; message?: string } | null
+                error?: { message?: string } | null
+              }
+            }
+            if (!body.ok || !body.data || cancelled) return
+            const nextJob: AiJobSummary = {
+              jobId: body.data.jobId,
+              kind: "core-weights",
+              status: body.data.status,
+              progress: body.data.progress?.percent ?? activeJob.progress,
+              phase: body.data.progress?.phase ?? activeJob.phase,
+              message: body.data.progress?.message ?? activeJob.message,
+              logs: activeJob.logs,
+              error: body.data.error?.message ?? null,
+            }
+            setActiveJob(nextJob)
+            if (
+              nextJob.status === "succeeded" ||
+              nextJob.status === "failed" ||
+              nextJob.status === "cancelled"
+            ) {
+              window.clearInterval(timer)
+              if (nextJob.status === "succeeded") {
+                await loadModels()
+              }
+            }
+            return
+          }
+
           const res = await fetchFn(
             `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}`,
             { headers: buildHeaders() },
@@ -228,7 +313,7 @@ export function AiSegmentationModelsSettings({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [activeJob?.jobId, activeJob?.status, baseUrl, buildHeaders, fetchFn, loadModels])
+  }, [activeJob?.jobId, activeJob?.status, activeJob?.kind, baseUrl, buildHeaders, fetchFn, loadModels, workspaceId])
 
   React.useEffect(() => {
     if (logPreRef.current) {
@@ -253,6 +338,37 @@ export function AiSegmentationModelsSettings({
       for (const [bid, lbl] of Object.entries(backendLabelsDraft)) {
         backendLabels[bid] = lbl.trim()
       }
+      if (usingCoreAiOps && workspaceId) {
+        const res = await fetchFn(`${baseUrl}/v1/operations/ai.configureModels`, {
+          method: "POST",
+          headers: buildHeaders(true),
+          body: JSON.stringify({
+            workspaceId,
+            idempotencyKey: `studio-settings-ai-cfg-${Date.now()}`,
+            input: {
+              backend,
+              device,
+              gpuConcurrencyLimit,
+              defaultModelId,
+              autoReconstruct3d,
+              modelEndpoint,
+              modelPresets,
+              backendLabels,
+            },
+          }),
+        })
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean
+          error?: { message?: string }
+        }
+        if (!res.ok || !body.ok) {
+          throw new Error(body.error?.message || `保存模型预设失败 (HTTP ${res.status})`)
+        }
+        await loadModels()
+        setSavedNotice("模型预设已写入 Core SQLite，阅片页与右侧 AI 助手立即同步生效。")
+        return
+      }
+
       const res = await fetchFn(`${baseUrl}/v1/cases/models/config`, {
         method: "POST",
         headers: buildHeaders(true),
@@ -286,6 +402,38 @@ export function AiSegmentationModelsSettings({
   const handleDownloadWeights = async (modelId: string) => {
     setError(null)
     try {
+      if (usingCoreAiOps && workspaceId) {
+        const res = await fetchFn(`${baseUrl}/v1/operations/ai.prepareWeights`, {
+          method: "POST",
+          headers: buildHeaders(true),
+          body: JSON.stringify({
+            workspaceId,
+            idempotencyKey: `studio-settings-weights-${modelId}-${Date.now()}`,
+            input: { modelId, forceVerify: true },
+          }),
+        })
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean
+          jobId?: string
+          status?: AiJobSummary["status"]
+          error?: { message?: string }
+        }
+        if (!res.ok || !body.ok || !body.jobId) {
+          throw new Error(body.error?.message || `触发 Core 权重准备失败 (HTTP ${res.status})`)
+        }
+        setActiveJob({
+          jobId: body.jobId,
+          kind: "core-weights",
+          status: body.status ?? "queued",
+          progress: 10,
+          phase: "weights",
+          message: `正在校验/下载 ${modelId} 权重…`,
+          logs: [],
+          error: null,
+        })
+        return
+      }
+
       const res = await fetchFn(`${baseUrl}/v1/cases/models/download`, {
         method: "POST",
         headers: buildHeaders(true),
@@ -329,6 +477,14 @@ export function AiSegmentationModelsSettings({
   const handleCancelJob = async () => {
     if (!activeJob) return
     try {
+      if (activeJob.kind === "core-weights" && workspaceId) {
+        await fetchFn(
+          `${baseUrl}/v1/jobs/${encodeURIComponent(activeJob.jobId)}/cancel?workspaceId=${encodeURIComponent(workspaceId)}`,
+          { method: "POST", headers: buildHeaders() },
+        )
+        setActiveJob((prev) => (prev ? { ...prev, status: "cancelling" } : null))
+        return
+      }
       const res = await fetchFn(
         `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}/cancel`,
         { method: "POST", headers: buildHeaders() },
@@ -340,7 +496,11 @@ export function AiSegmentationModelsSettings({
     }
   }
 
-  const jobRunning = activeJob?.status === "queued" || activeJob?.status === "running"
+  const jobRunning =
+    activeJob?.status === "queued" ||
+    activeJob?.status === "running" ||
+    activeJob?.status === "validating" ||
+    activeJob?.status === "cancelling"
 
   return (
     <div className="flex flex-col gap-7" data-testid="settings-ai-segmentation-panel">
@@ -537,8 +697,18 @@ export function AiSegmentationModelsSettings({
                           </Badge>
                         ) : null}
                         <Badge variant="secondary" className="font-mono text-[10px]">
-                          {m.id} · Task {m.taskId}
+                          {m.id} · Dataset {m.taskId}
                         </Badge>
+                        {m.license ? (
+                          <Badge variant="outline" className="text-[10px]">
+                            {m.license}
+                          </Badge>
+                        ) : null}
+                        {m.requiredDatasets && m.requiredDatasets.length > 1 ? (
+                          <Badge variant="outline" className="font-mono text-[9.5px]">
+                            组合权重: {m.requiredDatasets.map((d) => d.datasetId).join("+")}
+                          </Badge>
+                        ) : null}
                         {isDef ? (
                           <Badge variant="default" className="gap-1 text-[10px]">
                             <StarIcon className="size-2.5 fill-current" />
@@ -753,6 +923,22 @@ export function AiSegmentationModelsSettings({
                 <option value="auto">auto（优先 CUDA GPU）</option>
                 <option value="gpu">gpu (CUDA)</option>
                 <option value="cpu">cpu</option>
+              </select>
+            </SettingsRow>
+            <SettingsRow
+              label="GPU 推理并发上限"
+              description="与 2D 交互池隔离；默认单槽互斥 (1) 防止大体积 3D 推理同时挤爆显存。"
+            >
+              <select
+                value={String(gpuConcurrencyLimit)}
+                onChange={(e) => setGpuConcurrencyLimit(Number(e.target.value))}
+                data-testid="settings-ai-gpu-concurrency-select"
+                className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground"
+              >
+                <option value="1">1 槽位（推荐 · 防显存 OOM）</option>
+                <option value="2">2 槽位</option>
+                <option value="3">3 槽位</option>
+                <option value="4">4 槽位</option>
               </select>
             </SettingsRow>
             <SettingsRow

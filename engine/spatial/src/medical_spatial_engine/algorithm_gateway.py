@@ -1375,3 +1375,415 @@ def run_algorithm_apply_mask_operation(
     except Exception:
         cleanup_staging_temp_files(output_dir)
         raise
+
+
+def _compute_pairwise_overlaps_for_mask_set(
+    *,
+    entries: list[tuple[dict[str, Any], np.ndarray | None, tuple[int, int, int]]],
+    voxel_volume_mm3: float,
+) -> list[dict[str, Any]]:
+    """Compute exact pairwise overlap entries across all non-empty segments in a multi-segment set."""
+    out: list[dict[str, Any]] = []
+    n = len(entries)
+    for i in range(n):
+        seg_a, mask_a, orig_a = entries[i]
+        bbox_a = seg_a.get("bboxIjk")
+        cnt_a = int(seg_a["voxelCount"])
+        if mask_a is None or bbox_a is None or cnt_a <= 0:
+            continue
+        ax0, ay0, az0 = orig_a
+        for j in range(i + 1, n):
+            seg_b, mask_b, orig_b = entries[j]
+            bbox_b = seg_b.get("bboxIjk")
+            cnt_b = int(seg_b["voxelCount"])
+            if mask_b is None or bbox_b is None or cnt_b <= 0:
+                continue
+            bx0, by0, bz0 = orig_b
+            ix0 = max(int(bbox_a[0]), int(bbox_b[0]))
+            ix1 = min(int(bbox_a[1]), int(bbox_b[1]))
+            iy0 = max(int(bbox_a[2]), int(bbox_b[2]))
+            iy1 = min(int(bbox_a[3]), int(bbox_b[3]))
+            iz0 = max(int(bbox_a[4]), int(bbox_b[4]))
+            iz1 = min(int(bbox_a[5]), int(bbox_b[5]))
+            if ix0 >= ix1 or iy0 >= iy1 or iz0 >= iz1:
+                continue
+            crop_a = mask_a[
+                (iz0 - az0) : (iz1 - az0),
+                (iy0 - ay0) : (iy1 - ay0),
+                (ix0 - ax0) : (ix1 - ax0),
+            ]
+            crop_b = mask_b[
+                (iz0 - bz0) : (iz1 - bz0),
+                (iy0 - by0) : (iy1 - by0),
+                (ix0 - bx0) : (ix1 - bx0),
+            ]
+            ov_count = int(np.count_nonzero((crop_a != 0) & (crop_b != 0)))
+            if ov_count <= 0:
+                continue
+            id_a, num_a, label_a = str(seg_a["segmentId"]), int(seg_a["segmentNumber"]), str(seg_a["label"])
+            id_b, num_b, label_b = str(seg_b["segmentId"]), int(seg_b["segmentNumber"]), str(seg_b["label"])
+            if (num_a, id_a) <= (num_b, id_b):
+                pair_ids = [id_a, id_b]
+                pair_nums = [num_a, num_b]
+                pair_labels = [label_a, label_b]
+                rel = _classify_overlap_relation(ov_count, cnt_a, cnt_b)
+            else:
+                pair_ids = [id_b, id_a]
+                pair_nums = [num_b, num_a]
+                pair_labels = [label_b, label_a]
+                rel = _classify_overlap_relation(ov_count, cnt_b, cnt_a)
+            out.append(
+                {
+                    "segmentIds": pair_ids,
+                    "segmentNumbers": pair_nums,
+                    "segmentLabels": pair_labels,
+                    "overlapVoxelCount": ov_count,
+                    "overlapVolumeMm3": _round_volume(ov_count * voxel_volume_mm3),
+                    "overlapVolumeMl": _round_volume((ov_count * voxel_volume_mm3) / 1000.0),
+                    "relation": rel,
+                }
+            )
+    out.sort(key=lambda e: (e["segmentNumbers"][0], e["segmentNumbers"][1], e["segmentIds"][0], e["segmentIds"][1]))
+    return out
+
+
+def run_algorithm_apply_mask_set_operation(
+    raw_payload: Any,
+    *,
+    emit_progress: Callable[[int, str, str], None] | None = None,
+    emit_stderr: Callable[[str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Verify and atomically stage 1..64 external binary masks (including legal 0-voxel empty predictions)."""
+    if not isinstance(raw_payload, dict):
+        raise AlgorithmGatewayError(
+            "INVALID_ARGUMENT",
+            "algorithm.applyMaskSet payload must be a JSON object.",
+        )
+
+    validated_grid, _mat, _det, voxel_vol_mm3 = _validate_grid_or_raise(
+        raw_payload.get("targetGrid")
+    )
+    nx, ny, nz = (int(v) for v in validated_grid["dimensionsXYZ"])
+
+    raw_segments = raw_payload.get("segments")
+    if not isinstance(raw_segments, list) or len(raw_segments) < 1 or len(raw_segments) > 64:
+        raise AlgorithmGatewayError(
+            "INVALID_ARGUMENT",
+            "algorithm.applyMaskSet requires between 1 and 64 segment entries.",
+            details={"field": "segments"},
+        )
+
+    auth_roi_raw = raw_payload.get("authorizedRoiIjk")
+    auth_roi: tuple[int, int, int, int, int, int] | None = None
+    if auth_roi_raw is not None:
+        auth_roi = _validate_roi_within_grid(
+            auth_roi_raw, (nx, ny, nz), field_name="authorizedRoiIjk"
+        )
+
+    allowed_output_root = raw_payload.get("allowedOutputRoot") or raw_payload.get("allowedRoot")
+    default_allowed_upload_root = raw_payload.get("allowedUploadRoot") or raw_payload.get("allowedRoot")
+
+    output_dir = _resolve_path_or_raise(
+        raw_payload.get("outputDir"),
+        field_name="outputDir",
+        allowed_root=allowed_output_root,
+        must_exist=False,
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Validate segment uniqueness and estimate bounded memory before decoding
+    seen_ids: set[str] = set()
+    seen_nums: set[int] = set()
+    total_est_bytes = 4096 + nx * ny
+    for entry in raw_segments:
+        if not isinstance(entry, dict):
+            raise AlgorithmGatewayError(
+                "INVALID_ARGUMENT",
+                "Each segment entry in algorithm.applyMaskSet must be an object.",
+            )
+        seg_id = str(entry.get("targetSegmentId", "")).strip()
+        seg_num = int(entry.get("targetSegmentNumber", 0))
+        if not seg_id or seg_num < 1:
+            raise AlgorithmGatewayError(
+                "INVALID_ARGUMENT",
+                "Each segment entry requires targetSegmentId and positive targetSegmentNumber.",
+            )
+        if seg_id in seen_ids:
+            raise AlgorithmGatewayError(
+                "INVALID_ARGUMENT",
+                f"Duplicate targetSegmentId '{seg_id}' in algorithm.applyMaskSet.",
+            )
+        if seg_num in seen_nums:
+            raise AlgorithmGatewayError(
+                "INVALID_ARGUMENT",
+                f"Duplicate targetSegmentNumber {seg_num} in algorithm.applyMaskSet.",
+            )
+        seen_ids.add(seg_id)
+        seen_nums.add(seg_num)
+        dims = entry.get("dimensionsXYZ")
+        if dims is not None:
+            if not isinstance(dims, list) or len(dims) != 3 or not all(_is_strict_int(v) and int(v) >= 1 for v in dims):
+                raise AlgorithmGatewayError(
+                    "INVALID_ARGUMENT",
+                    f"Segment '{seg_id}' dimensionsXYZ must be 3 positive integers.",
+                )
+            total_est_bytes += int(dims[0]) * int(dims[1]) * int(dims[2]) * 2
+
+    _check_memory_budget_or_raise(
+        total_est_bytes,
+        raw_payload.get("limits"),
+        context_label="algorithm.applyMaskSet",
+        extra_details={"segmentCount": len(raw_segments)},
+    )
+
+    if emit_progress is not None:
+        emit_progress(10, "validating", f"Validating {len(raw_segments)} external segment mask(s).")
+
+    staged_segments: list[dict[str, Any]] = []
+    deltas: list[dict[str, Any]] = []
+    overlap_entries: list[tuple[dict[str, Any], np.ndarray | None, tuple[int, int, int]]] = []
+    upload_digests: list[dict[str, Any]] = []
+    total_upload_bytes = 0
+
+    try:
+        for idx, entry in enumerate(raw_segments):
+            if is_cancelled is not None and is_cancelled():
+                raise AlgorithmGatewayError("CANCELLED", "Job cancelled during multi-segment mask staging.")
+
+            seg_id = str(entry["targetSegmentId"])
+            seg_num = int(entry["targetSegmentNumber"])
+            seg_label = str(entry.get("targetSegmentLabel") or seg_id)
+            is_declared_empty = bool(entry.get("empty", False))
+            raw_upload_path = entry.get("stagedUploadFilePath")
+
+            if is_declared_empty and not raw_upload_path:
+                # Legal 0-voxel empty prediction with zero uploaded bytes
+                empty_mask = np.zeros((1, 1, 1), dtype=np.uint8)
+                staged_seg = _stage_segment_from_mask_bbox(
+                    empty_mask,
+                    (0, 0, 0),
+                    reference_grid=validated_grid,
+                    voxel_volume_mm3=voxel_vol_mm3,
+                    segment_id=seg_id,
+                    segment_number=seg_num,
+                    segment_label=seg_label,
+                    category=None,
+                    prop_type=None,
+                    output_dir=output_dir,
+                    staged_file_name=f"alg-mask-{seg_id}.ckpt.zst",
+                    is_cancelled=is_cancelled,
+                )
+                delta = {
+                    "segmentId": seg_id,
+                    "segmentNumber": seg_num,
+                    "label": staged_seg["label"],
+                    "beforeVoxelCount": 0,
+                    "afterVoxelCount": 0,
+                    "addedVoxelCount": 0,
+                    "removedVoxelCount": 0,
+                    "changedVoxelCount": 0,
+                    "netDeltaVoxels": 0,
+                    "beforeVolumeMm3": 0.0,
+                    "afterVolumeMm3": 0.0,
+                    "afterVolumeMl": 0.0,
+                    "actualChangedBboxIjk": None,
+                    "changedSlices": [],
+                    "outOfRoiChangedVoxelCount": 0,
+                    "logicalMaskSha256": staged_seg["logicalMaskSha256"],
+                    "objectDigestSha256": staged_seg["objectDigestSha256"],
+                    "isNoOp": True,
+                }
+                staged_segments.append(staged_seg)
+                deltas.append(delta)
+                overlap_entries.append((staged_seg, None, (0, 0, 0)))
+                continue
+
+            dims_raw = entry.get("dimensionsXYZ")
+            offset_raw = entry.get("offsetIjk", [0, 0, 0])
+            if (
+                not isinstance(dims_raw, list)
+                or len(dims_raw) != 3
+                or not all(_is_strict_int(v) and int(v) >= 1 for v in dims_raw)
+            ):
+                raise AlgorithmGatewayError(
+                    "INVALID_ARGUMENT",
+                    f"Segment '{seg_id}' requires dimensionsXYZ when uploading mask bytes.",
+                    details={"segmentId": seg_id, "field": "dimensionsXYZ"},
+                )
+            if (
+                not isinstance(offset_raw, list)
+                or len(offset_raw) != 3
+                or not all(_is_strict_int(v) and int(v) >= 0 for v in offset_raw)
+            ):
+                raise AlgorithmGatewayError(
+                    "INVALID_ARGUMENT",
+                    f"Segment '{seg_id}' offsetIjk must be 3 non-negative integers.",
+                    details={"segmentId": seg_id, "field": "offsetIjk"},
+                )
+
+            rx, ry, rz = (int(v) for v in dims_raw)
+            ox, oy, oz = (int(v) for v in offset_raw)
+            sub_roi = (ox, ox + rx, oy, oy + ry, oz, oz + rz)
+            if ox + rx > nx or oy + ry > ny or oz + rz > nz:
+                raise AlgorithmGatewayError(
+                    "INVALID_ARGUMENT",
+                    f"Segment '{seg_id}' region [{ox}..{ox + rx}, {oy}..{oy + ry}, {oz}..{oz + rz}] exceeds targetGrid [{nx}, {ny}, {nz}].",
+                    details={
+                        "reason": "OUT_OF_GRID_BOUNDS",
+                        "segmentId": seg_id,
+                        "submittedRoiIjk": list(sub_roi),
+                        "dimensionsXYZ": [nx, ny, nz],
+                    },
+                )
+
+            seg_upload_root = entry.get("allowedUploadRoot") or default_allowed_upload_root
+            upload_path = _resolve_path_or_raise(
+                raw_upload_path,
+                field_name=f"segments[{idx}].stagedUploadFilePath",
+                allowed_root=seg_upload_root,
+                must_exist=True,
+            )
+
+            sub_mask_u8, measured_sha, measured_len = _decode_uploaded_binary_mask(
+                upload_path,
+                file_name=str(entry.get("uploadFileName") or f"{seg_id}.bin"),
+                expected_sha256=str(entry.get("expectedUploadSha256") or ""),
+                expected_byte_length=int(entry.get("expectedUploadByteLength") or 0),
+                mask_format=str(entry.get("maskFormat") or "raw-u8"),
+                mask_dtype=str(entry.get("maskDtype") or "uint8"),
+                dims_xyz=(rx, ry, rz),
+            )
+
+            total_upload_bytes += measured_len
+            upload_digests.append(
+                {
+                    "segmentId": seg_id,
+                    "sha256": measured_sha,
+                    "byteLength": measured_len,
+                }
+            )
+
+            fg_mask = sub_mask_u8 != 0
+            fg_count = int(np.count_nonzero(fg_mask))
+
+            if is_declared_empty and fg_count > 0:
+                raise AlgorithmGatewayError(
+                    "INVALID_ARGUMENT",
+                    f"Segment '{seg_id}' declared empty=true but uploaded mask contains {fg_count} foreground voxel(s).",
+                    details={"reason": "EMPTY_FLAG_CONFLICT", "segmentId": seg_id, "voxelCount": fg_count},
+                )
+
+            if auth_roi is not None and fg_count > 0:
+                ax0, ax1, ay0, ay1, az0, az1 = auth_roi
+                in_roi = np.zeros_like(fg_mask, dtype=np.bool_)
+                ix0 = max(0, ax0 - ox)
+                ix1 = min(rx, ax1 - ox)
+                iy0 = max(0, ay0 - oy)
+                iy1 = min(ry, ay1 - oy)
+                iz0 = max(0, az0 - oz)
+                iz1 = min(rz, az1 - oz)
+                if ix0 < ix1 and iy0 < iy1 and iz0 < iz1:
+                    in_roi[iz0:iz1, iy0:iy1, ix0:ix1] = True
+                outside_hits = fg_mask & (~in_roi)
+                out_of_roi_count = int(np.count_nonzero(outside_hits))
+                if out_of_roi_count > 0:
+                    raise AlgorithmGatewayError(
+                        "PERMISSION_DENIED",
+                        f"Segment '{seg_id}' has {out_of_roi_count} foreground voxel(s) outside authorized ROI; entire multi-segment submission rejected atomically.",
+                        details={
+                            "reason": "OUT_OF_ROI_BOUNDS",
+                            "segmentId": seg_id,
+                            "outOfRoiChangedVoxelCount": out_of_roi_count,
+                            "authorizedRoiIjk": [ax0, ax1, ay0, ay1, az0, az1],
+                        },
+                    )
+
+            staged_seg = _stage_segment_from_mask_bbox(
+                sub_mask_u8,
+                (ox, oy, oz),
+                reference_grid=validated_grid,
+                voxel_volume_mm3=voxel_vol_mm3,
+                segment_id=seg_id,
+                segment_number=seg_num,
+                segment_label=seg_label,
+                category=None,
+                prop_type=None,
+                output_dir=output_dir,
+                staged_file_name=f"alg-mask-{seg_id}.ckpt.zst",
+                is_cancelled=is_cancelled,
+            )
+
+            actual_bbox = staged_seg["bboxIjk"]
+            delta = {
+                "segmentId": seg_id,
+                "segmentNumber": seg_num,
+                "label": staged_seg["label"],
+                "beforeVoxelCount": 0,
+                "afterVoxelCount": int(staged_seg["voxelCount"]),
+                "addedVoxelCount": int(staged_seg["voxelCount"]),
+                "removedVoxelCount": 0,
+                "changedVoxelCount": int(staged_seg["voxelCount"]),
+                "netDeltaVoxels": int(staged_seg["voxelCount"]),
+                "beforeVolumeMm3": 0.0,
+                "afterVolumeMm3": float(staged_seg["volumeMm3"]),
+                "afterVolumeMl": float(staged_seg["volumeMl"]),
+                "actualChangedBboxIjk": actual_bbox,
+                "changedSlices": list(staged_seg["nonEmptySlices"]),
+                "outOfRoiChangedVoxelCount": 0,
+                "logicalMaskSha256": staged_seg["logicalMaskSha256"],
+                "objectDigestSha256": staged_seg["objectDigestSha256"],
+                "isNoOp": int(staged_seg["voxelCount"]) == 0,
+            }
+            staged_segments.append(staged_seg)
+            deltas.append(delta)
+            overlap_entries.append((staged_seg, sub_mask_u8 if fg_count > 0 else None, (ox, oy, oz)))
+
+            if emit_progress is not None:
+                pct = 15 + int(65 * (idx + 1) / len(raw_segments))
+                emit_progress(pct, "encoding", f"Staged segment {idx + 1}/{len(raw_segments)} ({seg_id}).")
+
+        if emit_progress is not None:
+            emit_progress(85, "overlaps", "Computing pairwise overlap statistics across non-empty segments.")
+
+        overlap_summary = _compute_pairwise_overlaps_for_mask_set(
+            entries=overlap_entries,
+            voxel_volume_mm3=voxel_vol_mm3,
+        )
+
+        non_empty_count = sum(1 for s in staged_segments if int(s["voxelCount"]) > 0)
+        if non_empty_count == 0:
+            prediction_status = "empty"
+        elif non_empty_count < len(staged_segments):
+            prediction_status = "partial-empty"
+        else:
+            prediction_status = "ok"
+
+        combined_upload_sha: str | None = None
+        if upload_digests:
+            canonical = json.dumps(
+                {"version": 1, "uploads": upload_digests},
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            combined_upload_sha = _sha256_hex(canonical)
+
+        if emit_progress is not None:
+            emit_progress(100, "staged", f"Multi-segment set staged ({prediction_status}, {non_empty_count}/{len(staged_segments)} non-empty).")
+        if emit_stderr is not None:
+            emit_stderr(
+                f"[spatial-worker] algorithm.applyMaskSet segments={len(staged_segments)} nonEmpty={non_empty_count} status={prediction_status} overlaps={len(overlap_summary)}"
+            )
+
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "predictionStatus": prediction_status,
+            "totalMeasuredUploadByteLength": total_upload_bytes,
+            "combinedUploadDigestSha256": combined_upload_sha,
+            "stagedSegments": staged_segments,
+            "deltas": deltas,
+            "overlapSummary": overlap_summary,
+        }
+    except Exception:
+        cleanup_staging_temp_files(output_dir)
+        raise

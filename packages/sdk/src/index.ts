@@ -1,4 +1,21 @@
 import {
+  AI_CONFIGURE_MODELS_OP_ID,
+  AI_LIST_MODELS_OP_ID,
+  AI_PREPARE_WEIGHTS_OP_ID,
+  AI_RUN_SEGMENTATION_OP_ID,
+  type AiConfigureModelsInput,
+  type AiConfigureModelsOutput,
+  AiConfigureModelsOutputSchema,
+  type AiListModelsInput,
+  type AiListModelsOutput,
+  AiListModelsOutputSchema,
+  type AiPrepareWeightsInput,
+  type AiPrepareWeightsOutput,
+  AiPrepareWeightsOutputSchema,
+  type AiRunSegmentationInput,
+  type AiRunSegmentationOutput,
+  AiRunSegmentationOutputSchema,
+  type AiSegmentationResultMode,
   type AlgorithmInspectResultOutput,
   AlgorithmInspectResultOutputSchema,
   type AlgorithmMaskDeltaSummary,
@@ -8484,6 +8501,22 @@ export class MedicalSpatialClient {
     ) => Promise<CasePackageInstantiateData>
   }
 
+  readonly ai: {
+    listModels: (options?: AiListModelsOptions) => Promise<AiListModelsOutput>
+    configureModels: (
+      input: Partial<AiConfigureModelsInput>,
+      options?: AiConfigureModelsOptions,
+    ) => Promise<AiConfigureModelsResult>
+    prepareWeights: (
+      input: Partial<AiPrepareWeightsInput> & { readonly modelId: string },
+      options?: AiPrepareWeightsOptions,
+    ) => Promise<AiPrepareWeightsJobHandle>
+    runSegmentation: (
+      input: AiRunSegmentationRequestInput,
+      options?: AiRunSegmentationOptions,
+    ) => Promise<AiRunSegmentationJobHandle>
+  }
+
   constructor(options: MedicalSpatialClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "")
     this.token = options.token
@@ -8591,6 +8624,22 @@ export class MedicalSpatialClient {
         request: CasePackageInstantiateInput,
         opts?: CasePackageRequestOptions,
       ) => this.instantiateCasePackage(caseId, version, request, opts),
+    })
+
+    this.ai = Object.freeze({
+      listModels: (opts?: AiListModelsOptions) => this.aiListModels(opts),
+      configureModels: (
+        input: Partial<AiConfigureModelsInput>,
+        opts?: AiConfigureModelsOptions,
+      ) => this.aiConfigureModels(input, opts),
+      prepareWeights: (
+        input: Partial<AiPrepareWeightsInput> & { readonly modelId: string },
+        opts?: AiPrepareWeightsOptions,
+      ) => this.aiPrepareWeights(input, opts),
+      runSegmentation: (
+        input: AiRunSegmentationRequestInput,
+        opts?: AiRunSegmentationOptions,
+      ) => this.aiRunSegmentation(input, opts),
     })
   }
 
@@ -10092,6 +10141,204 @@ export class MedicalSpatialClient {
     }
   }
 
+  async aiListModels(
+    options?: AiListModelsOptions,
+  ): Promise<AiListModelsOutput> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      AI_LIST_MODELS_OP_ID,
+    )
+    const payload: Partial<AiListModelsInput> = {
+      ...(options?.configKey ? { configKey: options.configKey } : {}),
+      ...(options?.includeDisabled !== undefined
+        ? { includeDisabled: options.includeDisabled }
+        : {}),
+    }
+    const res = await this.executeOperation(AI_LIST_MODELS_OP_ID, payload, {
+      workspaceId,
+      signal: options?.signal,
+    })
+    const sync = assertSyncOperationResponse(res, AI_LIST_MODELS_OP_ID)
+    return AiListModelsOutputSchema.parse(sync.data)
+  }
+
+  async aiConfigureModels(
+    input: Partial<AiConfigureModelsInput>,
+    options?: AiConfigureModelsOptions,
+  ): Promise<AiConfigureModelsResult> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      AI_CONFIGURE_MODELS_OP_ID,
+    )
+    const idempotencyKey =
+      options?.idempotencyKey?.trim() ||
+      `sdk-ai-cfg-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const res = await this.executeOperation(AI_CONFIGURE_MODELS_OP_ID, input, {
+      workspaceId,
+      idempotencyKey,
+      signal: options?.signal,
+    })
+    const sync = assertSyncOperationResponse(res, AI_CONFIGURE_MODELS_OP_ID)
+    const data = AiConfigureModelsOutputSchema.parse(sync.data)
+    return {
+      ...data,
+      receipt: sync.receipt ?? null,
+      replayed: Boolean(sync.replayed),
+    }
+  }
+
+  async aiPrepareWeights(
+    input: Partial<AiPrepareWeightsInput> & { readonly modelId: string },
+    options?: AiPrepareWeightsOptions,
+  ): Promise<AiPrepareWeightsJobHandle> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      AI_PREPARE_WEIGHTS_OP_ID,
+    )
+    const idempotencyKey =
+      options?.idempotencyKey?.trim() ||
+      `sdk-ai-weights-${input.modelId}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const res = await this.executeOperation(AI_PREPARE_WEIGHTS_OP_ID, input, {
+      workspaceId,
+      idempotencyKey,
+      signal: options?.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected async job response from ai.prepareWeights.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: AI_PREPARE_WEIGHTS_OP_ID,
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts) =>
+        this.getJob(jobId, { workspaceId, signal: opts?.signal }),
+      cancel: (opts) =>
+        this.cancelJob(jobId, { workspaceId, signal: opts?.signal }),
+      waitForResult: async (waitOpts) => {
+        const finalJob = await this.waitForJob(jobId, {
+          workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs,
+          timeoutMs: waitOpts?.timeoutMs,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (finalJob.status !== "succeeded" || !finalJob.result) {
+          throw new MedicalSpatialApiError({
+            code: (finalJob.error?.code as ErrorCode) ?? "WORKER_FAILED",
+            message:
+              finalJob.error?.message ??
+              `ai.prepareWeights job "${jobId}" ended with status "${finalJob.status}".`,
+            httpStatus: finalJob.status === "cancelled" ? 409 : 502,
+            retryable: Boolean(finalJob.error?.retryable),
+            details: finalJob.error?.details,
+            suggestions: finalJob.error?.suggestions,
+            operationId: AI_PREPARE_WEIGHTS_OP_ID,
+          })
+        }
+        return {
+          jobId,
+          status: finalJob.status,
+          replayed,
+          job: finalJob,
+          receipt: finalJob.receipt,
+          output: AiPrepareWeightsOutputSchema.parse(finalJob.result),
+        }
+      },
+    }
+  }
+
+  async aiRunSegmentation(
+    input: AiRunSegmentationRequestInput,
+    options?: AiRunSegmentationOptions,
+  ): Promise<AiRunSegmentationJobHandle> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      AI_RUN_SEGMENTATION_OP_ID,
+    )
+    const projectId = options?.projectId ?? this.defaultProjectId
+    if (!projectId) {
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: "projectId is required for ai.runSegmentation.",
+        httpStatus: 400,
+        retryable: false,
+        operationId: AI_RUN_SEGMENTATION_OP_ID,
+      })
+    }
+    const idempotencyKey =
+      options?.idempotencyKey?.trim() ||
+      `sdk-ai-seg-${input.modelId}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    const res = await this.executeOperation(AI_RUN_SEGMENTATION_OP_ID, input, {
+      workspaceId,
+      projectId,
+      idempotencyKey,
+      signal: options?.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Expected async job response from ai.runSegmentation.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: AI_RUN_SEGMENTATION_OP_ID,
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts) =>
+        this.getJob(jobId, { workspaceId, signal: opts?.signal }),
+      cancel: (opts) =>
+        this.cancelJob(jobId, { workspaceId, signal: opts?.signal }),
+      waitForResult: async (waitOpts) => {
+        const finalJob = await this.waitForJob(jobId, {
+          workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs,
+          timeoutMs: waitOpts?.timeoutMs,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (finalJob.status !== "succeeded" || !finalJob.result) {
+          throw new MedicalSpatialApiError({
+            code: (finalJob.error?.code as ErrorCode) ?? "WORKER_FAILED",
+            message:
+              finalJob.error?.message ??
+              `ai.runSegmentation job "${jobId}" ended with status "${finalJob.status}".`,
+            httpStatus:
+              finalJob.error?.code === "LIMIT_EXCEEDED"
+                ? 422
+                : finalJob.status === "cancelled"
+                  ? 409
+                  : 502,
+            retryable: Boolean(finalJob.error?.retryable),
+            details: finalJob.error?.details,
+            suggestions: finalJob.error?.suggestions,
+            operationId: AI_RUN_SEGMENTATION_OP_ID,
+          })
+        }
+        return {
+          jobId,
+          status: finalJob.status,
+          replayed,
+          job: finalJob,
+          receipt: finalJob.receipt,
+          output: AiRunSegmentationOutputSchema.parse(finalJob.result),
+        }
+      },
+    }
+  }
+
   async readRunEventsSnapshot(
     runId: string,
     options?: ReadRunEventsSnapshotOptions,
@@ -10412,4 +10659,84 @@ export interface ExecCancelOptions {
   readonly authorizationId: string
   readonly reason?: string
   readonly signal?: AbortSignal
+}
+
+export interface AiListModelsOptions {
+  readonly workspaceId?: string
+  readonly configKey?: string
+  readonly includeDisabled?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface AiConfigureModelsOptions {
+  readonly workspaceId?: string
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface AiConfigureModelsResult extends AiConfigureModelsOutput {
+  readonly receipt: OperationReceipt | null
+  readonly replayed: boolean
+}
+
+export interface AiPrepareWeightsOptions {
+  readonly workspaceId?: string
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface AiPrepareWeightsResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: AiPrepareWeightsOutput
+}
+
+export interface AiPrepareWeightsJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: ExportWaitOptions,
+  ) => Promise<AiPrepareWeightsResult>
+}
+
+export type AiRunSegmentationRequestInput = Omit<
+  AiRunSegmentationInput,
+  "fallbackToCpu" | "resultMode" | "configKey"
+> & {
+  readonly fallbackToCpu?: boolean
+  readonly resultMode?: AiSegmentationResultMode
+  readonly configKey?: string
+}
+
+export interface AiRunSegmentationOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly idempotencyKey?: string
+  readonly signal?: AbortSignal
+}
+
+export interface AiRunSegmentationResult {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly receipt: OperationReceipt | null
+  readonly output: AiRunSegmentationOutput
+}
+
+export interface AiRunSegmentationJobHandle {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly waitForResult: (
+    options?: ExportWaitOptions,
+  ) => Promise<AiRunSegmentationResult>
 }

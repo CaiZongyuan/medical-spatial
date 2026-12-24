@@ -92,6 +92,7 @@ export function Surface3DPanel({
   const [localSurfaceStyle, setLocalSurfaceStyle] =
     React.useState<SurfaceRenderStyle>("standard")
   const [localShellOpacityPct, setLocalShellOpacityPct] = React.useState<number>(100)
+  const [hiddenSourceKeys, setHiddenSourceKeys] = React.useState<Record<string, boolean>>({})
   const surfaceStyle = controlledSurfaceStyle ?? localSurfaceStyle
   const shellOpacityPct = controlledShellOpacityPct ?? localShellOpacityPct
   const setSurfaceStyle = React.useCallback(
@@ -146,8 +147,26 @@ export function Surface3DPanel({
     }
   }, [webglProbeEpoch])
 
-  // Build visible surface set: if inspecting a specific historical mesh, show it prominently;
-  // otherwise show all latest loaded meshes matching current segment visibility/opacity!
+  const sourceGroups = React.useMemo(() => {
+    const groups = new Map<
+      string,
+      { readonly sourceKey: string; readonly ref: ArtifactRef; readonly count: number }
+    >()
+    for (const m of allLoadedMeshes) {
+      if (!meshGeometryByKey[m.key]) continue
+      const sourceKey = formatArtifactRef(m.sourceSegmentation)
+      const prev = groups.get(sourceKey)
+      groups.set(sourceKey, {
+        sourceKey,
+        ref: m.sourceSegmentation,
+        count: (prev?.count ?? 0) + 1,
+      })
+    }
+    return [...groups.values()]
+  }, [allLoadedMeshes, meshGeometryByKey])
+
+  // Build visible surface set: support displaying multi-source surfaces simultaneously
+  // (grouped by source segmentation revision so user can compare AI vs reference 3D surfaces!)
   const surfacesToRender = React.useMemo(() => {
     const layerById = new Map(segmentLayers.map((l) => [l.segmentId, l]))
     const selectedList: StudioFormalMeshRecord[] = []
@@ -155,40 +174,55 @@ export function Surface3DPanel({
     if (displayedMesh && isInspectedHistorical) {
       selectedList.push(displayedMesh)
     } else {
-      const bySeg = new Map<string, StudioFormalMeshRecord>()
+      const bySourceAndSeg = new Map<string, StudioFormalMeshRecord>()
       for (const m of allLoadedMeshes) {
         if (!meshGeometryByKey[m.key]) continue
-        const existing = bySeg.get(m.segmentId)
-        if (
-          !existing ||
-          m.sourceSegmentation.revision > existing.sourceSegmentation.revision
-        ) {
-          bySeg.set(m.segmentId, m)
-        }
+        const sourceKey = formatArtifactRef(m.sourceSegmentation)
+        if (hiddenSourceKeys[sourceKey]) continue
+        const compositeKey = `${sourceKey}::${m.segmentId}`
+        bySourceAndSeg.set(compositeKey, m)
       }
       if (displayedMesh && meshGeometryByKey[displayedMesh.key]) {
-        bySeg.set(displayedMesh.segmentId, displayedMesh)
+        const dispSourceKey = formatArtifactRef(displayedMesh.sourceSegmentation)
+        if (!hiddenSourceKeys[dispSourceKey]) {
+          bySourceAndSeg.set(`${dispSourceKey}::${displayedMesh.segmentId}`, displayedMesh)
+        }
       }
-      selectedList.push(...bySeg.values())
+      selectedList.push(...bySourceAndSeg.values())
     }
+
+    const SOURCE_PALETTE: readonly (readonly [number, number, number])[] = [
+      [214, 108, 72],
+      [34, 211, 238],
+      [232, 121, 249],
+      [250, 204, 21],
+    ]
+    const sourceIndexMap = new Map(sourceGroups.map((g, idx) => [g.sourceKey, idx]))
 
     return selectedList
       .map((rec) => {
         const geom = meshGeometryByKey[rec.key]
         if (!geom || geom.triangleCount === 0) return null
+        const sourceKey = formatArtifactRef(rec.sourceSegmentation)
+        const srcIdx = sourceIndexMap.get(sourceKey) ?? 0
         const layer = layerById.get(rec.segmentId)
-        const isPrimary = displayedMesh?.key === rec.key
-        const rgb: [number, number, number] = layer
-          ? [layer.colorRgb[0], layer.colorRgb[1], layer.colorRgb[2]]
-          : [214, 108, 72]
+        const isPrimarySource =
+          activeSourceRef !== null &&
+          rec.sourceSegmentation.id === activeSourceRef.id &&
+          rec.sourceSegmentation.revision === activeSourceRef.revision
+        const fallbackRgb = SOURCE_PALETTE[srcIdx % SOURCE_PALETTE.length]!
+        const rgb: [number, number, number] =
+          isPrimarySource && layer
+            ? [layer.colorRgb[0], layer.colorRgb[1], layer.colorRgb[2]]
+            : [fallbackRgb[0], fallbackRgb[1], fallbackRgb[2]]
         return {
           segmentNumber: rec.segmentNumber,
-          label: `${rec.label} (${rec.meshRef.id}@${rec.meshRef.revision})`,
+          label: `${rec.label} [${sourceKey}]`,
           colorRgb: rgb,
-          visible: layer ? layer.visible : true,
-          opacity: isPrimary
-            ? Math.max(0.75, layer?.opacity ?? 0.85)
-            : (layer?.opacity ?? 0.45),
+          visible: isPrimarySource && layer ? layer.visible : true,
+          opacity: isPrimarySource
+            ? (layer?.opacity ?? 0.65)
+            : 0.55,
           vertices: geom.vertices,
           normals: geom.normals,
           indices: geom.indices,
@@ -203,7 +237,16 @@ export function Surface3DPanel({
         }
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
-  }, [displayedMesh, isInspectedHistorical, allLoadedMeshes, meshGeometryByKey, segmentLayers])
+  }, [
+    displayedMesh,
+    isInspectedHistorical,
+    allLoadedMeshes,
+    meshGeometryByKey,
+    segmentLayers,
+    hiddenSourceKeys,
+    sourceGroups,
+    activeSourceRef,
+  ])
 
   // Upload surfaces to WebGL2 viewport whenever geometry or layer visibility changes
   React.useEffect(() => {
@@ -270,6 +313,7 @@ export function Surface3DPanel({
       data-camera-elevation={cameraOrbit.elevationRad.toFixed(3)}
       data-camera-zoom={cameraOrbit.zoomFactor.toFixed(3)}
       data-rendered-surfaces={String(surfacesToRender.length)}
+      data-source-count={String(sourceGroups.length)}
     >
       {/* Top Compact 3D Provenance & Camera Bar (outside WebGL canvas -> zero occlusion!) */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-medical-canvas-border bg-medical-canvas-elevated px-2.5 py-1 text-[11px]">
@@ -318,6 +362,37 @@ export function Surface3DPanel({
               尚未重建正式 VTK 表面
             </span>
           )}
+          {sourceGroups.length > 1 ? (
+            <div
+              className="flex flex-wrap items-center gap-1"
+              data-testid="surface-3d-source-chips"
+            >
+              {sourceGroups.map((grp) => {
+                const visible = !hiddenSourceKeys[grp.sourceKey]
+                return (
+                  <button
+                    key={grp.sourceKey}
+                    type="button"
+                    aria-pressed={visible}
+                    data-testid={`surface-3d-source-chip-${grp.sourceKey}`}
+                    onClick={() =>
+                      setHiddenSourceKeys((prev) => ({
+                        ...prev,
+                        [grp.sourceKey]: !prev[grp.sourceKey],
+                      }))
+                    }
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] transition-colors ${
+                      visible
+                        ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+                        : "border-white/10 bg-white/5 text-medical-canvas-muted line-through"
+                    }`}
+                  >
+                    {grp.sourceKey} ({grp.count})
+                  </button>
+                )
+              })}
+            </div>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1">

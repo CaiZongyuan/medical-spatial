@@ -108,6 +108,10 @@ import {
 import { buildHealthResponse } from "./health.js"
 import { AgentLlmRuntime } from "./agent-llm-runtime.js"
 import {
+  AiRuntimeCoordinator,
+  type AiRuntimeCoordinatorOptions,
+} from "./ai-providers/index.js"
+import {
   CasePackageManager,
   type CasePackageManifestOverride,
 } from "./case-package-manager.js"
@@ -134,6 +138,10 @@ export interface ServerAppOptions {
   workerScheduler?: WorkerScheduler
   resourceBudget?: Partial<CoreResourceBudget>
   researchExecutorAdapter?: ResearchExecutorAdapter
+  aiRuntimeOptions?: Omit<
+    AiRuntimeCoordinatorOptions,
+    "authManager" | "getOperationRegistry" | "nowMs"
+  >
   m0ProbeOptions?: M0ProbeRouteOptions
   serviceId?: string
   serviceMode?: ServiceMode
@@ -186,6 +194,7 @@ export interface ServerRuntime {
   viewSessionRegistry: LiveViewSessionRegistry
   casePackageManager: CasePackageManager
   casePackageInstantiator: CasePackageInstantiator
+  aiRuntimeCoordinator: AiRuntimeCoordinator
   close(): Promise<void>
 }
 
@@ -639,6 +648,14 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     options.viewSessionRegistry ??
     new LiveViewSessionRegistry(options.nowMs ? { nowMs: options.nowMs } : undefined)
 
+  let operationRegistryRef!: OperationRegistry
+  const aiRuntimeCoordinator = new AiRuntimeCoordinator({
+    authManager,
+    getOperationRegistry: () => operationRegistryRef,
+    nowMs: options.nowMs,
+    ...options.aiRuntimeOptions,
+  })
+
   const operationRegistry =
     options.operationRegistry ??
     registerDefaultCoreOperations(
@@ -667,9 +684,11 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         checkpointPolicy: options.checkpointPolicy,
         resourceBudget: workerScheduler.resourceBudget,
         researchExecutorAdapter: options.researchExecutorAdapter,
+        aiRuntimeAdapter: aiRuntimeCoordinator,
         viewSessionRegistry,
       },
     )
+  operationRegistryRef = operationRegistry
 
   const eventRetentionLimit = options.eventRetentionLimit ?? 10_000
   const runEventRetentionLimit = options.runEventRetentionLimit ?? 10_000
@@ -4965,7 +4984,29 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       }
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       const patch = (await c.req.json().catch(() => ({}))) as Record<string, unknown>
-      return c.json({ ok: true, data: caseRunner.saveModelConfig(patch) }, 200)
+      const updated = caseRunner.saveModelConfig(patch)
+      // Mirror sanitized public config fields into SQLite v12 ai_model_configs when a workspace is mounted
+      const firstWsId = workspaceRegistry.listWorkspaceIds()[0]
+      if (firstWsId && isWorkspaceAllowed(principal, firstWsId)) {
+        try {
+          const store = workspaceRegistry.getMountedWorkspace(firstWsId).store
+          store.upsertAiModelConfig({
+            defaultModelId: updated.config.defaultModelId,
+            backend: updated.config.backend as "totalsegmentator" | "heuristic-smoke" | "http",
+            device: updated.config.device as "auto" | "gpu" | "cpu",
+            autoReconstruct3d: updated.config.autoReconstruct3d,
+            modelEndpoint: updated.config.modelEndpoint,
+            modelPresets: Object.fromEntries(
+              Object.entries(updated.config.modelPresets).map(([k, v]) => [k, { ...v }]),
+            ),
+            backendLabels: { ...updated.config.backendLabels },
+            updatedBy: principal.actorId,
+          })
+        } catch {
+          // Legacy route keeps working even if mounted workspace is pre-v12
+        }
+      }
+      return c.json({ ok: true, data: updated }, 200)
     } catch (err) {
       return respondError(c, err)
     }
@@ -5774,7 +5815,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     viewSessionRegistry,
     casePackageManager,
     casePackageInstantiator,
+    aiRuntimeCoordinator,
     async close() {
+      await aiRuntimeCoordinator.close()
       await casePackageManager.close()
       caseRunner.close()
       for (const cleanup of [...activeSseCleanups]) {

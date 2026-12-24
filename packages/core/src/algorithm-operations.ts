@@ -11,6 +11,7 @@ import {
   AlgorithmInspectResultOutputSchema,
   type AlgorithmMaskDeltaSummary,
   AlgorithmMeasurementPayloadSchema,
+  type AlgorithmPredictionStatus,
   type AlgorithmReadRoiInput,
   type AlgorithmReadRoiInputOutput,
   AlgorithmReadRoiInputOutputSchema,
@@ -23,9 +24,11 @@ import {
   type ArtifactRef,
   type AssetRef,
   type AuthPrincipal,
+  type CoreMeasuredSegmentSummary,
   CtVolumePayloadSchema,
   type ExternalAlgorithmProvenance,
   ExternalAlgorithmProvenanceSchema,
+  MASK_CHECKPOINT_ENCODING_VERSION,
   MAX_MEASUREMENT_JSON_BYTES,
   NiftiVolumePayloadSchema,
   type RegularGrid,
@@ -39,6 +42,9 @@ import {
   type VoxelDtype,
   type WorkerAlgorithmApplyMaskData,
   type WorkerAlgorithmApplyMaskPayload,
+  type WorkerAlgorithmApplyMaskSetData,
+  type WorkerAlgorithmApplyMaskSetPayload,
+  type WorkerAlgorithmApplyMaskSetSegmentInput,
   type WorkerAlgorithmReadRoiData,
   type WorkerAlgorithmReadRoiPayload,
   type WorkerBooleanExistingSegmentInput,
@@ -95,6 +101,21 @@ export type AlgorithmApplyMaskWorkerResult =
   | { readonly ok: true; readonly result: WorkerAlgorithmApplyMaskData }
   | { readonly ok: false; readonly error: ApiError }
 
+export interface AlgorithmApplyMaskSetWorkerRequest {
+  readonly targetGrid: WorkerAlgorithmApplyMaskSetPayload["targetGrid"]
+  readonly authorizedRoiIjk: WorkerAlgorithmApplyMaskSetPayload["authorizedRoiIjk"]
+  readonly segments: WorkerAlgorithmApplyMaskSetPayload["segments"]
+  readonly outputDir: WorkerAlgorithmApplyMaskSetPayload["outputDir"]
+  readonly allowedRoot?: WorkerAlgorithmApplyMaskSetPayload["allowedRoot"]
+  readonly allowedUploadRoot?: WorkerAlgorithmApplyMaskSetPayload["allowedUploadRoot"]
+  readonly allowedOutputRoot?: WorkerAlgorithmApplyMaskSetPayload["allowedOutputRoot"]
+  readonly limits?: WorkerAlgorithmApplyMaskSetPayload["limits"]
+}
+
+export type AlgorithmApplyMaskSetWorkerResult =
+  | { readonly ok: true; readonly result: WorkerAlgorithmApplyMaskSetData }
+  | { readonly ok: false; readonly error: ApiError }
+
 export interface AlgorithmGatewayWorkerAdapter {
   executeAlgorithmReadRoi(
     request: AlgorithmReadRoiWorkerRequest,
@@ -107,6 +128,13 @@ export interface AlgorithmGatewayWorkerAdapter {
       signal?: AbortSignal
     },
   ): Promise<AlgorithmApplyMaskWorkerResult>
+  executeAlgorithmApplyMaskSet?(
+    request: AlgorithmApplyMaskSetWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<AlgorithmApplyMaskSetWorkerResult>
 }
 
 export interface AlgorithmGatewayOperationsOptions {
@@ -1204,18 +1232,138 @@ export function estimateAlgorithmMaskMemoryBytes(
   return Math.max(4096, unionVoxels * 2 + subVoxels * 2 + nx * ny)
 }
 
+function buildEmptyStagedSegmentResult(params: {
+  readonly targetGrid: RegularGrid
+  readonly segmentId: string
+  readonly segmentNumber: number
+  readonly label: string
+}): {
+  readonly staged: WorkerStagedSegmentResult
+  readonly delta: AlgorithmMaskDeltaSummary
+} {
+  const [nx, ny, nz] = params.targetGrid.dimensionsXYZ
+  const emptySliceDigest = sha256Bytes(
+    Buffer.from(`empty-slice\0${ny}x${nx}`, "ascii"),
+  )
+  const sliceDigestsSha256 = Array.from({ length: nz }, () => emptySliceDigest)
+  const logicalMaskSha256 = sha256CanonicalJson({
+    version: 1,
+    dimensionsXYZ: [nx, ny, nz],
+    sliceDigests: sliceDigestsSha256,
+  })
+  const objectDigestSha256 = sha256CanonicalJson({
+    version: 1,
+    regularGrid: params.targetGrid,
+    segmentId: params.segmentId,
+    segmentNumber: params.segmentNumber,
+    label: params.label,
+    category: null,
+    type: null,
+    sliceDigests: sliceDigestsSha256,
+  })
+  const checkpointManifest = {
+    schemaVersion: SCHEMA_VERSION,
+    encodingVersion: MASK_CHECKPOINT_ENCODING_VERSION,
+    codec: "zstd" as const,
+    compressionLevel: 3,
+    chunkDepthZ: 16,
+    segmentNumber: params.segmentNumber,
+    segmentLabel: params.label,
+    referenceGrid: params.targetGrid,
+    empty: true,
+    bboxXYZ: null,
+    localDimsXYZ: [0, 0, 0] as [number, number, number],
+    rowStrideBytes: 0,
+    voxelCount: 0,
+    logicalMaskSha256,
+    payloadByteLength: 0,
+    indexByteLength: 0,
+    chunks: [],
+  }
+  const staged: WorkerStagedSegmentResult = {
+    segmentId: params.segmentId,
+    segmentNumber: params.segmentNumber,
+    label: params.label,
+    voxelCount: 0,
+    volumeMm3: 0,
+    volumeMl: 0,
+    bboxIjk: null,
+    nonEmptySlices: [],
+    nonEmptySliceCount: 0,
+    sliceDigestsSha256,
+    logicalMaskSha256,
+    objectDigestSha256,
+    checkpointManifest,
+    stagedCheckpointFileName: null,
+    stagedCheckpointSha256: null,
+    stagedCheckpointByteLength: 0,
+  }
+  const delta: AlgorithmMaskDeltaSummary = {
+    segmentId: params.segmentId,
+    segmentNumber: params.segmentNumber,
+    label: params.label,
+    beforeVoxelCount: 0,
+    afterVoxelCount: 0,
+    addedVoxelCount: 0,
+    removedVoxelCount: 0,
+    changedVoxelCount: 0,
+    netDeltaVoxels: 0,
+    beforeVolumeMm3: 0,
+    afterVolumeMm3: 0,
+    afterVolumeMl: 0,
+    actualChangedBboxIjk: null,
+    changedSlices: [],
+    outOfRoiChangedVoxelCount: 0,
+    logicalMaskSha256,
+    objectDigestSha256,
+    isNoOp: true,
+  }
+  return { staged, delta }
+}
+
+function buildCoreMeasuredSegmentSummary(
+  seg: SegmentationSegmentRecord,
+): CoreMeasuredSegmentSummary {
+  return {
+    segmentId: seg.segmentId,
+    segmentNumber: seg.segmentNumber,
+    label: seg.label,
+    empty: seg.voxelCount === 0,
+    voxelCount: seg.voxelCount,
+    volumeMm3: seg.volumeMm3,
+    volumeMl: seg.volumeMl,
+    bboxIjk: seg.bboxIjk,
+    logicalMaskSha256: seg.logicalMaskSha256,
+    objectDigestSha256: seg.objectDigestSha256,
+  }
+}
+
 function buildExternalAlgorithmProvenance(params: {
   readonly input: AlgorithmSubmitResultInput
   readonly principal: AuthPrincipal
   readonly submittedAt: string
-  readonly uploadExpiresAt: string
-  readonly measuredUploadSha256: string
+  readonly uploadSessionId: string | null
+  readonly uploadFileName: string | null
+  readonly uploadExpiresAt: string | null
+  readonly measuredUploadSha256: string | null
   readonly measuredUploadByteLength: number
   readonly verifiedInputDigestSha256: string
   readonly measuredOutputDigestSha256: string
   readonly maskDelta: AlgorithmMaskDeltaSummary | null
+  readonly predictionStatus?: AlgorithmPredictionStatus
+  readonly segmentSummaries?: readonly CoreMeasuredSegmentSummary[]
+  readonly overlapPairCount?: number
 }): ExternalAlgorithmProvenance {
   const { input, principal, maskDelta } = params
+  const summaries = params.segmentSummaries
+  const segmentCount = summaries ? summaries.length : undefined
+  const nonEmptySegmentCount = summaries
+    ? summaries.filter((s) => !s.empty).length
+    : undefined
+  const emptySegmentCount = summaries
+    ? summaries.filter((s) => s.empty).length
+    : undefined
+
   return ExternalAlgorithmProvenanceSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     resultType: input.resultType,
@@ -1223,6 +1371,21 @@ function buildExternalAlgorithmProvenance(params: {
       algorithmName: input.declaredAlgorithm.algorithmName,
       algorithmVersion: input.declaredAlgorithm.algorithmVersion,
       environment: input.declaredAlgorithm.environment,
+      ...(input.declaredAlgorithm.modelId
+        ? { modelId: input.declaredAlgorithm.modelId }
+        : {}),
+      ...(input.declaredAlgorithm.modelVersion
+        ? { modelVersion: input.declaredAlgorithm.modelVersion }
+        : {}),
+      ...(input.declaredAlgorithm.weightsSha256
+        ? { weightsSha256: input.declaredAlgorithm.weightsSha256 }
+        : {}),
+      ...(input.declaredAlgorithm.device
+        ? { device: input.declaredAlgorithm.device }
+        : {}),
+      ...(input.declaredAlgorithm.durationMs !== undefined
+        ? { durationMs: input.declaredAlgorithm.durationMs }
+        : {}),
       parameters: input.declaredAlgorithm.parameters,
       parametersHash: sha256CanonicalJson(input.declaredAlgorithm.parameters),
       ...(input.declaredAlgorithm.description
@@ -1245,8 +1408,8 @@ function buildExternalAlgorithmProvenance(params: {
       actorType: principal.actorType ?? "service",
       principalKind: principal.principalKind,
       submittedAt: params.submittedAt,
-      uploadSessionId: input.upload.uploadSessionId,
-      uploadFileName: input.upload.fileName,
+      uploadSessionId: params.uploadSessionId,
+      uploadFileName: params.uploadFileName,
       uploadExpiresAt: params.uploadExpiresAt,
       measuredUploadSha256: params.measuredUploadSha256,
       measuredUploadByteLength: params.measuredUploadByteLength,
@@ -1260,6 +1423,16 @@ function buildExternalAlgorithmProvenance(params: {
       authorizedRoiIjk: input.authorizedRoiIjk ?? null,
       outOfRoiChangedVoxelCount: 0,
       executablePluginRejectedCheckPassed: true,
+      ...(params.predictionStatus !== undefined
+        ? { predictionStatus: params.predictionStatus }
+        : {}),
+      ...(segmentCount !== undefined ? { segmentCount } : {}),
+      ...(nonEmptySegmentCount !== undefined ? { nonEmptySegmentCount } : {}),
+      ...(emptySegmentCount !== undefined ? { emptySegmentCount } : {}),
+      ...(params.overlapPairCount !== undefined
+        ? { overlapPairCount: params.overlapPairCount }
+        : {}),
+      ...(summaries ? { segmentSummaries: [...summaries] } : {}),
     },
   })
 }
@@ -1545,6 +1718,9 @@ export function registerBuiltinAlgorithmOperations(
       if (input.resultType === "derived-segmentation") {
         return input.maskPayload?.segmentationArtifactId
       }
+      if (input.resultType === "derived-segmentation-set") {
+        return input.maskSetPayload?.segmentationArtifactId
+      }
       return input.measurementPayload?.measurementArtifactId
     },
     assertAuthorized: ({
@@ -1570,6 +1746,13 @@ export function registerBuiltinAlgorithmOperations(
           expectedHead?: unknown
           targetSegmentId?: unknown
           segmentationArtifactId?: unknown
+        }
+        maskSetPayload?: {
+          segmentationArtifactId?: unknown
+          segments?: Array<{
+            upload?: { uploadSessionId?: unknown }
+            targetSegmentId?: unknown
+          }>
         }
         measurementPayload?: {
           segmentId?: unknown
@@ -1616,6 +1799,12 @@ export function registerBuiltinAlgorithmOperations(
       assertArtifactIdOwnedInAuthHook({
         store,
         projectId,
+        rawArtifactId: body.maskSetPayload?.segmentationArtifactId,
+        label: "Target segmentation set artifact",
+      })
+      assertArtifactIdOwnedInAuthHook({
+        store,
+        projectId,
         rawArtifactId: body.measurementPayload?.measurementArtifactId,
         label: "Target measurement artifact",
       })
@@ -1626,6 +1815,25 @@ export function registerBuiltinAlgorithmOperations(
         body.maskPayload.targetSegmentId.trim()
       ) {
         segmentIdsToCheck.push(body.maskPayload.targetSegmentId.trim())
+      }
+      if (Array.isArray(body.maskSetPayload?.segments)) {
+        for (const seg of body.maskSetPayload.segments) {
+          if (seg && typeof seg === "object") {
+            assertUploadSessionOwnedInAuthHook({
+              store,
+              workspaceId,
+              projectId,
+              principal,
+              rawUploadSessionId: seg.upload?.uploadSessionId,
+            })
+            if (
+              typeof seg.targetSegmentId === "string" &&
+              seg.targetSegmentId.trim()
+            ) {
+              segmentIdsToCheck.push(seg.targetSegmentId.trim())
+            }
+          }
+        }
       }
       if (
         typeof body.measurementPayload?.segmentId === "string" &&
@@ -1638,19 +1846,69 @@ export function registerBuiltinAlgorithmOperations(
       }
     },
     validateBeforeEnqueue: (input, { store, principal, projectId }) => {
+      if (!projectId) return
+      validateDeclaredInputsAndGrid({ store, projectId, input })
+
+      if (input.resultType === "derived-segmentation-set") {
+        const maskSet = input.maskSetPayload!
+        const budget = resolveCoreResourceBudget(options?.resourceBudget)
+        const [nx, ny] = input.targetGrid.dimensionsXYZ
+        let totalEstBytes = 4096 + nx * ny
+        for (const seg of maskSet.segments) {
+          if (seg.upload) {
+            const staged = validateStagedUploadFile({
+              store,
+              projectId,
+              actorId: principal.actorId,
+              uploadSessionId: seg.upload.uploadSessionId,
+              fileName: seg.upload.fileName,
+              expectedSha256: seg.upload.expectedSha256,
+              expectedByteLength: seg.upload.expectedByteLength,
+              nowMs: options?.nowMs,
+            })
+            validateMaskGeometryAndLength({
+              targetGrid: input.targetGrid,
+              maskPayload: {
+                format: seg.format ?? "raw-u8",
+                dtype: seg.dtype ?? "uint8",
+                dimensionsXYZ: seg.dimensionsXYZ!,
+                offsetIjk: seg.offsetIjk ?? [0, 0, 0],
+                storageOrder: "x-fastest",
+                targetSegmentId: seg.targetSegmentId,
+              },
+              authorizedRoiIjk: input.authorizedRoiIjk,
+              measuredByteLength: staged.measuredByteLength,
+            })
+            const [rx, ry, rz] = seg.dimensionsXYZ!
+            totalEstBytes += rx * ry * rz * 2
+          }
+        }
+        evaluateHeavyMemoryBudget({
+          estimatedBytes: totalEstBytes,
+          budget,
+          contextLabel: ALGORITHM_SUBMIT_OP_ID,
+          suggestions: [
+            "Reduce segment ROI extents or increase worker memory budget.",
+          ],
+          details: {
+            resultType: input.resultType,
+            segmentCount: maskSet.segments.length,
+          },
+        })
+        return
+      }
+
       // Fail-fast synchronous validation BEFORE enqueuing a background job
       const stagedUpload = validateStagedUploadFile({
         store,
         projectId,
         actorId: principal.actorId,
-        uploadSessionId: input.upload.uploadSessionId,
-        fileName: input.upload.fileName,
-        expectedSha256: input.upload.expectedSha256,
-        expectedByteLength: input.upload.expectedByteLength,
+        uploadSessionId: input.upload!.uploadSessionId,
+        fileName: input.upload!.fileName,
+        expectedSha256: input.upload!.expectedSha256,
+        expectedByteLength: input.upload!.expectedByteLength,
         nowMs: options?.nowMs,
       })
-
-      validateDeclaredInputsAndGrid({ store, projectId, input })
 
       if (
         input.resultType === "local-mask-draft" ||
@@ -1717,17 +1975,6 @@ export function registerBuiltinAlgorithmOperations(
         message: "Verifying scoped upload reference, expiry, and digest.",
       })
 
-      const stagedUpload = validateStagedUploadFile({
-        store: ctx.store,
-        projectId,
-        actorId: ctx.principal.actorId,
-        uploadSessionId: input.upload.uploadSessionId,
-        fileName: input.upload.fileName,
-        expectedSha256: input.upload.expectedSha256,
-        expectedByteLength: input.upload.expectedByteLength,
-        nowMs: options?.nowMs,
-      })
-
       const { verifiedInputDigestSha256 } = validateDeclaredInputsAndGrid({
         store: ctx.store,
         projectId,
@@ -1737,6 +1984,351 @@ export function registerBuiltinAlgorithmOperations(
       const submittedAt = options?.now
         ? options.now()
         : new Date(options?.nowMs ? options.nowMs() : Date.now()).toISOString()
+
+      // --- Path C: Multi-Segment Atomic Set (`derived-segmentation-set`, 1..64 segments + legal 0-voxel empty predictions) ---
+      if (input.resultType === "derived-segmentation-set") {
+        const maskSet = input.maskSetPayload!
+        const usedNumbers = new Set<number>()
+        for (const s of maskSet.segments) {
+          if (s.targetSegmentNumber !== undefined) {
+            usedNumbers.add(s.targetSegmentNumber)
+          }
+        }
+        let nextAutoNum = 1
+        const allocateSegNumber = (explicit?: number): number => {
+          if (explicit !== undefined) return explicit
+          while (usedNumbers.has(nextAutoNum)) nextAutoNum += 1
+          usedNumbers.add(nextAutoNum)
+          return nextAutoNum
+        }
+
+        const workerSegments: WorkerAlgorithmApplyMaskSetSegmentInput[] = []
+        let firstUploadSessionId: string | null = null
+        let firstUploadFileName: string | null = null
+        let firstUploadExpiresAt: string | null = null
+        let hasAnyUpload = false
+
+        for (const seg of maskSet.segments) {
+          const segNumber = allocateSegNumber(seg.targetSegmentNumber)
+          const segLabel = seg.targetSegmentLabel?.trim() || seg.targetSegmentId
+          if (seg.upload) {
+            hasAnyUpload = true
+            const validated = validateStagedUploadFile({
+              store: ctx.store,
+              projectId,
+              actorId: ctx.principal.actorId,
+              uploadSessionId: seg.upload.uploadSessionId,
+              fileName: seg.upload.fileName,
+              expectedSha256: seg.upload.expectedSha256,
+              expectedByteLength: seg.upload.expectedByteLength,
+              nowMs: options?.nowMs,
+            })
+            validateMaskGeometryAndLength({
+              targetGrid: input.targetGrid,
+              maskPayload: {
+                format: seg.format ?? "raw-u8",
+                dtype: seg.dtype ?? "uint8",
+                dimensionsXYZ: seg.dimensionsXYZ!,
+                offsetIjk: seg.offsetIjk ?? [0, 0, 0],
+                storageOrder: "x-fastest",
+                targetSegmentId: seg.targetSegmentId,
+              },
+              authorizedRoiIjk: input.authorizedRoiIjk,
+              measuredByteLength: validated.measuredByteLength,
+            })
+            if (firstUploadSessionId === null) {
+              firstUploadSessionId = seg.upload.uploadSessionId
+              firstUploadFileName = seg.upload.fileName
+              firstUploadExpiresAt = validated.sessionExpiresAt
+            }
+            workerSegments.push({
+              targetSegmentId: seg.targetSegmentId,
+              targetSegmentNumber: segNumber,
+              targetSegmentLabel: segLabel,
+              empty: Boolean(seg.empty),
+              stagedUploadFilePath: validated.stagedFilePath,
+              uploadFileName: seg.upload.fileName,
+              expectedUploadSha256: validated.measuredSha256,
+              expectedUploadByteLength: validated.measuredByteLength,
+              allowedUploadRoot: validated.uploadFilesDir,
+              maskFormat: seg.format ?? "raw-u8",
+              maskDtype: seg.dtype ?? "uint8",
+              dimensionsXYZ: seg.dimensionsXYZ!,
+              offsetIjk: seg.offsetIjk ?? [0, 0, 0],
+            })
+          } else {
+            workerSegments.push({
+              targetSegmentId: seg.targetSegmentId,
+              targetSegmentNumber: segNumber,
+              targetSegmentLabel: segLabel,
+              empty: true,
+              stagedUploadFilePath: null,
+              uploadFileName: null,
+              expectedUploadSha256: null,
+              expectedUploadByteLength: 0,
+              allowedUploadRoot: null,
+              maskFormat: seg.format ?? "raw-u8",
+              maskDtype: seg.dtype ?? "uint8",
+              dimensionsXYZ: null,
+              offsetIjk: seg.offsetIjk ?? [0, 0, 0],
+            })
+          }
+        }
+
+        const budget = resolveCoreResourceBudget(options?.resourceBudget)
+        let stagedSegments: WorkerStagedSegmentResult[]
+        let deltas: AlgorithmMaskDeltaSummary[]
+        let overlapSummary: NormalizedSegmentationPayload["overlapSummary"]
+        let predictionStatus: AlgorithmPredictionStatus
+        let totalUploadBytes: number
+        let combinedUploadSha: string | null
+
+        if (options?.algorithmGatewayWorkerAdapter?.executeAlgorithmApplyMaskSet) {
+          const workerRes =
+            await options.algorithmGatewayWorkerAdapter.executeAlgorithmApplyMaskSet(
+              {
+                targetGrid: input.targetGrid,
+                authorizedRoiIjk: input.authorizedRoiIjk ?? null,
+                segments: workerSegments,
+                outputDir: ctx.stagingDir,
+                allowedUploadRoot: resolve(
+                  ctx.store.paths.rootDir,
+                  "staging",
+                  "uploads",
+                ),
+                allowedOutputRoot: ctx.stagingDir,
+                limits: {
+                  maxMemoryBytes: budget.maxWorkerBytes,
+                  reservedInteractiveBytes: budget.reservedInteractiveBytes,
+                },
+              },
+              {
+                onProgress: (p) =>
+                  ctx.reportProgress({
+                    percent: p.progress,
+                    phase: p.phase,
+                    message: p.message,
+                  }),
+                signal: ctx.signal,
+              },
+            )
+          if (!workerRes.ok) {
+            throw new CoreStoreError(
+              workerRes.error.code,
+              workerRes.error.message,
+              {
+                retryable: workerRes.error.retryable,
+                details: workerRes.error.details,
+                suggestions: workerRes.error.suggestions,
+              },
+            )
+          }
+          stagedSegments = workerRes.result.stagedSegments
+          deltas = workerRes.result.deltas
+          overlapSummary = workerRes.result.overlapSummary
+          predictionStatus = workerRes.result.predictionStatus
+          totalUploadBytes = workerRes.result.totalMeasuredUploadByteLength
+          combinedUploadSha = workerRes.result.combinedUploadDigestSha256
+        } else if (!hasAnyUpload) {
+          // All-empty legal 0-voxel prediction set can be staged deterministically without worker I/O
+          stagedSegments = []
+          deltas = []
+          for (const ws of workerSegments) {
+            const built = buildEmptyStagedSegmentResult({
+              targetGrid: input.targetGrid,
+              segmentId: ws.targetSegmentId,
+              segmentNumber: ws.targetSegmentNumber,
+              label: ws.targetSegmentLabel,
+            })
+            stagedSegments.push(built.staged)
+            deltas.push(built.delta)
+          }
+          overlapSummary = []
+          predictionStatus = "empty"
+          totalUploadBytes = 0
+          combinedUploadSha = null
+        } else {
+          throw new CoreStoreError(
+            "WORKER_UNAVAILABLE",
+            "Spatial worker multi-segment adapter (algorithm.applyMaskSet) is not configured.",
+            { retryable: true },
+          )
+        }
+
+        const stagedFiles: StagedCasFileInput[] = []
+        const newAssetKeys: string[] = []
+        const keyBySegId = new Map<string, string>()
+
+        for (const stagedSeg of stagedSegments) {
+          const ckptKey = `alg-ckpt-${stagedSeg.segmentId}`
+          keyBySegId.set(stagedSeg.segmentId, ckptKey)
+          if (
+            stagedSeg.stagedCheckpointFileName !== null &&
+            stagedSeg.stagedCheckpointSha256 !== null &&
+            stagedSeg.stagedCheckpointByteLength > 0
+          ) {
+            stagedFiles.push({
+              key: ckptKey,
+              sourcePath: resolve(
+                ctx.stagingDir,
+                stagedSeg.stagedCheckpointFileName,
+              ),
+              expectedSha256: stagedSeg.stagedCheckpointSha256,
+              expectedByteLength: stagedSeg.stagedCheckpointByteLength,
+              mediaType: "application/octet-stream",
+              role: `segment-${stagedSeg.segmentNumber}-checkpoint`,
+              moveSource: true,
+            })
+            newAssetKeys.push(ckptKey)
+          }
+        }
+
+        const previewSegRecords = stagedSegments.map((stagedSeg) =>
+          buildUpdatedSegmentRecord(stagedSeg, null, undefined, {
+            algorithmName: input.declaredAlgorithm.algorithmName,
+            algorithmVersion: input.declaredAlgorithm.algorithmVersion,
+          }),
+        )
+        const { segmentationLogicalDigestSha256: setLogicalDigest } =
+          computeCollectionDigests(input.targetGrid, previewSegRecords)
+
+        const totalAdded = deltas.reduce((acc, d) => acc + d.addedVoxelCount, 0)
+        const totalChanged = deltas.reduce(
+          (acc, d) => acc + d.changedVoxelCount,
+          0,
+        )
+        const provenance = buildExternalAlgorithmProvenance({
+          input,
+          principal: ctx.principal,
+          submittedAt,
+          uploadSessionId: firstUploadSessionId,
+          uploadFileName: firstUploadFileName,
+          uploadExpiresAt: firstUploadExpiresAt,
+          measuredUploadSha256: combinedUploadSha,
+          measuredUploadByteLength: totalUploadBytes,
+          verifiedInputDigestSha256,
+          measuredOutputDigestSha256: setLogicalDigest,
+          maskDelta: {
+            segmentId: stagedSegments[0]!.segmentId,
+            segmentNumber: stagedSegments[0]!.segmentNumber,
+            label: stagedSegments[0]!.label,
+            beforeVoxelCount: 0,
+            afterVoxelCount: totalAdded,
+            addedVoxelCount: totalAdded,
+            removedVoxelCount: 0,
+            changedVoxelCount: totalChanged,
+            netDeltaVoxels: totalAdded,
+            beforeVolumeMm3: 0,
+            afterVolumeMm3: deltas.reduce((acc, d) => acc + d.afterVolumeMm3, 0),
+            afterVolumeMl: deltas.reduce((acc, d) => acc + d.afterVolumeMl, 0),
+            actualChangedBboxIjk: null,
+            changedSlices: [],
+            outOfRoiChangedVoxelCount: 0,
+            logicalMaskSha256: setLogicalDigest,
+            objectDigestSha256: setLogicalDigest,
+            isNoOp: totalChanged === 0,
+          },
+          predictionStatus,
+          segmentSummaries: previewSegRecords.map(buildCoreMeasuredSegmentSummary),
+          overlapPairCount: overlapSummary.length,
+        })
+
+        const displayName =
+          input.name?.trim() ||
+          `${input.declaredAlgorithm.algorithmName} (${stagedSegments.length} segments)`
+        const externalSources = dedupArtifactRefs([
+          input.declaredInputs.sourceVolume,
+          ...(input.declaredInputs.sourceSegmentation
+            ? [input.declaredInputs.sourceSegmentation]
+            : []),
+        ])
+
+        return {
+          kind: "staged-artifacts",
+          files: stagedFiles,
+          primaryArtifactKey: "segmentation",
+          expectedRevisionArtifactKey: "segmentation",
+          faults: options?.getFaultHooks?.(),
+          artifacts: [
+            {
+              key: "segmentation",
+              artifactId: maskSet.segmentationArtifactId,
+              kind: "segmentation",
+              name: displayName,
+              spatial: input.targetGrid.spatial,
+              externalSources,
+              assetKeys: newAssetKeys,
+              buildPayload: ({ assetsByKey }) => {
+                const segRecords = stagedSegments.map((stagedSeg) => {
+                  const ckptKey = keyBySegId.get(stagedSeg.segmentId)!
+                  const newCkptAsset =
+                    stagedSeg.stagedCheckpointFileName !== null
+                      ? (assetsByKey[ckptKey] ?? null)
+                      : null
+                  return buildUpdatedSegmentRecord(
+                    stagedSeg,
+                    newCkptAsset,
+                    undefined,
+                    {
+                      algorithmName: input.declaredAlgorithm.algorithmName,
+                      algorithmVersion: input.declaredAlgorithm.algorithmVersion,
+                    },
+                  )
+                })
+                const { contentDigestSha256, segmentationLogicalDigestSha256 } =
+                  computeCollectionDigests(input.targetGrid, segRecords)
+                return SegmentationPayloadSchema.parse({
+                  schemaVersion: SCHEMA_VERSION,
+                  kind: "segmentation",
+                  targetVolume: input.declaredInputs.sourceVolume,
+                  grid: input.targetGrid,
+                  regularGrid: input.targetGrid,
+                  overlapPolicy: "allow-overlap",
+                  approvedHead: null,
+                  referenceStatus: "unapproved-reference",
+                  sourceSeg: null,
+                  segmentCount: segRecords.length,
+                  segments: segRecords,
+                  overlapSummary,
+                  contentDigestSha256,
+                  segmentationLogicalDigestSha256,
+                  externalAlgorithmProvenance: provenance,
+                })
+              },
+            },
+          ],
+          buildOutput: ({ refsByKey }) =>
+            AlgorithmSubmitResultOutputSchema.parse({
+              schemaVersion: SCHEMA_VERSION,
+              workspaceId: ctx.workspaceId,
+              projectId,
+              resultType: "derived-segmentation-set",
+              publishedArtifact: refsByKey.segmentation,
+              publishedArtifactKind: "segmentation",
+              draft: null,
+              segmentation: refsByKey.segmentation,
+              measurement: null,
+              targetGrid: input.targetGrid,
+              predictionStatus,
+              maskDelta: deltas[0] ?? null,
+              maskSetDeltas: deltas,
+              overlapSummary,
+              measurementSummary: null,
+              externalAlgorithmProvenance: provenance,
+            }),
+        }
+      }
+
+      const stagedUpload = validateStagedUploadFile({
+        store: ctx.store,
+        projectId,
+        actorId: ctx.principal.actorId,
+        uploadSessionId: input.upload!.uploadSessionId,
+        fileName: input.upload!.fileName,
+        expectedSha256: input.upload!.expectedSha256,
+        expectedByteLength: input.upload!.expectedByteLength,
+        nowMs: options?.nowMs,
+      })
 
       // --- Path A: Derived JSON Measurement (no worker needed; pure validated JSON data) ---
       if (input.resultType === "derived-measurement") {
@@ -1751,6 +2343,8 @@ export function registerBuiltinAlgorithmOperations(
           input,
           principal: ctx.principal,
           submittedAt,
+          uploadSessionId: input.upload!.uploadSessionId,
+          uploadFileName: input.upload!.fileName,
           uploadExpiresAt: stagedUpload.sessionExpiresAt,
           measuredUploadSha256: stagedUpload.measuredSha256,
           measuredUploadByteLength: stagedUpload.measuredByteLength,
@@ -1936,7 +2530,7 @@ export function registerBuiltinAlgorithmOperations(
             resultType: input.resultType,
             targetGrid: input.targetGrid,
             stagedUploadFilePath: stagedUpload.stagedFilePath,
-            uploadFileName: input.upload.fileName,
+            uploadFileName: input.upload!.fileName,
             expectedUploadSha256: stagedUpload.measuredSha256,
             expectedUploadByteLength: stagedUpload.measuredByteLength,
             maskFormat: maskPayload.format ?? "raw-u8",
@@ -1999,17 +2593,37 @@ export function registerBuiltinAlgorithmOperations(
 
       const applied = workerRes.result
       const stagedSeg = applied.stagedSegment
+      const singlePredictionStatus: AlgorithmPredictionStatus =
+        stagedSeg.voxelCount === 0 ? "empty" : "ok"
 
       const provenance = buildExternalAlgorithmProvenance({
         input,
         principal: ctx.principal,
         submittedAt,
+        uploadSessionId: input.upload!.uploadSessionId,
+        uploadFileName: input.upload!.fileName,
         uploadExpiresAt: stagedUpload.sessionExpiresAt,
         measuredUploadSha256: applied.measuredUploadSha256,
         measuredUploadByteLength: applied.measuredUploadByteLength,
         verifiedInputDigestSha256,
         measuredOutputDigestSha256: stagedSeg.logicalMaskSha256,
         maskDelta: applied.delta,
+        predictionStatus: singlePredictionStatus,
+        segmentSummaries: [
+          {
+            segmentId: stagedSeg.segmentId,
+            segmentNumber: stagedSeg.segmentNumber,
+            label: stagedSeg.label,
+            empty: stagedSeg.voxelCount === 0,
+            voxelCount: stagedSeg.voxelCount,
+            volumeMm3: stagedSeg.volumeMm3,
+            volumeMl: stagedSeg.volumeMl,
+            bboxIjk: stagedSeg.bboxIjk,
+            logicalMaskSha256: stagedSeg.logicalMaskSha256,
+            objectDigestSha256: stagedSeg.objectDigestSha256,
+          },
+        ],
+        overlapPairCount: applied.overlapSummary.length,
       })
 
       const stagedFiles: StagedCasFileInput[] = []
@@ -2212,6 +2826,7 @@ export function registerBuiltinAlgorithmOperations(
             segmentation: refsByKey.segmentation,
             measurement: null,
             targetGrid: input.targetGrid,
+            predictionStatus: singlePredictionStatus,
             maskDelta: applied.delta,
             measurementSummary: null,
             externalAlgorithmProvenance: provenance,

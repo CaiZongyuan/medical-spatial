@@ -11,6 +11,8 @@ import {
   WORKER_PROTOCOL_VERSION,
   WorkerAlgorithmApplyMaskRequestSchema,
   WorkerAlgorithmApplyMaskResponseSchema,
+  WorkerAlgorithmApplyMaskSetRequestSchema,
+  WorkerAlgorithmApplyMaskSetResponseSchema,
   WorkerAlgorithmReadRoiRequestSchema,
   WorkerAlgorithmReadRoiResponseSchema,
   WorkerAnnotationApplyContourRequestSchema,
@@ -100,6 +102,8 @@ import {
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import type {
+  AlgorithmApplyMaskSetWorkerRequest,
+  AlgorithmApplyMaskSetWorkerResult,
   AlgorithmApplyMaskWorkerRequest,
   AlgorithmApplyMaskWorkerResult,
   AlgorithmGatewayWorkerAdapter,
@@ -2229,6 +2233,33 @@ export class WorkerManager
       request,
       responseSchema: WorkerAlgorithmApplyMaskResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeAlgorithmApplyMaskSet(
+    payload: AlgorithmApplyMaskSetWorkerRequest,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<AlgorithmApplyMaskSetWorkerResult> {
+    const request = WorkerAlgorithmApplyMaskSetRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `alg-apply-mask-set-${++this.sequence}`,
+      type: "operation",
+      operation: "algorithm.applyMaskSet",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "algorithm.applyMaskSet",
+      pool: "background",
+      request,
+      responseSchema: WorkerAlgorithmApplyMaskSetResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 300_000),
       options,
     })
   }

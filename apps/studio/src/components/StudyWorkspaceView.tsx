@@ -71,6 +71,9 @@ import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
 import { ContinuousSliceStrip } from "@/components/ContinuousSliceStrip"
 import { StudioAssistantHostPanel } from "@/components/StudioAssistantHostPanel"
 import {
+  type ComparisonLineStyle,
+  type ComparisonOverlayEntry,
+  type ComparisonOverlaySpec,
   type ContourCommitPayload,
   MedicalMprViewport,
   type MprOverlayRenderMode,
@@ -86,9 +89,11 @@ import {
   type StudyHangingLayout,
 } from "@/lib/studio-agent-orchestration"
 import {
+  type AiRunCompletedOutcome,
   LocalAiSegmentationSheet,
   type LocalAiActiveJobSummary,
 } from "@/components/LocalAiSegmentationSheet"
+import { computeSegmentationComparisonMetrics } from "@/lib/studio-ai-comparison"
 import { ReviewDiffBanner } from "@/components/ReviewDiffBanner"
 import { ReviewQueuePanel } from "@/components/ReviewQueuePanel"
 import { SpatialCommentPanel } from "@/components/SpatialCommentPanel"
@@ -496,6 +501,20 @@ export function StudyWorkspaceView({
   )
   const [localAiSegJob, setLocalAiSegJob] =
     React.useState<LocalAiActiveJobSummary | null>(null)
+  const [localAiInitialModelId, setLocalAiInitialModelId] = React.useState<
+    string | null
+  >(null)
+  const [lastAiRunOutcome, setLastAiRunOutcome] =
+    React.useState<AiRunCompletedOutcome | null>(null)
+  const [emptyPredictionBannerDismissed, setEmptyPredictionBannerDismissed] =
+    React.useState<boolean>(false)
+  const [pinnedComparisonIds, setPinnedComparisonIds] = React.useState<
+    readonly string[]
+  >([])
+  const [comparisonPopoverOpen, setComparisonPopoverOpen] =
+    React.useState<boolean>(false)
+  const [comparisonPeekHidden, setComparisonPeekHidden] =
+    React.useState<boolean>(false)
   const [segmentReviewTags, setSegmentReviewTags] = React.useState<
     Record<string, "confirmed" | "pending">
   >({})
@@ -1223,6 +1242,140 @@ export function StudyWorkspaceView({
       }
     }
   }, [volumeStore, showOverlay, displayedSegRef, segmentLayers])
+
+  // Keep pinned comparison segmentation IDs valid (max 2, never matching activeSeg)
+  const activeSegId = activeSeg?.ref.id ?? null
+  React.useEffect(() => {
+    setPinnedComparisonIds((prev) => {
+      const validIds = new Set(study.segmentations.map((s) => s.ref.id))
+      const filtered = prev
+        .filter((id) => validIds.has(id) && id !== activeSegId)
+        .slice(0, 2)
+      return filtered.length === prev.length &&
+        filtered.every((id, idx) => id === prev[idx])
+        ? prev
+        : filtered
+    })
+  }, [study.segmentations, activeSegId])
+
+  const pinnedComparisonSegs = React.useMemo(
+    () =>
+      pinnedComparisonIds
+        .map((id) => study.segmentations.find((s) => s.ref.id === id) ?? null)
+        .filter((s): s is NonNullable<typeof s> => s !== null && s.ref.id !== activeSegId)
+        .slice(0, 2),
+    [pinnedComparisonIds, study.segmentations, activeSegId],
+  )
+
+  // Hydrate masks for pinned multi-model comparison overlays
+  React.useEffect(() => {
+    if (!showOverlay || pinnedComparisonSegs.length === 0) return
+    const z = crosshairVoxel[2]
+    for (const compSeg of pinnedComparisonSegs) {
+      for (const seg of compSeg.segments) {
+        void volumeStore.ensureAxialMaskSlice(compSeg.ref, seg.segmentId, z)
+        void volumeStore.ensureFullSegmentMask(compSeg.ref, seg.segmentId)
+      }
+    }
+  }, [volumeStore, showOverlay, pinnedComparisonSegs, crosshairVoxel[2]])
+
+  const comparisonOverlaySpec = React.useMemo<ComparisonOverlaySpec | null>(() => {
+    if (pinnedComparisonSegs.length === 0) return null
+    const slotStyles: readonly {
+      readonly lineStyle: ComparisonLineStyle
+      readonly colorRgb: readonly [number, number, number]
+    }[] = [
+      { lineStyle: "dashed", colorRgb: [56, 189, 248] },
+      { lineStyle: "dotted", colorRgb: [245, 158, 11] },
+    ]
+    const entries: ComparisonOverlayEntry[] = pinnedComparisonSegs.map(
+      (compSeg, idx) => {
+        const slot = slotStyles[idx] ?? slotStyles[0]!
+        return {
+          id: compSeg.ref.id,
+          label: compSeg.name,
+          segmentationRef: compSeg.ref,
+          segmentIds: compSeg.segments.map((s) => s.segmentId),
+          colorRgb: slot.colorRgb,
+          lineStyle: slot.lineStyle,
+          opacity: 0.92,
+        }
+      },
+    )
+    return {
+      entries,
+      peekHidden: comparisonPeekHidden,
+    }
+  }, [pinnedComparisonSegs, comparisonPeekHidden])
+
+  const comparisonMetricsList = React.useMemo(() => {
+    if (!activeSeg || pinnedComparisonSegs.length === 0) return []
+    const z = crosshairVoxel[2]
+    const [dimX, dimY] = study.dimensionsXYZ
+    const sliceLen = dimX * dimY
+    const buildUnionSlice = (
+      segItem: typeof activeSeg,
+      segRef: ArtifactRef,
+    ): Uint8Array | null => {
+      if (segItem.segments.length === 0) {
+        return new Uint8Array(sliceLen)
+      }
+      let anyHydrated = false
+      const union = new Uint8Array(sliceLen)
+      for (const s of segItem.segments) {
+        const sliceMask = volumeStore.extractPlaneMask(
+          segRef,
+          s.segmentId,
+          "axial",
+          z,
+        )
+        if (sliceMask && sliceMask.length === sliceLen) {
+          anyHydrated = true
+          for (let i = 0; i < sliceLen; i += 1) {
+            if (sliceMask[i]) union[i] = 1
+          }
+        }
+      }
+      return anyHydrated ? union : null
+    }
+
+    const primaryRef = displayedSegRef ?? activeSeg.ref
+    const primarySlice = buildUnionSlice(activeSeg, primaryRef)
+    return pinnedComparisonSegs.map((compSeg) => {
+      const compSlice = buildUnionSlice(compSeg, compSeg.ref)
+      return computeSegmentationComparisonMetrics({
+        primarySeg: activeSeg,
+        comparedSeg: compSeg,
+        primarySliceUnionMask: primarySlice,
+        comparedSliceUnionMask: compSlice,
+        sliceWidth: dimX,
+        sliceHeight: dimY,
+      })
+    })
+  }, [
+    activeSeg,
+    displayedSegRef,
+    pinnedComparisonSegs,
+    crosshairVoxel[2],
+    study.dimensionsXYZ,
+    volumeStore,
+    storeRevision,
+  ])
+
+  const togglePinnedComparisonSeg = React.useCallback(
+    (segId: string) => {
+      setPinnedComparisonIds((prev) => {
+        if (prev.includes(segId)) {
+          return prev.filter((id) => id !== segId)
+        }
+        if (prev.length >= 2) {
+          return prev
+        }
+        return [...prev, segId]
+      })
+    },
+    [],
+  )
 
   // MS-43 (UX-01.a) View Collaboration Controller: Independent Observation, One-Shot Share, Focus Once, Follow & Manual Takeover
   const viewSessionId = React.useMemo(
@@ -2556,6 +2709,43 @@ export function StudyWorkspaceView({
     study.volumeRef.id,
     onSliceChange,
   ])
+
+  // B5: Hold-Space quick-peek toggle for multi-model comparison overlays (never hijacks inputs/buttons/dialogs)
+  const hasPinnedComparisons = pinnedComparisonSegs.length > 0
+  React.useEffect(() => {
+    if (!hasPinnedComparisons || hasActiveReviewDiff) {
+      setComparisonPeekHidden(false)
+      return
+    }
+    const handleCompSpaceDown = (event: KeyboardEvent) => {
+      if (isEditableKeyboardTarget(event.target)) return
+      if (document.querySelector('[role="dialog"]')) return
+      const isSpace = event.code === "Space" || event.key === " "
+      if (!isSpace || event.ctrlKey || event.metaKey || event.altKey) return
+      if (isSpaceConsumingInteractiveTarget(event.target)) return
+      event.preventDefault()
+      if (!event.repeat) {
+        setComparisonPeekHidden(true)
+      }
+    }
+    const handleCompSpaceUp = (event: KeyboardEvent) => {
+      if (event.code === "Space" || event.key === " ") {
+        setComparisonPeekHidden(false)
+      }
+    }
+    const handleBlur = () => {
+      setComparisonPeekHidden(false)
+    }
+    window.addEventListener("keydown", handleCompSpaceDown)
+    window.addEventListener("keyup", handleCompSpaceUp)
+    window.addEventListener("blur", handleBlur)
+    return () => {
+      window.removeEventListener("keydown", handleCompSpaceDown)
+      window.removeEventListener("keyup", handleCompSpaceUp)
+      window.removeEventListener("blur", handleBlur)
+      setComparisonPeekHidden(false)
+    }
+  }, [hasPinnedComparisons, hasActiveReviewDiff])
 
   const activePlaneDesc = React.useMemo(
     () => describePlaneGeometry(study.regularGrid, activePlane),
@@ -4450,6 +4640,7 @@ export function StudyWorkspaceView({
       }
       relocatedCommentAnchor={commentReviewState.relocatedAnchor}
       reviewDiffOverlay={reviewDiffOverlaySpec}
+      comparisonOverlay={comparisonOverlaySpec}
       geometryPreviewOverlay={geometryState.previewOverlay}
       storeRevision={storeRevision}
       viewportRevision={viewportRevision}
@@ -5572,6 +5763,79 @@ export function StudyWorkspaceView({
           </div>
         ) : null}
 
+        {/* B5 Calm Empty-Prediction Notice (placed cleanly OUTSIDE medical canvas -> zero occlusion!) */}
+        {lastAiRunOutcome &&
+        lastAiRunOutcome.predictionStatus === "empty" &&
+        !emptyPredictionBannerDismissed ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-1.5 text-xs"
+            data-testid="ai-empty-prediction-banner"
+            data-model-id={lastAiRunOutcome.modelId}
+            data-prediction-status={lastAiRunOutcome.predictionStatus}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <AlertTriangleIcon
+                className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                aria-hidden="true"
+              />
+              <span className="font-medium text-foreground">
+                AI {lastAiRunOutcome.displayName} 未检出病灶 · 已记录来源
+              </span>
+              <span className="font-mono text-[10.5px] text-muted-foreground">
+                {formatArtifactRef(lastAiRunOutcome.segmentationRef)}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="ai-empty-try-591-chip"
+                onClick={() => {
+                  setLocalAiInitialModelId("liver_lesions")
+                  setLocalAiSegOpen(true)
+                }}
+              >
+                尝试 591 病灶模型
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="ai-empty-compare-chip"
+                onClick={() => {
+                  setInspectorCollapsed(false)
+                  setInspectorTab("layers")
+                  setComparisonPopoverOpen(true)
+                }}
+              >
+                叠加对比
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isReadOnly || isCreatingDraft}
+                data-testid="ai-empty-create-draft-chip"
+                onClick={() => {
+                  void handleCreateDraft()
+                }}
+              >
+                新建草稿
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                aria-label="关闭空检出提示"
+                onClick={() => setEmptyPredictionBannerDismissed(true)}
+              >
+                知道了
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {/* MS-45/MS-46 Review Diff Banner (rendered cleanly outside medical canvas when viewing candidate diff!) */}
         {commentReviewState.activeReviewDiff ? (
           <ReviewDiffBanner
@@ -6508,26 +6772,187 @@ export function StudyWorkspaceView({
 
         {/* Segmentation Target & Layer Manager (AC1 & AC3 Hidden Segment Invariance) */}
         <section className="flex flex-col gap-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
             <h2 className="flex items-center gap-1.5 text-sm font-semibold">
               <LayersIcon className="size-4 text-warm-clay" />
               目标对象与图层 ({activeSeg?.segments.length ?? 0})
             </h2>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={isReadOnly}
-              onClick={() => onOpenImportSeg(study)}
-              data-testid="study-import-seg-btn"
-            >
-              <UploadIcon data-icon="inline-start" />
-              {activeSeg ? "导入 SEG" : "新建或导入分割"}
-            </Button>
+            <div className="flex items-center gap-1">
+              {activeSeg ? (
+                <Button
+                  type="button"
+                  variant={
+                    pinnedComparisonSegs.length > 0 || comparisonPopoverOpen
+                      ? "secondary"
+                      : "outline"
+                  }
+                  size="xs"
+                  aria-expanded={comparisonPopoverOpen}
+                  data-testid="comparison-overlay-trigger"
+                  onClick={() => setComparisonPopoverOpen((v) => !v)}
+                >
+                  <PlusIcon className="size-3" aria-hidden="true" />
+                  叠加对比
+                  {pinnedComparisonSegs.length > 0
+                    ? ` (${pinnedComparisonSegs.length}/2)`
+                    : ""}
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={isReadOnly}
+                onClick={() => onOpenImportSeg(study)}
+                data-testid="study-import-seg-btn"
+              >
+                <UploadIcon data-icon="inline-start" />
+                {activeSeg ? "导入 SEG" : "新建或导入分割"}
+              </Button>
+            </div>
           </div>
 
           {activeSeg ? (
             <div className="flex flex-col gap-2">
+              {comparisonPopoverOpen ? (
+                <div
+                  className="flex flex-col gap-2 rounded-lg border border-sky-500/40 bg-sky-500/8 p-2.5 text-xs"
+                  data-testid="comparison-overlay-popover"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-foreground">
+                      多模型轻量叠加对比（最多 2 份）
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {pinnedComparisonSegs.length > 0 ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant={comparisonPeekHidden ? "default" : "outline"}
+                          data-testid="comparison-peek-toggle-btn"
+                          className="h-5 px-1.5 text-[10px]"
+                          onClick={() => setComparisonPeekHidden((v) => !v)}
+                          title="按住 Space 临时隐藏对比轮廓，松开恢复"
+                        >
+                          {comparisonPeekHidden ? "已窥视原图" : "Space 窥视"}
+                        </Button>
+                      ) : null}
+                      {pinnedComparisonSegs.length > 0 ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="h-5 px-1.5 text-[10px]"
+                          onClick={() => setPinnedComparisonIds([])}
+                        >
+                          清除
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {/* Line-style legend */}
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="inline-block w-3 border-t-2 border-solid border-emerald-500" />
+                      当前主层 (实线)
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="inline-block w-3 border-t-2 border-dashed border-sky-400" />
+                      对比 #1 (虚线)
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="inline-block w-3 border-t-2 border-dotted border-amber-400" />
+                      对比 #2 (点线)
+                    </span>
+                  </div>
+
+                  {study.segmentations.filter((s) => s.ref.id !== activeSeg.ref.id)
+                    .length === 0 ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      当前研究仅有 1 份分割。运行其他 AI 模型或导入参考 SEG 后即可在此勾选叠加对比。
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      {study.segmentations
+                        .filter((s) => s.ref.id !== activeSeg.ref.id)
+                        .map((cand) => {
+                          const slotIdx = pinnedComparisonIds.indexOf(cand.ref.id)
+                          const isPinned = slotIdx >= 0
+                          const atMax = !isPinned && pinnedComparisonIds.length >= 2
+                          const styleLabel =
+                            slotIdx === 0
+                              ? "虚线 #1"
+                              : slotIdx === 1
+                                ? "点线 #2"
+                                : "未叠加"
+                          return (
+                            <button
+                              key={cand.ref.id}
+                              type="button"
+                              disabled={atMax}
+                              data-testid={`comparison-option-${cand.ref.id}`}
+                              data-pinned={isPinned ? "true" : "false"}
+                              onClick={() => togglePinnedComparisonSeg(cand.ref.id)}
+                              className={`flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-left text-[11px] transition-colors ${
+                                isPinned
+                                  ? "border-sky-500/60 bg-sky-500/15 text-foreground"
+                                  : atMax
+                                    ? "cursor-not-allowed border-border/50 bg-muted/30 text-muted-foreground opacity-60"
+                                    : "border-border/80 bg-background hover:bg-muted/50"
+                              }`}
+                            >
+                              <span className="min-w-0 flex-1 truncate font-medium">
+                                {cand.name} ({cand.segments.length} 结构)
+                              </span>
+                              <Badge
+                                variant={isPinned ? "default" : "outline"}
+                                className="h-4 shrink-0 px-1 text-[9.5px]"
+                              >
+                                {atMax ? "已满 2 份" : styleLabel}
+                              </Badge>
+                            </button>
+                          )
+                        })}
+                    </div>
+                  )}
+
+                  {comparisonMetricsList.length > 0 ? (
+                    <div className="flex flex-col gap-1 border-t border-border/60 pt-1.5">
+                      {comparisonMetricsList.map((m) => (
+                        <div
+                          key={m.comparedRef.id}
+                          data-testid={`comparison-metrics-${m.comparedRef.id}`}
+                          className="flex flex-col gap-0.5 rounded-md bg-background/80 px-2 py-1 text-[10.5px]"
+                        >
+                          <span className="truncate font-medium text-foreground">
+                            {m.comparedLabel}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted-foreground">
+                            <span data-testid={`comparison-dice-${m.comparedRef.id}`}>
+                              Union Dice:{" "}
+                              {m.unionDice !== null
+                                ? m.unionDice.toFixed(3)
+                                : "载入中"}
+                            </span>
+                            <span data-testid={`comparison-vol-delta-${m.comparedRef.id}`}>
+                              体积差: {m.volumeDeltaMl >= 0 ? "+" : ""}
+                              {m.volumeDeltaMl.toFixed(2)} mL
+                            </span>
+                            <span data-testid={`comparison-missed-${m.comparedRef.id}`}>
+                              漏检连通域:{" "}
+                              {m.missedConnectedComponents !== null
+                                ? `${m.missedConnectedComponents}`
+                                : "—"}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
               {study.segmentations.length > 1 ? (
                 <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
                   <span>切换分割版本（共 {study.segmentations.length} 份）</span>
@@ -7603,18 +8028,60 @@ export function StudyWorkspaceView({
       ) : null}
 
       {/* Calm On-Demand Local AI Auto-Segmentation Sheet (Zero Permanent Sidebar Footprint!) */}
-      {!embedMode && hasUnifiedAgentSidebar ? (
+      {!embedMode ? (
         <LocalAiSegmentationSheet
           open={isLocalAiSegOpen}
-          onClose={() => setLocalAiSegOpen(false)}
+          onClose={() => {
+            setLocalAiSegOpen(false)
+            setLocalAiInitialModelId(null)
+          }}
           study={study}
           workspaceId={workspaceId}
           connection={connection}
           fetchImpl={fetchImpl}
           readOnly={isReadOnly}
+          initialModelId={localAiInitialModelId}
           onJobStateChange={setLocalAiSegJob}
-          onSegmentationCompleted={async () => {
+          onSegmentationCompleted={async (outcome) => {
+            if (outcome) {
+              setLastAiRunOutcome(outcome)
+              setEmptyPredictionBannerDismissed(false)
+            }
             await onRefreshStudy()
+          }}
+          onAdoptCandidateToDraft={async (segRef) => {
+            const created = await onCreateDraft(
+              study,
+              segRef.id,
+              segRef.revision,
+            )
+            if (!mountedRef.current) return
+            setResumedPinnedSegRef(null)
+            setSwitchedLatestSegRef(null)
+            setDraftHeadMismatchResolved(true)
+            setSelectedSegIdPref(segRef.id)
+            draftController.bindDraft(created)
+            onSelectDraft(study.projectId, study.volumeRef.id, created.draftId)
+            setLocalAiSegOpen(false)
+            setLiveAnnouncement(
+              `已采用 AI 候选分割 ${formatArtifactRef(segRef)} 到草稿 ${created.draftId} 进行精修。`,
+            )
+          }}
+          onSubmitCandidateForReview={async (segRef, modelLabel) => {
+            const pc = client.projects.open(study.projectId, { workspaceId })
+            await pc.reviews.validateCandidate({ candidate: segRef })
+            await pc.submitReviewAsIs({
+              candidate: segRef,
+              note: `AI 候选分割 (${modelLabel}) 提交人工审核`,
+            })
+            await commentReviewController.refresh()
+            await onRefreshStudy()
+            if (!mountedRef.current) return
+            setInspectorCollapsed(false)
+            setInspectorTab("review")
+            setLiveAnnouncement(
+              `已将 AI 候选分割 ${formatArtifactRef(segRef)} 提交至人工审核队列。`,
+            )
           }}
           onOpenImportSeg={() => onOpenImportSeg(study)}
           onNavigateCases={onNavigateCases}
