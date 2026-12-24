@@ -1706,7 +1706,7 @@ export function StudioClinMeshAgentSidebar({
       }
       const base = connection.baseUrl.replace(/\/+$/, "")
       try {
-        await (fetchImpl ?? globalThis.fetch)(
+        await (fetchImpl ?? ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args)))(
           `${base}/v1/cases/jobs/${encodeURIComponent(jobId)}/cancel`,
           { method: "POST", headers: buildCoreHeaders() },
         )
@@ -1958,7 +1958,7 @@ export function StudioClinMeshAgentSidebar({
         }
         await new Promise((r) => window.setTimeout(r, 850))
         try {
-          const pollRes = await (fetchImpl ?? globalThis.fetch)(
+          const pollRes = await (fetchImpl ?? ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args)))(
             `${base}/v1/cases/jobs/${encodeURIComponent(opts.jobId)}`,
             { headers: buildCoreHeaders() },
           )
@@ -2591,7 +2591,7 @@ export function StudioClinMeshAgentSidebar({
             }
             if (!ok) {
               const base = connection.baseUrl.replace(/\/+$/, "")
-              const res = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models`, {
+              const res = await (fetchImpl ?? ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args)))(`${base}/v1/cases/models`, {
                 headers: buildCoreHeaders(),
                 signal: ctrl.signal,
               })
@@ -3456,7 +3456,7 @@ export function StudioClinMeshAgentSidebar({
         },
       })
       try {
-        const res = await (fetchImpl ?? globalThis.fetch)(
+        const res = await (fetchImpl ?? ((...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args)))(
           `${base}/v1/cases/models/install-runtime`,
           { method: "POST", headers: buildCoreHeaders() },
         )

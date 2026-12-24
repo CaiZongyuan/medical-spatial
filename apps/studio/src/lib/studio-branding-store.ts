@@ -117,7 +117,8 @@ export async function fetchStudioBranding(
   connection: StudioConnectionConfig,
   fetchImpl?: typeof globalThis.fetch,
 ): Promise<StudioBrandingState> {
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const baseUrl = connection.baseUrl.replace(/\/+$/, "")
   const res = await fetchFn(`${baseUrl}/v1/branding`, {
     headers: buildAuthHeaders(connection),
@@ -144,7 +145,8 @@ export async function saveStudioBranding(
   },
   fetchImpl?: typeof globalThis.fetch,
 ): Promise<StudioBrandingState> {
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const baseUrl = connection.baseUrl.replace(/\/+$/, "")
   const res = await fetchFn(`${baseUrl}/v1/branding`, {
     method: "PUT",

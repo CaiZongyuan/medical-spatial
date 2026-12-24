@@ -117,7 +117,10 @@ export function AiScriptDrawer({
   onScriptCompleted,
 }: AiScriptDrawerProps) {
   const titleId = React.useId()
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch = React.useMemo(
+    () => fetchImpl ?? ((...args) => globalThis.fetch(...args)),
+    [fetchImpl],
+  )
   const baseUrl = connection.baseUrl.replace(/\/+$/, "")
 
   const workspaceScopeKey = `${workspaceId}::${baseUrl}::${connection.sessionToken ?? connection.token ?? ""}`

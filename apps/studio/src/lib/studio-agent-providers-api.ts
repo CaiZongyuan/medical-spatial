@@ -53,7 +53,8 @@ export async function fetchLlmProviderCatalog(
     readonly signal?: AbortSignal
   } = {},
 ): Promise<LlmProviderCatalogData> {
-  const fetchFn = options.fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    options.fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const qs = options.refresh ? "?refresh=1" : ""
   const resp = await fetchFn(
     resolveApiUrl(connection, `/v1/agent/providers/catalog${qs}`),
@@ -77,7 +78,8 @@ export async function saveLlmProviderCredential(
   readonly provider: LlmByokProviderKind
   readonly status: LlmStoredCredentialStatus
 }> {
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const resp = await fetchFn(
     resolveApiUrl(connection, "/v1/agent/providers/credentials"),
     {
@@ -100,7 +102,8 @@ export async function deleteLlmProviderCredential(
   readonly provider: LlmByokProviderKind
   readonly status: LlmStoredCredentialStatus
 }> {
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const resp = await fetchFn(
     resolveApiUrl(
       connection,
@@ -122,7 +125,8 @@ export async function testLlmProviderConnection(
     readonly signal?: AbortSignal
   } = {},
 ): Promise<TestLlmProviderResult> {
-  const fetchFn = options.fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    options.fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const resp = await fetchFn(
     resolveApiUrl(connection, "/v1/agent/providers/test"),
     {
@@ -146,7 +150,8 @@ export async function completeAgentChat(
     readonly signal?: AbortSignal
   } = {},
 ): Promise<AgentChatCompletionResult> {
-  const fetchFn = options.fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    options.fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const resp = await fetchFn(
     resolveApiUrl(connection, "/v1/agent/chat/completions"),
     {
@@ -174,7 +179,8 @@ export async function streamAgentChat(
     readonly signal?: AbortSignal
   },
 ): Promise<AgentChatCompletionResult> {
-  const fetchFn = options.fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch =
+    options.fetchImpl ?? ((...args) => globalThis.fetch(...args))
   const resp = await fetchFn(
     resolveApiUrl(connection, "/v1/agent/chat/stream"),
     {

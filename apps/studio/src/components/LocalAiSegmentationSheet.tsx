@@ -169,7 +169,10 @@ export function LocalAiSegmentationSheet({
   onNavigateCases,
   onOpenAiModelsSettings,
 }: LocalAiSegmentationSheetProps) {
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch = React.useMemo(
+    () => fetchImpl ?? ((...args) => globalThis.fetch(...args)),
+    [fetchImpl],
+  )
   const recommended = React.useMemo(() => recommendAiModelForStudy(study), [study])
 
   const client = React.useMemo(

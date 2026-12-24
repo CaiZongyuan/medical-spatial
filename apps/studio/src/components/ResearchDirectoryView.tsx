@@ -555,7 +555,10 @@ export function ResearchDirectoryView({
   onOpenCaseStudy,
   onWorkspaceMutated,
 }: ResearchDirectoryViewProps) {
-  const fetchFn = fetchImpl ?? globalThis.fetch
+  const fetchFn: typeof globalThis.fetch = React.useMemo(
+    () => fetchImpl ?? ((...args) => globalThis.fetch(...args)),
+    [fetchImpl],
+  )
   const baseUrl = connection.baseUrl.replace(/\/+$/, "")
   const projectsHeadingId = React.useId()
   const casesHeadingId = React.useId()
