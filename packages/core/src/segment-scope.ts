@@ -11,6 +11,7 @@ import {
   type RevisionRecord,
   SegmentationPayloadSchema,
   SplitByPlaneMeasurementPayloadSchema,
+  VascularTerritoryMeasurementPayloadSchema,
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 import type { WorkspaceStore } from "./store.js"
@@ -165,6 +166,20 @@ export function assertRevisionSegmentsAuthorizedForPrincipal(params: {
           splitMeas.data.sourceSegmentId,
           splitMeas.data.positiveOutput.segmentId,
           splitMeas.data.negativeOutput.segmentId,
+        ]),
+      ]
+      assertSegmentsAllowedForPrincipal(principal, segIds, actionVerb)
+      return
+    }
+
+    const vascMeas = VascularTerritoryMeasurementPayloadSchema.safeParse(
+      rev.payload,
+    )
+    if (vascMeas.success) {
+      const segIds = [
+        ...new Set([
+          vascMeas.data.organSegmentId,
+          ...vascMeas.data.vesselSegmentIds,
         ]),
       ]
       assertSegmentsAllowedForPrincipal(principal, segIds, actionVerb)

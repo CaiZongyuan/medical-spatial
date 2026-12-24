@@ -432,7 +432,7 @@ describe("MS-13 E2E: multi-frame BINARY SEG import, D05 local decode, mismatch r
       ["wrong-source", fx.segWrongSourceFile, "SPATIAL_MISMATCH"],
       ["dup-conflict", fx.segDuplicateConflictFile, "SPATIAL_MISMATCH"],
       ["mismatch-grid", fx.segMismatchGridFile, "SPATIAL_MISMATCH"],
-      ["fractional", fx.segFractionalFile, "UNSUPPORTED_FORMAT"],
+      ["fractional", fx.segFractionalFile, "INVALID_ARGUMENT"],
     ] as const) {
       await expect(
         project.segmentations.importFromDirectory({

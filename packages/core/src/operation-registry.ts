@@ -167,6 +167,10 @@ import {
   type SpatialTransformWorkerAdapter,
   registerBuiltinTransformOperations,
 } from "./transform-operations.js"
+import {
+  type P1SpatialWorkerAdapter,
+  registerBuiltinP1SpatialOperations,
+} from "./p1-spatial-operations.js"
 import type {
   StagedCasFileInput,
   StagedDraftAdvanceSpec,
@@ -247,6 +251,16 @@ export interface StagedMultiArtifactCommitSpec<
     readonly assetsByKey: Readonly<Record<string, AssetRef>>
     readonly draft?: DraftRecord | null
   }) => TOutput
+}
+
+export interface StagedDraftNoOpCommitSpec<
+  TOutput extends Record<string, unknown>,
+> {
+  readonly kind: "staged-draft-noop"
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly commentGrantId?: string | null
+  readonly output: TOutput
 }
 
 export interface StagedExportCommitSpec<
@@ -343,7 +357,14 @@ export interface OperationDefinition<
     principal: AuthPrincipal,
     workspaceId?: string,
   ) => boolean
-  readonly resolveTargetArtifactId?: (input: TInput) => string | undefined
+  readonly resolveTargetArtifactId?: (
+    input: TInput,
+    ctx?: {
+      readonly store: WorkspaceStore
+      readonly workspaceId: string
+      readonly projectId?: string
+    },
+  ) => string | undefined
   execute(
     input: TInput,
     ctx: OperationExecutionContext,
@@ -352,6 +373,7 @@ export interface OperationDefinition<
     | SyncOperationWithReceiptResult<TOutput>
     | StagedArtifactCommitSpec<TOutput & Record<string, unknown>>
     | StagedMultiArtifactCommitSpec<TOutput & Record<string, unknown>>
+    | StagedDraftNoOpCommitSpec<TOutput & Record<string, unknown>>
     | StagedExportCommitSpec<TOutput & Record<string, unknown>>
     | StagedProjectExportCommitSpec<TOutput & Record<string, unknown>>
   >
@@ -461,6 +483,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialSplitWorkerAdapter>,
     Partial<SpatialDistanceWorkerAdapter>,
     Partial<SpatialTransformWorkerAdapter>,
+    Partial<P1SpatialWorkerAdapter>,
     Partial<AlgorithmGatewayWorkerAdapter>,
     Partial<ExportWorkerAdapter> {}
 
@@ -700,6 +723,16 @@ function isStagedMultiArtifactCommitSpec(
     value !== null &&
     typeof value === "object" &&
     (value as { kind?: unknown }).kind === "staged-artifacts"
+  )
+}
+
+function isStagedDraftNoOpCommitSpec(
+  value: unknown,
+): value is StagedDraftNoOpCommitSpec<Record<string, unknown>> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as { kind?: unknown }).kind === "staged-draft-noop"
   )
 }
 
@@ -1233,7 +1266,10 @@ export class OperationRegistry {
       }
 
       // D03 Step 3: Validate preconditions for new request
-      const targetArtifactId = definition.resolveTargetArtifactId?.(validatedInput)
+      const targetArtifactId = definition.resolveTargetArtifactId?.(
+        validatedInput,
+        { store, workspaceId: req.workspaceId, projectId: req.projectId },
+      )
       if (req.expectedLatestRevision !== undefined && targetArtifactId) {
         const actual = store.getArtifactLatestRevision(targetArtifactId)
         if (actual !== req.expectedLatestRevision) {
@@ -1352,7 +1388,10 @@ export class OperationRegistry {
       )
     }
 
-    const targetArtifactId = definition.resolveTargetArtifactId?.(validatedInput)
+    const targetArtifactId = definition.resolveTargetArtifactId?.(
+      validatedInput,
+      { store, workspaceId: req.workspaceId, projectId: projectId ?? undefined },
+    )
 
     // Atomic SQLite enqueue enforces D03 ordering & UNIQUE idempotency constraint under concurrency!
     const enqueued = store.enqueueOperationJob({
@@ -1620,6 +1659,22 @@ export class OperationRegistry {
                 unknown
               >
             },
+          })
+        } else if (isStagedDraftNoOpCommitSpec(outcome)) {
+          const validated = definition.outputSchema.parse(
+            outcome.output,
+          ) as Record<string, unknown>
+          store.completeJobResult({
+            jobId: job.jobId,
+            actorId: principal.actorId,
+            result: validated,
+            assertPublishAuthorized,
+            draftNoOpCas: {
+              draftId: outcome.draftId,
+              expectedHead: outcome.expectedHead,
+              commentGrantId: outcome.commentGrantId ?? null,
+            },
+            expectedLatestRevision,
           })
         } else {
           const validated = definition.outputSchema.parse(outcome) as Record<
@@ -2822,6 +2877,20 @@ export function registerDefaultCoreOperations(
       typeof options.workerAdapter.executeSpatialTransformPoint === "function" &&
       typeof options.workerAdapter.executeSpatialResample === "function"
         ? (options.workerAdapter as SpatialTransformWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
+    resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinP1SpatialOperations(registry, {
+    p1SpatialWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegmentationMorphology === "function" &&
+      typeof options.workerAdapter.executeSegmentationFilterIslands === "function" &&
+      typeof options.workerAdapter.executeSegmentationInterpolate === "function" &&
+      typeof options.workerAdapter.executeSegmentationRegionGrow === "function" &&
+      typeof options.workerAdapter.executeSpatialRegister === "function" &&
+      typeof options.workerAdapter.executeVascularTerritory === "function"
+        ? (options.workerAdapter as P1SpatialWorkerAdapter)
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,

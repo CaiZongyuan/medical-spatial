@@ -66,6 +66,7 @@ export const ArtifactKindSchema = z.enum([
   "annotation",
   "geometry",
   "measurement",
+  "registration",
   "scene",
   "research-run",
 ])

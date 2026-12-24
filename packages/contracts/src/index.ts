@@ -107,6 +107,32 @@ import {
   WorkspaceResumeRecordPutResponseSchema,
   WorkspaceResumeRecordSchema,
 } from "./projects.js"
+import {
+  FillHolesModeSchema,
+  FilterIslandsConnectivitySchema,
+  FilterIslandsModeSchema,
+  InterpolateAxisSchema,
+  MorphologyOperationKindSchema,
+  RegionGrowCombineModeSchema,
+  RegionGrowMethodSchema,
+  RegistrationPayloadSchema,
+  RegistrationTransformTypeSchema,
+  SegmentationFilterIslandsInputSchema,
+  SegmentationFilterIslandsOutputSchema,
+  SegmentationInterpolateInputSchema,
+  SegmentationInterpolateOutputSchema,
+  SegmentationMorphologyInputSchema,
+  SegmentationMorphologyOutputSchema,
+  SegmentationRegionGrowInputSchema,
+  SegmentationRegionGrowOutputSchema,
+  SpatialRegisterInputSchema,
+  SpatialRegisterOutputSchema,
+  VascularCenterlineResultSchema,
+  VascularTerritoryInputSchema,
+  VascularTerritoryMeasurementPayloadSchema,
+  VascularTerritoryOutputSchema,
+  VascularTerritorySegmentMetricSchema,
+} from "./p1-spatial-ops.js"
 
 import {
   CtSliceRescaleEntrySchema,
@@ -128,6 +154,7 @@ import {
 
 import {
   DicomCodedEntrySchema,
+  DicomSourceSegmentationTypeSchema,
   SegmentationImportInputSchema,
   SegmentationImportOutputSchema,
   SegmentationImportSourceSchema,
@@ -741,6 +768,7 @@ export * from "./mask-checkpoint.js"
 export * from "./obs.js"
 export * from "./obs-bundle.js"
 export * from "./operations.js"
+export * from "./p1-spatial-ops.js"
 export * from "./paths.js"
 export * from "./project-package.js"
 export * from "./project-package-verify.js"
@@ -1585,6 +1613,31 @@ export interface ContractJsonSchemas {
     AiPrepareWeightsOutput: Record<string, unknown>
     AiRunSegmentationInput: Record<string, unknown>
     AiRunSegmentationOutput: Record<string, unknown>
+    DicomSourceSegmentationType: Record<string, unknown>
+    MorphologyOperationKind: Record<string, unknown>
+    FillHolesMode: Record<string, unknown>
+    SegmentationMorphologyInput: Record<string, unknown>
+    SegmentationMorphologyOutput: Record<string, unknown>
+    FilterIslandsMode: Record<string, unknown>
+    FilterIslandsConnectivity: Record<string, unknown>
+    SegmentationFilterIslandsInput: Record<string, unknown>
+    SegmentationFilterIslandsOutput: Record<string, unknown>
+    InterpolateAxis: Record<string, unknown>
+    SegmentationInterpolateInput: Record<string, unknown>
+    SegmentationInterpolateOutput: Record<string, unknown>
+    RegionGrowMethod: Record<string, unknown>
+    RegionGrowCombineMode: Record<string, unknown>
+    SegmentationRegionGrowInput: Record<string, unknown>
+    SegmentationRegionGrowOutput: Record<string, unknown>
+    RegistrationTransformType: Record<string, unknown>
+    RegistrationPayload: Record<string, unknown>
+    SpatialRegisterInput: Record<string, unknown>
+    SpatialRegisterOutput: Record<string, unknown>
+    VascularTerritorySegmentMetric: Record<string, unknown>
+    VascularCenterlineResult: Record<string, unknown>
+    VascularTerritoryMeasurementPayload: Record<string, unknown>
+    VascularTerritoryInput: Record<string, unknown>
+    VascularTerritoryOutput: Record<string, unknown>
   }
 }
 
@@ -3730,6 +3783,86 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       AiRunSegmentationOutput: z.toJSONSchema(
         AiRunSegmentationOutputSchema,
+      ) as Record<string, unknown>,
+      DicomSourceSegmentationType: z.toJSONSchema(
+        DicomSourceSegmentationTypeSchema,
+      ) as Record<string, unknown>,
+      MorphologyOperationKind: z.toJSONSchema(
+        MorphologyOperationKindSchema,
+      ) as Record<string, unknown>,
+      FillHolesMode: z.toJSONSchema(FillHolesModeSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationMorphologyInput: z.toJSONSchema(
+        SegmentationMorphologyInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationMorphologyOutput: z.toJSONSchema(
+        SegmentationMorphologyOutputSchema,
+      ) as Record<string, unknown>,
+      FilterIslandsMode: z.toJSONSchema(FilterIslandsModeSchema) as Record<
+        string,
+        unknown
+      >,
+      FilterIslandsConnectivity: z.toJSONSchema(
+        FilterIslandsConnectivitySchema,
+      ) as Record<string, unknown>,
+      SegmentationFilterIslandsInput: z.toJSONSchema(
+        SegmentationFilterIslandsInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationFilterIslandsOutput: z.toJSONSchema(
+        SegmentationFilterIslandsOutputSchema,
+      ) as Record<string, unknown>,
+      InterpolateAxis: z.toJSONSchema(InterpolateAxisSchema) as Record<
+        string,
+        unknown
+      >,
+      SegmentationInterpolateInput: z.toJSONSchema(
+        SegmentationInterpolateInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationInterpolateOutput: z.toJSONSchema(
+        SegmentationInterpolateOutputSchema,
+      ) as Record<string, unknown>,
+      RegionGrowMethod: z.toJSONSchema(RegionGrowMethodSchema) as Record<
+        string,
+        unknown
+      >,
+      RegionGrowCombineMode: z.toJSONSchema(
+        RegionGrowCombineModeSchema,
+      ) as Record<string, unknown>,
+      SegmentationRegionGrowInput: z.toJSONSchema(
+        SegmentationRegionGrowInputSchema,
+      ) as Record<string, unknown>,
+      SegmentationRegionGrowOutput: z.toJSONSchema(
+        SegmentationRegionGrowOutputSchema,
+      ) as Record<string, unknown>,
+      RegistrationTransformType: z.toJSONSchema(
+        RegistrationTransformTypeSchema,
+      ) as Record<string, unknown>,
+      RegistrationPayload: z.toJSONSchema(RegistrationPayloadSchema) as Record<
+        string,
+        unknown
+      >,
+      SpatialRegisterInput: z.toJSONSchema(
+        SpatialRegisterInputSchema,
+      ) as Record<string, unknown>,
+      SpatialRegisterOutput: z.toJSONSchema(
+        SpatialRegisterOutputSchema,
+      ) as Record<string, unknown>,
+      VascularTerritorySegmentMetric: z.toJSONSchema(
+        VascularTerritorySegmentMetricSchema,
+      ) as Record<string, unknown>,
+      VascularCenterlineResult: z.toJSONSchema(
+        VascularCenterlineResultSchema,
+      ) as Record<string, unknown>,
+      VascularTerritoryMeasurementPayload: z.toJSONSchema(
+        VascularTerritoryMeasurementPayloadSchema,
+      ) as Record<string, unknown>,
+      VascularTerritoryInput: z.toJSONSchema(
+        VascularTerritoryInputSchema,
+      ) as Record<string, unknown>,
+      VascularTerritoryOutput: z.toJSONSchema(
+        VascularTerritoryOutputSchema,
       ) as Record<string, unknown>,
     },
   }

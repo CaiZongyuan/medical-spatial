@@ -56,6 +56,7 @@ export interface SegImportWorkerRequest {
   readonly allowedRoot?: string
   readonly allowedInputRoot?: string
   readonly allowedOutputRoot?: string
+  readonly fractionalThreshold?: number
   readonly targetCt: WorkerTargetCtReference
 }
 
@@ -479,7 +480,7 @@ export function registerBuiltinSegmentationOperations(
     id: "segmentation.import",
     version: "1.0.0",
     description:
-      "Imports a multi-frame DICOM BINARY SEG bound to an already-imported pinned CT volume, encoding D05 8-slice Zstd checkpoints per segment with initial approvedHead = null.",
+      "Imports a multi-frame DICOM SEG (BINARY, LABELMAP, or explicitly thresholded FRACTIONAL) bound to an already-imported pinned CT volume, encoding D05 8-slice Zstd checkpoints per segment with initial approvedHead = null.",
     inputSchema: SegmentationImportInputSchema,
     outputSchema: SegmentationImportOutputSchema,
     mode: "job",
@@ -631,6 +632,9 @@ export function registerBuiltinSegmentationOperations(
             outputDir: ctx.stagingDir,
             allowedInputRoot,
             allowedOutputRoot: ctx.stagingDir,
+            ...(input.fractionalThreshold !== undefined
+              ? { fractionalThreshold: input.fractionalThreshold }
+              : {}),
             targetCt,
           },
           {

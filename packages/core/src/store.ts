@@ -528,11 +528,19 @@ export interface CompleteJobWithStagedArtifactInput {
   }) => Record<string, unknown>
 }
 
+export interface CompleteJobDraftNoOpCasSpec {
+  readonly draftId: string
+  readonly expectedHead: ArtifactRef
+  readonly commentGrantId?: string | null
+}
+
 export interface CompleteJobResultInput {
   jobId: string
   actorId: string
   result: Record<string, unknown>
   assertPublishAuthorized?: () => void
+  draftNoOpCas?: CompleteJobDraftNoOpCasSpec
+  expectedLatestRevision?: number
 }
 
 export interface StagedExportFileInput {
@@ -7708,6 +7716,123 @@ export class WorkspaceStore {
         // Re-verify live authorization inside the atomic commit transaction
         input.assertPublishAuthorized?.()
 
+        let receiptArtifactId: string | null = null
+        let receiptArtifactRevision: number | null = null
+
+        if (input.draftNoOpCas) {
+          const cas = input.draftNoOpCas
+          const safeDraftId = assertSafeSegment(cas.draftId, "draftId")
+          const expectedHead = ArtifactRefSchema.parse(cas.expectedHead)
+          const draftRow = this.selectDraftRow(safeDraftId)
+          if (!draftRow) {
+            throw new CoreStoreError(
+              "RESOURCE_NOT_FOUND",
+              `Draft "${safeDraftId}" does not exist.`,
+              { details: { draftId: safeDraftId } },
+            )
+          }
+          if (draftRow.project_id !== jobRow.project_id) {
+            throw new CoreStoreError(
+              "PERMISSION_DENIED",
+              `Draft "${safeDraftId}" does not belong to project "${jobRow.project_id}".`,
+              { details: { draftId: safeDraftId, projectId: jobRow.project_id } },
+            )
+          }
+          if (draftRow.status !== "open") {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Draft "${safeDraftId}" has status "${draftRow.status}" and is no longer open for edits.`,
+              {
+                details: {
+                  reason: "DRAFT_NOT_OPEN",
+                  draftId: safeDraftId,
+                  status: draftRow.status,
+                },
+              },
+            )
+          }
+          if (
+            draftRow.artifact_id !== expectedHead.id ||
+            draftRow.head_revision !== expectedHead.revision
+          ) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Draft "${safeDraftId}" head is ${draftRow.artifact_id}@${draftRow.head_revision}, expected ${expectedHead.id}@${expectedHead.revision}.`,
+              {
+                details: {
+                  reason: "STALE_DRAFT_HEAD",
+                  draftId: safeDraftId,
+                  artifactId: draftRow.artifact_id,
+                  expectedRevision: expectedHead.revision,
+                  currentHeadRevision: draftRow.head_revision,
+                },
+              },
+            )
+          }
+          if (input.expectedLatestRevision !== undefined) {
+            const latestRow = this.db
+              .prepare(
+                "SELECT latest_revision FROM artifacts WHERE artifact_id = ?",
+              )
+              .get(expectedHead.id) as { latest_revision: number } | undefined
+            const actualLatest = latestRow?.latest_revision ?? 0
+            if (actualLatest !== input.expectedLatestRevision) {
+              throw new CoreStoreError(
+                "REVISION_CONFLICT",
+                `Artifact "${expectedHead.id}" is at revision ${actualLatest}, expected ${input.expectedLatestRevision}.`,
+                {
+                  details: {
+                    artifactId: expectedHead.id,
+                    expectedLatestRevision: input.expectedLatestRevision,
+                    actualLatestRevision: actualLatest,
+                  },
+                },
+              )
+            }
+          }
+          const grantId =
+            cas.commentGrantId?.trim() || draftRow.comment_grant_id?.trim() || null
+          if (grantId) {
+            const grant = this.getCommentGrant(grantId)
+            if (!grant || grant.status !== "active") {
+              throw new CoreStoreError(
+                "PERMISSION_DENIED",
+                `Comment grant "${grantId}" is no longer active.`,
+                {
+                  details: {
+                    reason: "COMMENT_GRANT_INACTIVE",
+                    grantId,
+                    status: grant?.status ?? "missing",
+                  },
+                },
+              )
+            }
+            if (grant.target) {
+              const liveApproved = this.getApprovedHead(grant.target.id)
+              const expectedApprovedRev =
+                grant.baseApprovedAtGrant?.revision ?? null
+              const liveApprovedRev = liveApproved?.revision ?? null
+              if (liveApprovedRev !== expectedApprovedRev) {
+                throw new CoreStoreError(
+                  "REVISION_CONFLICT",
+                  `Comment edit grant "${grantId}" is stale: approvedHead for "${grant.target.id}" changed before commit.`,
+                  {
+                    details: {
+                      reason: "STALE_COMMENT_BASELINE",
+                      grantId,
+                      pinnedTarget: grant.target,
+                      baseApprovedAtGrant: grant.baseApprovedAtGrant,
+                      currentApprovedHead: liveApproved,
+                    },
+                  },
+                )
+              }
+            }
+          }
+          receiptArtifactId = expectedHead.id
+          receiptArtifactRevision = expectedHead.revision
+        }
+
         const operationId =
           jobRow.operation_id || `op-${randomUUID().replaceAll("-", "").slice(0, 20)}`
         const operationName = jobRow.operation_name
@@ -7726,8 +7851,8 @@ export class WorkspaceStore {
           operationVersion,
           idempotencyKey,
           inputHash,
-          artifactId: null,
-          artifactRevision: null,
+          artifactId: receiptArtifactId,
+          artifactRevision: receiptArtifactRevision,
           resultJson: JSON.stringify(input.result),
           createdAt: jobRow.created_at,
           completedAt: committedAt,
@@ -7745,7 +7870,10 @@ export class WorkspaceStore {
           idempotencyKey,
           inputHash,
           status: "succeeded",
-          artifactRef: null,
+          artifactRef:
+            receiptArtifactId !== null && receiptArtifactRevision !== null
+              ? { id: receiptArtifactId, revision: receiptArtifactRevision }
+              : null,
           result: input.result,
           error: null,
           replayed: false,
@@ -11348,7 +11476,18 @@ export class WorkspaceStore {
          FROM operations
          WHERE workspace_id = ?
            AND project_id = ?
-           AND operation_name IN ('draft.create', 'annotation.applyStroke', 'draft.submitReview', 'review.adoptToDraft')
+           AND operation_name IN (
+             'draft.create',
+             'annotation.applyStroke',
+             'annotation.applyContour',
+             'segmentation.applyPatch',
+             'segmentation.morphology',
+             'segmentation.filterIslands',
+             'segmentation.interpolate',
+             'segmentation.regionGrow',
+             'draft.submitReview',
+             'review.adoptToDraft'
+           )
          ORDER BY created_at ASC, operation_id ASC`,
       )
       .all(this.workspaceId, safeProject) as unknown as RawOperationRow[]
@@ -16224,7 +16363,16 @@ export class WorkspaceStore {
              FROM operations
              WHERE workspace_id = ?
                AND status = 'succeeded'
-               AND operation_name IN ('annotation.applyStroke', 'annotation.applyContour', 'segmentation.applyPatch', 'history.restore')
+               AND operation_name IN (
+                 'annotation.applyStroke',
+                 'annotation.applyContour',
+                 'segmentation.applyPatch',
+                 'segmentation.morphology',
+                 'segmentation.filterIslands',
+                 'segmentation.interpolate',
+                 'segmentation.regionGrow',
+                 'history.restore'
+               )
                AND result_json LIKE ?`,
           )
           .get(this.workspaceId, `%"draftId":"${d.draft_id}"%`) as

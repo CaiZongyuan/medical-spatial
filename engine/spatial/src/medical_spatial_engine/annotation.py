@@ -620,17 +620,21 @@ def _point_in_polygon_2d_exact(
     return inside | on_edge
 
 
-def count_voxels_outside_roi_polygon(
+def evaluate_roi_polygon_membership(
     *,
     v2w: np.ndarray,
     cx: np.ndarray,
     cy: np.ndarray,
     cz: np.ndarray,
     roi_polygon: dict[str, Any],
-) -> int:
-    """Count modified voxels (cx, cy, cz) falling outside a coplanar slice ROI polygon constraint."""
-    if cx.size == 0:
-        return 0
+) -> np.ndarray:
+    """Validate roiPolygon geometry and return a boolean mask of voxels inside it."""
+    if not isinstance(roi_polygon, dict):
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon must be an object.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
     plane = str(roi_polygon.get("plane") or "")
     if plane == "axial":
         slice_axis, u_axis = 2, 0
@@ -659,11 +663,31 @@ def count_voxels_outside_roi_polygon(
         )
     s0, s1 = int(slice_range[0]), int(slice_range[1])
 
-    slice_coords = (cx, cy, cz)[slice_axis]
-    oob_slice = (slice_coords < s0) | (slice_coords >= s1)
+    raw_origin = roi_polygon.get("planeOriginLPS")
+    raw_normal = roi_polygon.get("normalLPS")
+    if (
+        not isinstance(raw_origin, (list, tuple))
+        or len(raw_origin) != 3
+        or not all(_is_finite_number(v) for v in raw_origin)
+    ):
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.planeOriginLPS must be a 3-element finite LPS vector.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
+    if (
+        not isinstance(raw_normal, (list, tuple))
+        or len(raw_normal) != 3
+        or not all(_is_finite_number(v) for v in raw_normal)
+    ):
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.normalLPS must be a 3-element finite LPS vector.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
 
-    origin = np.array(roi_polygon["planeOriginLPS"], dtype=np.float64)
-    normal = np.array(roi_polygon["normalLPS"], dtype=np.float64)
+    origin = np.array(raw_origin, dtype=np.float64)
+    normal = np.array(raw_normal, dtype=np.float64)
     n_norm = float(np.linalg.norm(normal))
     if not math.isfinite(n_norm) or n_norm <= 1e-12:
         raise AnnotationError(
@@ -677,32 +701,79 @@ def count_voxels_outside_roi_polygon(
     proj_u = float(np.dot(step_u, unit_n))
     tang = step_u - proj_u * unit_n
     if float(np.linalg.norm(tang)) <= 1e-9:
-        cand = np.array([1.0, 0.0, 0.0] if abs(unit_n[0]) < 0.9 else [0.0, 1.0, 0.0], dtype=np.float64)
+        cand = np.array(
+            [1.0, 0.0, 0.0] if abs(unit_n[0]) < 0.9 else [0.0, 1.0, 0.0],
+            dtype=np.float64,
+        )
         tang = cand - float(np.dot(cand, unit_n)) * unit_n
     b1 = tang / float(np.linalg.norm(tang))
     b2 = np.cross(unit_n, b1)
     b2 = b2 / float(np.linalg.norm(b2))
 
-    pts = np.array(roi_polygon["polygonLPS"], dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 3:
+    raw_pts = roi_polygon.get("polygonLPS")
+    if not isinstance(raw_pts, (list, tuple)) or len(raw_pts) < 3:
         raise AnnotationError(
             "INVALID_ARGUMENT",
             "roiPolygon.polygonLPS must have at least 3 3D LPS vertices.",
             details={"reason": "INVALID_ROI_BOUNDS"},
         )
+    try:
+        pts = np.array(raw_pts, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.polygonLPS must contain finite 3D LPS vertices.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        ) from exc
+    if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
+        raise AnnotationError(
+            "INVALID_ARGUMENT",
+            "roiPolygon.polygonLPS must have at least 3 finite 3D LPS vertices.",
+            details={"reason": "INVALID_ROI_BOUNDS"},
+        )
+
+    if cx.size == 0:
+        return np.zeros(0, dtype=bool)
+
+    slice_coords = (cx, cy, cz)[slice_axis]
+    in_slice = (slice_coords >= s0) & (slice_coords < s1)
+
     rel_poly = pts - origin.reshape((1, 3))
     poly_x = rel_poly @ b1
     poly_y = rel_poly @ b2
 
-    ijk = np.stack([cx.astype(np.float64), cy.astype(np.float64), cz.astype(np.float64)], axis=1)
+    ijk = np.stack(
+        [cx.astype(np.float64), cy.astype(np.float64), cz.astype(np.float64)],
+        axis=1,
+    )
     world = ijk @ v2w[:3, :3].T + v2w[:3, 3].reshape((1, 3))
     rel_vox = world - origin.reshape((1, 3))
     vox_px = rel_vox @ b1
     vox_py = rel_vox @ b2
 
-    inside = _point_in_polygon_2d_exact(vox_px, vox_py, poly_x, poly_y)
-    oob = oob_slice | (~inside)
-    return int(np.count_nonzero(oob))
+    inside_poly = _point_in_polygon_2d_exact(vox_px, vox_py, poly_x, poly_y)
+    return in_slice & inside_poly
+
+
+def count_voxels_outside_roi_polygon(
+    *,
+    v2w: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    roi_polygon: dict[str, Any],
+) -> int:
+    """Count modified voxels (cx, cy, cz) falling outside a coplanar slice ROI polygon constraint."""
+    if cx.size == 0:
+        return 0
+    inside = evaluate_roi_polygon_membership(
+        v2w=v2w,
+        cx=cx,
+        cy=cy,
+        cz=cz,
+        roi_polygon=roi_polygon,
+    )
+    return int(np.count_nonzero(~inside))
 
 
 # --- Selective D05 Checkpoint Helpers ---
