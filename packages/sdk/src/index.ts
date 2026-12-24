@@ -34,6 +34,24 @@ import {
   type BooleanOperationKind,
   type BooleanOutputMode,
   type CallerDeclaredAlgorithmProvenance,
+  type CasePackageActionData,
+  type CasePackageActionKind,
+  CasePackageActionResponseSchema,
+  type CasePackageCacheStatus,
+  type CasePackageCounts,
+  type CasePackageDetail,
+  CasePackageDetailResponseSchema,
+  type CasePackageError,
+  type CasePackageInitialDisplayScene,
+  type CasePackageListData,
+  CasePackageListResponseSchema,
+  type CasePackageProgress,
+  type CasePackageReferenceMetric,
+  type CasePackageSourceKind,
+  type CasePackageSummary,
+  type CaseSeriesKey,
+  type CaseSeriesProgress,
+  type CaseSeriesStepStatus,
   type CheckpointCompactOutput,
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
@@ -666,6 +684,21 @@ export {
   type WorkspaceRestoreInput,
   type WorkspaceRestoreOutput,
   type WorkspaceRestoreSource,
+  type CasePackageActionData,
+  type CasePackageActionKind,
+  type CasePackageCacheStatus,
+  type CasePackageCounts,
+  type CasePackageDetail,
+  type CasePackageError,
+  type CasePackageInitialDisplayScene,
+  type CasePackageListData,
+  type CasePackageProgress,
+  type CasePackageReferenceMetric,
+  type CasePackageSourceKind,
+  type CasePackageSummary,
+  type CaseSeriesKey,
+  type CaseSeriesProgress,
+  type CaseSeriesStepStatus,
   verifyWorkspaceBackupManifest,
   verifyWorkspaceBackupStream,
   type SceneLayoutMode,
@@ -791,6 +824,21 @@ export interface WorkspaceInspectOptions {
   readonly includeJobs?: boolean
   readonly projectLimit?: number
   readonly projectCursor?: string
+  readonly signal?: AbortSignal
+}
+
+export interface CasePackageRequestOptions {
+  readonly signal?: AbortSignal
+}
+
+export interface CasePackagePrepareOptions {
+  readonly wait?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface CasePackageRetryOptions {
+  readonly clean?: boolean
+  readonly wait?: boolean
   readonly signal?: AbortSignal
 }
 
@@ -8337,6 +8385,40 @@ export class MedicalSpatialClient {
     ) => Promise<UploadSession>
   }
 
+  readonly casePackages: {
+    list: (options?: CasePackageRequestOptions) => Promise<CasePackageListData>
+    get: (
+      caseId: string,
+      version: string,
+      options?: CasePackageRequestOptions,
+    ) => Promise<CasePackageDetail>
+    getPreview: (
+      caseId: string,
+      version: string,
+      options?: CasePackageRequestOptions,
+    ) => Promise<Uint8Array>
+    prepare: (
+      caseId: string,
+      version: string,
+      options?: CasePackagePrepareOptions,
+    ) => Promise<CasePackageActionData>
+    pause: (
+      caseId: string,
+      version: string,
+      options?: CasePackageRequestOptions,
+    ) => Promise<CasePackageActionData>
+    retry: (
+      caseId: string,
+      version: string,
+      options?: CasePackageRetryOptions,
+    ) => Promise<CasePackageActionData>
+    verify: (
+      caseId: string,
+      version: string,
+      options?: CasePackageRequestOptions,
+    ) => Promise<CasePackageActionData>
+  }
+
   constructor(options: MedicalSpatialClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "")
     this.token = options.token
@@ -8399,6 +8481,40 @@ export class MedicalSpatialClient {
         this.uploadSessionFile(uploadSessionId, opts),
       getSession: (uploadSessionId: string, opts?: GetUploadSessionOptions) =>
         this.getUploadSession(uploadSessionId, opts),
+    })
+
+    this.casePackages = Object.freeze({
+      list: (opts?: CasePackageRequestOptions) => this.listCasePackages(opts),
+      get: (
+        caseId: string,
+        version: string,
+        opts?: CasePackageRequestOptions,
+      ) => this.getCasePackage(caseId, version, opts),
+      getPreview: (
+        caseId: string,
+        version: string,
+        opts?: CasePackageRequestOptions,
+      ) => this.getCasePackagePreview(caseId, version, opts),
+      prepare: (
+        caseId: string,
+        version: string,
+        opts?: CasePackagePrepareOptions,
+      ) => this.prepareCasePackage(caseId, version, opts),
+      pause: (
+        caseId: string,
+        version: string,
+        opts?: CasePackageRequestOptions,
+      ) => this.pauseCasePackage(caseId, version, opts),
+      retry: (
+        caseId: string,
+        version: string,
+        opts?: CasePackageRetryOptions,
+      ) => this.retryCasePackage(caseId, version, opts),
+      verify: (
+        caseId: string,
+        version: string,
+        opts?: CasePackageRequestOptions,
+      ) => this.verifyCasePackage(caseId, version, opts),
     })
   }
 
@@ -9137,6 +9253,125 @@ export class MedicalSpatialClient {
       },
     )
     return ArtifactListResponseSchema.parse(json).data
+  }
+
+  private casePackageBasePath(caseId: string, version: string): string {
+    return `/v1/case-packages/${encodeURIComponent(caseId)}/${encodeURIComponent(version)}`
+  }
+
+  private async listCasePackages(
+    options?: CasePackageRequestOptions,
+  ): Promise<CasePackageListData> {
+    const { json } = await this.requestJson("/v1/case-packages", {
+      method: "GET",
+      signal: options?.signal,
+      operationId: "casePackages.list",
+    })
+    return CasePackageListResponseSchema.parse(json).data
+  }
+
+  private async getCasePackage(
+    caseId: string,
+    version: string,
+    options?: CasePackageRequestOptions,
+  ): Promise<CasePackageDetail> {
+    const { json } = await this.requestJson(
+      this.casePackageBasePath(caseId, version),
+      {
+        method: "GET",
+        signal: options?.signal,
+        operationId: "casePackages.get",
+      },
+    )
+    return CasePackageDetailResponseSchema.parse(json).data
+  }
+
+  private async getCasePackagePreview(
+    caseId: string,
+    version: string,
+    options?: CasePackageRequestOptions,
+  ): Promise<Uint8Array> {
+    const res = await this.fetchImpl(
+      `${this.baseUrl}${this.casePackageBasePath(caseId, version)}/preview`,
+      {
+        method: "GET",
+        headers: this.buildHeaders({ Accept: "image/png" }),
+        signal: options?.signal,
+      },
+    )
+    if (!res.ok) {
+      await this.throwForErrorResponse(res, "casePackages.preview")
+    }
+    return new Uint8Array(await res.arrayBuffer())
+  }
+
+  private async prepareCasePackage(
+    caseId: string,
+    version: string,
+    options?: CasePackagePrepareOptions,
+  ): Promise<CasePackageActionData> {
+    const { json } = await this.requestJson(
+      `${this.casePackageBasePath(caseId, version)}/prepare`,
+      {
+        method: "POST",
+        body: options?.wait !== undefined ? { wait: options.wait } : {},
+        signal: options?.signal,
+        operationId: "casePackages.prepare",
+      },
+    )
+    return CasePackageActionResponseSchema.parse(json).data
+  }
+
+  private async pauseCasePackage(
+    caseId: string,
+    version: string,
+    options?: CasePackageRequestOptions,
+  ): Promise<CasePackageActionData> {
+    const { json } = await this.requestJson(
+      `${this.casePackageBasePath(caseId, version)}/pause`,
+      {
+        method: "POST",
+        signal: options?.signal,
+        operationId: "casePackages.pause",
+      },
+    )
+    return CasePackageActionResponseSchema.parse(json).data
+  }
+
+  private async retryCasePackage(
+    caseId: string,
+    version: string,
+    options?: CasePackageRetryOptions,
+  ): Promise<CasePackageActionData> {
+    const body: Record<string, unknown> = {}
+    if (options?.clean !== undefined) body.clean = options.clean
+    if (options?.wait !== undefined) body.wait = options.wait
+    const { json } = await this.requestJson(
+      `${this.casePackageBasePath(caseId, version)}/retry`,
+      {
+        method: "POST",
+        body,
+        signal: options?.signal,
+        operationId: "casePackages.retry",
+      },
+    )
+    return CasePackageActionResponseSchema.parse(json).data
+  }
+
+  private async verifyCasePackage(
+    caseId: string,
+    version: string,
+    options?: CasePackageRequestOptions,
+  ): Promise<CasePackageActionData> {
+    const { json } = await this.requestJson(
+      `${this.casePackageBasePath(caseId, version)}/verify`,
+      {
+        method: "POST",
+        signal: options?.signal,
+        operationId: "casePackages.verify",
+      },
+    )
+    return CasePackageActionResponseSchema.parse(json).data
   }
 
   private async getArtifactRevision(
