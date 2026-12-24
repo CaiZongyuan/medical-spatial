@@ -61,6 +61,9 @@ import {
   type StudioAgentExternalPrompt,
 } from "@/components/StudioClinMeshAgentSidebar"
 import { StudioAgentPresenceOverlay } from "@/components/agent/StudioAgentPresenceOverlay"
+import type { OpenArtifactCardTarget } from "@/components/open-artifact/OpenArtifactCard"
+import { OpenArtifactFrame } from "@/components/open-artifact/OpenArtifactFrame"
+import { openOpenArtifact } from "@/lib/studio-open-artifact-api"
 import { StudioSettingsView } from "@/components/settings/StudioSettingsView"
 import type { StudioSettingsSectionId } from "@/components/settings/SettingsLayoutPrimitives"
 import { useStudioSettings } from "@/lib/studio-settings-store"
@@ -327,6 +330,12 @@ function StudioWorkbenchShell({
   const [agentSidebarRunning, setAgentSidebarRunning] = React.useState(false)
   const [agentExternalPrompt, setAgentExternalPrompt] =
     React.useState<StudioAgentExternalPrompt | null>(null)
+  const [agentExternalSessionSelect, setAgentExternalSessionSelect] =
+    React.useState<{ readonly sessionId: string; readonly nonce: number } | null>(null)
+  const [activeOpenArtifact, setActiveOpenArtifact] = React.useState<{
+    readonly target: OpenArtifactCardTarget
+    readonly embedOrigins: readonly string[]
+  } | null>(null)
   const [localAiSegSheetOpen, setLocalAiSegSheetOpen] = React.useState(false)
   const [agentPresence, setAgentPresence] = React.useState<StudioAgentPresenceState>({
     active: false,
@@ -3034,6 +3043,19 @@ function StudioWorkbenchShell({
               onRefreshWorkspace={() =>
                 void refreshWorkspace(undefined, { preserveCurrentRoute: true })
               }
+              onOpenArtifactTarget={(target, embedOrigins) => {
+                if (target.viewUrl) {
+                  setActiveOpenArtifact({ target, embedOrigins })
+                }
+              }}
+              onPromptInAgent={(promptText) => {
+                setAgentSidebarOpen(true)
+                setAgentExternalPrompt({
+                  nonce: Date.now(),
+                  text: promptText,
+                  attachSlice: false,
+                })
+              }}
             />
           ) : null}
 
@@ -3937,7 +3959,32 @@ function StudioWorkbenchShell({
             connection={connection}
             fetchImpl={fetchImpl}
             externalPrompt={agentExternalPrompt}
-            onOpenSettings={() => navigateToTopView("settings")}
+            externalSessionSelect={agentExternalSessionSelect}
+            activeOpenArtifactId={activeOpenArtifact?.target.artifactId ?? null}
+            onOpenArtifact={(target, embedOrigins) => {
+              if (target.viewUrl) {
+                setActiveOpenArtifact({ target, embedOrigins })
+                return
+              }
+              void openOpenArtifact(connection, target.artifactId, { fetchImpl })
+                .then((opened) => {
+                  setActiveOpenArtifact({
+                    target: {
+                      artifactId: opened.artifact.id,
+                      url: opened.artifact.url,
+                      viewUrl: opened.viewUrl,
+                      title: opened.artifact.title,
+                      artifactType: opened.artifact.type,
+                    },
+                    embedOrigins: opened.embedOrigins,
+                  })
+                })
+                .catch(() => undefined)
+            }}
+            onOpenSettings={(section) => {
+              if (section) setSettingsInitialSection(section)
+              navigateToTopView("settings")
+            }}
             onOpenLocalAiSegSheet={() => setLocalAiSegSheetOpen(true)}
             onStudyMutated={async () => {
               if (activeStudy) {
@@ -4104,6 +4151,54 @@ function StudioWorkbenchShell({
               }
             }}
           />
+          {activeOpenArtifact?.target.viewUrl ? (
+            <OpenArtifactFrame
+              artifactId={activeOpenArtifact.target.artifactId}
+              url={activeOpenArtifact.target.url}
+              viewUrl={activeOpenArtifact.target.viewUrl}
+              title={activeOpenArtifact.target.title}
+              artifactType={activeOpenArtifact.target.artifactType}
+              embedOrigins={activeOpenArtifact.embedOrigins}
+              agentName={studioBranding.productName}
+              onClose={() => setActiveOpenArtifact(null)}
+              onRefreshUrl={() => {
+                const targetId = activeOpenArtifact.target.artifactId
+                void openOpenArtifact(connection, targetId, { fetchImpl })
+                  .then((opened) => {
+                    setActiveOpenArtifact({
+                      target: {
+                        artifactId: opened.artifact.id,
+                        url: opened.artifact.url,
+                        viewUrl: opened.viewUrl,
+                        title: opened.artifact.title,
+                        artifactType: opened.artifact.type,
+                      },
+                      embedOrigins: opened.embedOrigins,
+                    })
+                  })
+                  .catch(() => undefined)
+              }}
+              onNewSession={(prompt) => {
+                setAgentSidebarOpen(true)
+                setAgentExternalPrompt({
+                  nonce: Date.now(),
+                  text: prompt,
+                  attachSlice: false,
+                })
+              }}
+              onOpenSession={(sessionId) => {
+                setAgentSidebarOpen(true)
+                setAgentExternalSessionSelect({
+                  sessionId,
+                  nonce: Date.now(),
+                })
+              }}
+              onCommentSent={(text) => {
+                if (!text.trim()) return
+                setAgentSidebarOpen(true)
+              }}
+            />
+          ) : null}
         </>
       ) : null}
 

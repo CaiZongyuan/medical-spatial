@@ -38,6 +38,12 @@ importers:
       '@medical-spatial/spatial':
         specifier: workspace:*
         version: link:../../packages/spatial
+      '@openartifactsai/harness-kit':
+        specifier: ^0.35.0
+        version: 0.35.0
+      '@openartifactsai/protocol':
+        specifier: ^0.35.0
+        version: 0.35.0
       hono:
         specifier: 5.0.3
         version: 5.0.3
@@ -78,6 +84,9 @@ importers:
       '@medical-spatial/study-modules':
         specifier: workspace:*
         version: link:../../packages/study-modules
+      '@openartifactsai/harness-kit':
+        specifier: ^0.35.0
+        version: 0.35.0
       '@tailwindcss/vite':
         specifier: ^4
         version: 4.3.5(vite@8.4.3(@types/node@24.19.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
@@ -1003,6 +1012,13 @@ packages:
   '@oozcitak/util@10.0.0':
     resolution: {integrity: sha512-hAX0pT/73190NLqBPPWSdBVGtbY6VOhWYK3qqHqtXQ1gK7kS2yz4+ivsN07hpJ6I3aeMtKP6J6npsEKOAzuTLA==}
     engines: {node: '>=20.0'}
+
+  '@openartifactsai/harness-kit@0.35.0':
+    resolution: {integrity: sha512-cYpISFAtMDq+Tf5EoADjKyCfm7KJUmoq8V/P84CMj9WBXNqPZjPTOp67HIgsd4T1LMpESxEnhqeHhbStjxMhdw==}
+    engines: {node: '>=22.18'}
+
+  '@openartifactsai/protocol@0.35.0':
+    resolution: {integrity: sha512-YbCBIeSUeaK1JZ5ldgmVoRPdgqkWe73ClOcHyZPtQ+ynfKglL+Lha+GVyGXXMAlIYp3Djv1v7nZ18F9RV6ZAxg==}
 
   '@opentelemetry/api@1.9.1':
     resolution: {integrity: sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q==}
@@ -3554,6 +3570,12 @@ snapshots:
       '@oozcitak/util': 10.0.0
 
   '@oozcitak/util@10.0.0': {}
+
+  '@openartifactsai/harness-kit@0.35.0':
+    dependencies:
+      '@openartifactsai/protocol': 0.35.0
+
+  '@openartifactsai/protocol@0.35.0': {}
 
   '@opentelemetry/api@1.9.1': {}
 

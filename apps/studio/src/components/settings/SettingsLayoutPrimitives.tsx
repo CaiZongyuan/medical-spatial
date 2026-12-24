@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge"
 export type StudioSettingsSectionId =
   | "agent-models"
   | "ai-segmentation"
+  | "open-artifact"
   | "agent-approvals"
   | "branding"
   | "appearance"
@@ -110,6 +111,30 @@ export const STUDIO_SETTINGS_SEARCH_INDEX: readonly StudioSettingsSearchItem[] =
       "名称",
       "预设",
       "权重",
+    ],
+  },
+  {
+    id: "open-artifact-enable",
+    section: "open-artifact",
+    anchor: "open-artifact-enable",
+    title: "Open Artifacts 协作画布（Slides / Sheets / Docs / Data / Motion / 双向评论唤醒）",
+    sectionLabel: "Open Artifacts",
+    keywords: [
+      "open-artifact",
+      "open-artifacts",
+      "artifact",
+      "slides",
+      "sheets",
+      "docs",
+      "whiteboard",
+      "motion",
+      "canvas",
+      "ppt",
+      "pptx",
+      "协作画布",
+      "演示文稿",
+      "作品库",
+      "守护进程",
     ],
   },
   {

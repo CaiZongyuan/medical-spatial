@@ -25,6 +25,13 @@ import {
   HostConnectRequestSchema,
   HostDisconnectRequestSchema,
   LlmByokProviderKindSchema,
+  OpenArtifactListFilesRequestSchema,
+  OpenArtifactReadFileRequestSchema,
+  OpenArtifactSessionAttachRequestSchema,
+  OpenArtifactSessionStatusRequestSchema,
+  type OpenArtifactSseEvent,
+  OpenArtifactToolCallRequestSchema,
+  OpenArtifactWriteFileRequestSchema,
   OperationExecuteRequestSchema,
   PutVolumeRequestSchema,
   type ResearchRunEventRecord,
@@ -39,7 +46,12 @@ import {
   type ServiceMode,
   SseEventEnvelopeSchema,
   SseResyncSnapshotSchema,
+  StudioAgentSessionForkRequestSchema,
+  StudioAgentSessionRenameRequestSchema,
+  StudioAgentSessionUpsertRequestSchema,
   TestLlmProviderRequestSchema,
+  UpdateOpenArtifactConfigRequestSchema,
+  UpdateOpenArtifactMetadataRequestSchema,
   UploadFileResponseSchema,
   UploadSessionCreateRequestSchema,
   UploadSessionResponseSchema,
@@ -128,6 +140,11 @@ import { probeSqlite } from "./sqlite-probe.js"
 import { WorkerManager, type WorkerManagerOptions } from "./worker-manager.js"
 import { WorkerScheduler } from "./worker-scheduler.js"
 import { StudioBrandingStore } from "./branding-store.js"
+import { StudioAgentSessionStore } from "./agent-session-store.js"
+import {
+  OpenArtifactService,
+  type OpenArtifactServiceOptions,
+} from "./open-artifact-service.js"
 import { registerStaticWebRoutes } from "./web-static.js"
 import { WorkspaceRegistry } from "./workspace-registry.js"
 
@@ -165,6 +182,11 @@ export interface ServerAppOptions {
   localCliEnv?: NodeJS.ProcessEnv
   llmCredentialStateDir?: string
   brandingStateDir?: string
+  agentSessionStateDir?: string
+  openArtifactStateDir?: string
+  openArtifact?: Partial<
+    Omit<OpenArtifactServiceOptions, "stateDir" | "workspaceDir" | "primaryWorkspaceId" | "sessionStore">
+  >
   llmFetchImpl?: typeof globalThis.fetch
   webDir?: string
   allowedEmbedOrigins?: readonly string[]
@@ -195,6 +217,8 @@ export interface ServerRuntime {
   casePackageManager: CasePackageManager
   casePackageInstantiator: CasePackageInstantiator
   aiRuntimeCoordinator: AiRuntimeCoordinator
+  agentSessionStore: StudioAgentSessionStore
+  openArtifactService: OpenArtifactService
   close(): Promise<void>
 }
 
@@ -786,6 +810,17 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     llmCredentialStateDir ??
     join(primaryWorkspaceDir, ".service")
   const brandingStore = new StudioBrandingStore(brandingStateDir)
+  const primaryWorkspaceId = workspaceRegistry.listWorkspaceIds()[0] ?? "default"
+  const agentSessionStore = new StudioAgentSessionStore(
+    options.agentSessionStateDir ?? brandingStateDir,
+  )
+  const openArtifactService = new OpenArtifactService({
+    stateDir: options.openArtifactStateDir ?? brandingStateDir,
+    workspaceDir: primaryWorkspaceDir,
+    primaryWorkspaceId,
+    sessionStore: agentSessionStore,
+    ...(options.openArtifact ?? {}),
+  })
   const agentLlmRuntime = new AgentLlmRuntime({
     localCli: {
       enabled: localCliEnabled,
@@ -5924,6 +5959,514 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     }
   })
 
+  // --- Studio Agent Durable Sessions (SQLite history, full-text search, fork, export & wakes) ---
+
+  const resolveAgentSessionWorkspaceId = (c: Context): string => {
+    const requested = c.req.query("workspaceId")?.trim()
+    if (requested) return requested
+    return workspaceRegistry.listWorkspaceIds()[0] ?? primaryWorkspaceId
+  }
+
+  app.get("/v1/agent/sessions", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const scopeKey = c.req.query("scopeKey")?.trim() || undefined
+      const q = c.req.query("q")?.trim() || ""
+      const limitRaw = Number(c.req.query("limit") ?? "")
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
+      const sessions = agentSessionStore.listSessions(wsId, { scopeKey, limit })
+      const matches = q
+        ? agentSessionStore.searchSessions(wsId, q, { scopeKey, limit })
+        : undefined
+      return c.json(
+        { ok: true, data: { sessions, ...(matches ? { matches } : {}) } },
+        200,
+      )
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/agent/sessions/:sessionId", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      const detail = agentSessionStore.getSession(wsId, sessionId)
+      if (!detail) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", `Agent session "${sessionId}" was not found.`)
+      }
+      return c.json({ ok: true, data: detail }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.put("/v1/agent/sessions/:sessionId", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      if (!sessionId || sessionId.length > 160) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Invalid sessionId.")
+      }
+      const parsed = await parseJsonBody(
+        c,
+        StudioAgentSessionUpsertRequestSchema,
+        "agent.sessions.upsert",
+      )
+      if (!parsed.ok) return parsed.response
+      const saved = agentSessionStore.upsertSession(wsId, sessionId, parsed.data)
+      return c.json({ ok: true, data: saved }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.patch("/v1/agent/sessions/:sessionId", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      const parsed = await parseJsonBody(
+        c,
+        StudioAgentSessionRenameRequestSchema,
+        "agent.sessions.rename",
+      )
+      if (!parsed.ok) return parsed.response
+      const updated = agentSessionStore.renameSession(wsId, sessionId, parsed.data.title)
+      return c.json({ ok: true, data: updated }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/agent/sessions/:sessionId/fork", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      const parsed = await parseJsonBody(
+        c,
+        StudioAgentSessionForkRequestSchema,
+        "agent.sessions.fork",
+      )
+      if (!parsed.ok) return parsed.response
+      const forked = agentSessionStore.forkSession(wsId, sessionId, parsed.data.title)
+      return c.json({ ok: true, data: forked }, 201)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.delete("/v1/agent/sessions/:sessionId", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      const deleted = agentSessionStore.deleteSession(wsId, sessionId)
+      if (!deleted) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", `Agent session "${sessionId}" was not found.`)
+      }
+      return c.json({ ok: true, data: { deleted: true, sessionId } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/agent/sessions/:sessionId/export", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      const exported = agentSessionStore.exportSessionMarkdown(wsId, sessionId)
+      return c.json({ ok: true, data: exported }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/agent/sessions/:sessionId/wakes/:wakeId/dismiss", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const wsId = resolveAgentSessionWorkspaceId(c)
+      const sessionId = c.req.param("sessionId").trim()
+      const wakeId = c.req.param("wakeId").trim()
+      const detail = agentSessionStore.dismissPendingWake(wsId, sessionId, wakeId)
+      return c.json({ ok: true, data: detail }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  // --- Open Artifacts Harness Integration (ClinMesh-aligned L2/L3/L4) ---
+
+  const captureOpenArtifactHostOrigin = (c: Context): void => {
+    openArtifactService.registerHostOrigin(c.req.header("origin"))
+    openArtifactService.registerHostOrigin(c.req.url)
+  }
+
+  app.get("/v1/open-artifact/status", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const data = await openArtifactService.getStatus({ probeConnect: true })
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.patch("/v1/open-artifact/config", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const parsed = await parseJsonBody(
+        c,
+        UpdateOpenArtifactConfigRequestSchema,
+        "openArtifact.config.update",
+      )
+      if (!parsed.ok) return parsed.response
+      const data = await openArtifactService.updateConfig(parsed.data)
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/daemon/start", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const data = await openArtifactService.startDaemon()
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/daemon/stop", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const data = await openArtifactService.stopDaemon()
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/daemon/restart", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const data = await openArtifactService.restartDaemon()
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/open-artifact/artifacts", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const data = await openArtifactService.listArtifacts()
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/artifacts/:id/open", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const id = c.req.param("id").trim()
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Invalid artifact id.")
+      }
+      const data = await openArtifactService.openArtifact(id)
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.patch("/v1/open-artifact/artifacts/:id", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const id = c.req.param("id").trim()
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Invalid artifact id.")
+      }
+      const parsed = await parseJsonBody(
+        c,
+        UpdateOpenArtifactMetadataRequestSchema,
+        "openArtifact.metadata.update",
+      )
+      if (!parsed.ok) return parsed.response
+      const artifact = await openArtifactService.updateArtifactMetadata(id, parsed.data)
+      return c.json({ ok: true, data: { artifact } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.delete("/v1/open-artifact/artifacts/:id", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const id = c.req.param("id").trim()
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Invalid artifact id.")
+      }
+      const data = await openArtifactService.deleteArtifact(id)
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/open-artifact/artifacts/:id/thumbnail", async (c) => {
+    try {
+      authenticate(c, authManager)
+      const id = c.req.param("id").trim()
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Invalid artifact id.")
+      }
+      const thumb = await openArtifactService.fetchArtifactThumbnail(id, c.req.query("v"))
+      if (!thumb) {
+        return c.json({ ok: false, error: { code: "RESOURCE_NOT_FOUND", message: "No thumbnail available", retryable: false } }, 404)
+      }
+      return new Response(Buffer.from(thumb.bytes), {
+        status: 200,
+        headers: {
+          "content-type": thumb.contentType,
+          "cache-control": "private, max-age=60",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+        },
+      })
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/tools/call", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const parsed = await parseJsonBody(
+        c,
+        OpenArtifactToolCallRequestSchema,
+        "openArtifact.tools.call",
+      )
+      if (!parsed.ok) return parsed.response
+      const data = await openArtifactService.callTool(
+        parsed.data.toolName,
+        parsed.data.args,
+        parsed.data.sessionId,
+        parsed.data.sessionTitle,
+      )
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/files/list", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        OpenArtifactListFilesRequestSchema,
+        "openArtifact.files.list",
+      )
+      if (!parsed.ok) return parsed.response
+      const entries = await openArtifactService.listArtifactFiles(
+        parsed.data.path,
+        parsed.data.sessionId,
+      )
+      return c.json({ ok: true, data: { entries } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/files/read", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        OpenArtifactReadFileRequestSchema,
+        "openArtifact.files.read",
+      )
+      if (!parsed.ok) return parsed.response
+      const file = await openArtifactService.readArtifactFile(
+        parsed.data.path,
+        parsed.data.sessionId,
+      )
+      return c.json({ ok: true, data: file }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/files/write", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        OpenArtifactWriteFileRequestSchema,
+        "openArtifact.files.write",
+      )
+      if (!parsed.ok) return parsed.response
+      const written = await openArtifactService.writeArtifactFile(
+        parsed.data.path,
+        parsed.data.content,
+        parsed.data.sessionId,
+      )
+      return c.json({ ok: true, data: written }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/sessions/attach", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+      const parsed = await parseJsonBody(
+        c,
+        OpenArtifactSessionAttachRequestSchema,
+        "openArtifact.sessions.attach",
+      )
+      if (!parsed.ok) return parsed.response
+      const data = await openArtifactService.attachSession(
+        parsed.data.sessionId,
+        parsed.data.title,
+        parsed.data.status ?? "idle",
+      )
+      return c.json({ ok: true, data }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.post("/v1/open-artifact/sessions/status", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      authenticate(c, authManager)
+      const parsed = await parseJsonBody(
+        c,
+        OpenArtifactSessionStatusRequestSchema,
+        "openArtifact.sessions.status",
+      )
+      if (!parsed.ok) return parsed.response
+      await openArtifactService.setSessionStatus(
+        parsed.data.sessionId,
+        parsed.data.status,
+      )
+      return c.json({ ok: true, data: { updated: true } }, 200)
+    } catch (err) {
+      return respondError(c, err)
+    }
+  })
+
+  app.get("/v1/open-artifact/events", (c) => {
+    try {
+      authenticate(c, authManager)
+      captureOpenArtifactHostOrigin(c)
+    } catch (err) {
+      return respondError(c, err)
+    }
+    c.header("Cache-Control", "no-cache, no-transform")
+    c.header("X-Accel-Buffering", "no")
+    return streamSSE(c, async (stream) => {
+      const controller = new AbortController()
+      let resolved = false
+      let resolveDone: (() => void) | null = null
+      const finish = () => {
+        if (resolved) return
+        resolved = true
+        controller.abort()
+        resolveDone?.()
+      }
+      c.req.raw.signal.addEventListener("abort", finish, { once: true })
+      stream.onAbort(finish)
+      activeSseCleanups.add(finish)
+
+      let writeChain = Promise.resolve()
+      const enqueue = (event: OpenArtifactSseEvent) => {
+        if (controller.signal.aborted) return
+        writeChain = writeChain
+          .then(async () => {
+            if (controller.signal.aborted) return
+            await stream.writeSSE({
+              event: event.type,
+              data: JSON.stringify(event),
+            })
+          })
+          .catch(() => undefined)
+      }
+
+      const initialStatus = await openArtifactService.getStatus({
+        probeConnect: true,
+      })
+      enqueue({
+        type: "state",
+        daemonState: initialStatus.daemonState,
+        daemonUrl: initialStatus.daemonUrl,
+        daemonVersion: initialStatus.daemonVersion,
+        daemonError: initialStatus.daemonError,
+        embedOrigins: initialStatus.embedOrigins,
+      })
+
+      const unsubscribe = openArtifactService.subscribe(enqueue)
+      const ping = setInterval(() => {
+        if (controller.signal.aborted) return
+        writeChain = writeChain
+          .then(async () => {
+            if (controller.signal.aborted) return
+            await stream.writeSSE({ event: "ping", data: "{}" })
+          })
+          .catch(() => undefined)
+      }, 20_000)
+
+      await new Promise<void>((res) => {
+        resolveDone = res
+        if (controller.signal.aborted) res()
+      })
+
+      clearInterval(ping)
+      unsubscribe()
+      activeSseCleanups.delete(finish)
+    })
+  })
+
   if (options.webDir) {
     registerStaticWebRoutes(app, {
       webDir: options.webDir,
@@ -5967,11 +6510,15 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     casePackageManager,
     casePackageInstantiator,
     aiRuntimeCoordinator,
+    agentSessionStore,
+    openArtifactService,
     async close() {
       for (const cleanup of [...activeSseCleanups]) {
         cleanup()
       }
       activeSseCleanups.clear()
+      openArtifactService.close()
+      agentSessionStore.close()
       await operationRegistry.close()
       await aiRuntimeCoordinator.close()
       await casePackageManager.close()

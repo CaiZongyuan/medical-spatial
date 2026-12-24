@@ -80,6 +80,8 @@ import {
   type StudioSettingsSectionId,
 } from "./SettingsLayoutPrimitives"
 import { AiSegmentationModelsSettings } from "./AiSegmentationModelsSettings"
+import { OpenArtifactSettingsSection } from "./OpenArtifactSettingsSection"
+import type { OpenArtifactCardTarget } from "@/components/open-artifact/OpenArtifactCard"
 import { BrandingSettingsSection } from "./BrandingSettingsSection"
 
 const BYOK_PROVIDER_ITEMS: readonly {
@@ -132,6 +134,11 @@ export interface StudioSettingsViewProps {
   readonly onOpenAgentSidebar: () => void
   readonly onOpenCasesDirectory: () => void
   readonly onRefreshWorkspace: () => void
+  readonly onOpenArtifactTarget?: (
+    target: OpenArtifactCardTarget,
+    embedOrigins: readonly string[],
+  ) => void
+  readonly onPromptInAgent?: (promptText: string) => void
 }
 
 export function StudioSettingsView({
@@ -146,6 +153,8 @@ export function StudioSettingsView({
   onOpenAgentSidebar,
   onOpenCasesDirectory,
   onRefreshWorkspace,
+  onOpenArtifactTarget,
+  onPromptInAgent,
 }: StudioSettingsViewProps) {
   const settings = useStudioSettings()
   const { theme, setTheme } = useTheme()
@@ -481,6 +490,11 @@ export function StudioSettingsView({
           id: "ai-segmentation",
           label: "AI 分割模型预设",
           icon: LayersIcon,
+        },
+        {
+          id: "open-artifact",
+          label: "Open Artifacts 画布",
+          icon: SparklesIcon,
         },
         {
           id: "agent-approvals",
@@ -1476,6 +1490,16 @@ export function StudioSettingsView({
               connection={connection}
               fetchImpl={fetchImpl}
               flashingAnchor={flashingAnchor}
+            />
+          ) : null}
+
+          {/* SECTION 1C: OPEN ARTIFACTS HARNESS & LIBRARY */}
+          {activeSection === "open-artifact" ? (
+            <OpenArtifactSettingsSection
+              connection={connection}
+              fetchImpl={fetchImpl}
+              onOpenArtifactTarget={onOpenArtifactTarget}
+              onPromptInAgent={onPromptInAgent}
             />
           ) : null}
 

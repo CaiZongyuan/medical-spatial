@@ -62,6 +62,8 @@
     "@medical-spatial/contracts": "workspace:*",
     "@medical-spatial/core": "workspace:*",
     "@medical-spatial/spatial": "workspace:*",
+    "@openartifactsai/harness-kit": "^0.35.0",
+    "@openartifactsai/protocol": "^0.35.0",
     "hono": "5.0.3"
   },
   "devDependencies": {

@@ -16,6 +16,7 @@
 import * as React from "react"
 import {
   ArrowDownIcon,
+  BellRingIcon,
   BotIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -24,9 +25,11 @@ import {
   CopyIcon,
   CpuIcon,
   CrosshairIcon,
+  ExternalLinkIcon,
   EyeIcon,
   GitForkIcon,
   ImagePlusIcon,
+  LayersIcon,
   LoaderCircleIcon,
   Maximize2Icon,
   MessageSquarePlusIcon,
@@ -55,14 +58,23 @@ import {
 } from "@medical-spatial/agent-sdk"
 import {
   AiRunSegmentationOutputSchema,
+  parseVerifiedOpenArtifactReceipt,
   sanitizePublicMessage,
   type AgentChatImageAttachment,
   type LlmLocalProviderSummary,
+  type OpenArtifactPendingWake,
+  type OpenArtifactStatusResponse,
+  type StudioAgentPersistedTurn,
+  type StudioAgentSessionDetail,
+  type StudioAgentSessionSearchMatch,
+  type StudioAgentSessionSummary,
+  type VerifiedOpenArtifactReceipt,
 } from "@medical-spatial/contracts"
 import type { AgentAction } from "@ui-sdk/react/agent"
 import { createStudioClient } from "@/lib/studio-core"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { StudioAgentHistoryMenu } from "@/components/agent/StudioAgentHistoryMenu"
 import { StudioContextInspectorOverlay } from "@/components/agent/StudioContextInspectorOverlay"
 import { StudioContextOccupancyRing } from "@/components/agent/StudioContextOccupancyRing"
 import { StudioMarkdownRenderer } from "@/components/agent/StudioMarkdownRenderer"
@@ -76,7 +88,36 @@ import {
   StudioWaitingLine,
   type StudioWaitingPhase,
 } from "@/components/agent/StudioWaitingLine"
+import {
+  OpenArtifactCard,
+  openArtifactTypeIcon,
+  type OpenArtifactCardTarget,
+} from "@/components/open-artifact/OpenArtifactCard"
+import type { StudioSettingsSectionId } from "@/components/settings/SettingsLayoutPrimitives"
 import { fetchLlmProviderCatalog } from "@/lib/studio-agent-providers-api"
+import {
+  deleteStudioAgentSession,
+  dismissStudioOpenArtifactWake,
+  exportStudioAgentSessionMarkdown,
+  forkStudioAgentSession,
+  getStudioAgentSession,
+  listStudioAgentSessions,
+  renameStudioAgentSession,
+  saveStudioAgentSession,
+} from "@/lib/studio-agent-sessions-api"
+import {
+  attachOpenArtifactSession,
+  callOpenArtifactTool,
+  findOpenArtifactTypeMeta,
+  formatOpenArtifactTypeLabel,
+  getOpenArtifactStatus,
+  listOpenArtifactFiles,
+  openOpenArtifact,
+  readOpenArtifactFile,
+  setOpenArtifactSessionStatus,
+  subscribeOpenArtifactEvents,
+  writeOpenArtifactFile,
+} from "@/lib/studio-open-artifact-api"
 import { StudioAgentSessionStorage } from "@/lib/studio-pi-orchestrator"
 import {
   DEFAULT_STUDIO_SIDEBAR_EGRESS_POLICY,
@@ -281,6 +322,7 @@ interface AgentChatTurn {
   readonly liveJob?: AgentLiveJobState
   readonly approval?: AgentApprovalPayload
   readonly artifact?: AgentArtifactPayload
+  readonly openArtifacts?: readonly VerifiedOpenArtifactReceipt[]
   readonly callId?: string
   readonly streaming?: boolean
   readonly startedAtMs?: number
@@ -348,17 +390,33 @@ function extractSteppedLines(thinkingText: string): readonly string[] {
 interface ScopedAgentSession {
   readonly id: string
   readonly title: string
+  readonly scopeKey?: string
   readonly forkedFrom?: string
   readonly turns: readonly AgentChatTurn[]
   readonly compactedSummary: string | null
   readonly modelCalls: readonly StudioModelCallRecord[]
   readonly contextEvents: readonly StudioContextEventRecord[]
+  readonly pendingOpenArtifactWakes?: readonly OpenArtifactPendingWake[]
+  readonly updatedAt?: string
+  readonly createdAt?: string
 }
 
+const OPEN_ARTIFACT_SYSTEM_PROMPT_GUIDANCE = [
+  "## Open Artifacts 协作画布能力（已连接本机守护进程）",
+  "当用户要求制作演示文稿（slides/PPT）、电子表格（sheets/Excel）、协同长文档（docs/Word）、数据看板（data）、无限白板（whiteboard）、界面画板（design）、动态短片（motion）或交互网页（page）时，你可以直接调用 Open Artifacts 工具完成：",
+  "1. 首次创建前可调用 `Artifact({ action: \"quickstart\", intent: \"...\" })` 了解类型规范，随后调用 `Artifact({ action: \"publish\", type: \"slides\" | \"sheets\" | \"docs\" | \"data\" | \"whiteboard\" | \"design\" | \"motion\" | \"page\", title: \"...\", files: { ... } })` 一步创建产物并获取 `url` / `root`；",
+  "2. 如需修改已有产物目录内的多个文件，可使用路径监禁工具 `oa_list_files`、`oa_read_file`、`oa_write_file`（仅允许访问产物 `<root>` 目录内文件，写完后编辑器会自动热刷新）；",
+  "3. 结合当前 Medical Spatial 检查中的真实分割体积（mL）、测距（mm）、层数与影像分析结论填充专业临床内容；严禁捏造未验证数值。",
+].join("\n")
+
 const SLASH_COMMANDS = [
+  { cmd: "/artifact slides ", desc: "用 Open Artifacts 创建 16:9 病例汇报演示文稿 (PPTX/PDF)" },
+  { cmd: "/artifact sheets ", desc: "用 Open Artifacts 创建影像定量统计电子表格 (XLSX/CSV)" },
+  { cmd: "/artifact docs ", desc: "用 Open Artifacts 编写协同阅片报告与术前方案文档 (DOCX/PDF)" },
+  { cmd: "/artifact data ", desc: "用 Open Artifacts 搭建病例指标与模型对比数据看板" },
   { cmd: "/context", desc: "打开双栏上下文检查器（8类构成 / 时间线 / 明细浏览器）" },
   { cmd: "/segment", desc: "打开本地 AI 自动分割配置面板" },
-  { cmd: "/settings", desc: "打开设置中心配置本地 Codex / Claude / Pi 或 BYOK 服务商" },
+  { cmd: "/settings", desc: "打开设置中心配置本地 Codex / Claude / Pi、BYOK 或 Open Artifacts" },
   { cmd: "/compact", desc: "压缩早期对话为结构化摘要，释放上下文窗口" },
   { cmd: "/side", desc: "打开独立侧边追问抽屉（不污染主会话）" },
   { cmd: "/case", desc: "跳转到案例目录与 uv 脚本运行面板" },
@@ -1113,7 +1171,13 @@ export interface StudioClinMeshAgentSidebarProps {
   readonly modelPixelAccessAuthorized?: boolean
   readonly onRuntimeEvent?: (event: AgentSessionEvent) => void
   readonly externalPrompt?: StudioAgentExternalPrompt | null
-  readonly onOpenSettings?: () => void
+  readonly externalSessionSelect?: { readonly sessionId: string; readonly nonce: number } | null
+  readonly activeOpenArtifactId?: string | null
+  readonly onOpenArtifact?: (
+    target: OpenArtifactCardTarget,
+    embedOrigins: readonly string[],
+  ) => void
+  readonly onOpenSettings?: (section?: StudioSettingsSectionId) => void
   readonly onOpenLocalAiSegSheet?: () => void
   readonly onStudyMutated?: () => Promise<void> | void
   readonly onCollapse: () => void
@@ -1151,6 +1215,9 @@ export function StudioClinMeshAgentSidebar({
   modelPixelAccessAuthorized,
   onRuntimeEvent,
   externalPrompt,
+  externalSessionSelect,
+  activeOpenArtifactId = null,
+  onOpenArtifact,
   onOpenSettings,
   onOpenLocalAiSegSheet,
   onStudyMutated,
@@ -1292,6 +1359,19 @@ export function StudioClinMeshAgentSidebar({
   const [activeSessionByScope, setActiveSessionByScope] = React.useState<
     Record<string, string>
   >({})
+  const [allServerSessions, setAllServerSessions] = React.useState<
+    readonly StudioAgentSessionSummary[]
+  >([])
+  const hydratedScopesRef = React.useRef<Set<string>>(new Set())
+  const hydratedSessionIdsRef = React.useRef<Set<string>>(new Set())
+  const lastExternalSessionNonceRef = React.useRef<number>(0)
+
+  const [openArtifactStatus, setOpenArtifactStatus] =
+    React.useState<OpenArtifactStatusResponse | null>(null)
+  const openArtifactStatusRef = React.useRef<OpenArtifactStatusResponse | null>(null)
+  openArtifactStatusRef.current = openArtifactStatus
+  const onOpenArtifactRef = React.useRef(onOpenArtifact)
+  onOpenArtifactRef.current = onOpenArtifact
 
   const [composerText, setComposerText] = React.useState("")
   const [attachedImages, setAttachedImages] = React.useState<readonly AgentChatImageAttachment[]>([])
@@ -1305,7 +1385,9 @@ export function StudioClinMeshAgentSidebar({
   const [copiedTurnId, setCopiedTurnId] = React.useState<string | null>(null)
   const [isAtBottom, setIsAtBottom] = React.useState(true)
 
-  const [openMenu, setOpenMenu] = React.useState<"none" | "capabilities" | "history" | "more">("none")
+  const [openMenu, setOpenMenu] = React.useState<
+    "none" | "capabilities" | "history" | "artifacts" | "more"
+  >("none")
   const [contextOpen, setContextOpen] = React.useState(false)
   const [sideChatOpen, setSideChatOpen] = React.useState(false)
   const [sideChatInput, setSideChatInput] = React.useState("")
@@ -1568,16 +1650,625 @@ export function StudioClinMeshAgentSidebar({
     window.addEventListener("mouseup", onUp)
   }
 
+  const detailToScopedSession = React.useCallback(
+    (detail: StudioAgentSessionDetail): ScopedAgentSession => ({
+      id: detail.session.sessionId,
+      title: detail.session.title,
+      scopeKey: detail.session.scopeKey,
+      ...(detail.session.forkedFromSessionId
+        ? { forkedFrom: detail.session.forkedFromSessionId }
+        : {}),
+      turns: detail.turns as unknown as readonly AgentChatTurn[],
+      compactedSummary: detail.compactedSummary ?? null,
+      modelCalls: detail.modelCalls as unknown as readonly StudioModelCallRecord[],
+      contextEvents: detail.contextEvents as unknown as readonly StudioContextEventRecord[],
+      pendingOpenArtifactWakes: detail.pendingOpenArtifactWakes ?? [],
+      createdAt: detail.session.createdAt,
+      updatedAt: detail.session.updatedAt,
+    }),
+    [],
+  )
+
+  const mergeServerSummary = React.useCallback((summary: StudioAgentSessionSummary) => {
+    setAllServerSessions((prev) => {
+      const filtered = prev.filter((item) => item.sessionId !== summary.sessionId)
+      return [summary, ...filtered].sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt),
+      )
+    })
+  }, [])
+
+  const persistSessionToServer = React.useCallback(
+    async (
+      targetScopeKey: string,
+      session: ScopedAgentSession,
+      meta?: {
+        readonly projectId?: string | null
+        readonly studyId?: string | null
+        readonly modelId?: string | null
+      },
+    ): Promise<void> => {
+      const conn = connectionRef.current
+      if (!conn || !conn.baseUrl) return
+      try {
+        const saved = await saveStudioAgentSession(
+          conn,
+          session.id,
+          {
+            scopeKey: session.scopeKey || targetScopeKey,
+            projectId: meta?.projectId ?? viewContextRef.current.activeProjectId ?? null,
+            studyId: meta?.studyId ?? viewContextRef.current.study?.volumeId ?? null,
+            title: session.title,
+            forkedFromSessionId: session.forkedFrom ?? null,
+            modelId: meta?.modelId ?? agentSettings.modelId ?? null,
+            turns: session.turns as unknown as StudioAgentPersistedTurn[],
+            compactedSummary: session.compactedSummary,
+            modelCalls: session.modelCalls as unknown as Array<Record<string, unknown>>,
+            contextEvents: session.contextEvents as unknown as Array<Record<string, unknown>>,
+          },
+          { fetchImpl },
+        )
+        hydratedSessionIdsRef.current.add(saved.session.sessionId)
+        mergeServerSummary(saved.session)
+      } catch {
+        // Non-fatal in offline/mock test runs without session persistence mounted
+      }
+    },
+    [agentSettings.modelId, fetchImpl, mergeServerSummary],
+  )
+
+  // Hydrate durable SQLite agent session history from server (survives refresh, restart, and port changes!)
+  React.useEffect(() => {
+    if (!open || !connectionBaseUrl) return
+    const conn = connectionRef.current
+    if (!conn) return
+    const ctrl = new AbortController()
+    const scopeNow = scopeKey
+
+    void (async () => {
+      try {
+        const listRes = await listStudioAgentSessions(conn, {
+          limit: 100,
+          fetchImpl,
+          signal: ctrl.signal,
+        })
+        if (ctrl.signal.aborted) return
+        setAllServerSessions(listRes.sessions)
+
+        const matchingScope = listRes.sessions.filter((s) => s.scopeKey === scopeNow)
+        if (matchingScope.length === 0 || hydratedScopesRef.current.has(scopeNow)) {
+          return
+        }
+        hydratedScopesRef.current.add(scopeNow)
+
+        const latestSummary = matchingScope[0]!
+        const latestDetail = await getStudioAgentSession(
+          conn,
+          latestSummary.sessionId,
+          { fetchImpl, signal: ctrl.signal },
+        ).catch(() => null)
+        if (ctrl.signal.aborted) return
+
+        const hydratedList: ScopedAgentSession[] = matchingScope.map((summary) => {
+          if (latestDetail && summary.sessionId === latestDetail.session.sessionId) {
+            hydratedSessionIdsRef.current.add(summary.sessionId)
+            return detailToScopedSession(latestDetail)
+          }
+          return {
+            id: summary.sessionId,
+            title: summary.title,
+            scopeKey: summary.scopeKey,
+            ...(summary.forkedFromSessionId
+              ? { forkedFrom: summary.forkedFromSessionId }
+              : {}),
+            turns: [],
+            compactedSummary: null,
+            modelCalls: [],
+            contextEvents: [],
+            createdAt: summary.createdAt,
+            updatedAt: summary.updatedAt,
+          }
+        })
+
+        setSessionsByScope((prev) => {
+          const cur = prev[scopeNow]
+          // Don't overwrite an already active in-memory conversation with turns
+          if (cur && cur.some((s) => s.turns.length > 0)) {
+            const curIds = new Set(cur.map((s) => s.id))
+            const additions = hydratedList.filter((s) => !curIds.has(s.id))
+            return additions.length > 0
+              ? { ...prev, [scopeNow]: [...cur, ...additions] }
+              : prev
+          }
+          return { ...prev, [scopeNow]: hydratedList }
+        })
+        setActiveSessionByScope((prev) =>
+          prev[scopeNow] ? prev : { ...prev, [scopeNow]: latestSummary.sessionId },
+        )
+      } catch {
+        // Non-fatal when server session routes are unavailable in minimal mocks
+      }
+    })()
+
+    return () => {
+      ctrl.abort()
+    }
+  }, [
+    open,
+    connectionBaseUrl,
+    connectionSessionToken,
+    connectionToken,
+    scopeKey,
+    fetchImpl,
+    detailToScopedSession,
+  ])
+
+  // Subscribe to Open Artifacts daemon status, host-open, artifact changes & two-way wakes
+  React.useEffect(() => {
+    if (!open || !connectionBaseUrl) return
+    const conn = connectionRef.current
+    if (!conn) return
+    const ctrl = new AbortController()
+
+    void getOpenArtifactStatus(conn, { fetchImpl, signal: ctrl.signal })
+      .then((st) => {
+        if (!ctrl.signal.aborted) setOpenArtifactStatus(st)
+      })
+      .catch(() => undefined)
+
+    const unsubscribe = subscribeOpenArtifactEvents(conn, {
+      fetchImpl,
+      onEvent: (evt) => {
+        if (evt.type === "state") {
+          setOpenArtifactStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  daemonState: evt.daemonState,
+                  daemonUrl: evt.daemonUrl,
+                  daemonVersion: evt.daemonVersion ?? prev.daemonVersion,
+                  daemonError: evt.daemonError,
+                  embedOrigins: evt.embedOrigins,
+                }
+              : prev,
+          )
+        } else if (evt.type === "host-open") {
+          onOpenArtifactRef.current?.(
+            {
+              artifactId: evt.artifactId,
+              url: evt.url,
+              viewUrl: evt.viewUrl,
+              title: evt.title,
+              artifactType: evt.artifactType ?? "page",
+            },
+            evt.embedOrigins,
+          )
+        } else if (evt.type === "artifact-changed") {
+          void getOpenArtifactStatus(conn, { fetchImpl })
+            .then((st) => setOpenArtifactStatus(st))
+            .catch(() => undefined)
+        } else if (evt.type === "wake") {
+          const wake = evt.wake
+          setSessionsByScope((prev) => {
+            const next: Record<string, readonly ScopedAgentSession[]> = {}
+            let matched = false
+            for (const [k, list] of Object.entries(prev)) {
+              next[k] = list.map((s) => {
+                if (s.id !== wake.sessionId) return s
+                matched = true
+                const existing = s.pendingOpenArtifactWakes ?? []
+                if (existing.some((w) => w.wakeId === wake.wakeId)) return s
+                return {
+                  ...s,
+                  pendingOpenArtifactWakes: [...existing, wake],
+                }
+              })
+            }
+            return matched ? next : prev
+          })
+          setAllServerSessions((prev) =>
+            prev.map((s) =>
+              s.sessionId === wake.sessionId
+                ? { ...s, pendingWakeCount: s.pendingWakeCount + 1 }
+                : s,
+            ),
+          )
+        }
+      },
+    })
+
+    return () => {
+      ctrl.abort()
+      unsubscribe()
+    }
+  }, [
+    open,
+    connectionBaseUrl,
+    connectionSessionToken,
+    connectionToken,
+    fetchImpl,
+  ])
+
+  const handleSelectHistorySession = React.useCallback(
+    async (sessionId: string) => {
+      const conn = connectionRef.current
+      let targetScope = scopeKey
+      const foundInMemory = Object.entries(sessionsByScope).find(([, list]) =>
+        list.some((s) => s.id === sessionId),
+      )
+      if (foundInMemory) {
+        targetScope = foundInMemory[0]
+      }
+      if (conn && !hydratedSessionIdsRef.current.has(sessionId)) {
+        try {
+          const detail = await getStudioAgentSession(conn, sessionId, { fetchImpl })
+          hydratedSessionIdsRef.current.add(sessionId)
+          const hydrated = detailToScopedSession(detail)
+          targetScope = scopeKey
+          setSessionsByScope((prev) => {
+            const cur = prev[targetScope] ?? []
+            const exists = cur.some((s) => s.id === sessionId)
+            return {
+              ...prev,
+              [targetScope]: exists
+                ? cur.map((s) => (s.id === sessionId ? hydrated : s))
+                : [hydrated, ...cur],
+            }
+          })
+          mergeServerSummary(detail.session)
+        } catch {
+          // fallback to in-memory session
+        }
+      }
+      setActiveSessionByScope((prev) => ({ ...prev, [scopeKey]: sessionId }))
+    },
+    [scopeKey, sessionsByScope, fetchImpl, detailToScopedSession, mergeServerSummary],
+  )
+
+  React.useEffect(() => {
+    if (
+      !externalSessionSelect ||
+      externalSessionSelect.nonce === lastExternalSessionNonceRef.current
+    ) {
+      return
+    }
+    lastExternalSessionNonceRef.current = externalSessionSelect.nonce
+    void handleSelectHistorySession(externalSessionSelect.sessionId)
+  }, [externalSessionSelect, handleSelectHistorySession])
+
+  const handleSearchHistorySessions = React.useCallback(
+    async (
+      query: string,
+      mode: "scope" | "all",
+    ): Promise<readonly StudioAgentSessionSearchMatch[]> => {
+      const conn = connectionRef.current
+      if (conn) {
+        try {
+          const res = await listStudioAgentSessions(conn, {
+            q: query,
+            scopeKey: mode === "scope" ? scopeKey : undefined,
+            limit: 30,
+            fetchImpl,
+          })
+          if (res.matches) return res.matches
+        } catch {
+          // fallback to local in-memory search
+        }
+      }
+      const lower = query.trim().toLowerCase()
+      if (!lower) return []
+      const pool =
+        mode === "scope"
+          ? scopeSessions
+          : Object.values(sessionsByScope).flat()
+      const hits: StudioAgentSessionSearchMatch[] = []
+      for (const s of pool) {
+        const summary: StudioAgentSessionSummary = {
+          sessionId: s.id,
+          scopeKey: s.scopeKey ?? scopeKey,
+          workspaceId: viewContext.workspaceId || "default",
+          projectId: viewContext.activeProjectId ?? null,
+          studyId: viewContext.study?.volumeId ?? null,
+          title: s.title,
+          forkedFromSessionId: s.forkedFrom ?? null,
+          turnCount: s.turns.length,
+          lastMessagePreview: s.turns.at(-1)?.text.slice(0, 120) ?? "",
+          modelId: agentSettings.modelId,
+          pendingWakeCount: s.pendingOpenArtifactWakes?.length ?? 0,
+          createdAt: s.createdAt ?? new Date().toISOString(),
+          updatedAt: s.updatedAt ?? new Date().toISOString(),
+        }
+        if (s.title.toLowerCase().includes(lower)) {
+          hits.push({ session: summary, matchedIn: "title", snippet: s.title })
+          continue
+        }
+        const hitTurn = s.turns.find((t) => t.text.toLowerCase().includes(lower))
+        if (hitTurn) {
+          hits.push({
+            session: summary,
+            matchedIn: "content",
+            snippet: hitTurn.text.slice(0, 140),
+          })
+        }
+      }
+      return hits
+    },
+    [
+      scopeKey,
+      fetchImpl,
+      scopeSessions,
+      sessionsByScope,
+      viewContext.workspaceId,
+      viewContext.activeProjectId,
+      viewContext.study?.volumeId,
+      agentSettings.modelId,
+    ],
+  )
+
+  const handleRenameHistorySession = React.useCallback(
+    async (sessionId: string, title: string) => {
+      const clean = title.trim()
+      if (!clean) return
+      setSessionsByScope((prev) => {
+        const next: Record<string, readonly ScopedAgentSession[]> = {}
+        for (const [k, list] of Object.entries(prev)) {
+          next[k] = list.map((s) => (s.id === sessionId ? { ...s, title: clean } : s))
+        }
+        return next
+      })
+      setAllServerSessions((prev) =>
+        prev.map((s) => (s.sessionId === sessionId ? { ...s, title: clean } : s)),
+      )
+      const conn = connectionRef.current
+      if (conn) {
+        try {
+          const updated = await renameStudioAgentSession(conn, sessionId, clean, {
+            fetchImpl,
+          })
+          mergeServerSummary(updated.session)
+        } catch {
+          // non-fatal
+        }
+      }
+    },
+    [fetchImpl, mergeServerSummary],
+  )
+
+  const handleForkHistorySession = React.useCallback(
+    async (sessionId: string) => {
+      const conn = connectionRef.current
+      if (conn) {
+        try {
+          const forkedDetail = await forkStudioAgentSession(conn, sessionId, undefined, {
+            fetchImpl,
+          })
+          const forked = detailToScopedSession(forkedDetail)
+          hydratedSessionIdsRef.current.add(forked.id)
+          setSessionsByScope((prev) => ({
+            ...prev,
+            [scopeKey]: [forked, ...(prev[scopeKey] ?? scopeSessions)],
+          }))
+          setActiveSessionByScope((prev) => ({ ...prev, [scopeKey]: forked.id }))
+          mergeServerSummary(forkedDetail.session)
+          return
+        } catch {
+          // fallback to local fork below
+        }
+      }
+      const source = scopeSessions.find((s) => s.id === sessionId) ?? activeSession
+      const nextId = `fork-${Date.now()}`
+      const forked: ScopedAgentSession = {
+        id: nextId,
+        title: `${source.title} (分支)`,
+        scopeKey,
+        forkedFrom: source.id,
+        turns: [...source.turns],
+        compactedSummary: source.compactedSummary,
+        modelCalls: [...source.modelCalls],
+        contextEvents: [...source.contextEvents],
+        updatedAt: new Date().toISOString(),
+      }
+      setSessionsByScope((prev) => ({
+        ...prev,
+        [scopeKey]: [forked, ...(prev[scopeKey] ?? scopeSessions)],
+      }))
+      setActiveSessionByScope((prev) => ({ ...prev, [scopeKey]: nextId }))
+      void persistSessionToServer(scopeKey, forked)
+    },
+    [
+      scopeKey,
+      scopeSessions,
+      activeSession,
+      fetchImpl,
+      detailToScopedSession,
+      mergeServerSummary,
+      persistSessionToServer,
+    ],
+  )
+
+  const handleDeleteHistorySession = React.useCallback(
+    async (sessionId: string) => {
+      const conn = connectionRef.current
+      if (conn) {
+        await deleteStudioAgentSession(conn, sessionId, { fetchImpl }).catch(
+          () => undefined,
+        )
+      }
+      hydratedSessionIdsRef.current.delete(sessionId)
+      setAllServerSessions((prev) =>
+        prev.filter((s) => s.sessionId !== sessionId),
+      )
+      setSessionsByScope((prev) => {
+        const next: Record<string, readonly ScopedAgentSession[]> = {}
+        for (const [k, list] of Object.entries(prev)) {
+          next[k] = list.filter((s) => s.id !== sessionId)
+        }
+        return next
+      })
+      setActiveSessionByScope((prev) => {
+        if (prev[scopeKey] !== sessionId) return prev
+        const remaining = (sessionsByScope[scopeKey] ?? []).filter(
+          (s) => s.id !== sessionId,
+        )
+        const copy = { ...prev }
+        if (remaining[0]) {
+          copy[scopeKey] = remaining[0].id
+        } else {
+          delete copy[scopeKey]
+        }
+        return copy
+      })
+    },
+    [fetchImpl, scopeKey, sessionsByScope],
+  )
+
+  const handleExportHistorySession = React.useCallback(
+    async (sessionId: string) => {
+      const conn = connectionRef.current
+      let filename = `${sessionId}.md`
+      let markdown = ""
+      if (conn) {
+        try {
+          const exported = await exportStudioAgentSessionMarkdown(conn, sessionId, {
+            fetchImpl,
+          })
+          filename = exported.filename
+          markdown = exported.markdown
+        } catch {
+          // fallback below
+        }
+      }
+      if (!markdown) {
+        const target =
+          scopeSessions.find((s) => s.id === sessionId) ?? activeSession
+        filename = `${target.title.replace(/[^\w\u4e00-\u9fff-]+/g, "-") || target.id}.md`
+        markdown = [
+          `# ${target.title}`,
+          "",
+          ...target.turns.flatMap((t) => [
+            `## ${t.role === "user" ? "用户" : "助手"} (${t.timestamp})`,
+            "",
+            t.text,
+            "",
+          ]),
+        ].join("\n")
+      }
+      if (typeof document !== "undefined" && typeof URL !== "undefined") {
+        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement("a")
+        a.href = url
+        a.download = filename
+        a.click()
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    },
+    [fetchImpl, scopeSessions, activeSession],
+  )
+
+  const handleDismissWake = React.useCallback(
+    async (sessionId: string, wakeId: string) => {
+      setSessionsByScope((prev) => {
+        const next: Record<string, readonly ScopedAgentSession[]> = {}
+        for (const [k, list] of Object.entries(prev)) {
+          next[k] = list.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  pendingOpenArtifactWakes: (
+                    s.pendingOpenArtifactWakes ?? []
+                  ).filter((w) => w.wakeId !== wakeId),
+                }
+              : s,
+          )
+        }
+        return next
+      })
+      setAllServerSessions((prev) =>
+        prev.map((s) =>
+          s.sessionId === sessionId
+            ? { ...s, pendingWakeCount: Math.max(0, s.pendingWakeCount - 1) }
+            : s,
+        ),
+      )
+      const conn = connectionRef.current
+      if (conn) {
+        await dismissStudioOpenArtifactWake(conn, sessionId, wakeId, {
+          fetchImpl,
+        }).catch(() => undefined)
+      }
+    },
+    [fetchImpl],
+  )
+
+  const scopeHistorySummaries = React.useMemo<readonly StudioAgentSessionSummary[]>(() => {
+    const byId = new Map<string, StudioAgentSessionSummary>()
+    for (const s of allServerSessions) {
+      if (s.scopeKey === scopeKey) {
+        byId.set(s.sessionId, s)
+      }
+    }
+    for (const local of scopeSessions) {
+      if (local.turns.length === 0 && !byId.has(local.id)) continue
+      const existing = byId.get(local.id)
+      byId.set(local.id, {
+        sessionId: local.id,
+        scopeKey: local.scopeKey ?? scopeKey,
+        workspaceId: existing?.workspaceId ?? (viewContext.workspaceId || "default"),
+        projectId: existing?.projectId ?? viewContext.activeProjectId ?? null,
+        studyId: existing?.studyId ?? viewContext.study?.volumeId ?? null,
+        title: local.title,
+        forkedFromSessionId: local.forkedFrom ?? existing?.forkedFromSessionId ?? null,
+        turnCount: Math.max(local.turns.length, existing?.turnCount ?? 0),
+        lastMessagePreview:
+          local.turns.at(-1)?.text.replace(/\s+/g, " ").trim().slice(0, 140) ||
+          existing?.lastMessagePreview ||
+          "",
+        modelId: existing?.modelId ?? agentSettings.modelId,
+        pendingWakeCount:
+          local.pendingOpenArtifactWakes?.length ?? existing?.pendingWakeCount ?? 0,
+        createdAt: local.createdAt ?? existing?.createdAt ?? new Date().toISOString(),
+        updatedAt: local.updatedAt ?? existing?.updatedAt ?? new Date().toISOString(),
+      })
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt),
+    )
+  }, [
+    allServerSessions,
+    scopeKey,
+    scopeSessions,
+    viewContext.workspaceId,
+    viewContext.activeProjectId,
+    viewContext.study?.volumeId,
+    agentSettings.modelId,
+  ])
+
+  const allHistorySummaries = React.useMemo<readonly StudioAgentSessionSummary[]>(() => {
+    const byId = new Map<string, StudioAgentSessionSummary>()
+    for (const s of allServerSessions) byId.set(s.sessionId, s)
+    for (const s of scopeHistorySummaries) byId.set(s.sessionId, s)
+    return Array.from(byId.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt),
+    )
+  }, [allServerSessions, scopeHistorySummaries])
+
   const startNewSession = () => {
     const nextId = `sess-${Date.now()}`
+    const nowIso = new Date().toISOString()
     const nextSession: ScopedAgentSession = {
       id: nextId,
       title: `${scopeTitle} #${scopeSessions.length + 1}`,
+      scopeKey,
       turns: [],
       compactedSummary: null,
       modelCalls: [],
       contextEvents: [],
+      pendingOpenArtifactWakes: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
     }
+    hydratedSessionIdsRef.current.add(nextId)
     setSessionsByScope((prev) => ({
       ...prev,
       [scopeKey]: [nextSession, ...(prev[scopeKey] ?? scopeSessions)],
@@ -1587,22 +2278,8 @@ export function StudioClinMeshAgentSidebar({
   }
 
   const forkCurrentSession = () => {
-    const nextId = `fork-${Date.now()}`
-    const forked: ScopedAgentSession = {
-      id: nextId,
-      title: `${activeSession.title} (分支)`,
-      forkedFrom: activeSession.id,
-      turns: [...activeSession.turns],
-      compactedSummary: activeSession.compactedSummary,
-      modelCalls: [...activeSession.modelCalls],
-      contextEvents: [...activeSession.contextEvents],
-    }
-    setSessionsByScope((prev) => ({
-      ...prev,
-      [scopeKey]: [forked, ...(prev[scopeKey] ?? scopeSessions)],
-    }))
-    setActiveSessionByScope((prev) => ({ ...prev, [scopeKey]: nextId }))
     setOpenMenu("none")
+    void handleForkHistorySession(activeSession.id)
   }
 
   const handleCompactContext = React.useCallback(() => {
@@ -2104,6 +2781,26 @@ export function StudioClinMeshAgentSidebar({
       return
     }
 
+    let normalizedPrompt = trimmed
+    if (/^\/artifact(?:\s|$)/i.test(trimmed)) {
+      const rest = trimmed.replace(/^\/artifact\s*/i, "").trim()
+      const parts = rest.split(/\s+/)
+      const maybeType = parts[0]?.toLowerCase() ?? ""
+      const typeMeta = findOpenArtifactTypeMeta(maybeType)
+      if (typeMeta) {
+        const userTopic = parts.slice(1).join(" ").trim()
+        normalizedPrompt = userTopic
+          ? `${typeMeta.zhPrompt}${userTopic}`
+          : `${typeMeta.zhPrompt}请结合当前检查影像和定量结果生成内容`
+      } else if (rest) {
+        normalizedPrompt = `请使用 Open Artifacts 为我制作：${rest}`
+      } else {
+        setOpenMenu("artifacts")
+        setComposerText("")
+        return
+      }
+    }
+
     // Only attach CT slice upfront when explicitly triggered (e.g. spatial anchor handoff or opt-in setting).
     // Normally the Agent autonomously calls `vision_inspect_slice` / `vision_inspect_multislice` on demand!
     const effectiveImages: AgentChatImageAttachment[] = [...manualImages]
@@ -2122,7 +2819,7 @@ export function StudioClinMeshAgentSidebar({
     }
 
     const effectivePrompt =
-      trimmed || "请结合我附带的医学影像/截图进行详细观察与分析。"
+      normalizedPrompt || "请结合我附带的医学影像/截图进行详细观察与分析。"
     const turnToken = ++runTokenRef.current
     const turnScopeKey = scopeKey
     const turnUiSessionId = activeSession.id
@@ -2221,12 +2918,20 @@ export function StudioClinMeshAgentSidebar({
     let liveJob: AgentLiveJobState | undefined
     let approval: AgentApprovalPayload | undefined
     let artifact: AgentArtifactPayload | undefined
+    const createdOpenArtifacts: VerifiedOpenArtifactReceipt[] = []
     let providerUsage: { promptTokens: number; completionTokens: number; cacheReadTokens?: number } | null = null
     let measuredTtftMs: number | undefined
     let measuredTps: number | undefined
     let resolvedModelName = agentSettings.modelId
     let abortedMidStream = false
     let llmErrorMessage: string | null = null
+
+    const oaStatusNow = openArtifactStatusRef.current
+    const openArtifactToolsActive = Boolean(
+      connection &&
+        oaStatusNow?.config.enabled &&
+        (oaStatusNow.daemonState === "connected" || oaStatusNow.runtimeAvailable),
+    )
 
     const shouldInvokeServerLlm =
       connection !== undefined &&
@@ -2244,10 +2949,21 @@ export function StudioClinMeshAgentSidebar({
           "Medical Spatial Studio",
           studioBranding.productName,
         ),
+        ...(openArtifactToolsActive ? [OPEN_ARTIFACT_SYSTEM_PROMPT_GUIDANCE] : []),
         `当前实时 PlatformViewContext:\n${JSON.stringify(viewContextRef.current)}`,
         ...(humanDeltaCtx.summaryText ? [humanDeltaCtx.summaryText] : []),
         ...(activeSession.compactedSummary ? [activeSession.compactedSummary] : []),
       ].join("\n\n")
+
+      if (openArtifactToolsActive) {
+        void attachOpenArtifactSession(
+          connection,
+          turnUiSessionId,
+          activeSession.title,
+          "running",
+          { fetchImpl },
+        )
+      }
 
       let runtimeStorage = runtimeStorageBySessionRef.current.get(turnUiSessionId)
       if (!runtimeStorage) {
@@ -2970,6 +3686,194 @@ export function StudioClinMeshAgentSidebar({
           }
         }
 
+        if (
+          fnName === "Artifact" ||
+          fnName === "ArtifactData" ||
+          fnName === "ArtifactComments"
+        ) {
+          try {
+            const oaRes = await callOpenArtifactTool(
+              connection,
+              {
+                toolName: fnName,
+                args: parsedArgs,
+                sessionId: turnUiSessionId,
+                sessionTitle: activeSession.title,
+              },
+              { fetchImpl, signal: ctrl.signal },
+            )
+            const receipt =
+              oaRes.receipt ?? parseVerifiedOpenArtifactReceipt(oaRes.text)
+            if (receipt) {
+              const existingIdx = createdOpenArtifacts.findIndex(
+                (item) => item.artifactId === receipt.artifactId,
+              )
+              if (existingIdx >= 0) {
+                createdOpenArtifacts[existingIdx] = receipt
+              } else {
+                createdOpenArtifacts.push(receipt)
+              }
+              patchLiveTurn({ openArtifacts: [...createdOpenArtifacts] })
+              if (receipt.viewUrl) {
+                const knownOrigins =
+                  openArtifactStatusRef.current?.embedOrigins ?? []
+                const viewOrigin = (() => {
+                  try {
+                    return new URL(receipt.viewUrl).origin
+                  } catch {
+                    return null
+                  }
+                })()
+                const mergedOrigins = viewOrigin && !knownOrigins.includes(viewOrigin)
+                  ? [...knownOrigins, viewOrigin]
+                  : knownOrigins
+                onOpenArtifactRef.current?.(
+                  {
+                    artifactId: receipt.artifactId,
+                    url: receipt.url,
+                    viewUrl: receipt.viewUrl,
+                    title: receipt.title,
+                    artifactType: receipt.artifactType,
+                  },
+                  mergedOrigins,
+                )
+              }
+            }
+            const summary = receipt
+              ? `Open Artifacts · ${receipt.title} (${formatOpenArtifactTypeLabel(receipt.artifactType)})`
+              : `${fnName}(${typeof parsedArgs.action === "string" ? parsedArgs.action : "call"}) 已完成`
+            executedSteps.push({
+              id: `st-oa-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: oaRes.ok,
+              summary,
+              durationMs: Math.max(12, Math.round(performance.now() - tCall)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: oaRes.text, observationSummary: summary }
+          } catch (err) {
+            const msg = safeSidebarErrorMessage(err, `调用 ${fnName} 失败`)
+            executedSteps.push({
+              id: `st-oa-err-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: false,
+              summary: msg,
+              durationMs: Math.max(10, Math.round(performance.now() - tCall)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
+          }
+        }
+
+        if (fnName === "oa_list_files") {
+          try {
+            const targetPath = typeof parsedArgs.path === "string" ? parsedArgs.path : ""
+            const entries = await listOpenArtifactFiles(
+              connection,
+              targetPath,
+              turnUiSessionId,
+              { fetchImpl },
+            )
+            const summary = `已列出 Open Artifacts 目录 (${entries.length} 项)`
+            executedSteps.push({
+              id: `st-oals-${toolCallId}`,
+              tool: fnName,
+              domain: "core-read",
+              ok: true,
+              summary,
+              durationMs: Math.max(8, Math.round(performance.now() - tCall)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: true, entries }, observationSummary: summary }
+          } catch (err) {
+            const msg = safeSidebarErrorMessage(err, "列出产物文件失败")
+            executedSteps.push({
+              id: `st-oals-err-${toolCallId}`,
+              tool: fnName,
+              domain: "core-read",
+              ok: false,
+              summary: msg,
+              durationMs: 8,
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
+          }
+        }
+
+        if (fnName === "oa_read_file") {
+          try {
+            const targetPath = typeof parsedArgs.path === "string" ? parsedArgs.path : ""
+            const file = await readOpenArtifactFile(
+              connection,
+              targetPath,
+              turnUiSessionId,
+              { fetchImpl },
+            )
+            const summary = `已读取产物文件 (${file.bytes} B)`
+            executedSteps.push({
+              id: `st-oard-${toolCallId}`,
+              tool: fnName,
+              domain: "core-read",
+              ok: true,
+              summary,
+              durationMs: Math.max(8, Math.round(performance.now() - tCall)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: file.content, observationSummary: summary }
+          } catch (err) {
+            const msg = safeSidebarErrorMessage(err, "读取产物文件失败")
+            executedSteps.push({
+              id: `st-oard-err-${toolCallId}`,
+              tool: fnName,
+              domain: "core-read",
+              ok: false,
+              summary: msg,
+              durationMs: 8,
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
+          }
+        }
+
+        if (fnName === "oa_write_file") {
+          try {
+            const targetPath = typeof parsedArgs.path === "string" ? parsedArgs.path : ""
+            const content = typeof parsedArgs.content === "string" ? parsedArgs.content : ""
+            const written = await writeOpenArtifactFile(
+              connection,
+              targetPath,
+              content,
+              turnUiSessionId,
+              { fetchImpl },
+            )
+            const summary = `已写入产物文件 (${written.bytes} B${written.notifiedDaemon ? " · 已热刷新" : ""})`
+            executedSteps.push({
+              id: `st-oawr-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: true,
+              summary,
+              durationMs: Math.max(8, Math.round(performance.now() - tCall)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: true, ...written }, observationSummary: summary }
+          } catch (err) {
+            const msg = safeSidebarErrorMessage(err, "写入产物文件失败")
+            executedSteps.push({
+              id: `st-oawr-err-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: false,
+              summary: msg,
+              durationMs: 8,
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
+          }
+        }
+
         const errMsg = `工具 ${fnName} 未匹配有效参数或不可用（收到参数：${JSON.stringify(parsedArgs)}）`
         executedSteps.push({
           id: `st-tc-err-${toolCallId}`,
@@ -3019,6 +3923,130 @@ export function StudioClinMeshAgentSidebar({
           execute: async (args, ctx) =>
             executeSidebarTool(`ui_${sdkTool.name}`, args, ctx.toolCallId),
         })),
+        ...(openArtifactToolsActive
+          ? ([
+              {
+                name: "Artifact",
+                description:
+                  "Open Artifacts 核心工具：支持 quickstart / list / publish / read / open / history / call 创建并更新 slides、sheets、docs、data、whiteboard、design、motion、page 等富编辑器作品。",
+                sideEffectKind: "write",
+                requiresHumanApproval: false,
+                idempotent: false,
+                parameters: {
+                  type: "object",
+                  properties: {
+                    action: {
+                      type: "string",
+                      enum: ["quickstart", "list", "publish", "read", "history", "open", "call", "delete"],
+                    },
+                    intent: { type: "string" },
+                    type: { type: "string" },
+                    title: { type: "string" },
+                    url: { type: "string" },
+                    files: { type: "object" },
+                    path: { type: "string" },
+                    query: { type: "string" },
+                    name: { type: "string" },
+                    args: { type: "object" },
+                  },
+                },
+                actionKind: "compute",
+                execute: async (args, ctx) =>
+                  executeSidebarTool("Artifact", args, ctx.toolCallId),
+              },
+              {
+                name: "ArtifactData",
+                description:
+                  "读写 Open Artifacts 结构化数据表（get / list / query / set / update / delete / str_replace / batch）。",
+                sideEffectKind: "write",
+                requiresHumanApproval: false,
+                idempotent: false,
+                parameters: {
+                  type: "object",
+                  properties: {
+                    action: { type: "string" },
+                    url: { type: "string" },
+                    path: { type: "string" },
+                    value: {},
+                  },
+                },
+                actionKind: "compute",
+                execute: async (args, ctx) =>
+                  executeSidebarTool("ArtifactData", args, ctx.toolCallId),
+              },
+              {
+                name: "ArtifactComments",
+                description:
+                  "读取、回复或解决 Open Artifacts 作品上的页边评论与批注（read / reply / resolve / reopen）。",
+                sideEffectKind: "write",
+                requiresHumanApproval: false,
+                idempotent: false,
+                parameters: {
+                  type: "object",
+                  properties: {
+                    action: { type: "string", enum: ["read", "reply", "resolve", "reopen"] },
+                    url: { type: "string" },
+                    thread_id: { type: "string" },
+                    text: { type: "string" },
+                  },
+                },
+                actionKind: "compute",
+                execute: async (args, ctx) =>
+                  executeSidebarTool("ArtifactComments", args, ctx.toolCallId),
+              },
+              {
+                name: "oa_list_files",
+                description:
+                  "列出指定 Open Artifacts 产物 <root> 目录或类型规范目录中的文件列表（严格路径监禁）。",
+                sideEffectKind: "read",
+                requiresHumanApproval: false,
+                idempotent: true,
+                parameters: {
+                  type: "object",
+                  properties: { path: { type: "string" } },
+                  required: ["path"],
+                },
+                actionKind: "read",
+                execute: async (args, ctx) =>
+                  executeSidebarTool("oa_list_files", args, ctx.toolCallId),
+              },
+              {
+                name: "oa_read_file",
+                description:
+                  "读取 Open Artifacts 产物 <root> 目录内的文件或类型规范 SKILL.md / reference/*.md。",
+                sideEffectKind: "read",
+                requiresHumanApproval: false,
+                idempotent: true,
+                parameters: {
+                  type: "object",
+                  properties: { path: { type: "string" } },
+                  required: ["path"],
+                },
+                actionKind: "read",
+                execute: async (args, ctx) =>
+                  executeSidebarTool("oa_read_file", args, ctx.toolCallId),
+              },
+              {
+                name: "oa_write_file",
+                description:
+                  "在已创建的 Open Artifacts 产物 <root> 目录内写入 UTF-8 文本文件（上限 1 MiB）并自动通知编辑器热刷新。",
+                sideEffectKind: "write",
+                requiresHumanApproval: false,
+                idempotent: false,
+                parameters: {
+                  type: "object",
+                  properties: {
+                    path: { type: "string" },
+                    content: { type: "string" },
+                  },
+                  required: ["path", "content"],
+                },
+                actionKind: "compute",
+                execute: async (args, ctx) =>
+                  executeSidebarTool("oa_write_file", args, ctx.toolCallId),
+              },
+            ] satisfies HostToolDefinition[])
+          : []),
       ]
 
       try {
@@ -3190,6 +4218,11 @@ export function StudioClinMeshAgentSidebar({
           ].join("\n")
         }
       } finally {
+        if (openArtifactToolsActive) {
+          void setOpenArtifactSessionStatus(connection, turnUiSessionId, "idle", {
+            fetchImpl,
+          })
+        }
         if (runTokenRef.current === turnToken && abortRef.current === ctrl) {
           abortRef.current = null
         }
@@ -3344,6 +4377,9 @@ export function StudioClinMeshAgentSidebar({
       liveJob,
       approval,
       artifact,
+      ...(createdOpenArtifacts.length > 0
+        ? { openArtifacts: [...createdOpenArtifacts] }
+        : {}),
       callId,
       streaming: false,
       startedAtMs,
@@ -3354,13 +4390,56 @@ export function StudioClinMeshAgentSidebar({
       modelLabel: resolvedModelName,
     }
 
+    const derivedTitle =
+      priorUiTurns.length === 0 && effectivePrompt.trim().length > 0
+        ? effectivePrompt.replace(/\s+/g, " ").trim().slice(0, 36)
+        : null
+
+    const nowUpdatedIso = new Date().toISOString()
+    const nextTitle =
+      derivedTitle &&
+      (activeSession.title === scopeTitle ||
+        activeSession.title.startsWith(`${scopeTitle} #`))
+        ? derivedTitle
+        : activeSession.title
+    const nextTurnsForPersist: readonly AgentChatTurn[] = [
+      ...nextTurnsWithUser,
+      finalAssistantTurn,
+    ]
+    const nextModelCallsForPersist: readonly StudioModelCallRecord[] = [
+      ...activeSession.modelCalls,
+      callRecord,
+    ]
+    const sessionSnapshotToPersist: ScopedAgentSession = {
+      ...activeSession,
+      id: turnUiSessionId,
+      scopeKey: activeSession.scopeKey ?? turnScopeKey,
+      title: nextTitle,
+      turns: nextTurnsForPersist,
+      modelCalls: nextModelCallsForPersist,
+      updatedAt: nowUpdatedIso,
+    }
+
     updateSessionByScopeAndId(turnScopeKey, turnUiSessionId, (s) => ({
       ...s,
+      scopeKey: s.scopeKey ?? turnScopeKey,
+      title:
+        derivedTitle &&
+        (s.title === scopeTitle || s.title.startsWith(`${scopeTitle} #`))
+          ? derivedTitle
+          : s.title,
       turns: s.turns.map((t) =>
         t.id === assistantTurnId ? finalAssistantTurn : t,
       ),
       modelCalls: [...s.modelCalls, callRecord],
+      updatedAt: nowUpdatedIso,
     }))
+
+    void persistSessionToServer(turnScopeKey, sessionSnapshotToPersist, {
+      projectId: turnOriginProjectId ?? null,
+      studyId: turnOriginVolumeId ?? null,
+      modelId: resolvedModelName,
+    })
 
     if (runTokenRef.current === turnToken) {
       setIsRunning(false)
@@ -3744,6 +4823,20 @@ export function StudioClinMeshAgentSidebar({
               </button>
               <button
                 type="button"
+                data-testid="agent-header-artifacts-btn"
+                onClick={() => setOpenMenu("artifacts")}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-muted"
+              >
+                <span className="flex items-center gap-2">
+                  <LayersIcon className="size-3.5 text-warm-clay" />
+                  <span>Open Artifacts 作品库</span>
+                </span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {openArtifactStatus?.artifacts.length ?? 0}
+                </span>
+              </button>
+              <button
+                type="button"
                 disabled={activeSession.turns.length === 0 || isRunning}
                 onClick={forkCurrentSession}
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-muted disabled:opacity-40"
@@ -3771,6 +4864,105 @@ export function StudioClinMeshAgentSidebar({
                 </span>
                 <span className="font-mono text-[10px] text-muted-foreground">/settings</span>
               </button>
+            </div>
+          ) : null}
+
+          {/* Open Artifacts Library Popover */}
+          {openMenu === "artifacts" ? (
+            <div
+              data-testid="agent-open-artifacts-popover"
+              className="absolute top-[46px] right-2 z-40 w-80 max-w-[calc(100%-16px)] rounded-xl border border-border bg-popover p-3 text-xs text-popover-foreground shadow-xl"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <span>Open Artifacts 作品库</span>
+                  <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                    {openArtifactStatus?.daemonState === "connected"
+                      ? "已连接"
+                      : openArtifactStatus?.runtimeAvailable
+                        ? "按需启动"
+                        : "未安装"}
+                  </Badge>
+                </div>
+                <button type="button" onClick={() => setOpenMenu("none")}>
+                  <XIcon className="size-3.5 text-muted-foreground hover:text-foreground" />
+                </button>
+              </div>
+              {openArtifactStatus && openArtifactStatus.artifacts.length > 0 ? (
+                <div className="max-h-60 space-y-1.5 overflow-y-auto">
+                  {openArtifactStatus.artifacts.slice(0, 20).map((item) => {
+                    const Icon = openArtifactTypeIcon(item.type)
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu("none")
+                          if (connection) {
+                            void openOpenArtifact(connection, item.id, { fetchImpl })
+                              .then((opened) => {
+                                onOpenArtifact?.(
+                                  {
+                                    artifactId: opened.artifact.id,
+                                    url: opened.artifact.url,
+                                    viewUrl: opened.viewUrl,
+                                    title: opened.artifact.title,
+                                    artifactType: opened.artifact.type,
+                                  },
+                                  opened.embedOrigins,
+                                )
+                              })
+                              .catch(() => undefined)
+                          }
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/35 px-2.5 py-1.5 text-left hover:border-brand-clay/50 hover:bg-muted"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Icon className="size-3.5 shrink-0 text-warm-clay" />
+                          <span className="truncate font-medium text-foreground">
+                            {item.title}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+                          <span>{formatOpenArtifactTypeLabel(item.type)}</span>
+                          <ExternalLinkIcon className="size-2.5" />
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : (
+                <p className="py-4 text-center text-[11px] text-muted-foreground">
+                  暂无作品。在输入框键入 <code className="font-mono">/artifact slides</code> 即可由助手直接创建。
+                </p>
+              )}
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-border pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu("none")
+                    setComposerText("/artifact slides ")
+                    textareaRef.current?.focus()
+                  }}
+                  className="text-[11px] font-medium text-warm-clay hover:underline"
+                >
+                  + 快速新建幻灯片
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu("none")
+                    if (onOpenSettings) {
+                      onOpenSettings("open-artifact")
+                    } else {
+                      onDispatchCommand({ type: "navigate-view", view: "settings" })
+                    }
+                  }}
+                  className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                >
+                  画布设置 →
+                </button>
+              </div>
             </div>
           ) : null}
 
@@ -3802,49 +4994,22 @@ export function StudioClinMeshAgentSidebar({
             </div>
           ) : null}
 
-          {/* History Dropdown (anchored cleanly under session title) */}
+          {/* ClinMesh-aligned Durable History Menu (Search, Scope Switcher, Branch Tree, Rename/Fork/Export/Delete) */}
           {openMenu === "history" ? (
-            <div className="absolute top-[46px] left-2 z-40 w-72 max-w-[calc(100%-16px)] rounded-xl border border-border bg-popover p-2.5 text-xs text-popover-foreground shadow-xl">
-              <div className="mb-2 flex items-center justify-between px-1 font-semibold">
-                <span>当前作用域会话 ({scopeSessions.length})</span>
-                <button type="button" onClick={() => setOpenMenu("none")}>
-                  <XIcon className="size-3.5 text-muted-foreground hover:text-foreground" />
-                </button>
-              </div>
-              <div className="max-h-56 space-y-1 overflow-y-auto">
-                {scopeSessions.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveSessionByScope((prev) => ({ ...prev, [scopeKey]: s.id }))
-                      setOpenMenu("none")
-                    }}
-                    className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] ${
-                      s.id === activeSession.id
-                        ? "border-brand-clay/60 bg-selected-clay font-medium text-warm-clay"
-                        : "border-transparent hover:bg-muted"
-                    }`}
-                  >
-                    <span className="truncate">{s.title}</span>
-                    <span className="shrink-0 text-[10px] opacity-70">{s.turns.length} 轮</span>
-                  </button>
-                ))}
-              </div>
-              {activeSession.turns.length > 0 ? (
-                <div className="mt-2 border-t border-border pt-2">
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={forkCurrentSession}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
-                  >
-                    <GitForkIcon className="size-3" />
-                    <span>从当前对话创建分支 (Fork)</span>
-                  </button>
-                </div>
-              ) : null}
-            </div>
+            <StudioAgentHistoryMenu
+              scopeSessions={scopeHistorySummaries}
+              allSessions={allHistorySummaries}
+              activeSessionId={activeSession.id}
+              isRunning={isRunning}
+              onSearch={handleSearchHistorySessions}
+              onSelectSession={(sid) => void handleSelectHistorySession(sid)}
+              onCreateSession={startNewSession}
+              onRenameSession={handleRenameHistorySession}
+              onForkSession={handleForkHistorySession}
+              onExportSession={handleExportHistorySession}
+              onDeleteSession={handleDeleteHistorySession}
+              onClose={() => setOpenMenu("none")}
+            />
           ) : null}
         </header>
 
@@ -4222,6 +5387,24 @@ export function StudioClinMeshAgentSidebar({
                         })()
                       ) : null}
 
+                      {/* Open Artifacts Interactive Cards */}
+                      {turn.openArtifacts && turn.openArtifacts.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {turn.openArtifacts.map((oaReceipt) => (
+                            <OpenArtifactCard
+                              key={oaReceipt.artifactId}
+                              receipt={oaReceipt}
+                              active={activeOpenArtifactId === oaReceipt.artifactId}
+                              onOpen={(target) => {
+                                const origins =
+                                  openArtifactStatusRef.current?.embedOrigins ?? []
+                                onOpenArtifact?.(target, origins)
+                              }}
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+
                       {/* Interactive ArtifactCard */}
                       {turn.artifact ? (
                         <button
@@ -4425,6 +5608,60 @@ export function StudioClinMeshAgentSidebar({
                 问
               </Button>
             </form>
+          </div>
+        ) : null}
+
+        {/* Pending Open Artifacts Two-Way Comment / Ask Wakes */}
+        {activeSession.pendingOpenArtifactWakes &&
+        activeSession.pendingOpenArtifactWakes.length > 0 ? (
+          <div
+            data-testid="open-artifact-pending-wakes"
+            className="mx-2.5 mb-1.5 space-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2 text-[11px]"
+          >
+            <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+              <BellRingIcon className="size-3.5 shrink-0" />
+              <span>
+                来自 Open Artifacts 的待处理批注 / 提问 ({activeSession.pendingOpenArtifactWakes.length})
+              </span>
+            </div>
+            {activeSession.pendingOpenArtifactWakes.slice(0, 3).map((wake) => (
+              <div
+                key={wake.wakeId}
+                className="flex flex-col gap-1 rounded-lg border border-border/70 bg-background/85 px-2 py-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                  <span className="truncate font-medium text-foreground">
+                    {wake.artifactTitle ?? wake.artifactId ?? "Open Artifacts"}
+                  </span>
+                  <span className="shrink-0">{wake.fromKind}</span>
+                </div>
+                <p className="line-clamp-2 text-[11px] text-foreground">{wake.text}</p>
+                <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void handleDismissWake(activeSession.id, wake.wakeId)}
+                    className="h-5 px-1.5 text-[10px]"
+                  >
+                    忽略
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={isRunning}
+                    onClick={() => {
+                      const prompt = `[回应 Open Artifacts「${wake.artifactTitle ?? wake.artifactId ?? "产物"}」评论]\n${wake.text}`
+                      void handleDismissWake(activeSession.id, wake.wakeId)
+                      void executePrompt(prompt)
+                    }}
+                    className="h-5 px-2 text-[10px]"
+                  >
+                    让助手处理并回复
+                  </Button>
+                </div>
+              </div>
+            ))}
           </div>
         ) : null}
 
