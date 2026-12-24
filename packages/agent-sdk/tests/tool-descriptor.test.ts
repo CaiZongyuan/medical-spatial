@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  AgentRuntimeError,
   AgentSessionRuntime,
   MockModelDriver,
   ModelCatalogService,
@@ -188,5 +189,85 @@ describe("AgentSessionRuntime optional ToolDescriptor metadata & backward compat
       .filter((e) => e.type === "turn.text_delta")
       .map((e) => e.payload.text)
     expect(textDeltas).toEqual(["hello ", "world"])
+  })
+
+  it("flushes streamed turn.text_delta strictly before turn.failed when streamTurn throws mid-stream", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    const origAppendEvent = harness.storage.appendEvent.bind(harness.storage)
+    harness.storage.appendEvent = async (sessionId, event) => {
+      // Introduce async delay on turn.text_delta to expose any unawaited eventChain race
+      if (event.type === "turn.text_delta") {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      return origAppendEvent(sessionId, event)
+    }
+
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const failingStreamDriver: ModelInferenceDriverPort = {
+      async invokeTurn() {
+        throw new Error("Should call streamTurn")
+      },
+      async streamTurn(request, onEvent) {
+        onEvent({
+          type: "start",
+          providerId: request.model.providerId,
+          modelId: request.model.modelId,
+        })
+        onEvent({ type: "text_delta", delta: "partial answer " })
+        throw new AgentRuntimeError(
+          "MODEL_INVOCATION_FAILED",
+          "upstream stream disconnected",
+        )
+      },
+    }
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver: failingStreamDriver,
+      egressPolicy: harness.egressPolicy,
+    })
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+      requestedThinkingLevel: "medium",
+    })
+
+    const observedOrder: Array<{ sequence: number; type: string }> = []
+    const unsub = runtime.subscribe(session.sessionId, (ev) => {
+      observedOrder.push({ sequence: ev.sequence, type: ev.type })
+    })
+
+    await expect(
+      runtime.submitTurn(session.sessionId, { message: "Fail mid-stream" }),
+    ).rejects.toThrow(/upstream stream disconnected/)
+    unsub()
+
+    const deltaEvent = observedOrder.find((e) => e.type === "turn.text_delta")
+    const failedEvent = observedOrder.find((e) => e.type === "turn.failed")
+    expect(deltaEvent).toBeDefined()
+    expect(failedEvent).toBeDefined()
+    expect(deltaEvent!.sequence).toBeLessThan(failedEvent!.sequence)
+    // Persisted storage events MUST also be strictly monotonic with delta before failed
+    const persisted = (
+      await harness.storage.listEventsSince(session.sessionId, 0)
+    ).events
+    const persistedDeltaIdx = persisted.findIndex(
+      (e) => e.type === "turn.text_delta",
+    )
+    const persistedFailedIdx = persisted.findIndex(
+      (e) => e.type === "turn.failed",
+    )
+    expect(persistedDeltaIdx).toBeGreaterThanOrEqual(0)
+    expect(persistedFailedIdx).toBeGreaterThan(persistedDeltaIdx)
+    for (let i = 1; i < persisted.length; i += 1) {
+      expect(persisted[i]!.sequence).toBeGreaterThan(
+        persisted[i - 1]!.sequence,
+      )
+    }
   })
 })

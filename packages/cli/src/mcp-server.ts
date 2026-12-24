@@ -947,14 +947,25 @@ export async function runMedicalMcpStdioServer(options: {
           ) {
             buffer = ""
             droppingOversizedFrame = true
-            writeResponseSafe({
-              jsonrpc: "2.0",
-              id: null,
-              error: {
-                code: -32600,
-                message: `Invalid Request: frame exceeds maximum allowed size (${maxFrameBytes} bytes).`,
-              },
-            })
+            chain = chain
+              .then(() => {
+                writeResponseSafe({
+                  jsonrpc: "2.0",
+                  id: null,
+                  error: {
+                    code: -32600,
+                    message: `Invalid Request: frame exceeds maximum allowed size (${maxFrameBytes} bytes).`,
+                  },
+                })
+              })
+              .catch((err) => {
+                options.stderr(
+                  `[medical-mcp] frame error: ${sanitizePublicMessage(
+                    err instanceof Error ? err.message : String(err),
+                    "frame error",
+                  )}\n`,
+                )
+              })
             return
           }
           buffer += slice

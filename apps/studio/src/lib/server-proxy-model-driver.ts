@@ -70,7 +70,7 @@ const DESTINATION_RANK: Record<InferenceDestinationClass, number> = {
   external_cloud: 2,
 }
 
-const DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
+const DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434/v1"
 const DATA_IMAGE_URI_PATTERN = /data:image\/[a-z0-9.+-]+;base64,/i
 const INLINE_IMAGE_MARKER_PATTERN = /\[image:[^\]]+\]/i
 
@@ -142,6 +142,46 @@ function resolveEffectiveEndpoint(
     }
   }
 
+  if (target.mode === "byok" && baseUrlTrimmed === null) {
+    if (target.provider === "ollama") {
+      // Pin loopback URL explicitly in outgoing payload (even when endpointUrl is also provided)
+      // so Core's stored remote credentials cannot override it, while preserving any higher-exposure
+      // class declared by model.destinationClass, model.endpointHost, or endpointUrl.
+      const endpointClass = endpointUrlTrimmed
+        ? classifyEndpointHost(endpointUrlTrimmed)
+        : "local_loopback"
+      const modelHostClass = model.endpointHost
+        ? classifyEndpointHost(model.endpointHost)
+        : "local_loopback"
+      const worstClass = maxDestinationClass(
+        maxDestinationClass(model.destinationClass, modelHostClass),
+        endpointClass,
+      )
+      const effectiveHost =
+        worstClass === "local_loopback"
+          ? "127.0.0.1:11434"
+          : DESTINATION_RANK[endpointClass] >= DESTINATION_RANK[modelHostClass] &&
+              endpointUrlTrimmed
+            ? safeSanitizeEndpointHost(endpointUrlTrimmed)
+            : safeSanitizeEndpointHost(model.endpointHost)
+      return {
+        endpointHost: effectiveHost,
+        destinationClass: worstClass,
+        ...(worstClass === "local_loopback"
+          ? { pinnedBaseUrl: DEFAULT_OLLAMA_LOOPBACK_URL }
+          : {}),
+      }
+    }
+    // Non-ollama BYOK with omitted baseUrl: Core ignores endpointUrl and uses stored?.baseUrl
+    // or DEFAULT_BASE_URLS[provider], so NEVER let endpointUrl downgrade below external_cloud.
+    return {
+      endpointHost: safeSanitizeEndpointHost(
+        model.endpointHost ?? endpointUrlTrimmed,
+      ),
+      destinationClass: "external_cloud",
+    }
+  }
+
   if (presentCandidates.length > 0) {
     let worst = presentCandidates[0]!
     for (const c of presentCandidates.slice(1)) {
@@ -163,32 +203,6 @@ function resolveEffectiveEndpoint(
     return {
       endpointHost: effectiveHost,
       destinationClass: worstClass,
-    }
-  }
-
-  if (target.mode === "byok") {
-    if (target.provider === "ollama") {
-      // Pin loopback URL explicitly in outgoing payload so stored remote credentials cannot override it,
-      // while still respecting any higher-exposure model.endpointHost.
-      const modelHostClass = model.endpointHost
-        ? classifyEndpointHost(model.endpointHost)
-        : "local_loopback"
-      const worstClass = maxDestinationClass(model.destinationClass, modelHostClass)
-      return {
-        endpointHost:
-          worstClass === "local_loopback"
-            ? "127.0.0.1:11434"
-            : safeSanitizeEndpointHost(model.endpointHost),
-        destinationClass: worstClass,
-        ...(worstClass === "local_loopback"
-          ? { pinnedBaseUrl: DEFAULT_OLLAMA_LOOPBACK_URL }
-          : {}),
-      }
-    }
-    // Fail closed for cloud BYOK providers when no explicit loopback/LAN baseUrl is set
-    return {
-      endpointHost: safeSanitizeEndpointHost(model.endpointHost),
-      destinationClass: "external_cloud",
     }
   }
 

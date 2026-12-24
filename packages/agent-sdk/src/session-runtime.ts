@@ -886,23 +886,28 @@ export class AgentSessionRuntime {
           if (typeof this.#driver.streamTurn === "function") {
             let streamedTextDelta = false
             let eventChain = Promise.resolve()
-            const response = await this.#driver.streamTurn(
-              turnRequest,
-              (evt) => {
-                input.onStreamEvent?.(evt)
-                if (evt.type === "text_delta" && evt.delta.length > 0) {
-                  streamedTextDelta = true
-                  const safeDelta = redactSecrets(evt.delta)
-                  eventChain = eventChain.then(async () => {
-                    await this.#emitEvent(session, "turn.text_delta", {
-                      turnId,
-                      text: safeDelta,
+            let response: ModelTurnResponse
+            try {
+              response = await this.#driver.streamTurn(
+                turnRequest,
+                (evt) => {
+                  input.onStreamEvent?.(evt)
+                  if (evt.type === "text_delta" && evt.delta.length > 0) {
+                    streamedTextDelta = true
+                    const safeDelta = redactSecrets(evt.delta)
+                    eventChain = eventChain.then(async () => {
+                      await this.#emitEvent(session, "turn.text_delta", {
+                        turnId,
+                        text: safeDelta,
+                      })
                     })
-                  })
-                }
-              },
-              input.signal,
-            )
+                  }
+                },
+                input.signal,
+              )
+            } finally {
+              await eventChain.catch(() => {})
+            }
             await eventChain
             return { response, streamedTextDelta }
           }

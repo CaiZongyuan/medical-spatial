@@ -1310,8 +1310,8 @@ describe("ServerProxyModelDriver end-to-end inside AgentSessionRuntime & fail-cl
     expect(receipt.assistantText).toBe("Verified lesion on z=11.")
     expect(toolCallsExecuted).toEqual([{ sliceIndex: 11 }])
     expect(capturedPayloads).toHaveLength(2)
-    // Ollama omitted baseUrl was explicitly pinned to loopback!
-    expect(capturedPayloads[0]!.baseUrl).toBe("http://127.0.0.1:11434")
+    // Ollama omitted baseUrl was explicitly pinned to loopback /v1!
+    expect(capturedPayloads[0]!.baseUrl).toBe("http://127.0.0.1:11434/v1")
 
     // Turn 1 had 1 user message WITH image attachment
     const turn1Users = capturedPayloads[0]!.messages.filter(
@@ -1536,5 +1536,74 @@ describe("ServerProxyModelDriver end-to-end inside AgentSessionRuntime & fail-cl
     expect(failedSession.turnReceipts.at(-1)?.errorCode).toBe(
       "MODEL_INVOCATION_FAILED",
     )
+
+    // 7. BYOK non-ollama (openai) with loopback endpointUrl + omitted baseUrl MUST NOT downgrade below external_cloud!
+    const h7 = createRuntimeHarness({
+      target: {
+        mode: "byok",
+        provider: "openai",
+        endpointUrl: "http://127.0.0.1:11434/v1",
+        modelId: "gpt-4.1",
+      },
+      egressPolicy: strictCloudPolicy,
+      resolveImageAttachments: () => [
+        {
+          dataUrl:
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        },
+      ],
+      streamChatImpl: async () => {
+        streamCalls += 1
+        throw new Error("Should never be reached")
+      },
+    })
+    const s7 = await h7.runtime.createSession({ workspaceId: "ws-1" })
+    await expect(
+      h7.runtime.submitTurn(s7.sessionId, {
+        message: "Inspect",
+        parts: [
+          { type: "image", mimeType: "image/png", byteLength: 64, digest: "x" },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: "EGRESS_DESTINATION_DENIED" })
+    expect(streamCalls).toBe(0)
+
+    // 8. Ollama BYOK with omitted baseUrl (both without and with endpointUrl) pins baseUrl: "http://127.0.0.1:11434/v1"!
+    const capturedOllamaPayloads: Array<Record<string, unknown>> = []
+    for (const target of [
+      { mode: "byok" as const, provider: "ollama" as const, modelId: "qwen2.5vl:7b" },
+      {
+        mode: "byok" as const,
+        provider: "ollama" as const,
+        endpointUrl: "http://127.0.0.1:11434",
+        modelId: "qwen2.5vl:7b",
+      },
+    ]) {
+      const h8 = createRuntimeHarness({
+        target,
+        egressPolicy: {
+          allowedDestinations: ["local_loopback"],
+          allowCloudText: false,
+          allowCloudImages: false,
+          requireExplicitMockOptIn: true,
+        },
+        streamChatImpl: async (_conn, payload) => {
+          capturedOllamaPayloads.push(payload as unknown as Record<string, unknown>)
+          return {
+            provider: "ollama",
+            modelId: "qwen2.5vl:7b",
+            api: "openai-completions",
+            latencyMs: 5,
+            content: "ok",
+            toolCalls: [],
+          }
+        },
+      })
+      const s8 = await h8.runtime.createSession({ workspaceId: "ws-1" })
+      await h8.runtime.submitTurn(s8.sessionId, { message: "Check ollama pin" })
+    }
+    expect(capturedOllamaPayloads).toHaveLength(2)
+    expect(capturedOllamaPayloads[0]?.baseUrl).toBe("http://127.0.0.1:11434/v1")
+    expect(capturedOllamaPayloads[1]?.baseUrl).toBe("http://127.0.0.1:11434/v1")
   })
 })
