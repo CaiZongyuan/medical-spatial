@@ -21,6 +21,7 @@ import type {
 } from "@/lib/studio-draft-controller"
 import type {
   GeometryPreviewOverlaySpec,
+  GeometrySplitPlanePreviewSpec,
   StudioGeometryFormalDistanceRecord,
 } from "@/lib/studio-geometry-controller"
 import {
@@ -146,6 +147,7 @@ export interface MedicalMprViewportProps {
   readonly reviewDiffOverlay?: ReviewDiffOverlaySpec | null
   readonly comparisonOverlay?: ComparisonOverlaySpec | null
   readonly geometryPreviewOverlay?: GeometryPreviewOverlaySpec | null
+  readonly resectionPlanePreview?: GeometrySplitPlanePreviewSpec | null
   readonly activeDistanceStart?: PickedPlanePointLPS | null
   readonly committedDistances?: readonly StudioGeometryFormalDistanceRecord[]
   readonly ephemeralLocalDistances?: readonly EphemeralLocalDistanceRecord[]
@@ -249,6 +251,7 @@ export function MedicalMprViewport({
   reviewDiffOverlay = null,
   comparisonOverlay = null,
   geometryPreviewOverlay = null,
+  resectionPlanePreview = null,
   activeDistanceStart = null,
   committedDistances = [],
   ephemeralLocalDistances = [],
@@ -1191,37 +1194,47 @@ export function MedicalMprViewport({
       ctx.restore()
     }
 
+    const effectiveGeometryPreview: GeometryPreviewOverlaySpec | null =
+      resectionPlanePreview
+        ? {
+            kind: "split-plane",
+            badgeKind: resectionPlanePreview.isFormal ? "formal" : "preview",
+            label: "Resection plane preview",
+            splitPlane: resectionPlanePreview,
+          }
+        : geometryPreviewOverlay
+
     // Draw MS-62 display-only Geometry Workbench spatial previews (STRICTLY canvasRef only, NEVER offscreenRef!)
-    if (geometryPreviewOverlay && geometryPreviewOverlay.kind !== "none") {
+    if (effectiveGeometryPreview && effectiveGeometryPreview.kind !== "none") {
       ctx.save()
       const accentColor =
-        geometryPreviewOverlay.badgeKind === "formal" ? "#34d399" : "#f59e0b"
+        effectiveGeometryPreview.badgeKind === "formal" ? "#34d399" : "#f59e0b"
       ctx.strokeStyle = accentColor
       ctx.fillStyle = accentColor
 
       if (
-        geometryPreviewOverlay.kind === "distance" &&
-        geometryPreviewOverlay.distance
+        effectiveGeometryPreview.kind === "distance" &&
+        effectiveGeometryPreview.distance
       ) {
         const { pointALps, pointBLps, distanceMm, measurementRef } =
-          geometryPreviewOverlay.distance
+          effectiveGeometryPreview.distance
         const badgeText =
-          geometryPreviewOverlay.badgeKind === "formal" && measurementRef
+          effectiveGeometryPreview.badgeKind === "formal" && measurementRef
             ? `Core [${measurementRef.id}@${measurementRef.revision}] · ${distanceMm.toFixed(2)} mm`
-            : `${geometryPreviewOverlay.badgeKind === "formal" ? "正式" : "预览"} ${distanceMm.toFixed(2)} mm`
+            : `${effectiveGeometryPreview.badgeKind === "formal" ? "正式" : "预览"} ${distanceMm.toFixed(2)} mm`
         drawProjectedDistanceSegment({
           pointALps,
           pointBLps,
           color: accentColor,
-          dashed: geometryPreviewOverlay.badgeKind !== "formal",
+          dashed: effectiveGeometryPreview.badgeKind !== "formal",
           labelText: badgeText,
           endpointRadius: 4,
         })
       } else if (
-        geometryPreviewOverlay.kind === "components" &&
-        geometryPreviewOverlay.component
+        effectiveGeometryPreview.kind === "components" &&
+        effectiveGeometryPreview.component
       ) {
-        const comp = geometryPreviewOverlay.component
+        const comp = effectiveGeometryPreview.component
         const voxC = worldLPSToVoxel(store.grid, comp.centroidLPS)
         const pxC = voxelToPlanePixel(store.grid, plane, voxC)
         const [cxC, cyC] = mapImagePixelToLocalPoint(
@@ -1262,10 +1275,10 @@ export function MedicalMprViewport({
         ctx.arc(cxC, cyC, 4.5, 0, Math.PI * 2)
         ctx.stroke()
       } else if (
-        geometryPreviewOverlay.kind === "split-plane" &&
-        geometryPreviewOverlay.splitPlane
+        effectiveGeometryPreview.kind === "split-plane" &&
+        effectiveGeometryPreview.splitPlane
       ) {
-        const { originLPS, normalLPS } = geometryPreviewOverlay.splitPlane
+        const { originLPS, normalLPS } = effectiveGeometryPreview.splitPlane
         const mapping = computePlaneObservationMapping(
           store.grid,
           plane,
@@ -1315,7 +1328,7 @@ export function MedicalMprViewport({
           )
           ctx.lineWidth = 2
           ctx.setLineDash(
-            geometryPreviewOverlay.badgeKind === "formal" ? [] : [7, 4],
+            effectiveGeometryPreview.badgeKind === "formal" ? [] : [7, 4],
           )
           ctx.beginPath()
           ctx.moveTo(p0x, p0y)
@@ -1324,7 +1337,7 @@ export function MedicalMprViewport({
           ctx.setLineDash([])
           ctx.font = "11px ui-monospace, monospace"
           ctx.fillText(
-            geometryPreviewOverlay.badgeKind === "formal"
+            effectiveGeometryPreview.badgeKind === "formal"
               ? "正式切面"
               : "预览切面（非正式）",
             (p0x + p1x) / 2 + 6,
@@ -1468,6 +1481,7 @@ export function MedicalMprViewport({
     reviewDiffOverlay,
     comparisonOverlay,
     geometryPreviewOverlay,
+    resectionPlanePreview,
     activeDistanceStart,
     committedDistances,
     ephemeralLocalDistances,
@@ -1900,6 +1914,11 @@ export function MedicalMprViewport({
       data-img-w={String(planeDesc.width)}
       data-img-h={String(planeDesc.height)}
       data-presence-edge={presenceEdgeHighlight}
+      data-resection-plane-preview={
+        resectionPlanePreview || geometryPreviewOverlay?.kind === "split-plane"
+          ? "active"
+          : "none"
+      }
       className={`relative flex min-h-[220px] flex-1 overflow-hidden rounded-lg border bg-[#0f1115] select-none transition-colors ${
         presenceEdgeHighlight === "navigate"
           ? "border-warm-clay ring-2 ring-warm-clay/50"

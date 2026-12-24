@@ -41,8 +41,24 @@ test("passes on the real Medical Spatial workspace", () => {
     [],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/study-modules"].workspaceDependencies,
+    [
+      "@medical-spatial/contracts",
+      "@medical-spatial/sdk",
+      "@medical-spatial/spatial",
+    ],
+  )
+  assert.deepEqual(
+    result.graph["@medical-spatial/study-modules"].externalDependencies,
+    [],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/cli"].workspaceDependencies,
-    ["@medical-spatial/contracts", "@medical-spatial/sdk"],
+    [
+      "@medical-spatial/contracts",
+      "@medical-spatial/sdk",
+      "@medical-spatial/study-modules",
+    ],
   )
   assert.deepEqual(
     result.graph["@medical-spatial/cli"].externalDependencies,
@@ -320,6 +336,30 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { fileURLToPath } from "node:url"\nexport const badHostSession = fileURLToPath\n',
     )
 
+    // 13. study-modules importing react, hono, core, server, imaging, cornerstone, ui-sdk, and node:fs
+    write(
+      "packages/study-modules/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/study-modules",
+        dependencies: {
+          "@medical-spatial/contracts": "workspace:*",
+          "@medical-spatial/spatial": "workspace:*",
+          "@medical-spatial/sdk": "workspace:*",
+          "@medical-spatial/core": "workspace:*",
+          "@medical-spatial/server": "workspace:*",
+          "@medical-spatial/imaging": "workspace:*",
+          react: "^19.0.0",
+          hono: "5.0.3",
+          "@cornerstonejs/core": "5.29.5",
+          "@ui-sdk/core": "0.1.0-beta.25",
+        },
+      }),
+    )
+    write(
+      "packages/study-modules/src/index.ts",
+      'import { readFileSync } from "node:fs"\nexport const badStudyModules = readFileSync\n',
+    )
+
     const result = checkWorkspaceDependencies(fixtureRoot)
     assert.equal(result.ok, false)
 
@@ -402,6 +442,14 @@ test("catches dependency direction and boundary escape violations", () => {
       false,
       "packages/host/src/runtime.ts should be permitted to import node:child_process",
     )
+    assert.ok(reasons.includes("@medical-spatial/study-modules:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:@medical-spatial/server"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:@medical-spatial/imaging"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:react"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:hono"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:@cornerstonejs/core"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:@ui-sdk/core"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:node:fs"))
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }

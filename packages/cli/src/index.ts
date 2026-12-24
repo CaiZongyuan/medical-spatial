@@ -115,6 +115,11 @@ import {
   createMedicalMcpHandler,
   runMedicalMcpStdioServer,
 } from "./mcp-server.js"
+import {
+  handleModuleListCommand,
+  handleModuleRunCommand,
+  handleModuleRunsCommand,
+} from "./module-command.js"
 
 export {
   MCP_EXCLUDED_OPERATIONS,
@@ -156,6 +161,9 @@ Commands:
   ai configure                          Update workspace AI model defaults, presets, and GPU concurrency limit
   ai prepare-weights --model <id>       Prepare and SHA-256 verify required dataset weights (async Core job)
   ai run --volume <v@r> --model <id>    Run Core-governed AI segmentation job (multi-segment & empty-safe)
+  module list                           List registered on-demand specialty study modules (offline)
+  module run <moduleId>                 Run a specialty study module (e.g. liver.remnant-ab) via public SDK
+  module runs                           List persisted study module runs in the active project
   project provenance [projectId]        Inspect durable import provenance lineage and local vs source approval status
   project verify-bundle <bundlePath>    Verify a .msproj.tar bundle 100% offline (zero server required)
   study import                          Import a single-frame CT DICOM directory via study.import
@@ -484,6 +492,30 @@ Key Subcommands:
   segmentation inspect --segmentation <seg@rev>
   segmentation overlay --volume <vol@rev> --segmentation <seg@rev> --plane axial --index <z>
   segmentation components --segmentation <seg@rev> --segment <id> [--connectivity 6-face|18-edge|26-corner]
+`,
+  module: `Usage: medical module <list|run|runs> [options]
+
+Subcommands:
+  module list [--json]
+  module run liver.remnant-ab --project <id> --volume <vol@rev> [options] [--json]
+  module runs [--module <id>] [--volume <volId|vol@rev>] [--limit <n>] [--json]
+
+Options for "module run liver.remnant-ab":
+  --input <jsonFile|@file|json>         Structured JSON specification (volumeRef, wholeLiver, lesions, planA, planB)
+  --spec-json <json>                    Inline JSON specification
+  --volume <vol@rev>                    Pinned source volume revision
+  --segmentation <seg@rev>              Default pinned segmentation for role shorthands
+  --whole-liver <[seg@rev:]id1,id2>     Whole liver segment(s) (unioned if multiple)
+  --reference-remnant <[seg@rev:]ids>   Plan A reference remnant or Couinaud segment(s)
+  --lesions <[seg@rev:]id1,id2>         Optional lesion segment(s) (unioned first to prevent overlap double-counting)
+  --origin <x,y,z> --normal <nx,ny,nz>  Plan B patient-LPS resection plane (mm, unit normal)
+  --remnant-side <positive|negative>    Remnant half side for Plan B plane (default: positive)
+  --on-plane-side <positive|negative>   Deterministic ownership for on-plane voxels (default: positive)
+  --plan-a-json <json>                  Explicit symmetric Plan A JSON ("reference-mask" or "plane")
+  --plan-b-json <json>                  Explicit symmetric Plan B JSON ("reference-mask" or "plane")
+  --swap-ab                             Swap Plan A and Plan B (strictly flips signed B - A deltas)
+  --no-persist                          Compute without persisting a Core derived-measurement artifact
+  --idempotency-key <prefix>            Deterministic idempotency key prefix
 `,
   serve: `Usage: medical serve --workspace <dir> [options]
 
@@ -1545,6 +1577,16 @@ export async function runMedicalCli(
         "verify-only": { type: "boolean" },
         "fallback-to-cpu": { type: "boolean" },
         "include-disabled": { type: "boolean" },
+        "spec-json": { type: "string" },
+        "whole-liver": { type: "string" },
+        "reference-remnant": { type: "string" },
+        lesions: { type: "string" },
+        "plan-a-json": { type: "string" },
+        "plan-b-json": { type: "string" },
+        "remnant-side": { type: "string" },
+        "swap-ab": { type: "boolean" },
+        "no-persist": { type: "boolean" },
+        module: { type: "string" },
       },
     })
 
@@ -1894,6 +1936,10 @@ export async function runMedicalCli(
         }
       }
       return report.ok ? 0 : 4
+    }
+
+    if (cmd === "module" && positionals[1] === "list") {
+      return handleModuleListCommand({ jsonMode, io })
     }
 
     const baseUrl = requireUrl(values.url, env)
@@ -10849,6 +10895,36 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown exec subcommand "${sub ?? ""}". Expected "availability", "request", "decide", "inspect", "list", "run", or "cancel".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "module") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+      const projectClient = client.projects.open(projId, { workspaceId: wsId })
+      if (sub === "run") {
+        return await handleModuleRunCommand({
+          positionals,
+          values,
+          jsonMode,
+          io,
+          projectClient,
+        })
+      }
+      if (sub === "runs") {
+        return await handleModuleRunsCommand({
+          values,
+          jsonMode,
+          io,
+          projectClient,
+        })
+      }
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown module subcommand "${sub ?? ""}". Expected "list", "run", or "runs".`,
         httpStatus: 400,
         retryable: false,
       })

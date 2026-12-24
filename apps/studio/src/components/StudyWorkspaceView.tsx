@@ -67,6 +67,7 @@ import {
   type MedicalSpatialClient,
 } from "@medical-spatial/sdk"
 import { worldLPSToVoxel } from "@medical-spatial/spatial"
+import { getStudyModule, listStudyModules } from "@medical-spatial/study-modules"
 import { readStudioSettings } from "@/lib/studio-settings-store"
 import { AgentPresencePanel } from "@/components/AgentPresencePanel"
 import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
@@ -174,15 +175,21 @@ import {
   type SurfaceQueueReconstructParams,
 } from "@/lib/studio-surface-queue"
 import {
+  type GeometrySplitPlanePreviewSpec,
   StudioGeometryController,
   type StudioGeometryControllerState,
 } from "@/lib/studio-geometry-controller"
+import type { StudyModuleStalenessBannerState } from "@/components/modules/LiverRemnantModulePanel"
 import type {
   StudioConnectionConfig,
   StudioDiagnosticError,
   StudioStudyItem,
 } from "@/lib/studio-types"
 import { StudioVolumeStore } from "@/lib/studio-volume-store"
+
+const LazyLiverRemnantModulePanel = React.lazy(
+  () => import("@/components/modules/LiverRemnantModulePanel"),
+)
 
 const EMPTY_ARTIFACT_REFS: readonly ArtifactRef[] = []
 
@@ -197,6 +204,10 @@ function isKnownInspectorTab(
     mod === "review" ||
     mod === "drafts"
   )
+}
+
+function isKnownStudyModule(mod: string | null | undefined): mod is string {
+  return Boolean(mod && getStudyModule(mod))
 }
 
 export interface StudyUnsavedGuardState {
@@ -549,9 +560,26 @@ export function StudyWorkspaceView({
       return isKnownInspectorTab(mod) ? mod : "layers"
     },
   )
+  const [activeStudyModuleId, setActiveStudyModuleId] = React.useState<
+    string | null
+  >(() => {
+    const mod = matchedResumeRecord?.activeModuleId?.trim() ?? ""
+    return isKnownStudyModule(mod) ? mod : null
+  })
+  const [studyModuleMenuOpen, setStudyModuleMenuOpen] =
+    React.useState<boolean>(false)
+  const [moduleResectionPlanePreview, setModuleResectionPlanePreview] =
+    React.useState<GeometrySplitPlanePreviewSpec | null>(null)
+  const [moduleStalenessBanner, setModuleStalenessBanner] =
+    React.useState<StudyModuleStalenessBannerState | null>(null)
+  const registeredStudyModules = React.useMemo(() => listStudyModules(), [])
+  const activeStudyModuleManifest = React.useMemo(
+    () => (activeStudyModuleId ? getStudyModule(activeStudyModuleId) ?? null : null),
+    [activeStudyModuleId],
+  )
   const resumedMissingModuleId = React.useMemo(() => {
     const mod = matchedResumeRecord?.activeModuleId?.trim() ?? ""
-    if (!mod || isKnownInspectorTab(mod)) return null
+    if (!mod || isKnownInspectorTab(mod) || isKnownStudyModule(mod)) return null
     return mod
   }, [matchedResumeRecord])
   const [missingModuleNoticeDismissed, setMissingModuleNoticeDismissed] =
@@ -804,7 +832,12 @@ export function StudyWorkspaceView({
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(() => {
     const mod = matchedResumeRecord?.activeModuleId
-    if (mod === "analysis" || mod === "review" || mod === "drafts") {
+    if (
+      mod === "analysis" ||
+      mod === "review" ||
+      mod === "drafts" ||
+      isKnownStudyModule(mod)
+    ) {
       return false
     }
     return hasUnifiedAgentSidebar && !embedMode
@@ -1165,7 +1198,16 @@ export function StudyWorkspaceView({
     setSelectedSegIdPref(nextPinned?.id ?? null)
     const nextMod = nextMatched?.activeModuleId
     setInspectorTab(isKnownInspectorTab(nextMod) ? nextMod : "layers")
-    if (nextMod === "analysis" || nextMod === "review" || nextMod === "drafts") {
+    setActiveStudyModuleId(isKnownStudyModule(nextMod) ? nextMod : null)
+    setStudyModuleMenuOpen(false)
+    setModuleResectionPlanePreview(null)
+    setModuleStalenessBanner(null)
+    if (
+      nextMod === "analysis" ||
+      nextMod === "review" ||
+      nextMod === "drafts" ||
+      isKnownStudyModule(nextMod)
+    ) {
       setInspectorCollapsed(false)
     }
     const nextSeg =
@@ -3559,7 +3601,7 @@ export function StudyWorkspaceView({
       draftId: draftState.draftId ?? activeDraft?.draftId ?? null,
       draftHeadRevision:
         draftState.confirmedHead?.revision ?? activeDraft?.head.revision ?? null,
-      activeModuleId: inspectorTab,
+      activeModuleId: activeStudyModuleId ?? inspectorTab,
       viewportState: {
         layout: viewMode,
         show3DPanel,
@@ -3588,6 +3630,7 @@ export function StudyWorkspaceView({
     activeDraft?.draftId,
     activeDraft?.head.revision,
     activePlane,
+    activeStudyModuleId,
     camera3D,
     crosshairVoxel,
     displayedSegRef,
@@ -5508,6 +5551,57 @@ export function StudyWorkspaceView({
     onOpenInspector,
   ])
 
+  const studyModuleCurrentHeads = React.useMemo(() => {
+    const heads: Record<string, ArtifactRef> = {}
+    const recordHead = (ref: ArtifactRef | null | undefined) => {
+      if (!ref) return
+      const existing = heads[ref.id]
+      if (!existing || ref.revision > existing.revision) {
+        heads[ref.id] = { id: ref.id, revision: ref.revision }
+      }
+    }
+    for (const seg of study.segmentations) {
+      recordHead(seg.ref)
+    }
+    for (const draft of study.drafts) {
+      recordHead(draft.head)
+    }
+    recordHead(effectiveSegRef)
+    recordHead(displayedSegRef)
+    return heads
+  }, [study.segmentations, study.drafts, effectiveSegRef, displayedSegRef])
+
+  const handleActivateStudyModule = React.useCallback(
+    (moduleId: string) => {
+      setActiveStudyModuleId(moduleId)
+      setStudyModuleMenuOpen(false)
+      setInspectorCollapsed(false)
+      onOpenInspector?.()
+      const manifest = getStudyModule(moduleId)
+      setLiveAnnouncement(
+        `已进入研究模块：${manifest?.title ?? moduleId}（已保留当前切片与空间位置）`,
+      )
+    },
+    [onOpenInspector],
+  )
+
+  const handleExitStudyModule = React.useCallback(() => {
+    setActiveStudyModuleId(null)
+    setStudyModuleMenuOpen(false)
+    setModuleResectionPlanePreview(null)
+    setModuleStalenessBanner(null)
+    setLiveAnnouncement("已退出研究模块，返回通用阅片模式")
+  }, [])
+
+  const handleStudyModuleRunCompleted = React.useCallback(
+    (rec: { readonly results: { readonly deltaBMinusA: { readonly remnantVolumeMl: number } } }) => {
+      setLiveAnnouncement(
+        `肝脏保留区 A/B 计算完成：Δ=${rec.results.deltaBMinusA.remnantVolumeMl.toFixed(3)} mL`,
+      )
+    },
+    [],
+  )
+
   const renderMprViewport = (plane: MprPlane, isPrimary = false, zoomBoost = 1) => (
     <MedicalMprViewport
       store={volumeStore}
@@ -5538,6 +5632,9 @@ export function StudyWorkspaceView({
       reviewDiffOverlay={reviewDiffOverlaySpec}
       comparisonOverlay={comparisonOverlaySpec}
       geometryPreviewOverlay={geometryState.previewOverlay}
+      resectionPlanePreview={
+        activeStudyModuleId ? moduleResectionPlanePreview : null
+      }
       activeDistanceStart={activeDistanceStart}
       committedDistances={geometryState.distanceHistory}
       ephemeralLocalDistances={ephemeralLocalDistances}
@@ -6202,8 +6299,103 @@ export function StudyWorkspaceView({
             ) : null}
           </div>
 
-          {/* Right Calm Action Pills: Local AI Segmentation + Inspector + AI Agent (strict mutual exclusion!) */}
+          {/* Right Calm Action Pills: Study Module + Local AI Segmentation + Inspector + AI Agent (strict mutual exclusion!) */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {!embedMode ? (
+              <div className="relative inline-flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant={activeStudyModuleManifest ? "secondary" : "outline"}
+                  size="xs"
+                  aria-expanded={studyModuleMenuOpen}
+                  aria-haspopup="menu"
+                  data-testid="study-module-switcher-btn"
+                  data-active-module-id={activeStudyModuleId ?? ""}
+                  onClick={() => setStudyModuleMenuOpen((open) => !open)}
+                  title="切换按需专科研究模块（保持当前切片与视角）"
+                  className={
+                    activeStudyModuleManifest
+                      ? "h-7 max-w-[168px] gap-1 border border-primary/35 px-2.5"
+                      : "h-7 gap-1 px-2.5"
+                  }
+                >
+                  <CalculatorIcon className="size-3 shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    {activeStudyModuleManifest
+                      ? activeStudyModuleManifest.title
+                      : "通用阅片"}
+                  </span>
+                  <ChevronDownIcon className="size-3 shrink-0 opacity-70" aria-hidden="true" />
+                </Button>
+                {activeStudyModuleManifest ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    data-testid="study-module-exit-btn"
+                    onClick={handleExitStudyModule}
+                    title="退出专科研究模块，返回通用阅片"
+                    className="h-7 px-2 text-muted-foreground hover:text-foreground"
+                  >
+                    退出模块
+                  </Button>
+                ) : null}
+                {studyModuleMenuOpen ? (
+                  <div
+                    role="menu"
+                    aria-label="研究模块切换"
+                    data-testid="study-module-switcher-menu"
+                    className="absolute top-8 right-0 z-30 flex w-64 flex-col gap-1 rounded-lg border border-border bg-popover p-1.5 text-xs text-popover-foreground shadow-lg"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="study-module-option-general"
+                      onClick={handleExitStudyModule}
+                      className={`flex items-center justify-between rounded-md px-2.5 py-1.5 text-left transition-colors ${
+                        !activeStudyModuleId
+                          ? "bg-muted font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      }`}
+                    >
+                      <span>通用阅片</span>
+                      {!activeStudyModuleId ? (
+                        <CheckCircle2Icon className="size-3.5 text-primary" aria-hidden="true" />
+                      ) : null}
+                    </button>
+                    <Separator className="my-0.5" />
+                    {registeredStudyModules.map((mod) => {
+                      const isActive = activeStudyModuleId === mod.moduleId
+                      return (
+                        <button
+                          key={mod.moduleId}
+                          type="button"
+                          role="menuitem"
+                          data-testid={`study-module-option-${mod.moduleId}`}
+                          onClick={() => handleActivateStudyModule(mod.moduleId)}
+                          className={`flex flex-col gap-0.5 rounded-md px-2.5 py-1.5 text-left transition-colors ${
+                            isActive
+                              ? "bg-primary/10 font-medium text-foreground"
+                              : "text-foreground hover:bg-muted/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate">{mod.title}</span>
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              v{mod.version}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            {mod.moduleId}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {!embedMode ? (
               <div className="inline-flex items-center gap-1">
                 <Button
@@ -6484,6 +6676,68 @@ export function StudyWorkspaceView({
               知道了
             </Button>
           </div>
+        ) : null}
+
+        {/* Study Module Staleness Banner (placed cleanly OUTSIDE #0f1115 canvas -> zero canvas pixel occlusion!) */}
+        {activeStudyModuleId &&
+        moduleStalenessBanner &&
+        moduleStalenessBanner.staleness.isStale &&
+        !moduleStalenessBanner.dismissed ? (
+          <Alert
+            className="border-amber-500/50 bg-amber-500/10 py-2"
+            data-testid="study-module-staleness-banner"
+            data-stale-count={String(
+              moduleStalenessBanner.staleness.staleBindings.length,
+            )}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangleIcon
+                  className="mt-0.5 size-4 shrink-0 text-amber-600"
+                  aria-hidden="true"
+                />
+                <div className="flex flex-col gap-0.5 text-xs">
+                  <AlertTitle className="text-xs">
+                    研究模块结果基于旧分割修订（原结果已不可变保留）
+                  </AlertTitle>
+                  <AlertDescription className="text-[11px]">
+                    {moduleStalenessBanner.staleness.staleBindings
+                      .map((b) =>
+                        b.reason === "missing"
+                          ? `${b.roleId} (${formatArtifactRef(b.recordedRef)} 缺失)`
+                          : `${b.roleId} (${formatArtifactRef(b.recordedRef)} → ${formatArtifactRef(b.currentRef)})`,
+                      )
+                      .join("；")}
+                  </AlertDescription>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="study-module-keep-old-btn"
+                  onClick={moduleStalenessBanner.onKeepHistorical}
+                >
+                  保留旧结果
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={
+                    moduleStalenessBanner.readOnly ||
+                    moduleStalenessBanner.isRecomputing
+                  }
+                  data-testid="study-module-recompute-btn"
+                  onClick={moduleStalenessBanner.onRecomputeWithLatest}
+                >
+                  {moduleStalenessBanner.isRecomputing
+                    ? "重算中…"
+                    : "基于新版重算"}
+                </Button>
+              </div>
+            </div>
+          </Alert>
         ) : null}
 
         {/* Resumed Open Draft Head Mismatch Notice (A2: never silently bind/edit @3 while displaying @2) */}
@@ -7489,8 +7743,28 @@ export function StudyWorkspaceView({
         }
         data-testid="study-inspector"
       >
-        {/* Compact 4-Segment Horizontal Tab Bar + Close */}
+        {/* Compact 4-Segment Horizontal Tab Bar OR Active Specialty Study Module Header (Zero New Sidebar!) */}
         <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border px-2.5 py-2">
+          {activeStudyModuleManifest ? (
+            <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <CalculatorIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                <span className="truncate text-xs font-semibold text-foreground">
+                  {activeStudyModuleManifest.title}
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="inspector-study-module-exit-btn"
+                onClick={handleExitStudyModule}
+                className="h-6 px-2 text-[11px]"
+              >
+                退出模块
+              </Button>
+            </div>
+          ) : (
           <div
             role="tablist"
             aria-label="检查器功能切换"
@@ -7538,6 +7812,7 @@ export function StudyWorkspaceView({
               )
             })}
           </div>
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -7552,6 +7827,35 @@ export function StudyWorkspaceView({
 
         <div className="min-h-0 flex-1 overflow-y-auto p-3">
 
+        {/* Lazy On-Demand Specialty Study Module Panel (replaces generic inspector tabs cleanly, zero new column!) */}
+        {activeStudyModuleId === "liver.remnant-ab" ? (
+          <React.Suspense
+            fallback={
+              <div
+                className="flex items-center gap-2 py-6 text-xs text-muted-foreground"
+                data-testid="study-module-lazy-fallback"
+              >
+                <RefreshCwIcon className="size-3.5 animate-spin" aria-hidden="true" />
+                正在按需加载研究模块…
+              </div>
+            }
+          >
+            <LazyLiverRemnantModulePanel
+              client={client}
+              workspaceId={workspaceId}
+              study={study}
+              activeSegmentationRef={displayedSegRef ?? effectiveSegRef}
+              crosshairVoxel={crosshairVoxel}
+              readOnly={isReadOnly}
+              currentHeads={studyModuleCurrentHeads}
+              onResectionPlanePreviewChange={setModuleResectionPlanePreview}
+              onStalenessStateChange={setModuleStalenessBanner}
+              onRunCompleted={handleStudyModuleRunCompleted}
+            />
+          </React.Suspense>
+        ) : null}
+
+        <div className={activeStudyModuleId ? "hidden" : "flex flex-col"}>
         {/* TAB 3: Collaboration, Spatial Comments, Review Queue & Pi Assistant Runtime (kept mounted via CSS hidden for test parity!) */}
         <div className={inspectorTab === "review" ? "flex flex-col gap-3.5" : "hidden"}>
         {/* MS-67 (SDK-01.b) & MS-68 (PI-01) Optional Shared Assistant Host Panel — strictly lazy-mounted ONLY when user enables assistant */}
@@ -9254,6 +9558,7 @@ export function StudyWorkspaceView({
             await onRefreshStudy()
           }}
         />
+        </div>
         </div>
         </div>
       </aside>

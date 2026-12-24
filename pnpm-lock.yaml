@@ -75,6 +75,9 @@ importers:
       '@medical-spatial/spatial':
         specifier: workspace:*
         version: link:../../packages/spatial
+      '@medical-spatial/study-modules':
+        specifier: workspace:*
+        version: link:../../packages/study-modules
       '@tailwindcss/vite':
         specifier: ^4
         version: 4.3.5(vite@8.4.3(@types/node@24.19.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
@@ -219,6 +222,9 @@ importers:
       '@medical-spatial/sdk':
         specifier: workspace:*
         version: link:../sdk
+      '@medical-spatial/study-modules':
+        specifier: workspace:*
+        version: link:../study-modules
 
   packages/contracts:
     dependencies:
@@ -289,6 +295,18 @@ importers:
       '@medical-spatial/contracts':
         specifier: workspace:*
         version: link:../contracts
+
+  packages/study-modules:
+    dependencies:
+      '@medical-spatial/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@medical-spatial/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+      '@medical-spatial/spatial':
+        specifier: workspace:*
+        version: link:../spatial
 
 packages:
 
