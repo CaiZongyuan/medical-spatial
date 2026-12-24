@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
 import {
+  AGENT_EXCLUDED_OPERATION_SET,
+  containsLocalFilesystemPath,
   projectOperationDescriptorToTool,
   sanitizePublicMessage,
   type OperationDescriptor,
@@ -15,19 +17,16 @@ import {
 export const MCP_SERVER_NAME = "medical-spatial-mcp"
 export const MCP_SERVER_VERSION = "0.1.0"
 export const DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05"
+export const DEFAULT_MAX_MCP_FRAME_BYTES = 4 * 1024 * 1024
+export const DEFAULT_MCP_CATALOG_TTL_MS = 60_000
 
 /**
  * Human-only medical adjudication & workspace admin operations strictly
- * excluded from MCP exposure regardless of token scope.
+ * excluded from MCP exposure regardless of token scope (shared single source
+ * of truth from `@medical-spatial/contracts`).
  */
-export const MCP_EXCLUDED_OPERATIONS: ReadonlySet<string> = new Set([
-  "review.approve",
-  "review.reject",
-  "review.setPolicy",
-  "exec.decideAuthorization",
-  "workspace.backup",
-  "workspace.restore",
-])
+export const MCP_EXCLUDED_OPERATIONS: ReadonlySet<string> =
+  AGENT_EXCLUDED_OPERATION_SET
 
 /**
  * Progressive schema projection bindings for high-frequency Core operations.
@@ -178,10 +177,10 @@ export interface McpToolDefinition {
 }
 
 export interface JsonRpcRequest {
-  readonly jsonrpc?: string
-  readonly id?: string | number | null
-  readonly method?: string
-  readonly params?: Record<string, unknown>
+  readonly jsonrpc?: unknown
+  readonly id?: unknown
+  readonly method?: unknown
+  readonly params?: unknown
 }
 
 export interface JsonRpcResponse {
@@ -199,10 +198,32 @@ export interface MedicalMcpHandlerOptions {
   readonly client: MedicalSpatialClient
   readonly workspaceId?: string
   readonly projectId?: string
+  readonly catalogCacheTtlMs?: number
 }
 
 export interface MedicalMcpHandler {
   handleMessage(raw: string | JsonRpcRequest): Promise<JsonRpcResponse | null>
+  invalidateCatalogCache(): void
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isValidJsonRpcId(value: unknown): value is string | number | null {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value))
+  )
+}
+
+function isWorkspaceLevelOperation(name: string): boolean {
+  return (
+    name.startsWith("workspace.") ||
+    name === "project.create" ||
+    name === "project.list"
+  )
 }
 
 function formatToolDescription(
@@ -215,19 +236,88 @@ function formatToolDescription(
   return `${description}${suffix}`
 }
 
+function sanitizeErrorDetails(
+  value: unknown,
+  depth = 0,
+): unknown {
+  if (depth > 8 || value === null || value === undefined) return value
+  if (typeof value === "string") {
+    return containsLocalFilesystemPath(value)
+      ? "[REDACTED_LOCAL_PATH]"
+      : value
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeErrorDetails(item, depth + 1))
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = sanitizeErrorDetails(v, depth + 1)
+    }
+    return out
+  }
+  return value
+}
+
+function attachUnpinnedProjectIdToSchema(
+  schema: Record<string, unknown>,
+  opName: string,
+  pinnedProjectId: string | undefined,
+): Record<string, unknown> {
+  if (pinnedProjectId || isWorkspaceLevelOperation(opName)) {
+    return schema
+  }
+  const existingProps = isPlainObject(schema.properties) ? schema.properties : {}
+  if ("projectId" in existingProps) {
+    return schema
+  }
+  return {
+    ...schema,
+    properties: {
+      ...existingProps,
+      projectId: {
+        type: "string",
+        description: "Target project ID within the authorized workspace.",
+      },
+    },
+  }
+}
+
+class McpInvalidParamsError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "McpInvalidParamsError"
+  }
+}
+
 export function createMedicalMcpHandler(
   options: MedicalMcpHandlerOptions,
 ): MedicalMcpHandler {
+  const ttlMs = options.catalogCacheTtlMs ?? DEFAULT_MCP_CATALOG_TTL_MS
   let cachedSummaries: OperationSummary[] | null = null
   let cachedSummaryMap: Map<string, OperationSummary> | null = null
   let cachedProjectedDescriptors: Map<string, OperationDescriptor> | null = null
+  let cachedAtMs = 0
+
+  const invalidateCatalogCache = () => {
+    cachedSummaries = null
+    cachedSummaryMap = null
+    cachedProjectedDescriptors = null
+    cachedAtMs = 0
+  }
 
   async function loadAuthorizedCatalog(): Promise<{
     summaries: OperationSummary[]
     summaryMap: Map<string, OperationSummary>
     projectedDescriptors: Map<string, OperationDescriptor>
   }> {
-    if (cachedSummaries && cachedSummaryMap && cachedProjectedDescriptors) {
+    const now = Date.now()
+    if (
+      cachedSummaries &&
+      cachedSummaryMap &&
+      cachedProjectedDescriptors &&
+      now - cachedAtMs < ttlMs
+    ) {
       return {
         summaries: cachedSummaries,
         summaryMap: cachedSummaryMap,
@@ -268,6 +358,7 @@ export function createMedicalMcpHandler(
     cachedSummaries = summaries
     cachedSummaryMap = summaryMap
     cachedProjectedDescriptors = projectedDescriptors
+    cachedAtMs = now
     return { summaries, summaryMap, projectedDescriptors }
   }
 
@@ -305,19 +396,25 @@ export function createMedicalMcpHandler(
             projected.description,
             projected.units,
           ),
-          inputSchema: projected.parameters as unknown as Record<
-            string,
-            unknown
-          >,
+          inputSchema: attachUnpinnedProjectIdToSchema(
+            projected.parameters as unknown as Record<string, unknown>,
+            op.id,
+            options.projectId,
+          ),
         })
       } else {
         tools.push({
           name: op.id,
           description: `${op.description} [${op.mode}/${op.effect}] (call operations.describe for full input schema)`,
-          inputSchema: {
-            type: "object",
-            additionalProperties: true,
-          },
+          inputSchema: attachUnpinnedProjectIdToSchema(
+            {
+              type: "object",
+              properties: {},
+              additionalProperties: true,
+            },
+            op.id,
+            options.projectId,
+          ),
         })
       }
     }
@@ -378,7 +475,14 @@ export function createMedicalMcpHandler(
       return mcpJsonResult({
         ok: true,
         operationId: "operations.describe",
-        data: projected,
+        data: {
+          ...projected,
+          parameters: attachUnpinnedProjectIdToSchema(
+            projected.parameters as unknown as Record<string, unknown>,
+            opId,
+            options.projectId,
+          ),
+        },
       })
     }
 
@@ -396,23 +500,54 @@ export function createMedicalMcpHandler(
       )
     }
 
-    const isWorkspaceLevelOp =
-      name.startsWith("workspace.") ||
-      name === "project.create" ||
-      name === "project.list"
+    // Enforce hostBoundFields declared in progressive binding
+    const hostBoundFields = MCP_PROGRESSIVE_BINDINGS[name]?.hostBoundFields ?? []
+    for (const field of hostBoundFields) {
+      if (rawArgs[field] !== undefined) {
+        throw new McpInvalidParamsError(
+          `Field "${field}" on "${name}" is host-bound and cannot be supplied by caller.`,
+        )
+      }
+    }
+
+    const isWorkspaceLevelOp = isWorkspaceLevelOperation(name)
+
+    // Enforce pinned workspaceId & projectId (never allow caller to break out of pinned scope)
+    if (
+      options.workspaceId &&
+      rawArgs.workspaceId !== undefined &&
+      rawArgs.workspaceId !== options.workspaceId
+    ) {
+      throw new McpInvalidParamsError(
+        'Argument "workspaceId" cannot override the MCP server pinned workspaceId.',
+      )
+    }
+    if (
+      !isWorkspaceLevelOp &&
+      options.projectId &&
+      rawArgs.projectId !== undefined &&
+      rawArgs.projectId !== options.projectId
+    ) {
+      throw new McpInvalidParamsError(
+        'Argument "projectId" cannot override the MCP server pinned projectId.',
+      )
+    }
 
     const inputPayload: Record<string, unknown> = { ...rawArgs }
     const callWorkspaceId =
-      typeof inputPayload.workspaceId === "string" &&
+      options.workspaceId ??
+      (typeof inputPayload.workspaceId === "string" &&
       inputPayload.workspaceId.trim().length > 0
         ? inputPayload.workspaceId.trim()
-        : options.workspaceId
-    const callProjectId =
-      !isWorkspaceLevelOp &&
-      typeof inputPayload.projectId === "string" &&
-      inputPayload.projectId.trim().length > 0
-        ? inputPayload.projectId.trim()
-        : options.projectId
+        : undefined)
+    const callProjectId = isWorkspaceLevelOp
+      ? undefined
+      : options.projectId ??
+        (typeof inputPayload.projectId === "string" &&
+        inputPayload.projectId.trim().length > 0
+          ? inputPayload.projectId.trim()
+          : undefined)
+
     const explicitIdempotencyKey =
       typeof inputPayload.idempotencyKey === "string" &&
       inputPayload.idempotencyKey.trim().length > 0
@@ -435,7 +570,7 @@ export function createMedicalMcpHandler(
     try {
       const res = await options.client.executeOperation(name, inputPayload, {
         workspaceId: callWorkspaceId,
-        projectId: isWorkspaceLevelOp ? undefined : callProjectId,
+        projectId: callProjectId,
         ...(idempotencyKey ? { idempotencyKey } : {}),
       })
 
@@ -444,6 +579,23 @@ export function createMedicalMcpHandler(
           workspaceId: callWorkspaceId,
           timeoutMs: 180_000,
         })
+        const safeJobError = finalJob.error
+          ? {
+              ...finalJob.error,
+              message: sanitizePublicMessage(
+                finalJob.error.message,
+                `Job failed (${finalJob.error.code}).`,
+              ),
+              ...(finalJob.error.details
+                ? {
+                    details: sanitizeErrorDetails(finalJob.error.details) as Record<
+                      string,
+                      unknown
+                    >,
+                  }
+                : {}),
+            }
+          : undefined
         return mcpJsonResult(
           {
             ok: finalJob.status === "succeeded",
@@ -451,7 +603,7 @@ export function createMedicalMcpHandler(
             jobId: finalJob.jobId,
             status: finalJob.status,
             data: finalJob.result ?? finalJob,
-            ...(finalJob.error ? { error: finalJob.error } : {}),
+            ...(safeJobError ? { error: safeJobError } : {}),
           },
           finalJob.status !== "succeeded",
         )
@@ -460,11 +612,23 @@ export function createMedicalMcpHandler(
       return mcpJsonResult(res)
     } catch (err) {
       const apiErr = err instanceof MedicalSpatialApiError ? err : null
+      if (
+        apiErr &&
+        (apiErr.httpStatus === 401 ||
+          apiErr.httpStatus === 403 ||
+          apiErr.code === "UNAUTHORIZED" ||
+          apiErr.code === "PERMISSION_DENIED")
+      ) {
+        invalidateCatalogCache()
+      }
       const code = apiErr?.code ?? "INTERNAL_ERROR"
       const message = sanitizePublicMessage(
         err instanceof Error ? err.message : "Operation execution failed.",
         `MCP operation failed (${code}).`,
       )
+      const sanitizedDetails = apiErr?.details
+        ? (sanitizeErrorDetails(apiErr.details) as Record<string, unknown>)
+        : undefined
       return mcpJsonResult(
         {
           ok: false,
@@ -472,7 +636,7 @@ export function createMedicalMcpHandler(
           error: {
             code,
             message,
-            ...(apiErr?.details ? { details: apiErr.details } : {}),
+            ...(sanitizedDetails ? { details: sanitizedDetails } : {}),
             retryable: apiErr?.retryable ?? false,
           },
         },
@@ -482,13 +646,14 @@ export function createMedicalMcpHandler(
   }
 
   return {
+    invalidateCatalogCache,
     async handleMessage(
       raw: string | JsonRpcRequest,
     ): Promise<JsonRpcResponse | null> {
-      let req: JsonRpcRequest
+      let parsed: unknown
       if (typeof raw === "string") {
         try {
-          req = JSON.parse(raw) as JsonRpcRequest
+          parsed = JSON.parse(raw) as unknown
         } catch {
           return {
             jsonrpc: "2.0",
@@ -500,34 +665,83 @@ export function createMedicalMcpHandler(
           }
         }
       } else {
-        req = raw
+        parsed = raw
       }
 
-      if (!req || typeof req !== "object" || typeof req.method !== "string") {
-        if (req && req.id === undefined) return null
+      // Strictly enforce JSON-RPC 2.0 single-object request framing (reject arrays/batches/primitives/non-2.0)
+      if (!isPlainObject(parsed)) {
         return {
           jsonrpc: "2.0",
-          id: req?.id ?? null,
+          id: null,
           error: {
             code: -32600,
-            message: "Invalid Request: missing JSON-RPC method.",
+            message: "Invalid Request: expected a JSON-RPC 2.0 request object.",
           },
         }
       }
 
-      const isNotification = req.id === undefined
-      const id = req.id ?? null
+      const rawId = parsed.id
+      const hasId = Object.prototype.hasOwnProperty.call(parsed, "id") && rawId !== undefined
+      if (hasId && !isValidJsonRpcId(rawId)) {
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: 'Invalid Request: "id" must be a string, finite number, or null.',
+          },
+        }
+      }
+      const id: string | number | null = hasId ? (rawId as string | number | null) : null
 
-      if (req.method === "notifications/initialized" || req.method === "notifications/cancelled") {
+      if (
+        parsed.jsonrpc !== "2.0" ||
+        typeof parsed.method !== "string" ||
+        parsed.method.trim().length === 0
+      ) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32600,
+            message:
+              'Invalid Request: "jsonrpc" must be "2.0" and "method" must be a non-empty string.',
+          },
+        }
+      }
+
+      const method = parsed.method
+      const isNotification = !hasId
+      if (
+        parsed.params !== undefined &&
+        !isPlainObject(parsed.params)
+      ) {
+        return isNotification
+          ? null
+          : {
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: -32602,
+                message: 'Invalid params: "params" must be an object when provided.',
+              },
+            }
+      }
+      const params = (parsed.params ?? {}) as Record<string, unknown>
+
+      if (
+        method === "notifications/initialized" ||
+        method === "notifications/cancelled"
+      ) {
         return null
       }
 
       try {
-        if (req.method === "initialize") {
+        if (method === "initialize") {
           const requestedVersion =
-            typeof req.params?.protocolVersion === "string" &&
-            req.params.protocolVersion.trim().length > 0
-              ? req.params.protocolVersion.trim()
+            typeof params.protocolVersion === "string" &&
+            params.protocolVersion.trim().length > 0
+              ? params.protocolVersion.trim()
               : DEFAULT_MCP_PROTOCOL_VERSION
           if (isNotification) return null
           return {
@@ -548,27 +762,20 @@ export function createMedicalMcpHandler(
           }
         }
 
-        if (req.method === "ping") {
+        if (method === "ping") {
           return isNotification ? null : { jsonrpc: "2.0", id, result: {} }
         }
 
-        if (req.method === "tools/list") {
+        if (method === "tools/list") {
           const tools = await buildToolList()
           return isNotification
             ? null
             : { jsonrpc: "2.0", id, result: { tools } }
         }
 
-        if (req.method === "tools/call") {
-          const params = req.params ?? {}
+        if (method === "tools/call") {
           const toolName =
             typeof params.name === "string" ? params.name.trim() : ""
-          const toolArgs =
-            params.arguments &&
-            typeof params.arguments === "object" &&
-            !Array.isArray(params.arguments)
-              ? (params.arguments as Record<string, unknown>)
-              : {}
           if (!toolName) {
             return isNotification
               ? null
@@ -581,6 +788,23 @@ export function createMedicalMcpHandler(
                   },
                 }
           }
+          if (
+            params.arguments !== undefined &&
+            !isPlainObject(params.arguments)
+          ) {
+            return isNotification
+              ? null
+              : {
+                  jsonrpc: "2.0",
+                  id,
+                  error: {
+                    code: -32602,
+                    message:
+                      'Invalid params: "arguments" must be a JSON object when provided.',
+                  },
+                }
+          }
+          const toolArgs = (params.arguments ?? {}) as Record<string, unknown>
           const result = await handleToolCall(toolName, toolArgs)
           return isNotification ? null : { jsonrpc: "2.0", id, result }
         }
@@ -592,11 +816,21 @@ export function createMedicalMcpHandler(
               id,
               error: {
                 code: -32601,
-                message: `Method not found: ${sanitizePublicMessage(req.method, "unknown")}`,
+                message: `Method not found: ${sanitizePublicMessage(method, "unknown")}`,
               },
             }
       } catch (err) {
         if (isNotification) return null
+        if (err instanceof McpInvalidParamsError) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: sanitizePublicMessage(err.message, "Invalid params."),
+            },
+          }
+        }
         return {
           jsonrpc: "2.0",
           id,
@@ -620,40 +854,122 @@ export async function runMedicalMcpStdioServer(options: {
   readonly stdin: NodeJS.ReadableStream
   readonly stdout: (chunk: string) => void
   readonly stderr: (chunk: string) => void
+  readonly maxFrameBytes?: number
+  readonly catalogCacheTtlMs?: number
 }): Promise<number> {
+  const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_MCP_FRAME_BYTES
   const handler = createMedicalMcpHandler({
     client: options.client,
     workspaceId: options.workspaceId,
     projectId: options.projectId,
+    catalogCacheTtlMs: options.catalogCacheTtlMs,
   })
 
   return new Promise<number>((resolveExit) => {
     let buffer = ""
+    let droppingOversizedFrame = false
     let chain = Promise.resolve()
+
+    const writeResponseSafe = (resp: JsonRpcResponse) => {
+      try {
+        options.stdout(`${JSON.stringify(resp)}\n`)
+      } catch (err) {
+        options.stderr(
+          `[medical-mcp] stdout write error: ${sanitizePublicMessage(
+            err instanceof Error ? err.message : String(err),
+            "stdout write error",
+          )}\n`,
+        )
+      }
+    }
 
     const enqueueLine = (line: string) => {
       const trimmed = line.trim()
       if (trimmed.length === 0) return
-      chain = chain.then(async () => {
-        const resp = await handler.handleMessage(trimmed)
-        if (resp !== null) {
-          options.stdout(`${JSON.stringify(resp)}\n`)
-        }
-      })
+      if (Buffer.byteLength(trimmed, "utf8") > maxFrameBytes) {
+        chain = chain
+          .then(() => {
+            writeResponseSafe({
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: frame exceeds maximum allowed size (${maxFrameBytes} bytes).`,
+              },
+            })
+          })
+          .catch((err) => {
+            options.stderr(
+              `[medical-mcp] frame error: ${sanitizePublicMessage(
+                err instanceof Error ? err.message : String(err),
+                "frame error",
+              )}\n`,
+            )
+          })
+        return
+      }
+      chain = chain
+        .then(async () => {
+          const resp = await handler.handleMessage(trimmed)
+          if (resp !== null) {
+            writeResponseSafe(resp)
+          }
+        })
+        .catch((err) => {
+          options.stderr(
+            `[medical-mcp] handler error: ${sanitizePublicMessage(
+              err instanceof Error ? err.message : String(err),
+              "handler error",
+            )}\n`,
+          )
+        })
     }
 
     const onData = (chunk: Buffer | string) => {
-      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8")
-      let idx = buffer.indexOf("\n")
-      while (idx !== -1) {
-        enqueueLine(buffer.slice(0, idx).replace(/\r$/, ""))
-        buffer = buffer.slice(idx + 1)
-        idx = buffer.indexOf("\n")
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8")
+      let pos = 0
+      while (pos < text.length) {
+        const nl = text.indexOf("\n", pos)
+        if (droppingOversizedFrame) {
+          if (nl === -1) {
+            // Still inside oversized frame; discard chunk without buffering
+            return
+          }
+          droppingOversizedFrame = false
+          pos = nl + 1
+          continue
+        }
+        if (nl === -1) {
+          const slice = text.slice(pos)
+          if (
+            Buffer.byteLength(buffer, "utf8") + Buffer.byteLength(slice, "utf8") >
+            maxFrameBytes
+          ) {
+            buffer = ""
+            droppingOversizedFrame = true
+            writeResponseSafe({
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: frame exceeds maximum allowed size (${maxFrameBytes} bytes).`,
+              },
+            })
+            return
+          }
+          buffer += slice
+          return
+        }
+        const piece = text.slice(pos, nl).replace(/\r$/, "")
+        const fullLine = buffer + piece
+        buffer = ""
+        pos = nl + 1
+        enqueueLine(fullLine)
       }
     }
 
     const onEnd = () => {
-      if (buffer.trim().length > 0) {
+      if (!droppingOversizedFrame && buffer.trim().length > 0) {
         enqueueLine(buffer)
         buffer = ""
       }

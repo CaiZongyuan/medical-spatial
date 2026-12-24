@@ -1196,5 +1196,33 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
       "probe.syncRead",
       "workspace.inspect",
     ])
+
+    // 5. Empty ids: [] / ?ids= / ?ids=, return empty list instead of dumping full catalog
+    const emptyIdsSdk = await sdk.listOperations({
+      view: "summary",
+      authorizedOnly: true,
+      ids: [],
+    })
+    expect(emptyIdsSdk).toEqual([])
+    const emptyIdsHttp = await fetch(
+      `${baseUrl}/v1/operations?authorized=true&workspaceId=ws-ms10-test&view=summary&ids=,`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(emptyIdsHttp.status).toBe(200)
+    expect(
+      ((await emptyIdsHttp.json()) as { data: { operations: unknown[] } }).data
+        .operations,
+    ).toEqual([])
+
+    // 6. Excessively large ?ids (>256) returns 400 INVALID_ARGUMENT
+    const tooManyIds = Array.from({ length: 257 }, (_, i) => `op.${i}`).join(",")
+    const tooManyRes = await fetch(
+      `${baseUrl}/v1/operations?view=summary&ids=${tooManyIds}`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(tooManyRes.status).toBe(400)
+    expect(
+      ApiErrorResponseSchema.parse(await tooManyRes.json()).error.code,
+    ).toBe("INVALID_ARGUMENT")
   })
 })

@@ -14,10 +14,10 @@ Common connection flags (or env vars):
 | CLI Command | Core Operation ID | Notes |
 | --- | --- | --- |
 | `medical health --json` | `health` | Verify Core, SQLite, and Python Spatial Worker health |
-| `medical workspace inspect --json` | `workspace.inspect` | Preferred Stage 1 discovery (~3 KB): workspace metadata, authorized projects, active jobs, and `availableOperationIds` |
-| `medical project inspect --json` | `project.inspect` | Stage 1 fallback when principal lacks `workspace:read`; returns project catalog, entry scene, and `availableOperationIds` |
-| `medical operations list --authorized --ids-only --json` | `operations.list` | Ultra-compact authorized operation ID list (`view: "ids-only"`, ~2 KB) |
-| `medical operations list --authorized --summary --json` | `operations.list` | Compact authorized operation metadata without schemas (`view: "summary"`, ~10–20 KB vs 1.14 MB full; supports `--ids <op1,op2>`) |
+| `medical workspace inspect --json` | `workspace.inspect` | Stage 1 discovery for **unscoped principals** (~3 KB): workspace metadata, authorized projects, active jobs, and `availableOperationIds` (comment-grant-scoped tokens receive `403` — use `operations list --authorized --ids-only` instead) |
+| `medical project inspect --json` | `project.inspect` | Stage 1 fallback for **unscoped principals** lacking `workspace:read`; returns project catalog, entry scene, and `availableOperationIds` (comment-grant-scoped tokens receive `403`) |
+| `medical operations list --authorized --ids-only --json` | `operations.list` | Ultra-compact Stage 1 discovery for **all tokens including comment-grant-scoped `ask`/`edit` tokens** (`view: "ids-only"`, ~2 KB) |
+| `medical operations list --authorized --summary --json` | `operations.list` | Compact authorized operation metadata without schemas for **all tokens including comment-grant-scoped tokens** (`view: "summary"`, supports `--ids <op1,op2>`) |
 | `medical operations describe <opId> --input-only --json` | `operations.describe` | Preferred Stage 2 schema fetch: `inputJsonSchema` + permissions + idempotency (omits `outputJsonSchema`) |
 | `medical operations describe <opId> --json` | `operations.describe` | Full runtime input + output JSON Schema |
 | `medical mcp serve` | *(stdio MCP)* | Lightweight loopback-authenticated JSON-RPC 2.0 stdio MCP bridge (`initialize`, `tools/list`, `tools/call`); excludes human-only approval/admin tools |
@@ -110,7 +110,7 @@ All mutation commands require an `edit` grant (or unscoped write principal) and 
 | `medical scene save --input <json\|@file> --idempotency-key <k> --json` | `scene.save` | Save presentation scene artifact separately from medical revisions |
 | `medical scene inspect --scene <sceneId>@<rev> --json` | `scene.inspect` | Inspect viewport state and verify medical digest parity |
 | `medical scene list [--volume <v@r>] [--limit <n>] --json` | `scene.list` | List saved presentation scenes in project |
-| `medical export nifti --segmentation <s@r> [--out-dir <dir>] [--compression gzip\|none] [--nifti-version nii1\|nii2] [--no-wait] --idempotency-key <k> --json` | `export.nifti` | Export pinned segmentation as per-object NIfTI masks + label manifest |
+| `medical export nifti --segmentation <s@r> [--out-dir <dir>] [--compression gzip\|none] [--nifti-version nifti-1\|nifti-2] [--no-wait] --idempotency-key <k> --json` | `export.nifti` | Export pinned segmentation as per-object NIfTI masks + label manifest |
 | `medical export seg --segmentation <s@r> [--out-dir <dir>] [--series-description <t>] [--no-wait] --idempotency-key <k> --json` | `export.seg` | Export pinned segmentation as verified multi-frame DICOM BINARY SEG |
 | `medical export mesh --mesh <m@r> [--out-dir <dir>] [--no-wait] --idempotency-key <k> --json` | `export.mesh` | Export pinned formal 3D VTP surface with spatial & simplification metadata |
 | `medical export inspect --export <exportId> --json` | `export.inspect` | Inspect committed export bundle, manifest, approval status, and asset refs |

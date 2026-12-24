@@ -126,6 +126,7 @@ export interface MedicalCliIo {
   stdout: (chunk: string) => void
   stderr: (chunk: string) => void
   stdin?: NodeJS.ReadableStream
+  signal?: AbortSignal
   env?: NodeJS.ProcessEnv
   fetch?: typeof globalThis.fetch
   spawn?: (
@@ -5678,18 +5679,28 @@ export async function runMedicalCli(
         const authorizedOnly = Boolean(values.authorized)
         const idsOnly = Boolean(values["ids-only"])
         const summaryMode = Boolean(values.summary)
-        const idsFilter = values.ids?.trim()
-          ? values.ids
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : undefined
+        if (idsOnly && summaryMode) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--ids-only" and "--summary" are mutually exclusive for "medical operations list".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const idsFilter =
+          values.ids !== undefined
+            ? values.ids
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : undefined
 
         if (idsOnly) {
           const ops = await client.listOperationsSummary({
             authorizedOnly,
             workspaceId: authorizedOnly ? workspaceId : undefined,
-            ids: idsFilter,
+            ...(idsFilter !== undefined ? { ids: idsFilter } : {}),
           })
           const operationIds = ops.map((op) => op.id)
           if (jsonMode) {
@@ -5721,7 +5732,7 @@ export async function runMedicalCli(
           const operations = await client.listOperationsSummary({
             authorizedOnly,
             workspaceId: authorizedOnly ? workspaceId : undefined,
-            ids: idsFilter,
+            ...(idsFilter !== undefined ? { ids: idsFilter } : {}),
           })
           if (jsonMode) {
             io.stdout(
@@ -5750,10 +5761,10 @@ export async function runMedicalCli(
         }
 
         const operations = await client.listOperations(
-          authorizedOnly || idsFilter
+          authorizedOnly || idsFilter !== undefined
             ? {
                 ...(authorizedOnly ? { authorizedOnly: true, workspaceId } : {}),
-                ...(idsFilter ? { ids: idsFilter } : {}),
+                ...(idsFilter !== undefined ? { ids: idsFilter } : {}),
               }
             : undefined,
         )
@@ -5828,6 +5839,18 @@ export async function runMedicalCli(
     if (cmd === "mcp") {
       const sub = positionals[1]
       if (sub === "serve") {
+        // Strict loopback enforcement for MCP bridge (NEVER bypassed by MS_ALLOW_REMOTE_URL)
+        const parsedBase = new URL(baseUrl)
+        if (!isLoopbackHostname(parsedBase.hostname)) {
+          throw new MedicalSpatialApiError({
+            code: "PERMISSION_DENIED",
+            message:
+              'MCP bridge "medical mcp serve" strictly requires a loopback Core URL (127.0.0.1, localhost, or ::1).',
+            httpStatus: 403,
+            retryable: false,
+            details: { reason: "DISALLOWED_REMOTE_HOST" },
+          })
+        }
         const stdinStream = io.stdin ?? process.stdin
         return runMedicalMcpStdioServer({
           client,
@@ -9186,11 +9209,21 @@ export async function runMedicalCli(
           })
         }
 
-        const intentFilter = values.intent?.trim()
-          ? (CommentDispatchIntentSchema.parse(
-              values.intent.trim(),
-            ) as CommentDispatchIntent)
-          : undefined
+        let intentFilter: CommentDispatchIntent | undefined
+        if (values.intent?.trim()) {
+          const parsedIntent = CommentDispatchIntentSchema.safeParse(
+            values.intent.trim(),
+          )
+          if (!parsedIntent.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: `Invalid "--intent" value "${sanitizePublicMessage(values.intent.trim(), "unknown")}". Expected "ask" or "edit".`,
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          intentFilter = parsedIntent.data
+        }
         const commentFilter = values.comment?.trim() || undefined
 
         const startedAt = Date.now()
@@ -9201,23 +9234,29 @@ export async function runMedicalCli(
           | null = null
 
         while (true) {
+          if (io.signal?.aborted) break
           pollCount += 1
           const pending = await projectClient.comments.listDeliveries({
             commentId: commentFilter,
             deliveryStatus: "pending",
             targetSessionId: sessionId,
             intent: intentFilter,
+            ...(io.signal ? { signal: io.signal } : {}),
           })
           if (pending.items.length > 0) {
             matchedItem = pending.items[0] ?? null
             break
           }
 
+          if (io.signal?.aborted) break
+          if (pollCount > 1 && Date.now() >= deadline) break
+
           const claimed = await projectClient.comments.listDeliveries({
             commentId: commentFilter,
             deliveryStatus: "claimed",
             claimedBySessionId: sessionId,
             intent: intentFilter,
+            ...(io.signal ? { signal: io.signal } : {}),
           })
           if (claimed.items.length > 0) {
             matchedItem = claimed.items[0] ?? null
@@ -9225,10 +9264,19 @@ export async function runMedicalCli(
           }
 
           const remainingMs = deadline - Date.now()
-          if (remainingMs <= 0) break
-          await new Promise((resolveSleep) =>
-            setTimeout(resolveSleep, Math.min(pollMs, remainingMs)),
-          )
+          if (remainingMs <= 0 || io.signal?.aborted) break
+          await new Promise<void>((resolveSleep) => {
+            const delay = Math.min(pollMs, remainingMs)
+            const timer = setTimeout(() => {
+              io.signal?.removeEventListener("abort", onAbort)
+              resolveSleep()
+            }, delay)
+            const onAbort = () => {
+              clearTimeout(timer)
+              resolveSleep()
+            }
+            io.signal?.addEventListener("abort", onAbort, { once: true })
+          })
         }
 
         const waitedMs = Math.max(0, Date.now() - startedAt)

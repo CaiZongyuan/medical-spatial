@@ -9575,7 +9575,7 @@ export class MedicalSpatialClient {
     if (options?.view === "summary") {
       params.set("view", "summary")
     }
-    if (options?.ids && options.ids.length > 0) {
+    if (options?.ids !== undefined) {
       params.set("ids", options.ids.join(","))
     }
     const qs = params.toString()

@@ -957,16 +957,28 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         )
       }
       const isSummaryView = viewRaw === "summary"
-      const idsRaw = c.req.query("ids")?.trim()
-      const requestedIdSet =
-        idsRaw && idsRaw.length > 0
-          ? new Set(
-              idsRaw
-                .split(",")
-                .map((id) => id.trim())
-                .filter((id) => id.length > 0),
-            )
-          : null
+      const idsRaw = c.req.query("ids")
+      let requestedIdSet: Set<string> | null = null
+      if (idsRaw !== undefined) {
+        const parsedIds = idsRaw
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+        if (parsedIds.length > 256) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Query parameter 'ids' supports at most 256 operation IDs.",
+            {
+              details: {
+                count: parsedIds.length,
+                maxCount: 256,
+                operationId: "operations.list",
+              },
+            },
+          )
+        }
+        requestedIdSet = new Set(parsedIds)
+      }
 
       let operations = operationRegistry.listDescriptors()
       if (authorizedOnly) {

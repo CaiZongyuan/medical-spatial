@@ -1120,6 +1120,7 @@ export class StudioPiAgentOrchestrator {
       ...patch,
       sessionId: this.sessionId,
     }
+    this.toolRegistry.invalidateDiscoveryCache()
   }
 
   setReplayOrRestoreMode(enabled: boolean): void {
@@ -1167,7 +1168,7 @@ export class StudioPiAgentOrchestrator {
 
   async listAuthorizedToolNames(): Promise<readonly string[]> {
     const session = await this.runtime.getSession(this.sessionId)
-    const tools = await this.toolRegistry.port.listTools(session.scope)
+    const tools = await this.toolRegistry.listAllAuthorizedTools(session.scope)
     return tools.map((t) => t.name)
   }
 
@@ -1210,6 +1211,7 @@ export class StudioPiAgentOrchestrator {
       | "compaction"
       | "reconnect",
   ): Promise<ScopeReverificationReport> {
+    this.toolRegistry.invalidateDiscoveryCache()
     const before = await this.runtime.getSession(this.sessionId)
     const invalidBefore = before.observations.filter((o) => !o.valid).length
 

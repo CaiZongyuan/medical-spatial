@@ -22,16 +22,17 @@ Execute in order. Complete each step's checkable criterion before advancing.
 
 ### 1. Progressive 2-Stage Discovery (Avoid Full 1.14 MB Schema Dump)
 
-Use lightweight Stage 1 discovery (~3 KB) to confirm authorized operation IDs, then Stage 2 `--input-only` schema inspection strictly for the operations you will invoke:
+Use lightweight Stage 1 discovery (~2–3 KB) to confirm authorized operation IDs, then Stage 2 `--input-only` schema inspection strictly for the operations you will invoke:
 
 ```bash
-# Stage 1 (~3 KB): workspace metadata, projects, and exact authorized availableOperationIds
-medical workspace inspect --json
-# Fallback when principal lacks workspace:read:
-medical project inspect --json
-# Optional compact catalog alternatives (~4-20 KB vs 1.14 MB full):
+# Stage 1 for comment-grant-scoped agents (ask/edit tokens — note: workspace/project inspect return 403 for grant-scoped tokens!):
 medical operations list --authorized --ids-only --json
 medical operations list --authorized --summary --json
+
+# Stage 1 for unscoped principals (~3 KB, includes project/job summaries + availableOperationIds):
+medical workspace inspect --json
+# Fallback for unscoped principals lacking workspace:read:
+medical project inspect --json
 
 # Stage 2: inspect compact input schema ONLY for operations you need
 medical operations describe observation.bundle --input-only --json

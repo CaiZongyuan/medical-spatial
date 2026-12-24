@@ -2,6 +2,7 @@ import {
   AgentRuntimeError,
   classifyEndpointHost,
   evaluateEgressPolicy,
+  redactSecrets,
   sanitizeEndpointHost,
   type EgressAuthorizationPolicy,
   type InferenceDestinationClass,
@@ -13,14 +14,15 @@ import {
   type ModelTurnStreamEvent,
   type ToolDescriptor,
 } from "@medical-spatial/agent-sdk"
-import type {
-  AgentChatCompletionRequest,
-  AgentChatImageAttachment,
-  AgentChatMessage,
-  AgentChatToolDefinition,
-  LlmProviderKind,
-  LlmReasoningEffort,
-  LlmThinkingMode,
+import {
+  sanitizePublicMessage,
+  type AgentChatCompletionRequest,
+  type AgentChatImageAttachment,
+  type AgentChatMessage,
+  type AgentChatToolDefinition,
+  type LlmProviderKind,
+  type LlmReasoningEffort,
+  type LlmThinkingMode,
 } from "@medical-spatial/contracts"
 import { streamAgentChat } from "./studio-agent-providers-api"
 import type { StudioConnectionConfig } from "./studio-types"
@@ -68,11 +70,29 @@ const DESTINATION_RANK: Record<InferenceDestinationClass, number> = {
   external_cloud: 2,
 }
 
+const DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434"
+const DATA_IMAGE_URI_PATTERN = /data:image\/[a-z0-9.+-]+;base64,/i
+const INLINE_IMAGE_MARKER_PATTERN = /\[image:[^\]]+\]/i
+
 function maxDestinationClass(
   left: InferenceDestinationClass,
   right: InferenceDestinationClass,
 ): InferenceDestinationClass {
   return DESTINATION_RANK[left] >= DESTINATION_RANK[right] ? left : right
+}
+
+function safeSanitizeEndpointHost(
+  rawUrlOrHost: string | null | undefined,
+): string | null {
+  if (!rawUrlOrHost || rawUrlOrHost.trim().length === 0) return null
+  const trimmed = rawUrlOrHost.trim()
+  const direct = sanitizeEndpointHost(trimmed)
+  if (direct) return direct
+  // Bare host[:port] without scheme: validate cleanly via synthetic https:// URL
+  if (!trimmed.includes("://") && !/[\s@\\]/.test(trimmed)) {
+    return sanitizeEndpointHost(`https://${trimmed}`)
+  }
+  return null
 }
 
 function resolveEffectiveEndpoint(
@@ -81,43 +101,93 @@ function resolveEffectiveEndpoint(
 ): {
   readonly endpointHost: string | null
   readonly destinationClass: InferenceDestinationClass
+  readonly pinnedBaseUrl?: string
 } {
-  const rawCandidate = target.endpointUrl ?? target.baseUrl ?? null
+  const baseUrlTrimmed = target.baseUrl?.trim() || null
+  const endpointUrlTrimmed = target.endpointUrl?.trim() || null
+
+  // Collect ALL non-empty declared/configured endpoints and classify WORST-CASE
+  // so an empty or loopback endpointUrl can NEVER shadow an external cloud baseUrl.
+  const presentCandidates: Array<{
+    readonly raw: string
+    readonly sanitized: string | null
+    readonly cls: InferenceDestinationClass
+  }> = []
+
+  for (const raw of [baseUrlTrimmed, endpointUrlTrimmed]) {
+    if (!raw) continue
+    presentCandidates.push({
+      raw,
+      sanitized: safeSanitizeEndpointHost(raw),
+      cls: classifyEndpointHost(raw),
+    })
+  }
 
   if (target.mode === "mock") {
-    if (rawCandidate && rawCandidate.trim().length > 0) {
-      const hostClass = classifyEndpointHost(rawCandidate)
+    if (presentCandidates.length > 0) {
+      let worst = presentCandidates[0]!
+      for (const c of presentCandidates.slice(1)) {
+        if (DESTINATION_RANK[c.cls] > DESTINATION_RANK[worst.cls]) {
+          worst = c
+        }
+      }
       return {
-        endpointHost: sanitizeEndpointHost(rawCandidate),
-        destinationClass: maxDestinationClass(model.destinationClass, hostClass),
+        endpointHost: worst.sanitized,
+        destinationClass: maxDestinationClass(model.destinationClass, worst.cls),
       }
     }
     return {
-      endpointHost: model.endpointHost,
+      endpointHost: safeSanitizeEndpointHost(model.endpointHost),
       destinationClass: model.destinationClass,
     }
   }
 
-  if (rawCandidate && rawCandidate.trim().length > 0) {
-    const hostClass = classifyEndpointHost(rawCandidate)
+  if (presentCandidates.length > 0) {
+    let worst = presentCandidates[0]!
+    for (const c of presentCandidates.slice(1)) {
+      if (DESTINATION_RANK[c.cls] > DESTINATION_RANK[worst.cls]) {
+        worst = c
+      }
+    }
+    const modelHostClass = model.endpointHost
+      ? classifyEndpointHost(model.endpointHost)
+      : worst.cls
+    const worstClass = maxDestinationClass(
+      maxDestinationClass(model.destinationClass, modelHostClass),
+      worst.cls,
+    )
+    const effectiveHost =
+      DESTINATION_RANK[modelHostClass] > DESTINATION_RANK[worst.cls]
+        ? safeSanitizeEndpointHost(model.endpointHost)
+        : worst.sanitized
     return {
-      endpointHost: sanitizeEndpointHost(rawCandidate) ?? rawCandidate.trim(),
-      destinationClass: maxDestinationClass(model.destinationClass, hostClass),
+      endpointHost: effectiveHost,
+      destinationClass: worstClass,
     }
   }
 
   if (target.mode === "byok") {
     if (target.provider === "ollama") {
-      const fallbackUrl = model.endpointHost ?? "http://127.0.0.1:11434"
-      const hostClass = classifyEndpointHost(fallbackUrl)
+      // Pin loopback URL explicitly in outgoing payload so stored remote credentials cannot override it,
+      // while still respecting any higher-exposure model.endpointHost.
+      const modelHostClass = model.endpointHost
+        ? classifyEndpointHost(model.endpointHost)
+        : "local_loopback"
+      const worstClass = maxDestinationClass(model.destinationClass, modelHostClass)
       return {
-        endpointHost: sanitizeEndpointHost(fallbackUrl) ?? "127.0.0.1:11434",
-        destinationClass: maxDestinationClass(model.destinationClass, hostClass),
+        endpointHost:
+          worstClass === "local_loopback"
+            ? "127.0.0.1:11434"
+            : safeSanitizeEndpointHost(model.endpointHost),
+        destinationClass: worstClass,
+        ...(worstClass === "local_loopback"
+          ? { pinnedBaseUrl: DEFAULT_OLLAMA_LOOPBACK_URL }
+          : {}),
       }
     }
     // Fail closed for cloud BYOK providers when no explicit loopback/LAN baseUrl is set
     return {
-      endpointHost: model.endpointHost,
+      endpointHost: safeSanitizeEndpointHost(model.endpointHost),
       destinationClass: "external_cloud",
     }
   }
@@ -125,7 +195,7 @@ function resolveEffectiveEndpoint(
   // local-cli: classify from model.endpointHost (fail closed to external_cloud if unknown)
   const hostClass = classifyEndpointHost(model.endpointHost)
   return {
-    endpointHost: model.endpointHost,
+    endpointHost: safeSanitizeEndpointHost(model.endpointHost),
     destinationClass: maxDestinationClass(model.destinationClass, hostClass),
   }
 }
@@ -156,6 +226,35 @@ function mapToolDescriptors(
   }))
 }
 
+function containsImageDataInValue(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || value === undefined) return false
+  if (typeof value === "string") {
+    return (
+      DATA_IMAGE_URI_PATTERN.test(value) ||
+      INLINE_IMAGE_MARKER_PATTERN.test(value)
+    )
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsImageDataInValue(item, depth + 1))
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>
+    if (
+      typeof rec.mimeType === "string" &&
+      rec.mimeType.toLowerCase().startsWith("image/")
+    ) {
+      return true
+    }
+    if (typeof rec.pngBase64 === "string" && rec.pngBase64.length > 0) {
+      return true
+    }
+    return Object.values(rec).some((entry) =>
+      containsImageDataInValue(entry, depth + 1),
+    )
+  }
+  return false
+}
+
 function buildChatMessages(
   request: ModelTurnRequest,
   systemPrompt: string | null,
@@ -168,7 +267,9 @@ function buildChatMessages(
     sysParts.push(systemPrompt.trim())
   }
   if (request.compactionSummary && request.compactionSummary.trim().length > 0) {
-    sysParts.push(`Compacted context summary:\n${request.compactionSummary.trim()}`)
+    sysParts.push(
+      `Compacted context summary:\n${request.compactionSummary.trim()}`,
+    )
   }
   if (sysParts.length > 0) {
     messages.push({
@@ -177,41 +278,100 @@ function buildChatMessages(
     })
   }
 
+  const isFollowUpWithToolResults =
+    Array.isArray(request.toolResults) && request.toolResults.length > 0
+
+  let attachedImagesToUserTurn = false
+  let hasCurrentUserTurnInHistory = false
+
   for (const msg of request.history) {
+    // Skip raw role:"tool" summaries for the current turn when we emit properly
+    // paired assistant(toolCalls) + tool(toolCallId, toolName) messages below.
+    if (
+      isFollowUpWithToolResults &&
+      msg.role === "tool" &&
+      msg.turnId === request.turnId
+    ) {
+      continue
+    }
+    // Historical role:"tool" messages from prior turns lack toolCallId in SessionTurnMessage;
+    // fold them as assistant context notes so OpenAI/Anthropic APIs never reject orphaned tool roles.
+    if (msg.role === "tool") {
+      messages.push({
+        role: "assistant",
+        content: `[Tool result] ${msg.contentText}`,
+      })
+      continue
+    }
+    const isCurrentUserTurn =
+      msg.role === "user" && msg.turnId === request.turnId
+    if (isCurrentUserTurn) {
+      hasCurrentUserTurnInHistory = true
+      const shouldAttachImages =
+        imageAttachments.length > 0 &&
+        !isFollowUpWithToolResults &&
+        !attachedImagesToUserTurn
+      if (shouldAttachImages) attachedImagesToUserTurn = true
+      messages.push({
+        role: "user",
+        content: msg.contentText,
+        ...(shouldAttachImages ? { images: [...imageAttachments] } : {}),
+      })
+      continue
+    }
     messages.push({
       role: msg.role,
       content: msg.contentText,
     })
   }
 
-  const lastHistory =
-    request.history.length > 0
-      ? request.history[request.history.length - 1]
-      : null
-  const historyAlreadyHasCurrentUserTurn =
-    lastHistory !== null &&
-    lastHistory.role === "user" &&
-    lastHistory.turnId === request.turnId
-
-  if (historyAlreadyHasCurrentUserTurn) {
-    if (imageAttachments.length > 0) {
-      const tail = messages[messages.length - 1]
-      if (tail && tail.role === "user") {
-        tail.images = [...imageAttachments]
-      }
-    }
-  } else {
+  if (!hasCurrentUserTurnInHistory) {
     const textContent = request.parts
       .filter((part) => part.type === "text")
       .map((part) => part.text)
       .join("\n")
-    if (textContent.length > 0 || imageAttachments.length > 0 || messages.length === 0) {
+    if (
+      textContent.length > 0 ||
+      imageAttachments.length > 0 ||
+      messages.length === 0
+    ) {
       messages.push({
         role: "user",
         content: textContent || "Inspect current medical context.",
-        ...(imageAttachments.length > 0
+        ...(imageAttachments.length > 0 && !isFollowUpWithToolResults
           ? { images: [...imageAttachments] }
           : {}),
+      })
+    }
+  }
+
+  if (isFollowUpWithToolResults && request.toolResults) {
+    const assistantCalls =
+      request.assistantToolCalls && request.assistantToolCalls.length > 0
+        ? request.assistantToolCalls.map((call) => ({
+            id: call.callId,
+            name: call.name,
+            arguments: JSON.stringify(call.arguments),
+          }))
+        : request.toolResults.map((receipt) => ({
+            id: receipt.toolCallId,
+            name: receipt.toolName,
+            arguments: "{}",
+          }))
+    messages.push({
+      role: "assistant",
+      content: null,
+      toolCalls: assistantCalls,
+    })
+    for (const receipt of request.toolResults) {
+      messages.push({
+        role: "tool",
+        toolCallId: receipt.toolCallId,
+        toolName: receipt.toolName,
+        content:
+          typeof receipt.output === "string"
+            ? receipt.output
+            : JSON.stringify(receipt.output ?? {}),
       })
     }
   }
@@ -219,17 +379,30 @@ function buildChatMessages(
   return messages
 }
 
-function parseToolArguments(raw: string): Record<string, unknown> {
+function parseToolArgumentsStrict(
+  toolName: string,
+  callId: string,
+  raw: string,
+): Record<string, unknown> {
   if (!raw || raw.trim().length === 0) return {}
+  let parsed: unknown
   try {
-    const parsed: unknown = JSON.parse(raw)
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-    return {}
+    parsed = JSON.parse(raw)
   } catch {
-    return {}
+    throw new AgentRuntimeError(
+      "INVALID_TOOL_ARGUMENTS",
+      `Model emitted malformed JSON arguments for tool "${toolName}" (callId=${callId}).`,
+      { toolName, callId, reason: "MALFORMED_TOOL_CALL_JSON" },
+    )
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new AgentRuntimeError(
+      "INVALID_TOOL_ARGUMENTS",
+      `Model emitted non-object arguments for tool "${toolName}" (callId=${callId}).`,
+      { toolName, callId, reason: "NON_OBJECT_TOOL_CALL_ARGUMENTS" },
+    )
+  }
+  return parsed as Record<string, unknown>
 }
 
 /**
@@ -268,9 +441,15 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
     const resolvedImages = this.#options.resolveImageAttachments
       ? await this.#options.resolveImageAttachments(request)
       : []
+
     const hasImagePayload =
       resolvedImages.length > 0 ||
-      request.parts.some((part) => part.type === "image")
+      request.parts.some((part) => part.type === "image") ||
+      request.history.some((msg) => containsImageDataInValue(msg.contentText)) ||
+      (request.toolResults?.some((receipt) =>
+        containsImageDataInValue(receipt.output),
+      ) ??
+        false)
 
     if (
       hasImagePayload &&
@@ -296,15 +475,14 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
       destinationClass: effectiveEndpoint.destinationClass,
     }
 
-    // Fail-closed egress check BEFORE touching `/v1/agent/chat/stream`
+    // Fail-closed egress check BEFORE touching `/v1/agent/chat/stream`.
+    // Never bypass requireExplicitMockOptIn: explicitMockEnabled must be explicitly opted in.
     evaluateEgressPolicy({
       model: effectiveModel,
       policy,
       hasImagePayload,
       hasTools: request.tools.length > 0,
-      explicitMockEnabled:
-        this.#options.explicitMockEnabled ??
-        effectiveModel.sourceKind === "explicit_mock",
+      explicitMockEnabled: this.#options.explicitMockEnabled === true,
     })
 
     const systemPrompt = this.#options.buildSystemPrompt
@@ -316,13 +494,16 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
         ? mapToolDescriptors(request.tools)
         : undefined
 
+    const outgoingBaseUrl =
+      target.baseUrl?.trim() || effectiveEndpoint.pinnedBaseUrl
+
     const payload: AgentChatCompletionRequest = {
       mode: target.mode,
       ...(target.localProviderId
         ? { localProviderId: target.localProviderId }
         : {}),
       ...(target.provider ? { provider: target.provider } : {}),
-      ...(target.baseUrl ? { baseUrl: target.baseUrl } : {}),
+      ...(outgoingBaseUrl ? { baseUrl: outgoingBaseUrl } : {}),
       ...(target.apiKey ? { apiKey: target.apiKey } : {}),
       modelId: target.modelId ?? request.model.modelId,
       reasoningEffort:
@@ -339,30 +520,52 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
     }
 
     const streamFn = this.#options.streamChatImpl ?? streamAgentChat
-    const result = await streamFn(this.#options.connection, payload, {
-      fetchImpl: this.#options.fetchImpl,
-      signal,
-      onEvent: (evt) => {
-        if (evt.type === "start") {
-          onEvent({
-            type: "start",
-            providerId: evt.provider,
-            modelId: evt.modelId,
-          })
-        } else if (evt.type === "thinking_delta") {
-          onEvent({ type: "thinking_delta", delta: evt.delta })
-        } else if (evt.type === "text_delta") {
-          onEvent({ type: "text_delta", delta: evt.delta })
-        } else if (evt.type === "error") {
-          onEvent({ type: "error", code: evt.code, message: evt.message })
-        }
-      },
-    })
+    let result
+    try {
+      result = await streamFn(this.#options.connection, payload, {
+        fetchImpl: this.#options.fetchImpl,
+        signal,
+        onEvent: (evt) => {
+          if (evt.type === "start") {
+            onEvent({
+              type: "start",
+              providerId: evt.provider,
+              modelId: evt.modelId,
+            })
+          } else if (evt.type === "thinking_delta") {
+            onEvent({ type: "thinking_delta", delta: evt.delta })
+          } else if (evt.type === "text_delta") {
+            onEvent({ type: "text_delta", delta: evt.delta })
+          } else if (evt.type === "error") {
+            onEvent({
+              type: "error",
+              code: evt.code,
+              message: sanitizePublicMessage(
+                redactSecrets(evt.message),
+                "Model proxy stream error.",
+              ),
+            })
+          }
+        },
+      })
+    } catch (err) {
+      if (err instanceof AgentRuntimeError) throw err
+      const safeMsg = sanitizePublicMessage(
+        redactSecrets(
+          err instanceof Error ? err.message : "Model proxy request failed.",
+        ),
+        "Model proxy request failed.",
+      )
+      throw new AgentRuntimeError("MODEL_INVOCATION_FAILED", safeMsg, {
+        providerId: request.model.providerId,
+        modelId: target.modelId ?? request.model.modelId,
+      })
+    }
 
     const toolCalls: ModelToolCallProposal[] = result.toolCalls.map((tc) => ({
       callId: tc.id,
       name: tc.name,
-      arguments: parseToolArguments(tc.arguments),
+      arguments: parseToolArgumentsStrict(tc.name, tc.id, tc.arguments),
     }))
     for (const tc of toolCalls) {
       onEvent({ type: "tool_call", toolCall: tc })

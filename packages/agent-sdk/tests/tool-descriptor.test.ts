@@ -118,13 +118,18 @@ describe("AgentSessionRuntime optional ToolDescriptor metadata & backward compat
     expect("units" in sentLegacy).toBe(false)
   })
 
-  it("supports optional streamTurn on ModelInferenceDriverPort while keeping invokeTurn-only drivers compatible", async () => {
-    const events: ModelTurnStreamEvent[] = []
+  it("invokes optional streamTurn end-to-end inside AgentSessionRuntime.submitTurn() and emits streamed turn.text_delta events without duplication", async () => {
+    const streamedCallbacks: ModelTurnStreamEvent[] = []
+    let invokeTurnCalls = 0
+    let streamTurnCalls = 0
     const streamingDriver: ModelInferenceDriverPort = {
       async invokeTurn() {
+        invokeTurnCalls += 1
         return { assistantText: "fallback" }
       },
-      async streamTurn(request, onEvent) {
+      async streamTurn(request, onEvent, signal) {
+        streamTurnCalls += 1
+        expect(signal?.aborted).toBe(false)
         onEvent({
           type: "start",
           providerId: request.model.providerId,
@@ -143,46 +148,45 @@ describe("AgentSessionRuntime optional ToolDescriptor metadata & backward compat
       ...harness.catalogInputs,
       allowExplicitMock: true,
     })
-    const model = catalog.resolveModel(harness.models.highVisionToolModel)
-    const scope = await harness.identity.resolveInitialScope(
-      harness.createInitialSessionRequest(),
-    )
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver: streamingDriver,
+      egressPolicy: harness.egressPolicy,
+    })
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+      requestedThinkingLevel: "medium",
+    })
 
-    const res = await streamingDriver.streamTurn!(
-      {
-        sessionId: "s1",
-        turnId: "t1",
-        model,
-        selection: {
-          providerId: model.providerId,
-          modelId: model.modelId,
-          sourceKind: model.sourceKind,
-          destinationClass: model.destinationClass,
-          requestedThinkingLevel: "medium",
-          submittedThinkingLevel: "medium",
-          fallbackApplied: false,
-          fallbackReason: "supported",
-          thinkingMode: "auto",
-          supportsImages: model.supportsImages,
-          supportsTools: model.supportsTools,
-        },
-        submittedThinkingLevel: "medium",
-        thinkingMode: "auto",
-        scope,
-        compactionSummary: null,
-        history: [],
-        parts: [{ type: "text", text: "hi" }],
-        tools: [],
-      },
-      (evt) => events.push(evt),
-    )
+    const sessionEvents: Array<{ type: string; payload: Record<string, unknown> }> = []
+    const unsub = runtime.subscribe(session.sessionId, (ev) => {
+      sessionEvents.push({ type: ev.type, payload: ev.payload })
+    })
+    const controller = new AbortController()
+    const receipt = await runtime.submitTurn(session.sessionId, {
+      message: "Stream test",
+      signal: controller.signal,
+      onStreamEvent: (evt) => streamedCallbacks.push(evt),
+    })
+    unsub()
 
-    expect(res.assistantText).toBe("hello world")
-    expect(events.map((e) => e.type)).toEqual([
+    expect(streamTurnCalls).toBe(1)
+    expect(invokeTurnCalls).toBe(0)
+    expect(receipt.assistantText).toBe("hello world")
+    expect(streamedCallbacks.map((e) => e.type)).toEqual([
       "start",
       "text_delta",
       "text_delta",
       "done",
     ])
+    // Exactly the 2 streamed text_delta events emitted on session event stream (not duplicated)
+    const textDeltas = sessionEvents
+      .filter((e) => e.type === "turn.text_delta")
+      .map((e) => e.payload.text)
+    expect(textDeltas).toEqual(["hello ", "world"])
   })
 })

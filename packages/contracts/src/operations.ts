@@ -56,6 +56,27 @@ export const OperationSummarySchema = z.looseObject({
 })
 export type OperationSummary = z.infer<typeof OperationSummarySchema>
 
+/**
+ * Authoritative list of human-only medical adjudication and dangerous
+ * workspace-admin Core operations that MUST NEVER be exposed to AI agents
+ * (Studio tool registry, MCP bridge, or autonomous harnesses).
+ */
+export const AGENT_EXCLUDED_OPERATIONS = [
+  "review.approve",
+  "review.reject",
+  "review.setPolicy",
+  "exec.decideAuthorization",
+  "workspace.backup",
+  "workspace.restore",
+  "workspace.inspectBackup",
+] as const
+
+export type AgentExcludedOperationId = (typeof AGENT_EXCLUDED_OPERATIONS)[number]
+
+export const AGENT_EXCLUDED_OPERATION_SET: ReadonlySet<string> = new Set(
+  AGENT_EXCLUDED_OPERATIONS,
+)
+
 export const OperationExecuteRequestSchema = z.looseObject({
   workspaceId: SafeIdSchema,
   projectId: SafeIdSchema.optional(),
@@ -354,55 +375,113 @@ export interface ProjectedToolDescriptor {
   units?: Record<string, string>
 }
 
+const MAX_SCHEMA_COMPACTION_DEPTH = 16
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function resolveLocalRef(
+function deepCloneJsonValue<T>(value: T, depth = 0): T {
+  if (depth >= MAX_SCHEMA_COMPACTION_DEPTH) return value
+  if (Array.isArray(value)) {
+    return value.map((item) => deepCloneJsonValue(item, depth + 1)) as T
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = deepCloneJsonValue(v, depth + 1)
+    }
+    return out as T
+  }
+  return value
+}
+
+function resolveJsonPointer(
   ref: string,
-  defs: Record<string, unknown>,
+  root: Record<string, unknown>,
 ): unknown | undefined {
-  const prefixDefs = "#/$defs/"
-  const prefixDefinitions = "#/definitions/"
-  if (ref.startsWith(prefixDefs)) {
-    return defs[ref.slice(prefixDefs.length)]
+  if (!ref.startsWith("#/")) return undefined
+  const segments = ref
+    .slice(2)
+    .split("/")
+    .map((seg) => seg.replaceAll("~1", "/").replaceAll("~0", "~"))
+  let current: unknown = root
+  for (const segment of segments) {
+    if (Array.isArray(current)) {
+      const idx = Number(segment)
+      if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) {
+        return undefined
+      }
+      current = current[idx]
+      continue
+    }
+    if (
+      isPlainRecord(current) &&
+      Object.prototype.hasOwnProperty.call(current, segment)
+    ) {
+      current = current[segment]
+      continue
+    }
+    return undefined
   }
-  if (ref.startsWith(prefixDefinitions)) {
-    return defs[ref.slice(prefixDefinitions.length)]
-  }
-  return undefined
+  return current
 }
 
 function compactJsonSchemaNode(
   node: unknown,
-  defs: Record<string, unknown>,
+  root: Record<string, unknown>,
   seenRefs: ReadonlySet<string>,
+  depth = 0,
 ): unknown {
   if (Array.isArray(node)) {
-    return node.map((item) => compactJsonSchemaNode(item, defs, seenRefs))
+    if (depth >= MAX_SCHEMA_COMPACTION_DEPTH) return []
+    return node.map((item) =>
+      compactJsonSchemaNode(item, root, seenRefs, depth + 1),
+    )
   }
   if (!isPlainRecord(node)) {
     return node
   }
+  if (depth >= MAX_SCHEMA_COMPACTION_DEPTH) {
+    return { type: "object" }
+  }
 
-  if (typeof node.$ref === "string" && !seenRefs.has(node.$ref)) {
-    const resolved = resolveLocalRef(node.$ref, defs)
-    if (resolved !== undefined) {
-      const nextSeen = new Set(seenRefs)
-      nextSeen.add(node.$ref)
-      const expanded = compactJsonSchemaNode(resolved, defs, nextSeen)
-      if (isPlainRecord(expanded)) {
-        const merged: Record<string, unknown> = { ...expanded }
-        for (const [k, v] of Object.entries(node)) {
-          if (k === "$ref" || k === "$schema" || k === "$defs" || k === "definitions") {
-            continue
-          }
-          merged[k] = compactJsonSchemaNode(v, defs, nextSeen)
-        }
-        return merged
+  if (typeof node.$ref === "string") {
+    const siblingMeta: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(node)) {
+      if (
+        k === "$ref" ||
+        k === "$schema" ||
+        k === "$defs" ||
+        k === "definitions" ||
+        k === "propertyNames"
+      ) {
+        continue
       }
-      return expanded
+      siblingMeta[k] = compactJsonSchemaNode(v, root, seenRefs, depth + 1)
     }
+
+    if (!seenRefs.has(node.$ref)) {
+      const resolved = resolveJsonPointer(node.$ref, root)
+      if (resolved !== undefined) {
+        const nextSeen = new Set(seenRefs)
+        nextSeen.add(node.$ref)
+        const expanded = compactJsonSchemaNode(
+          resolved,
+          root,
+          nextSeen,
+          depth + 1,
+        )
+        if (isPlainRecord(expanded)) {
+          return { ...expanded, ...siblingMeta }
+        }
+        return expanded
+      }
+    }
+    // Cyclic or unresolvable $ref: omit dangling $ref cleanly (never leave broken $ref after stripping $defs)
+    return Object.keys(siblingMeta).length > 0
+      ? siblingMeta
+      : { type: "object" }
   }
 
   const out: Record<string, unknown> = {}
@@ -428,9 +507,89 @@ function compactJsonSchemaNode(
     if (key === "maximum" && value === Number.MAX_SAFE_INTEGER) {
       continue
     }
-    out[key] = compactJsonSchemaNode(value, defs, seenRefs)
+    out[key] = compactJsonSchemaNode(value, root, seenRefs, depth + 1)
   }
   return out
+}
+
+function extractTopLevelPropertiesAndRequired(
+  schema: Record<string, unknown>,
+  root: Record<string, unknown>,
+  seenRefs: ReadonlySet<string>,
+  depth = 0,
+): {
+  properties: Record<string, unknown>
+  required: string[]
+} {
+  if (depth >= MAX_SCHEMA_COMPACTION_DEPTH) {
+    return { properties: {}, required: [] }
+  }
+  if (typeof schema.$ref === "string" && !seenRefs.has(schema.$ref)) {
+    const resolved = resolveJsonPointer(schema.$ref, root)
+    if (isPlainRecord(resolved)) {
+      const nextSeen = new Set(seenRefs)
+      nextSeen.add(schema.$ref)
+      return extractTopLevelPropertiesAndRequired(
+        resolved,
+        root,
+        nextSeen,
+        depth + 1,
+      )
+    }
+  }
+
+  const properties: Record<string, unknown> = {}
+  const requiredSet = new Set<string>()
+
+  if (isPlainRecord(schema.properties)) {
+    for (const [k, v] of Object.entries(schema.properties)) {
+      properties[k] = v
+    }
+  }
+  if (Array.isArray(schema.required)) {
+    for (const item of schema.required) {
+      if (typeof item === "string") requiredSet.add(item)
+    }
+  }
+
+  if (Array.isArray(schema.allOf)) {
+    for (const branch of schema.allOf) {
+      if (!isPlainRecord(branch)) continue
+      const sub = extractTopLevelPropertiesAndRequired(
+        branch,
+        root,
+        seenRefs,
+        depth + 1,
+      )
+      for (const [k, v] of Object.entries(sub.properties)) {
+        properties[k] = v
+      }
+      for (const req of sub.required) {
+        requiredSet.add(req)
+      }
+    }
+  }
+
+  for (const unionKey of ["anyOf", "oneOf"] as const) {
+    const branches = schema[unionKey]
+    if (!Array.isArray(branches)) continue
+    for (const branch of branches) {
+      if (!isPlainRecord(branch)) continue
+      const sub = extractTopLevelPropertiesAndRequired(
+        branch,
+        root,
+        seenRefs,
+        depth + 1,
+      )
+      for (const [k, v] of Object.entries(sub.properties)) {
+        if (!(k in properties)) {
+          properties[k] = v
+        }
+      }
+    }
+  }
+
+  return { properties, required: Array.from(requiredSet) }
 }
 
 function inferActionKind(effect: OperationEffect): ProjectedToolActionKind {
@@ -467,16 +626,8 @@ export function projectOperationDescriptorToTool(
   const inputSchema = isPlainRecord(descriptor.inputJsonSchema)
     ? descriptor.inputJsonSchema
     : {}
-  const defs: Record<string, unknown> = {
-    ...(isPlainRecord(inputSchema.$defs) ? inputSchema.$defs : {}),
-    ...(isPlainRecord(inputSchema.definitions) ? inputSchema.definitions : {}),
-  }
-  const rawProperties = isPlainRecord(inputSchema.properties)
-    ? inputSchema.properties
-    : {}
-  const rawRequired = Array.isArray(inputSchema.required)
-    ? inputSchema.required.filter((item): item is string => typeof item === "string")
-    : []
+  const { properties: rawProperties, required: rawRequired } =
+    extractTopLevelPropertiesAndRequired(inputSchema, inputSchema, new Set(), 0)
 
   const candidateKeys = pickList
     ? pickList
@@ -494,9 +645,11 @@ export function projectOperationDescriptorToTool(
     const rawProp = rawProperties[key]
     const compacted =
       rawProp !== undefined
-        ? compactJsonSchemaNode(rawProp, defs, new Set())
+        ? compactJsonSchemaNode(rawProp, inputSchema, new Set(), 0)
         : undefined
-    const override = binding.overrides?.[key]
+    const rawOverride = binding.overrides?.[key]
+    const override =
+      rawOverride !== undefined ? deepCloneJsonValue(rawOverride) : undefined
     if (compacted === undefined && override === undefined) continue
     if (override && isPlainRecord(compacted)) {
       const merged: Record<string, unknown> = { ...compacted, ...override }
@@ -513,9 +666,16 @@ export function projectOperationDescriptorToTool(
       if ("items" in override && !("prefixItems" in override)) {
         delete merged.prefixItems
       }
+      if (override.type === "object" && !("properties" in override)) {
+        delete merged.properties
+        delete merged.required
+      }
+      if (override.type === "string" && !("pattern" in override)) {
+        delete merged.pattern
+      }
       properties[key] = merged
     } else if (override) {
-      properties[key] = { ...override }
+      properties[key] = override
     } else {
       properties[key] = compacted
     }

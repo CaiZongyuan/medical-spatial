@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
+  AGENT_EXCLUDED_OPERATIONS,
+  AGENT_EXCLUDED_OPERATION_SET,
   AnnotationCreatePointInputSchema,
   AnnotationCreatePointOutputSchema,
   CommentReplyInputSchema,
@@ -14,6 +16,7 @@ import {
   SpatialDistanceOutputSchema,
   SpatialInspectDistanceInputSchema,
   SpatialInspectDistanceOutputSchema,
+  exportContractJsonSchemas,
   operationSchemaToJsonSchema,
   projectOperationDescriptorToTool,
   type OperationDescriptor,
@@ -291,7 +294,7 @@ describe("projectOperationDescriptorToTool & OperationSummarySchema", () => {
     ).toBeUndefined()
   })
 
-  it("validates compact OperationSummarySchema without inputJsonSchema or outputJsonSchema", () => {
+  it("validates compact OperationSummarySchema without inputJsonSchema or outputJsonSchema and registers it in exportContractJsonSchemas", () => {
     const summary = OperationSummarySchema.parse({
       id: "image.slice",
       version: "1.0.0",
@@ -304,5 +307,120 @@ describe("projectOperationDescriptorToTool & OperationSummarySchema", () => {
     expect(summary.id).toBe("image.slice")
     expect("inputJsonSchema" in summary).toBe(false)
     expect("outputJsonSchema" in summary).toBe(false)
+
+    const bundle = exportContractJsonSchemas()
+    expect(bundle.schemas.OperationSummary).toBeDefined()
+    expect(AGENT_EXCLUDED_OPERATIONS).toContain("review.approve")
+    expect(AGENT_EXCLUDED_OPERATIONS).toContain("review.setPolicy")
+    expect(AGENT_EXCLUDED_OPERATIONS).toContain("workspace.inspectBackup")
+    expect(AGENT_EXCLUDED_OPERATION_SET.has("exec.decideAuthorization")).toBe(
+      true,
+    )
+  })
+
+  it("handles cyclic $ref, nested JSON pointer $ref, top-level $ref/allOf/anyOf, depth guard, and override immutability without dangling $ref", () => {
+    // 1. Cyclic + nested pointer $ref + top-level $ref + allOf/anyOf
+    const trickyDescriptor = {
+      id: "custom.recursive",
+      description: "Recursive schema test.",
+      effect: "read" as const,
+      idempotencyRequired: false,
+      inputJsonSchema: {
+        $ref: "#/$defs/RootInput",
+        $defs: {
+          Node: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              child: { $ref: "#/$defs/Node" },
+              broken: { $ref: "#/$defs/DoesNotExist" },
+              nestedLeaf: { $ref: "#/$defs/Container/properties/leaf" },
+            },
+          },
+          Container: {
+            type: "object",
+            properties: {
+              leaf: { type: "integer", minimum: 1 },
+            },
+          },
+          RootInput: {
+            allOf: [
+              {
+                type: "object",
+                properties: {
+                  tree: { $ref: "#/$defs/Node" },
+                },
+                required: ["tree"],
+              },
+            ],
+            anyOf: [
+              {
+                type: "object",
+                properties: {
+                  optionalBranchA: { type: "string" },
+                },
+                required: ["optionalBranchA"],
+              },
+              {
+                type: "object",
+                properties: {
+                  optionalBranchB: { type: "boolean" },
+                },
+                required: ["optionalBranchB"],
+              },
+            ],
+          },
+        },
+      },
+    }
+
+    const mutableOverride = {
+      type: "object",
+      properties: { tag: { type: "string" } },
+    }
+    const projected = projectOperationDescriptorToTool(trickyDescriptor, {
+      overrides: {
+        extraMeta: mutableOverride,
+      },
+    })
+
+    // Top-level $ref + allOf + anyOf properties preserved without forcing anyOf branch required fields
+    expect(projected.parameters.properties.tree).toBeDefined()
+    expect(projected.parameters.properties.optionalBranchA).toBeDefined()
+    expect(projected.parameters.properties.optionalBranchB).toBeDefined()
+    expect(projected.parameters.required).toEqual(["tree"])
+
+    // Nested JSON pointer resolved & ZERO dangling "$ref" anywhere in serialized output
+    const treeProps = (
+      projected.parameters.properties.tree as {
+        properties: Record<string, unknown>
+      }
+    ).properties
+    expect(treeProps.nestedLeaf).toEqual({ type: "integer", minimum: 1 })
+    expect(JSON.stringify(projected.parameters)).not.toContain('"$ref"')
+
+    // Override deep-cloning protects projected descriptor against caller mutation
+    mutableOverride.properties.tag.type = "mutated"
+    expect(
+      (
+        projected.parameters.properties.extraMeta as {
+          properties: { tag: { type: string } }
+        }
+      ).properties.tag.type,
+    ).toBe("string")
+
+    // 2. Deeply nested schema terminates safely via depth guard
+    let deepNode: Record<string, unknown> = { type: "string" }
+    for (let i = 0; i < 40; i += 1) {
+      deepNode = { type: "object", properties: { next: deepNode } }
+    }
+    const deepProjected = projectOperationDescriptorToTool({
+      id: "custom.deep",
+      description: "Deep schema",
+      effect: "read",
+      idempotencyRequired: false,
+      inputJsonSchema: { type: "object", properties: { root: deepNode } },
+    })
+    expect(deepProjected.parameters.properties.root).toBeDefined()
   })
 })

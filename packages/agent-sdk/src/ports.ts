@@ -195,6 +195,7 @@ export interface ModelTurnRequest {
   history: readonly SessionTurnMessage[]
   parts: readonly TurnContentPart[]
   tools: readonly ToolDescriptor[]
+  assistantToolCalls?: readonly ModelToolCallProposal[]
   toolResults?: readonly ToolExecutionReceipt[]
 }
 

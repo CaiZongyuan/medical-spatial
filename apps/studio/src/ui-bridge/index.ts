@@ -15,6 +15,7 @@ export {
   type StudioLiveUiViewState,
   type StudioTaskAuthorizationScope,
   type StudioTaskIntent,
+  type StudioToolWorkflowGroup,
   type StudioUiBridgeErrorCode,
 } from "./contracts"
 

@@ -27,9 +27,12 @@ import {
   type OperationToolBinding,
   type RuntimeOperationSchema,
 } from "@medical-spatial/contracts"
+import type { StudioToolWorkflowGroup } from "./contracts"
 
 export interface StudioToolSchemaMeta {
   readonly coreOperationId?: string
+  readonly description?: string
+  readonly workflowGroup: StudioToolWorkflowGroup
   readonly actionKind: ToolActionKind
   readonly parameters: ToolParameterSchema
   readonly hostBoundFields?: readonly string[]
@@ -39,6 +42,7 @@ export interface StudioToolSchemaMeta {
 function projectFromContract(
   params: {
     readonly id: string
+    readonly workflowGroup: StudioToolWorkflowGroup
     readonly description: string
     readonly effect: OperationEffect
     readonly idempotencyRequired: boolean
@@ -60,6 +64,8 @@ function projectFromContract(
   )
   return {
     coreOperationId: projected.coreOperationId,
+    description: params.description,
+    workflowGroup: params.workflowGroup,
     actionKind: projected.actionKind,
     parameters: projected.parameters,
     ...(projected.hostBoundFields.length > 0
@@ -88,7 +94,7 @@ const COMPACT_VEC3_SCHEMA: Record<string, unknown> = {
 const COMPACT_DISTANCE_POINT_SCHEMA: Record<string, unknown> = {
   type: "object",
   description:
-    'Endpoint: {"kind":"landmark","annotation":{id,revision}} or {"kind":"inline","pointLPS":[x,y,z]}.',
+    '{"kind":"landmark","annotation":{id,revision}} or {"kind":"inline","pointLPS":[x,y,z]}.',
   properties: {
     kind: { type: "string", enum: ["landmark", "inline"] },
     annotation: COMPACT_ARTIFACT_REF_SCHEMA,
@@ -118,7 +124,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "image.slice": projectFromContract(
       {
         id: "image.slice",
-        description: "Read a single headless 2D slice at specified plane/index/window.",
+        workflowGroup: "observe",
+        description: "Read a single 2D slice at specified plane/index/window.",
         effect: "read",
         idempotencyRequired: false,
         schema: ImageSliceInputSchema,
@@ -127,19 +134,10 @@ export function getStudioToolSchemaCatalog(): Readonly<
         hostBoundFields: ["volume", "runId"],
         pickFields: ["plane", "sliceIndex", "windowWidth", "windowLevel"],
         overrides: {
-          plane: {
-            description: "Slice plane (axial|coronal|sagittal).",
-          },
-          sliceIndex: {
-            minimum: 0,
-            description: "0-based slice index.",
-          },
-          windowWidth: {
-            description: "Window width (HU).",
-          },
-          windowLevel: {
-            description: "Window level (HU).",
-          },
+          plane: { description: "Slice plane (axial|coronal|sagittal)." },
+          sliceIndex: { minimum: 0, description: "0-based slice index." },
+          windowWidth: { description: "Window width (HU)." },
+          windowLevel: { description: "Window level (HU)." },
         },
         units: {
           sliceIndex: "0-based voxel index",
@@ -152,7 +150,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "comment.reply:ask": projectFromContract(
       {
         id: "comment.reply",
-        description: "Post a read-only grounded reply to the authorized spatial comment.",
+        workflowGroup: "comment",
+        description: "Post a read-only reply to the spatial comment.",
         effect: "comment-write",
         idempotencyRequired: true,
         schema: CommentReplyInputSchema,
@@ -167,7 +166,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
           "noChangeNeeded",
         ],
         overrides: {
-          message: { description: "Grounded reply text citing observations." },
+          message: { description: "Grounded reply text." },
           observationIds: {
             type: "array",
             items: { type: "string" },
@@ -176,11 +175,9 @@ export function getStudioToolSchemaCatalog(): Readonly<
           evidenceRefs: {
             type: "array",
             items: { type: "object" },
-            description: "Optional structured evidence refs.",
+            description: "Evidence refs.",
           },
-          noChangeNeeded: {
-            description: "True when no mask modification is required.",
-          },
+          noChangeNeeded: { description: "True if no mask edit needed." },
         },
       },
     ),
@@ -188,8 +185,9 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "comment.reply:edit": projectFromContract(
       {
         id: "comment.reply",
+        workflowGroup: "comment",
         description:
-          "Reply to an authorized spatial comment with observation citations and optional candidate/review link.",
+          "Reply to spatial comment with citations and optional candidate/review.",
         effect: "comment-write",
         idempotencyRequired: true,
         schema: CommentReplyInputSchema,
@@ -215,28 +213,15 @@ export function getStudioToolSchemaCatalog(): Readonly<
           evidenceRefs: {
             type: "array",
             items: { type: "object" },
-            description: "Optional structured evidence refs.",
+            description: "Evidence refs.",
           },
           candidate: {
-            type: "object",
-            properties: {
-              id: { type: "string" },
-              revision: { type: "integer", minimum: 1 },
-            },
-            required: ["id", "revision"],
-            description: "Candidate segmentation {id, revision}.",
+            ...COMPACT_ARTIFACT_REF_SCHEMA,
+            description: "Candidate segmentation {id,revision}.",
           },
-          reviewId: {
-            type: "string",
-            description: "Optional linked review ID.",
-          },
-          linkedReviewId: {
-            type: "string",
-            description: "Alias for reviewId.",
-          },
-          noChangeNeeded: {
-            description: "True when no mask modification is required.",
-          },
+          reviewId: { type: "string", description: "Linked review ID." },
+          linkedReviewId: { type: "string", description: "Alias for reviewId." },
+          noChangeNeeded: { description: "True if no mask edit needed." },
         },
       },
     ),
@@ -244,8 +229,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "spatial.inspectDistance": projectFromContract(
       {
         id: "spatial.inspectDistance",
-        description:
-          "Inspect a pinned spatial.distance measurement artifact and staleness diagnostics.",
+        workflowGroup: "measure",
+        description: "Inspect a pinned spatial.distance measurement artifact.",
         effect: "read",
         idempotencyRequired: false,
         schema: SpatialInspectDistanceInputSchema,
@@ -253,6 +238,12 @@ export function getStudioToolSchemaCatalog(): Readonly<
       {
         hostBoundFields: ["schemaVersion"],
         pickFields: ["measurement"],
+        overrides: {
+          measurement: {
+            ...COMPACT_ARTIFACT_REF_SCHEMA,
+            description: "Distance measurement {id,revision}.",
+          },
+        },
         units: { distanceMm: "mm (patient LPS)" },
       },
     ),
@@ -260,8 +251,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "annotation.createPoint": projectFromContract(
       {
         id: "annotation.createPoint",
-        description:
-          "Save a named patient-LPS 3D point landmark anchored to the pinned volume.",
+        workflowGroup: "measure",
+        description: "Save a patient-LPS 3D point landmark on pinned volume.",
         effect: "derive",
         idempotencyRequired: true,
         schema: AnnotationCreatePointInputSchema,
@@ -276,14 +267,14 @@ export function getStudioToolSchemaCatalog(): Readonly<
         ],
         pickFields: ["label", "pointLPS", "segmentId", "description", "name"],
         overrides: {
-          label: { type: "string", description: "Landmark name." },
+          label: { type: "string", description: "Landmark label." },
           pointLPS: {
             ...COMPACT_VEC3_SCHEMA,
-            description: "3D LPS coordinate [x,y,z] (mm).",
+            description: "LPS [x,y,z] (mm).",
           },
-          segmentId: { type: "string" },
-          description: { type: "string" },
-          name: { type: "string" },
+          segmentId: { type: "string", description: "Segment ID." },
+          description: { type: "string", description: "Note." },
+          name: { type: "string", description: "Artifact name." },
         },
         units: { pointLPS: "mm (patient LPS)" },
         actionKind: "write",
@@ -293,8 +284,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "spatial.distance": projectFromContract(
       {
         id: "spatial.distance",
-        description:
-          "Compute Euclidean point-to-point or surface-to-surface physical distance (mm).",
+        workflowGroup: "measure",
+        description: "Compute point-to-point or surface distance (mm).",
         effect: "derive",
         idempotencyRequired: true,
         schema: SpatialDistanceInputSchema,
@@ -311,17 +302,13 @@ export function getStudioToolSchemaCatalog(): Readonly<
           "name",
         ],
         overrides: {
-          definition: {
-            description: '"point-to-point" or "surface-to-surface".',
-          },
+          definition: { description: "point-to-point|surface-to-surface." },
           pointA: COMPACT_DISTANCE_POINT_SCHEMA,
           pointB: COMPACT_DISTANCE_POINT_SCHEMA,
-          meshA: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "First mesh {id,revision}." },
-          meshB: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Second mesh {id,revision}." },
-          approximationMode: {
-            description: "Surface mode (exact-continuous-triangle|vertex-sampled-approx).",
-          },
-          name: { type: "string", description: "Optional measurement name." },
+          meshA: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Mesh A." },
+          meshB: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Mesh B." },
+          approximationMode: { description: "Surface mode." },
+          name: { type: "string", description: "Measurement name." },
         },
         units: {
           pointLPS: "mm (patient LPS)",
@@ -334,21 +321,47 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "observation.bundle": projectFromContract(
       {
         id: "observation.bundle",
-        description: "Collect multi-scale observations on pinned revisions.",
+        workflowGroup: "observe",
+        description: "Collect multi-scale or 4-pillar verification bundle.",
         effect: "read",
         idempotencyRequired: false,
         schema: ObservationBundleInputSchema,
       },
       {
-        hostBoundFields: ["volume", "segmentation", "commentId", "runId"],
-        pickFields: ["mode", "items", "verificationPillars", "windowWidth", "windowLevel"],
+        hostBoundFields: ["volume", "commentId", "runId", "roiIjk"],
+        pickFields: [
+          "mode",
+          "items",
+          "segmentation",
+          "baselineSegmentation",
+          "draftId",
+          "verificationPillars",
+          "windowWidth",
+          "windowLevel",
+        ],
         overrides: {
+          mode: { description: "observation|verification." },
           items: {
             type: "array",
             items: { type: "object" },
-            description:
-              "Observation items (image.overview|montage|crop|slice|sample, segmentation.inspect|overlay, spatial.volume, history.diff).",
+            description: "Observation items.",
           },
+          segmentation: {
+            ...COMPACT_ARTIFACT_REF_SCHEMA,
+            description: "Candidate seg.",
+          },
+          baselineSegmentation: {
+            ...COMPACT_ARTIFACT_REF_SCHEMA,
+            description: "Baseline seg.",
+          },
+          draftId: { type: "string", description: "Draft ID." },
+          verificationPillars: {
+            type: "array",
+            items: { type: "string" },
+            description: "Pillars.",
+          },
+          windowWidth: { description: "WW (HU)." },
+          windowLevel: { description: "WL (HU)." },
         },
         units: { windowWidth: "HU", windowLevel: "HU" },
       },
@@ -357,6 +370,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "image.montage": projectFromContract(
       {
         id: "image.montage",
+        workflowGroup: "observe",
         description: "Read an ordered multi-slice montage.",
         effect: "read",
         idempotencyRequired: false,
@@ -364,7 +378,26 @@ export function getStudioToolSchemaCatalog(): Readonly<
       },
       {
         hostBoundFields: ["volume", "segmentation", "runId"],
-        pickFields: ["plane", "sliceIndices", "startSlice", "count", "windowWidth", "windowLevel"],
+        pickFields: [
+          "plane",
+          "sliceIndices",
+          "startSlice",
+          "count",
+          "windowWidth",
+          "windowLevel",
+        ],
+        overrides: {
+          plane: { description: "Slice plane." },
+          sliceIndices: {
+            type: "array",
+            items: { type: "integer", minimum: 0 },
+            description: "0-based indices.",
+          },
+          startSlice: { minimum: 0, description: "Start slice." },
+          count: { minimum: 1, description: "Slice count." },
+          windowWidth: { description: "WW (HU)." },
+          windowLevel: { description: "WL (HU)." },
+        },
         units: {
           sliceIndices: "0-based voxel index",
           windowWidth: "HU",
@@ -376,7 +409,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "image.crop": projectFromContract(
       {
         id: "image.crop",
-        description: "Read a native-resolution ROI crop around an LPS anchor.",
+        workflowGroup: "observe",
+        description: "Read native-resolution ROI crop around an LPS anchor.",
         effect: "read",
         idempotencyRequired: false,
         schema: ImageCropInputSchema,
@@ -386,14 +420,15 @@ export function getStudioToolSchemaCatalog(): Readonly<
         pickFields: ["plane", "sliceIndex", "centerLPS", "anchorLPS", "sizePx"],
         overrides: {
           plane: { description: "Slice plane." },
-          sliceIndex: { minimum: 0, description: "0-based slice index." },
-          centerLPS: COMPACT_VEC3_SCHEMA,
-          anchorLPS: COMPACT_VEC3_SCHEMA,
+          sliceIndex: { minimum: 0, description: "0-based index." },
+          centerLPS: { ...COMPACT_VEC3_SCHEMA, description: "Center LPS (mm)." },
+          anchorLPS: { ...COMPACT_VEC3_SCHEMA, description: "Anchor LPS (mm)." },
           sizePx: {
             type: "array",
             items: { type: "integer", minimum: 1 },
             minItems: 2,
             maxItems: 2,
+            description: "Crop [w,h] px.",
           },
         },
         units: {
@@ -408,6 +443,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "segmentation.inspect": projectFromContract(
       {
         id: "segmentation.inspect",
+        workflowGroup: "observe",
         description: "Inspect segment labels, voxel counts, and digests.",
         effect: "read",
         idempotencyRequired: false,
@@ -422,7 +458,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "history.diff": projectFromContract(
       {
         id: "history.diff",
-        description: "Compute per-segment voxel diff between two pinned revisions.",
+        workflowGroup: "observe",
+        description: "Compute per-segment voxel diff between revisions.",
         effect: "read",
         idempotencyRequired: false,
         schema: HistoryDiffInputSchema,
@@ -430,13 +467,18 @@ export function getStudioToolSchemaCatalog(): Readonly<
       {
         hostBoundFields: ["from"],
         pickFields: ["to", "segmentIds"],
+        overrides: {
+          to: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Target rev." },
+          segmentIds: { type: "array", items: { type: "string" } },
+        },
       },
     ),
 
     "comment.get": projectFromContract(
       {
         id: "comment.inspect",
-        description: "Read spatial comment metadata, anchor, grants, and replies.",
+        workflowGroup: "comment",
+        description: "Read spatial comment anchor, grants, and replies.",
         effect: "read",
         idempotencyRequired: false,
         schema: CommentInspectInputSchema,
@@ -451,6 +493,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "run.inspect": projectFromContract(
       {
         id: "run.inspect",
+        workflowGroup: "review_run",
         description: "Inspect active ResearchRun status and event ledger.",
         effect: "read",
         idempotencyRequired: false,
@@ -465,7 +508,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "draft.create": projectFromContract(
       {
         id: "draft.create",
-        description: "Create a candidate draft from the pinned segmentation.",
+        workflowGroup: "draft_edit",
+        description: "Create a candidate draft from pinned segmentation.",
         effect: "draft-write",
         idempotencyRequired: true,
         schema: DraftCreateInputSchema,
@@ -473,20 +517,29 @@ export function getStudioToolSchemaCatalog(): Readonly<
       {
         hostBoundFields: ["base", "commentGrantId", "idempotencyKey"],
         pickFields: ["draftId"],
+        overrides: {
+          draftId: { type: "string", description: "Optional draft ID." },
+        },
       },
     ),
 
     "draft.applyPatch": projectFromContract(
       {
         id: "segmentation.applyPatch",
-        description: "Apply a bounded XOR mask patch inside authorized ROI.",
+        workflowGroup: "draft_edit",
+        description: "Apply bounded XOR mask patch inside authorized ROI.",
         effect: "draft-write",
         idempotencyRequired: true,
         schema: ApplyPatchInputSchema,
       },
       {
         name: "draft.applyPatch",
-        hostBoundFields: ["roiIjk", "allowedSegmentIds", "commentGrantId", "idempotencyKey"],
+        hostBoundFields: [
+          "roiIjk",
+          "allowedSegmentIds",
+          "commentGrantId",
+          "idempotencyKey",
+        ],
         pickFields: [
           "draftId",
           "expectedHead",
@@ -497,17 +550,19 @@ export function getStudioToolSchemaCatalog(): Readonly<
           "payloadBase64",
         ],
         overrides: {
-          draftId: { type: "string" },
-          expectedHead: COMPACT_ARTIFACT_REF_SCHEMA,
-          segmentId: { type: "string" },
+          draftId: { type: "string", description: "Draft ID." },
+          expectedHead: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Expected head." },
+          segmentId: { type: "string", description: "Segment ID." },
           bboxIjk: {
             type: "array",
             items: { type: "integer", minimum: 0 },
             minItems: 6,
             maxItems: 6,
+            description: "Half-open IJK bbox.",
           },
-          expectedBeforeDigestSha256: { type: "string" },
-          payloadBase64: { type: "string" },
+          expectedBeforeDigestSha256: { type: "string", description: "Pre-patch SHA256." },
+          patchEncoding: { type: "string", description: "rle-xor|bitmap-xor." },
+          payloadBase64: { type: "string", description: "Base64 XOR payload." },
         },
       },
     ),
@@ -515,14 +570,20 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "draft.applyStroke": projectFromContract(
       {
         id: "annotation.applyStroke",
-        description: "Apply a bounded brush/erase stroke inside authorized ROI.",
+        workflowGroup: "draft_edit",
+        description: "Apply bounded brush/erase stroke inside authorized ROI.",
         effect: "draft-write",
         idempotencyRequired: true,
         schema: EditStrokeInputSchema,
       },
       {
         name: "draft.applyStroke",
-        hostBoundFields: ["roiIjk", "allowedSegmentIds", "commentGrantId", "idempotencyKey"],
+        hostBoundFields: [
+          "roiIjk",
+          "allowedSegmentIds",
+          "commentGrantId",
+          "idempotencyKey",
+        ],
         pickFields: [
           "draftId",
           "expectedHead",
@@ -534,12 +595,14 @@ export function getStudioToolSchemaCatalog(): Readonly<
           "radiusMm",
         ],
         overrides: {
-          draftId: { type: "string" },
-          expectedHead: COMPACT_ARTIFACT_REF_SCHEMA,
-          segmentId: { type: "string" },
-          sliceIndex: { minimum: 0, description: "0-based slice index." },
-          pointsLPS: { type: "array", items: COMPACT_VEC3_SCHEMA },
-          radiusMm: { description: "Stroke radius (mm)." },
+          draftId: { type: "string", description: "Draft ID." },
+          expectedHead: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Expected head." },
+          segmentId: { type: "string", description: "Segment ID." },
+          operation: { type: "string", enum: ["paint", "erase"], description: "Op." },
+          plane: { type: "string", enum: ["axial", "coronal", "sagittal"], description: "Plane." },
+          sliceIndex: { minimum: 0, description: "0-based index." },
+          pointsLPS: { type: "array", items: COMPACT_VEC3_SCHEMA, description: "LPS points (mm)." },
+          radiusMm: { description: "Radius (mm)." },
         },
         units: {
           sliceIndex: "0-based voxel index",
@@ -552,6 +615,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "draft.submitReview": projectFromContract(
       {
         id: "draft.submitReview",
+        workflowGroup: "review_run",
         description: "Submit verified candidate draft for human review.",
         effect: "submit-review",
         idempotencyRequired: true,
@@ -559,12 +623,25 @@ export function getStudioToolSchemaCatalog(): Readonly<
       },
       {
         hostBoundFields: ["commentGrantId", "idempotencyKey"],
-        pickFields: ["draftId", "expectedCandidate", "validationId", "note"],
+        pickFields: [
+          "draftId",
+          "expectedCandidate",
+          "validationId",
+          "verificationId",
+          "verificationEvidence",
+          "requireVerificationEvidence",
+          "expectedContentHash",
+          "note",
+        ],
         overrides: {
-          draftId: { type: "string" },
-          expectedCandidate: COMPACT_ARTIFACT_REF_SCHEMA,
-          validationId: { type: "string" },
-          note: { type: "string" },
+          draftId: { type: "string", description: "Draft ID." },
+          expectedCandidate: { ...COMPACT_ARTIFACT_REF_SCHEMA, description: "Candidate." },
+          validationId: { type: "string", description: "Validation ID." },
+          verificationId: { type: "string", description: "Verification ID." },
+          verificationEvidence: { type: "object", description: "4-pillar bundle." },
+          requireVerificationEvidence: { type: "boolean", description: "Require 4-pillar." },
+          expectedContentHash: { type: "string", description: "Content SHA256." },
+          note: { type: "string", description: "Review note." },
         },
       },
     ),
@@ -572,14 +649,30 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "exec.requestAuthorization": projectFromContract(
       {
         id: "exec.requestAuthorization",
-        description: "Request single-use human compute authorization for a Python script.",
+        workflowGroup: "case_ai",
+        description: "Request human compute authorization for Python script.",
         effect: "derive",
         idempotencyRequired: true,
         schema: ExecRequestAuthorizationInputSchema,
       },
       {
         hostBoundFields: ["runId", "commentGrantId", "idempotencyKey"],
-        pickFields: ["purpose", "codeSource"],
+        pickFields: [
+          "purpose",
+          "codeSource",
+          "expectedOutputs",
+          "environmentLock",
+          "inputScope",
+          "resourceBudget",
+        ],
+        overrides: {
+          purpose: { type: "string", description: "Script purpose." },
+          codeSource: { type: "string", description: "Python source." },
+          expectedOutputs: { type: "object", description: "Expected outputs." },
+          environmentLock: { type: "object", description: "Env lock." },
+          inputScope: { type: "object", description: "Pinned input scope." },
+          resourceBudget: { type: "object", description: "Resource limits." },
+        },
         actionKind: "compute",
       },
     ),
@@ -587,6 +680,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
     "exec.run": projectFromContract(
       {
         id: "exec.run",
+        workflowGroup: "case_ai",
         description: "Execute an approved single-use Python research script.",
         effect: "derive",
         idempotencyRequired: true,
@@ -595,11 +689,17 @@ export function getStudioToolSchemaCatalog(): Readonly<
       {
         hostBoundFields: ["idempotencyKey"],
         pickFields: ["authorizationId", "expectedBindingDigestSha256"],
+        overrides: {
+          authorizationId: { type: "string", description: "Auth card ID." },
+          expectedBindingDigestSha256: { type: "string", description: "Binding SHA256." },
+        },
         actionKind: "compute",
       },
     ),
 
     "ui.getViewState": {
+      description: "Read current Studio viewport state.",
+      workflowGroup: "live_ui",
       actionKind: "ui",
       parameters: {
         type: "object",
@@ -609,6 +709,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     },
 
     "ui.viewerSnapshot": {
+      description: "Capture active viewport snapshot (no overlays).",
+      workflowGroup: "live_ui",
       actionKind: "ui",
       parameters: {
         type: "object",
@@ -621,6 +723,8 @@ export function getStudioToolSchemaCatalog(): Readonly<
     },
 
     "ui.focusAnchor": {
+      description: "Focus Studio viewport on target plane/slice/LPS.",
+      workflowGroup: "live_ui",
       actionKind: "ui",
       parameters: {
         type: "object",
@@ -629,12 +733,7 @@ export function getStudioToolSchemaCatalog(): Readonly<
           label: { type: "string" },
           plane: { type: "string", enum: ["axial", "coronal", "sagittal"] },
           sliceIndex: { type: "integer", minimum: 0 },
-          worldLPS: {
-            type: "array",
-            items: { type: "number" },
-            minItems: 3,
-            maxItems: 3,
-          },
+          worldLPS: COMPACT_VEC3_SCHEMA,
         },
         required: ["anchorId", "label", "sliceIndex"],
         additionalProperties: false,

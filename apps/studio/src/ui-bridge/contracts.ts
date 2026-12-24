@@ -1,8 +1,9 @@
-import type {
-  ArtifactRef,
-  MaskBboxXYZHalfOpen,
-  ObservationPlane,
-  Vec3,
+import {
+  AGENT_EXCLUDED_OPERATIONS,
+  type ArtifactRef,
+  type MaskBboxXYZHalfOpen,
+  type ObservationPlane,
+  type Vec3,
 } from "@medical-spatial/contracts"
 
 export type StudioUiBridgeErrorCode =
@@ -37,6 +38,15 @@ export class StudioUiBridgeError extends Error {
 
 export type StudioTaskIntent = "ask" | "edit" | "readonly_replay"
 
+export type StudioToolWorkflowGroup =
+  | "observe"
+  | "comment"
+  | "measure"
+  | "draft_edit"
+  | "review_run"
+  | "case_ai"
+  | "live_ui"
+
 export const STUDIO_PI_TASK_READ_TOOLS = [
   "observation.bundle",
   "image.slice",
@@ -68,9 +78,7 @@ export const STUDIO_PI_LIVE_UI_TOOLS = [
 ] as const
 
 export const STUDIO_PI_STRICTLY_EXCLUDED_TOOLS = [
-  "review.approve",
-  "review.reject",
-  "exec.decideAuthorization",
+  ...AGENT_EXCLUDED_OPERATIONS,
   "shell.exec",
   "bash.run",
   "fs.readFile",
@@ -78,13 +86,11 @@ export const STUDIO_PI_STRICTLY_EXCLUDED_TOOLS = [
   "fs.delete",
   "net.upload",
   "net.fetch",
-  "workspace.backup",
-  "workspace.restore",
 ] as const
 
 const EXCLUDED_TOOL_SET = new Set<string>(STUDIO_PI_STRICTLY_EXCLUDED_TOOLS)
 const FORBIDDEN_TOOL_PATTERN =
-  /^(review\.(approve|reject)|exec\.decide|(?:shell|bash|cmd|powershell)(?:\.|$)|fs\.|file\.|disk\.|net\.|http\.|os\.|workspace\.(backup|restore))/i
+  /^(review\.(approve|reject|setPolicy)|exec\.decide|(?:shell|bash|cmd|powershell)(?:\.|$)|fs\.|file\.|disk\.|net\.|http\.|os\.|workspace\.(backup|restore|inspectBackup))/i
 
 export function isStrictlyExcludedAgentTool(toolName: string): boolean {
   const normalized = toolName.trim()
@@ -125,6 +131,7 @@ export interface StudioTaskAuthorizationScope {
   readonly roiBoundsIjk: MaskBboxXYZHalfOpen | null
   readonly liveUiSessionId: string | null
   readonly allowLiveUiActions: boolean
+  readonly workflowGroups?: readonly StudioToolWorkflowGroup[]
 }
 
 export interface StudioLiveUiSessionBinding {
