@@ -87,6 +87,51 @@ export interface StudioAssistantHostPanelProps {
  * - Keeps ALL medical spatial projections, slice thumbnails, and candidate diff
  *   controls strictly inside Studio (never inside `@medical-spatial/agent-sdk-ui`).
  */
+function formatPiOutcomeStatusNote(out: SpatialCommentTaskOutcome): string {
+  switch (out.status) {
+    case "already_replied":
+      return `该投递已有历史回复${out.existingReplyId ? ` (${out.existingReplyId})` : ""}，本次未新建运行`
+    case "claimed_by_other_session":
+      return `该投递已由会话 ${out.claimedBySessionId ?? "其他会话"} 认领，本次未执行`
+    case "reassigned_to_other_session":
+      return `该投递已改派至会话 ${out.targetSessionId ?? "其他会话"}，本次未执行`
+    case "delivery_cancelled":
+      return "该投递已取消或授权已撤销，本次未执行"
+    case "deduplicated":
+      return `该投递已完成过处理（去重跳过）${out.runId ? ` · run=${out.runId}` : ""}`
+    case "stopped":
+      return "空间评论协作已中止"
+    default:
+      return out.reviewId
+        ? `已完成独立观察并提交候选审核 (${out.reviewId})，人工裁决待执行`
+        : `已完成空间评论协作 (${out.status})`
+  }
+}
+
+function formatPiOutcomeSummaryLine(out: SpatialCommentTaskOutcome): string {
+  const parts: string[] = []
+  if (out.runId) {
+    parts.push(`run=${out.runId}`)
+  } else {
+    parts.push(`状态=${out.status}`)
+    if (out.claimedBySessionId) {
+      parts.push(`认领会话=${out.claimedBySessionId}`)
+    } else if (out.targetSessionId) {
+      parts.push(`目标会话=${out.targetSessionId}`)
+    }
+    if (out.existingReplyId) {
+      parts.push(`回复=${out.existingReplyId}`)
+    }
+  }
+  if (out.observedSlices.length > 0) {
+    parts.push(`观察层=${out.observedSlices.join(",")}`)
+  }
+  if (out.reviewId) {
+    parts.push(`待审=${out.reviewId}`)
+  }
+  return `最近协作：${parts.join(" · ")}`
+}
+
 export function StudioAssistantHostPanel({
   workspaceId,
   projectId,
@@ -298,11 +343,7 @@ export function StudioAssistantHostPanel({
               const out = await activeOrch.executeSpatialCommentTask(input)
               if (mountedRef.current) {
                 setPiLastOutcome(out)
-                setPiStatusNote(
-                  out.reviewId
-                    ? `已完成独立观察并提交候选审核 (${out.reviewId})，人工裁决待执行`
-                    : `已完成空间评论协作 (${out.status})`,
-                )
+                setPiStatusNote(formatPiOutcomeStatusNote(out))
               }
               await onWorkflowUpdatedRef.current?.()
               return out
@@ -994,14 +1035,13 @@ export function StudioAssistantHostPanel({
           {piLastOutcome ? (
             <div
               data-testid="studio-pi-last-outcome"
+              data-outcome-status={piLastOutcome.status}
               data-delivery-id={piLastOutcome.deliveryId}
               data-review-id={piLastOutcome.reviewId ?? ""}
               data-duplicate-core-writes={String(piLastOutcome.duplicateCoreWrites)}
               className="font-mono text-muted-foreground"
             >
-              最近协作：run={piLastOutcome.runId} · 观察层=
-              {piLastOutcome.observedSlices.join(",")}
-              {piLastOutcome.reviewId ? ` · 待审=${piLastOutcome.reviewId}` : ""}
+              {formatPiOutcomeSummaryLine(piLastOutcome)}
             </div>
           ) : null}
         </div>

@@ -532,9 +532,11 @@ interface ParsedCoreErrorInfo {
   readonly details: Record<string, unknown>
   readonly name: string | null
   readonly message: string
+  readonly cause: unknown
 }
 
 const TRANSIENT_ERROR_CODES = new Set([
+  "SERVICE_UNREACHABLE",
   "SERVICE_UNAVAILABLE",
   "UPSTREAM_UNAVAILABLE",
   "WORKER_UNAVAILABLE",
@@ -544,11 +546,42 @@ const TRANSIENT_ERROR_CODES = new Set([
   "RATE_LIMITED",
 ])
 
+const NON_TRANSIENT_ERROR_CODES = new Set([
+  "INVALID_ARGUMENT",
+  "SPATIAL_MISMATCH",
+  "UNSUPPORTED_FORMAT",
+  "CORRUPT_ASSET",
+  "UNSUPPORTED_OPERATION",
+  "UNSUPPORTED_SCHEMA_VERSION",
+  "RESOURCE_NOT_FOUND",
+  "REVISION_CONFLICT",
+  "STALE_OBSERVATION",
+  "VERIFICATION_EVIDENCE_INCOMPLETE",
+  "VERIFICATION_EVIDENCE_STALE",
+  "UNAUTHORIZED",
+  "PERMISSION_DENIED",
+  "VIEW_SHARE_EXPIRED_OR_CONSUMED",
+  "MODEL_PIXEL_ACCESS_DENIED",
+  "LIMIT_EXCEEDED",
+  "MISSING_EXPORT_DEPENDENCY",
+  "INSUFFICIENT_EXPORT_CAPACITY",
+  "DUPLICATE_IMPORT_SOURCE",
+  "TARGET_WORKSPACE_NOT_EMPTY",
+  "SOURCE_WORKSPACE_NOT_QUIESCED",
+  "IDEMPOTENCY_CONFLICT",
+  "SERVICE_PROTOCOL_INCOMPATIBLE",
+  "SERVICE_LOCK_CONFLICT",
+  "WORKER_PROTOCOL_MISMATCH",
+  "UI_SESSION_UNAVAILABLE",
+  "CANCELLED",
+  "DELIVERY_CLAIM_CONFLICT",
+])
+
 const TRANSIENT_TRANSPORT_CODE_RE =
   /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_)/i
 
-const TRANSIENT_TRANSPORT_MESSAGE_RE =
-  /fetch failed|network|socket hang up|econnrefused|econnreset|etimedout|temporarily unavailable/i
+const TRANSIENT_FETCH_MESSAGE_RE =
+  /^(?:fetch failed|failed to fetch|load failed|networkerror\b|the network connection was lost|socket hang up|temporarily unavailable)/i
 
 function readNullableString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null
@@ -564,6 +597,7 @@ function inspectCoreError(err: unknown): ParsedCoreErrorInfo {
       details: {},
       name: null,
       message: String(err),
+      cause: undefined,
     }
   }
   const rec = err as {
@@ -574,6 +608,7 @@ function inspectCoreError(err: unknown): ParsedCoreErrorInfo {
     details?: unknown
     name?: unknown
     message?: unknown
+    cause?: unknown
   }
   const httpStatus =
     typeof rec.httpStatus === "number"
@@ -594,10 +629,51 @@ function inspectCoreError(err: unknown): ParsedCoreErrorInfo {
     details,
     name: typeof rec.name === "string" ? rec.name : null,
     message: typeof rec.message === "string" ? rec.message : String(err),
+    cause: rec.cause,
   }
 }
 
-function isTransientDeliveryError(err: unknown): boolean {
+function hasTransientTransportCause(cause: unknown): boolean {
+  let cur: unknown = cause
+  const seen = new Set<unknown>()
+  for (let depth = 0; depth < 3 && cur && typeof cur === "object"; depth += 1) {
+    if (seen.has(cur)) break
+    seen.add(cur)
+    const rec = cur as {
+      code?: unknown
+      name?: unknown
+      message?: unknown
+      cause?: unknown
+    }
+    if (
+      typeof rec.code === "string" &&
+      (TRANSIENT_TRANSPORT_CODE_RE.test(rec.code) ||
+        TRANSIENT_ERROR_CODES.has(rec.code))
+    ) {
+      return true
+    }
+    if (rec.name === "TimeoutError") {
+      return true
+    }
+    if (
+      typeof rec.message === "string" &&
+      TRANSIENT_FETCH_MESSAGE_RE.test(rec.message.trim())
+    ) {
+      return true
+    }
+    cur = rec.cause
+  }
+  return false
+}
+
+function isTransientDeliveryError(
+  err: unknown,
+  options?: { readonly signal?: AbortSignal },
+): boolean {
+  // Caller-initiated abort is intentional cancellation, never a retryable transport outage
+  if (options?.signal?.aborted) {
+    return false
+  }
   const info = inspectCoreError(err)
   if (info.httpStatus !== null) {
     if (
@@ -612,13 +688,21 @@ function isTransientDeliveryError(err: unknown): boolean {
       return false
     }
   }
-  if (info.code && TRANSIENT_ERROR_CODES.has(info.code)) {
-    return true
+  if (info.code) {
+    if (
+      TRANSIENT_ERROR_CODES.has(info.code) ||
+      TRANSIENT_TRANSPORT_CODE_RE.test(info.code)
+    ) {
+      return true
+    }
+    if (NON_TRANSIENT_ERROR_CODES.has(info.code)) {
+      return false
+    }
   }
   if (info.retryable) {
     return true
   }
-  if (info.code && TRANSIENT_TRANSPORT_CODE_RE.test(info.code)) {
+  if (hasTransientTransportCause(info.cause)) {
     return true
   }
   if (info.name === "AbortError" || info.name === "TimeoutError") {
@@ -626,8 +710,9 @@ function isTransientDeliveryError(err: unknown): boolean {
   }
   if (
     info.httpStatus === null &&
-    (err instanceof TypeError ||
-      TRANSIENT_TRANSPORT_MESSAGE_RE.test(info.message))
+    info.code === null &&
+    (TRANSIENT_FETCH_MESSAGE_RE.test(info.message.trim()) ||
+      TRANSIENT_TRANSPORT_CODE_RE.test(info.message.trim()))
   ) {
     return true
   }
@@ -668,11 +753,12 @@ async function callDeliveryPreflight<T>(
     | "listRecoverableDeliveries",
   subjectId: string,
   fn: () => Promise<T>,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<T> {
   try {
     return await fn()
   } catch (err) {
-    if (isTransientDeliveryError(err)) {
+    if (isTransientDeliveryError(err, options)) {
       throw makeDeliveryClaimUnavailableError(stage, subjectId, err)
     }
     throw err
@@ -1384,16 +1470,23 @@ export class StudioPiAgentOrchestrator {
             deliveryStatus: "claimed",
           }),
         ]),
+      { signal: options?.signal },
     )
+    const isRevoked = (item: CommentDeliveryListItem): boolean =>
+      item.delivery.grantStatus === "revoked" || item.grant?.status === "revoked"
     const byDeliveryId = new Map<string, CommentDeliveryListItem>()
     // Prefer claimed records first if a delivery transitioned between the two queries
     for (const item of claimedRes.items) {
-      if (item.delivery.claimedBySessionId === this.sessionId) {
+      if (
+        !isRevoked(item) &&
+        item.delivery.claimedBySessionId === this.sessionId
+      ) {
         byDeliveryId.set(item.delivery.deliveryId, item)
       }
     }
     for (const item of pendingRes.items) {
       if (
+        !isRevoked(item) &&
         !byDeliveryId.has(item.delivery.deliveryId) &&
         item.delivery.targetSessionId === this.sessionId
       ) {
@@ -1425,7 +1518,7 @@ export class StudioPiAgentOrchestrator {
       claimedBySessionId: details.claimedBySessionId ?? null,
       targetSessionId: details.targetSessionId ?? null,
       existingReplyId: details.existingReplyId ?? null,
-      observedSlices: input.observeSliceIndices ?? [],
+      observedSlices: [],
       observationIds: [],
       observationPixelsTotal: metrics.observationPixelsTotal,
       draftId: null,
@@ -1512,7 +1605,7 @@ export class StudioPiAgentOrchestrator {
     }
     if (
       delivery.deliveryStatus === "pending" &&
-      delivery.targetSessionId !== null &&
+      delivery.targetSessionId != null &&
       delivery.targetSessionId !== this.sessionId
     ) {
       return this.buildNonExecutingOutcome(

@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -14,6 +14,16 @@ import {
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..")
 const SERVER_DIST = resolve(REPO_ROOT, "apps", "server", "dist", "index.js")
+const SERVER_SRC = resolve(REPO_ROOT, "apps", "server", "src", "index.ts")
+const SERVER_TSX_CLI = resolve(
+  REPO_ROOT,
+  "apps",
+  "server",
+  "node_modules",
+  "tsx",
+  "dist",
+  "cli.mjs",
+)
 
 interface StartedCoreServer {
   readonly child: ChildProcess
@@ -149,10 +159,14 @@ async function startRealCoreServer(params: {
   delete cleanEnv.http_proxy
   delete cleanEnv.https_proxy
 
+  const serverEntryArgs = existsSync(SERVER_DIST)
+    ? [SERVER_DIST]
+    : [SERVER_TSX_CLI, SERVER_SRC]
+
   const child = spawn(
     process.execPath,
     [
-      SERVER_DIST,
+      ...serverEntryArgs,
       "--workspace",
       params.workspaceDir,
       "--workspace-id",
@@ -172,59 +186,6 @@ async function startRealCoreServer(params: {
       cwd: REPO_ROOT,
       env: cleanEnv,
       stdio: ["ignore", "pipe", "pipe"],
-    },
-  )
-
-  const ready = await new Promise<{ baseUrl: string; workspaceId: string }>(
-    (resolveReady, rejectReady) => {
-      let stdoutBuf = ""
-      let stderrBuf = ""
-      const timer = setTimeout(() => {
-        rejectReady(
-          new Error(
-            `Timed out waiting for Core server ready line. stderr=${stderrBuf}`,
-          ),
-        )
-      }, 30_000)
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuf += chunk.toString("utf8")
-        const lines = stdoutBuf.split(/\r?\n/)
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed.startsWith("{")) continue
-          try {
-            const parsed = JSON.parse(trimmed) as {
-              ok?: boolean
-              baseUrl?: string
-              workspaceId?: string
-            }
-            if (parsed.ok && typeof parsed.baseUrl === "string") {
-              clearTimeout(timer)
-              resolveReady({
-                baseUrl: parsed.baseUrl,
-                workspaceId: parsed.workspaceId ?? params.workspaceId,
-              })
-              return
-            }
-          } catch {
-            // wait for complete JSON line
-          }
-        }
-      })
-
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrBuf += chunk.toString("utf8")
-      })
-
-      child.once("exit", (code) => {
-        clearTimeout(timer)
-        rejectReady(
-          new Error(
-            `Core server exited prematurely (code=${code}). stderr=${stderrBuf}`,
-          ),
-        )
-      })
     },
   )
 
@@ -249,6 +210,84 @@ async function startRealCoreServer(params: {
       new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 5_000)),
     ])
   }
+
+  const ready = await new Promise<{ baseUrl: string; workspaceId: string }>(
+    (resolveReady, rejectReady) => {
+      let stdoutBuf = ""
+      let stderrBuf = ""
+      let settled = false
+      const settle = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        fn()
+      }
+      const timer = setTimeout(() => {
+        settle(() => {
+          void stop().finally(() => {
+            rejectReady(
+              new Error(
+                `Timed out waiting for Core server ready line. stderr=${stderrBuf}`,
+              ),
+            )
+          })
+        })
+      }, 30_000)
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8")
+        const lines = stdoutBuf.split(/\r?\n/)
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith("{")) continue
+          try {
+            const parsed = JSON.parse(trimmed) as {
+              ok?: boolean
+              baseUrl?: string
+              workspaceId?: string
+            }
+            if (parsed.ok && typeof parsed.baseUrl === "string") {
+              settle(() => {
+                resolveReady({
+                  baseUrl: parsed.baseUrl!,
+                  workspaceId: parsed.workspaceId ?? params.workspaceId,
+                })
+              })
+              return
+            }
+          } catch {
+            // wait for complete JSON line
+          }
+        }
+      })
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8")
+      })
+
+      child.once("error", (err) => {
+        settle(() => {
+          void stop().finally(() => {
+            rejectReady(
+              new Error(
+                `Failed to spawn Core server: ${err.message}. stderr=${stderrBuf}`,
+              ),
+            )
+          })
+        })
+      })
+
+      child.once("exit", (code) => {
+        settle(() => {
+          rejectReady(
+            new Error(
+              `Core server exited prematurely (code=${code}). stderr=${stderrBuf}`,
+            ),
+          )
+        })
+      })
+    },
+  )
 
   return {
     child,
@@ -420,7 +459,11 @@ describe("A1 Real Core HTTP/SQLite Delivery Claim, Dual-Session Reassignment & D
       await server.stop()
     }
     for (const dir of tempDirs) {
-      rmSync(dir, { recursive: true, force: true })
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        // Best-effort cleanup so one transient Windows lock doesn't abort cleaning remaining dirs
+      }
     }
   })
 
@@ -533,9 +576,13 @@ describe("A1 Real Core HTTP/SQLite Delivery Claim, Dual-Session Reassignment & D
       failStage = "none"
       const completed4 = await orch4.executeSpatialCommentTask(task4)
       expect(completed4.status).toBe("completed")
+      expect(completed4.duplicateCoreWrites).toBe(0)
       expect(inst4.counts.runsCreateCalls).toBe(1)
       expect(inst4.counts.replyCalls).toBe(1)
       expect((await proj.runs.list({ deliveryId: "del-real-s4" })).items).toHaveLength(1)
+      const inspected4 = await proj.comments.inspectDelivery("del-real-s4")
+      expect(inspected4.delivery.deliveryStatus).toBe("replied")
+      expect(inspected4.replies).toHaveLength(1)
 
       // --- Scenario 5 against real Core ---
       const inst5 = createInstrumentedClient(adminClient)
@@ -656,11 +703,17 @@ describe("A1 Real Core HTTP/SQLite Delivery Claim, Dual-Session Reassignment & D
       const completedB = concB1.status === "completed" ? concB1 : concB2
       expect(completedB.duplicateCoreWrites).toBe(0)
 
-      // Sequential duplicate wake on Session B (including fresh storage simulating lost local cache)
+      // Sequential duplicate wake on Session B (including same sessionId restarted with wiped local handledDeliveries cache!)
       const seqBLocal = await orchB.executeSpatialCommentTask(task6)
       expect(seqBLocal.status).toBe("deduplicated")
 
-      const orchBColdReplay = await StudioPiAgentOrchestrator.create({
+      const wipedSnapB = {
+        ...orchB.storage.exportSnapshot(),
+        handledDeliveries: {},
+      }
+      const orchBColdReplay = await StudioPiAgentOrchestrator.restartFromSnapshot({
+        snapshot: wipedSnapB,
+        sessionId: orchB.sessionId,
         client: instB.client,
         workspaceId,
         projectId,
@@ -670,9 +723,11 @@ describe("A1 Real Core HTTP/SQLite Delivery Claim, Dual-Session Reassignment & D
         authorizationEpoch: "epoch-a1-1",
         taskIntent: "ask",
       })
+      expect(orchBColdReplay.sessionId).toBe(orchB.sessionId)
       const seqBRemote = await orchBColdReplay.executeSpatialCommentTask(task6)
       expect(seqBRemote.status).toBe("already_replied")
       expect(seqBRemote.existingReplyId).toBe(completedB.replyId)
+      expect(seqBRemote.observedSlices).toEqual([])
 
       // Authoritative Core SQLite assertions: 1 claim receipt, 1 run, 1 reply, 0 duplicate writes
       expect(instB.counts.runsCreateCalls).toBe(1)
@@ -750,7 +805,9 @@ describe("A1 Real Core HTTP/SQLite Delivery Claim, Dual-Session Reassignment & D
       ]
       const winners = outcomes.filter((x) => x.out.status === "completed")
       const losers = outcomes.filter(
-        (x) => x.out.status === "claimed_by_other_session",
+        (x) =>
+          x.out.status === "claimed_by_other_session" ||
+          x.out.status === "already_replied",
       )
 
       expect(winners).toHaveLength(1)
@@ -758,11 +815,16 @@ describe("A1 Real Core HTTP/SQLite Delivery Claim, Dual-Session Reassignment & D
       const winner = winners[0]!
       const loser = losers[0]!
 
+      // Both sessions genuinely attempted claimDelivery at Core (race collision, zero IDEMPOTENCY_CONFLICT)
+      expect(instA.counts.claimDeliveryCalls).toBe(1)
+      expect(instB.counts.claimDeliveryCalls).toBe(1)
       expect(winner.counts.runsCreateCalls).toBe(1)
       expect(winner.counts.replyCalls).toBe(1)
+      expect(winner.out.duplicateCoreWrites).toBe(0)
       expect(loser.counts.runsCreateCalls).toBe(0)
       expect(loser.counts.replyCalls).toBe(0)
       expect(loser.out.claimedBySessionId).toBe(winner.sessionId)
+      expect(loser.out.observedSlices).toEqual([])
 
       // Real Core SQLite truth
       const coreRuns = await proj.runs.list({ deliveryId: "del-real-s7" })

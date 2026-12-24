@@ -547,7 +547,7 @@ function resolveCommentBindingForCreate(params: {
   readonly rawDeliveryId?: unknown
   readonly rawCommentGrantId?: unknown
   readonly requireExists: boolean
-  readonly rejectTerminalDelivery?: boolean
+  readonly rejectTerminalDelivery: boolean
 }): {
   readonly commentId: string | null
   readonly deliveryId: string | null
@@ -555,9 +555,8 @@ function resolveCommentBindingForCreate(params: {
   readonly grant: CommentGrantRecord | null
   readonly effectivePrincipal: AuthPrincipal
 } {
-  const { principal, store, projectId, requireExists } = params
-  const rejectTerminalDelivery =
-    params.rejectTerminalDelivery ?? requireExists
+  const { principal, store, projectId, requireExists, rejectTerminalDelivery } =
+    params
 
   const parsedCommentId =
     typeof params.rawCommentId === "string" && params.rawCommentId.trim()
@@ -890,6 +889,7 @@ export function registerBuiltinRunOperations(
         rawDeliveryId: raw.deliveryId,
         rawCommentGrantId: raw.commentGrantId,
         requireExists: false,
+        rejectTerminalDelivery: false,
       })
 
       if (
@@ -974,6 +974,7 @@ export function registerBuiltinRunOperations(
         rawDeliveryId: input.deliveryId,
         rawCommentGrantId: input.commentGrantId,
         requireExists: true,
+        rejectTerminalDelivery: true,
       })
 
       const effectivePrincipal = commentBinding.effectivePrincipal
@@ -1026,6 +1027,7 @@ export function registerBuiltinRunOperations(
         commentId: commentBinding.commentId,
         deliveryId: commentBinding.deliveryId,
         commentGrantId: commentBinding.commentGrantId,
+        rejectTerminalDelivery: true,
         budget,
         idempotencyKey: ctx.idempotencyKey,
         inputHash: ctx.inputHash,
@@ -2893,6 +2895,7 @@ export function registerBuiltinRunOperations(
         commentId: manifest.sourceCommentId,
         deliveryId: manifest.deliveryId,
         commentGrantId: principalGrantId,
+        rejectTerminalDelivery: false,
         budget: ResearchRunBudgetSchema.parse({}),
         derivedFromRunId: manifest.runId,
         sourceManifestRef: manifestRef,

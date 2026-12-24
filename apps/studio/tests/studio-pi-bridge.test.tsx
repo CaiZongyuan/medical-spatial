@@ -1739,9 +1739,12 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
         commentId: "cmt-a1-1",
         deliveryId: "del-s1-claimed",
         intent: "ask",
+        observeSliceIndices: [12, 13],
       })
       expect(outClaimed.status).toBe("claimed_by_other_session")
       expect(outClaimed.claimedBySessionId).toBe("sess-winner")
+      expect(outClaimed.observedSlices).toEqual([])
+      expect(inspectCalls).toBe(2)
       expect(core.counts.claimDeliveryCalls).toBe(1)
       expect(core.counts.runsCreateCalls).toBe(0)
       expect(core.counts.replyCalls).toBe(0)
@@ -1784,9 +1787,12 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
         commentId: "cmt-a1-1",
         deliveryId: "del-s1-mismatch",
         intent: "ask",
+        observeSliceIndices: [12, 13],
       })
       expect(outMismatch.status).toBe("reassigned_to_other_session")
       expect(outMismatch.targetSessionId).toBe("sess-reassigned")
+      expect(outMismatch.observedSlices).toEqual([])
+      expect(inspectCalls).toBe(2)
       expect(core.counts.runsCreateCalls).toBe(0)
 
       // 409 IDEMPOTENCY_CONFLICT -> fail closed throwing DELIVERY_CLAIM_CONFLICT, 0 runs.create
@@ -1812,6 +1818,32 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
         }),
       ).rejects.toMatchObject({
         code: "DELIVERY_CLAIM_CONFLICT",
+        retryable: false,
+      })
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // Malformed 200 claim returning mismatched claimedBySessionId -> fail closed with DELIVERY_CLAIM_CONFLICT
+      comments.claimDelivery = async (opts: { deliveryId: string }) => {
+        core.counts.claimDeliveryCalls += 1
+        return {
+          delivery: makeMockDelivery({
+            deliveryId: opts.deliveryId,
+            deliveryStatus: "claimed",
+            claimedBySessionId: "sess-wrong-owner",
+          }),
+          receipt: { operationId: "op-malformed" },
+          replayed: false,
+        }
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-1",
+          deliveryId: "del-s1-malformed-200",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_CONFLICT",
+        retryable: false,
       })
       expect(core.counts.runsCreateCalls).toBe(0)
     }
@@ -2024,6 +2056,81 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
         }),
       ).rejects.toMatchObject({ httpStatus: 403, code: "PERMISSION_DENIED" })
       expect(core.counts.runsCreateCalls).toBe(1)
+
+      // 4f. Non-HTTP fetch/transport failures & SERVICE_UNREACHABLE -> retryable DELIVERY_CLAIM_UNAVAILABLE
+      comments.inspectDelivery = async () => {
+        throw new TypeError("fetch failed")
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-fetch",
+          deliveryId: "del-s4-fetch",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+
+      comments.inspectDelivery = async () => {
+        const err = new TypeError("fetch failed") as Error & { cause?: unknown }
+        err.cause = Object.assign(new Error("connect ECONNREFUSED"), {
+          code: "ECONNREFUSED",
+        })
+        throw err
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-cause",
+          deliveryId: "del-s4-cause",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+
+      comments.inspectDelivery = async () => {
+        throw Object.assign(new Error("Core unreachable"), {
+          code: "SERVICE_UNREACHABLE",
+        })
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-unreachable",
+          deliveryId: "del-s4-unreachable",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+
+      // 4g. Programming TypeError & non-transient domain errors (even with "network" in message) MUST NOT be wrapped as retryable!
+      comments.inspectDelivery = async () => {
+        throw new TypeError("Cannot read properties of undefined (reading 'delivery')")
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-prog-bug",
+          deliveryId: "del-s4-prog-bug",
+          intent: "ask",
+        }),
+      ).rejects.toThrow(TypeError)
+
+      comments.inspectDelivery = async () => {
+        throw Object.assign(new Error("network policy denied for principal"), {
+          code: "PERMISSION_DENIED",
+        })
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-domain-msg",
+          deliveryId: "del-s4-domain-msg",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+      expect(core.counts.runsCreateCalls).toBe(1)
     }
 
     // --- Scenario 5: Cancelled / revoked delivery -> 0 claimDelivery, 0 runs.create, status="delivery_cancelled" ---
@@ -2096,6 +2203,15 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
                 }),
                 grant: { status: "active" },
               },
+              {
+                delivery: makeMockDelivery({
+                  deliveryId: "del-rec-revoked",
+                  deliveryStatus: "pending",
+                  grantStatus: "revoked",
+                  targetSessionId: orch.sessionId,
+                }),
+                grant: { status: "revoked" },
+              },
             ],
           }
         }
@@ -2146,6 +2262,130 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
         (item) => item.delivery.deliveryId === "del-rec-transitioned",
       )
       expect(transitioned?.delivery.deliveryStatus).toBe("claimed")
+      expect(
+        recoverable.some((item) => item.delivery.deliveryId === "del-rec-revoked"),
+      ).toBe(false)
+
+      // Caller AbortSignal abort rethrows original AbortError untouched (NOT DELIVERY_CLAIM_UNAVAILABLE)
+      const ac = new AbortController()
+      const abortErr = Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+      })
+      comments.listDeliveries = async () => {
+        ac.abort()
+        throw abortErr
+      }
+      await expect(
+        orch.listRecoverableDeliveries({ signal: ac.signal }),
+      ).rejects.toBe(abortErr)
     }
+  })
+
+  it("A1 UI: StudioAssistantHostPanel renders truthful non-executing status copy and omits empty run=/观察层=", async () => {
+    const core = createStatefulCoreMock()
+    const comments = core.projectClient.comments as Record<string, unknown>
+    comments.inspectDelivery = async (deliveryId: string) => ({
+      delivery: {
+        schemaVersion: 1,
+        deliveryId,
+        grantId: "grant-ui-1",
+        commentId: "cmt-ui-1",
+        workspaceId: "ws-pi-test",
+        projectId: "proj-pi-a",
+        intent: "ask",
+        grantStatus: "active",
+        deliveryStatus: "claimed",
+        targetSessionId: "sess-remote-owner",
+        claimedBySessionId: "sess-remote-owner",
+        claimedByActorId: "agent-other",
+        claimedAt: "2026-12-24T00:00:00.000Z",
+        claimOperationId: "op-claim-other",
+        repliedAt: null,
+        replyId: null,
+        linkedCandidate: null,
+        linkedReviewId: null,
+        linkedEvidenceRefs: [],
+        noChangeConclusion: false,
+        reassignedCount: 0,
+        reassignedAt: null,
+        reassignedBy: null,
+        previousSessionIds: [],
+        cancelledAt: null,
+        cancelledBy: null,
+        cancelReason: null,
+        dispatchedBy: "clinician-1",
+        createdAt: "2026-12-24T00:00:00.000Z",
+        updatedAt: "2026-12-24T00:00:00.000Z",
+      },
+      grant: { status: "active" },
+    })
+
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-ui-a1-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: "studio-pi-epoch-1",
+      sliceIndex: 14,
+    })
+
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          workspaceId="ws-pi-test"
+          projectId="proj-pi-a"
+          studyName="CRLM-CT-1005"
+          volumeRefLabel="vol-1@1"
+          segmentationRefLabel="seg-tumor@1"
+          approvedHeadLabel={null}
+          activeSliceIndex={14}
+          client={core.client}
+          volumeRef={{ id: "vol-1", revision: 1 }}
+          segmentationRef={{ id: "seg-tumor", revision: 1 }}
+          viewSessionId="view-ui-a1-1"
+          liveUiAdapter={liveUi.adapter}
+          onDisableAssistant={() => {}}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 40))
+    })
+
+    const piBridge = (
+      window as unknown as {
+        __MS_STUDIO_PI_BRIDGE__?: {
+          executeCommentTask: (input: {
+            commentId: string
+            deliveryId: string
+            intent: "ask" | "edit"
+            observeSliceIndices?: readonly number[]
+          }) => Promise<{ status: string }>
+        }
+      }
+    ).__MS_STUDIO_PI_BRIDGE__
+    expect(piBridge).toBeDefined()
+
+    await act(async () => {
+      const out = await piBridge!.executeCommentTask({
+        commentId: "cmt-ui-1",
+        deliveryId: "del-ui-other",
+        intent: "ask",
+        observeSliceIndices: [12, 13, 14],
+      })
+      expect(out.status).toBe("claimed_by_other_session")
+    })
+
+    const noteEl = container.querySelector('[data-testid="studio-pi-status-note"]')
+    const outcomeEl = container.querySelector(
+      '[data-testid="studio-pi-last-outcome"]',
+    )
+    expect(noteEl?.textContent).toContain("sess-remote-owner")
+    expect(noteEl?.textContent).toContain("未执行")
+    expect(outcomeEl?.getAttribute("data-outcome-status")).toBe(
+      "claimed_by_other_session",
+    )
+    expect(outcomeEl?.textContent).toContain("状态=claimed_by_other_session")
+    expect(outcomeEl?.textContent).toContain("认领会话=sess-remote-owner")
+    expect(outcomeEl?.textContent).not.toContain("run=")
+    expect(outcomeEl?.textContent).not.toContain("观察层=")
   })
 })

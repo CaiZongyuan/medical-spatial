@@ -2274,4 +2274,235 @@ describe("MS-38 Research Runs — Migration v7, Monotonic Events, D03 Auth & Ato
       }).success,
     ).toBe(true)
   })
+
+  it("enforces transactional terminal-delivery guard inside WorkspaceStore.createResearchRun (rejectTerminalDelivery true vs false + idempotent replay)", async () => {
+    const dir = makeTempDir("ms-a1-store-tx-guard-")
+    const store = WorkspaceStore.open({ workspaceDir: dir, workspaceId: "ws-tx" })
+    openStores.push(store)
+    const registry = registerDefaultCoreOperations(
+      new OperationRegistry({ resolveStore: () => store }),
+    )
+    const clinician = makePrincipal("clinician-tx", ALL_PERMS, {
+      actorType: "human",
+      allowedWorkspaces: ["ws-tx"],
+      allowedProjects: ["proj-tx"],
+    })
+    store.createProject({ projectId: "proj-tx", name: "Tx Guard Project" })
+    const fix = seedProjectFixtures(store, "proj-tx", "tx1")
+    const volRev = store.getRevision(fix.volumeRef)!
+    const pinnedInputs = [
+      {
+        role: "volume" as const,
+        artifact: fix.volumeRef,
+        kind: volRev.kind,
+        contentSha256: volRev.contentSha256,
+        segmentIds: [],
+      },
+    ]
+
+    await registry.execute({
+      operationId: "comment.create",
+      principal: clinician,
+      workspaceId: "ws-tx",
+      projectId: "proj-tx",
+      idempotencyKey: "k-tx-cmt",
+      input: {
+        commentId: "cmt-tx-1",
+        volume: fix.volumeRef,
+        target: fix.segTumorOnlyRef,
+        segmentId: "seg-tumor",
+        frameId: "frame-tx1",
+        anchor: { kind: "point", pointLPS: [4, 4, 2] },
+        message: "Transactional guard comment",
+      },
+    })
+
+    // 1. Cancelled delivery -> direct WorkspaceStore.createResearchRun(rejectTerminalDelivery: true) rejects inside BEGIN IMMEDIATE
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinician,
+      workspaceId: "ws-tx",
+      projectId: "proj-tx",
+      idempotencyKey: "k-tx-send-cancel",
+      input: {
+        commentId: "cmt-tx-1",
+        intent: "ask",
+        grantId: "cgrant-tx-cancel",
+        deliveryId: "cdeliv-tx-cancel",
+        targetSessionId: "sess-tx-1",
+      },
+    })
+    await registry.execute({
+      operationId: "comment.cancelDelivery",
+      principal: clinician,
+      workspaceId: "ws-tx",
+      projectId: "proj-tx",
+      idempotencyKey: "k-tx-cancel",
+      input: {
+        deliveryId: "cdeliv-tx-cancel",
+        reason: "Cancelled concurrently",
+      },
+    })
+
+    const budget = {
+      maxSteps: 100,
+      maxObservations: 50,
+      maxJobs: 20,
+      maxDurationMs: 3_600_000,
+    }
+
+    expect(() =>
+      store.createResearchRun({
+        projectId: "proj-tx",
+        runId: "run-tx-cancel-fail",
+        title: "Direct store call on cancelled delivery",
+        question: null,
+        initiatorActorId: "clinician-tx",
+        initiatorActorType: "human",
+        inputRevisions: pinnedInputs,
+        commentId: "cmt-tx-1",
+        deliveryId: "cdeliv-tx-cancel",
+        commentGrantId: "cgrant-tx-cancel",
+        rejectTerminalDelivery: true,
+        budget,
+        idempotencyKey: "k-store-cancel-1",
+        inputHash: "1".repeat(64),
+        buildOutput: ({ run }) => ({ run }),
+      }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "DELIVERY_CANCELLED" }),
+      }),
+    )
+
+    // 2. Replied delivery -> rejects new run (rejectTerminalDelivery: true), preserves idempotent replay, AND allows recompute (rejectTerminalDelivery: false)
+    await registry.execute({
+      operationId: "comment.send",
+      principal: clinician,
+      workspaceId: "ws-tx",
+      projectId: "proj-tx",
+      idempotencyKey: "k-tx-send-replied",
+      input: {
+        commentId: "cmt-tx-1",
+        intent: "ask",
+        grantId: "cgrant-tx-replied",
+        deliveryId: "cdeliv-tx-replied",
+        targetSessionId: "sess-tx-2",
+      },
+    })
+    await registry.execute({
+      operationId: "comment.claimDelivery",
+      principal: clinician,
+      workspaceId: "ws-tx",
+      projectId: "proj-tx",
+      idempotencyKey: "k-tx-claim-replied",
+      input: {
+        deliveryId: "cdeliv-tx-replied",
+        sessionId: "sess-tx-2",
+      },
+    })
+
+    const initialCreated = store.createResearchRun({
+      projectId: "proj-tx",
+      runId: "run-tx-orig",
+      title: "Valid initial run before reply",
+      question: null,
+      initiatorActorId: "clinician-tx",
+      initiatorActorType: "human",
+      inputRevisions: pinnedInputs,
+      commentId: "cmt-tx-1",
+      deliveryId: "cdeliv-tx-replied",
+      commentGrantId: "cgrant-tx-replied",
+      rejectTerminalDelivery: true,
+      budget,
+      idempotencyKey: "k-store-orig",
+      inputHash: "2".repeat(64),
+      buildOutput: ({ run }) => ({ run }),
+    })
+    expect(initialCreated.replayed).toBe(false)
+
+    await registry.execute({
+      operationId: "comment.reply",
+      principal: clinician,
+      workspaceId: "ws-tx",
+      projectId: "proj-tx",
+      idempotencyKey: "k-tx-reply",
+      input: {
+        commentId: "cmt-tx-1",
+        deliveryId: "cdeliv-tx-replied",
+        sessionId: "sess-tx-2",
+        message: "Done.",
+      },
+    })
+
+    // Fresh run with rejectTerminalDelivery: true -> 409 DELIVERY_ALREADY_REPLIED
+    expect(() =>
+      store.createResearchRun({
+        projectId: "proj-tx",
+        runId: "run-tx-replied-fail",
+        title: "Fresh run after reply",
+        question: null,
+        initiatorActorId: "clinician-tx",
+        initiatorActorType: "human",
+        inputRevisions: pinnedInputs,
+        commentId: "cmt-tx-1",
+        deliveryId: "cdeliv-tx-replied",
+        commentGrantId: "cgrant-tx-replied",
+        rejectTerminalDelivery: true,
+        budget,
+        idempotencyKey: "k-store-replied-fresh",
+        inputHash: "3".repeat(64),
+        buildOutput: ({ run }) => ({ run }),
+      }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: "REVISION_CONFLICT",
+        details: expect.objectContaining({ reason: "DELIVERY_ALREADY_REPLIED" }),
+      }),
+    )
+
+    // Idempotent replay of original committed run STILL succeeds inside BEGIN IMMEDIATE
+    const replayed = store.createResearchRun({
+      projectId: "proj-tx",
+      runId: "run-tx-orig",
+      title: "Valid initial run before reply",
+      question: null,
+      initiatorActorId: "clinician-tx",
+      initiatorActorType: "human",
+      inputRevisions: pinnedInputs,
+      commentId: "cmt-tx-1",
+      deliveryId: "cdeliv-tx-replied",
+      commentGrantId: "cgrant-tx-replied",
+      rejectTerminalDelivery: true,
+      budget,
+      idempotencyKey: "k-store-orig",
+      inputHash: "2".repeat(64),
+      buildOutput: ({ run }) => ({ run }),
+    })
+    expect(replayed.replayed).toBe(true)
+    expect(replayed.run.runId).toBe("run-tx-orig")
+
+    // Recompute run (rejectTerminalDelivery: false) STILL succeeds on replied historical delivery
+    const recomputeCreated = store.createResearchRun({
+      projectId: "proj-tx",
+      runId: "run-tx-recompute",
+      title: "Historical recompute",
+      question: null,
+      initiatorActorId: "clinician-tx",
+      initiatorActorType: "human",
+      inputRevisions: pinnedInputs,
+      commentId: "cmt-tx-1",
+      deliveryId: "cdeliv-tx-replied",
+      commentGrantId: null,
+      rejectTerminalDelivery: false,
+      derivedFromRunId: "run-tx-orig",
+      budget,
+      idempotencyKey: "k-store-recompute",
+      inputHash: "4".repeat(64),
+      buildOutput: ({ run }) => ({ run }),
+    })
+    expect(recomputeCreated.replayed).toBe(false)
+    expect(recomputeCreated.run.runId).toBe("run-tx-recompute")
+  })
 })
