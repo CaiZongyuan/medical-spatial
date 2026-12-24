@@ -45,11 +45,20 @@ import {
   XCircleIcon,
   XIcon,
 } from "lucide-react"
-import type {
-  AgentChatImageAttachment,
-  AgentChatMessage,
-  LlmLocalProviderSummary,
+import {
+  AgentRuntimeError,
+  redactSecrets,
+  type AgentSessionEvent,
+  type EgressAuthorizationPolicy,
+  type HostToolDefinition,
+  type ToolApprovalRecord,
+} from "@medical-spatial/agent-sdk"
+import {
+  sanitizePublicMessage,
+  type AgentChatImageAttachment,
+  type LlmLocalProviderSummary,
 } from "@medical-spatial/contracts"
+import type { AgentAction } from "@ui-sdk/react/agent"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { StudioContextInspectorOverlay } from "@/components/agent/StudioContextInspectorOverlay"
@@ -65,10 +74,18 @@ import {
   StudioWaitingLine,
   type StudioWaitingPhase,
 } from "@/components/agent/StudioWaitingLine"
+import { fetchLlmProviderCatalog } from "@/lib/studio-agent-providers-api"
+import { StudioAgentSessionStorage } from "@/lib/studio-pi-orchestrator"
 import {
-  fetchLlmProviderCatalog,
-  streamAgentChat,
-} from "@/lib/studio-agent-providers-api"
+  DEFAULT_STUDIO_SIDEBAR_EGRESS_POLICY,
+  compactSidebarRuntimeSession,
+  dismissSidebarPendingApprovals,
+  runStudioSidebarAgentTurn,
+} from "@/lib/studio-sidebar-agent-runtime"
+import {
+  getStudioUiSdkAgent,
+  type StudioUiSdkAgentController,
+} from "@/ui-bridge/ui-sdk-agent"
 import {
   formatActiveAgentEngineBadge,
   updateStudioAgentSettings,
@@ -80,7 +97,6 @@ import type { StudioConnectionConfig } from "@/lib/studio-types"
 import {
   STUDIO_PLATFORM_TOOL_DEFINITIONS,
   buildScopeKey,
-  discoverInteractiveUiControls,
   estimateTextTokens,
   type Camera3DPresetId,
   type ContextItemKind,
@@ -139,6 +155,7 @@ interface WorkProcessStep {
 
 interface AgentApprovalPayload {
   readonly id: string
+  readonly runtimeApprovalId?: string
   readonly title: string
   readonly commandSummary: string
   readonly reason: string
@@ -153,6 +170,94 @@ interface AgentApprovalPayload {
     readonly autoReconstruct3d?: boolean
   }
   readonly jobProgress?: AgentLiveJobState
+}
+
+function safeSidebarErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : fallback
+  return sanitizePublicMessage(redactSecrets(raw || fallback), fallback)
+}
+
+function buildApprovalPayloadFromRuntimeRecord(
+  record: ToolApprovalRecord,
+  viewContext: StudioPlatformViewContext,
+): AgentApprovalPayload {
+  let parsedArgs: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(record.argumentsJson)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      parsedArgs = parsed as Record<string, unknown>
+    }
+  } catch {
+    parsedArgs = {}
+  }
+
+  if (record.toolName === "ai_install_local_runtime") {
+    const reason =
+      typeof parsedArgs.reason === "string" && parsedArgs.reason.trim()
+        ? sanitizePublicMessage(redactSecrets(parsedArgs.reason.trim()), "通过本机 uv 安装深度学习推理环境。")
+        : "通过本机 uv 自动安装深度学习分割推理环境（支持 CUDA GPU 加速）。"
+    return {
+      id: `apr-rt-${record.approvalId}`,
+      runtimeApprovalId: record.approvalId,
+      title: "一键安装本地 AI 分割推理环境",
+      commandSummary: "POST /v1/cases/models/install-runtime · uv sync --extra ai",
+      reason,
+      status: "pending",
+      onApproveInstallRuntime: true,
+    }
+  }
+
+  if (record.toolName === "ai_run_local_segmentation") {
+    const rawModel =
+      typeof parsedArgs.modelId === "string" && parsedArgs.modelId.trim()
+        ? parsedArgs.modelId.trim()
+        : "liver_vessels"
+    const backend =
+      parsedArgs.backend === "heuristic-smoke" ||
+      parsedArgs.backend === "http" ||
+      parsedArgs.backend === "totalsegmentator"
+        ? parsedArgs.backend
+        : undefined
+    const device =
+      parsedArgs.device === "gpu" ||
+      parsedArgs.device === "cpu" ||
+      parsedArgs.device === "auto"
+        ? parsedArgs.device
+        : "auto"
+    const autoReconstruct3d =
+      typeof parsedArgs.autoReconstruct3d === "boolean"
+        ? parsedArgs.autoReconstruct3d
+        : true
+    const reason =
+      typeof parsedArgs.reason === "string" && parsedArgs.reason.trim()
+        ? sanitizePublicMessage(redactSecrets(parsedArgs.reason.trim()), "执行本地 AI 自动分割。")
+        : `在当前检查「${viewContext.study?.name ?? "当前 CT"}」上加载模型「${rawModel}」并执行自动分割${autoReconstruct3d ? "与 3D 表面重建" : ""}。`
+    return {
+      id: `apr-seg-${record.approvalId}`,
+      runtimeApprovalId: record.approvalId,
+      title: `本地 AI 自动分割 · ${rawModel}`,
+      commandSummary: `POST /v1/cases/models/segment · model=${rawModel} · backend=${backend ?? "default"} · device=${device}`,
+      reason,
+      status: "pending",
+      onApproveSegmentation: {
+        modelId: rawModel,
+        ...(backend ? { backend } : {}),
+        device,
+        autoReconstruct3d,
+      },
+    }
+  }
+
+  const translated = translateToolCallToCommands(record.toolName, parsedArgs, viewContext)
+  return {
+    id: `apr-llm-${record.approvalId}`,
+    runtimeApprovalId: record.approvalId,
+    title: translated.approvalTitle ?? record.toolName,
+    commandSummary: `${record.toolName}(${sanitizePublicMessage(redactSecrets(record.argumentsJson), "{}")})`,
+    reason: "该操作涉及 Core 计算重建或医学草稿写入，按安全策略需人工确认批准。",
+    status: "pending",
+    ...(translated.cmds[0] ? { onApproveCommand: translated.cmds[0] } : {}),
+  }
 }
 
 interface AgentArtifactPayload {
@@ -284,6 +389,8 @@ function buildContextSnapshot(args: {
   readonly latestSteps?: readonly WorkProcessStep[]
   readonly latestThinking?: string
   readonly latestReply?: string
+  readonly humanDeltaSummary?: string | null
+  readonly uiSdkAgent?: StudioUiSdkAgentController
   readonly providerUsage?: {
     readonly promptTokens: number
     readonly completionTokens: number
@@ -293,7 +400,6 @@ function buildContextSnapshot(args: {
   const includedItems: StudioContextItem[] = []
   const responseItems: StudioContextItem[] = []
 
-  // 1. System Prompt
   includedItems.push({
     id: `${args.id}-sys`,
     kind: "INSTRUCTIONS",
@@ -303,8 +409,10 @@ function buildContextSnapshot(args: {
     tokens: estimateTextTokens(SYSTEM_PROMPT_TEXT),
   })
 
-  // 2. Live PlatformViewContext + Discovered Live UI Controls
-  const discoveredControls = discoverInteractiveUiControls(36)
+  const uiAgent = args.uiSdkAgent ?? getStudioUiSdkAgent()
+  const uiSdkControls = uiAgent
+    .snapshot({ includeOffPage: false })
+    .filter((c) => c.component !== "more" && c.component !== "closed")
   const spatialPayload = JSON.stringify(
     {
       workspace: {
@@ -317,11 +425,12 @@ function buildContextSnapshot(args: {
         studyCount: args.viewContext.studies.length,
       },
       activeStudy: args.viewContext.study,
-      visibleUiControls: discoveredControls.slice(0, 24).map((c) => ({
-        id: c.id,
-        role: c.role,
-        label: c.label,
-        ...(c.pressed !== undefined ? { pressed: c.pressed } : {}),
+      visibleUiControls: uiSdkControls.slice(0, 24).map((c) => ({
+        ref: c.ref,
+        component: c.component,
+        ...(c.label ? { label: c.label } : {}),
+        ...(c.confirm ? { confirm: c.confirm } : {}),
+        actions: c.actions,
       })),
     },
     null,
@@ -334,11 +443,16 @@ function buildContextSnapshot(args: {
       ? `PlatformViewContext (${args.viewContext.study.name} · Z=${args.viewContext.study.sliceIndex + 1})`
       : `PlatformViewContext (${args.viewContext.activeView})`,
     source: "UI_BRIDGE",
-    content: spatialPayload,
-    tokens: estimateTextTokens(spatialPayload),
+    content: args.humanDeltaSummary
+      ? `${spatialPayload}\n\n${args.humanDeltaSummary}`
+      : spatialPayload,
+    tokens: estimateTextTokens(
+      args.humanDeltaSummary
+        ? `${spatialPayload}\n\n${args.humanDeltaSummary}`
+        : spatialPayload,
+    ),
   })
 
-  // 3. Tool Definitions (real JSON schemas)
   for (const tool of STUDIO_PLATFORM_TOOL_DEFINITIONS) {
     const schemaText = JSON.stringify(
       {
@@ -356,6 +470,28 @@ function buildContextSnapshot(args: {
       kind: "TOOL_DEFINITION",
       label: tool.name,
       source: tool.domain === "ui-bridge" ? "UI_BRIDGE" : "CORE",
+      content: schemaText,
+      tokens: estimateTextTokens(schemaText),
+    })
+  }
+  for (const sdkTool of uiAgent.tools) {
+    const toolName = `ui_${sdkTool.name}`
+    const schemaText = JSON.stringify(
+      {
+        name: toolName,
+        domain: "ui-bridge",
+        requiresApproval: false,
+        description: sdkTool.description,
+        parameters: sdkTool.inputSchema,
+      },
+      null,
+      2,
+    )
+    includedItems.push({
+      id: `${args.id}-tool-${toolName}`,
+      kind: "TOOL_DEFINITION",
+      label: toolName,
+      source: "UI_BRIDGE",
       content: schemaText,
       tokens: estimateTextTokens(schemaText),
     })
@@ -682,6 +818,7 @@ function translateToolCallToCommands(
         cmds: [
           {
             type: "click-ui-control",
+            ref: typeof args.ref === "string" ? args.ref : undefined,
             testId: typeof args.testId === "string" ? args.testId : undefined,
             labelQuery: typeof args.labelQuery === "string" ? args.labelQuery : undefined,
           },
@@ -969,6 +1106,10 @@ export interface StudioClinMeshAgentSidebarProps {
   readonly viewContext: StudioPlatformViewContext
   readonly connection?: StudioConnectionConfig
   readonly fetchImpl?: typeof globalThis.fetch
+  readonly uiSdkAgent?: StudioUiSdkAgentController
+  readonly egressPolicy?: EgressAuthorizationPolicy
+  readonly modelPixelAccessAuthorized?: boolean
+  readonly onRuntimeEvent?: (event: AgentSessionEvent) => void
   readonly externalPrompt?: StudioAgentExternalPrompt | null
   readonly onOpenSettings?: () => void
   readonly onOpenLocalAiSegSheet?: () => void
@@ -1003,6 +1144,10 @@ export function StudioClinMeshAgentSidebar({
   viewContext,
   connection,
   fetchImpl,
+  uiSdkAgent,
+  egressPolicy,
+  modelPixelAccessAuthorized,
+  onRuntimeEvent,
   externalPrompt,
   onOpenSettings,
   onOpenLocalAiSegSheet,
@@ -1020,6 +1165,55 @@ export function StudioClinMeshAgentSidebar({
   const scopeKey = buildScopeKey(viewContext)
   const viewContextRef = React.useRef(viewContext)
   viewContextRef.current = viewContext
+  const activeUiSdkAgent = React.useMemo(
+    () => uiSdkAgent ?? getStudioUiSdkAgent(),
+    [uiSdkAgent],
+  )
+  const runtimeStorageBySessionRef = React.useRef<
+    Map<string, StudioAgentSessionStorage>
+  >(new Map())
+  const runtimeSessionIdByUiSessionRef = React.useRef<Map<string, string>>(
+    new Map(),
+  )
+  const [activeRuntimeSessionId, setActiveRuntimeSessionId] = React.useState<
+    string | null
+  >(null)
+  const [pendingUiConfirm, setPendingUiConfirm] = React.useState<{
+    readonly step: AgentAction
+    readonly resolve: (approved: boolean) => void
+  } | null>(null)
+  const pendingUiConfirmRef = React.useRef<{
+    readonly step: AgentAction
+    readonly resolve: (approved: boolean) => void
+  } | null>(null)
+  pendingUiConfirmRef.current = pendingUiConfirm
+
+  React.useEffect(() => {
+    const handler = (
+      step: AgentAction,
+      context: { readonly signal: AbortSignal },
+    ): Promise<boolean> => {
+      if (context.signal.aborted) return Promise.resolve(false)
+      return new Promise<boolean>((resolve) => {
+        let settled = false
+        const settle = (approved: boolean) => {
+          if (settled) return
+          settled = true
+          context.signal.removeEventListener("abort", onAbort)
+          setPendingUiConfirm((cur) => (cur?.resolve === settle ? null : cur))
+          resolve(approved)
+        }
+        const onAbort = () => settle(false)
+        context.signal.addEventListener("abort", onAbort, { once: true })
+        setPendingUiConfirm({ step, resolve: settle })
+      })
+    }
+    activeUiSdkAgent.setConfirmationHandler(handler)
+    return () => {
+      pendingUiConfirmRef.current?.resolve(false)
+      activeUiSdkAgent.setConfirmationHandler(null)
+    }
+  }, [activeUiSdkAgent])
   const localModelDisplayNamesRef = React.useRef<Record<string, string>>({})
   const studioSettings = useStudioSettings()
   const studioBranding = useStudioBranding()
@@ -1028,28 +1222,49 @@ export function StudioClinMeshAgentSidebar({
   const [sidebarWidth, setSidebarWidth] = React.useState<number>(() => loadPersistedWidth())
   const [wideMode, setWideMode] = React.useState(false)
   const [localProviders, setLocalProviders] = React.useState<readonly LlmLocalProviderSummary[]>([])
+  const localProvidersRef = React.useRef<readonly LlmLocalProviderSummary[]>([])
+  const pendingCatalogPromiseRef = React.useRef<Promise<readonly LlmLocalProviderSummary[]> | null>(null)
   const [catalogRefreshing, setCatalogRefreshing] = React.useState(false)
 
+  const connectionBaseUrl = connection?.baseUrl ?? ""
+  const connectionSessionToken = connection?.sessionToken ?? ""
+  const connectionToken = connection?.token ?? ""
+  const connectionRef = React.useRef(connection)
+  connectionRef.current = connection
+
   const refreshLocalProviders = React.useCallback(
-    async (force = false) => {
-      if (!connection) return
+    async (force = false): Promise<readonly LlmLocalProviderSummary[]> => {
+      const conn = connectionRef.current
+      if (!conn) return localProvidersRef.current
       setCatalogRefreshing(true)
+      const promise = (async () => {
+        try {
+          const cat = await fetchLlmProviderCatalog(conn, { refresh: force, fetchImpl })
+          localProvidersRef.current = cat.localProviders
+          setLocalProviders(cat.localProviders)
+          return cat.localProviders
+        } catch {
+          return localProvidersRef.current
+        } finally {
+          setCatalogRefreshing(false)
+        }
+      })()
+      pendingCatalogPromiseRef.current = promise
       try {
-        const cat = await fetchLlmProviderCatalog(connection, { refresh: force, fetchImpl })
-        setLocalProviders(cat.localProviders)
-      } catch {
-        // Ignore offline/disconnected catalog lookup in sidebar
+        return await promise
       } finally {
-        setCatalogRefreshing(false)
+        if (pendingCatalogPromiseRef.current === promise) {
+          pendingCatalogPromiseRef.current = null
+        }
       }
     },
-    [connection, fetchImpl],
+    [connectionBaseUrl, connectionSessionToken, connectionToken, fetchImpl],
   )
 
   React.useEffect(() => {
-    if (!open || !connection) return
+    if (!open || !connectionBaseUrl) return
     void refreshLocalProviders(false)
-  }, [open, connection, refreshLocalProviders])
+  }, [open, connectionBaseUrl, refreshLocalProviders])
 
   const activeLocalProvider = React.useMemo(
     () =>
@@ -1102,6 +1317,7 @@ export function StudioClinMeshAgentSidebar({
   ])
 
   const abortRef = React.useRef<AbortController | null>(null)
+  const runTokenRef = React.useRef(0)
   const timerRef = React.useRef<number | null>(null)
   const scrollContainerRef = React.useRef<HTMLDivElement | null>(null)
   const scrollEndRef = React.useRef<HTMLDivElement | null>(null)
@@ -1134,7 +1350,6 @@ export function StudioClinMeshAgentSidebar({
   const activeSession =
     scopeSessions.find((s) => s.id === activeSessionByScope[scopeKey]) ?? scopeSessions[0]
 
-  // Live preview call snapshot (so Context Inspector & Ring ALWAYS show real live PlatformViewContext + Tool Schemas!)
   const livePreviewCall = React.useMemo<StudioModelCallRecord>(
     () =>
       buildContextSnapshot({
@@ -1146,25 +1361,45 @@ export function StudioClinMeshAgentSidebar({
         viewContext,
         compactedSummary: activeSession.compactedSummary,
         turns: activeSession.turns,
+        uiSdkAgent: activeUiSdkAgent,
       }),
-    [activeSession, agentSettings.modelId, viewContext],
+    [activeSession, agentSettings.modelId, viewContext, activeUiSdkAgent],
   )
 
   const latestCall =
     activeSession.modelCalls[activeSession.modelCalls.length - 1] ?? livePreviewCall
 
-  const updateActiveSession = React.useCallback(
-    (updater: (session: ScopedAgentSession) => ScopedAgentSession) => {
+  const updateSessionByScopeAndId = React.useCallback(
+    (
+      targetScopeKey: string,
+      targetSessionId: string,
+      updater: (session: ScopedAgentSession) => ScopedAgentSession,
+    ) => {
       setSessionsByScope((prev) => {
-        const list = prev[scopeKey] && prev[scopeKey].length > 0 ? prev[scopeKey] : scopeSessions
-        const targetId = activeSessionByScope[scopeKey] ?? list[0].id
+        const list =
+          prev[targetScopeKey] && prev[targetScopeKey].length > 0
+            ? prev[targetScopeKey]
+            : targetScopeKey === scopeKey
+              ? scopeSessions
+              : []
+        if (list.length === 0) return prev
         return {
           ...prev,
-          [scopeKey]: list.map((s) => (s.id === targetId ? updater(s) : s)),
+          [targetScopeKey]: list.map((s) =>
+            s.id === targetSessionId ? updater(s) : s,
+          ),
         }
       })
     },
-    [scopeKey, scopeSessions, activeSessionByScope],
+    [scopeKey, scopeSessions],
+  )
+
+  const updateActiveSession = React.useCallback(
+    (updater: (session: ScopedAgentSession) => ScopedAgentSession) => {
+      const targetId = activeSessionByScope[scopeKey] ?? scopeSessions[0].id
+      updateSessionByScopeAndId(scopeKey, targetId, updater)
+    },
+    [scopeKey, scopeSessions, activeSessionByScope, updateSessionByScopeAndId],
   )
 
   const clearPresence = React.useCallback(() => {
@@ -1179,8 +1414,10 @@ export function StudioClinMeshAgentSidebar({
   }, [onPresenceChange])
 
   const stopGeneration = React.useCallback(() => {
+    runTokenRef.current += 1
     abortRef.current?.abort()
     abortRef.current = null
+    pendingUiConfirmRef.current?.resolve(false)
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
       timerRef.current = null
@@ -1189,6 +1426,18 @@ export function StudioClinMeshAgentSidebar({
     setRunStartedAtMs(null)
     clearPresence()
   }, [clearPresence])
+
+  const lastScopeSessionRef = React.useRef(`${scopeKey}::${activeSession.id}`)
+  React.useEffect(() => {
+    const nextComposite = `${scopeKey}::${activeSession.id}`
+    if (lastScopeSessionRef.current !== nextComposite) {
+      lastScopeSessionRef.current = nextComposite
+      stopGeneration()
+    }
+    setActiveRuntimeSessionId(
+      runtimeSessionIdByUiSessionRef.current.get(activeSession.id) ?? null,
+    )
+  }, [scopeKey, activeSession.id, stopGeneration])
 
   React.useEffect(() => {
     if (stopRef) stopRef.current = stopGeneration
@@ -1370,6 +1619,11 @@ export function StudioClinMeshAgentSidebar({
       const nextCompacted = sess.compactedSummary
         ? `${sess.compactedSummary}\n${summaryLines}`
         : summaryLines
+      const backingStorage = runtimeStorageBySessionRef.current.get(sess.id)
+      const backingSessionId = runtimeSessionIdByUiSessionRef.current.get(sess.id)
+      if (backingStorage && backingSessionId) {
+        void compactSidebarRuntimeSession(backingStorage, backingSessionId, nextCompacted, 2)
+      }
       const nextSeq = sess.modelCalls.length + 1
       const compactCall = buildContextSnapshot({
         id: `call-compact-${Date.now()}`,
@@ -1380,6 +1634,7 @@ export function StudioClinMeshAgentSidebar({
         viewContext,
         compactedSummary: nextCompacted,
         turns: kept,
+        uiSdkAgent: activeUiSdkAgent,
       })
       const ev: StudioContextEventRecord = {
         id: `ev-compact-${Date.now()}`,
@@ -1401,6 +1656,16 @@ export function StudioClinMeshAgentSidebar({
   }, [updateActiveSession, agentSettings.modelId, viewContext])
 
   const handleResetContext = React.useCallback(() => {
+    stopGeneration()
+    runtimeStorageBySessionRef.current.delete(activeSession.id)
+    runtimeSessionIdByUiSessionRef.current.delete(activeSession.id)
+    setActiveRuntimeSessionId(null)
+    try {
+      window.localStorage?.removeItem(
+        `ms-studio-agent-runtime:v1:${encodeURIComponent(`${scopeKey}:${activeSession.id}`)}`,
+      )
+    } catch {
+    }
     updateActiveSession((sess) => {
       const removedCount = sess.turns.length
       const reclaimedTokens = sess.turns.reduce((acc, t) => acc + estimateTextTokens(t.text), 0)
@@ -1420,7 +1685,7 @@ export function StudioClinMeshAgentSidebar({
         contextEvents: [ev, ...sess.contextEvents],
       }
     })
-  }, [updateActiveSession])
+  }, [updateActiveSession, stopGeneration, scopeKey, activeSession.id])
 
   const cancelLocalAiJob = React.useCallback(
     async (jobId: string) => {
@@ -1645,6 +1910,25 @@ export function StudioClinMeshAgentSidebar({
 
     const effectivePrompt =
       trimmed || "请结合我附带的医学影像/截图进行详细观察与分析。"
+    const turnToken = ++runTokenRef.current
+    const turnScopeKey = scopeKey
+    const turnUiSessionId = activeSession.id
+    const turnOriginViewContext = viewContextRef.current
+    const turnOriginProjectId =
+      turnOriginViewContext.study?.projectId ?? turnOriginViewContext.activeProjectId
+    const [originVolIdRaw, originVolRevRaw] = (
+      turnOriginViewContext.study?.volumeRefLabel ?? ""
+    ).split("@")
+    const turnOriginVolumeId =
+      turnOriginViewContext.study?.volumeId ?? (originVolIdRaw || undefined)
+    const turnOriginVolumeRevision =
+      turnOriginViewContext.study?.volumeRevision ?? (Number(originVolRevRaw) || 1)
+    const turnOriginPixelAccess =
+      modelPixelAccessAuthorized ??
+      turnOriginViewContext.study?.modelPixelAccessAuthorized
+    const priorUiTurns = activeSession.turns
+    const priorCompactedSummary = activeSession.compactedSummary
+    const humanDeltaCtx = activeUiSdkAgent.peekHumanDeltaContext()
     const tStart = performance.now()
     const startedAtMs = Date.now()
     const now = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
@@ -1712,7 +1996,7 @@ export function StudioClinMeshAgentSidebar({
     }
 
     const patchLiveTurn = (patch: Partial<AgentChatTurn>) => {
-      updateActiveSession((s) => ({
+      updateSessionByScopeAndId(turnScopeKey, turnUiSessionId, (s) => ({
         ...s,
         turns: s.turns.map((t) =>
           t.id === assistantTurnId ? { ...t, ...patch } : t,
@@ -1740,865 +2024,934 @@ export function StudioClinMeshAgentSidebar({
         agentSettings.mode === "mock")
 
     if (shouldInvokeServerLlm && connection) {
-      // REAL Autonomous Multi-Protocol SSE Streaming Loop (up to 6 autonomous tool rounds!)
       const ctrl = new AbortController()
       abortRef.current = ctrl
-      const toolDefs = STUDIO_PLATFORM_TOOL_DEFINITIONS.map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters as Record<string, unknown>,
-      }))
-      const formatHistoryTurnContent = (t: AgentChatTurn): string => {
-        if (t.role !== "assistant") return t.text
-        const metaParts: string[] = []
-        if (t.workSteps && t.workSteps.length > 0) {
-          const toolNotes = t.workSteps
-            .filter((ws) => ws.tool !== "ui_get_platform_state")
-            .slice(-6)
-            .map((ws) => `${ws.tool}(${ws.ok ? "OK" : "ERR"}: ${ws.summary.slice(0, 80)})`)
-          if (toolNotes.length > 0) {
-            metaParts.push(`[工具执行记录: ${toolNotes.join("; ")}]`)
-          }
-        }
-        if (t.liveJob) {
-          metaParts.push(`[本地模型任务: ${t.liveJob.title} → ${t.liveJob.status} · ${t.liveJob.message}]`)
-        }
-        if (t.approval) {
-          metaParts.push(
-            `[审批状态: ${t.approval.title} → ${t.approval.status}${t.approval.jobProgress ? ` (${t.approval.jobProgress.status}: ${t.approval.jobProgress.message})` : ""}]`,
-          )
-        }
-        return metaParts.length > 0 ? `${metaParts.join("\n")}\n${t.text}` : t.text
+      const effectiveEgressPolicy =
+        egressPolicy ?? DEFAULT_STUDIO_SIDEBAR_EGRESS_POLICY
+      const effectiveSystemPrompt = [
+        SYSTEM_PROMPT_TEXT.replace(
+          "Medical Spatial Studio",
+          studioBranding.productName,
+        ),
+        `当前实时 PlatformViewContext:\n${JSON.stringify(viewContextRef.current)}`,
+        ...(humanDeltaCtx.summaryText ? [humanDeltaCtx.summaryText] : []),
+        ...(activeSession.compactedSummary ? [activeSession.compactedSummary] : []),
+      ].join("\n\n")
+
+      let runtimeStorage = runtimeStorageBySessionRef.current.get(turnUiSessionId)
+      if (!runtimeStorage) {
+        runtimeStorage = new StudioAgentSessionStorage({
+          browserStorageKey: `ms-studio-agent-runtime:v1:${encodeURIComponent(`${turnScopeKey}:${turnUiSessionId}`)}`,
+        })
+        runtimeStorageBySessionRef.current.set(turnUiSessionId, runtimeStorage)
       }
-      const effectiveSystemPrompt = SYSTEM_PROMPT_TEXT.replace(
-        "Medical Spatial Studio",
-        studioBranding.productName,
-      )
-      const messages: AgentChatMessage[] = [
-        {
-          role: "system",
-          content: `${effectiveSystemPrompt}\n\n当前实时 PlatformViewContext:\n${JSON.stringify(viewContextRef.current)}`,
-        },
-        ...(activeSession.compactedSummary
-          ? [{ role: "system" as const, content: activeSession.compactedSummary }]
-          : []),
-        ...activeSession.turns.slice(-10).map((t) => ({
-          role: t.role,
-          content: formatHistoryTurnContent(t),
-        })),
-        {
-          role: "user",
-          content: effectivePrompt,
-          ...(effectiveImages.length > 0 ? { images: [...effectiveImages] } : {}),
-        },
-      ]
+      const existingRuntimeSessionId =
+        runtimeSessionIdByUiSessionRef.current.get(turnUiSessionId) ?? null
 
-      try {
-        for (let round = 0; round < 6; round += 1) {
-          setWaitingPhase(round === 0 ? "connecting" : "tools")
+      const capturedToolImages: AgentChatImageAttachment[] = []
+      const consumeCapturedToolImages = (): readonly AgentChatImageAttachment[] =>
+        capturedToolImages.splice(0, capturedToolImages.length)
+
+      const executeSidebarTool = async (
+        fnName: string,
+        parsedArgs: Record<string, unknown>,
+        toolCallId: string,
+      ): Promise<{ readonly output: unknown; readonly observationSummary: string }> => {
+        if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+          const abortErr = new Error("Aborted")
+          abortErr.name = "AbortError"
+          throw abortErr
+        }
+        const tCall = performance.now()
+        if (runTokenRef.current === turnToken) {
+          setWaitingPhase("tools")
           setWaitingDetail(
-            round === 0
-              ? `正在流式连接 ${formatActiveAgentEngineBadge(agentSettings)}…`
-              : `正在综合工具回执（第 ${round + 1} 轮）…`,
+            typeof parsedArgs.reason === "string" && parsedArgs.reason.trim()
+              ? parsedArgs.reason.trim()
+              : `正在执行 ${fnName}…`,
           )
-          const tCall = performance.now()
-          let roundText = ""
+        }
 
-          const result = await streamAgentChat(
-            connection,
-            {
-              mode:
-                agentSettings.mode === "local-cli"
-                  ? "local-cli"
-                  : agentSettings.mode === "mock"
-                    ? "mock"
-                    : "byok",
-              ...(agentSettings.mode === "local-cli" && agentSettings.localProviderId
-                ? { localProviderId: agentSettings.localProviderId }
-                : {}),
-              ...(agentSettings.mode === "byok"
-                ? {
-                    provider: agentSettings.byokProvider,
-                    baseUrl: agentSettings.baseUrl,
-                  }
-                : {}),
-              modelId: agentSettings.modelId,
-              reasoningEffort: agentSettings.reasoningEffort,
-              thinkingMode: agentSettings.thinkingMode,
-              temperature: 0.2,
-              messages,
-              tools: toolDefs,
-            },
-            {
-              fetchImpl,
-              signal: ctrl.signal,
-              onEvent: (evt) => {
-                if (evt.type === "start") {
-                  resolvedModelName = evt.modelId
-                  setWaitingPhase("thinking")
-                  setWaitingDetail(null)
-                } else if (evt.type === "thinking_delta") {
-                  thinkingText += evt.delta
-                  setWaitingPhase("thinking")
-                  setWaitingDetail(null)
-                  patchLiveTurn({
-                    thinkingText,
-                    modelLabel: resolvedModelName,
-                  })
-                } else if (evt.type === "text_delta") {
-                  roundText += evt.delta
-                  replyText = roundText
-                  setWaitingPhase("streaming")
-                  setWaitingDetail(null)
-                  patchLiveTurn({
-                    text: replyText,
-                    thinkingText,
-                    modelLabel: resolvedModelName,
-                  })
-                }
-              },
-            },
-          )
-
-          resolvedModelName = result.modelId
-          if (result.usage) providerUsage = result.usage
-          if (result.ttftMs !== undefined && measuredTtftMs === undefined) {
-            measuredTtftMs = result.ttftMs
-          }
-          if (result.tokensPerSecond !== undefined) {
-            measuredTps = result.tokensPerSecond
-          }
-          if (result.thinking && !thinkingText) {
-            thinkingText = result.thinking
-          }
-
-          if (result.toolCalls.length === 0) {
-            replyText = result.content || roundText || "已完成执行。"
-            break
-          }
-
-          messages.push({
-            role: "assistant",
-            content: result.content || "",
-            toolCalls: result.toolCalls,
+        if (fnName === "ui_snapshot") {
+          const snap = activeUiSdkAgent.snapshot({ includeOffPage: false })
+          executedSteps.push({
+            id: `st-uisnap-${toolCallId}`,
+            tool: fnName,
+            domain: "ui-bridge",
+            ok: true,
+            summary: `已通过 UI SDK 获取 ${snap.length} 个可交互组件快照`,
+            durationMs: Math.max(4, Math.round(performance.now() - tCall)),
           })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          return {
+            output: { ok: true, components: snap },
+            observationSummary: `ui_snapshot(${snap.length} components)`,
+          }
+        }
 
-          let pausedForApproval = false
-          const capturedToolImages: AgentChatImageAttachment[] = []
-          for (const tc of result.toolCalls) {
-            const fnName = tc.name
-            let parsedArgs: Record<string, unknown> = {}
-            try {
-              parsedArgs = tc.arguments ? JSON.parse(tc.arguments) : {}
-            } catch {
-              parsedArgs = {}
-            }
-            setWaitingPhase("tools")
-            setWaitingDetail(
-              typeof parsedArgs.reason === "string" && parsedArgs.reason.trim()
-                ? parsedArgs.reason.trim()
-                : `正在执行 ${fnName}…`,
-            )
+        if (fnName === "ui_query") {
+          const res = await activeUiSdkAgent.query({
+            ...(typeof parsedArgs.text === "string" ? { text: parsedArgs.text } : {}),
+            ...(typeof parsedArgs.within === "string" ? { within: parsedArgs.within } : {}),
+            ...(typeof parsedArgs.kind === "string" ? { kind: parsedArgs.kind } : {}),
+            ...(typeof parsedArgs.closed === "boolean" ? { closed: parsedArgs.closed } : {}),
+            ...(typeof parsedArgs.from === "number" ? { from: parsedArgs.from } : {}),
+          })
+          const ok = !("error" in res)
+          executedSteps.push({
+            id: `st-uiquery-${toolCallId}`,
+            tool: fnName,
+            domain: "ui-bridge",
+            ok,
+            summary: ok ? `UI SDK 查询命中 ${res.length} 个组件` : res.error,
+            durationMs: Math.max(4, Math.round(performance.now() - tCall)),
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          return {
+            output: ok ? { ok: true, components: res } : { ok: false, error: res.error },
+            observationSummary: ok ? `ui_query(${res.length})` : res.error,
+          }
+        }
 
-            // 1. Autonomous Single-Slice Vision Tool
-            if (fnName === "vision_inspect_slice" || fnName === "ui_capture_current_slice") {
-              const tVis = performance.now()
-              const inspectRes = onInspectSlice
-                ? await onInspectSlice({
-                    ...(parsedArgs.plane === "axial" || parsedArgs.plane === "coronal" || parsedArgs.plane === "sagittal"
-                      ? { plane: parsedArgs.plane }
-                      : {}),
-                    ...(typeof parsedArgs.sliceIndex === "number" ? { sliceIndex: parsedArgs.sliceIndex } : {}),
-                    ...(parsedArgs.windowPreset === "abdomen" ||
-                    parsedArgs.windowPreset === "liver" ||
-                    parsedArgs.windowPreset === "lung" ||
-                    parsedArgs.windowPreset === "bone" ||
-                    parsedArgs.windowPreset === "current"
-                      ? { windowPreset: parsedArgs.windowPreset }
-                      : {}),
-                    ...(typeof parsedArgs.windowWidth === "number" ? { windowWidth: parsedArgs.windowWidth } : {}),
-                    ...(typeof parsedArgs.windowLevel === "number" ? { windowLevel: parsedArgs.windowLevel } : {}),
-                    ...(typeof parsedArgs.showOverlay === "boolean" ? { showOverlay: parsedArgs.showOverlay } : {}),
-                  })
-                : (() => {
-                    const snap = onCaptureViewport()
-                    if (!snap || !viewContext.study) return null
-                    return {
-                      dataUrl: snap,
-                      plane: viewContext.study.activePlane,
-                      sliceIndex: viewContext.study.sliceIndex,
-                      sliceCount: viewContext.study.sliceCount,
-                      windowWidth: viewContext.study.windowWidth,
-                      windowLevel: viewContext.study.windowLevel,
-                      crosshairLPS: [0, 0, 0] as const,
-                      huAtCrosshair: null,
-                      caption: buildCurrentSliceLabel(),
-                    }
-                  })()
+        if (fnName === "ui_act") {
+          const rawSteps = Array.isArray(parsedArgs.steps) ? parsedArgs.steps : []
+          const actRes = await activeUiSdkAgent.act(
+            { steps: rawSteps as never },
+            { signal: ctrl.signal },
+          )
+          executedSteps.push({
+            id: `st-uiact-${toolCallId}`,
+            tool: fnName,
+            domain: "ui-bridge",
+            ok: actRes.ok,
+            summary: actRes.ok
+              ? `已通过 UI SDK 执行 ${actRes.steps.length} 步控件操作`
+              : actRes.error?.message ?? "UI SDK 操作被拒绝",
+            durationMs: Math.max(6, Math.round(performance.now() - tCall)),
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          return {
+            output: actRes,
+            observationSummary: actRes.ok
+              ? `ui_act(${actRes.steps.length} steps)`
+              : actRes.error?.message ?? "ui_act denied",
+          }
+        }
 
-              if (inspectRes) {
-                capturedToolImages.push({ dataUrl: inspectRes.dataUrl, label: inspectRes.caption })
-                const thumb: InspectedThumbnailItem = {
-                  dataUrl: inspectRes.dataUrl,
-                  caption: inspectRes.caption,
-                  plane: inspectRes.plane,
-                  sliceIndex: inspectRes.sliceIndex,
-                  windowWidth: inspectRes.windowWidth,
-                  windowLevel: inspectRes.windowLevel,
-                }
-                executedSteps.push({
-                  id: `st-vis-${tc.id}`,
-                  tool: fnName,
-                  domain: "vision",
-                  ok: true,
-                  summary: `已自主查看 ${inspectRes.caption}`,
-                  durationMs: Math.max(18, Math.round(performance.now() - tVis)),
-                  thumbnails: [thumb],
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({
-                    ok: true,
-                    caption: inspectRes.caption,
-                    plane: inspectRes.plane,
-                    sliceIndex: inspectRes.sliceIndex,
-                    sliceCount: inspectRes.sliceCount,
-                    windowWidth: inspectRes.windowWidth,
-                    windowLevel: inspectRes.windowLevel,
-                    crosshairLPS: inspectRes.crosshairLPS,
-                    huAtCrosshair: inspectRes.huAtCrosshair,
-                    imageAttachedInNextMessage: true,
-                  }),
-                })
-              } else {
-                const errSummary = "当前尚未打开 CT 阅片检查，请先调用 ui_open_study 打开病例。"
-                executedSteps.push({
-                  id: `st-vis-${tc.id}`,
-                  tool: fnName,
-                  domain: "vision",
-                  ok: false,
-                  summary: errSummary,
-                  durationMs: Math.max(10, Math.round(performance.now() - tVis)),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({ ok: false, error: errSummary }),
-                })
-              }
-              continue
-            }
+        if (fnName === "ui_click_control") {
+          const clickRes = await activeUiSdkAgent.clickControlStructured(
+            {
+              ...(typeof parsedArgs.ref === "string" ? { ref: parsedArgs.ref } : {}),
+              ...(typeof parsedArgs.testId === "string" ? { testId: parsedArgs.testId } : {}),
+              ...(typeof parsedArgs.labelQuery === "string"
+                ? { labelQuery: parsedArgs.labelQuery }
+                : {}),
+            },
+            { signal: ctrl.signal },
+          )
+          if (runTokenRef.current === turnToken) {
+            flashHighlight(clickRes, `正在执行 ${fnName}`, fnName)
+          }
+          executedSteps.push({
+            id: `st-uiclick-${toolCallId}`,
+            tool: fnName,
+            domain: "ui-bridge",
+            ok: clickRes.ok,
+            summary: clickRes.summary,
+            durationMs: Math.max(6, Math.round(performance.now() - tCall)),
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          return {
+            output: { ok: clickRes.ok, summary: clickRes.summary },
+            observationSummary: clickRes.summary,
+          }
+        }
 
-            // 2. Autonomous Multi-Slice Sweep Vision Tool
-            if (fnName === "vision_inspect_multislice") {
-              const tVis = performance.now()
-              const rawIndices = Array.isArray(parsedArgs.sliceIndices)
-                ? parsedArgs.sliceIndices.filter((n): n is number => typeof n === "number" && Number.isFinite(n)).slice(0, 5)
-                : []
-              const frames = onInspectMultiSlice && rawIndices.length > 0
-                ? await onInspectMultiSlice({
-                    ...(parsedArgs.plane === "axial" || parsedArgs.plane === "coronal" || parsedArgs.plane === "sagittal"
-                      ? { plane: parsedArgs.plane }
-                      : {}),
-                    sliceIndices: rawIndices,
-                    ...(parsedArgs.windowPreset === "abdomen" ||
-                    parsedArgs.windowPreset === "liver" ||
-                    parsedArgs.windowPreset === "lung" ||
-                    parsedArgs.windowPreset === "bone" ||
-                    parsedArgs.windowPreset === "current"
-                      ? { windowPreset: parsedArgs.windowPreset }
-                      : {}),
-                    ...(typeof parsedArgs.showOverlay === "boolean" ? { showOverlay: parsedArgs.showOverlay } : {}),
-                  })
-                : []
-              if (frames.length > 0) {
-                for (const fr of frames) {
-                  capturedToolImages.push({ dataUrl: fr.dataUrl, label: fr.caption })
-                }
-                const thumbs: InspectedThumbnailItem[] = frames.map((fr) => ({
-                  dataUrl: fr.dataUrl,
-                  caption: fr.caption,
-                  plane: fr.plane,
-                  sliceIndex: fr.sliceIndex,
-                  windowWidth: fr.windowWidth,
-                  windowLevel: fr.windowLevel,
-                }))
-                const first = frames[0]!
-                const last = frames[frames.length - 1]!
-                executedSteps.push({
-                  id: `st-mvis-${tc.id}`,
-                  tool: fnName,
-                  domain: "vision",
-                  ok: true,
-                  summary: `已自主连续查看 ${frames.length} 帧（第 ${Math.min(first.sliceIndex, last.sliceIndex) + 1}–${Math.max(first.sliceIndex, last.sliceIndex) + 1} 层 · W/L ${first.windowWidth}/${first.windowLevel}）`,
-                  durationMs: Math.max(40, Math.round(performance.now() - tVis)),
-                  thumbnails: thumbs,
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({
-                    ok: true,
-                    frameCount: frames.length,
-                    frames: frames.map((f) => ({
-                      plane: f.plane,
-                      sliceIndex: f.sliceIndex,
-                      windowWidth: f.windowWidth,
-                      windowLevel: f.windowLevel,
-                      caption: f.caption,
-                    })),
-                    imagesAttachedInNextMessage: true,
-                  }),
-                })
-              } else {
-                executedSteps.push({
-                  id: `st-mvis-${tc.id}`,
-                  tool: fnName,
-                  domain: "vision",
-                  ok: false,
-                  summary: "无法执行多帧扫层（当前不在阅片视图或层号为空）",
-                  durationMs: Math.max(10, Math.round(performance.now() - tVis)),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({ ok: false, error: "Not in study view or empty sliceIndices" }),
-                })
-              }
-              continue
-            }
-
-            // 3. List Local AI Segmentation Models (GET /v1/cases/models)
-            if (fnName === "ai_list_local_models") {
-              const tMod = performance.now()
-              try {
-                const base = connection.baseUrl.replace(/\/+$/, "")
-                const res = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models`, {
-                  headers: buildCoreHeaders(),
-                })
-                const body = (await res.json().catch(() => ({}))) as {
-                  ok?: boolean
-                  data?: { models?: Array<{ id?: string; displayName?: string; label?: string }> }
-                  error?: { message?: string }
-                }
-                const ok = res.ok && body.ok === true
-                if (ok && Array.isArray(body.data?.models)) {
-                  const nextMap: Record<string, string> = {}
-                  for (const m of body.data.models) {
-                    if (m.id && (m.displayName || m.label)) {
-                      nextMap[m.id] = m.displayName || m.label!
-                    }
-                  }
-                  localModelDisplayNamesRef.current = nextMap
-                }
-                executedSteps.push({
-                  id: `st-mod-${tc.id}`,
-                  tool: fnName,
-                  domain: "core-read",
-                  ok,
-                  summary: ok ? "已查询本机 AI 分割模型与权重就绪状态" : body.error?.message || "本机 AI 模型服务未启用",
-                  durationMs: Math.max(12, Math.round(performance.now() - tMod)),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify(ok ? { ok: true, data: body.data } : { ok: false, error: body.error?.message ?? "unavailable" }),
-                })
-              } catch (err) {
-                executedSteps.push({
-                  id: `st-mod-${tc.id}`,
-                  tool: fnName,
-                  domain: "core-read",
-                  ok: false,
-                  summary: `查询本地 AI 模型失败：${(err as Error).message}`,
-                  durationMs: Math.max(12, Math.round(performance.now() - tMod)),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({ ok: false, error: (err as Error).message }),
-                })
-              }
-              continue
-            }
-
-            // 3b. Autonomous Model Weight Download Tool (with live UTF-8 progress stream)
-            if (fnName === "ai_download_model_weights") {
-              const tDl = performance.now()
-              const modelArg =
-                typeof parsedArgs.modelId === "string" && parsedArgs.modelId.trim()
-                  ? parsedArgs.modelId.trim()
-                  : "liver_vessels"
-              const base = connection.baseUrl.replace(/\/+$/, "")
-              const startedJobMs = Date.now()
-              try {
-                setWaitingPhase("tools")
-                setWaitingDetail(`正在下载模型「${modelArg}」预训练权重…`)
-                liveJob = {
-                  kind: "download-model",
-                  title: `权重下载 · ${modelArg}`,
-                  status: "running",
-                  progress: 5,
-                  phase: "weights",
-                  message: `正在启动「${modelArg}」权重下载…`,
-                  logs: [],
-                  startedAtMs: startedJobMs,
-                }
-                patchLiveTurn({ liveJob })
-
-                const dlRes = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models/download`, {
-                  method: "POST",
-                  headers: buildCoreHeaders(true),
-                  body: JSON.stringify({ modelId: modelArg }),
-                })
-                const dlBody = (await dlRes.json().catch(() => ({}))) as {
-                  ok?: boolean
-                  data?: { jobId: string }
-                  error?: { message?: string }
-                }
-                if (!dlRes.ok || !dlBody.ok || !dlBody.data?.jobId) {
-                  throw new Error(dlBody.error?.message || `触发权重下载失败 (HTTP ${dlRes.status})`)
-                }
-                const outcome = await pollLocalAiJob({
-                  jobId: dlBody.data.jobId,
-                  kind: "download-model",
-                  title: `权重下载 · ${modelArg}`,
-                  startedAtMs: startedJobMs,
-                  signal: ctrl.signal,
-                  onUpdate: (st) => {
-                    liveJob = st
-                    setWaitingDetail(st.message)
-                    patchLiveTurn({ liveJob: st })
-                  },
-                })
-                const ok = outcome.status === "succeeded"
-                executedSteps.push({
-                  id: `st-dl-${tc.id}`,
-                  tool: fnName,
-                  domain: "compute",
-                  ok,
-                  summary: ok ? `模型「${modelArg}」权重已下载就绪` : outcome.error || outcome.message,
-                  durationMs: Math.round(performance.now() - tDl),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps], liveJob })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({
-                    ok,
-                    modelId: modelArg,
-                    status: outcome.status,
-                    message: outcome.message,
-                    result: outcome.result,
-                  }),
-                })
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err)
-                liveJob = {
-                  kind: "download-model",
-                  title: `权重下载 · ${modelArg}`,
-                  status: "failed",
-                  progress: 0,
-                  phase: "error",
-                  message: msg,
-                  logs: [],
-                  startedAtMs: startedJobMs,
-                }
-                executedSteps.push({
-                  id: `st-dl-${tc.id}`,
-                  tool: fnName,
-                  domain: "compute",
-                  ok: false,
-                  summary: `权重下载失败：${msg}`,
-                  durationMs: Math.round(performance.now() - tDl),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps], liveJob })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({ ok: false, error: msg }),
-                })
-              }
-              continue
-            }
-
-            // 3c. Approval-Gated Local AI Runtime Auto-Install Tool
-            if (fnName === "ai_install_local_runtime") {
-              const reason =
-                typeof parsedArgs.reason === "string" && parsedArgs.reason.trim()
-                  ? parsedArgs.reason.trim()
-                  : "通过本机 uv 自动安装深度学习分割推理环境（支持 CUDA GPU 加速）。"
-              approval = {
-                id: `apr-rt-${Date.now()}`,
-                title: "一键安装本地 AI 分割推理环境",
-                commandSummary: "POST /v1/cases/models/install-runtime · uv sync --extra ai",
-                reason,
-                status: "pending",
-                onApproveInstallRuntime: true,
-              }
-              pausedForApproval = true
-              executedSteps.push({
-                id: `st-rt-${tc.id}`,
-                tool: fnName,
-                domain: "compute",
-                ok: true,
-                summary: "已生成本地 AI 环境一键安装审批卡片，等待用户批准",
-                durationMs: Math.round(performance.now() - tCall),
+        if (fnName === "vision_inspect_slice" || fnName === "ui_capture_current_slice") {
+          const tVis = performance.now()
+          const inspectRes = onInspectSlice
+            ? await onInspectSlice({
+                ...(parsedArgs.plane === "axial" ||
+                parsedArgs.plane === "coronal" ||
+                parsedArgs.plane === "sagittal"
+                  ? { plane: parsedArgs.plane }
+                  : {}),
+                ...(typeof parsedArgs.sliceIndex === "number"
+                  ? { sliceIndex: parsedArgs.sliceIndex }
+                  : {}),
+                ...(parsedArgs.windowPreset === "abdomen" ||
+                parsedArgs.windowPreset === "liver" ||
+                parsedArgs.windowPreset === "lung" ||
+                parsedArgs.windowPreset === "bone" ||
+                parsedArgs.windowPreset === "current"
+                  ? { windowPreset: parsedArgs.windowPreset }
+                  : {}),
+                ...(typeof parsedArgs.windowWidth === "number"
+                  ? { windowWidth: parsedArgs.windowWidth }
+                  : {}),
+                ...(typeof parsedArgs.windowLevel === "number"
+                  ? { windowLevel: parsedArgs.windowLevel }
+                  : {}),
+                ...(typeof parsedArgs.showOverlay === "boolean"
+                  ? { showOverlay: parsedArgs.showOverlay }
+                  : {}),
               })
-              patchLiveTurn({ workSteps: [...executedSteps] })
-              break
-            }
-
-            // 4. Local AI Auto-Segmentation Tool (autonomous when approvals.runUvScript === "auto", else ApprovalCard)
-            if (fnName === "ai_run_local_segmentation") {
-              const liveCtx = viewContextRef.current
-              const rawModel =
-                typeof parsedArgs.modelId === "string" && parsedArgs.modelId.trim()
-                  ? parsedArgs.modelId.trim()
-                  : "liver_vessels"
-              const backend =
-                parsedArgs.backend === "heuristic-smoke" ||
-                parsedArgs.backend === "http" ||
-                parsedArgs.backend === "totalsegmentator"
-                  ? parsedArgs.backend
-                  : undefined
-              const device =
-                parsedArgs.device === "gpu" ||
-                parsedArgs.device === "cpu" ||
-                parsedArgs.device === "auto"
-                  ? parsedArgs.device
-                  : "auto"
-              const autoReconstruct3d =
-                typeof parsedArgs.autoReconstruct3d === "boolean"
-                  ? parsedArgs.autoReconstruct3d
-                  : true
-              const reason =
-                typeof parsedArgs.reason === "string" && parsedArgs.reason.trim()
-                  ? parsedArgs.reason.trim()
-                  : `在当前检查「${liveCtx.study?.name ?? "当前 CT"}」上加载模型「${rawModel}」并执行自动分割${autoReconstruct3d ? "与 3D 表面重建" : ""}。`
-
-              if (!liveCtx.study) {
-                const errText = "当前尚未打开任何 CT 检查，请先调用 ui_open_study 打开目标病例再执行分割。"
-                executedSteps.push({
-                  id: `st-seg-${tc.id}`,
-                  tool: fnName,
-                  domain: "compute",
-                  ok: false,
-                  summary: errText,
-                  durationMs: Math.round(performance.now() - tCall),
-                })
-                patchLiveTurn({ workSteps: [...executedSteps] })
-                messages.push({
-                  role: "tool",
-                  toolCallId: tc.id,
-                  toolName: fnName,
-                  content: JSON.stringify({ ok: false, error: errText }),
-                })
-                continue
-              }
-
-              if (agentSettings.approvals.runUvScript === "auto") {
-                // Autonomous model loading + weight download + GPU inference + Core import + 3D VTK reconstruction!
-                const tSeg = performance.now()
-                const base = connection.baseUrl.replace(/\/+$/, "")
-                const projectId = liveCtx.study.projectId ?? liveCtx.activeProjectId
-                const [volIdRaw, volRevRaw] = liveCtx.study.volumeRefLabel.split("@")
-                const volumeId = liveCtx.study.volumeId ?? volIdRaw
-                const volumeRevision = liveCtx.study.volumeRevision ?? (Number(volRevRaw) || 1)
-                const startedJobMs = Date.now()
-
-                try {
-                  if (!projectId || !volumeId) {
-                    throw new Error("缺少当前检查的 projectId 或 volumeId")
-                  }
-                  const modelDisplay =
-                    localModelDisplayNamesRef.current[rawModel] || rawModel
-                  const jobTitle = `自主 AI 分割推理 · ${modelDisplay}`
-                  liveJob = {
-                    kind: "segment",
-                    title: jobTitle,
-                    status: "running",
-                    progress: 5,
-                    phase: "export",
-                    message: `正在加载「${modelDisplay}」并启动推理任务…`,
-                    logs: [],
-                    startedAtMs: startedJobMs,
-                  }
-                  setWaitingPhase("tools")
-                  setWaitingDetail(liveJob.message)
-                  patchLiveTurn({ liveJob })
-
-                  const startRes = await (fetchImpl ?? globalThis.fetch)(
-                    `${base}/v1/cases/models/segment`,
-                    {
-                      method: "POST",
-                      headers: buildCoreHeaders(true),
-                      body: JSON.stringify({
-                        workspaceId: liveCtx.workspaceId,
-                        projectId,
-                        volumeId,
-                        volumeRevision,
-                        modelId: rawModel,
-                        ...(backend ? { backend } : {}),
-                        device,
-                        autoReconstruct3d,
-                      }),
-                    },
-                  )
-                  const startBody = (await startRes.json().catch(() => ({}))) as {
-                    ok?: boolean
-                    data?: { jobId: string; message?: string }
-                    error?: { message?: string }
-                  }
-                  if (!startRes.ok || !startBody.ok || !startBody.data?.jobId) {
-                    throw new Error(
-                      startBody.error?.message || `启动分割任务失败 (HTTP ${startRes.status})`,
-                    )
-                  }
-
-                  const outcome = await pollLocalAiJob({
-                    jobId: startBody.data.jobId,
-                    kind: "segment",
-                    title: jobTitle,
-                    startedAtMs: startedJobMs,
-                    signal: ctrl.signal,
-                    onUpdate: (st) => {
-                      liveJob = st
-                      setWaitingDetail(st.message)
-                      patchLiveTurn({ liveJob: st })
-                    },
-                  })
-
-                  const ok = outcome.status === "succeeded"
-                  if (ok) {
-                    await onStudyMutated?.()
-                    await new Promise((r) => window.setTimeout(r, 450))
-                  }
-                  const updatedStudy = viewContextRef.current.study
-                  executedSteps.push({
-                    id: `st-seg-${tc.id}`,
-                    tool: fnName,
-                    domain: "compute",
-                    ok,
-                    summary: ok
-                      ? `已完成「${(outcome.result?.displayName as string | undefined) || rawModel}」自动分割并载入视口`
-                      : outcome.error || outcome.message,
-                    durationMs: Math.round(performance.now() - tSeg),
-                  })
-                  patchLiveTurn({ workSteps: [...executedSteps], liveJob })
-                  messages.push({
-                    role: "tool",
-                    toolCallId: tc.id,
-                    toolName: fnName,
-                    content: JSON.stringify({
-                      ok,
-                      status: outcome.status,
-                      message: outcome.message,
-                      result: outcome.result,
-                      updatedActiveStudy: updatedStudy
-                        ? {
-                            segmentationRefLabel: updatedStudy.segmentationRefLabel,
-                            segmentCount: updatedStudy.segments.length,
-                            segments: updatedStudy.segments.map((s) => ({
-                              segmentId: s.segmentId,
-                              label: s.label,
-                              voxelCount: s.voxelCount,
-                              volumeMl: Number(s.volumeMl.toFixed(2)),
-                            })),
-                            loadedMeshCount: updatedStudy.loadedMeshCount,
-                          }
-                        : null,
-                    }),
-                  })
-                } catch (err) {
-                  const msg = err instanceof Error ? err.message : String(err)
-                  liveJob = {
-                    kind: "segment",
-                    title: `自主 AI 分割推理 · ${rawModel}`,
-                    status: "failed",
-                    progress: 0,
-                    phase: "error",
-                    message: msg,
-                    logs: [],
-                    startedAtMs: startedJobMs,
-                  }
-                  executedSteps.push({
-                    id: `st-seg-${tc.id}`,
-                    tool: fnName,
-                    domain: "compute",
-                    ok: false,
-                    summary: `AI 分割执行失败：${msg}`,
-                    durationMs: Math.round(performance.now() - tSeg),
-                  })
-                  patchLiveTurn({ workSteps: [...executedSteps], liveJob })
-                  messages.push({
-                    role: "tool",
-                    toolCallId: tc.id,
-                    toolName: fnName,
-                    content: JSON.stringify({ ok: false, error: msg }),
-                  })
+            : (() => {
+                const snap = onCaptureViewport()
+                if (!snap || !viewContextRef.current.study) return null
+                return {
+                  dataUrl: snap,
+                  plane: viewContextRef.current.study.activePlane,
+                  sliceIndex: viewContextRef.current.study.sliceIndex,
+                  sliceCount: viewContextRef.current.study.sliceCount,
+                  windowWidth: viewContextRef.current.study.windowWidth,
+                  windowLevel: viewContextRef.current.study.windowLevel,
+                  crosshairLPS: [0, 0, 0] as const,
+                  huAtCrosshair: null,
+                  caption: buildCurrentSliceLabel(),
                 }
-                continue
-              }
+              })()
 
-              approval = {
-                id: `apr-seg-${Date.now()}`,
-                title: `本地 AI 自动分割 · ${rawModel}`,
-                commandSummary: `POST /v1/cases/models/segment · model=${rawModel} · backend=${backend ?? "default"} · device=${device}`,
-                reason,
-                status: "pending",
-                onApproveSegmentation: {
+          if (inspectRes) {
+            capturedToolImages.push({
+              dataUrl: inspectRes.dataUrl,
+              label: inspectRes.caption,
+            })
+            const thumb: InspectedThumbnailItem = {
+              dataUrl: inspectRes.dataUrl,
+              caption: inspectRes.caption,
+              plane: inspectRes.plane,
+              sliceIndex: inspectRes.sliceIndex,
+              windowWidth: inspectRes.windowWidth,
+              windowLevel: inspectRes.windowLevel,
+            }
+            executedSteps.push({
+              id: `st-vis-${toolCallId}`,
+              tool: fnName,
+              domain: "vision",
+              ok: true,
+              summary: `已自主查看 ${inspectRes.caption}`,
+              durationMs: Math.max(18, Math.round(performance.now() - tVis)),
+              thumbnails: [thumb],
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return {
+              output: {
+                ok: true,
+                caption: inspectRes.caption,
+                plane: inspectRes.plane,
+                sliceIndex: inspectRes.sliceIndex,
+                sliceCount: inspectRes.sliceCount,
+                windowWidth: inspectRes.windowWidth,
+                windowLevel: inspectRes.windowLevel,
+                crosshairLPS: inspectRes.crosshairLPS,
+                huAtCrosshair: inspectRes.huAtCrosshair,
+                imageAttachedInNextMessage: true,
+              },
+              observationSummary: `已自主查看 ${inspectRes.caption}`,
+            }
+          }
+          const errSummary = "当前尚未打开 CT 阅片检查，请先调用 ui_open_study 打开病例。"
+          executedSteps.push({
+            id: `st-vis-${toolCallId}`,
+            tool: fnName,
+            domain: "vision",
+            ok: false,
+            summary: errSummary,
+            durationMs: Math.max(10, Math.round(performance.now() - tVis)),
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          return {
+            output: { ok: false, error: errSummary },
+            observationSummary: errSummary,
+          }
+        }
+
+        if (fnName === "vision_inspect_multislice") {
+          const tVis = performance.now()
+          const rawIndices = Array.isArray(parsedArgs.sliceIndices)
+            ? parsedArgs.sliceIndices
+                .filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+                .slice(0, 5)
+            : []
+          const frames =
+            onInspectMultiSlice && rawIndices.length > 0
+              ? await onInspectMultiSlice({
+                  ...(parsedArgs.plane === "axial" ||
+                  parsedArgs.plane === "coronal" ||
+                  parsedArgs.plane === "sagittal"
+                    ? { plane: parsedArgs.plane }
+                    : {}),
+                  sliceIndices: rawIndices,
+                  ...(parsedArgs.windowPreset === "abdomen" ||
+                  parsedArgs.windowPreset === "liver" ||
+                  parsedArgs.windowPreset === "lung" ||
+                  parsedArgs.windowPreset === "bone" ||
+                  parsedArgs.windowPreset === "current"
+                    ? { windowPreset: parsedArgs.windowPreset }
+                    : {}),
+                  ...(typeof parsedArgs.showOverlay === "boolean"
+                    ? { showOverlay: parsedArgs.showOverlay }
+                    : {}),
+                })
+              : []
+          if (frames.length > 0) {
+            for (const fr of frames) {
+              capturedToolImages.push({ dataUrl: fr.dataUrl, label: fr.caption })
+            }
+            const thumbs: InspectedThumbnailItem[] = frames.map((fr) => ({
+              dataUrl: fr.dataUrl,
+              caption: fr.caption,
+              plane: fr.plane,
+              sliceIndex: fr.sliceIndex,
+              windowWidth: fr.windowWidth,
+              windowLevel: fr.windowLevel,
+            }))
+            const first = frames[0]!
+            const last = frames[frames.length - 1]!
+            const summary = `已自主连续查看 ${frames.length} 帧（第 ${Math.min(first.sliceIndex, last.sliceIndex) + 1}–${Math.max(first.sliceIndex, last.sliceIndex) + 1} 层 · W/L ${first.windowWidth}/${first.windowLevel}）`
+            executedSteps.push({
+              id: `st-mvis-${toolCallId}`,
+              tool: fnName,
+              domain: "vision",
+              ok: true,
+              summary,
+              durationMs: Math.max(40, Math.round(performance.now() - tVis)),
+              thumbnails: thumbs,
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return {
+              output: {
+                ok: true,
+                frameCount: frames.length,
+                frames: frames.map((f) => ({
+                  plane: f.plane,
+                  sliceIndex: f.sliceIndex,
+                  windowWidth: f.windowWidth,
+                  windowLevel: f.windowLevel,
+                  caption: f.caption,
+                })),
+                imagesAttachedInNextMessage: true,
+              },
+              observationSummary: summary,
+            }
+          }
+          executedSteps.push({
+            id: `st-mvis-${toolCallId}`,
+            tool: fnName,
+            domain: "vision",
+            ok: false,
+            summary: "无法执行多帧扫层（当前不在阅片视图或层号为空）",
+            durationMs: Math.max(10, Math.round(performance.now() - tVis)),
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          return {
+            output: { ok: false, error: "Not in study view or empty sliceIndices" },
+            observationSummary: "multislice unavailable",
+          }
+        }
+
+        if (fnName === "ai_list_local_models") {
+          const tMod = performance.now()
+          try {
+            const base = connection.baseUrl.replace(/\/+$/, "")
+            const res = await (fetchImpl ?? globalThis.fetch)(`${base}/v1/cases/models`, {
+              headers: buildCoreHeaders(),
+              signal: ctrl.signal,
+            })
+            const body = (await res.json().catch(() => ({}))) as {
+              ok?: boolean
+              data?: { models?: Array<{ id?: string; displayName?: string; label?: string }> }
+              error?: { message?: string }
+            }
+            const ok = res.ok && body.ok === true
+            if (ok && Array.isArray(body.data?.models)) {
+              const nextMap: Record<string, string> = {}
+              for (const m of body.data.models) {
+                if (m.id && (m.displayName || m.label)) {
+                  nextMap[m.id] = m.displayName || m.label!
+                }
+              }
+              localModelDisplayNamesRef.current = nextMap
+            }
+            const safeBodyErr = body.error?.message
+              ? safeSidebarErrorMessage(body.error.message, "本机 AI 模型服务未启用")
+              : "本机 AI 模型服务未启用"
+            const summary = ok
+              ? "已查询本机 AI 分割模型与权重就绪状态"
+              : safeBodyErr
+            executedSteps.push({
+              id: `st-mod-${toolCallId}`,
+              tool: fnName,
+              domain: "core-read",
+              ok,
+              summary,
+              durationMs: Math.max(12, Math.round(performance.now() - tMod)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return {
+              output: ok
+                ? { ok: true, data: body.data }
+                : { ok: false, error: safeBodyErr },
+              observationSummary: summary,
+            }
+          } catch (err) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              throw err
+            }
+            const msg = safeSidebarErrorMessage(err, "查询本地 AI 模型失败")
+            executedSteps.push({
+              id: `st-mod-${toolCallId}`,
+              tool: fnName,
+              domain: "core-read",
+              ok: false,
+              summary: `查询本地 AI 模型失败：${msg}`,
+              durationMs: Math.max(12, Math.round(performance.now() - tMod)),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
+          }
+        }
+
+        if (fnName === "ai_download_model_weights") {
+          const tDl = performance.now()
+          const modelArg =
+            typeof parsedArgs.modelId === "string" && parsedArgs.modelId.trim()
+              ? parsedArgs.modelId.trim()
+              : "liver_vessels"
+          const base = connection.baseUrl.replace(/\/+$/, "")
+          const startedJobMs = Date.now()
+          try {
+            if (runTokenRef.current === turnToken) {
+              setWaitingPhase("tools")
+              setWaitingDetail(`正在下载模型「${modelArg}」预训练权重…`)
+            }
+            liveJob = {
+              kind: "download-model",
+              title: `权重下载 · ${modelArg}`,
+              status: "running",
+              progress: 5,
+              phase: "weights",
+              message: `正在启动「${modelArg}」权重下载…`,
+              logs: [],
+              startedAtMs: startedJobMs,
+            }
+            patchLiveTurn({ liveJob })
+
+            const dlRes = await (fetchImpl ?? globalThis.fetch)(
+              `${base}/v1/cases/models/download`,
+              {
+                method: "POST",
+                headers: buildCoreHeaders(true),
+                signal: ctrl.signal,
+                body: JSON.stringify({ modelId: modelArg }),
+              },
+            )
+            const dlBody = (await dlRes.json().catch(() => ({}))) as {
+              ok?: boolean
+              data?: { jobId: string }
+              error?: { message?: string }
+            }
+            if (!dlRes.ok || !dlBody.ok || !dlBody.data?.jobId) {
+              throw new Error(dlBody.error?.message || `触发权重下载失败 (HTTP ${dlRes.status})`)
+            }
+            const outcome = await pollLocalAiJob({
+              jobId: dlBody.data.jobId,
+              kind: "download-model",
+              title: `权重下载 · ${modelArg}`,
+              startedAtMs: startedJobMs,
+              signal: ctrl.signal,
+              onUpdate: (st) => {
+                liveJob = st
+                if (runTokenRef.current === turnToken) {
+                  setWaitingDetail(st.message)
+                }
+                patchLiveTurn({ liveJob: st })
+              },
+            })
+            const ok = outcome.status === "succeeded"
+            const summary = ok
+              ? `模型「${modelArg}」权重已下载就绪`
+              : safeSidebarErrorMessage(outcome.error || outcome.message, "权重下载失败")
+            executedSteps.push({
+              id: `st-dl-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok,
+              summary,
+              durationMs: Math.round(performance.now() - tDl),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps], liveJob })
+            return {
+              output: {
+                ok,
+                modelId: modelArg,
+                status: outcome.status,
+                message: safeSidebarErrorMessage(outcome.message, summary),
+                result: outcome.result,
+              },
+              observationSummary: summary,
+            }
+          } catch (err) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              throw err
+            }
+            const msg = safeSidebarErrorMessage(err, "权重下载失败")
+            liveJob = {
+              kind: "download-model",
+              title: `权重下载 · ${modelArg}`,
+              status: "failed",
+              progress: 0,
+              phase: "error",
+              message: msg,
+              logs: [],
+              startedAtMs: startedJobMs,
+            }
+            executedSteps.push({
+              id: `st-dl-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: false,
+              summary: `权重下载失败：${msg}`,
+              durationMs: Math.round(performance.now() - tDl),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps], liveJob })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
+          }
+        }
+
+        if (fnName === "ai_run_local_segmentation") {
+          const rawModel =
+            typeof parsedArgs.modelId === "string" && parsedArgs.modelId.trim()
+              ? parsedArgs.modelId.trim()
+              : "liver_vessels"
+          const backend =
+            parsedArgs.backend === "heuristic-smoke" ||
+            parsedArgs.backend === "http" ||
+            parsedArgs.backend === "totalsegmentator"
+              ? parsedArgs.backend
+              : undefined
+          const device =
+            parsedArgs.device === "gpu" ||
+            parsedArgs.device === "cpu" ||
+            parsedArgs.device === "auto"
+              ? parsedArgs.device
+              : "auto"
+          const autoReconstruct3d =
+            typeof parsedArgs.autoReconstruct3d === "boolean"
+              ? parsedArgs.autoReconstruct3d
+              : true
+
+          if (!turnOriginViewContext.study) {
+            const errText = "当前尚未打开任何 CT 检查，请先调用 ui_open_study 打开目标病例再执行分割。"
+            executedSteps.push({
+              id: `st-seg-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: false,
+              summary: errText,
+              durationMs: Math.round(performance.now() - tCall),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps] })
+            return { output: { ok: false, error: errText }, observationSummary: errText }
+          }
+
+          const tSeg = performance.now()
+          const base = connection.baseUrl.replace(/\/+$/, "")
+          const projectId = turnOriginProjectId
+          const volumeId = turnOriginVolumeId
+          const volumeRevision = turnOriginVolumeRevision
+          const startedJobMs = Date.now()
+          try {
+            if (!projectId || !volumeId) {
+              throw new Error("缺少当前检查的 projectId 或 volumeId")
+            }
+            const modelDisplay = localModelDisplayNamesRef.current[rawModel] || rawModel
+            const jobTitle = `自主 AI 分割推理 · ${modelDisplay}`
+            liveJob = {
+              kind: "segment",
+              title: jobTitle,
+              status: "running",
+              progress: 5,
+              phase: "export",
+              message: `正在加载「${modelDisplay}」并启动推理任务…`,
+              logs: [],
+              startedAtMs: startedJobMs,
+            }
+            if (runTokenRef.current === turnToken) {
+              setWaitingPhase("tools")
+              setWaitingDetail(liveJob.message)
+            }
+            patchLiveTurn({ liveJob })
+
+            const startRes = await (fetchImpl ?? globalThis.fetch)(
+              `${base}/v1/cases/models/segment`,
+              {
+                method: "POST",
+                headers: buildCoreHeaders(true),
+                signal: ctrl.signal,
+                body: JSON.stringify({
+                  workspaceId: turnOriginViewContext.workspaceId,
+                  projectId,
+                  volumeId,
+                  volumeRevision,
                   modelId: rawModel,
                   ...(backend ? { backend } : {}),
                   device,
                   autoReconstruct3d,
-                },
-              }
-              pausedForApproval = true
-              executedSteps.push({
-                id: `st-seg-${tc.id}`,
-                tool: fnName,
-                domain: "compute",
-                ok: true,
-                summary: `已生成本地 AI 分割审批卡片（${rawModel}），等待用户一键批准`,
-                durationMs: Math.round(performance.now() - tCall),
-              })
-              patchLiveTurn({ workSteps: [...executedSteps] })
-              break
-            }
-
-            const liveCtx = viewContextRef.current
-            const translated = translateToolCallToCommands(fnName, parsedArgs, liveCtx)
-            const autoApproved =
-              (fnName === "core_reconstruct_3d" && agentSettings.approvals.reconstruct3d === "auto") ||
-              (fnName === "core_create_draft" && agentSettings.approvals.createDraft === "auto")
-            if (translated.requiresApproval && !autoApproved && translated.cmds.length > 0) {
-              approval = {
-                id: `apr-llm-${Date.now()}`,
-                title: translated.approvalTitle ?? fnName,
-                commandSummary: `${fnName}(${JSON.stringify(parsedArgs)})`,
-                reason: "该操作涉及 Core 计算重建或医学草稿写入，按安全策略需人工确认批准。",
-                status: "pending",
-                onApproveCommand: translated.cmds[0],
-              }
-              pausedForApproval = true
-              executedSteps.push({
-                id: `st-apr-${Date.now()}`,
-                tool: fnName,
-                domain: "compute",
-                ok: true,
-                summary: "已拦截并生成人工审批卡片，等待确认",
-                durationMs: Math.round(performance.now() - tCall),
-              })
-              patchLiveTurn({ workSteps: [...executedSteps] })
-              break
-            }
-            if (translated.cmds.length > 0) {
-              const results: StudioUiCommandExecutionResult[] = []
-              for (const cmd of translated.cmds) {
-                const res = onDispatchCommand(cmd)
-                results.push(res)
-                flashHighlight(res, `正在执行 ${fnName}`, fnName)
-              }
-              const allOk = results.every((r) => r.ok)
-              const combinedSummary = results.map((r) => r.summary).join("；")
-              executedSteps.push({
-                id: `st-tc-${tc.id}`,
-                tool: fnName,
-                domain: fnName.startsWith("core_") ? "core-read" : "ui-bridge",
-                ok: allOk,
-                summary: combinedSummary,
-                durationMs: 32,
-              })
-              patchLiveTurn({ workSteps: [...executedSteps] })
-              if (fnName === "ui_open_study") {
-                await new Promise((r) => window.setTimeout(r, 420))
-              } else {
-                await new Promise((r) => window.setTimeout(r, 160))
-              }
-              const freshStudy = viewContextRef.current.study
-              messages.push({
-                role: "tool",
-                toolCallId: tc.id,
-                toolName: fnName,
-                content: JSON.stringify({
-                  ok: allOk,
-                  summary: combinedSummary,
-                  ...(fnName === "ui_open_study" || fnName === "ui_select_segmentation"
-                    ? {
-                        activeStudy: freshStudy
-                          ? {
-                              name: freshStudy.name,
-                              projectId: freshStudy.projectId,
-                              volumeRefLabel: freshStudy.volumeRefLabel,
-                              segmentationRefLabel: freshStudy.segmentationRefLabel,
-                              sliceIndex: freshStudy.sliceIndex,
-                              sliceCount: freshStudy.sliceCount,
-                              segmentCount: freshStudy.segments.length,
-                            }
-                          : null,
-                      }
-                    : {}),
                 }),
-              })
-            } else {
-              // Protocol safety: ALWAYS send a tool result for every tool_call_id!
-              const errMsg = `工具 ${fnName} 未匹配有效参数或不可用（收到参数：${JSON.stringify(parsedArgs)}）`
-              executedSteps.push({
-                id: `st-tc-err-${tc.id}`,
-                tool: fnName,
-                domain: "ui-bridge",
-                ok: false,
-                summary: errMsg,
-                durationMs: 8,
-              })
-              patchLiveTurn({ workSteps: [...executedSteps] })
-              messages.push({
-                role: "tool",
-                toolCallId: tc.id,
-                toolName: fnName,
-                content: JSON.stringify({ ok: false, error: errMsg }),
-              })
+              },
+            )
+            const startBody = (await startRes.json().catch(() => ({}))) as {
+              ok?: boolean
+              data?: { jobId: string; message?: string }
+              error?: { message?: string }
             }
-          }
-          if (capturedToolImages.length > 0) {
-            messages.push({
-              role: "user",
-              content: `以上 ${capturedToolImages.length} 张为你刚刚通过视觉工具自主查看的实时 CT 切片画面，请直接基于真实像素表现继续完成分析与回复。`,
-              images: capturedToolImages,
+            if (!startRes.ok || !startBody.ok || !startBody.data?.jobId) {
+              throw new Error(
+                startBody.error?.message || `启动分割任务失败 (HTTP ${startRes.status})`,
+              )
+            }
+            const outcome = await pollLocalAiJob({
+              jobId: startBody.data.jobId,
+              kind: "segment",
+              title: jobTitle,
+              startedAtMs: startedJobMs,
+              signal: ctrl.signal,
+              onUpdate: (st) => {
+                liveJob = st
+                if (runTokenRef.current === turnToken) {
+                  setWaitingDetail(st.message)
+                }
+                patchLiveTurn({ liveJob: st })
+              },
             })
-          }
-          if (pausedForApproval) {
-            replyText =
-              result.content ||
-              roundText ||
-              "已为你准备好本地计算/分割执行方案，请在下方卡片中确认批准："
-            break
+            const ok = outcome.status === "succeeded"
+            if (ok) {
+              await onStudyMutated?.()
+              await new Promise((r) => window.setTimeout(r, 450))
+            }
+            const updatedStudy =
+              viewContextRef.current.study?.projectId === projectId &&
+              viewContextRef.current.study?.volumeId === volumeId
+                ? viewContextRef.current.study
+                : turnOriginViewContext.study
+            const summary = ok
+              ? `已完成「${(outcome.result?.displayName as string | undefined) || rawModel}」自动分割并载入视口`
+              : safeSidebarErrorMessage(outcome.error || outcome.message, "AI 分割执行失败")
+            executedSteps.push({
+              id: `st-seg-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok,
+              summary,
+              durationMs: Math.round(performance.now() - tSeg),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps], liveJob })
+            return {
+              output: {
+                ok,
+                status: outcome.status,
+                message: safeSidebarErrorMessage(outcome.message, summary),
+                result: outcome.result,
+                updatedActiveStudy: updatedStudy
+                  ? {
+                      segmentationRefLabel: updatedStudy.segmentationRefLabel,
+                      segmentCount: updatedStudy.segments.length,
+                      segments: updatedStudy.segments.map((s) => ({
+                        segmentId: s.segmentId,
+                        label: s.label,
+                        voxelCount: s.voxelCount,
+                        volumeMl: Number(s.volumeMl.toFixed(2)),
+                      })),
+                      loadedMeshCount: updatedStudy.loadedMeshCount,
+                    }
+                  : null,
+              },
+              observationSummary: summary,
+            }
+          } catch (err) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              throw err
+            }
+            const msg = safeSidebarErrorMessage(err, "AI 分割执行失败")
+            liveJob = {
+              kind: "segment",
+              title: `自主 AI 分割推理 · ${rawModel}`,
+              status: "failed",
+              progress: 0,
+              phase: "error",
+              message: msg,
+              logs: [],
+              startedAtMs: startedJobMs,
+            }
+            executedSteps.push({
+              id: `st-seg-${toolCallId}`,
+              tool: fnName,
+              domain: "compute",
+              ok: false,
+              summary: `AI 分割执行失败：${msg}`,
+              durationMs: Math.round(performance.now() - tSeg),
+            })
+            patchLiveTurn({ workSteps: [...executedSteps], liveJob })
+            return { output: { ok: false, error: msg }, observationSummary: msg }
           }
         }
+
+        const translated = translateToolCallToCommands(fnName, parsedArgs, turnOriginViewContext)
+
+        if (translated.cmds.length > 0) {
+          const results: StudioUiCommandExecutionResult[] = []
+          for (const cmd of translated.cmds) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              const abortErr = new Error("Aborted")
+              abortErr.name = "AbortError"
+              throw abortErr
+            }
+            const res = onDispatchCommand(cmd)
+            results.push(res)
+            if (runTokenRef.current === turnToken) {
+              flashHighlight(res, `正在执行 ${fnName}`, fnName)
+            }
+          }
+          const allOk = results.every((r) => r.ok)
+          const combinedSummary = results.map((r) => r.summary).join("；")
+          executedSteps.push({
+            id: `st-tc-${toolCallId}`,
+            tool: fnName,
+            domain: fnName.startsWith("core_") ? "core-read" : "ui-bridge",
+            ok: allOk,
+            summary: combinedSummary,
+            durationMs: 32,
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          await new Promise((r) => window.setTimeout(r, fnName === "ui_open_study" ? 420 : 120))
+          const freshStudy = viewContextRef.current.study
+          return {
+            output: {
+              ok: allOk,
+              summary: combinedSummary,
+              ...(fnName === "ui_open_study" || fnName === "ui_select_segmentation"
+                ? {
+                    activeStudy: freshStudy
+                      ? {
+                          name: freshStudy.name,
+                          projectId: freshStudy.projectId,
+                          volumeRefLabel: freshStudy.volumeRefLabel,
+                          segmentationRefLabel: freshStudy.segmentationRefLabel,
+                          sliceIndex: freshStudy.sliceIndex,
+                          sliceCount: freshStudy.sliceCount,
+                          segmentCount: freshStudy.segments.length,
+                        }
+                      : null,
+                  }
+                : {}),
+            },
+            observationSummary: combinedSummary,
+          }
+        }
+
+        const errMsg = `工具 ${fnName} 未匹配有效参数或不可用（收到参数：${JSON.stringify(parsedArgs)}）`
+        executedSteps.push({
+          id: `st-tc-err-${toolCallId}`,
+          tool: fnName,
+          domain: "ui-bridge",
+          ok: false,
+          summary: errMsg,
+          durationMs: 8,
+        })
+        patchLiveTurn({ workSteps: [...executedSteps] })
+        return { output: { ok: false, error: errMsg }, observationSummary: errMsg }
+      }
+
+      const requiresToolApproval = (toolName: string): boolean => {
+        if (toolName === "ai_install_local_runtime") return true
+        if (toolName === "ai_run_local_segmentation") {
+          return agentSettings.approvals.runUvScript !== "auto"
+        }
+        if (toolName === "core_reconstruct_3d") {
+          return agentSettings.approvals.reconstruct3d !== "auto"
+        }
+        if (toolName === "core_create_draft") {
+          return agentSettings.approvals.createDraft !== "auto"
+        }
+        return false
+      }
+
+      const runtimeTools: HostToolDefinition[] = [
+        ...STUDIO_PLATFORM_TOOL_DEFINITIONS.map((tool): HostToolDefinition => ({
+          name: tool.name,
+          description: tool.description,
+          sideEffectKind: tool.domain === "core-compute" ? "write" : "read",
+          requiresHumanApproval: requiresToolApproval(tool.name),
+          idempotent: tool.domain !== "core-compute",
+          parameters: tool.parameters as unknown as HostToolDefinition["parameters"],
+          actionKind: tool.domain === "ui-bridge" ? "ui" : tool.domain === "core-compute" ? "compute" : "read",
+          execute: async (args, ctx) => executeSidebarTool(tool.name, args, ctx.toolCallId),
+        })),
+        ...activeUiSdkAgent.tools.map((sdkTool): HostToolDefinition => ({
+          name: `ui_${sdkTool.name}`,
+          description: sdkTool.description,
+          sideEffectKind: "read",
+          requiresHumanApproval: false,
+          idempotent: sdkTool.name !== "act",
+          parameters: sdkTool.inputSchema as unknown as HostToolDefinition["parameters"],
+          actionKind: "ui",
+          execute: async (args, ctx) =>
+            executeSidebarTool(`ui_${sdkTool.name}`, args, ctx.toolCallId),
+        })),
+      ]
+
+      try {
+        if (runTokenRef.current === turnToken) {
+          setWaitingPhase("connecting")
+          setWaitingDetail(`正在通过统一运行时连接 ${formatActiveAgentEngineBadge(agentSettings)}…`)
+        }
+        let effectiveLocalProviders = localProvidersRef.current
+        if (
+          agentSettings.mode === "local-cli" &&
+          agentSettings.localProviderId &&
+          !effectiveLocalProviders.some((p) => p.id === agentSettings.localProviderId)
+        ) {
+          effectiveLocalProviders = pendingCatalogPromiseRef.current
+            ? await pendingCatalogPromiseRef.current
+            : await refreshLocalProviders(false)
+        }
+        let roundText = ""
+        const seedHistory = priorUiTurns
+          .filter((t) => !t.streaming && t.text.trim().length > 0)
+          .map((t) => ({ role: t.role, text: t.text }))
+        const turnResult = await runStudioSidebarAgentTurn({
+          connection,
+          agentSettings,
+          localProviders: effectiveLocalProviders,
+          viewContext: turnOriginViewContext,
+          egressPolicy: effectiveEgressPolicy,
+          modelPixelAccessAuthorized: turnOriginPixelAccess,
+          systemPrompt: effectiveSystemPrompt,
+          promptText: effectivePrompt,
+          initialImages: effectiveImages,
+          consumeToolCapturedImages: consumeCapturedToolImages,
+          tools: runtimeTools,
+          storage: runtimeStorage,
+          existingSessionId: existingRuntimeSessionId,
+          seedHistory,
+          seedCompactedSummary: priorCompactedSummary,
+          maxToolRounds: 6,
+          fetchImpl,
+          signal: ctrl.signal,
+          onRuntimeEvent,
+          onStreamEvent: (evt) => {
+            if (evt.type === "start") {
+              roundText = ""
+              if (evt.modelId) resolvedModelName = evt.modelId
+              if (runTokenRef.current === turnToken) {
+                setWaitingPhase("thinking")
+                setWaitingDetail(null)
+              }
+            } else if (evt.type === "thinking_delta") {
+              thinkingText += evt.delta
+              if (runTokenRef.current === turnToken) {
+                setWaitingPhase("thinking")
+                setWaitingDetail(null)
+              }
+              patchLiveTurn({
+                thinkingText,
+                modelLabel: resolvedModelName,
+              })
+            } else if (evt.type === "text_delta") {
+              if (measuredTtftMs === undefined) {
+                measuredTtftMs = Math.max(1, Math.round(performance.now() - tStart))
+              }
+              roundText += evt.delta
+              replyText = roundText
+              if (runTokenRef.current === turnToken) {
+                setWaitingPhase("streaming")
+                setWaitingDetail(null)
+              }
+              patchLiveTurn({
+                text: replyText,
+                thinkingText,
+                modelLabel: resolvedModelName,
+              })
+            }
+          },
+        })
+
+        runtimeSessionIdByUiSessionRef.current.set(
+          turnUiSessionId,
+          turnResult.sessionId,
+        )
+        if (runTokenRef.current === turnToken) {
+          setActiveRuntimeSessionId(turnResult.sessionId)
+        }
+        resolvedModelName = turnResult.receipt.modelId
+        if (turnResult.receipt.usage) {
+          providerUsage = {
+            promptTokens: turnResult.receipt.usage.inputTokens,
+            completionTokens: turnResult.receipt.usage.outputTokens,
+          }
+          const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000)
+          if (turnResult.receipt.usage.outputTokens > 0) {
+            measuredTps = Number(
+              (turnResult.receipt.usage.outputTokens / elapsedSec).toFixed(1),
+            )
+          }
+        }
+        if (
+          turnResult.receipt.status === "awaiting_tool_approval" &&
+          turnResult.pendingApproval
+        ) {
+          approval = buildApprovalPayloadFromRuntimeRecord(
+            turnResult.pendingApproval,
+            turnOriginViewContext,
+          )
+          executedSteps.push({
+            id: `st-apr-${turnResult.pendingApproval.approvalId}`,
+            tool: turnResult.pendingApproval.toolName,
+            domain: "compute",
+            ok: true,
+            summary: "已暂停工具链并生成人工审批卡片，等待确认",
+            durationMs: 6,
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          replyText =
+            turnResult.receipt.assistantText ||
+            roundText ||
+            "已为你准备好受控执行方案，请在下方卡片中确认批准："
+        } else {
+          replyText = turnResult.receipt.assistantText || roundText || "已完成执行。"
+        }
       } catch (err) {
-        if ((err as Error)?.name === "AbortError") {
+        if ((err as Error)?.name === "AbortError" || ctrl.signal.aborted) {
           abortedMidStream = true
           replyText = replyText
             ? `${replyText}\n\n*(已手动停止生成)*`
             : "*(已手动停止生成)*"
+        } else if (
+          err instanceof AgentRuntimeError &&
+          err.code === "EGRESS_DESTINATION_DENIED"
+        ) {
+          const safeMsg = safeSidebarErrorMessage(err, "外发策略已拒绝本次请求。")
+          llmErrorMessage = safeMsg
+          executedSteps.push({
+            id: `st-egress-${Date.now()}`,
+            tool: "egress.policy",
+            domain: "llm",
+            ok: false,
+            summary: `外发策略拦截：${safeMsg}`,
+            durationMs: 4,
+          })
+          patchLiveTurn({ workSteps: [...executedSteps] })
+          replyText = [
+            `### 隐私与外发策略已拒绝 (${err.code})`,
+            "",
+            `> ${safeMsg}`,
+            "",
+            "当前默认外发策略禁止在未经授权的情况下将医学 CT 影像像素外发。请核对视图协同中的像素读取授权或切换至本机回环模型。",
+          ].join("\n")
         } else {
-          const msg = (err as Error)?.message || "上游模型服务请求失败"
+          const msg = safeSidebarErrorMessage(err, "上游模型服务请求失败")
           llmErrorMessage = msg
           executedSteps.push({
             id: `st-err-${Date.now()}`,
@@ -2614,25 +2967,36 @@ export function StudioClinMeshAgentSidebar({
             "",
             `> ${msg}`,
             "",
-            "请检查该模型是否支持当前参数或工具调用，也可点击下方模型选择器切换其他本机模型（例如 `zhipu/glm-5.3-flash`）后点击「重试」。",
+            "请检查该模型是否支持当前参数或工具调用，也可点击下方模型选择器切换其他本机模型后点击「重试」。",
           ].join("\n")
         }
       } finally {
-        abortRef.current = null
+        if (runTokenRef.current === turnToken && abortRef.current === ctrl) {
+          abortRef.current = null
+        }
       }
     }
 
     // Local Multi-Intent Platform Orchestrator (ONLY when user is explicitly in local-tools mode; never masks real LLM errors!)
     if (!abortedMidStream && !llmErrorMessage && !replyText && !approval) {
-      const plan = planLocalPlatformActions(effectivePrompt, viewContext)
+      const plan = planLocalPlatformActions(effectivePrompt, turnOriginViewContext)
       if (plan.commands.length > 0) {
         const summaries: string[] = []
         for (const item of plan.commands) {
+          if (runTokenRef.current !== turnToken) {
+            abortedMidStream = true
+            break
+          }
           setWaitingPhase("tools")
           setWaitingDetail(`正在操控界面：${item.tool}…`)
           const tOp = performance.now()
-          const res = onDispatchCommand(item.cmd)
-          flashHighlight(res, res.summary, item.tool)
+          const res: StudioUiCommandExecutionResult =
+            item.cmd.type === "click-ui-control"
+              ? await activeUiSdkAgent.clickControlStructured(item.cmd)
+              : onDispatchCommand(item.cmd)
+          if (runTokenRef.current === turnToken) {
+            flashHighlight(res, res.summary, item.tool)
+          }
           executedSteps.push({
             id: `st-loc-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
             tool: item.tool,
@@ -2664,7 +3028,9 @@ export function StudioClinMeshAgentSidebar({
           agentSettings.approvals.createDraft === "auto"
         if (approveCmd && (autoRunReconstruct || autoRunDraft)) {
           const res = onDispatchCommand(approveCmd)
-          flashHighlight(res, res.summary, "auto-approved")
+          if (runTokenRef.current === turnToken) {
+            flashHighlight(res, res.summary, "auto-approved")
+          }
           executedSteps.push({
             id: `st-auto-${Date.now()}`,
             tool: approveCmd.type,
@@ -2724,6 +3090,10 @@ export function StudioClinMeshAgentSidebar({
       }
     }
 
+    if (!abortedMidStream && !llmErrorMessage && humanDeltaCtx.count > 0) {
+      activeUiSdkAgent.clearHumanDeltas(humanDeltaCtx.count)
+    }
+
     const callId = `call-${Date.now()}`
     const callSeq = activeSession.modelCalls.length + 1
     const durationMs = Math.max(25, Math.round(performance.now() - tStart))
@@ -2734,12 +3104,14 @@ export function StudioClinMeshAgentSidebar({
       contextWindow: activeCatalogModel?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
       purpose: "TURN",
       durationMs,
-      viewContext: viewContextRef.current,
-      compactedSummary: activeSession.compactedSummary,
+      viewContext: turnOriginViewContext,
+      compactedSummary: priorCompactedSummary,
       turns: nextTurnsWithUser,
       latestSteps: executedSteps,
       latestThinking: thinkingText,
       latestReply: replyText,
+      humanDeltaSummary: humanDeltaCtx.summaryText,
+      uiSdkAgent: activeUiSdkAgent,
       providerUsage,
     })
 
@@ -2763,7 +3135,7 @@ export function StudioClinMeshAgentSidebar({
       modelLabel: resolvedModelName,
     }
 
-    updateActiveSession((s) => ({
+    updateSessionByScopeAndId(turnScopeKey, turnUiSessionId, (s) => ({
       ...s,
       turns: s.turns.map((t) =>
         t.id === assistantTurnId ? finalAssistantTurn : t,
@@ -2771,9 +3143,11 @@ export function StudioClinMeshAgentSidebar({
       modelCalls: [...s.modelCalls, callRecord],
     }))
 
-    setIsRunning(false)
-    setRunStartedAtMs(null)
-    clearPresence()
+    if (runTokenRef.current === turnToken) {
+      setIsRunning(false)
+      setRunStartedAtMs(null)
+      clearPresence()
+    }
   }
 
   // Handle external prompts triggered from Study AI Reading panel or Spatial Comments
@@ -2815,6 +3189,15 @@ export function StudioClinMeshAgentSidebar({
   const handleApprovalDecision = async (turnId: string, decision: "approved" | "rejected") => {
     const turn = activeSession.turns.find((t) => t.id === turnId)
     if (!turn?.approval) return
+    const backingStorage = runtimeStorageBySessionRef.current.get(activeSession.id)
+    const backingSessionId = runtimeSessionIdByUiSessionRef.current.get(activeSession.id)
+    if (backingStorage && backingSessionId && turn.approval.runtimeApprovalId) {
+      await dismissSidebarPendingApprovals(
+        backingStorage,
+        backingSessionId,
+        decision === "approved" ? "approved_in_sidebar_ui" : "rejected_in_sidebar_ui",
+      )
+    }
     const patchApproval = (patch: Partial<AgentApprovalPayload>) => {
       updateActiveSession((s) => ({
         ...s,
@@ -2880,7 +3263,7 @@ export function StudioClinMeshAgentSidebar({
             status: "failed",
             progress: 0,
             phase: "error",
-            message: err instanceof Error ? err.message : String(err),
+            message: safeSidebarErrorMessage(err, "安装本地深度学习推理环境失败"),
             logs: [],
             startedAtMs,
           },
@@ -2970,7 +3353,7 @@ export function StudioClinMeshAgentSidebar({
             status: "failed",
             progress: 0,
             phase: "error",
-            message: err instanceof Error ? err.message : String(err),
+            message: safeSidebarErrorMessage(err, "本地 AI 分割执行失败"),
             logs: [],
             startedAtMs,
           },
@@ -3028,6 +3411,8 @@ export function StudioClinMeshAgentSidebar({
       <aside
         data-agent-hidden=""
         data-testid="clinmesh-agent-sidebar"
+        data-runtime-engine="agent-session-runtime"
+        data-runtime-session-id={activeRuntimeSessionId ?? ""}
         data-scope-key={scopeKey}
         className="relative m-1.5 ml-0 flex shrink-0 flex-col overflow-hidden rounded-[14px] border border-border bg-background text-foreground shadow-xs"
         style={{ width: `${effectiveWidth}px` }}
@@ -3535,9 +3920,12 @@ export function StudioClinMeshAgentSidebar({
                         </div>
                       ) : null}
 
-                      {/* Explicit Human ApprovalCard */}
                       {turn.approval ? (
-                        <div className="rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 text-[11px]">
+                        <div
+                          data-agent-hidden=""
+                          data-testid="agent-approval-card"
+                          className="rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 text-[11px]"
+                        >
                           <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
                             <ShieldAlertIcon className="size-3.5" />
                             <span>人工审批门禁 · {turn.approval.title}</span>
@@ -3915,6 +4303,43 @@ export function StudioClinMeshAgentSidebar({
                   </button>
                 </div>
               ))}
+            </div>
+          ) : null}
+
+          {pendingUiConfirm ? (
+            <div
+              data-agent-hidden=""
+              data-testid="agent-ui-confirm-card"
+              role="alertdialog"
+              aria-label="人工确认敏感界面操作"
+              className="mb-2 rounded-xl border border-amber-500/50 bg-amber-500/10 p-2.5 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>需要人工确认敏感操作</span>
+              </div>
+              <p className="mt-1 text-foreground">
+                {pendingUiConfirm.step.confirm}
+              </p>
+              <div className="mt-2 flex items-center justify-end gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="agent-ui-confirm-reject-btn"
+                  onClick={() => pendingUiConfirm.resolve(false)}
+                >
+                  拒绝
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  data-testid="agent-ui-confirm-approve-btn"
+                  onClick={() => pendingUiConfirm.resolve(true)}
+                >
+                  确认执行
+                </Button>
+              </div>
             </div>
           ) : null}
 

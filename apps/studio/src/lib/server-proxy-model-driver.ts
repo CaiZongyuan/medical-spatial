@@ -58,6 +58,11 @@ export interface ServerProxyModelDriverOptions {
   ) =>
     | readonly AgentChatImageAttachment[]
     | Promise<readonly AgentChatImageAttachment[]>
+  readonly resolveToolResultImages?: (
+    request: ModelTurnRequest,
+  ) =>
+    | readonly AgentChatImageAttachment[]
+    | Promise<readonly AgentChatImageAttachment[]>
   readonly buildSystemPrompt?: (request: ModelTurnRequest) => string | null
   readonly explicitMockEnabled?: boolean
   readonly fetchImpl?: typeof globalThis.fetch
@@ -273,6 +278,7 @@ function buildChatMessages(
   request: ModelTurnRequest,
   systemPrompt: string | null,
   imageAttachments: readonly AgentChatImageAttachment[],
+  toolResultImages: readonly AgentChatImageAttachment[] = [],
 ): AgentChatMessage[] {
   const messages: AgentChatMessage[] = []
 
@@ -293,7 +299,8 @@ function buildChatMessages(
   }
 
   const isFollowUpWithToolResults =
-    Array.isArray(request.toolResults) && request.toolResults.length > 0
+    (request.toolRounds !== undefined && request.toolRounds.length > 0) ||
+    (request.toolResults !== undefined && request.toolResults.length > 0)
 
   let attachedImagesToUserTurn = false
   let hasCurrentUserTurnInHistory = false
@@ -359,33 +366,66 @@ function buildChatMessages(
     }
   }
 
-  if (isFollowUpWithToolResults && request.toolResults) {
-    const assistantCalls =
-      request.assistantToolCalls && request.assistantToolCalls.length > 0
-        ? request.assistantToolCalls.map((call) => ({
-            id: call.callId,
-            name: call.name,
-            arguments: JSON.stringify(call.arguments),
-          }))
-        : request.toolResults.map((receipt) => ({
-            id: receipt.toolCallId,
-            name: receipt.toolName,
-            arguments: "{}",
-          }))
-    messages.push({
-      role: "assistant",
-      content: null,
-      toolCalls: assistantCalls,
-    })
-    for (const receipt of request.toolResults) {
+  if (isFollowUpWithToolResults) {
+    if (request.toolRounds && request.toolRounds.length > 0) {
+      for (const round of request.toolRounds) {
+        const assistantCalls = round.toolCalls.map((call) => ({
+          id: call.callId,
+          name: call.name,
+          arguments: JSON.stringify(call.arguments),
+        }))
+        messages.push({
+          role: "assistant",
+          content: round.assistantText ? round.assistantText : null,
+          toolCalls: assistantCalls,
+        })
+        for (const receipt of round.toolResults) {
+          messages.push({
+            role: "tool",
+            toolCallId: receipt.toolCallId,
+            toolName: receipt.toolName,
+            content:
+              typeof receipt.output === "string"
+                ? receipt.output
+                : JSON.stringify(receipt.output ?? {}),
+          })
+        }
+      }
+    } else if (request.toolResults) {
+      const assistantCalls =
+        request.assistantToolCalls && request.assistantToolCalls.length > 0
+          ? request.assistantToolCalls.map((call) => ({
+              id: call.callId,
+              name: call.name,
+              arguments: JSON.stringify(call.arguments),
+            }))
+          : request.toolResults.map((receipt) => ({
+              id: receipt.toolCallId,
+              name: receipt.toolName,
+              arguments: "{}",
+            }))
       messages.push({
-        role: "tool",
-        toolCallId: receipt.toolCallId,
-        toolName: receipt.toolName,
-        content:
-          typeof receipt.output === "string"
-            ? receipt.output
-            : JSON.stringify(receipt.output ?? {}),
+        role: "assistant",
+        content: null,
+        toolCalls: assistantCalls,
+      })
+      for (const receipt of request.toolResults) {
+        messages.push({
+          role: "tool",
+          toolCallId: receipt.toolCallId,
+          toolName: receipt.toolName,
+          content:
+            typeof receipt.output === "string"
+              ? receipt.output
+              : JSON.stringify(receipt.output ?? {}),
+        })
+      }
+    }
+    if (toolResultImages.length > 0) {
+      messages.push({
+        role: "user",
+        content: `以上 ${toolResultImages.length} 张为你刚刚通过视觉工具自主查看的实时 CT 切片画面，请直接基于真实像素表现继续完成分析与回复。`,
+        images: [...toolResultImages],
       })
     }
   }
@@ -452,16 +492,31 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
         ? this.#options.egressPolicy()
         : this.#options.egressPolicy
 
+    const isFollowUpWithToolResults =
+      (Array.isArray(request.toolRounds) && request.toolRounds.length > 0) ||
+      (Array.isArray(request.toolResults) && request.toolResults.length > 0)
+
     const resolvedImages = this.#options.resolveImageAttachments
       ? await this.#options.resolveImageAttachments(request)
       : []
+    const resolvedToolImages =
+      isFollowUpWithToolResults && this.#options.resolveToolResultImages
+        ? await this.#options.resolveToolResultImages(request)
+        : []
 
     const hasImagePayload =
       resolvedImages.length > 0 ||
+      resolvedToolImages.length > 0 ||
       request.parts.some((part) => part.type === "image") ||
       request.history.some((msg) => containsImageDataInValue(msg.contentText)) ||
       (request.toolResults?.some((receipt) =>
         containsImageDataInValue(receipt.output),
+      ) ??
+        false) ||
+      (request.toolRounds?.some((round) =>
+        round.toolResults.some((receipt) =>
+          containsImageDataInValue(receipt.output),
+        ),
       ) ??
         false)
 
@@ -502,7 +557,12 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
     const systemPrompt = this.#options.buildSystemPrompt
       ? this.#options.buildSystemPrompt(request)
       : null
-    const messages = buildChatMessages(request, systemPrompt, resolvedImages)
+    const messages = buildChatMessages(
+      request,
+      systemPrompt,
+      resolvedImages,
+      resolvedToolImages,
+    )
     const tools =
       request.model.supportsTools && request.tools.length > 0
         ? mapToolDescriptors(request.tools)

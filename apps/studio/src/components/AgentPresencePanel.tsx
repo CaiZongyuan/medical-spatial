@@ -24,6 +24,7 @@ import {
   XCircleIcon,
 } from "lucide-react"
 import type { ExecDecision } from "@medical-spatial/contracts"
+import { usePersistentLayer } from "@/components/agent/use-persistent-layer"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -148,6 +149,8 @@ export function AgentPresencePanel({
 }: AgentPresencePanelProps) {
   const [fullRecordOpen, setFullRecordOpen] = React.useState(false)
   const [recentStepsExpanded, setRecentStepsExpanded] = React.useState(true)
+  const emergencyStopRef = React.useRef<HTMLDivElement | null>(null)
+  usePersistentLayer(emergencyStopRef, { active: true })
 
   const isDisconnected = state.connectionState !== "connected"
   const isStopping = state.stopLifecycle === "stopping"
@@ -339,7 +342,10 @@ export function AgentPresencePanel({
                   </div>
                 </dl>
 
-                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                <div
+                  data-agent-hidden=""
+                  className="flex flex-wrap items-center gap-1 pt-0.5"
+                >
                   <Button
                     type="button"
                     size="xs"
@@ -456,25 +462,30 @@ export function AgentPresencePanel({
                     >
                       查看差异
                     </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      disabled={actionsDisabled || isItemBusy(item.id)}
-                      onClick={() => onApproveMedicalReview?.(item)}
-                      data-testid={`review-approve-btn-${item.reviewId}`}
+                    <span
+                      data-agent-hidden=""
+                      className="inline-flex flex-wrap items-center gap-1"
                     >
-                      批准修订
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={actionsDisabled || isItemBusy(item.id)}
-                      onClick={() => onRejectMedicalReview?.(item)}
-                      data-testid={`review-reject-btn-${item.reviewId}`}
-                    >
-                      拒绝修订
-                    </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={actionsDisabled || isItemBusy(item.id)}
+                        onClick={() => onApproveMedicalReview?.(item)}
+                        data-testid={`review-approve-btn-${item.reviewId}`}
+                      >
+                        批准修订
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={actionsDisabled || isItemBusy(item.id)}
+                        onClick={() => onRejectMedicalReview?.(item)}
+                        data-testid={`review-reject-btn-${item.reviewId}`}
+                      >
+                        拒绝修订
+                      </Button>
+                    </span>
                   </div>
                 )}
               </div>
@@ -505,19 +516,21 @@ export function AgentPresencePanel({
           </div>
 
           {/* Two-Phase Stop Button */}
-          <Button
-            type="button"
-            size="xs"
-            variant={isStopping || state.showSlowStepPrompt ? "destructive" : "outline"}
-            disabled={!canStop}
-            onClick={onStopRun}
-            data-testid="agent-stop-btn"
-            aria-label={isStopping ? "正在停止运行" : "停止运行"}
-            className="shrink-0"
-          >
-            <SquareIcon data-icon="inline-start" className="size-3" aria-hidden="true" />
-            {isStopping ? "正在停止…" : "停止运行"}
-          </Button>
+          <div ref={emergencyStopRef} data-persistent-layer="true" className="shrink-0">
+            <Button
+              type="button"
+              size="xs"
+              variant={isStopping || state.showSlowStepPrompt ? "destructive" : "outline"}
+              disabled={!canStop}
+              onClick={onStopRun}
+              data-testid="agent-stop-btn"
+              aria-label={isStopping ? "正在停止运行" : "停止运行"}
+              className="shrink-0"
+            >
+              <SquareIcon data-icon="inline-start" className="size-3" aria-hidden="true" />
+              {isStopping ? "正在停止…" : "停止运行"}
+            </Button>
+          </div>
         </div>
 
         {/* Stopping Banner (Phase 1 of Stop Flow) */}

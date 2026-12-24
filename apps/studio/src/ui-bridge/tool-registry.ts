@@ -2362,6 +2362,42 @@ export function createStudioPiToolRegistry(
             : `Deferred focus (${res.deferredReason ?? "busy"})`,
         }
       }),
+      wrapLiveUi("ui.snapshot", (_args, scope) => {
+        const components = options.liveUiBridge.uiSnapshot(scope)
+        return {
+          output: { components },
+          externalReceiptId: `ui-sdk-snap:${scope.liveUiSessionId ?? "none"}:${components.length}`,
+          observationSummary: `Captured @ui-sdk snapshot (${components.length} components)`,
+        }
+      }),
+      wrapLiveUi("ui.query", async (args, scope) => {
+        const res = await options.liveUiBridge.uiQuery(scope, {
+          ...(typeof args.text === "string" ? { text: args.text } : {}),
+          ...(typeof args.within === "string" ? { within: args.within } : {}),
+          ...(typeof args.kind === "string" ? { kind: args.kind } : {}),
+          ...(typeof args.closed === "boolean" ? { closed: args.closed } : {}),
+          ...(typeof args.from === "number" ? { from: args.from } : {}),
+        })
+        const count = Array.isArray(res) ? res.length : 0
+        return {
+          output: Array.isArray(res) ? { ok: true, components: res } : { ok: false, error: res.error },
+          externalReceiptId: `ui-sdk-query:${scope.liveUiSessionId ?? "none"}:${count}`,
+          observationSummary: Array.isArray(res)
+            ? `Queried @ui-sdk controls (${count} matches)`
+            : res.error,
+        }
+      }),
+      wrapLiveUi("ui.act", async (args, scope) => {
+        const steps = Array.isArray(args.steps) ? args.steps : []
+        const res = await options.liveUiBridge.uiAct(scope, { steps: steps as never })
+        return {
+          output: res,
+          externalReceiptId: `ui-sdk-act:${scope.liveUiSessionId ?? "none"}:${steps.length}`,
+          observationSummary: res.ok
+            ? `Executed ${res.steps.length} @ui-sdk step(s)`
+            : res.error?.message ?? "UI SDK act refused",
+        }
+      }),
     ]
   }
 

@@ -240,6 +240,7 @@ export function BrandingSettingsSection({
             type="button"
             size="sm"
             variant="outline"
+            data-agent-confirm="确认恢复默认医院品牌名称与图标"
             data-testid="settings-branding-reset-btn"
             disabled={saving}
             onClick={() => void handleReset()}
@@ -250,6 +251,7 @@ export function BrandingSettingsSection({
           <Button
             type="button"
             size="sm"
+            data-agent-confirm="确认保存医院品牌配置并应用到 Web 界面"
             data-testid="settings-branding-save-btn"
             disabled={saving}
             onClick={() => void handleSave()}

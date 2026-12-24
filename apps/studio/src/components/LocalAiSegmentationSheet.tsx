@@ -628,6 +628,7 @@ export function LocalAiSegmentationSheet({
                     type="button"
                     size="xs"
                     disabled={jobRunning}
+                    data-agent-confirm="通过本机 uv 安装深度学习分割推理依赖"
                     data-testid="local-ai-install-runtime-btn"
                     onClick={() => void handleInstallRuntime()}
                     className="shrink-0"
@@ -801,6 +802,7 @@ export function LocalAiSegmentationSheet({
             type="button"
             size="sm"
             disabled={readOnly || jobRunning || !modelsData}
+            data-agent-confirm="在当前 CT 检查上运行本地 AI 自动分割推理"
             data-testid="local-ai-seg-run-btn"
             onClick={() => void handleRunSegmentation()}
           >

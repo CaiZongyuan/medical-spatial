@@ -71,13 +71,13 @@ import {
 } from "@/lib/studio-branding-store"
 import { UnsavedLeaveDialog } from "@/components/UnsavedLeaveDialog"
 import {
-  clickDiscoveredUiControl,
   type StudioAgentBridgeController,
   type StudioAgentPresenceState,
   type StudioAgentUiCommand,
   type StudioPlatformViewContext,
   type StudioUiCommandExecutionResult,
 } from "@/lib/studio-agent-orchestration"
+import { getStudioUiSdkAgent } from "@/ui-bridge/ui-sdk-agent"
 import {
   ThemeProvider,
   useOptionalTheme,
@@ -339,6 +339,12 @@ function StudioWorkbenchShell({
   const agentStopRef = React.useRef<(() => void) | null>(null)
   const [platformStudyContext, setPlatformStudyContext] =
     React.useState<StudioPlatformViewContext["study"]>(null)
+  const [collabOverlay, setCollabOverlay] = React.useState<{
+    readonly canReturnToPreviousView: boolean
+    readonly savedReturnSliceIndex: number | null
+    readonly authorizationBadge: import("@medical-spatial/contracts").ViewShareAuthorizationBadge
+    readonly onReturnToPreviousView: () => void
+  } | null>(null)
   const studyAgentBridgeRef =
     React.useRef<StudioAgentBridgeController | null>(null)
 
@@ -3864,6 +3870,7 @@ function StudioWorkbenchShell({
                 navigateToTopView("settings")
               }}
               onPublishPlatformStudyContext={setPlatformStudyContext}
+              onCollaborationOverlayChange={setCollabOverlay}
               agentBridgeRef={studyAgentBridgeRef}
               initialResumeRecord={
                 resumeRecords.find(
@@ -3884,6 +3891,10 @@ function StudioWorkbenchShell({
         <>
           <StudioAgentPresenceOverlay
             presence={agentPresence}
+            canReturnToPreviousView={collabOverlay?.canReturnToPreviousView ?? false}
+            savedReturnSliceIndex={collabOverlay?.savedReturnSliceIndex ?? null}
+            authorizationBadge={collabOverlay?.authorizationBadge}
+            onReturnToPreviousView={collabOverlay?.onReturnToPreviousView}
             onStop={() => agentStopRef.current?.()}
           />
           <StudioClinMeshAgentSidebar
@@ -4050,7 +4061,7 @@ function StudioWorkbenchShell({
                 return studyAgentBridgeRef.current.dispatchCommand(cmd)
               }
               if (cmd.type === "click-ui-control") {
-                return clickDiscoveredUiControl(cmd)
+                return getStudioUiSdkAgent().clickControlSync(cmd)
               }
               return {
                 ok: false,

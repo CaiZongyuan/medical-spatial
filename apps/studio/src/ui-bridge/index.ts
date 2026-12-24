@@ -30,3 +30,14 @@ export {
   type StudioPiToolRegistryMetrics,
   type StudioPiToolRegistryOptions,
 } from "./tool-registry"
+
+export {
+  createStudioUiSdkAgent,
+  getStudioUiSdkAgent,
+  type StudioHumanDeltaContext,
+  type StudioHumanUiDelta,
+  type StudioStructuredClickResult,
+  type StudioUiSdkAgentController,
+  type StudioUiSdkAgentOptions,
+  type UiSdkConfirmHandler,
+} from "./ui-sdk-agent"

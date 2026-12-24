@@ -965,15 +965,16 @@ export function StudioAssistantHostPanel({
         </div>
 
         {pendingToolApprovals.map((approval) => (
-          <AssistantApprovalCard
-            key={approval.id}
-            approval={approval}
-            connectionState={connectionState}
-            busy={busyApprovalIds.includes(approval.id)}
-            testIdPrefix="studio-shared-approval"
-            onApprove={(item) => resolveApprovalDecision(item.id, "allow")}
-            onDeny={(item) => resolveApprovalDecision(item.id, "deny")}
-          />
+          <div key={approval.id} data-agent-hidden="">
+            <AssistantApprovalCard
+              approval={approval}
+              connectionState={connectionState}
+              busy={busyApprovalIds.includes(approval.id)}
+              testIdPrefix="studio-shared-approval"
+              onApprove={(item) => resolveApprovalDecision(item.id, "allow")}
+              onDeny={(item) => resolveApprovalDecision(item.id, "deny")}
+            />
+          </div>
         ))}
 
         {/* Studio-owned spatial boundary & MS-68 Pi UI Bridge summary (kept strictly inside Studio!) */}

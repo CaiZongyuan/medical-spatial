@@ -79,12 +79,12 @@ import {
   type ViewportSegmentLayer,
 } from "@/components/MedicalMprViewport"
 import {
-  clickDiscoveredUiControl,
   type InspectedSliceResult,
   type StudioAgentBridgeController,
   type StudioPlatformViewContext,
   type StudyHangingLayout,
 } from "@/lib/studio-agent-orchestration"
+import { getStudioUiSdkAgent } from "@/ui-bridge/ui-sdk-agent"
 import {
   LocalAiSegmentationSheet,
   type LocalAiActiveJobSummary,
@@ -274,6 +274,12 @@ export interface StudyWorkspaceViewProps {
   readonly onPublishPlatformStudyContext?: (
     ctx: StudioPlatformViewContext["study"],
   ) => void
+  readonly onCollaborationOverlayChange?: (info: {
+    readonly canReturnToPreviousView: boolean
+    readonly savedReturnSliceIndex: number | null
+    readonly authorizationBadge: ViewCollaborationState["authorizationBadge"]
+    readonly onReturnToPreviousView: () => void
+  } | null) => void
   readonly agentBridgeRef?: React.MutableRefObject<StudioAgentBridgeController | null>
   readonly initialResumeRecord?: WorkspaceResumeRecord | null
   readonly initialEntrySceneRef?: ArtifactRef | null
@@ -386,6 +392,7 @@ export function StudyWorkspaceView({
   onNavigateCases,
   onOpenAiModelsSettings,
   onPublishPlatformStudyContext,
+  onCollaborationOverlayChange,
   agentBridgeRef,
   initialResumeRecord = null,
   initialEntrySceneRef = null,
@@ -1283,6 +1290,7 @@ export function StudyWorkspaceView({
       onApplyViewport: (_viewportId, nextView, reason) => {
         applyingFromCollabRef.current = true
         try {
+          activePlaneRef.current = nextView.plane
           setActivePlane(nextView.plane)
           const projected = worldLPSToVoxel(
             study.regularGrid,
@@ -1299,6 +1307,11 @@ export function StudyWorkspaceView({
             nextView.plane,
             nextView.sliceIndex,
           )
+          crosshairVoxelRef.current = nextVoxel
+          windowWidthRef.current = nextView.windowWidth
+          windowLevelRef.current = nextView.windowLevel
+          zoomRef.current = nextView.zoom
+          panRef.current = [nextView.panPx[0], nextView.panPx[1]]
           setCrosshairVoxel(nextVoxel)
           setWindowWidth(nextView.windowWidth)
           setWindowLevel(nextView.windowLevel)
@@ -1327,7 +1340,7 @@ export function StudyWorkspaceView({
     React.useCallback(() => collabController.getState(), [collabController]),
   )
 
-  // Register live view session with Core on mount and disconnect cleanly on unmount / study switch
+  // Register live view session with Core on mount, send periodic heartbeats, and disconnect cleanly on unmount
   React.useEffect(() => {
     if (isReadOnly) return
     const projectClient = client.projects.open(study.projectId, { workspaceId })
@@ -1340,12 +1353,30 @@ export function StudyWorkspaceView({
       .catch(() => {
         // Non-fatal in offline/mock harnesses that do not mount /v1/view-sessions/*
       })
+    const heartbeatTimer = window.setInterval(() => {
+      const uv = collabController.getState().userView
+      const vpId =
+        uv.plane === "coronal"
+          ? "coronal"
+          : uv.plane === "sagittal"
+            ? "sagittal"
+            : "main-axial"
+      const snapshot = collabController.buildCurrentSnapshot(vpId)
+      void projectClient.viewSessions
+        .heartbeat(viewSessionId, {
+          studyId: study.volumeRef.id,
+          activeViewportId: vpId,
+          snapshot,
+        })
+        .catch(() => {})
+    }, 15_000)
     return () => {
+      window.clearInterval(heartbeatTimer)
       void projectClient.viewSessions
         .disconnect(viewSessionId, { reason: "study_switched" })
         .catch(() => {})
     }
-  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, isReadOnly])
+  }, [client, workspaceId, study.projectId, study.volumeRef.id, viewSessionId, isReadOnly, collabController])
 
   // Expose live controller bridge for MS-44 Agent Presence & Playwright E2E verification
   React.useEffect(() => {
@@ -2051,6 +2082,27 @@ export function StudyWorkspaceView({
     collabController.returnToPreviousView()
   }, [collabController])
 
+  React.useEffect(() => {
+    if (!onCollaborationOverlayChange) return
+    onCollaborationOverlayChange({
+      canReturnToPreviousView: Boolean(collabState.savedReturnView),
+      savedReturnSliceIndex: collabState.savedReturnView?.view.sliceIndex ?? null,
+      authorizationBadge: collabState.authorizationBadge,
+      onReturnToPreviousView: handleReturnToPreviousView,
+    })
+  }, [
+    onCollaborationOverlayChange,
+    collabState.savedReturnView,
+    collabState.authorizationBadge,
+    handleReturnToPreviousView,
+  ])
+
+  React.useEffect(() => {
+    return () => {
+      onCollaborationOverlayChange?.(null)
+    }
+  }, [onCollaborationOverlayChange])
+
   const handleRevokeViewAuthorization = React.useCallback(() => {
     const wasFollowing = collabController.getState().mode === "following"
     collabController.revokeAuthorization()
@@ -2351,6 +2403,54 @@ export function StudyWorkspaceView({
     }
   }
 
+  const activePlaneRef = React.useRef<MprPlane>(activePlane)
+  activePlaneRef.current = activePlane
+  const windowWidthRef = React.useRef<number>(windowWidth)
+  windowWidthRef.current = windowWidth
+  const windowLevelRef = React.useRef<number>(windowLevel)
+  windowLevelRef.current = windowLevel
+  const zoomRef = React.useRef<number>(zoom)
+  zoomRef.current = zoom
+  const panRef = React.useRef<[number, number]>(pan)
+  panRef.current = pan
+
+  const handleViewportZoomChange = React.useCallback(
+    (nextZoom: number) => {
+      zoomRef.current = nextZoom
+      setZoom(nextZoom)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
+    },
+    [collabController],
+  )
+
+  const handleViewportPanChange = React.useCallback(
+    (nextPan: [number, number]) => {
+      panRef.current = nextPan
+      setPan(nextPan)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_pan", {
+        panPx: [nextPan[0], nextPan[1]],
+      })
+    },
+    [collabController],
+  )
+
+  const handleViewportWindowLevelChange = React.useCallback(
+    (w: number, l: number) => {
+      windowWidthRef.current = w
+      windowLevelRef.current = l
+      setWindowWidth(w)
+      setWindowLevel(l)
+      setViewportRevision((r) => r + 1)
+      collabController.handleManualUserInteraction("manual_wl", {
+        windowWidth: w,
+        windowLevel: l,
+      })
+    },
+    [collabController],
+  )
+
   // Global Study keyboard shortcuts (safe under rapid repeated presses!)
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -2414,14 +2514,16 @@ export function StudyWorkspaceView({
         setBrushRadiusMm((r) => Math.min(50, Math.round((r + 1) * 10) / 10))
       } else if (key === "+" || key === "=") {
         event.preventDefault()
-        setZoom((z) => Math.min(8, Math.round(z * 1.25 * 100) / 100))
+        const nextZ = Math.min(8, Math.round(zoomRef.current * 1.25 * 100) / 100)
+        handleViewportZoomChange(nextZ)
       } else if (key === "-") {
         event.preventDefault()
-        setZoom((z) => Math.max(0.25, Math.round(z * 0.8 * 100) / 100))
+        const nextZ = Math.max(0.25, Math.round(zoomRef.current * 0.8 * 100) / 100)
+        handleViewportZoomChange(nextZ)
       } else if (key === "0") {
         event.preventDefault()
-        setZoom(1)
-        setPan([0, 0])
+        handleViewportZoomChange(1)
+        handleViewportPanChange([0, 0])
       } else if (key === "ArrowUp" || key === "PageUp") {
         event.preventDefault()
         stepPlaneSlice(activePlane, 1)
@@ -2450,6 +2552,8 @@ export function StudyWorkspaceView({
     activeTool,
     activeContourPoints.length,
     commitActiveContourPoints,
+    handleViewportZoomChange,
+    handleViewportPanChange,
   ])
 
   // MS-46 AC1/AC2: Hold-Space baseline peek, changed-slice stepping & side-by-side keyboard toggle
@@ -3624,39 +3728,6 @@ export function StudyWorkspaceView({
     sideBySideBaselineOverlaySpec !== null &&
     sideBySideCandidateOverlaySpec !== null
 
-  const handleViewportZoomChange = React.useCallback(
-    (nextZoom: number) => {
-      setZoom(nextZoom)
-      setViewportRevision((r) => r + 1)
-      collabController.handleManualUserInteraction("manual_zoom", { zoom: nextZoom })
-    },
-    [collabController],
-  )
-
-  const handleViewportPanChange = React.useCallback(
-    (nextPan: [number, number]) => {
-      setPan(nextPan)
-      setViewportRevision((r) => r + 1)
-      collabController.handleManualUserInteraction("manual_pan", {
-        panPx: [nextPan[0], nextPan[1]],
-      })
-    },
-    [collabController],
-  )
-
-  const handleViewportWindowLevelChange = React.useCallback(
-    (w: number, l: number) => {
-      setWindowWidth(w)
-      setWindowLevel(l)
-      setViewportRevision((r) => r + 1)
-      collabController.handleManualUserInteraction("manual_wl", {
-        windowWidth: w,
-        windowLevel: l,
-      })
-    },
-    [collabController],
-  )
-
   const computing = React.useRef(false)
   React.useLayoutEffect(() => {
     if (!operationRef) return
@@ -3773,6 +3844,25 @@ export function StudyWorkspaceView({
       loadedMeshCount: spatialState.meshes.length,
       pendingReviewCount: commentReviewState.pendingReviewCount,
       spacingMm: study.spacingMm,
+      modelPixelAccessAuthorized: (() => {
+        if (allowModelPixelAccess) return true
+        const activeGrant = collabState.activeShareGrant
+        if (
+          !activeGrant ||
+          activeGrant.modelPixelAccessAuthorized !== true ||
+          activeGrant.revoked ||
+          activeGrant.consumed
+        ) {
+          return false
+        }
+        if (activeGrant.expiresAt) {
+          const expiresMs = Date.parse(activeGrant.expiresAt)
+          if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+            return false
+          }
+        }
+        return true
+      })(),
     })
   }, [
     onPublishPlatformStudyContext,
@@ -3805,14 +3895,284 @@ export function StudyWorkspaceView({
     activeSeg,
     spatialState.meshes.length,
     commentReviewState.pendingReviewCount,
+    allowModelPixelAccess,
+    collabState.activeShareGrant,
   ])
 
-  const activePlaneRef = React.useRef<MprPlane>(activePlane)
-  activePlaneRef.current = activePlane
-  const windowWidthRef = React.useRef<number>(windowWidth)
-  windowWidthRef.current = windowWidth
-  const windowLevelRef = React.useRef<number>(windowLevel)
-  windowLevelRef.current = windowLevel
+  const agentObservationSeqRef = React.useRef(0)
+
+  const viewportIdForPlane = (plane: MprPlane): string =>
+    plane === "coronal" ? "coronal" : plane === "sagittal" ? "sagittal" : "main-axial"
+
+  const nextAgentObservationSeq = React.useCallback((): number => {
+    const cur = collabController.getState()
+    const floor = Math.max(
+      agentObservationSeqRef.current,
+      cur.agentIndependentObservation.sequence,
+      cur.lastAppliedFollowSequence,
+    )
+    agentObservationSeqRef.current = floor + 1
+    return agentObservationSeqRef.current
+  }, [collabController])
+
+  const renderOffscreenSlicePng = React.useCallback(
+    async (params: {
+      readonly plane: MprPlane
+      readonly sliceIndex: number
+      readonly windowWidth: number
+      readonly windowLevel: number
+      readonly showOverlay?: boolean
+    }): Promise<string | null> => {
+      if (params.plane === "axial") {
+        await volumeStore.ensureAxialSlice(params.sliceIndex).catch(() => {})
+      }
+      const hu = volumeStore.extractPlaneHu(params.plane, params.sliceIndex)
+      if (!hu || typeof document === "undefined") {
+        return null
+      }
+      const desc = describePlaneGeometry(study.regularGrid, params.plane)
+      const off = document.createElement("canvas")
+      off.width = desc.width
+      off.height = desc.height
+      const ctx = off.getContext("2d")
+      if (!ctx) return null
+      try {
+        const img = ctx.createImageData(desc.width, desc.height)
+        const rgba = img.data
+        const low = params.windowLevel - params.windowWidth / 2
+        const invW = 255 / Math.max(1, params.windowWidth)
+        for (let i = 0; i < hu.length; i += 1) {
+          const raw = (hu[i] - low) * invW
+          const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
+          const p = i * 4
+          rgba[p] = v
+          rgba[p + 1] = v
+          rgba[p + 2] = v
+          rgba[p + 3] = 255
+        }
+        const drawOverlay = params.showOverlay ?? showOverlay
+        if (drawOverlay && displayedSegRef) {
+          for (const layer of segmentLayers) {
+            if (!layer.visible || layer.opacity <= 0) continue
+            const mask = volumeStore.extractPlaneMask(
+              displayedSegRef,
+              layer.segmentId,
+              params.plane,
+              params.sliceIndex,
+            )
+            if (!mask) continue
+            const [r, g, b] = layer.colorRgb
+            const alpha = Math.max(0.15, Math.min(0.6, layer.opacity * 0.6))
+            const invA = 1 - alpha
+            const len = Math.min(mask.length, hu.length)
+            for (let i = 0; i < len; i += 1) {
+              if (!mask[i]) continue
+              const p = i * 4
+              rgba[p] = Math.round(rgba[p] * invA + r * alpha)
+              rgba[p + 1] = Math.round(rgba[p + 1] * invA + g * alpha)
+              rgba[p + 2] = Math.round(rgba[p + 2] * invA + b * alpha)
+            }
+          }
+        }
+        ctx.putImageData(img, 0, 0)
+        const dataUrl = off.toDataURL("image/png")
+        return dataUrl.startsWith("data:image/") ? dataUrl : null
+      } catch {
+        return null
+      } finally {
+        off.width = 0
+        off.height = 0
+      }
+    },
+    [volumeStore, study.regularGrid, showOverlay, displayedSegRef, segmentLayers],
+  )
+
+  const routeAgentViewportNavigation = React.useCallback(
+    (params: {
+      readonly anchorId: string
+      readonly label: string
+      readonly mode: "observe" | "navigate"
+      readonly plane?: MprPlane
+      readonly sliceIndex?: number
+      readonly coveredSliceIndices?: readonly number[]
+      readonly worldLPS?: [number, number, number]
+      readonly windowWidth?: number
+      readonly windowLevel?: number
+      readonly zoom?: number
+      readonly panPx?: readonly [number, number]
+    }) => {
+      const targetPlane = params.plane ?? activePlaneRef.current
+      const desc = describePlaneGeometry(study.regularGrid, targetPlane)
+      const currentIdx = getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+      const targetIdx =
+        typeof params.sliceIndex === "number"
+          ? Math.max(0, Math.min(desc.sliceCount - 1, Math.round(params.sliceIndex)))
+          : currentIdx
+      const targetVoxel = withSliceIndexForPlane(
+        study.regularGrid,
+        crosshairVoxelRef.current,
+        targetPlane,
+        targetIdx,
+      )
+      const targetWorldLPS: [number, number, number] = params.worldLPS ?? [
+        ...planePixelToWorldLPS(
+          study.regularGrid,
+          "axial",
+          targetVoxel[2],
+          targetVoxel[0],
+          targetVoxel[1],
+        ),
+      ]
+      const targetWW = params.windowWidth ?? windowWidthRef.current
+      const targetWL = params.windowLevel ?? windowLevelRef.current
+      const targetZoom = params.zoom ?? zoomRef.current
+      const targetPan: readonly [number, number] = params.panPx ?? [
+        panRef.current[0],
+        panRef.current[1],
+      ]
+      const targetViewportId = viewportIdForPlane(targetPlane)
+      const seq = nextAgentObservationSeq()
+
+      const obsResult = collabController.receiveAgentObservation({
+        observationId: params.anchorId,
+        workspaceId,
+        projectId: study.projectId,
+        studyId: study.volumeRef.id,
+        sessionId: viewSessionId,
+        viewportId: targetViewportId,
+        sequence: seq,
+        status: "completed",
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        coveredSliceIndices: params.coveredSliceIndices ?? [targetIdx],
+        label: params.label,
+        worldAnchorLPS: targetWorldLPS,
+        windowWidth: targetWW,
+        windowLevel: targetWL,
+        zoom: targetZoom,
+        panPx: targetPan,
+        volume: study.volumeRef,
+        segmentation: displayedSegRef,
+      })
+
+      if (params.mode === "observe") {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: obsResult.applied,
+          deferred: !obsResult.applied && obsResult.reason === "ACTIVE_STROKE_PROTECTED",
+          rejectedReason: obsResult.applied ? null : obsResult.reason,
+        }
+      }
+
+      if (obsResult.applied) {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: true,
+          deferred: false,
+          rejectedReason: null,
+        }
+      }
+
+      if (obsResult.reason !== "INDEPENDENT_MODE") {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: false,
+          deferred: obsResult.reason === "ACTIVE_STROKE_PROTECTED",
+          rejectedReason: obsResult.reason,
+        }
+      }
+
+      const collabSnapshot = collabController.getState()
+      if (!collabSnapshot.sessionConnected) {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: false,
+          deferred: false,
+          rejectedReason: "SESSION_DISCONNECTED" as const,
+        }
+      }
+      if (collabSnapshot.authorizationBadge === "manual_takeover") {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          targetVoxel,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: false,
+          deferred: false,
+          rejectedReason: "MANUAL_TAKEOVER_ACTIVE" as const,
+        }
+      }
+
+      const focusRes = collabController.focusObservationAnchor({
+        anchorId: params.anchorId,
+        observationId: params.anchorId,
+        label: params.label,
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        worldLPS: targetWorldLPS,
+        windowWidth: targetWW,
+        windowLevel: targetWL,
+        zoom: targetZoom,
+        panPx: targetPan,
+        pinnedVolume: study.volumeRef,
+        pinnedSegmentation: displayedSegRef,
+        targetViewportId,
+      })
+
+      return {
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        sliceCount: desc.sliceCount,
+        targetVoxel,
+        worldLPS: targetWorldLPS,
+        windowWidth: targetWW,
+        windowLevel: targetWL,
+        appliedToViewport: focusRes.status === "focused",
+        deferred: focusRes.status === "deferred_during_stroke",
+        rejectedReason:
+          focusRes.status === "focused" || focusRes.status === "deferred_during_stroke"
+            ? null
+            : focusRes.status,
+      }
+    },
+    [
+      collabController,
+      displayedSegRef,
+      nextAgentObservationSeq,
+      study.projectId,
+      study.regularGrid,
+      study.volumeRef,
+      viewSessionId,
+      workspaceId,
+    ],
+  )
 
   const captureRenderedViewportPng = React.useCallback(
     (override?: {
@@ -3940,75 +4300,93 @@ export function StudyWorkspaceView({
         params.windowLevel,
       )
 
-      let needsWait = false
-      if (targetPlane !== activePlaneRef.current) {
-        setActivePlane(targetPlane)
-        activePlaneRef.current = targetPlane
-        needsWait = true
-      }
-      if (targetIdx !== currentIdx) {
-        const nextVox = withSliceIndexForPlane(
-          study.regularGrid,
-          crosshairVoxelRef.current,
-          targetPlane,
-          targetIdx,
-        )
-        crosshairVoxelRef.current = nextVox
-        updateCrosshair(nextVox)
-        needsWait = true
-      }
-      if (wl.width !== windowWidthRef.current || wl.level !== windowLevelRef.current) {
-        handleViewportWindowLevelChange(wl.width, wl.level)
-        windowWidthRef.current = wl.width
-        windowLevelRef.current = wl.level
-        needsWait = true
-      }
-      if (typeof params.showOverlay === "boolean") {
-        setShowOverlay(params.showOverlay)
-        needsWait = true
-      }
-
-      if (needsWait) {
-        await waitForCanvasRender()
-      }
-
-      const dataUrl = captureRenderedViewportPng({
+      const routed = routeAgentViewportNavigation({
+        anchorId: `agent-vision-${targetPlane}-${targetIdx}-${Date.now()}`,
+        label: `vision_inspect_slice ${targetPlane} z=${targetIdx}`,
+        mode: "observe",
         plane: targetPlane,
         sliceIndex: targetIdx,
-        sliceCount: desc.sliceCount,
         windowWidth: wl.width,
         windowLevel: wl.level,
       })
+
+      if (routed.appliedToViewport) {
+        if (typeof params.showOverlay === "boolean") {
+          setShowOverlay(params.showOverlay)
+        }
+        await waitForCanvasRender()
+      }
+
+      const offscreenDataUrl = await renderOffscreenSlicePng({
+        plane: routed.plane,
+        sliceIndex: routed.sliceIndex,
+        windowWidth: wl.width,
+        windowLevel: wl.level,
+        showOverlay: params.showOverlay,
+      })
+      const liveCanvasMatchesTarget =
+        routed.appliedToViewport ||
+        (routed.plane === activePlaneRef.current &&
+          routed.sliceIndex ===
+            getSliceIndexForPlane(crosshairVoxelRef.current, routed.plane) &&
+          Math.round(wl.width) === Math.round(windowWidthRef.current) &&
+          Math.round(wl.level) === Math.round(windowLevelRef.current))
+      const dataUrl =
+        offscreenDataUrl ??
+        (liveCanvasMatchesTarget
+          ? captureRenderedViewportPng({
+              plane: routed.plane,
+              sliceIndex: routed.sliceIndex,
+              sliceCount: desc.sliceCount,
+              windowWidth: wl.width,
+              windowLevel: wl.level,
+            })
+          : null)
       if (!dataUrl) return null
 
+      let targetHu: number | null = null
+      const huSlice = volumeStore.extractPlaneHu(routed.plane, routed.sliceIndex)
+      if (huSlice) {
+        const px = voxelToPlanePixel(
+          study.regularGrid,
+          routed.plane,
+          routed.targetVoxel,
+        )
+        const u = Math.max(0, Math.min(desc.width - 1, Math.round(px[0])))
+        const v = Math.max(0, Math.min(desc.height - 1, Math.round(px[1])))
+        const rawHu = huSlice[v * desc.width + u]
+        if (typeof rawHu === "number" && Number.isFinite(rawHu)) {
+          targetHu = Math.round(rawHu)
+        }
+      }
+
       const planeZh =
-        targetPlane === "axial"
+        routed.plane === "axial"
           ? "轴位"
-          : targetPlane === "coronal"
+          : routed.plane === "coronal"
             ? "冠状位"
             : "矢状位"
-      const caption = `${planeZh}第 ${targetIdx + 1}/${desc.sliceCount} 层 · W/L ${Math.round(wl.width)}/${Math.round(wl.level)}`
+      const caption = `${planeZh}第 ${routed.sliceIndex + 1}/${desc.sliceCount} 层 · W/L ${Math.round(wl.width)}/${Math.round(wl.level)}`
       return {
         dataUrl,
-        plane: targetPlane,
-        sliceIndex: targetIdx,
+        plane: routed.plane,
+        sliceIndex: routed.sliceIndex,
         sliceCount: desc.sliceCount,
         windowWidth: wl.width,
         windowLevel: wl.level,
-        crosshairLPS: crosshairWorldLPS,
-        huAtCrosshair: crosshairHu !== null ? Math.round(crosshairHu) : null,
+        crosshairLPS: routed.worldLPS,
+        huAtCrosshair: targetHu,
         caption,
       }
     },
     [
       study.regularGrid,
       resolvePresetWL,
-      updateCrosshair,
-      handleViewportWindowLevelChange,
+      routeAgentViewportNavigation,
       waitForCanvasRender,
+      renderOffscreenSlicePng,
       captureRenderedViewportPng,
-      crosshairWorldLPS,
-      crosshairHu,
+      volumeStore,
     ],
   )
 
@@ -4042,21 +4420,27 @@ export function StudyWorkspaceView({
         })
         if (frame) results.push(frame)
       }
-      // Leave viewer resting on the middle inspected slice so user sees the focal frame
       if (uniqueClamped.length >= 2) {
         const midIdx = uniqueClamped[Math.floor(uniqueClamped.length / 2)]!
-        const nextVox = withSliceIndexForPlane(
-          study.regularGrid,
-          crosshairVoxelRef.current,
-          targetPlane,
-          midIdx,
+        const wl = resolvePresetWL(
+          params.windowPreset,
+          params.windowWidth,
+          params.windowLevel,
         )
-        crosshairVoxelRef.current = nextVox
-        updateCrosshair(nextVox)
+        routeAgentViewportNavigation({
+          anchorId: `agent-multislice-${targetPlane}-${midIdx}-${Date.now()}`,
+          label: `vision_inspect_multislice ${targetPlane} z=${Math.min(...uniqueClamped)}–${Math.max(...uniqueClamped)}`,
+          mode: "observe",
+          plane: targetPlane,
+          sliceIndex: midIdx,
+          coveredSliceIndices: uniqueClamped,
+          windowWidth: wl.width,
+          windowLevel: wl.level,
+        })
       }
       return results
     },
-    [study.regularGrid, inspectSliceAutonomous, updateCrosshair],
+    [study.regularGrid, inspectSliceAutonomous, resolvePresetWL, routeAgentViewportNavigation],
   )
 
   // Wire StudioAgentBridgeController so the top-level ClinMesh Agent Sidebar can orchestrate ALL Study UI & Core functions
@@ -4080,10 +4464,23 @@ export function StudyWorkspaceView({
             }
           }
           case "set-active-plane": {
-            setActivePlane(cmd.plane)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-plane-${cmd.plane}-${Date.now()}`,
+              label: `切换 ${cmd.plane} 切面`,
+              mode: "navigate",
+              plane: cmd.plane,
+            })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝切换至 ${cmd.plane} 切面（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
-              summary: `已激活 ${cmd.plane} 切面`,
+              summary: routed.deferred
+                ? `检测到正在绘制，已延后切换至 ${cmd.plane} 切面`
+                : `已激活 ${cmd.plane} 切面`,
               highlightTarget: queryEl(`mpr-viewport-${cmd.plane}`),
               highlightLabel: cmd.plane.toUpperCase(),
             }
@@ -4109,57 +4506,120 @@ export function StudyWorkspaceView({
           }
           case "set-zoom": {
             const clamped = Math.max(0.25, Math.min(8, Math.round(cmd.zoom * 100) / 100))
-            setZoom(clamped)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-zoom-${clamped}-${Date.now()}`,
+              label: `缩放 ${Math.round(clamped * 100)}%`,
+              mode: "navigate",
+              zoom: clamped,
+            })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝缩放操作（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
-              summary: `已调整缩放比例为 ${Math.round(clamped * 100)}%`,
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后缩放调整"
+                : `已调整缩放比例为 ${Math.round(clamped * 100)}%`,
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: `缩放 ${Math.round(clamped * 100)}%`,
             }
           }
           case "reset-view": {
-            setZoom(1)
-            setPan([0, 0])
-            setWindowWidth(STUDIO_WINDOW_PRESETS[0].width)
-            setWindowLevel(STUDIO_WINDOW_PRESETS[0].level)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-reset-${Date.now()}`,
+              label: "重置视口参数",
+              mode: "navigate",
+              zoom: 1,
+              panPx: [0, 0],
+              windowWidth: STUDIO_WINDOW_PRESETS[0].width,
+              windowLevel: STUDIO_WINDOW_PRESETS[0].level,
+            })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝重置视图（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
-              summary: "已重置缩放、平移与默认窗宽窗位",
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后重置视图"
+                : "已重置缩放、平移与默认窗宽窗位",
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: "重置视图",
             }
           }
           case "set-slice": {
-            const targetPlane = cmd.plane ?? activePlane
-            const nextVox = withSliceIndexForPlane(
-              study.regularGrid,
-              crosshairVoxelRef.current,
-              targetPlane,
-              cmd.sliceIndex,
-            )
-            updateCrosshair(nextVox)
+            const targetPlane = cmd.plane ?? activePlaneRef.current
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-slice-${targetPlane}-${cmd.sliceIndex}-${Date.now()}`,
+              label: `${targetPlane} 第 ${cmd.sliceIndex + 1} 层`,
+              mode: "navigate",
+              plane: targetPlane,
+              sliceIndex: cmd.sliceIndex,
+            })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝跳转至 ${targetPlane} 第 ${routed.sliceIndex + 1} 层（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
-              summary: `已跳转至 ${targetPlane} 第 ${cmd.sliceIndex + 1} 层`,
+              summary: routed.deferred
+                ? `检测到正在绘制，已延后跳转至 ${targetPlane} 第 ${routed.sliceIndex + 1} 层`
+                : `已跳转至 ${targetPlane} 第 ${routed.sliceIndex + 1} 层`,
               highlightTarget: queryEl(`mpr-viewport-${targetPlane}`) ?? queryEl("medical-canvas"),
-              highlightLabel: `层 ${cmd.sliceIndex + 1}`,
+              highlightLabel: `层 ${routed.sliceIndex + 1}`,
             }
           }
           case "step-slice": {
-            const targetPlane = cmd.plane ?? activePlane
-            stepPlaneSlice(targetPlane, cmd.delta)
+            const targetPlane = cmd.plane ?? activePlaneRef.current
+            const currentIdx = getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-step-${targetPlane}-${currentIdx + cmd.delta}-${Date.now()}`,
+              label: `步进切层 ${cmd.delta > 0 ? "+" : ""}${cmd.delta}`,
+              mode: "navigate",
+              plane: targetPlane,
+              sliceIndex: currentIdx + cmd.delta,
+            })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝步进切层（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
-              summary: `已${cmd.delta > 0 ? "向前" : "向后"}步进 ${Math.abs(cmd.delta)} 层 (${targetPlane})`,
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后步进切层"
+                : `已${cmd.delta > 0 ? "向前" : "向后"}步进 ${Math.abs(cmd.delta)} 层 (${targetPlane})`,
               highlightTarget: queryEl(`mpr-viewport-${targetPlane}`),
               highlightLabel: `翻层 ${cmd.delta > 0 ? "+" : ""}${cmd.delta}`,
             }
           }
           case "set-window-level": {
-            handleViewportWindowLevelChange(cmd.width, cmd.level)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-wl-${cmd.width}-${cmd.level}-${Date.now()}`,
+              label: `W/L ${cmd.width}/${cmd.level}`,
+              mode: "navigate",
+              windowWidth: cmd.width,
+              windowLevel: cmd.level,
+            })
+            if (routed.rejectedReason && !routed.deferred) {
+              return {
+                ok: false,
+                summary: `视口协同拒绝调整窗宽窗位（${routed.rejectedReason}）`,
+              }
+            }
             return {
               ok: true,
-              summary: `已设置窗宽窗位 W/L ${cmd.width}/${cmd.level}`,
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后窗宽窗位调整"
+                : `已设置窗宽窗位 W/L ${cmd.width}/${cmd.level}`,
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: `W/L ${cmd.width}/${cmd.level}`,
             }
@@ -4199,12 +4659,48 @@ export function StudyWorkspaceView({
             }
           }
           case "focus-segment": {
-            focusSegmentInWorkspace(cmd.segmentId, Boolean(cmd.enterFocus))
+            setSelectedSegmentPref(cmd.segmentId)
             const segLabel =
               segmentLayers.find((s) => s.segmentId === cmd.segmentId)?.label ?? cmd.segmentId
+            const matchingMesh = spatialState.meshes.find(
+              (m) => m.segmentId === cmd.segmentId && m.boundsLPS !== null,
+            )
+            let deferred = false
+            if (matchingMesh?.boundsLPS) {
+              const { minLPS, maxLPS } = matchingMesh.boundsLPS
+              const centerLPS: [number, number, number] = [
+                (minLPS[0] + maxLPS[0]) * 0.5,
+                (minLPS[1] + maxLPS[1]) * 0.5,
+                (minLPS[2] + maxLPS[2]) * 0.5,
+              ]
+              const vox = clampVoxel(
+                study.regularGrid,
+                worldLPSToVoxel(study.regularGrid, centerLPS),
+              )
+              const routed = routeAgentViewportNavigation({
+                anchorId: `agent-seg-${cmd.segmentId}-${Date.now()}`,
+                label: `定位结构 ${segLabel}`,
+                mode: "navigate",
+                plane: "axial",
+                sliceIndex: vox[2],
+                worldLPS: centerLPS,
+              })
+              if (routed.rejectedReason && !routed.deferred) {
+                return {
+                  ok: false,
+                  summary: `视口协同拒绝定位结构「${segLabel}」（${routed.rejectedReason}）`,
+                }
+              }
+              deferred = routed.deferred
+            }
+            if (cmd.enterFocus && !deferred) {
+              applyHangingLayout("focus")
+            }
             return {
               ok: true,
-              summary: `已定位结构「${segLabel}」${cmd.enterFocus ? "并切入 2×2 病灶放大精查" : ""}`,
+              summary: deferred
+                ? `检测到正在绘制，已延后定位结构「${segLabel}」`
+                : `已定位结构「${segLabel}」${cmd.enterFocus ? "并切入 2×2 病灶放大精查" : ""}`,
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: `聚焦 ${segLabel}`,
             }
@@ -4385,7 +4881,7 @@ export function StudyWorkspaceView({
             }
           }
           case "click-ui-control":
-            return clickDiscoveredUiControl(cmd)
+            return getStudioUiSdkAgent().clickControlSync(cmd)
           default:
             return { ok: false, summary: `当前阅片工作区未处理命令 ${cmd.type}` }
         }
@@ -4401,12 +4897,10 @@ export function StudyWorkspaceView({
     agentBridgeRef,
     applyHangingLayout,
     selectTool,
-    focusSegmentInWorkspace,
+    routeAgentViewportNavigation,
+    spatialState.meshes,
     study.regularGrid,
     study.segmentations,
-    updateCrosshair,
-    stepPlaneSlice,
-    handleViewportWindowLevelChange,
     handleComputeVolume,
     handleReconstructFormal,
     handleSaveScene,
@@ -4415,7 +4909,6 @@ export function StudyWorkspaceView({
     draftController,
     segmentLayers,
     show3DPanel,
-    activePlane,
     captureRenderedViewportPng,
     inspectSliceAutonomous,
     inspectMultiSliceAutonomous,
@@ -4460,6 +4953,9 @@ export function StudyWorkspaceView({
       onZoomChange={handleViewportZoomChange}
       onPanChange={handleViewportPanChange}
       onWindowLevelChange={handleViewportWindowLevelChange}
+      onManualInteractionStart={(reason) => {
+        collabController.handleManualUserInteraction(reason)
+      }}
       onActiveStrokeChange={(active) => {
         draftController.setActiveStrokeLocal(active)
         collabController.setActivelyDrawing(active)
@@ -4568,6 +5064,7 @@ export function StudyWorkspaceView({
       data-show-3d-panel={show3DPanel ? "true" : "false"}
       data-active-plane={activePlane}
       data-active-tool={activeTool}
+      data-actively-drawing={collabState.isActivelyDrawing ? "true" : "false"}
       data-active-segment={selectedSegmentId ?? ""}
       data-draft-id={draftState.draftId ?? ""}
       data-confirmed-head={effectiveSegRef ? formatArtifactRef(effectiveSegRef) : ""}
@@ -4592,6 +5089,10 @@ export function StudyWorkspaceView({
           presenceState.pendingMedicalReviewCount > 0) ? (
           <CollapsedAgentStatusBar
             state={presenceState}
+            canReturnToPreviousView={Boolean(collabState.savedReturnView)}
+            savedReturnSliceIndex={collabState.savedReturnView?.view.sliceIndex ?? null}
+            authorizationBadge={collabState.authorizationBadge}
+            onReturnToPreviousView={handleReturnToPreviousView}
             onExpandPanel={() => {
               setInspectorCollapsed(false)
               onOpenInspector?.()
@@ -5245,6 +5746,7 @@ export function StudyWorkspaceView({
                   variant="outline"
                   size="xs"
                   onClick={() => draftController.discardPending()}
+                  data-agent-confirm="放弃当前未确认的本地草稿编辑预览"
                   data-testid="commit-discard-btn"
                 >
                   放弃待提交
@@ -5741,8 +6243,7 @@ export function StudyWorkspaceView({
                   type="button"
                   data-testid={`wl-preset-${preset.id}`}
                   onClick={() => {
-                    setWindowWidth(preset.width)
-                    setWindowLevel(preset.level)
+                    handleViewportWindowLevelChange(preset.width, preset.level)
                   }}
                   className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
                     activePresetId === preset.id
@@ -5788,7 +6289,9 @@ export function StudyWorkspaceView({
                 <button
                   type="button"
                   onClick={() =>
-                    setZoom((z) => Math.max(0.25, Math.round(z * 0.8 * 100) / 100))
+                    handleViewportZoomChange(
+                      Math.max(0.25, Math.round(zoomRef.current * 0.8 * 100) / 100),
+                    )
                   }
                   data-testid="zoom-out-btn"
                   title="缩小 (-)"
@@ -5802,7 +6305,9 @@ export function StudyWorkspaceView({
                 <button
                   type="button"
                   onClick={() =>
-                    setZoom((z) => Math.min(8, Math.round(z * 1.25 * 100) / 100))
+                    handleViewportZoomChange(
+                      Math.min(8, Math.round(zoomRef.current * 1.25 * 100) / 100),
+                    )
                   }
                   data-testid="zoom-in-btn"
                   title="放大 (+)"
@@ -5816,8 +6321,8 @@ export function StudyWorkspaceView({
                   title="重置视图 (0)"
                   data-testid="view-reset-btn"
                   onClick={() => {
-                    setZoom(1)
-                    setPan([0, 0])
+                    handleViewportZoomChange(1)
+                    handleViewportPanChange([0, 0])
                   }}
                   className="rounded p-1 hover:bg-white/10 hover:text-white"
                 >
@@ -5906,6 +6411,9 @@ export function StudyWorkspaceView({
                   onZoomChange={handleViewportZoomChange}
                   onPanChange={handleViewportPanChange}
                   onWindowLevelChange={handleViewportWindowLevelChange}
+                  onManualInteractionStart={(reason) => {
+                    collabController.handleManualUserInteraction(reason)
+                  }}
                   onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
                 />
               </div>
@@ -5942,6 +6450,9 @@ export function StudyWorkspaceView({
                   onZoomChange={handleViewportZoomChange}
                   onPanChange={handleViewportPanChange}
                   onWindowLevelChange={handleViewportWindowLevelChange}
+                  onManualInteractionStart={(reason) => {
+                    collabController.handleManualUserInteraction(reason)
+                  }}
                 />
               </div>
             </div>
@@ -6183,43 +6694,55 @@ export function StudyWorkspaceView({
               piAuthorizationEpochRef.current = nextEpoch
             }}
             liveUiAdapter={{
-              getBinding: () => ({
-                connected: collabState.sessionConnected,
-                sessionId: viewSessionId,
-                workspaceId,
-                projectId: study.projectId,
-                authorizationEpoch: piAuthorizationEpochRef.current,
-                activeViewportId: "axial",
-                isUserDrawing: activeTool === "brush" || activeTool === "erase",
-              }),
-              getViewState: () => ({
-                sessionId: viewSessionId,
-                workspaceId,
-                projectId: study.projectId,
-                activeViewportId: "axial",
-                plane: "axial",
-                sliceIndex: crosshairVoxel[2],
-                windowWidth,
-                windowLevel,
-                crosshairVoxel,
-                viewportRevision: collabState.userView.viewportRevision,
-                followModeActive: collabState.mode === "following",
-              }),
-              captureViewerSnapshot: () => ({
-                sessionId: viewSessionId,
-                workspaceId,
-                projectId: study.projectId,
-                viewportId: "axial",
-                viewportRevision: collabState.userView.viewportRevision,
-                plane: "axial",
-                sliceIndex: crosshairVoxel[2],
-                windowWidth,
-                windowLevel,
-                pixelWidth: study.dimensionsXYZ[0],
-                pixelHeight: study.dimensionsXYZ[1],
-                imageDigestSha256: study.sourceSeriesDigestSha256 ?? "0".repeat(64),
-                excludesOverlays: true,
-              }),
+              getBinding: () => {
+                const st = collabController.getState()
+                return {
+                  connected: st.sessionConnected,
+                  sessionId: viewSessionId,
+                  workspaceId,
+                  projectId: study.projectId,
+                  authorizationEpoch: piAuthorizationEpochRef.current,
+                  activeViewportId: st.userView.viewportId,
+                  isUserDrawing: st.isActivelyDrawing,
+                }
+              },
+              getViewState: () => {
+                const st = collabController.getState()
+                const uv = st.userView
+                return {
+                  sessionId: viewSessionId,
+                  workspaceId,
+                  projectId: study.projectId,
+                  activeViewportId: uv.viewportId,
+                  plane: uv.plane,
+                  sliceIndex: uv.sliceIndex,
+                  windowWidth: uv.windowWidth,
+                  windowLevel: uv.windowLevel,
+                  crosshairVoxel: crosshairVoxelRef.current,
+                  viewportRevision: uv.viewportRevision,
+                  followModeActive: st.mode === "following",
+                }
+              },
+              captureViewerSnapshot: () => {
+                const st = collabController.getState()
+                const uv = st.userView
+                const desc = describePlaneGeometry(study.regularGrid, uv.plane)
+                return {
+                  sessionId: viewSessionId,
+                  workspaceId,
+                  projectId: study.projectId,
+                  viewportId: uv.viewportId,
+                  viewportRevision: uv.viewportRevision,
+                  plane: uv.plane,
+                  sliceIndex: uv.sliceIndex,
+                  windowWidth: uv.windowWidth,
+                  windowLevel: uv.windowLevel,
+                  pixelWidth: desc.width,
+                  pixelHeight: desc.height,
+                  imageDigestSha256: study.sourceSeriesDigestSha256 ?? "0".repeat(64),
+                  excludesOverlays: true,
+                }
+              },
               focusAnchor: (req) => {
                 handleFocusObservedThumbnail({
                   id: req.anchorId,
@@ -7214,6 +7737,7 @@ export function StudyWorkspaceView({
               size="xs"
               disabled={isReadOnly || spatialState.sceneSaving}
               onClick={() => void handleSaveScene()}
+              data-agent-confirm="保存当前视口状态为独立场景"
               data-testid="scene-save-btn"
               className="shrink-0"
             >
@@ -7324,6 +7848,7 @@ export function StudyWorkspaceView({
                 size="xs"
                 disabled={isCreatingDraft || isReadOnly}
                 onClick={() => void handleCreateDraft()}
+                data-agent-confirm="基于当前分割新建独立编辑草稿分支"
                 data-testid="study-create-draft-btn"
               >
                 {isCreatingDraft ? (

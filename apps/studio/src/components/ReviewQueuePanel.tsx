@@ -344,7 +344,10 @@ export const ReviewQueuePanel = React.memo(function ReviewQueuePanel({
                       查看差异
                     </Button>
                     {review.status === "pending" ? (
-                      <>
+                      <span
+                        data-agent-hidden=""
+                        className="inline-flex flex-wrap items-center gap-1"
+                      >
                         <Button
                           type="button"
                           size="xs"
@@ -369,7 +372,7 @@ export const ReviewQueuePanel = React.memo(function ReviewQueuePanel({
                           <XCircleIcon className="mr-0.5 size-3" aria-hidden="true" />
                           拒绝
                         </Button>
-                      </>
+                      </span>
                     ) : null}
                   </div>
                 )}

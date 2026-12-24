@@ -518,6 +518,18 @@
 }
 
 /* ─── ClinMesh-Style Floating Presence Highlight & Minimal Activity HUD ─── */
+.ms-persistent-layer-host {
+  inset: auto;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: none;
+  pointer-events: none;
+}
+
 .ms-presence-highlight {
   position: fixed;
   top: 0;

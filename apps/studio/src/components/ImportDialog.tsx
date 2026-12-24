@@ -410,6 +410,7 @@ function ImportDialogInner({
             <Button
               type="submit"
               disabled={!canSubmit}
+              data-agent-confirm="确认流式上传并导入选中的医学影像文件"
               data-testid="import-submit-btn"
             >
               {isImporting ? (

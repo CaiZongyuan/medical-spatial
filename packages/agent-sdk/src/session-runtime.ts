@@ -36,6 +36,8 @@ import type {
   HostStoragePort,
   HostToolRegistryPort,
   ModelInferenceDriverPort,
+  ModelToolCallProposal,
+  ModelToolRound,
   ModelTurnRequest,
   ModelTurnResponse,
   ModelTurnStreamEvent,
@@ -77,6 +79,7 @@ export interface SubmitTurnInput extends SessionActorOptions {
   parts?: readonly TurnContentPart[]
   requireTools?: boolean
   turnId?: string
+  maxToolRounds?: number
   signal?: AbortSignal
   onStreamEvent?: (event: ModelTurnStreamEvent) => void
 }
@@ -928,30 +931,46 @@ export class AgentSessionRuntime {
           parts,
           tools: effectiveTools,
         })
-        const modelResponse = initialCall.response
+        let currentResponse = initialCall.response
         let emittedFinalTextDelta = initialCall.streamedTextDelta
 
-        // Fail closed if a driver emits toolCalls on a model that declares supportsTools: false.
-        if (
-          modelResponse.toolCalls &&
-          modelResponse.toolCalls.length > 0 &&
-          !model.supportsTools
-        ) {
-          throw new AgentRuntimeError(
-            "MODEL_TOOLS_UNSUPPORTED",
-            `Model "${model.providerId}/${model.modelId}" does not support tool calling; refusing to execute ${modelResponse.toolCalls.length} driver-emitted tool call(s).`,
-            {
-              providerId: model.providerId,
-              modelId: model.modelId,
-              supportsTools: false,
-              toolNames: modelResponse.toolCalls.map((call) => call.name),
-            },
-          )
+        const toolReceipts: ToolExecutionReceipt[] = []
+        const completedRounds: ModelToolRound[] = []
+        const multiRoundEnabled = input.maxToolRounds !== undefined
+        const maxToolRounds = multiRoundEnabled
+          ? Math.max(1, Math.floor(input.maxToolRounds!))
+          : 1
+
+        let finalUsage = currentResponse.usage ?? {
+          inputTokens: estimateTextTokens(userText),
+          outputTokens: estimateTextTokens(
+            redactSecrets(currentResponse.assistantText),
+          ),
+          totalTokens:
+            estimateTextTokens(userText) +
+            estimateTextTokens(redactSecrets(currentResponse.assistantText)),
+        }
+        let lastNonEmptyText = redactSecrets(currentResponse.assistantText)
+
+        const throwIfAborted = () => {
+          if (!input.signal?.aborted) return
+          const reason = input.signal.reason
+          if (reason instanceof Error) throw reason
+          const err = new Error("Turn aborted by signal.")
+          err.name = "AbortError"
+          throw err
         }
 
-        const toolReceipts: ToolExecutionReceipt[] = []
-        if (modelResponse.toolCalls && modelResponse.toolCalls.length > 0) {
-          for (const call of modelResponse.toolCalls) {
+        const executeToolCallsForRound = async (
+          roundCalls: readonly ModelToolCallProposal[],
+          roundAssistantText: string,
+        ): Promise<
+          | { readonly pausedReceipt: TurnReceipt }
+          | { readonly pausedReceipt: null; readonly roundReceipts: ToolExecutionReceipt[] }
+        > => {
+          const roundReceipts: ToolExecutionReceipt[] = []
+          for (const call of roundCalls) {
+            throwIfAborted()
             const argumentsJson = canonicalJson(call.arguments)
             const argumentsDigest = digestCanonicalJson(call.arguments)
             const idempotencyKey =
@@ -979,6 +998,7 @@ export class AgentSessionRuntime {
                 replayed: true,
               }
               toolReceipts.push(replayedReceipt)
+              roundReceipts.push(replayedReceipt)
               await this.#emitEvent(session, "tool.replayed", {
                 turnId,
                 toolCallId: call.callId,
@@ -1051,22 +1071,16 @@ export class AgentSessionRuntime {
                 supportsTools: model.supportsTools,
                 hadImagePayload: hasImagePayload,
                 status: "awaiting_tool_approval",
-                assistantText: redactSecrets(modelResponse.assistantText),
+                assistantText: redactSecrets(roundAssistantText),
                 toolReceiptIds: toolReceipts.map((r) => r.receiptId),
                 pendingApprovalId: approvalId,
                 warnings,
-                usage: modelResponse.usage ?? {
-                  inputTokens: estimateTextTokens(userText),
-                  outputTokens: estimateTextTokens(modelResponse.assistantText),
-                  totalTokens:
-                    estimateTextTokens(userText) +
-                    estimateTextTokens(modelResponse.assistantText),
-                },
+                usage: finalUsage,
                 completedAt: approvalEvent.timestamp,
               }
               session.turnReceipts.push(pausedReceipt)
               await this.#storage.saveSession(session)
-              return pausedReceipt
+              return { pausedReceipt }
             }
 
             const execResult = await tool.execute(call.arguments, {
@@ -1076,6 +1090,7 @@ export class AgentSessionRuntime {
               idempotencyKey,
               scope: { ...session.scope },
             })
+            throwIfAborted()
             const receiptId = this.#nextId("rcpt")
             const receipt: ToolExecutionReceipt = {
               receiptId,
@@ -1097,6 +1112,7 @@ export class AgentSessionRuntime {
             }
             await this.#storage.saveToolReceipt(receipt)
             toolReceipts.push(receipt)
+            roundReceipts.push(receipt)
 
             if (tool.sideEffectKind === "read") {
               session.observations.push({
@@ -1132,17 +1148,67 @@ export class AgentSessionRuntime {
               externalReceiptId: receipt.externalReceiptId ?? null,
             })
           }
+          return { pausedReceipt: null, roundReceipts }
         }
 
-        let finalText = redactSecrets(modelResponse.assistantText)
-        let finalUsage = modelResponse.usage ?? {
-          inputTokens: estimateTextTokens(userText),
-          outputTokens: estimateTextTokens(finalText),
-          totalTokens:
-            estimateTextTokens(userText) + estimateTextTokens(finalText),
-        }
+        for (let round = 0; ; round += 1) {
+          if (
+            currentResponse.toolCalls &&
+            currentResponse.toolCalls.length > 0 &&
+            !model.supportsTools
+          ) {
+            throw new AgentRuntimeError(
+              "MODEL_TOOLS_UNSUPPORTED",
+              `Model "${model.providerId}/${model.modelId}" does not support tool calling; refusing to execute ${currentResponse.toolCalls.length} driver-emitted tool call(s).`,
+              {
+                providerId: model.providerId,
+                modelId: model.modelId,
+                supportsTools: false,
+                toolNames: currentResponse.toolCalls.map((call) => call.name),
+              },
+            )
+          }
 
-        if (finalText.length === 0 && toolReceipts.length > 0) {
+          const roundText = redactSecrets(currentResponse.assistantText)
+          if (roundText.length > 0) {
+            lastNonEmptyText = roundText
+          }
+
+          const roundCalls = currentResponse.toolCalls ?? []
+          if (roundCalls.length === 0) {
+            break
+          }
+          if (multiRoundEnabled && round >= maxToolRounds) {
+            break
+          }
+
+          const execOutcome = await executeToolCallsForRound(
+            roundCalls,
+            currentResponse.assistantText,
+          )
+          if (execOutcome.pausedReceipt) {
+            return execOutcome.pausedReceipt
+          }
+
+          completedRounds.push({
+            ...(roundText.length > 0 ? { assistantText: roundText } : {}),
+            toolCalls: roundCalls,
+            toolResults: execOutcome.roundReceipts,
+          })
+
+          // Preserve single-shot legacy behavior when maxToolRounds is omitted and assistant already returned text.
+          const shouldFollowUp = multiRoundEnabled
+            ? execOutcome.roundReceipts.length > 0
+            : round === 0 &&
+              roundText.length === 0 &&
+              execOutcome.roundReceipts.length > 0
+
+          if (!shouldFollowUp) {
+            break
+          }
+
+          throwIfAborted()
+
           const followUpCall = await callDriverTurn({
             sessionId,
             turnId,
@@ -1155,23 +1221,26 @@ export class AgentSessionRuntime {
             history: session.activeMessages,
             parts,
             tools: effectiveTools,
-            ...(modelResponse.toolCalls && modelResponse.toolCalls.length > 0
-              ? { assistantToolCalls: modelResponse.toolCalls }
-              : {}),
-            toolResults: toolReceipts,
+            assistantToolCalls: roundCalls,
+            toolResults: execOutcome.roundReceipts,
+            ...(multiRoundEnabled ? { toolRounds: [...completedRounds] } : {}),
           })
-          const followUp = followUpCall.response
+          currentResponse = followUpCall.response
           emittedFinalTextDelta = followUpCall.streamedTextDelta
-          finalText = redactSecrets(followUp.assistantText)
-          if (followUp.usage) {
+          if (currentResponse.usage) {
             finalUsage = {
-              inputTokens: finalUsage.inputTokens + followUp.usage.inputTokens,
+              inputTokens:
+                finalUsage.inputTokens + currentResponse.usage.inputTokens,
               outputTokens:
-                finalUsage.outputTokens + followUp.usage.outputTokens,
-              totalTokens: finalUsage.totalTokens + followUp.usage.totalTokens,
+                finalUsage.outputTokens + currentResponse.usage.outputTokens,
+              totalTokens:
+                finalUsage.totalTokens + currentResponse.usage.totalTokens,
             }
           }
         }
+
+        const finalText =
+          redactSecrets(currentResponse.assistantText) || lastNonEmptyText
 
         if (finalText.length > 0) {
           if (!emittedFinalTextDelta) {

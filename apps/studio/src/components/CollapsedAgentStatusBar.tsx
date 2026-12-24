@@ -1,3 +1,4 @@
+import * as React from "react"
 import {
   ActivityIcon,
   AlertTriangleIcon,
@@ -6,6 +7,7 @@ import {
   CpuIcon,
   EyeIcon,
   FileEditIcon,
+  HandIcon,
   PanelRightOpenIcon,
   RotateCcwIcon,
   ShieldAlertIcon,
@@ -13,6 +15,8 @@ import {
   SquareIcon,
   WifiOffIcon,
 } from "lucide-react"
+import type { ViewShareAuthorizationBadge } from "@medical-spatial/contracts"
+import { usePersistentLayer } from "@/components/agent/use-persistent-layer"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -27,6 +31,10 @@ export interface CollapsedAgentStatusBarProps {
   readonly onStopRun: () => void
   readonly onToggleReducedMotion: () => void
   readonly onTriggerResync?: () => void
+  readonly canReturnToPreviousView?: boolean
+  readonly savedReturnSliceIndex?: number | null
+  readonly authorizationBadge?: ViewShareAuthorizationBadge
+  readonly onReturnToPreviousView?: () => void
 }
 
 function PhaseIcon({ phase }: { readonly phase: AgentActivityPhase }) {
@@ -94,7 +102,14 @@ export function CollapsedAgentStatusBar({
   onStopRun,
   onToggleReducedMotion,
   onTriggerResync,
+  canReturnToPreviousView = false,
+  savedReturnSliceIndex = null,
+  authorizationBadge,
+  onReturnToPreviousView,
 }: CollapsedAgentStatusBarProps) {
+  const barRef = React.useRef<HTMLDivElement | null>(null)
+  usePersistentLayer(barRef, { active: true })
+
   const isDisconnected = state.connectionState !== "connected"
   const isStopping = state.stopLifecycle === "stopping"
   const isTerminal = isTerminalRunStatus(state.runStatus)
@@ -129,8 +144,10 @@ export function CollapsedAgentStatusBar({
 
   return (
     <div
+      ref={barRef}
       role="region"
       aria-label="收起后的助手活动状态条"
+      data-persistent-layer="true"
       data-testid="collapsed-agent-status-bar"
       data-display-phase={state.displayPhase}
       data-connection-state={state.connectionState}
@@ -233,6 +250,32 @@ export function CollapsedAgentStatusBar({
             data-testid="collapsed-resync-btn"
           >
             {state.connectionState === "resyncing" ? "校正中…" : "重新同步"}
+          </Button>
+        ) : null}
+
+        {authorizationBadge === "manual_takeover" ? (
+          <span
+            data-testid="collapsed-manual-takeover-badge"
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-amber-500/60 bg-amber-500/20 px-2 text-[11px] font-semibold text-amber-900 dark:text-amber-300"
+          >
+            <HandIcon className="size-3" aria-hidden="true" />
+            已手动接管
+          </span>
+        ) : null}
+
+        {canReturnToPreviousView && onReturnToPreviousView ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={onReturnToPreviousView}
+            data-testid="collapsed-return-previous-btn"
+            aria-label="返回原视图"
+          >
+            <RotateCcwIcon data-icon="inline-start" className="size-3" aria-hidden="true" />
+            {savedReturnSliceIndex !== null
+              ? `返回原视图 (z=${savedReturnSliceIndex})`
+              : "返回原视图"}
           </Button>
         ) : null}
 

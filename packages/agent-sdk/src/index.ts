@@ -103,6 +103,7 @@ export type {
   ListEventsSinceResult,
   ModelInferenceDriverPort,
   ModelToolCallProposal,
+  ModelToolRound,
   ModelTurnRequest,
   ModelTurnResponse,
   ModelTurnStreamEvent,

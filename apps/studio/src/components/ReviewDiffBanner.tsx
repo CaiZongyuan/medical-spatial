@@ -741,19 +741,23 @@ export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
           </span>
         </div>
 
-        {/* Verdict Reason Input + Verdict Action Bar */}
         {review.status === "pending" ? (
           <div className="flex flex-wrap items-center gap-1.5 font-sans">
-            <Input
-              type="text"
-              value={verdictReason}
-              onChange={(e) => setVerdictReason(e.target.value)}
-              disabled={busy}
-              aria-label="裁决备注或拒绝理由"
-              placeholder="输入批准备注或拒绝理由（提交失败时自动保留）…"
-              data-testid="review-verdict-reason-input"
-              className="h-7 min-w-[210px] flex-1 bg-background text-xs"
-            />
+            <span
+              data-agent-hidden=""
+              className="flex min-w-[210px] flex-1 items-center"
+            >
+              <Input
+                type="text"
+                value={verdictReason}
+                onChange={(e) => setVerdictReason(e.target.value)}
+                disabled={busy}
+                aria-label="裁决备注或拒绝理由"
+                placeholder="输入批准备注或拒绝理由（提交失败时自动保留）…"
+                data-testid="review-verdict-reason-input"
+                className="h-7 w-full bg-background text-xs"
+              />
+            </span>
             {item.isBaselineStale ? (
               <>
                 <Button
@@ -787,6 +791,7 @@ export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
                   variant="outline"
                   disabled={busy}
                   onClick={() => void handleRejectClick()}
+                  data-agent-hidden=""
                   data-testid="review-diff-reject-btn"
                 >
                   <XCircleIcon className="mr-1 size-3" aria-hidden="true" />
@@ -795,27 +800,32 @@ export const ReviewDiffBanner = React.memo(function ReviewDiffBanner({
               </>
             ) : (
               <>
-                <Button
-                  type="button"
-                  size="xs"
-                  disabled={busy}
-                  onClick={() => void handleApproveClick()}
-                  data-testid="review-diff-approve-btn"
+                <span
+                  data-agent-hidden=""
+                  className="inline-flex flex-wrap items-center gap-1.5"
                 >
-                  <CheckCircle2Icon className="mr-1 size-3" aria-hidden="true" />
-                  {busy ? "提交中…" : "批准候选修订"}
-                </Button>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void handleRejectClick()}
-                  data-testid="review-diff-reject-btn"
-                >
-                  <XCircleIcon className="mr-1 size-3" aria-hidden="true" />
-                  拒绝修订
-                </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={busy}
+                    onClick={() => void handleApproveClick()}
+                    data-testid="review-diff-approve-btn"
+                  >
+                    <CheckCircle2Icon className="mr-1 size-3" aria-hidden="true" />
+                    {busy ? "提交中…" : "批准候选修订"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => void handleRejectClick()}
+                    data-testid="review-diff-reject-btn"
+                  >
+                    <XCircleIcon className="mr-1 size-3" aria-hidden="true" />
+                    拒绝修订
+                  </Button>
+                </span>
                 <Button
                   type="button"
                   size="xs"

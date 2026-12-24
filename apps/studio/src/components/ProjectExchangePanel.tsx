@@ -205,6 +205,7 @@ export function ImportedProjectProvenanceBanner({
                     type="button"
                     size="xs"
                     disabled={submittingRefKey === refKey}
+                    data-agent-confirm="将导入的参考分割原样提交至本地人工审核队列"
                     data-testid="submit-as-is-review-btn"
                     onClick={async () => {
                       if (submittingLockRef.current.has(refKey)) return
@@ -402,6 +403,7 @@ export function ProjectBundleImporter({
             type="button"
             size="sm"
             disabled={!selectedFile || isImporting}
+            data-agent-confirm="导入离线项目快照并在当前工作空间创建本地副本"
             data-testid="project-import-submit-btn"
             onClick={() => void executeImport("prompt")}
           >
@@ -447,6 +449,7 @@ export function ProjectBundleImporter({
                 type="button"
                 size="xs"
                 disabled={isImporting}
+                data-agent-confirm="忽略重复检测并创建独立的本地项目副本"
                 data-testid="project-import-create-new-copy-btn"
                 onClick={() => void executeImport("create_new_copy")}
               >

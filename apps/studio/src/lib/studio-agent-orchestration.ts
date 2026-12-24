@@ -7,6 +7,12 @@ import type { MprOverlayRenderMode } from "@/components/MedicalMprViewport"
 import type { SurfaceRenderStyle } from "@medical-spatial/imaging/surface-viewport"
 import type { MprPlane, StudioToolId } from "@/lib/studio-mpr-geometry"
 import type { StudioView } from "@/lib/studio-types"
+import {
+  extractElementAccessibleLabel,
+  getStudioUiSdkAgent,
+  isElementDisabledForAgent,
+  isElementHiddenFromAgent,
+} from "@/ui-bridge/ui-sdk-agent"
 
 export type StudyHangingLayout = "2x2" | "1+2" | "refine" | "3d-full" | "focus"
 export type StudyInspectorTabId = "layers" | "analysis" | "review" | "drafts"
@@ -92,6 +98,7 @@ export interface StudioPlatformViewContext {
     readonly loadedMeshCount: number
     readonly pendingReviewCount: number
     readonly spacingMm: readonly [number, number, number]
+    readonly modelPixelAccessAuthorized?: boolean
   } | null
 }
 
@@ -141,7 +148,7 @@ export type StudioAgentUiCommand =
   | { readonly type: "trigger-undo" }
   | { readonly type: "trigger-redo" }
   // Generic DOM/UI Control Click (ClinMesh ui_act parity)
-  | { readonly type: "click-ui-control"; readonly testId?: string; readonly labelQuery?: string }
+  | { readonly type: "click-ui-control"; readonly ref?: string; readonly testId?: string; readonly labelQuery?: string }
 
 export interface StudioUiCommandExecutionResult {
   readonly ok: boolean
@@ -192,6 +199,7 @@ export interface DiscoveredUiControl {
   readonly testId?: string
   readonly disabled: boolean
   readonly pressed?: boolean
+  readonly confirm?: string
 }
 
 export function discoverInteractiveUiControls(maxItems = 48): readonly DiscoveredUiControl[] {
@@ -204,79 +212,53 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
   let idx = 0
   for (const el of nodes) {
     if (out.length >= maxItems) break
-    if (el.closest("[data-agent-hidden]")) continue
-    if (el.closest(".hidden")) continue
-    const style = window.getComputedStyle(el)
-    if (style.display === "none" || style.visibility === "hidden") continue
-    const label = (
-      el.getAttribute("aria-label") ||
-      el.getAttribute("title") ||
-      el.textContent ||
-      el.getAttribute("data-testid") ||
-      ""
-    )
-      .replace(/\s+/g, " ")
-      .trim()
+    if (isElementHiddenFromAgent(el)) {
+      continue
+    }
+    const label = extractElementAccessibleLabel(el)
     if (!label) continue
     idx += 1
     const testId = el.getAttribute("data-testid") ?? undefined
     const pressedAttr = el.getAttribute("aria-pressed") ?? el.getAttribute("aria-selected")
+    const confirmHost = el.closest<HTMLElement>("[data-agent-confirm]")
+    const confirmText = confirmHost?.getAttribute("data-agent-confirm")?.trim() || undefined
     out.push({
       id: testId ?? `ui-${idx}`,
       tag: el.tagName.toLowerCase(),
       role: el.getAttribute("role") ?? el.tagName.toLowerCase(),
       label: label.slice(0, 64),
       ...(testId ? { testId } : {}),
-      disabled: (el as HTMLButtonElement).disabled === true,
+      disabled: isElementDisabledForAgent(el),
       ...(pressedAttr === "true" || pressedAttr === "false"
         ? { pressed: pressedAttr === "true" }
         : {}),
+      ...(confirmText ? { confirm: confirmText } : {}),
     })
   }
   return out
 }
 
-export function clickDiscoveredUiControl(query: {
-  readonly testId?: string
-  readonly labelQuery?: string
-}): StudioUiCommandExecutionResult {
-  if (typeof document === "undefined") {
-    return { ok: false, summary: "DOM 不可用" }
+export function clickDiscoveredUiControl(
+  query: {
+    readonly ref?: string
+    readonly testId?: string
+    readonly labelQuery?: string
+  },
+  options?: {
+    readonly allowConfirmed?: (confirmMessage: string) => boolean
+  },
+): StudioUiCommandExecutionResult {
+  const res = getStudioUiSdkAgent().clickControlSync(query, options)
+  return {
+    ok: res.ok,
+    summary: res.summary,
+    ...(res.highlightTarget !== undefined
+      ? { highlightTarget: res.highlightTarget }
+      : {}),
+    ...(res.highlightLabel !== undefined
+      ? { highlightLabel: res.highlightLabel }
+      : {}),
   }
-  if (query.testId) {
-    const el = document.querySelector<HTMLElement>(`[data-testid="${CSS.escape(query.testId)}"]`)
-    if (el && !el.closest("[data-agent-hidden]")) {
-      el.click()
-      return {
-        ok: true,
-        summary: `已点击控件 [${query.testId}]`,
-        highlightTarget: el,
-        highlightLabel: el.getAttribute("aria-label") || el.textContent?.trim() || query.testId,
-      }
-    }
-  }
-  if (query.labelQuery) {
-    const q = query.labelQuery.trim().toLowerCase()
-    const main = document.querySelector("main") ?? document.body
-    const nodes = main.querySelectorAll<HTMLElement>('button, [role="tab"], [role="button"]')
-    for (const el of nodes) {
-      if (el.closest("[data-agent-hidden]") || el.closest(".hidden")) continue
-      const text = `${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("title") ?? ""} ${el.textContent ?? ""}`
-        .toLowerCase()
-        .trim()
-      if (text.includes(q)) {
-        el.click()
-        const lbl = (el.getAttribute("aria-label") || el.textContent || query.labelQuery).trim().slice(0, 32)
-        return {
-          ok: true,
-          summary: `已操作界面控件「${lbl}」`,
-          highlightTarget: el,
-          highlightLabel: lbl,
-        }
-      }
-    }
-  }
-  return { ok: false, summary: `未找到匹配的可见控件（${query.testId ?? query.labelQuery ?? ""}）` }
 }
 
 export function buildScopeKey(ctx: StudioPlatformViewContext): string {
@@ -676,10 +658,11 @@ export const STUDIO_PLATFORM_TOOL_DEFINITIONS: ReadonlyArray<{
     name: "ui_click_control",
     domain: "ui-bridge",
     requiresApproval: false,
-    description: "直接操作当前页面上任意可见的交互按钮/标签页（按 testId 或中文标签模糊匹配）",
+    description: "直接操作当前页面上可见的交互控件（优先按 UI SDK ref，其次 testId 或明确标签）",
     parameters: {
       type: "object",
       properties: {
+        ref: { type: "string", description: "UI SDK 组件 ref（由 ui_snapshot / ui_query 返回）" },
         testId: { type: "string" },
         labelQuery: { type: "string" },
       },

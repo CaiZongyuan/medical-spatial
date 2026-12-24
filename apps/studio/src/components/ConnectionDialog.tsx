@@ -72,7 +72,11 @@ function ConnectionDialogInner({
       description="配置本地 Medical Spatial Core 地址、工作空间标识和授权凭据。凭据仅保存在当前标签页会话 (sessionStorage) 中，不会写入 URL。"
       testId="connection-dialog"
     >
-      <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-4">
+      <form
+        data-agent-hidden=""
+        onSubmit={(e) => void handleSubmit(e)}
+        className="flex flex-col gap-4"
+      >
         <div className="flex flex-col gap-1.5">
           <label htmlFor="conn-base-url" className="text-xs font-medium">
             Core HTTP 地址
@@ -99,13 +103,14 @@ function ConnectionDialogInner({
           />
         </div>
 
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-1.5" data-agent-hidden="">
           <label htmlFor="conn-token" className="text-xs font-medium">
             Bearer 授权令牌
           </label>
           <Input
             id="conn-token"
             type="password"
+            data-agent-secret=""
             data-testid="conn-token-input"
             placeholder="输入主控或受限项目令牌"
             value={token}

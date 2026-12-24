@@ -708,6 +708,7 @@ export function AiScriptDrawer({
                       type="button"
                       size="sm"
                       disabled={readOnly || jobRunning || isStartingScript}
+                      data-agent-confirm={`确认运行本地 uv 研究脚本「${script.label}」`}
                       data-testid={`ai-script-run-${script.id}`}
                       onClick={() => void handleRunScript(script)}
                     >

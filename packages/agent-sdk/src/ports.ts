@@ -183,6 +183,12 @@ export interface ModelToolCallProposal {
   idempotencyKey?: string
 }
 
+export interface ModelToolRound {
+  assistantText?: string
+  toolCalls: readonly ModelToolCallProposal[]
+  toolResults: readonly ToolExecutionReceipt[]
+}
+
 export interface ModelTurnRequest {
   sessionId: string
   turnId: string
@@ -197,6 +203,7 @@ export interface ModelTurnRequest {
   tools: readonly ToolDescriptor[]
   assistantToolCalls?: readonly ModelToolCallProposal[]
   toolResults?: readonly ToolExecutionReceipt[]
+  toolRounds?: readonly ModelToolRound[]
 }
 
 export interface ModelTurnResponse {
