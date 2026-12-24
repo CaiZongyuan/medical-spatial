@@ -12,6 +12,11 @@ import {
   ArtifactListResponseSchema,
   ArtifactRevisionDetailResponseSchema,
   type AuthPrincipal,
+  CasePackageActionResponseSchema,
+  CasePackageDetailResponseSchema,
+  CasePackageListResponseSchema,
+  CasePackagePrepareRequestSchema,
+  CasePackageRetryRequestSchema,
   CreateProjectRequestSchema,
   type ErrorCode,
   GeometryProbeResponseSchema,
@@ -24,6 +29,7 @@ import {
   ResearchRunManifestPayloadSchema,
   RunSseEventEnvelopeSchema,
   RunSseResyncSnapshotSchema,
+  SafeIdSchema,
   SaveLlmCredentialRequestSchema,
   SCHEMA_VERSION,
   SERVICE_PERMISSIONS,
@@ -95,6 +101,10 @@ import {
 } from "./auth.js"
 import { buildHealthResponse } from "./health.js"
 import { AgentLlmRuntime } from "./agent-llm-runtime.js"
+import {
+  CasePackageManager,
+  type CasePackageManifestOverride,
+} from "./case-package-manager.js"
 import { CaseScriptRunner, type WorkspaceProjectLookupItem } from "./case-runner.js"
 import {
   registerM0ProbeRoutes,
@@ -126,6 +136,12 @@ export interface ServerAppOptions {
   allowedRestoreRoots?: readonly string[]
   caseRoots?: readonly string[]
   caseBundlesDir?: string
+  caseCacheDir?: string
+  bundledCasePacksDir?: string
+  casePackageFetchImpl?: typeof globalThis.fetch
+  casePackageManifestOverrides?: readonly CasePackageManifestOverride[]
+  autoPrepareDefaultCase?: boolean
+  casePackageManager?: CasePackageManager
   localCliProviders?: boolean
   localCliHomeDir?: string
   localCliEnv?: NodeJS.ProcessEnv
@@ -157,6 +173,7 @@ export interface ServerRuntime {
   workspaceRegistry: WorkspaceRegistry
   operationRegistry: OperationRegistry
   viewSessionRegistry: LiveViewSessionRegistry
+  casePackageManager: CasePackageManager
   close(): Promise<void>
 }
 
@@ -642,6 +659,35 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     workspaceDir: primaryWorkspaceDir,
     repoRoot: process.cwd(),
   })
+
+  const defaultCaseCacheDir =
+    options.caseCacheDir ??
+    (process.env.MS_CASE_CACHE_DIR?.trim() ||
+      (workspaceRegistry.listWorkspaceIds().length > 0
+        ? join(primaryWorkspaceDir, ".service", "case-packages")
+        : join(process.cwd(), ".scratch", "case-packages")))
+  const resolvedBundledCasePacksDir =
+    options.bundledCasePacksDir ??
+    (process.env.MS_BUNDLED_CASE_PACKS_DIR?.trim() || undefined)
+  const autoPrepareDefaultCase =
+    options.autoPrepareDefaultCase ??
+    (process.env.MS_AUTO_PREPARE_DEFAULT_CASE === "1" ||
+      process.env.MS_AUTO_PREPARE_DEFAULT_CASE?.toLowerCase() === "true")
+  const casePackageManager =
+    options.casePackageManager ??
+    new CasePackageManager({
+      caseCacheDir: defaultCaseCacheDir,
+      ...(resolvedBundledCasePacksDir
+        ? { bundledCasePacksDir: resolvedBundledCasePacksDir }
+        : {}),
+      ...(options.casePackageFetchImpl
+        ? { fetchImpl: options.casePackageFetchImpl }
+        : {}),
+      ...(options.casePackageManifestOverrides
+        ? { manifestOverrides: options.casePackageManifestOverrides }
+        : {}),
+      autoPrepareDefaultCase,
+    })
 
   const localCliEnabled =
     options.localCliProviders ??
@@ -4914,6 +4960,221 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     }
   })
 
+  // --- Versioned Case Packages (TCIA CRLM-CT-1005 & Offline Synthetic Fallback, Phase 2 / B2) ---
+
+  const parseCasePackageParams = (c: Context): { caseId: string; version: string } => {
+    const caseIdParsed = SafeIdSchema.safeParse(c.req.param("caseId"))
+    const versionParsed = SafeIdSchema.safeParse(c.req.param("version"))
+    if (!caseIdParsed.success || !versionParsed.success) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Invalid case package identifier or version.",
+      )
+    }
+    return { caseId: caseIdParsed.data, version: versionParsed.data }
+  }
+
+  const parseOptionalJsonBody = async <T>(
+    c: Context,
+    schema: SafeParseSchema<T>,
+  ): Promise<T> => {
+    const rawText = await c.req.text()
+    if (!rawText.trim()) {
+      const emptyParsed = schema.safeParse({})
+      if (!emptyParsed.success) {
+        throw new CoreStoreError("INVALID_ARGUMENT", "Request payload failed schema validation.")
+      }
+      return emptyParsed.data
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(rawText)
+    } catch {
+      throw new CoreStoreError("INVALID_ARGUMENT", "Request body must be valid JSON.")
+    }
+    const parsed = schema.safeParse(raw)
+    if (!parsed.success) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        sanitizePublicMessage(
+          parsed.error.issues[0]?.message ?? "Request payload failed schema validation.",
+          "Request payload failed schema validation.",
+        ),
+      )
+    }
+    return parsed.data
+  }
+
+  app.get("/v1/case-packages", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
+      const body = CasePackageListResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.list",
+        data: casePackageManager.list(),
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "casePackages.list")
+    }
+  })
+
+  app.get("/v1/case-packages/:caseId/:version", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
+      const { caseId, version } = parseCasePackageParams(c)
+      const detail = casePackageManager.get(caseId, version)
+      if (!detail) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
+      }
+      const body = CasePackageDetailResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.get",
+        data: detail,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "casePackages.get")
+    }
+  })
+
+  app.get("/v1/case-packages/:caseId/:version/preview", (c) => {
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
+      const { caseId, version } = parseCasePackageParams(c)
+      const png = casePackageManager.getPreviewPng(caseId, version)
+      if (!png) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package preview not found.")
+      }
+      return new Response(new Uint8Array(png), {
+        status: 200,
+        headers: {
+          "Content-Type": "image/png",
+          "Content-Length": String(png.byteLength),
+          "Cache-Control": "private, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+          "X-MS-Protocol-Version": String(protocolVersion),
+        },
+      })
+    } catch (err) {
+      return respondError(c, err, "casePackages.preview")
+    }
+  })
+
+  app.post("/v1/case-packages/:caseId/:version/prepare", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const { caseId, version } = parseCasePackageParams(c)
+      const reqBody = await parseOptionalJsonBody(c, CasePackagePrepareRequestSchema)
+      const result = await casePackageManager.prepare(caseId, version, {
+        wait: reqBody.wait,
+      })
+      if (!result) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
+      }
+      const body = CasePackageActionResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.prepare",
+        data: result,
+      })
+      const status =
+        !reqBody.wait &&
+        result.accepted &&
+        result.casePackage.cacheStatus === "downloading"
+          ? 202
+          : 200
+      return c.json(body, status)
+    } catch (err) {
+      return respondError(c, err, "casePackages.prepare")
+    }
+  })
+
+  app.post("/v1/case-packages/:caseId/:version/pause", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const { caseId, version } = parseCasePackageParams(c)
+      const result = await casePackageManager.pause(caseId, version)
+      if (!result) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
+      }
+      const body = CasePackageActionResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.pause",
+        data: result,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "casePackages.pause")
+    }
+  })
+
+  app.post("/v1/case-packages/:caseId/:version/retry", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      const { caseId, version } = parseCasePackageParams(c)
+      const reqBody = await parseOptionalJsonBody(c, CasePackageRetryRequestSchema)
+      const result = await casePackageManager.retry(caseId, version, {
+        clean: reqBody.clean,
+        wait: reqBody.wait,
+      })
+      if (!result) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
+      }
+      const body = CasePackageActionResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.retry",
+        data: result,
+      })
+      const status =
+        !reqBody.wait &&
+        result.accepted &&
+        result.casePackage.cacheStatus === "downloading"
+          ? 202
+          : 200
+      return c.json(body, status)
+    } catch (err) {
+      return respondError(c, err, "casePackages.retry")
+    }
+  })
+
+  app.post("/v1/case-packages/:caseId/:version/verify", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
+      const { caseId, version } = parseCasePackageParams(c)
+      const allowQuarantine = hasPermission(
+        principal,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      )
+      const result = await casePackageManager.verify(caseId, version, {
+        allowQuarantine,
+      })
+      if (!result) {
+        throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
+      }
+      const body = CasePackageActionResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.verify",
+        data: result,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "casePackages.verify")
+    }
+  })
+
   // --- Studio Multi-Hospital Branding (Logo, Product Name & Institution Subtitle) ---
 
   app.get("/v1/branding", (c) => {
@@ -5102,7 +5363,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     workspaceRegistry,
     operationRegistry,
     viewSessionRegistry,
+    casePackageManager,
     async close() {
+      await casePackageManager.close()
       caseRunner.close()
       for (const cleanup of [...activeSseCleanups]) {
         cleanup()

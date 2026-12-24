@@ -658,9 +658,32 @@ import {
   WorkspaceRestoreInputSchema,
   WorkspaceRestoreOutputSchema,
 } from "./workspace-backup.js"
+import {
+  CasePackageActionDataSchema,
+  CasePackageActionKindSchema,
+  CasePackageActionResponseSchema,
+  CasePackageCacheStatusSchema,
+  CasePackageCountsSchema,
+  CasePackageDetailResponseSchema,
+  CasePackageDetailSchema,
+  CasePackageErrorSchema,
+  CasePackageInitialDisplaySceneSchema,
+  CasePackageListDataSchema,
+  CasePackageListResponseSchema,
+  CasePackagePrepareRequestSchema,
+  CasePackageProgressSchema,
+  CasePackageReferenceMetricSchema,
+  CasePackageRetryRequestSchema,
+  CasePackageSourceKindSchema,
+  CasePackageSummarySchema,
+  CaseSeriesKeySchema,
+  CaseSeriesProgressSchema,
+  CaseSeriesStepStatusSchema,
+} from "./case-packages.js"
 
 export * from "./algorithm-gateway.js"
 export * from "./annotation.js"
+export * from "./case-packages.js"
 export * from "./comments.js"
 export * from "./dicom-decode.js"
 export * from "./exec.js"
@@ -1455,6 +1478,26 @@ export interface ContractJsonSchemas {
     ObservationBundleMetrics: Record<string, unknown>
     VerificationEvidenceBundle: Record<string, unknown>
     ObservationBundleOutput: Record<string, unknown>
+    CasePackageSourceKind: Record<string, unknown>
+    CasePackageCacheStatus: Record<string, unknown>
+    CaseSeriesKey: Record<string, unknown>
+    CaseSeriesStepStatus: Record<string, unknown>
+    CasePackageError: Record<string, unknown>
+    CaseSeriesProgress: Record<string, unknown>
+    CasePackageProgress: Record<string, unknown>
+    CasePackageCounts: Record<string, unknown>
+    CasePackageReferenceMetric: Record<string, unknown>
+    CasePackageInitialDisplayScene: Record<string, unknown>
+    CasePackageSummary: Record<string, unknown>
+    CasePackageDetail: Record<string, unknown>
+    CasePackageActionKind: Record<string, unknown>
+    CasePackagePrepareRequest: Record<string, unknown>
+    CasePackageRetryRequest: Record<string, unknown>
+    CasePackageListData: Record<string, unknown>
+    CasePackageListResponse: Record<string, unknown>
+    CasePackageDetailResponse: Record<string, unknown>
+    CasePackageActionData: Record<string, unknown>
+    CasePackageActionResponse: Record<string, unknown>
   }
 }
 
@@ -3395,6 +3438,74 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       ObservationBundleOutput: z.toJSONSchema(
         ObservationBundleOutputSchema,
+      ) as Record<string, unknown>,
+      CasePackageSourceKind: z.toJSONSchema(
+        CasePackageSourceKindSchema,
+      ) as Record<string, unknown>,
+      CasePackageCacheStatus: z.toJSONSchema(
+        CasePackageCacheStatusSchema,
+      ) as Record<string, unknown>,
+      CaseSeriesKey: z.toJSONSchema(CaseSeriesKeySchema) as Record<
+        string,
+        unknown
+      >,
+      CaseSeriesStepStatus: z.toJSONSchema(
+        CaseSeriesStepStatusSchema,
+      ) as Record<string, unknown>,
+      CasePackageError: z.toJSONSchema(CasePackageErrorSchema) as Record<
+        string,
+        unknown
+      >,
+      CaseSeriesProgress: z.toJSONSchema(CaseSeriesProgressSchema) as Record<
+        string,
+        unknown
+      >,
+      CasePackageProgress: z.toJSONSchema(CasePackageProgressSchema) as Record<
+        string,
+        unknown
+      >,
+      CasePackageCounts: z.toJSONSchema(CasePackageCountsSchema) as Record<
+        string,
+        unknown
+      >,
+      CasePackageReferenceMetric: z.toJSONSchema(
+        CasePackageReferenceMetricSchema,
+      ) as Record<string, unknown>,
+      CasePackageInitialDisplayScene: z.toJSONSchema(
+        CasePackageInitialDisplaySceneSchema,
+      ) as Record<string, unknown>,
+      CasePackageSummary: z.toJSONSchema(CasePackageSummarySchema) as Record<
+        string,
+        unknown
+      >,
+      CasePackageDetail: z.toJSONSchema(CasePackageDetailSchema) as Record<
+        string,
+        unknown
+      >,
+      CasePackageActionKind: z.toJSONSchema(
+        CasePackageActionKindSchema,
+      ) as Record<string, unknown>,
+      CasePackagePrepareRequest: z.toJSONSchema(
+        CasePackagePrepareRequestSchema,
+      ) as Record<string, unknown>,
+      CasePackageRetryRequest: z.toJSONSchema(
+        CasePackageRetryRequestSchema,
+      ) as Record<string, unknown>,
+      CasePackageListData: z.toJSONSchema(CasePackageListDataSchema) as Record<
+        string,
+        unknown
+      >,
+      CasePackageListResponse: z.toJSONSchema(
+        CasePackageListResponseSchema,
+      ) as Record<string, unknown>,
+      CasePackageDetailResponse: z.toJSONSchema(
+        CasePackageDetailResponseSchema,
+      ) as Record<string, unknown>,
+      CasePackageActionData: z.toJSONSchema(
+        CasePackageActionDataSchema,
+      ) as Record<string, unknown>,
+      CasePackageActionResponse: z.toJSONSchema(
+        CasePackageActionResponseSchema,
       ) as Record<string, unknown>,
     },
   }

@@ -26,6 +26,7 @@ import {
   formatLoopbackBaseUrl,
 } from "@medical-spatial/core"
 import { createServerRuntime, type ServerRuntime } from "./app.js"
+import type { CasePackageManifestOverride } from "./case-package-manager.js"
 import {
   AuthManager,
   type IssueCredentialInput,
@@ -56,6 +57,11 @@ export interface EnsureWorkspaceServiceOptions {
   allowedRestoreRoots?: readonly string[]
   caseRoots?: readonly string[]
   caseBundlesDir?: string
+  caseCacheDir?: string
+  bundledCasePacksDir?: string
+  casePackageFetchImpl?: typeof globalThis.fetch
+  casePackageManifestOverrides?: readonly CasePackageManifestOverride[]
+  autoPrepareDefaultCase?: boolean
   localCliProviders?: boolean
   localCliHomeDir?: string
   webDir?: string
@@ -127,6 +133,11 @@ export interface StartMultiWorkspaceServiceOptions {
   allowedRestoreRoots?: readonly string[]
   caseRoots?: readonly string[]
   caseBundlesDir?: string
+  caseCacheDir?: string
+  bundledCasePacksDir?: string
+  casePackageFetchImpl?: typeof globalThis.fetch
+  casePackageManifestOverrides?: readonly CasePackageManifestOverride[]
+  autoPrepareDefaultCase?: boolean
   localCliProviders?: boolean
   localCliHomeDir?: string
   webDir?: string
@@ -331,6 +342,11 @@ export async function ensureWorkspaceService(
     allowedRestoreRoots: options.allowedRestoreRoots,
     caseRoots: options.caseRoots,
     caseBundlesDir: options.caseBundlesDir,
+    caseCacheDir: options.caseCacheDir,
+    bundledCasePacksDir: options.bundledCasePacksDir,
+    casePackageFetchImpl: options.casePackageFetchImpl,
+    casePackageManifestOverrides: options.casePackageManifestOverrides,
+    autoPrepareDefaultCase: options.autoPrepareDefaultCase,
     localCliProviders: options.localCliProviders,
     localCliHomeDir: options.localCliHomeDir,
     webDir: options.webDir,
@@ -472,6 +488,11 @@ export async function startMultiWorkspaceService(
     allowedRestoreRoots: options.allowedRestoreRoots,
     caseRoots: options.caseRoots,
     caseBundlesDir: options.caseBundlesDir,
+    caseCacheDir: options.caseCacheDir,
+    bundledCasePacksDir: options.bundledCasePacksDir,
+    casePackageFetchImpl: options.casePackageFetchImpl,
+    casePackageManifestOverrides: options.casePackageManifestOverrides,
+    autoPrepareDefaultCase: options.autoPrepareDefaultCase,
     localCliProviders: options.localCliProviders,
     localCliHomeDir: options.localCliHomeDir,
     webDir: options.webDir,
