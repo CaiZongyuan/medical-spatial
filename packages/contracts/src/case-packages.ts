@@ -2,7 +2,11 @@ import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
 import { containsNestedLocalFilesystemPath } from "./paths.js"
-import { SceneCamera3DSchema, SceneLayoutModeSchema } from "./scene.js"
+import {
+  HexColorSchema,
+  SceneCamera3DSchema,
+  SceneLayoutModeSchema,
+} from "./scene.js"
 import {
   ArtifactRefSchema,
   SCHEMA_VERSION,
@@ -130,9 +134,10 @@ export const CasePackageInitialSceneSegmentAppearanceSchema = z.looseObject({
   segmentLabel: SafePublicStringSchema,
   visible: z.boolean(),
   opacity: z.number().finite().min(0).max(1),
-  color: SafePublicStringSchema.optional(),
+  color: HexColorSchema.optional(),
   visible3D: z.boolean().optional(),
   opacity3D: z.number().finite().min(0).max(1).optional(),
+  reconstructionOrder: z.number().int().min(1).optional(),
 })
 export type CasePackageInitialSceneSegmentAppearance = z.infer<
   typeof CasePackageInitialSceneSegmentAppearanceSchema
@@ -157,6 +162,10 @@ export const CasePackageInitialDisplaySceneSchema = z
     targetSegmentNumber: z.number().int().min(1).nullable().optional(),
     targetSegmentLabel: SafePublicStringSchema.nullable().optional(),
     camera3D: SceneCamera3DSchema,
+    reconstructionOrder: z
+      .array(z.number().int().min(1))
+      .max(64)
+      .optional(),
     segmentAppearance: z
       .array(CasePackageInitialSceneSegmentAppearanceSchema)
       .min(1),

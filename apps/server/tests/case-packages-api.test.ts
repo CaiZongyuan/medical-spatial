@@ -506,7 +506,7 @@ describe("Versioned Case Package Manager & API (B2)", () => {
       (i) => i.caseId === "default-case-crlm-ct-1005",
     )
     expect(crlm).toBeDefined()
-    expect(crlm!.caseVersion).toBe("1.0.0")
+    expect(crlm!.caseVersion).toBe("1.1.0")
     expect(crlm!.patientId).toBe("CRLM-CT-1005")
     expect(crlm!.isDefault).toBe(true)
     expect(crlm!.isSynthetic).toBe(false)
@@ -545,22 +545,96 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(synth!.licenseId).not.toBe(crlm!.licenseId)
     expect(synth!.attribution).not.toBe(crlm!.attribution)
 
-    // Detail endpoint for CRLM-CT-1005
+    // Detail endpoint for CRLM-CT-1005 v1.1.0 (default)
     const detailResp = await runtime.app.request(
-      "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+      "/v1/case-packages/default-case-crlm-ct-1005/1.1.0",
       { method: "GET", headers },
     )
     expect(detailResp.status).toBe(200)
     const rawDetail = await detailResp.text()
     expect(containsLocalFilesystemPath(rawDetail)).toBe(false)
     const detail = CasePackageDetailResponseSchema.parse(JSON.parse(rawDetail))
+    expect(detail.data.caseVersion).toBe("1.1.0")
     expect(detail.data.publishedAvailable).toBe(false)
     expect(detail.data.initialDisplayScene.windowWidth).toBe(150)
     expect(detail.data.initialDisplayScene.windowLevel).toBe(30)
     expect(detail.data.initialDisplayScene.crosshairVoxel).toEqual([
       124, 167, 87,
     ])
+    expect(detail.data.initialDisplayScene.targetSegmentNumber).toBe(5)
+    expect(detail.data.initialDisplayScene.targetSegmentLabel).toBe("Tumor_1")
+    expect(detail.data.initialDisplayScene.reconstructionOrder).toEqual([
+      1, 5, 3, 4, 2,
+    ])
+    const bySegNum = new Map(
+      detail.data.initialDisplayScene.segmentAppearance.map((s) => [
+        s.segmentNumber,
+        s,
+      ]),
+    )
+    expect(bySegNum.get(1)).toMatchObject({
+      segmentLabel: "Liver",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.34,
+      color: "#C96D53",
+      reconstructionOrder: 1,
+    })
+    expect(bySegNum.get(5)).toMatchObject({
+      segmentLabel: "Tumor_1",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.95,
+      color: "#EAB308",
+      reconstructionOrder: 2,
+    })
+    expect(bySegNum.get(3)).toMatchObject({
+      segmentLabel: "Hepatic",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.85,
+      color: "#3B82F6",
+      reconstructionOrder: 3,
+    })
+    expect(bySegNum.get(4)).toMatchObject({
+      segmentLabel: "Portal",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.85,
+      color: "#9333EA",
+      reconstructionOrder: 4,
+    })
+    expect(bySegNum.get(2)).toMatchObject({
+      segmentLabel: "Liver Remnant",
+      visible: true,
+      visible3D: false,
+      opacity3D: 0.55,
+      color: "#14B8A6",
+      reconstructionOrder: 5,
+    })
     expect(detail.data.licenseNoticeText).toContain("CC BY 4.0")
+
+    // Backward-compatible 1.0.0 detail endpoint remains resolvable with its unmodified 1.0.0 manifest & scene
+    const legacyDetailResp = await runtime.app.request(
+      "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+      { method: "GET", headers },
+    )
+    expect(legacyDetailResp.status).toBe(200)
+    const legacyDetail = CasePackageDetailResponseSchema.parse(
+      await legacyDetailResp.json(),
+    ).data
+    expect(legacyDetail.caseVersion).toBe("1.0.0")
+    expect(legacyDetail.manifestSha256).toBe(
+      "18ddd69845c513fc8ae3fb281ad40257bec1cc28081c1c3d54827282095dc33f",
+    )
+    expect(legacyDetail.manifestSha256).not.toBe(detail.data.manifestSha256)
+    expect(legacyDetail.initialDisplayScene.reconstructionOrder).toBeUndefined()
+    expect(
+      legacyDetail.initialDisplayScene.segmentAppearance[0]?.color,
+    ).toBeUndefined()
+    expect(
+      legacyDetail.initialDisplayScene.segmentAppearance[0]?.visible3D,
+    ).toBeUndefined()
 
     // Preview PNG endpoints return valid PNG buffers with zero local paths
     for (const previewPath of [crlm!.previewUrl, synth!.previewUrl]) {
@@ -1860,7 +1934,8 @@ describe("Versioned Case Package Manager & API (B2)", () => {
       expect(containsLocalFilesystemPath(listRaw), scenario.name).toBe(false)
       const listParsed = CasePackageListResponseSchema.parse(JSON.parse(listRaw))
       const entry = listParsed.data.items.find(
-        (i) => i.caseId === "default-case-crlm-ct-1005",
+        (i) =>
+          i.caseId === "default-case-crlm-ct-1005" && i.caseVersion === "1.0.0",
       )!
       expect(entry.cacheStatus, scenario.name).toBe("corrupt")
       expect(entry.lastError?.code, scenario.name).toBe(scenario.expectedCode)
@@ -1869,7 +1944,7 @@ describe("Versioned Case Package Manager & API (B2)", () => {
 
   it("kicks off non-blocking background preparation when autoPrepareDefaultCase is enabled", async () => {
     const cacheDir = makeTempDir("ms-b2-autoprep-")
-    const fixture = createFixtureCaseOverride("1.0.0")
+    const fixture = createFixtureCaseOverride("1.1.0")
     const gate = createDeferred<void>()
 
     const runtime = createServerRuntime({
@@ -1897,7 +1972,7 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     const initial = CasePackageDetailResponseSchema.parse(
       await (
         await runtime.app.request(
-          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          "/v1/case-packages/default-case-crlm-ct-1005/1.1.0",
           { method: "GET", headers },
         )
       ).json(),
@@ -1911,7 +1986,7 @@ describe("Versioned Case Package Manager & API (B2)", () => {
       const curr = CasePackageDetailResponseSchema.parse(
         await (
           await runtime.app.request(
-            "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+            "/v1/case-packages/default-case-crlm-ct-1005/1.1.0",
             { method: "GET", headers },
           )
         ).json(),
@@ -2126,5 +2201,132 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(finalPrep.data.casePackage.cacheStatus).toBe("ready")
     expect(finalPrep.data.casePackage.publishedAvailable).toBe(true)
     expect(finalPrep.data.casePackage.sourceKind).toBe("remote-tcia-nbia")
+  })
+
+  it("enforces strict per-version scene parity across 1.0.0 and 1.1.0 bundled packs (no cross-version scene stripping)", async () => {
+    const cacheDir = makeTempDir("ms-b4-versioned-cache-")
+    const bundledDir = makeTempDir("ms-b4-versioned-bundled-")
+    const fixtureV100 = createFixtureCaseOverride("1.0.0")
+    const fixtureV110Base = createFixtureCaseOverride("1.1.0")
+    const enrichedV110Scene = {
+      ...VALID_TEST_INITIAL_SCENE,
+      reconstructionOrder: [1, 5],
+      segmentAppearance: [
+        {
+          segmentNumber: 1,
+          segmentLabel: "Liver",
+          visible: true,
+          opacity: 0.35,
+          color: "#C96D53",
+          visible3D: true,
+          opacity3D: 0.34,
+          reconstructionOrder: 1,
+        },
+        {
+          segmentNumber: 5,
+          segmentLabel: "Tumor_1",
+          visible: true,
+          opacity: 0.65,
+          color: "#EAB308",
+          visible3D: true,
+          opacity3D: 0.95,
+          reconstructionOrder: 2,
+        },
+      ],
+    }
+    const fixtureV110 = {
+      ...fixtureV110Base,
+      override: {
+        ...fixtureV110Base.override,
+        initialDisplayScene: enrichedV110Scene,
+      },
+    }
+
+    // Write valid 1.0.0 bundled pack (with 1.0.0 scene) AND valid 1.1.0 bundled pack (with 1.1.0 scene)
+    writeValidBundledPack(bundledDir, fixtureV100)
+    const v110PackDir = writeValidBundledPack(bundledDir, fixtureV110)
+    const v110SceneBuf = Buffer.from(
+      `${JSON.stringify(enrichedV110Scene, null, 2)}\n`,
+      "utf8",
+    )
+    writeFileSync(join(v110PackDir, "initial-display-scene.json"), v110SceneBuf)
+    const v110ManifestPath = join(v110PackDir, "pack-manifest.json")
+    const v110Manifest = JSON.parse(readFileSync(v110ManifestPath, "utf8"))
+    v110Manifest.initialDisplayScene = enrichedV110Scene
+    v110Manifest.files.initialDisplayScene = {
+      relativePath: "initial-display-scene.json",
+      byteLength: v110SceneBuf.byteLength,
+      sha256: sha256(v110SceneBuf),
+    }
+    writeFileSync(v110ManifestPath, `${JSON.stringify(v110Manifest, null, 2)}\n`)
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      bundledCasePacksDir: bundledDir,
+      casePackageManifestOverrides: [fixtureV100.override, fixtureV110.override],
+    })
+    cleanups.push(() => runtime.close())
+    const headers = issueHeaders(runtime)
+
+    // Both 1.0.0 and 1.1.0 boot cleanly to ready
+    const d100 = CasePackageDetailResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers },
+        )
+      ).json(),
+    ).data
+    expect(d100.cacheStatus).toBe("ready")
+    expect(d100.initialDisplayScene.segmentAppearance[0]?.opacity3D).toBeUndefined()
+
+    const d110 = CasePackageDetailResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.1.0",
+          { method: "GET", headers },
+        )
+      ).json(),
+    ).data
+    expect(d110.cacheStatus).toBe("ready")
+    expect(d110.initialDisplayScene.segmentAppearance[0]?.opacity3D).toBe(0.34)
+    expect(d110.lastKnownGoodVersion).toBe("1.1.0")
+
+    // Replacing 1.1.0 pack's initial-display-scene.json with a legacy 1.0.0 scene (even updating pack-manifest digest!)
+    // MUST fail strict per-version parity (FILE_DIGEST_MISMATCH) while preserving 1.0.0 as lastKnownGoodVersion!
+    const strippedSceneBuf = Buffer.from(
+      `${JSON.stringify(VALID_TEST_INITIAL_SCENE, null, 2)}\n`,
+      "utf8",
+    )
+    writeFileSync(join(v110PackDir, "initial-display-scene.json"), strippedSceneBuf)
+    v110Manifest.initialDisplayScene = VALID_TEST_INITIAL_SCENE
+    v110Manifest.files.initialDisplayScene = {
+      relativePath: "initial-display-scene.json",
+      byteLength: strippedSceneBuf.byteLength,
+      sha256: sha256(strippedSceneBuf),
+    }
+    writeFileSync(v110ManifestPath, `${JSON.stringify(v110Manifest, null, 2)}\n`)
+
+    const rt2 = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: makeTempDir("ms-b4-strict-parity-cache-"),
+      bundledCasePacksDir: bundledDir,
+      casePackageManifestOverrides: [fixtureV100.override, fixtureV110.override],
+    })
+    cleanups.push(() => rt2.close())
+    const d110Tampered = CasePackageDetailResponseSchema.parse(
+      await (
+        await rt2.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.1.0",
+          { method: "GET", headers: issueHeaders(rt2) },
+        )
+      ).json(),
+    ).data
+    expect(d110Tampered.cacheStatus).toBe("corrupt")
+    expect(d110Tampered.lastError?.code).toBe("FILE_DIGEST_MISMATCH")
+    expect(d110Tampered.lastKnownGoodVersion).toBe("1.0.0")
   })
 })

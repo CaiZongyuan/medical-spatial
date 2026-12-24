@@ -42,6 +42,7 @@ import {
   isDistanceTool,
   mapImagePixelToLocalPoint,
   mapLocalPointToImagePixel,
+  parseHexColorRgb,
   pickPointLPSOnPlane,
   planePixelToVoxel,
   planePixelToWorldLPS,
@@ -58,6 +59,9 @@ export interface ViewportSegmentLayer {
   readonly visible: boolean
   readonly opacity: number
   readonly colorRgb: readonly [number, number, number]
+  readonly color?: string
+  readonly visible3D?: boolean
+  readonly opacity3D?: number
 }
 
 export interface StrokeCommitPayload {
@@ -518,7 +522,7 @@ export function MedicalMprViewport({
               sliceIndex,
             )
             if (!mask) continue
-            const [r, g, b] = layer.colorRgb
+            const [r, g, b] = parseHexColorRgb(layer.color) ?? layer.colorRgb
             const isSelected = layer.segmentId === selectedSegmentId
             const fillAlpha =
               overlayRenderMode === "contour"

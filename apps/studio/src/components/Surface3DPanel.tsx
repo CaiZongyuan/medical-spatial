@@ -3,6 +3,7 @@ import {
   AlertTriangleIcon,
   BoxIcon,
   HistoryIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
 } from "lucide-react"
 import type { ArtifactRef, SceneCamera3D, Vec3 } from "@medical-spatial/contracts"
@@ -16,10 +17,12 @@ import type { ViewportSegmentLayer } from "@/components/MedicalMprViewport"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { formatArtifactRef } from "@/lib/studio-core"
+import { parseHexColorRgb } from "@/lib/studio-mpr-geometry"
 import {
   type StudioFormalMeshRecord,
   isArtifactRefHistorical,
 } from "@/lib/studio-spatial-controller"
+import type { SurfaceQueueItemState } from "@/lib/studio-surface-queue"
 
 export interface Surface3DPanelProps {
   readonly activeSourceRef: ArtifactRef | null
@@ -39,6 +42,10 @@ export interface Surface3DPanelProps {
   readonly onSurfaceStyleChange?: (style: SurfaceRenderStyle) => void
   readonly shellOpacityPct?: number
   readonly onShellOpacityPctChange?: (pct: number) => void
+  readonly queueItems?: readonly SurfaceQueueItemState[]
+  readonly onRetryQueueSegment?: (segmentId: string) => void
+  readonly meshHydrationError?: string | null
+  readonly onRetryMeshHydration?: () => void
 }
 
 const CAMERA_PRESETS: ReadonlyArray<{
@@ -64,6 +71,17 @@ const SURFACE_STYLES: ReadonlyArray<{
   { id: "wireframe", label: "线框" },
 ]
 
+const DEFAULT_SURFACE_RGB: readonly [number, number, number] = [214, 108, 72]
+
+function resolveLayerColorRgb(
+  layer: ViewportSegmentLayer | undefined,
+): [number, number, number] {
+  const parsedHex = parseHexColorRgb(layer?.color)
+  if (parsedHex) return [parsedHex[0], parsedHex[1], parsedHex[2]]
+  if (layer) return [layer.colorRgb[0], layer.colorRgb[1], layer.colorRgb[2]]
+  return [DEFAULT_SURFACE_RGB[0], DEFAULT_SURFACE_RGB[1], DEFAULT_SURFACE_RGB[2]]
+}
+
 export function Surface3DPanel({
   activeSourceRef,
   displayedMesh,
@@ -82,6 +100,10 @@ export function Surface3DPanel({
   onSurfaceStyleChange,
   shellOpacityPct: controlledShellOpacityPct,
   onShellOpacityPctChange,
+  queueItems = [],
+  onRetryQueueSegment,
+  meshHydrationError = null,
+  onRetryMeshHydration,
 }: Surface3DPanelProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null)
   const viewportRef = React.useRef<Surface3DViewport | null>(null)
@@ -146,28 +168,78 @@ export function Surface3DPanel({
     }
   }, [webglProbeEpoch])
 
+  const layerById = React.useMemo(
+    () => new Map(segmentLayers.map((l) => [l.segmentId, l])),
+    [segmentLayers],
+  )
+
   // Build visible surface set: if inspecting a specific historical mesh, show it prominently;
-  // otherwise show all latest loaded meshes matching current segment visibility/opacity!
+  // otherwise select per-segment meshes strictly pinned to activeSourceRef (preferring queue-matched
+  // mesh keys when present) so resuming @2 when @3 exists NEVER leaks @3 surfaces!
   const surfacesToRender = React.useMemo(() => {
-    const layerById = new Map(segmentLayers.map((l) => [l.segmentId, l]))
     const selectedList: StudioFormalMeshRecord[] = []
 
     if (displayedMesh && isInspectedHistorical) {
       selectedList.push(displayedMesh)
     } else {
+      const queueMeshKeyBySeg = new Map<string, string>()
+      for (const item of queueItems) {
+        if (item.status === "ready" && item.meshRef) {
+          queueMeshKeyBySeg.set(
+            item.segmentId,
+            `${item.meshRef.id}@${item.meshRef.revision}`,
+          )
+        }
+      }
+
       const bySeg = new Map<string, StudioFormalMeshRecord>()
       for (const m of allLoadedMeshes) {
         if (!meshGeometryByKey[m.key]) continue
-        const existing = bySeg.get(m.segmentId)
-        if (
-          !existing ||
-          m.sourceSegmentation.revision > existing.sourceSegmentation.revision
-        ) {
-          bySeg.set(m.segmentId, m)
+        if (activeSourceRef) {
+          if (
+            m.sourceSegmentation.id !== activeSourceRef.id ||
+            m.sourceSegmentation.revision !== activeSourceRef.revision
+          ) {
+            continue
+          }
+          const pinnedKey = queueMeshKeyBySeg.get(m.segmentId)
+          const existing = bySeg.get(m.segmentId)
+          if (pinnedKey) {
+            if (m.key === pinnedKey) {
+              bySeg.set(m.segmentId, m)
+            } else if (!existing) {
+              bySeg.set(m.segmentId, m)
+            }
+          } else if (!existing || m.computedAt > existing.computedAt) {
+            bySeg.set(m.segmentId, m)
+          }
+        } else {
+          const existing = bySeg.get(m.segmentId)
+          if (
+            !existing ||
+            m.sourceSegmentation.revision > existing.sourceSegmentation.revision
+          ) {
+            bySeg.set(m.segmentId, m)
+          }
         }
       }
+
       if (displayedMesh && meshGeometryByKey[displayedMesh.key]) {
-        bySeg.set(displayedMesh.segmentId, displayedMesh)
+        if (!activeSourceRef) {
+          bySeg.set(displayedMesh.segmentId, displayedMesh)
+        } else if (
+          displayedMesh.sourceSegmentation.id === activeSourceRef.id &&
+          displayedMesh.sourceSegmentation.revision === activeSourceRef.revision
+        ) {
+          bySeg.set(displayedMesh.segmentId, displayedMesh)
+        } else if (
+          bySeg.size === 0 &&
+          displayedMesh.sourceSegmentation.id === activeSourceRef.id &&
+          displayedMesh.sourceSegmentation.revision < activeSourceRef.revision
+        ) {
+          // Historical fallback only when older revision < activeSourceRef (never newer > activeSourceRef)
+          bySeg.set(displayedMesh.segmentId, displayedMesh)
+        }
       }
       selectedList.push(...bySeg.values())
     }
@@ -177,18 +249,15 @@ export function Surface3DPanel({
         const geom = meshGeometryByKey[rec.key]
         if (!geom || geom.triangleCount === 0) return null
         const layer = layerById.get(rec.segmentId)
-        const isPrimary = displayedMesh?.key === rec.key
-        const rgb: [number, number, number] = layer
-          ? [layer.colorRgb[0], layer.colorRgb[1], layer.colorRgb[2]]
-          : [214, 108, 72]
+        const rgb = resolveLayerColorRgb(layer)
+        const visible3D = layer ? (layer.visible3D ?? layer.visible) : true
+        const opacity3D = layer ? (layer.opacity3D ?? layer.opacity) : 0.45
         return {
           segmentNumber: rec.segmentNumber,
           label: `${rec.label} (${rec.meshRef.id}@${rec.meshRef.revision})`,
           colorRgb: rgb,
-          visible: layer ? layer.visible : true,
-          opacity: isPrimary
-            ? Math.max(0.75, layer?.opacity ?? 0.85)
-            : (layer?.opacity ?? 0.45),
+          visible: visible3D,
+          opacity: opacity3D,
           vertices: geom.vertices,
           normals: geom.normals,
           indices: geom.indices,
@@ -203,25 +272,26 @@ export function Surface3DPanel({
         }
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
-  }, [displayedMesh, isInspectedHistorical, allLoadedMeshes, meshGeometryByKey, segmentLayers])
+  }, [
+    activeSourceRef,
+    displayedMesh,
+    isInspectedHistorical,
+    allLoadedMeshes,
+    meshGeometryByKey,
+    layerById,
+    queueItems,
+  ])
 
-  // Upload surfaces to WebGL2 viewport whenever geometry or layer visibility changes
+  // Upload surfaces to WebGL2 viewport whenever geometry or layer visibility/opacity/color changes
+  // (strictly decoupled from cameraOrbit so late-arriving meshes NEVER overwrite user camera orbit!)
   React.useEffect(() => {
     const vp = viewportRef.current
     if (!vp) return
     vp.setSurfaces(surfacesToRender)
-    vp.setCameraOrbit(
-      cameraOrbit.azimuthRad,
-      cameraOrbit.elevationRad,
-      cameraOrbit.zoomFactor,
-    )
-    if (crosshairWorldLPS) {
-      vp.setCrosshairLPS(crosshairWorldLPS)
-    }
     setGpuBytes(vp.getGpuBytes())
-  }, [surfacesToRender, cameraOrbit, crosshairWorldLPS])
+  }, [surfacesToRender, webglProbeEpoch])
 
-  // Keep camera orbit in sync on external restore (e.g. Scene 1 / Scene 2 reopen)
+  // Keep camera orbit in sync on mount, preset click, or external scene restore
   React.useEffect(() => {
     const vp = viewportRef.current
     if (!vp) return
@@ -230,14 +300,19 @@ export function Surface3DPanel({
       cameraOrbit.elevationRad,
       cameraOrbit.zoomFactor,
     )
-  }, [cameraOrbit.azimuthRad, cameraOrbit.elevationRad, cameraOrbit.zoomFactor])
+  }, [
+    cameraOrbit.azimuthRad,
+    cameraOrbit.elevationRad,
+    cameraOrbit.zoomFactor,
+    webglProbeEpoch,
+  ])
 
   // Keep 3D LPS crosshair synchronized with MPR crosshair
   React.useEffect(() => {
     const vp = viewportRef.current
     if (!vp) return
     vp.setCrosshairLPS(crosshairWorldLPS)
-  }, [crosshairWorldLPS])
+  }, [crosshairWorldLPS, webglProbeEpoch])
 
   // Keep 3D Fresnel style & shell opacity synced with WebGL2 Core engine
   React.useEffect(() => {
@@ -245,11 +320,15 @@ export function Surface3DPanel({
     if (!vp) return
     vp.setSurfaceStyle(surfaceStyle)
     vp.setShellOpacityScale(shellOpacityPct / 100)
-  }, [surfaceStyle, shellOpacityPct, webglActive])
+  }, [surfaceStyle, shellOpacityPct, webglActive, webglProbeEpoch])
 
   const meshIsHistorical = displayedMesh
     ? isArtifactRefHistorical(displayedMesh.sourceSegmentation, activeSourceRef)
     : false
+  const visible3DSurfaceCount = surfacesToRender.filter((s) => s.visible).length
+  const queueBusy = queueItems.some(
+    (item) => item.status === "running" || item.status === "queued",
+  )
 
   return (
     <div
@@ -270,6 +349,7 @@ export function Surface3DPanel({
       data-camera-elevation={cameraOrbit.elevationRad.toFixed(3)}
       data-camera-zoom={cameraOrbit.zoomFactor.toFixed(3)}
       data-rendered-surfaces={String(surfacesToRender.length)}
+      data-visible-3d-surfaces={String(visible3DSurfaceCount)}
     >
       {/* Top Compact 3D Provenance & Camera Bar (outside WebGL canvas -> zero occlusion!) */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-medical-canvas-border bg-medical-canvas-elevated px-2.5 py-1 text-[11px]">
@@ -434,16 +514,113 @@ export function Surface3DPanel({
               <Button
                 type="button"
                 size="xs"
-                disabled={isReconstructing}
+                disabled={isReconstructing || queueBusy}
                 onClick={onTriggerReconstruct}
                 data-testid="surface-3d-quick-reconstruct-btn"
               >
-                {isReconstructing ? "重建中…" : "重建当前对象正式 3D 表面"}
+                {isReconstructing || queueBusy
+                  ? "重建中…"
+                  : "重建当前对象正式 3D 表面"}
               </Button>
             ) : null}
           </div>
         ) : null}
       </div>
+
+      {/* Transient mesh-inventory lookup failure banner (fail-closed: prevents redundant 3D rebuilds) */}
+      {meshHydrationError ? (
+        <div
+          className="flex items-center justify-between gap-2 border-t border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[10px] text-amber-200"
+          data-testid="surface-hydration-error-banner"
+        >
+          <span className="truncate">{meshHydrationError}</span>
+          {onRetryMeshHydration ? (
+            <button
+              type="button"
+              data-testid="surface-hydration-retry-btn"
+              onClick={onRetryMeshHydration}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-300/40 bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-100 hover:bg-amber-500/35"
+            >
+              <RefreshCwIcon className="size-2.5" aria-hidden="true" />
+              重新检查
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Ordered Background 3D Surface Queue Status & Inline Retry Bar (outside WebGL canvas -> zero occlusion) */}
+      {queueItems.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center gap-1.5 border-t border-medical-canvas-border bg-medical-canvas-elevated/90 px-2.5 py-1 text-[10px]"
+          data-testid="surface-3d-queue-strip"
+        >
+          {queueItems.map((item) => {
+            const rgb = resolveLayerColorRgb(layerById.get(item.segmentId))
+            const swatch = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`
+            const statusText =
+              item.status === "running"
+                ? "重建中…"
+                : item.status === "queued"
+                  ? "排队中"
+                  : item.status === "ready"
+                    ? item.reused
+                      ? "复用"
+                      : "就绪"
+                    : "失败"
+            const statusClass =
+              item.status === "failed"
+                ? "border-destructive/50 bg-destructive/15 text-red-200"
+                : item.status === "running"
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : item.status === "ready"
+                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                    : "border-white/10 bg-white/5 text-medical-canvas-muted"
+
+            return (
+              <div
+                key={item.segmentId}
+                data-testid={`surface-queue-item-${item.segmentId}`}
+                data-queue-status={item.status}
+                data-queue-reused={item.reused ? "true" : "false"}
+                className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 ${statusClass}`}
+              >
+                <span
+                  className="inline-block size-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: swatch }}
+                />
+                <span className="truncate font-medium">
+                  #{item.segmentNumber} {item.label}
+                </span>
+                <span className="shrink-0 opacity-85">{statusText}</span>
+                {item.status === "failed" ? (
+                  <>
+                    {item.errorMessage ? (
+                      <span
+                        className="max-w-[180px] truncate text-[9.5px] text-red-200/90"
+                        title={item.errorMessage}
+                        data-testid={`surface-queue-error-${item.segmentId}`}
+                      >
+                        · {item.errorMessage}
+                      </span>
+                    ) : null}
+                    {onRetryQueueSegment ? (
+                      <button
+                        type="button"
+                        data-testid={`surface-queue-retry-${item.segmentId}`}
+                        onClick={() => onRetryQueueSegment(item.segmentId)}
+                        className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 rounded border border-red-300/40 bg-red-500/20 px-1 py-0 text-[9.5px] font-medium text-red-100 hover:bg-red-500/35"
+                      >
+                        <RefreshCwIcon className="size-2.5" aria-hidden="true" />
+                        重试
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
+      ) : null}
 
       {/* Bottom Compact Provenance & Orbit Footer */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-medical-canvas-border bg-medical-canvas-elevated px-2.5 py-1 font-mono text-[10px] text-medical-canvas-muted">

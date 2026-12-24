@@ -16,6 +16,7 @@ import {
   ProjectCreateOutputSchema,
   SCHEMA_VERSION,
   SceneSaveOutputSchema,
+  type SceneSegmentAppearance,
   SegmentationImportOutputSchema,
   StudyImportOutputSchema,
   isProjectAllowedForPrincipal,
@@ -1145,24 +1146,41 @@ export class CasePackageInstantiator {
 
           const preset = detail.initialDisplayScene
           const mappedAppearance = preset.segmentAppearance
-            .map((item) => {
+            .map((item): SceneSegmentAppearance | null => {
               const mappedId = segmentNumberMap[String(item.segmentNumber)]
               if (!mappedId) return null
               return {
                 segmentId: mappedId,
                 visible: item.visible,
                 opacity: item.opacity,
+                ...(item.color !== undefined ? { color: item.color } : {}),
+                ...(item.visible3D !== undefined
+                  ? { visible3D: item.visible3D }
+                  : {}),
+                ...(item.opacity3D !== undefined
+                  ? { opacity3D: item.opacity3D }
+                  : {}),
               }
             })
             .filter(
-              (
-                entry,
-              ): entry is {
-                segmentId: string
-                visible: boolean
-                opacity: number
-              } => entry !== null,
+              (entry): entry is SceneSegmentAppearance => entry !== null,
             )
+
+          const derivedReconstructionOrder =
+            preset.reconstructionOrder && preset.reconstructionOrder.length > 0
+              ? [...preset.reconstructionOrder]
+              : preset.segmentAppearance.some(
+                    (item) => item.reconstructionOrder !== undefined,
+                  )
+                ? [...preset.segmentAppearance]
+                    .sort(
+                      (a, b) =>
+                        (a.reconstructionOrder ?? Number.MAX_SAFE_INTEGER) -
+                          (b.reconstructionOrder ?? Number.MAX_SAFE_INTEGER) ||
+                        a.segmentNumber - b.segmentNumber,
+                    )
+                    .map((item) => item.segmentNumber)
+                : undefined
 
           const selectedSegmentId =
             (preset.targetSegmentNumber !== undefined &&
@@ -1207,6 +1225,9 @@ export class CasePackageInstantiator {
                 selectedSegmentId,
                 camera3D: preset.camera3D,
                 segmentAppearance: mappedAppearance,
+                ...(derivedReconstructionOrder
+                  ? { reconstructionOrder: derivedReconstructionOrder }
+                  : {}),
               },
             },
           })
