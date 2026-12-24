@@ -1,7 +1,9 @@
 import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
 import { JobRecordSchema } from "./operations.js"
+import { containsNestedLocalFilesystemPath } from "./paths.js"
 import { ProjectImportProvenanceRecordSchema } from "./project-package.js"
+import { SceneViewportStateSchema } from "./scene.js"
 import { WORKSPACE_SCOPE_SENTINEL } from "./service.js"
 import {
   ArtifactRefSchema,
@@ -11,6 +13,7 @@ import {
 import {
   ArtifactKindSchema,
   ArtifactRecordSchema,
+  ProjectCaseOriginSchema,
   ProjectRecordSchema,
   ProvenanceSchema,
   RevisionRecordSchema,
@@ -50,6 +53,7 @@ export const ProjectSummarySchema = z.looseObject({
   name: SafePublicTextSchema,
   artifactCount: z.number().int().nonnegative(),
   entrySceneRef: ArtifactRefSchema.nullable(),
+  caseOrigin: ProjectCaseOriginSchema.nullable().optional(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 })
@@ -208,4 +212,100 @@ export const ArtifactRevisionDetailResponseSchema = z.looseObject({
 })
 export type ArtifactRevisionDetailResponse = z.infer<
   typeof ArtifactRevisionDetailResponseSchema
+>
+
+// --- Cross-Port Authoritative Workspace Resume Records (B3 / v11) ---
+
+const NO_RESUME_LOCAL_PATH_ERROR =
+  "Workspace resume record payload must not leak local filesystem paths."
+
+export const ResumeDraftStatusSchema = z.enum([
+  "open",
+  "submitted",
+  "closed",
+  "missing",
+])
+export type ResumeDraftStatus = z.infer<typeof ResumeDraftStatusSchema>
+
+export const WorkspaceResumeRecordSchema = z
+  .looseObject({
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    workspaceId: SafeIdSchema,
+    actorId: SafeIdSchema,
+    projectId: SafeIdSchema,
+    volumeRef: ArtifactRefSchema,
+    segmentationRef: ArtifactRefSchema.nullable().default(null),
+    draftId: SafeIdSchema.nullable().default(null),
+    draftHeadRevision: z.number().int().min(1).nullable().default(null),
+    draftStatus: ResumeDraftStatusSchema.nullable().optional().default(null),
+    activeModuleId: SafeIdSchema.nullable().default(null),
+    viewportState: SceneViewportStateSchema.nullable().default(null),
+    linkedMeshRefs: z.array(ArtifactRefSchema).max(64).default([]),
+    linkedMeasurementRefs: z.array(ArtifactRefSchema).max(64).default([]),
+    latestSegmentationRevision: z
+      .number()
+      .int()
+      .min(1)
+      .nullable()
+      .optional()
+      .default(null),
+    revisionStale: z.boolean().default(false),
+    updatedAt: z.iso.datetime(),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: NO_RESUME_LOCAL_PATH_ERROR,
+  })
+export type WorkspaceResumeRecord = z.infer<typeof WorkspaceResumeRecordSchema>
+
+export const WorkspaceResumeRecordPutRequestSchema = z
+  .looseObject({
+    volumeRef: ArtifactRefSchema,
+    segmentationRef: ArtifactRefSchema.nullable().optional().default(null),
+    draftId: SafeIdSchema.nullable().optional().default(null),
+    draftHeadRevision: z.number().int().min(1).nullable().optional().default(null),
+    activeModuleId: SafeIdSchema.nullable().optional().default(null),
+    viewportState: SceneViewportStateSchema.nullable().optional().default(null),
+    linkedMeshRefs: z.array(ArtifactRefSchema).max(64).optional().default([]),
+    linkedMeasurementRefs: z
+      .array(ArtifactRefSchema)
+      .max(64)
+      .optional()
+      .default([]),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: NO_RESUME_LOCAL_PATH_ERROR,
+  })
+export type WorkspaceResumeRecordPutRequest = z.infer<
+  typeof WorkspaceResumeRecordPutRequestSchema
+>
+export type WorkspaceResumeRecordPutInput = z.input<
+  typeof WorkspaceResumeRecordPutRequestSchema
+>
+
+export const WorkspaceResumeRecordListDataSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  items: z.array(WorkspaceResumeRecordSchema),
+  totalCount: z.number().int().nonnegative(),
+})
+export type WorkspaceResumeRecordListData = z.infer<
+  typeof WorkspaceResumeRecordListDataSchema
+>
+
+export const WorkspaceResumeRecordListResponseSchema = z.looseObject({
+  ok: z.literal(true),
+  operationId: SafeIdSchema.optional(),
+  data: WorkspaceResumeRecordListDataSchema,
+})
+export type WorkspaceResumeRecordListResponse = z.infer<
+  typeof WorkspaceResumeRecordListResponseSchema
+>
+
+export const WorkspaceResumeRecordPutResponseSchema = z.looseObject({
+  ok: z.literal(true),
+  operationId: SafeIdSchema.optional(),
+  data: WorkspaceResumeRecordSchema,
+})
+export type WorkspaceResumeRecordPutResponse = z.infer<
+  typeof WorkspaceResumeRecordPutResponseSchema
 >

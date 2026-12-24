@@ -14,6 +14,8 @@ import {
   type AuthPrincipal,
   CasePackageActionResponseSchema,
   CasePackageDetailResponseSchema,
+  CasePackageInstantiateRequestSchema,
+  CasePackageInstantiateResponseSchema,
   CasePackageListResponseSchema,
   CasePackagePrepareRequestSchema,
   CasePackageRetryRequestSchema,
@@ -50,6 +52,9 @@ import {
   ViewShareGrantResponseSchema,
   WORKSPACE_SCOPE_SENTINEL,
   type WorkspaceEvent,
+  WorkspaceResumeRecordListResponseSchema,
+  WorkspaceResumeRecordPutRequestSchema,
+  WorkspaceResumeRecordPutResponseSchema,
   exportContractJsonSchemas,
   resolveAuthorizedProjectIds,
   sanitizePublicMessage,
@@ -106,6 +111,10 @@ import {
   CasePackageManager,
   type CasePackageManifestOverride,
 } from "./case-package-manager.js"
+import {
+  CasePackageInstantiator,
+  type CasePackageInstantiatorFaultHooks,
+} from "./case-package-instantiator.js"
 import { CaseScriptRunner, type WorkspaceProjectLookupItem } from "./case-runner.js"
 import {
   registerM0ProbeRoutes,
@@ -159,6 +168,7 @@ export interface ServerAppOptions {
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
   getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
+  getCaseInstantiateFaultHooks?: () => CasePackageInstantiatorFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -175,6 +185,7 @@ export interface ServerRuntime {
   operationRegistry: OperationRegistry
   viewSessionRegistry: LiveViewSessionRegistry
   casePackageManager: CasePackageManager
+  casePackageInstantiator: CasePackageInstantiator
   close(): Promise<void>
 }
 
@@ -720,8 +731,28 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       ...(options.casePackageManifestOverrides
         ? { manifestOverrides: options.casePackageManifestOverrides }
         : {}),
+      countAssociatedProjects: (caseId, caseVersion) => {
+        let total = 0
+        for (const wsId of workspaceRegistry.listWorkspaceIds()) {
+          try {
+            total += workspaceRegistry
+              .getMountedWorkspace(wsId)
+              .store.countProjectsByCaseOrigin(caseId, caseVersion)
+          } catch {
+            // ignore unmounted workspace during count
+          }
+        }
+        return total
+      },
       autoPrepareDefaultCase,
     })
+
+  const casePackageInstantiator = new CasePackageInstantiator({
+    casePackageManager,
+    workspaceRegistry,
+    operationRegistry,
+    getFaultHooks: options.getCaseInstantiateFaultHooks,
+  })
 
   const localCliEnabled =
     options.localCliProviders ??
@@ -832,7 +863,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     "/v1/*",
     cors({
       origin: (origin) => (isAllowedLoopbackOrigin(origin) ? origin : ""),
-      allowMethods: ["GET", "POST", "OPTIONS"],
+      allowMethods: ["GET", "POST", "PUT", "OPTIONS"],
       allowHeaders: [
         "Content-Type",
         "Authorization",
@@ -5128,6 +5159,29 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     return parsed.data
   }
 
+  const makeAuthorizedCaseProjectCounter = (principal: AuthPrincipal) => {
+    return (caseId: string, caseVersion: string): number => {
+      let total = 0
+      for (const wsId of workspaceRegistry.listWorkspaceIds()) {
+        if (!isWorkspaceAllowed(principal, wsId)) continue
+        const allowed = resolveAuthorizedProjectIds(principal, wsId)
+        if (allowed !== "all" && allowed.length === 0) continue
+        try {
+          total += workspaceRegistry
+            .getMountedWorkspace(wsId)
+            .store.countProjectsByCaseOrigin(
+              caseId,
+              caseVersion,
+              allowed === "all" ? undefined : allowed,
+            )
+        } catch {
+          // ignore unmounted workspace during authorized count
+        }
+      }
+      return total
+    }
+  }
+
   app.get("/v1/case-packages", (c) => {
     c.header("Cache-Control", "no-store")
     try {
@@ -5136,7 +5190,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const body = CasePackageListResponseSchema.parse({
         ok: true,
         operationId: "casePackages.list",
-        data: casePackageManager.list(),
+        data: casePackageManager.list({
+          countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
+        }),
       })
       return c.json(body, 200)
     } catch (err) {
@@ -5150,7 +5206,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const principal = authenticate(c, authManager)
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
       const { caseId, version } = parseCasePackageParams(c)
-      const detail = casePackageManager.get(caseId, version)
+      const detail = casePackageManager.get(caseId, version, {
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
+      })
       if (!detail) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
       }
@@ -5198,6 +5256,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const reqBody = await parseOptionalJsonBody(c, CasePackagePrepareRequestSchema)
       const result = await casePackageManager.prepare(caseId, version, {
         wait: reqBody.wait,
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
       })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
@@ -5225,7 +5284,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const principal = authenticate(c, authManager)
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       const { caseId, version } = parseCasePackageParams(c)
-      const result = await casePackageManager.pause(caseId, version)
+      const result = await casePackageManager.pause(caseId, version, {
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
+      })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
       }
@@ -5250,6 +5311,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const result = await casePackageManager.retry(caseId, version, {
         clean: reqBody.clean,
         wait: reqBody.wait,
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
       })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
@@ -5283,6 +5345,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       )
       const result = await casePackageManager.verify(caseId, version, {
         allowQuarantine,
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
       })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
@@ -5295,6 +5358,229 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       return c.json(body, 200)
     } catch (err) {
       return respondError(c, err, "casePackages.verify")
+    }
+  })
+
+  async function parseRequiredJsonBody<T>(
+    c: Context,
+    schema: SafeParseSchema<T>,
+    fallbackMessage: string,
+  ): Promise<T> {
+    const rawText = await c.req.text()
+    let rawJson: unknown
+    try {
+      rawJson = JSON.parse(rawText)
+    } catch {
+      throw new CoreStoreError("INVALID_ARGUMENT", "Request body must be valid JSON.")
+    }
+    const parsed = schema.safeParse(rawJson)
+    if (!parsed.success) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        sanitizePublicMessage(
+          parsed.error.issues[0]?.message ?? fallbackMessage,
+          fallbackMessage,
+        ),
+      )
+    }
+    return parsed.data
+  }
+
+  function assertNotCommentGrantScoped(
+    principal: AuthPrincipal,
+    reason: string,
+    message: string,
+  ): void {
+    if (
+      typeof principal.commentGrantId === "string" &&
+      principal.commentGrantId.trim().length > 0
+    ) {
+      throw new AuthError(403, "PERMISSION_DENIED", message, {
+        details: { reason },
+      })
+    }
+  }
+
+  app.post("/v1/case-packages/:caseId/:version/instantiate", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertNotCommentGrantScoped(
+        principal,
+        "COMMENT_GRANT_INSTANTIATE_FORBIDDEN",
+        `Comment-grant-scoped principal "${principal.actorId}" cannot instantiate case packages.`,
+      )
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.PROJECT_WRITE)
+      assertGlobalPermission(principal, SERVICE_PERMISSIONS.ARTIFACT_WRITE)
+
+      const { caseId, version } = parseCasePackageParams(c)
+      const reqBody = await parseRequiredJsonBody(
+        c,
+        CasePackageInstantiateRequestSchema,
+        "Instantiate request payload failed schema validation.",
+      )
+      assertWorkspacePermission(
+        principal,
+        reqBody.workspaceId,
+        SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      )
+      assertWorkspacePermission(
+        principal,
+        reqBody.workspaceId,
+        SERVICE_PERMISSIONS.PROJECT_WRITE,
+      )
+      assertWorkspacePermission(
+        principal,
+        reqBody.workspaceId,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      )
+      if (
+        reqBody.resumeProjectId &&
+        !isProjectAllowed(principal, reqBody.workspaceId, reqBody.resumeProjectId)
+      ) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized to resume setup on project "${reqBody.resumeProjectId}".`,
+          {
+            details: {
+              workspaceId: reqBody.workspaceId,
+              projectId: reqBody.resumeProjectId,
+            },
+          },
+        )
+      }
+
+      const data = await casePackageInstantiator.instantiate({
+        principal,
+        caseId,
+        caseVersion: version,
+        request: reqBody,
+      })
+      const body = CasePackageInstantiateResponseSchema.parse({
+        ok: true,
+        operationId: "casePackages.instantiate",
+        data,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "casePackages.instantiate")
+    }
+  })
+
+  // --- Cross-Port Authoritative Workspace Resume Records (B3 / v11) ---
+
+  app.get("/v1/workspaces/:wsId/resume-records", (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      const wsId = parseConcreteResourceId(c.req.param("wsId"), "workspaceId")
+      assertWorkspacePermission(principal, wsId, SERVICE_PERMISSIONS.WORKSPACE_READ)
+
+      const rawProjectId = c.req.query("projectId")?.trim()
+      const projectId = rawProjectId
+        ? parseConcreteResourceId(rawProjectId, "projectId")
+        : undefined
+      if (projectId && !isProjectAllowed(principal, wsId, projectId)) {
+        throw new AuthError(
+          403,
+          "PERMISSION_DENIED",
+          `Principal "${principal.actorId}" is not authorized for project "${projectId}" in workspace "${wsId}".`,
+          { details: { workspaceId: wsId, projectId } },
+        )
+      }
+
+      const rawLimit = c.req.query("limit")?.trim()
+      let limit: number | undefined
+      if (rawLimit !== undefined && rawLimit !== "") {
+        const parsed = Number(rawLimit)
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "limit query parameter must be an integer between 1 and 200.",
+            { details: { field: "limit" } },
+          )
+        }
+        limit = parsed
+      }
+
+      const store = workspaceRegistry.getMountedWorkspace(wsId).store
+      const allowed = resolveAuthorizedProjectIds(principal, wsId)
+      const records = store
+        .listWorkspaceResumeRecords({
+          actorId: principal.actorId,
+          allowedProjectIds: allowed === "all" ? undefined : allowed,
+          projectId,
+          limit,
+        })
+        .filter((rec) => isProjectAllowed(principal, wsId, rec.projectId))
+
+      const body = WorkspaceResumeRecordListResponseSchema.parse({
+        ok: true,
+        operationId: "workspaces.listResumeRecords",
+        data: {
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: wsId,
+          items: records,
+          totalCount: records.length,
+        },
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "workspaces.listResumeRecords")
+    }
+  })
+
+  app.put("/v1/workspaces/:wsId/projects/:projectId/resume-record", async (c) => {
+    c.header("Cache-Control", "no-store")
+    try {
+      const principal = authenticate(c, authManager)
+      assertNotCommentGrantScoped(
+        principal,
+        "COMMENT_GRANT_RESUME_WRITE_FORBIDDEN",
+        `Comment-grant-scoped principal "${principal.actorId}" cannot persist workspace resume records.`,
+      )
+      const wsId = parseConcreteResourceId(c.req.param("wsId"), "workspaceId")
+      const projectId = parseConcreteResourceId(
+        c.req.param("projectId"),
+        "projectId",
+      )
+      assertProjectPermission(
+        principal,
+        wsId,
+        projectId,
+        SERVICE_PERMISSIONS.PROJECT_WRITE,
+      )
+
+      const reqBody = await parseRequiredJsonBody(
+        c,
+        WorkspaceResumeRecordPutRequestSchema,
+        "Resume record payload failed schema validation.",
+      )
+
+      const store = workspaceRegistry.getMountedWorkspace(wsId).store
+      const saved = store.upsertWorkspaceResumeRecord({
+        actorId: principal.actorId,
+        projectId,
+        volumeRef: reqBody.volumeRef,
+        segmentationRef: reqBody.segmentationRef,
+        draftId: reqBody.draftId,
+        draftHeadRevision: reqBody.draftHeadRevision,
+        activeModuleId: reqBody.activeModuleId,
+        viewportState: reqBody.viewportState,
+        linkedMeshRefs: reqBody.linkedMeshRefs,
+        linkedMeasurementRefs: reqBody.linkedMeasurementRefs,
+      })
+
+      const body = WorkspaceResumeRecordPutResponseSchema.parse({
+        ok: true,
+        operationId: "projects.saveResumeRecord",
+        data: saved,
+      })
+      return c.json(body, 200)
+    } catch (err) {
+      return respondError(c, err, "projects.saveResumeRecord")
     }
   })
 
@@ -5487,6 +5773,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     operationRegistry,
     viewSessionRegistry,
     casePackageManager,
+    casePackageInstantiator,
     async close() {
       await casePackageManager.close()
       caseRunner.close()

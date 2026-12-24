@@ -3,8 +3,30 @@ import { Sha256HexSchema } from "./dicom-decode.js"
 import { SafePublicStringSchema } from "./mask-checkpoint.js"
 import { containsNestedLocalFilesystemPath } from "./paths.js"
 import { SceneCamera3DSchema, SceneLayoutModeSchema } from "./scene.js"
-import { SCHEMA_VERSION } from "./spatial.js"
-import { SafeIdSchema, SafeRelativeRefSchema } from "./store.js"
+import {
+  ArtifactRefSchema,
+  SCHEMA_VERSION,
+} from "./spatial.js"
+import {
+  type ProjectCaseOrigin,
+  type ProjectCaseOriginError,
+  ProjectCaseOriginErrorSchema,
+  ProjectCaseOriginSchema,
+  type ProjectCaseSetupStatus,
+  ProjectCaseSetupStatusSchema,
+  ProjectRecordSchema,
+  SafeIdSchema,
+  SafeRelativeRefSchema,
+} from "./store.js"
+
+export {
+  type ProjectCaseOrigin,
+  type ProjectCaseOriginError,
+  ProjectCaseOriginErrorSchema,
+  ProjectCaseOriginSchema,
+  type ProjectCaseSetupStatus,
+  ProjectCaseSetupStatusSchema,
+}
 
 const NO_LOCAL_PATH_ERROR =
   "Public case package payload must not leak local filesystem paths."
@@ -250,4 +272,59 @@ export const CasePackageActionResponseSchema = z.looseObject({
 })
 export type CasePackageActionResponse = z.infer<
   typeof CasePackageActionResponseSchema
+>
+
+const CREATION_REQUEST_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+export const CreationRequestKeySchema = SafeIdSchema.max(128)
+  .regex(CREATION_REQUEST_KEY_RE, {
+    message:
+      "creationRequestKey must start with an ASCII alphanumeric character and contain only letters, digits, '.', '_', or '-' (max 128 chars).",
+  })
+  .refine((value) => !value.includes(".."), {
+    message: "creationRequestKey must not contain '..'.",
+  })
+
+export const CasePackageInstantiateRequestSchema = z
+  .looseObject({
+    workspaceId: SafeIdSchema,
+    creationRequestKey: CreationRequestKeySchema,
+    projectName: SafePublicStringSchema.max(256).optional(),
+    resumeProjectId: SafeIdSchema.optional(),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: NO_LOCAL_PATH_ERROR,
+  })
+export type CasePackageInstantiateRequest = z.infer<
+  typeof CasePackageInstantiateRequestSchema
+>
+
+export const CasePackageInstantiateDataSchema = z
+  .looseObject({
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    workspaceId: SafeIdSchema,
+    projectId: SafeIdSchema,
+    replayed: z.boolean(),
+    resumed: z.boolean(),
+    project: ProjectRecordSchema,
+    caseOrigin: ProjectCaseOriginSchema,
+    studyRef: ArtifactRefSchema.nullable().default(null),
+    volumeRef: ArtifactRefSchema.nullable().default(null),
+    segmentationRef: ArtifactRefSchema.nullable().default(null),
+    sceneRef: ArtifactRefSchema.nullable().default(null),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: NO_LOCAL_PATH_ERROR,
+  })
+export type CasePackageInstantiateData = z.infer<
+  typeof CasePackageInstantiateDataSchema
+>
+
+export const CasePackageInstantiateResponseSchema = z.looseObject({
+  ok: z.literal(true),
+  operationId: SafeIdSchema.optional(),
+  data: CasePackageInstantiateDataSchema,
+})
+export type CasePackageInstantiateResponse = z.infer<
+  typeof CasePackageInstantiateResponseSchema
 >

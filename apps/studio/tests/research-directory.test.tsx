@@ -425,6 +425,80 @@ function createDirectoryMockFetch(options: {
       })
     }
 
+    const caseInstMatch =
+      /^\/v1\/case-packages\/([^/]+)\/([^/]+)\/instantiate$/.exec(url.pathname)
+    if (method === "POST" && caseInstMatch) {
+      createProjectCount += 1
+      const caseId = decodeURIComponent(caseInstMatch[1])
+      const caseVersion = decodeURIComponent(caseInstMatch[2])
+      const bodyObj = (parsedBody as Record<string, unknown> | undefined) ?? {}
+      const custom = await options.onProjectCreate?.(bodyObj, createProjectCount)
+      if (custom) return custom
+      const projectId =
+        typeof bodyObj.resumeProjectId === "string"
+          ? bodyObj.resumeProjectId
+          : `proj-created-${createProjectCount}`
+      const projectName =
+        typeof bodyObj.projectName === "string" && bodyObj.projectName.trim()
+          ? bodyObj.projectName.trim()
+          : `新研究 ${createProjectCount}`
+      const origin = {
+        schemaVersion: 1 as const,
+        workspaceId,
+        projectId,
+        caseId,
+        caseVersion,
+        manifestSha256: MOCK_SHA,
+        creationRequestKey: String(
+          bodyObj.creationRequestKey ?? `req-created-${createProjectCount}`,
+        ),
+        setupStatus: "ready" as const,
+        ctImportIdempotencyKey: null,
+        segImportIdempotencyKey: null,
+        sceneInitIdempotencyKey: null,
+        studyRef: null,
+        volumeRef: null,
+        segmentationRef: null,
+        sceneRef: null,
+        segmentNumberMap: {},
+        lastError: null,
+        createdAt: MOCK_TIME_NEW,
+        updatedAt: MOCK_TIME_NEW,
+      }
+      projects.push({
+        projectId,
+        name: projectName,
+        updatedAt: MOCK_TIME_NEW,
+        caseOrigin: { caseId, caseVersion },
+        studies: [],
+      })
+      return json({
+        ok: true,
+        operationId: "casePackages.instantiate",
+        data: {
+          schemaVersion: 1,
+          workspaceId,
+          projectId,
+          replayed: false,
+          resumed: Boolean(bodyObj.resumeProjectId),
+          project: {
+            schemaVersion: 1,
+            workspaceId,
+            projectId,
+            name: projectName,
+            caseOrigin: origin,
+            createdAt: MOCK_TIME_NEW,
+            updatedAt: MOCK_TIME_NEW,
+          },
+          caseOrigin: origin,
+          studyRef: null,
+          volumeRef: null,
+          segmentationRef: null,
+          sceneRef: null,
+        },
+      })
+    }
+
     const caseActionMatch =
       /^\/v1\/case-packages\/([^/]+)\/([^/]+)\/(prepare|pause|retry|verify)$/.exec(
         url.pathname,
@@ -729,7 +803,29 @@ function createDirectoryMockFetch(options: {
               entrySceneRef: null,
               createdAt: p.updatedAt ?? MOCK_TIME_OLD,
               updatedAt: p.updatedAt ?? MOCK_TIME_OLD,
-              ...(p.caseOrigin ? { caseOrigin: p.caseOrigin } : {}),
+              caseOrigin: p.caseOrigin
+                ? {
+                    schemaVersion: 1,
+                    workspaceId,
+                    projectId: p.projectId,
+                    caseId: p.caseOrigin.caseId,
+                    caseVersion: p.caseOrigin.caseVersion,
+                    manifestSha256: MOCK_SHA,
+                    creationRequestKey: `req-mock-${p.projectId}`,
+                    setupStatus: "ready",
+                    ctImportIdempotencyKey: null,
+                    segImportIdempotencyKey: null,
+                    sceneInitIdempotencyKey: null,
+                    studyRef: null,
+                    volumeRef: null,
+                    segmentationRef: null,
+                    sceneRef: null,
+                    segmentNumberMap: {},
+                    lastError: null,
+                    createdAt: p.updatedAt ?? MOCK_TIME_OLD,
+                    updatedAt: p.updatedAt ?? MOCK_TIME_OLD,
+                  }
+                : null,
             })),
             totalProjectCount: projects.length,
             nextProjectCursor: null,
@@ -1664,9 +1760,12 @@ describe("B1 Unified Research Directory Home (Prototype C) & Launcher Alignment"
     await flushUi()
 
     expect(mock.getCreateProjectCount()).toBe(1)
-    const createCall = mock.calls.find((c) => c.path === "/v1/operations/project.create")
-    const createInput = (createCall?.body as { input?: Record<string, unknown> })?.input
-    expect(createInput?.projectId).toBeUndefined()
+    const instCall = mock.calls.find((c) =>
+      c.path === "/v1/case-packages/default-case-crlm-ct-1005/1.0.0/instantiate",
+    )
+    const instBody = instCall?.body as Record<string, unknown> | undefined
+    expect(instBody?.resumeProjectId).toBeUndefined()
+    expect(typeof instBody?.creationRequestKey).toBe("string")
     expect(
       container.querySelector('[data-testid="project-detail-view"]'),
     ).not.toBeNull()
@@ -2269,7 +2368,13 @@ describe("B1 Unified Research Directory Home (Prototype C) & Launcher Alignment"
         ),
       ).not.toBeNull()
 
-      // Rapid double-click on 选择案例 MUST fire only 1 project.create call
+      // Select ready synthetic case & rapid double-click on 选择案例 MUST fire only 1 instantiate call
+      const synthRow = container.querySelector<HTMLElement>(
+        '[data-testid="directory-case-row-synthetic-liver-phantom"]',
+      )
+      await act(async () => {
+        synthRow?.click()
+      })
       const cta = container.querySelector<HTMLButtonElement>(
         '[data-testid="directory-primary-cta"]',
       )

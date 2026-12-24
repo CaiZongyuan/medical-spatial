@@ -1,6 +1,9 @@
 import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
-import { containsLocalFilesystemPath } from "./paths.js"
+import {
+  containsLocalFilesystemPath,
+  containsNestedLocalFilesystemPath,
+} from "./paths.js"
 import {
   ArtifactRefSchema,
   AssetRefSchema,
@@ -100,11 +103,63 @@ export const VolumePayloadSchema = z.looseObject({
 
 export type VolumePayload = z.infer<typeof VolumePayloadSchema>
 
+export const ProjectCaseSetupStatusSchema = z.enum([
+  "creating_project",
+  "importing_ct",
+  "importing_seg",
+  "initializing_scene",
+  "ready",
+  "failed",
+])
+
+export type ProjectCaseSetupStatus = z.infer<typeof ProjectCaseSetupStatusSchema>
+
+export const ProjectCaseOriginErrorSchema = z
+  .looseObject({
+    code: SafePublicTextSchema,
+    message: SafePublicTextSchema,
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message:
+      "Project case origin error must not leak local filesystem paths.",
+  })
+
+export type ProjectCaseOriginError = z.infer<typeof ProjectCaseOriginErrorSchema>
+
+export const ProjectCaseOriginSchema = z
+  .looseObject({
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    workspaceId: SafeIdSchema,
+    projectId: SafeIdSchema,
+    caseId: SafeIdSchema,
+    caseVersion: SafeIdSchema,
+    manifestSha256: Sha256HexSchema,
+    creationRequestKey: SafeIdSchema,
+    setupStatus: ProjectCaseSetupStatusSchema,
+    ctImportIdempotencyKey: SafeIdSchema.nullable().default(null),
+    segImportIdempotencyKey: SafeIdSchema.nullable().default(null),
+    sceneInitIdempotencyKey: SafeIdSchema.nullable().default(null),
+    studyRef: ArtifactRefSchema.nullable().default(null),
+    volumeRef: ArtifactRefSchema.nullable().default(null),
+    segmentationRef: ArtifactRefSchema.nullable().default(null),
+    sceneRef: ArtifactRefSchema.nullable().default(null),
+    segmentNumberMap: z.record(z.string(), SafeIdSchema).default({}),
+    lastError: ProjectCaseOriginErrorSchema.nullable().default(null),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: "Project case origin must not leak local filesystem paths.",
+  })
+
+export type ProjectCaseOrigin = z.infer<typeof ProjectCaseOriginSchema>
+
 export const ProjectRecordSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   workspaceId: SafeIdSchema,
   projectId: SafeIdSchema,
   name: z.string().min(1),
+  caseOrigin: ProjectCaseOriginSchema.nullable().optional(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 })

@@ -6,7 +6,7 @@ import type {
 } from "@medical-spatial/contracts"
 import { CoreStoreError } from "./errors.js"
 
-export const CURRENT_STORE_SCHEMA_VERSION = 10 as const
+export const CURRENT_STORE_SCHEMA_VERSION = 11 as const
 export const SQLITE_BUSY_TIMEOUT_MS = 5000 as const
 
 export interface MigrationDefinition {
@@ -648,6 +648,59 @@ CREATE INDEX IF NOT EXISTS idx_project_imports_source_project
   ON project_imports(workspace_id, source_workspace_id, source_project_id);
 `
 
+const V11_CASE_ORIGINS_AND_RESUME_RECORDS_SQL = `
+CREATE TABLE IF NOT EXISTS project_case_origins (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+  workspace_id TEXT NOT NULL,
+  case_id TEXT NOT NULL,
+  case_version TEXT NOT NULL,
+  manifest_sha256 TEXT NOT NULL,
+  creation_request_key TEXT NOT NULL,
+  setup_status TEXT NOT NULL CHECK (setup_status IN ('creating_project', 'importing_ct', 'importing_seg', 'initializing_scene', 'ready', 'failed')),
+  ct_import_idempotency_key TEXT,
+  seg_import_idempotency_key TEXT,
+  scene_init_idempotency_key TEXT,
+  study_artifact_id TEXT,
+  study_revision INTEGER,
+  volume_artifact_id TEXT,
+  volume_revision INTEGER,
+  segmentation_artifact_id TEXT,
+  segmentation_revision INTEGER,
+  scene_artifact_id TEXT,
+  scene_revision INTEGER,
+  segment_number_map_json TEXT,
+  last_error_code TEXT,
+  last_error_message TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (workspace_id, creation_request_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_case_origins_ws_case
+  ON project_case_origins(workspace_id, case_id);
+
+CREATE TABLE IF NOT EXISTS workspace_resume_records (
+  workspace_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  volume_artifact_id TEXT NOT NULL,
+  volume_revision INTEGER NOT NULL CHECK (volume_revision >= 1),
+  segmentation_artifact_id TEXT,
+  segmentation_revision INTEGER,
+  draft_id TEXT,
+  draft_head_revision INTEGER,
+  active_module_id TEXT,
+  viewport_state_json TEXT,
+  linked_mesh_refs_json TEXT,
+  linked_measurement_refs_json TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (workspace_id, actor_id, project_id, volume_artifact_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_resume_records_actor_recent
+  ON workspace_resume_records(workspace_id, actor_id, updated_at DESC);
+`
+
 export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -698,6 +751,11 @@ export const STORE_MIGRATIONS: readonly MigrationDefinition[] = [
     version: 10,
     name: "v10_project_import_provenance",
     sql: V10_PROJECT_IMPORT_PROVENANCE_SQL,
+  },
+  {
+    version: 11,
+    name: "v11_case_origins_and_resume_records",
+    sql: V11_CASE_ORIGINS_AND_RESUME_RECORDS_SQL,
   },
 ]
 

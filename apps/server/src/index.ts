@@ -23,6 +23,7 @@ import {
 export * from "./agent-llm-runtime.js"
 export * from "./app.js"
 export * from "./auth.js"
+export * from "./case-package-instantiator.js"
 export * from "./case-package-manager.js"
 export * from "./health.js"
 export * from "./llm-credential-store.js"

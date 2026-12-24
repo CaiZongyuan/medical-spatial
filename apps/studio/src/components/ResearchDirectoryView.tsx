@@ -26,6 +26,8 @@ import {
   type CasePackageCacheStatus,
   type CasePackageError,
   type CasePackageSummary,
+  type ProjectCaseOrigin,
+  type ProjectCaseSetupStatus,
   type ProjectSummary,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -64,7 +66,8 @@ export type CaseStartMode = "open-or-choose" | "create-new"
 export interface ProjectCaseOriginMeta {
   readonly caseId: string
   readonly caseVersion: string | null
-  readonly setupStatus: string | null
+  readonly setupStatus: ProjectCaseSetupStatus | null
+  readonly origin: ProjectCaseOrigin | null
 }
 
 type DirectorySelection =
@@ -72,30 +75,45 @@ type DirectorySelection =
   | { readonly kind: "case"; readonly id: string }
   | { readonly kind: "script"; readonly id: string }
 
-interface ProjectSummaryWithOptionalOrigin extends ProjectSummary {
-  readonly caseOrigin?: {
-    readonly caseId?: unknown
-    readonly caseVersion?: unknown
-    readonly setupStatus?: unknown
-  } | null
-}
-
 function readExplicitCaseOrigin(
   project: ProjectSummary,
 ): ProjectCaseOriginMeta | null {
-  const raw = (project as ProjectSummaryWithOptionalOrigin).caseOrigin
-  if (!raw || typeof raw !== "object") return null
-  if (typeof raw.caseId !== "string" || !raw.caseId.trim()) return null
+  const origin = project.caseOrigin ?? null
+  if (!origin) return null
   return {
-    caseId: raw.caseId.trim(),
-    caseVersion:
-      typeof raw.caseVersion === "string" && raw.caseVersion.trim()
-        ? raw.caseVersion.trim()
-        : null,
-    setupStatus:
-      typeof raw.setupStatus === "string" && raw.setupStatus.trim()
-        ? raw.setupStatus.trim()
-        : null,
+    caseId: origin.caseId,
+    caseVersion: origin.caseVersion,
+    setupStatus: origin.setupStatus,
+    origin,
+  }
+}
+
+function isCaseSetupIncomplete(origin: ProjectCaseOrigin | null | undefined): boolean {
+  return Boolean(origin && origin.setupStatus !== "ready")
+}
+
+function summarizeCompletedSetupSteps(origin: ProjectCaseOrigin): readonly string[] {
+  const steps: string[] = ["项目已创建"]
+  if (origin.volumeRef) steps.push("CT 已导入")
+  if (origin.segmentationRef) steps.push("分割已导入")
+  if (origin.sceneRef) steps.push("初始场景已保存")
+  return steps
+}
+
+function caseSetupStatusLabel(status: ProjectCaseSetupStatus): string {
+  switch (status) {
+    case "failed":
+      return "准备未完成"
+    case "creating_project":
+      return "正在创建项目"
+    case "importing_ct":
+      return "正在导入 CT"
+    case "importing_seg":
+      return "正在导入分割"
+    case "initializing_scene":
+      return "正在初始化场景"
+    case "ready":
+      return "已就绪"
   }
 }
 
@@ -136,6 +154,7 @@ export function extractProjectCaseOrigin(
         caseId: pkg.caseId,
         caseVersion: pkg.caseVersion,
         setupStatus: null,
+        origin: null,
       }
     }
   }
@@ -271,6 +290,7 @@ export interface CaseProjectChooserDialogProps {
   readonly starting?: boolean
   readonly onOpenChange: (open: boolean) => void
   readonly onContinueProject: (project: ProjectSummary) => void
+  readonly onResumeCaseSetup?: (project: ProjectSummary) => void
   readonly onCreateNewResearch: (casePkg: CasePackageSummary) => void
 }
 
@@ -283,6 +303,7 @@ export function CaseProjectChooserDialog({
   starting = false,
   onOpenChange,
   onContinueProject,
+  onResumeCaseSetup,
   onCreateNewResearch,
 }: CaseProjectChooserDialogProps) {
   if (!open || !casePkg) return null
@@ -333,6 +354,8 @@ export function CaseProjectChooserDialog({
                 const versionLabel = origin?.caseVersion
                   ? `v${origin.caseVersion}`
                   : `v${casePkg.caseVersion}`
+                const typedOrigin = proj.caseOrigin ?? null
+                const incompleteSetup = isCaseSetupIncomplete(typedOrigin)
                 return (
                   <tr
                     key={proj.projectId}
@@ -340,9 +363,22 @@ export function CaseProjectChooserDialog({
                     className="border-t border-border first:border-t-0"
                   >
                     <td className="px-3.5 py-2.5 font-medium text-foreground">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <FolderIcon className="size-3.5 shrink-0 text-warm-clay" />
                         <span className="truncate">{proj.name}</span>
+                        {incompleteSetup && typedOrigin ? (
+                          <Badge
+                            variant={
+                              typedOrigin.setupStatus === "failed"
+                                ? "destructive"
+                                : "secondary"
+                            }
+                            className="text-[10px]"
+                            data-testid={`case-chooser-incomplete-badge-${proj.projectId}`}
+                          >
+                            {caseSetupStatusLabel(typedOrigin.setupStatus)}
+                          </Badge>
+                        ) : null}
                       </div>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-muted-foreground">
@@ -356,13 +392,19 @@ export function CaseProjectChooserDialog({
                         type="button"
                         size="xs"
                         variant="outline"
+                        disabled={incompleteSetup && readOnly}
                         data-testid={`case-chooser-continue-${proj.projectId}`}
+                        data-incomplete-setup={incompleteSetup ? "true" : "false"}
                         onClick={() => {
                           onOpenChange(false)
-                          onContinueProject(proj)
+                          if (incompleteSetup && onResumeCaseSetup) {
+                            onResumeCaseSetup(proj)
+                          } else {
+                            onContinueProject(proj)
+                          }
                         }}
                       >
-                        继续
+                        {incompleteSetup ? "继续准备" : "继续"}
                         <ChevronRightIcon data-icon="inline-end" />
                       </Button>
                     </td>
@@ -465,10 +507,17 @@ export interface ResearchDirectoryViewProps {
   readonly activeFilter: ResearchDirectoryFilter
   readonly onFilterChange: (filter: ResearchDirectoryFilter) => void
   readonly onResumeProject: (project: ProjectSummary) => void
+  readonly onResumeCaseSetup?: (project: ProjectSummary) => Promise<void> | void
+  readonly resumingSetupProjectId?: string | null
+  readonly caseStartStatus?: {
+    readonly caseId: string
+    readonly label: string
+  } | null
   readonly onInspectProject: (project: ProjectSummary) => void
   readonly onStartCaseProject: (
     casePkg: CasePackageSummary,
     mode: CaseStartMode,
+    options?: { readonly forceNewRequestKey?: boolean },
   ) => Promise<void> | void
   readonly onOpenCreateProject: () => void
   readonly onOpenImportData: () => void
@@ -494,6 +543,9 @@ export function ResearchDirectoryView({
   activeFilter,
   onFilterChange,
   onResumeProject,
+  onResumeCaseSetup,
+  resumingSetupProjectId = null,
+  caseStartStatus = null,
   onInspectProject,
   onStartCaseProject,
   onOpenCreateProject,
@@ -534,6 +586,13 @@ export function ResearchDirectoryView({
     readonly text: string
     readonly tone: "info" | "error"
   } | null>(null)
+  const [projectActionError, setProjectActionError] = React.useState<{
+    readonly projectId: string
+    readonly text: string
+  } | null>(null)
+  const [localResumingProjectId, setLocalResumingProjectId] = React.useState<
+    string | null
+  >(null)
   const [verifyIssuesByCase, setVerifyIssuesByCase] = React.useState<
     Readonly<Record<string, readonly CasePackageError[]>>
   >({})
@@ -546,15 +605,18 @@ export function ResearchDirectoryView({
   const casePollGenRef = React.useRef(0)
   const startingCaseRef = React.useRef<string | null>(null)
   const activeCaseActionsRef = React.useRef<Set<string>>(new Set())
+  const activeResumeProjectsRef = React.useRef<Set<string>>(new Set())
   const actionAbortRef = React.useRef<AbortController | null>(null)
 
   React.useEffect(() => {
     const controller = new AbortController()
     actionAbortRef.current = controller
     const activeActions = activeCaseActionsRef.current
+    const activeResumes = activeResumeProjectsRef.current
     return () => {
       controller.abort()
       activeActions.clear()
+      activeResumes.clear()
       startingCaseRef.current = null
     }
   }, [client])
@@ -1022,14 +1084,18 @@ export function ResearchDirectoryView({
   )
 
   const runStartCaseProject = React.useCallback(
-    async (pkg: CasePackageSummary, mode: CaseStartMode) => {
+    async (
+      pkg: CasePackageSummary,
+      mode: CaseStartMode,
+      options?: { readonly forceNewRequestKey?: boolean },
+    ) => {
       if (startingCaseRef.current !== null) return
       const signal = actionAbortRef.current?.signal
       startingCaseRef.current = pkg.caseId
       setStartingCaseId(pkg.caseId)
       setCaseActionMessage(null)
       try {
-        await onStartCaseProject(pkg, mode)
+        await onStartCaseProject(pkg, mode, options)
       } catch (err) {
         if (!signal?.aborted && !isAbortError(err)) {
           setCaseActionMessage({
@@ -1049,6 +1115,52 @@ export function ResearchDirectoryView({
       }
     },
     [onStartCaseProject],
+  )
+
+  const runResumeCaseSetup = React.useCallback(
+    async (proj: ProjectSummary) => {
+      if (activeResumeProjectsRef.current.has(proj.projectId)) return
+      const signal = actionAbortRef.current?.signal
+      activeResumeProjectsRef.current.add(proj.projectId)
+      setLocalResumingProjectId(proj.projectId)
+      setProjectActionError((prev) =>
+        prev?.projectId === proj.projectId ? null : prev,
+      )
+      setCaseActionMessage(null)
+      try {
+        if (onResumeCaseSetup) {
+          await onResumeCaseSetup(proj)
+        } else {
+          onResumeProject(proj)
+        }
+      } catch (err) {
+        if (!signal?.aborted && !isAbortError(err)) {
+          const safeText = sanitizePublicMessage(
+            err instanceof Error ? err.message : String(err),
+            "继续准备失败，请检查案例状态后重试。",
+          )
+          setProjectActionError({
+            projectId: proj.projectId,
+            text: safeText,
+          })
+          if (proj.caseOrigin) {
+            setCaseActionMessage({
+              caseId: proj.caseOrigin.caseId,
+              text: safeText,
+              tone: "error",
+            })
+          }
+        }
+      } finally {
+        activeResumeProjectsRef.current.delete(proj.projectId)
+        if (!signal?.aborted) {
+          setLocalResumingProjectId((cur) =>
+            cur === proj.projectId ? null : cur,
+          )
+        }
+      }
+    },
+    [onResumeCaseSetup, onResumeProject],
   )
 
   const handleSelectCaseCta = React.useCallback(
@@ -1274,6 +1386,16 @@ export function ResearchDirectoryView({
                 </span>
               </div>
 
+              {projectActionError &&
+              selectedProject?.projectId !== projectActionError.projectId ? (
+                <p
+                  data-testid="project-resume-setup-error"
+                  className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+                >
+                  {projectActionError.text}
+                </p>
+              ) : null}
+
               {projects.length === 0 ? (
                 <div
                   className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-3.5"
@@ -1344,6 +1466,9 @@ export function ResearchDirectoryView({
                         const detail = projectDetails[proj.projectId]
                         const recent = recentByProjectId.get(proj.projectId)
                         const origin = projectOriginById.get(proj.projectId) ?? null
+                        const typedOrigin = proj.caseOrigin ?? null
+                        const incompleteSetup = isCaseSetupIncomplete(typedOrigin)
+                        const isResumingThis = resumingSetupProjectId === proj.projectId
                         const studyCount = detail?.studies.length ?? 0
                         const draftCount = detail?.openDraftCount ?? 0
                         const primaryStudy = detail?.studies[0] ?? null
@@ -1392,7 +1517,24 @@ export function ResearchDirectoryView({
                             </td>
                             <td className="px-3 py-3 text-xs">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                {recent ? (
+                                {incompleteSetup && typedOrigin ? (
+                                  <>
+                                    <Badge
+                                      variant={
+                                        typedOrigin.setupStatus === "failed"
+                                          ? "destructive"
+                                          : "secondary"
+                                      }
+                                      className="text-[11px]"
+                                      data-testid={`project-setup-status-${proj.projectId}`}
+                                    >
+                                      {caseSetupStatusLabel(typedOrigin.setupStatus)}
+                                    </Badge>
+                                    <span className="text-[11px] text-muted-foreground">
+                                      {summarizeCompletedSetupSteps(typedOrigin).join(" · ")}
+                                    </span>
+                                  </>
+                                ) : recent ? (
                                   <Badge variant="secondary" className="font-mono text-[11px]">
                                     第 {recent.sliceIndex + 1}/{recent.sliceCount} 层
                                   </Badge>
@@ -1405,7 +1547,7 @@ export function ResearchDirectoryView({
                                     {studyCount} 项检查
                                   </span>
                                 )}
-                                {draftCount > 0 ? (
+                                {!incompleteSetup && draftCount > 0 ? (
                                   <Badge variant="outline" className="border-brand-clay/40 text-[11px] text-warm-clay">
                                     {draftCount} 草稿
                                   </Badge>
@@ -1431,18 +1573,41 @@ export function ResearchDirectoryView({
                               )}
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <Button
-                                type="button"
-                                size="xs"
-                                variant={selected ? "default" : "outline"}
-                                data-testid={`directory-project-continue-${proj.projectId}`}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  onResumeProject(proj)
-                                }}
-                              >
-                                继续
-                              </Button>
+                              {incompleteSetup ? (
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant={selected ? "default" : "outline"}
+                                  disabled={
+                                    readOnly ||
+                                    isResumingThis ||
+                                    localResumingProjectId === proj.projectId
+                                  }
+                                  data-testid={`directory-project-resume-setup-${proj.projectId}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void runResumeCaseSetup(proj)
+                                  }}
+                                >
+                                  {isResumingThis ||
+                                  localResumingProjectId === proj.projectId
+                                    ? "准备中…"
+                                    : "继续准备"}
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant={selected ? "default" : "outline"}
+                                  data-testid={`directory-project-continue-${proj.projectId}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    onResumeProject(proj)
+                                  }}
+                                >
+                                  继续
+                                </Button>
+                              )}
                             </td>
                           </DirectoryTableRow>
                         )
@@ -1753,6 +1918,11 @@ export function ResearchDirectoryView({
               syntheticCase={syntheticCase}
               isBusy={Boolean(busyActionByCaseId[selectedCase.caseId])}
               starting={startingCaseId === selectedCase.caseId}
+              startingLabel={
+                caseStartStatus?.caseId === selectedCase.caseId
+                  ? caseStartStatus.label
+                  : null
+              }
               readOnly={readOnly}
               actionMessage={
                 caseActionMessage?.caseId === selectedCase.caseId
@@ -1776,7 +1946,18 @@ export function ResearchDirectoryView({
               detail={projectDetails[selectedProject.projectId] ?? null}
               recent={recentByProjectId.get(selectedProject.projectId) ?? null}
               origin={projectOriginById.get(selectedProject.projectId) ?? null}
+              readOnly={readOnly}
+              resumingSetup={
+                resumingSetupProjectId === selectedProject.projectId ||
+                localResumingProjectId === selectedProject.projectId
+              }
+              resumeSetupError={
+                projectActionError?.projectId === selectedProject.projectId
+                  ? projectActionError.text
+                  : null
+              }
               onResume={() => onResumeProject(selectedProject)}
+              onResumeCaseSetup={() => void runResumeCaseSetup(selectedProject)}
               onInspect={() => onInspectProject(selectedProject)}
             />
           ) : selectedScript ? (
@@ -1813,8 +1994,13 @@ export function ResearchDirectoryView({
           if (!nextOpen) setChooserCaseId(null)
         }}
         onContinueProject={(proj) => onResumeProject(proj)}
+        onResumeCaseSetup={(proj) => {
+          void runResumeCaseSetup(proj)
+        }}
         onCreateNewResearch={(pkg) => {
-          void runStartCaseProject(pkg, "create-new")
+          void runStartCaseProject(pkg, "create-new", {
+            forceNewRequestKey: true,
+          })
         }}
       />
 
@@ -1844,6 +2030,7 @@ function CaseDetailContent({
   syntheticCase,
   isBusy,
   starting,
+  startingLabel,
   readOnly,
   actionMessage,
   verifyIssues,
@@ -1858,6 +2045,7 @@ function CaseDetailContent({
   readonly syntheticCase: CasePackageSummary | null
   readonly isBusy: boolean
   readonly starting: boolean
+  readonly startingLabel?: string | null
   readonly readOnly: boolean
   readonly actionMessage: {
     readonly text: string
@@ -2161,7 +2349,7 @@ function CaseDetailContent({
         className="w-full"
         onClick={onStartCase}
       >
-        {starting ? "正在准备研究项目…" : "选择案例"}
+        {starting ? (startingLabel ?? "正在准备研究项目…") : "选择案例"}
         <ArrowRightIcon data-icon="inline-end" />
       </Button>
     </>
@@ -2267,14 +2455,22 @@ function ProjectDetailContent({
   detail,
   recent,
   origin,
+  readOnly,
+  resumingSetup,
+  resumeSetupError,
   onResume,
+  onResumeCaseSetup,
   onInspect,
 }: {
   readonly project: ProjectSummary
   readonly detail: StudioProjectDetail | null
   readonly recent: StudioRecentPosition | null
   readonly origin: ProjectCaseOriginMeta | null
+  readonly readOnly: boolean
+  readonly resumingSetup: boolean
+  readonly resumeSetupError?: string | null
   readonly onResume: () => void
+  readonly onResumeCaseSetup?: () => void
   readonly onInspect: () => void
 }) {
   const latestStudy =
@@ -2283,6 +2479,8 @@ function ProjectDetailContent({
       : null) ??
     detail?.studies[0] ??
     null
+  const typedOrigin = project.caseOrigin ?? null
+  const incompleteSetup = isCaseSetupIncomplete(typedOrigin)
 
   return (
     <>
@@ -2342,19 +2540,75 @@ function ProjectDetailContent({
         ) : null}
       </div>
 
+      {incompleteSetup && typedOrigin ? (
+        <Alert
+          variant={typedOrigin.setupStatus === "failed" ? "destructive" : "default"}
+          data-testid={`project-setup-incomplete-alert-${project.projectId}`}
+        >
+          <div className="flex items-center gap-1.5">
+            <AlertTriangleIcon className="size-4 shrink-0" />
+            <AlertTitle className="text-xs">
+              {caseSetupStatusLabel(typedOrigin.setupStatus)}
+            </AlertTitle>
+          </div>
+          <AlertDescription className="mt-1 flex flex-col gap-1 text-xs">
+            <span>
+              已完成：{summarizeCompletedSetupSteps(typedOrigin).join(" → ")}
+            </span>
+            {typedOrigin.lastError ? (
+              <span data-testid={`project-setup-error-${project.projectId}`}>
+                {sanitizePublicMessage(
+                  typedOrigin.lastError.message,
+                  "上次案例导入未完成，请点击继续准备以复用已完成步骤。",
+                )}
+              </span>
+            ) : null}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      {resumeSetupError ? (
+        <p
+          data-testid="project-resume-setup-error"
+          className="text-xs text-destructive"
+        >
+          {resumeSetupError}
+        </p>
+      ) : null}
+
       <Separator />
 
       <div className="flex flex-col gap-2">
-        <Button
-          type="button"
-          size="lg"
-          data-testid="directory-primary-cta"
-          className="w-full"
-          onClick={onResume}
-        >
-          继续研究
-          <ArrowRightIcon data-icon="inline-end" />
-        </Button>
+        {incompleteSetup ? (
+          <Button
+            type="button"
+            size="lg"
+            disabled={readOnly || resumingSetup}
+            data-testid="directory-primary-cta"
+            className="w-full"
+            onClick={() => {
+              if (onResumeCaseSetup) {
+                onResumeCaseSetup()
+              } else {
+                onResume()
+              }
+            }}
+          >
+            {resumingSetup ? "正在继续准备…" : "继续准备"}
+            <ArrowRightIcon data-icon="inline-end" />
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            size="lg"
+            data-testid="directory-primary-cta"
+            className="w-full"
+            onClick={onResume}
+          >
+            继续研究
+            <ArrowRightIcon data-icon="inline-end" />
+          </Button>
+        )}
         {latestStudy ? (
           <Button
             type="button"

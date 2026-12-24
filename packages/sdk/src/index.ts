@@ -43,6 +43,9 @@ import {
   CasePackageDetailResponseSchema,
   type CasePackageError,
   type CasePackageInitialDisplayScene,
+  type CasePackageInstantiateData,
+  type CasePackageInstantiateRequest,
+  CasePackageInstantiateResponseSchema,
   type CasePackageListData,
   CasePackageListResponseSchema,
   type CasePackageProgress,
@@ -52,6 +55,10 @@ import {
   type CaseSeriesKey,
   type CaseSeriesProgress,
   type CaseSeriesStepStatus,
+  type ProjectCaseOrigin,
+  type ProjectCaseOriginError,
+  type ProjectCaseSetupStatus,
+  type ResumeDraftStatus,
   type CheckpointCompactOutput,
   CheckpointCompactOutputSchema,
   type CheckpointTriggerReason,
@@ -498,6 +505,12 @@ import {
   type WorldToPixelProjection,
   type WorkspaceInspectOutput,
   WorkspaceInspectOutputSchema,
+  type WorkspaceResumeRecord,
+  type WorkspaceResumeRecordListData,
+  WorkspaceResumeRecordListResponseSchema,
+  type WorkspaceResumeRecordPutInput,
+  type WorkspaceResumeRecordPutRequest,
+  WorkspaceResumeRecordPutResponseSchema,
   applyProviderDownsampleMapping,
   checkObservationWriteEligibility,
   montagePixelToLps,
@@ -693,6 +706,8 @@ export {
   type CasePackageDetail,
   type CasePackageError,
   type CasePackageInitialDisplayScene,
+  type CasePackageInstantiateData,
+  type CasePackageInstantiateRequest,
   type CasePackageListData,
   type CasePackageProgress,
   type CasePackageReferenceMetric,
@@ -701,6 +716,14 @@ export {
   type CaseSeriesKey,
   type CaseSeriesProgress,
   type CaseSeriesStepStatus,
+  type ProjectCaseOrigin,
+  type ProjectCaseOriginError,
+  type ProjectCaseSetupStatus,
+  type ResumeDraftStatus,
+  type WorkspaceResumeRecord,
+  type WorkspaceResumeRecordListData,
+  type WorkspaceResumeRecordPutInput,
+  type WorkspaceResumeRecordPutRequest,
   verifyWorkspaceBackupManifest,
   verifyWorkspaceBackupStream,
   type SceneLayoutMode,
@@ -841,6 +864,24 @@ export interface CasePackagePrepareOptions {
 export interface CasePackageRetryOptions {
   readonly clean?: boolean
   readonly wait?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface CasePackageInstantiateInput {
+  readonly workspaceId?: string
+  readonly creationRequestKey: string
+  readonly projectName?: string
+  readonly resumeProjectId?: string
+}
+
+export interface ListWorkspaceResumeRecordsOptions {
+  readonly workspaceId?: string
+  readonly projectId?: string
+  readonly limit?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SaveProjectResumeRecordOptions {
   readonly signal?: AbortSignal
 }
 
@@ -8288,6 +8329,16 @@ export class ProjectClient {
     }
   }
 
+  saveResumeRecord(
+    input: WorkspaceResumeRecordPutInput,
+    options?: SaveProjectResumeRecordOptions,
+  ): Promise<WorkspaceResumeRecord> {
+    return this.client.saveProjectResumeRecord(this.projectId, input, {
+      workspaceId: this.workspaceId,
+      signal: options?.signal,
+    })
+  }
+
   executeOperation<TData = unknown>(
     operationId: string,
     input: unknown,
@@ -8345,6 +8396,9 @@ export class MedicalSpatialClient {
       readonly inspect: (
         options?: Omit<WorkspaceInspectOptions, "workspaceId">,
       ) => Promise<WorkspaceInspectOutput>
+      readonly listResumeRecords: (
+        options?: Omit<ListWorkspaceResumeRecordsOptions, "workspaceId">,
+      ) => Promise<WorkspaceResumeRecordListData>
       readonly importProject: (
         options: Omit<ProjectImportOptions, "workspaceId">,
       ) => Promise<ProjectImportResult>
@@ -8356,6 +8410,9 @@ export class MedicalSpatialClient {
         options?: Omit<WorkspaceInspectBackupOptions, "workspaceId">,
       ) => Promise<WorkspaceInspectBackupOutput>
     }
+    listResumeRecords: (
+      options?: ListWorkspaceResumeRecordsOptions,
+    ) => Promise<WorkspaceResumeRecordListData>
     restore: (options: WorkspaceRestoreOptions) => Promise<WorkspaceRestoreOutput>
   }
 
@@ -8419,6 +8476,12 @@ export class MedicalSpatialClient {
       version: string,
       options?: CasePackageRequestOptions,
     ) => Promise<CasePackageActionData>
+    instantiate: (
+      caseId: string,
+      version: string,
+      request: CasePackageInstantiateInput,
+      options?: CasePackageRequestOptions,
+    ) => Promise<CasePackageInstantiateData>
   }
 
   constructor(options: MedicalSpatialClientOptions) {
@@ -8448,6 +8511,9 @@ export class MedicalSpatialClient {
           workspaceId,
           inspect: (opts?: Omit<WorkspaceInspectOptions, "workspaceId">) =>
             this.workspaceInspect({ ...opts, workspaceId }),
+          listResumeRecords: (
+            opts?: Omit<ListWorkspaceResumeRecordsOptions, "workspaceId">,
+          ) => this.listWorkspaceResumeRecords({ ...opts, workspaceId }),
           importProject: (opts: Omit<ProjectImportOptions, "workspaceId">) =>
             this.importProject({ ...opts, workspaceId }),
           backup: (opts?: Omit<WorkspaceBackupOptions, "workspaceId">) =>
@@ -8459,6 +8525,8 @@ export class MedicalSpatialClient {
           restore: (opts: Omit<WorkspaceRestoreOptions, "workspaceId">) =>
             this.restoreWorkspace({ ...opts, workspaceId }),
         }),
+      listResumeRecords: (opts?: ListWorkspaceResumeRecordsOptions) =>
+        this.listWorkspaceResumeRecords(opts),
       restore: (opts: WorkspaceRestoreOptions) => this.restoreWorkspace(opts),
     })
 
@@ -8517,6 +8585,12 @@ export class MedicalSpatialClient {
         version: string,
         opts?: CasePackageRequestOptions,
       ) => this.verifyCasePackage(caseId, version, opts),
+      instantiate: (
+        caseId: string,
+        version: string,
+        request: CasePackageInstantiateInput,
+        opts?: CasePackageRequestOptions,
+      ) => this.instantiateCasePackage(caseId, version, request, opts),
     })
   }
 
@@ -8603,7 +8677,7 @@ export class MedicalSpatialClient {
   private async requestJson(
     path: string,
     init: {
-      method: "GET" | "POST"
+      method: "GET" | "POST" | "PUT"
       body?: unknown
       headers?: Record<string, string | undefined>
       signal?: AbortSignal
@@ -9374,6 +9448,77 @@ export class MedicalSpatialClient {
       },
     )
     return CasePackageActionResponseSchema.parse(json).data
+  }
+
+  private async instantiateCasePackage(
+    caseId: string,
+    version: string,
+    request: CasePackageInstantiateInput,
+    options?: CasePackageRequestOptions,
+  ): Promise<CasePackageInstantiateData> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      request.workspaceId,
+      "casePackages.instantiate",
+    )
+    const body: CasePackageInstantiateRequest = {
+      workspaceId,
+      creationRequestKey: request.creationRequestKey,
+      ...(request.projectName !== undefined
+        ? { projectName: request.projectName }
+        : {}),
+      ...(request.resumeProjectId !== undefined
+        ? { resumeProjectId: request.resumeProjectId }
+        : {}),
+    }
+    const { json } = await this.requestJson(
+      `${this.casePackageBasePath(caseId, version)}/instantiate`,
+      {
+        method: "POST",
+        body,
+        signal: options?.signal,
+        operationId: "casePackages.instantiate",
+      },
+    )
+    return CasePackageInstantiateResponseSchema.parse(json).data
+  }
+
+  async listWorkspaceResumeRecords(
+    options?: ListWorkspaceResumeRecordsOptions,
+  ): Promise<WorkspaceResumeRecordListData> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "workspaces.listResumeRecords",
+    )
+    const params = new URLSearchParams()
+    if (options?.projectId) params.set("projectId", options.projectId)
+    if (options?.limit !== undefined) params.set("limit", String(options.limit))
+    const qs = params.toString()
+    const path = `/v1/workspaces/${encodeURIComponent(workspaceId)}/resume-records${qs ? `?${qs}` : ""}`
+    const { json } = await this.requestJson(path, {
+      method: "GET",
+      signal: options?.signal,
+      operationId: "workspaces.listResumeRecords",
+    })
+    return WorkspaceResumeRecordListResponseSchema.parse(json).data
+  }
+
+  async saveProjectResumeRecord(
+    projectId: string,
+    input: WorkspaceResumeRecordPutInput,
+    options?: { readonly workspaceId?: string; readonly signal?: AbortSignal },
+  ): Promise<WorkspaceResumeRecord> {
+    const workspaceId = this.resolveRequiredWorkspaceId(
+      options?.workspaceId,
+      "projects.saveResumeRecord",
+    )
+    const path = `/v1/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}/resume-record`
+    const { json } = await this.requestJson(path, {
+      method: "PUT",
+      body: input,
+      signal: options?.signal,
+      operationId: "projects.saveResumeRecord",
+    })
+    return WorkspaceResumeRecordPutResponseSchema.parse(json).data
   }
 
   private async getArtifactRevision(
