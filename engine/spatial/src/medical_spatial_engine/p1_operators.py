@@ -30,7 +30,6 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-import SimpleITK as sitk
 
 from .annotation import (
     AnnotationError,
@@ -39,8 +38,8 @@ from .annotation import (
     _decode_segment_full_mask,
     _is_finite_number,
     _is_strict_int,
+    evaluate_roi_polygon_membership,
 )
-from .segment_ops import _point_in_polygon_2d
 from .dicom_decode import (
     DicomDecodeError,
     _atomic_write_bytes,
@@ -70,8 +69,8 @@ from .seg_import import (
     compute_object_digest_sha256,
     compute_slice_digests_and_logical_sha256,
 )
-from .spatial_boolean import compare_regular_grids
-from .spatial_compute import cleanup_staging_temp_files
+from .spatial_boolean import compare_regular_grids, label_connected_components_3d
+from .spatial_compute import cleanup_staging_temp_files, resolve_worker_memory_budget
 
 VALID_MORPHOLOGY_OPS = frozenset({"dilate", "erode", "open", "close", "fillHoles"})
 VALID_FILL_HOLES_MODES = frozenset({"3d", "per-slice-axial"})
@@ -133,6 +132,47 @@ def _round6(value: float) -> float:
 
 def _mat4_to_list(mat: np.ndarray) -> list[float]:
     return [_norm_zero(float(v)) for v in mat.reshape(16)]
+
+
+def _check_p1_memory_budget(
+    estimated_bytes: int,
+    raw_limits: Any,
+    *,
+    context_label: str,
+    extra_details: dict[str, Any] | None = None,
+    suggestions: list[str] | None = None,
+) -> None:
+    """Enforce heavy-worker memory budget BEFORE allocating large 3D arrays / SimpleITK maps."""
+    budget_bytes, reserved_bytes, available_heavy, _batch = resolve_worker_memory_budget(raw_limits)
+    if estimated_bytes > available_heavy:
+        raise P1OperatorError(
+            "LIMIT_EXCEEDED",
+            (
+                f"{context_label} estimated {estimated_bytes} bytes exceeds available heavy worker "
+                f"budget of {available_heavy} bytes (total={budget_bytes}, reservedInteractive={reserved_bytes})."
+            ),
+            retryable=False,
+            details={
+                "reason": "RESOURCE_BUDGET_EXCEEDED",
+                "estimatedBytes": int(estimated_bytes),
+                "budgetBytes": int(budget_bytes),
+                "reservedInteractiveBytes": int(reserved_bytes),
+                "availableHeavyBytes": int(available_heavy),
+                **(extra_details or {}),
+            },
+            suggestions=suggestions
+            or [
+                "Reduce radiusMm, narrow roiIjk, or increase worker memory budget (maxMemoryBytes).",
+            ],
+        )
+
+
+def _cap_safe_id(prefix: str, suffix: str, max_len: int = 256) -> str:
+    candidate = f"{prefix}{suffix}"
+    if len(candidate) <= max_len:
+        return candidate
+    keep = max(1, max_len - len(prefix))
+    return f"{prefix}{suffix[:keep]}"
 
 
 def _validate_grid_and_sitk(
@@ -277,51 +317,27 @@ def _build_roi_mask(
     if roi_polygon is None:
         return roi_mask
 
-    plane = str(roi_polygon.get("plane") or "")
-    slice_range = roi_polygon.get("sliceRange")
-    plane_origin = np.asarray(roi_polygon["planeOriginLPS"], dtype=np.float64)
-    normal = np.asarray(roi_polygon["normalLPS"], dtype=np.float64)
-    normal = normal / float(np.linalg.norm(normal))
-    poly_pts = np.asarray(roi_polygon["polygonLPS"], dtype=np.float64)
-
-    u_axis, v_axis, s_axis = (
-        (0, 1, 2) if plane == "axial" else (0, 2, 1) if plane == "coronal" else (1, 2, 0)
-    )
-    step_u = v2w[:3, u_axis]
-    b1 = step_u / float(np.linalg.norm(step_u))
-    b2 = np.cross(normal, b1)
-    b2 = b2 / float(np.linalg.norm(b2))
-
-    rel_poly = poly_pts - plane_origin.reshape((1, 3))
-    poly_x = rel_poly @ b1
-    poly_y = rel_poly @ b2
-
     cz, cy, cx = np.nonzero(roi_mask)
-    if cz.size == 0:
-        return roi_mask
-
-    keep = np.ones(cz.size, dtype=bool)
-    if isinstance(slice_range, (list, tuple)) and len(slice_range) == 2:
-        s_coords = cx if s_axis == 0 else cy if s_axis == 1 else cz
-        keep &= (s_coords >= int(slice_range[0])) & (s_coords < int(slice_range[1]))
-
-    if np.any(keep):
-        kx = cx[keep].astype(np.float64)
-        ky = cy[keep].astype(np.float64)
-        kz = cz[keep].astype(np.float64)
-        world = (
-            kx[:, None] * v2w[:3, 0][None, :]
-            + ky[:, None] * v2w[:3, 1][None, :]
-            + kz[:, None] * v2w[:3, 2][None, :]
-            + v2w[:3, 3][None, :]
+    try:
+        inside = evaluate_roi_polygon_membership(
+            v2w=v2w,
+            cx=cx,
+            cy=cy,
+            cz=cz,
+            roi_polygon=roi_polygon,
         )
-        rel_w = world - plane_origin.reshape((1, 3))
-        in_poly = _point_in_polygon_2d(rel_w @ b1, rel_w @ b2, poly_x, poly_y)
-        keep_indices = np.flatnonzero(keep)
-        keep[keep_indices] = in_poly
+    except AnnotationError as exc:
+        raise P1OperatorError(
+            exc.code,
+            exc.message,
+            details=exc.details,
+            retryable=exc.retryable,
+            suggestions=exc.suggestions,
+        ) from exc
 
     out_mask = np.zeros((nz, ny, nx), dtype=bool)
-    out_mask[cz[keep], cy[keep], cx[keep]] = True
+    if cz.size > 0 and np.any(inside):
+        out_mask[cz[inside], cy[inside], cx[inside]] = True
     return out_mask
 
 
@@ -618,6 +634,8 @@ def _sdf_dilate_3d(
 ) -> np.ndarray:
     if not np.any(mask_zyx):
         return np.zeros_like(mask_zyx, dtype=np.uint8)
+    import SimpleITK as sitk
+
     img = sitk.GetImageFromArray((mask_zyx > 0).astype(np.uint8, copy=False))
     img.SetSpacing(spacing)
     sdf = sitk.SignedMaurerDistanceMap(
@@ -638,6 +656,8 @@ def _sdf_erode_3d(
     if not np.any(inv):
         # Entire volume is foreground; no background voxels to erode from.
         return np.ones_like(mask_zyx, dtype=np.uint8)
+    import SimpleITK as sitk
+
     inv_img = sitk.GetImageFromArray(inv)
     inv_img.SetSpacing(spacing)
     # Distance from each foreground voxel to nearest background voxel (exact mm).
@@ -655,49 +675,109 @@ def _apply_morphology_3d(
     operation: str,
     radius_mm: float | None,
     fill_holes_mode: str,
+    raw_limits: Any = None,
 ) -> np.ndarray:
+    if not np.any(mask_zyx):
+        return np.zeros_like(mask_zyx, dtype=np.uint8)
+
+    nz, ny, nx = mask_zyx.shape
+    fz, fy, fx = np.nonzero(mask_zyx)
+    bx0, bx1 = int(fx.min()), int(fx.max()) + 1
+    by0, by1 = int(fy.min()), int(fy.max()) + 1
+    bz0, bz1 = int(fz.min()), int(fz.max()) + 1
+
     if operation == "fillHoles":
-        if not np.any(mask_zyx):
-            return np.zeros_like(mask_zyx, dtype=np.uint8)
+        import SimpleITK as sitk
+
+        # Include a 1-voxel margin where available inside the volume so exterior connectivity is preserved.
+        cx0, cx1 = max(0, bx0 - 1), min(nx, bx1 + 1)
+        cy0, cy1 = max(0, by0 - 1), min(ny, by1 + 1)
+        cz0, cz1 = max(0, bz0 - 1), min(nz, bz1 + 1)
+        crop_voxels = (cx1 - cx0) * (cy1 - cy0) * (cz1 - cz0)
+        _check_p1_memory_budget(
+            crop_voxels * 6,
+            raw_limits,
+            context_label=f"segmentation.morphology (fillHoles {cx1 - cx0}x{cy1 - cy0}x{cz1 - cz0})",
+            extra_details={"operation": operation},
+        )
+        crop = (mask_zyx[cz0:cz1, cy0:cy1, cx0:cx1] > 0).astype(np.uint8, copy=False)
+        out = np.zeros_like(mask_zyx, dtype=np.uint8)
         if fill_holes_mode == "per-slice-axial":
-            out = np.zeros_like(mask_zyx, dtype=np.uint8)
-            for z in range(mask_zyx.shape[0]):
-                plane = mask_zyx[z]
+            out_crop = np.zeros_like(crop, dtype=np.uint8)
+            for z in range(crop.shape[0]):
+                plane = crop[z]
                 if np.any(plane):
-                    img2d = sitk.GetImageFromArray((plane > 0).astype(np.uint8, copy=False))
+                    img2d = sitk.GetImageFromArray(plane)
                     filled = sitk.BinaryFillhole(img2d, fullyConnected=False, foregroundValue=1)
-                    out[z] = (sitk.GetArrayFromImage(filled) > 0).astype(np.uint8)
+                    out_crop[z] = (sitk.GetArrayFromImage(filled) > 0).astype(np.uint8)
+            out[cz0:cz1, cy0:cy1, cx0:cx1] = out_crop
             return out
-        img = sitk.GetImageFromArray((mask_zyx > 0).astype(np.uint8, copy=False))
+        img = sitk.GetImageFromArray(crop)
         img.SetSpacing(spacing)
         filled = sitk.BinaryFillhole(img, fullyConnected=False, foregroundValue=1)
-        return (sitk.GetArrayFromImage(filled) > 0).astype(np.uint8)
+        out[cz0:cz1, cy0:cy1, cx0:cx1] = (sitk.GetArrayFromImage(filled) > 0).astype(np.uint8)
+        return out
 
     assert radius_mm is not None and radius_mm > 0.0
-    if operation == "dilate":
-        return _sdf_dilate_3d(mask_zyx, spacing, radius_mm)
-    if operation == "erode":
-        return _sdf_erode_3d(mask_zyx, spacing, radius_mm)
-    if operation == "open":
-        eroded = _sdf_erode_3d(mask_zyx, spacing, radius_mm)
-        return _sdf_dilate_3d(eroded, spacing, radius_mm)
+    pad_x = int(math.ceil(radius_mm / spacing[0])) + 1
+    pad_y = int(math.ceil(radius_mm / spacing[1])) + 1
+    pad_z = int(math.ceil(radius_mm / spacing[2])) + 1
+
     if operation == "close":
-        # Pad with zeros by physical radius so closing near FOV borders stays strictly extensive (close(M) >= M).
-        pad_x = int(math.ceil(radius_mm / spacing[0])) + 1
-        pad_y = int(math.ceil(radius_mm / spacing[1])) + 1
-        pad_z = int(math.ceil(radius_mm / spacing[2])) + 1
+        # Bound padding strictly around the foreground's tight bbox (NOT the entire volume!).
+        # Zero-padding beyond the tight bbox guarantees strict extensivity (close(M) >= M) even at FOV borders.
+        work_x = (bx1 - bx0) + 2 * pad_x
+        work_y = (by1 - by0) + 2 * pad_y
+        work_z = (bz1 - bz0) + 2 * pad_z
+        estimated_bytes = work_x * work_y * work_z * 12
+        _check_p1_memory_budget(
+            estimated_bytes,
+            raw_limits,
+            context_label=f"segmentation.morphology (close {work_x}x{work_y}x{work_z})",
+            extra_details={"operation": operation, "radiusMm": radius_mm, "workDimsXYZ": [work_x, work_y, work_z]},
+        )
+        tight_crop = (mask_zyx[bz0:bz1, by0:by1, bx0:bx1] > 0).astype(np.uint8, copy=False)
         padded = np.pad(
-            (mask_zyx > 0).astype(np.uint8, copy=False),
+            tight_crop,
             ((pad_z, pad_z), (pad_y, pad_y), (pad_x, pad_x)),
             mode="constant",
             constant_values=0,
         )
         dilated = _sdf_dilate_3d(padded, spacing, radius_mm)
         eroded = _sdf_erode_3d(dilated, spacing, radius_mm)
-        nz, ny, nx = mask_zyx.shape
-        return eroded[pad_z : pad_z + nz, pad_y : pad_y + ny, pad_x : pad_x + nx].copy()
+        out = np.zeros_like(mask_zyx, dtype=np.uint8)
+        out[bz0:bz1, by0:by1, bx0:bx1] = eroded[
+            pad_z : pad_z + (bz1 - bz0),
+            pad_y : pad_y + (by1 - by0),
+            pad_x : pad_x + (bx1 - bx0),
+        ]
+        return out
 
-    raise P1OperatorError("INVALID_ARGUMENT", f"Unsupported morphology operation '{operation}'.")
+    # For dilate / erode / open, the tight foreground bbox expanded by pad and clamped to volume bounds is exact!
+    cx0, cx1 = max(0, bx0 - pad_x), min(nx, bx1 + pad_x)
+    cy0, cy1 = max(0, by0 - pad_y), min(ny, by1 + pad_y)
+    cz0, cz1 = max(0, bz0 - pad_z), min(nz, bz1 + pad_z)
+    work_voxels = (cx1 - cx0) * (cy1 - cy0) * (cz1 - cz0)
+    _check_p1_memory_budget(
+        work_voxels * 12,
+        raw_limits,
+        context_label=f"segmentation.morphology ({operation} {cx1 - cx0}x{cy1 - cy0}x{cz1 - cz0})",
+        extra_details={"operation": operation, "radiusMm": radius_mm, "workDimsXYZ": [cx1 - cx0, cy1 - cy0, cz1 - cz0]},
+    )
+    crop = (mask_zyx[cz0:cz1, cy0:cy1, cx0:cx1] > 0).astype(np.uint8, copy=False)
+    if operation == "dilate":
+        res_crop = _sdf_dilate_3d(crop, spacing, radius_mm)
+    elif operation == "erode":
+        res_crop = _sdf_erode_3d(crop, spacing, radius_mm)
+    elif operation == "open":
+        eroded = _sdf_erode_3d(crop, spacing, radius_mm)
+        res_crop = _sdf_dilate_3d(eroded, spacing, radius_mm)
+    else:
+        raise P1OperatorError("INVALID_ARGUMENT", f"Unsupported morphology operation '{operation}'.")
+
+    out = np.zeros_like(mask_zyx, dtype=np.uint8)
+    out[cz0:cz1, cy0:cy1, cx0:cx1] = res_crop
+    return out
 
 
 def run_segmentation_morphology_operation(
@@ -781,7 +861,14 @@ def run_segmentation_morphology_operation(
     if emit_progress:
         emit_progress(45, "computing", f"Executing physical-mm SDF morphology '{operation}'.")
 
-    morphed = _apply_morphology_3d(before_mask, spacing, operation, radius_mm, fill_holes_mode)
+    morphed = _apply_morphology_3d(
+        before_mask,
+        spacing,
+        operation,
+        radius_mm,
+        fill_holes_mode,
+        raw_limits=payload.get("limits"),
+    )
     roi_mask = _build_roi_mask((nz, ny, nx), v2w, roi_tuple, roi_polygon)
     if roi_mask is not None:
         after_mask = before_mask.copy()
@@ -835,73 +922,23 @@ def run_segmentation_morphology_operation(
 # =============================================================================
 
 
+_CONNECTIVITY_INT_TO_RULE: dict[int, str] = {
+    6: "6-face",
+    18: "18-edge",
+    26: "26-corner",
+}
+
+
 def _label_connected_components_3d(mask_zyx: np.ndarray, connectivity: int) -> np.ndarray:
-    """Label 3D binary mask [z, y, x] with 6-, 18-, or 26-connectivity using SimpleITK + NumPy DSU."""
-    u8 = (mask_zyx > 0).astype(np.uint8, copy=False)
-    if not np.any(u8):
-        return np.zeros(u8.shape, dtype=np.int32)
-
-    img = sitk.GetImageFromArray(u8)
-    if connectivity == 6:
-        cc = sitk.ConnectedComponent(img, False)
-        return sitk.GetArrayFromImage(cc).astype(np.int32, copy=False)
-    if connectivity == 26:
-        cc = sitk.ConnectedComponent(img, True)
-        return sitk.GetArrayFromImage(cc).astype(np.int32, copy=False)
-
-    # Exact 18-connectivity: start with 6-connected labels and merge the 6 diagonal edge directions.
-    labels = sitk.GetArrayFromImage(sitk.ConnectedComponent(img, False)).astype(np.int32, copy=False)
-    max_lbl = int(labels.max())
-    if max_lbl <= 1:
-        return labels
-
-    parent = np.arange(max_lbl + 1, dtype=np.int32)
-
-    def _find(x: int) -> int:
-        root = x
-        while parent[root] != root:
-            root = int(parent[root])
-        cur = x
-        while parent[cur] != root:
-            nxt = int(parent[cur])
-            parent[cur] = root
-            cur = nxt
-        return root
-
-    def _union_pairs(a: np.ndarray, b: np.ndarray) -> None:
-        valid = (a > 0) & (b > 0) & (a != b)
-        if not np.any(valid):
-            return
-        pa = a[valid]
-        pb = b[valid]
-        for u, v in zip(pa.tolist(), pb.tolist()):
-            ru, rv = _find(u), _find(v)
-            if ru != rv:
-                if ru < rv:
-                    parent[rv] = ru
-                else:
-                    parent[ru] = rv
-
-    # 6 unique edge-neighbor shifts: (0,1,1), (0,1,-1), (1,0,1), (1,0,-1), (1,1,0), (1,-1,0)
-    _union_pairs(labels[:, :-1, :-1], labels[:, 1:, 1:])
-    _union_pairs(labels[:, :-1, 1:], labels[:, 1:, :-1])
-    _union_pairs(labels[:-1, :, :-1], labels[1:, :, 1:])
-    _union_pairs(labels[:-1, :, 1:], labels[1:, :, :-1])
-    _union_pairs(labels[:-1, :-1, :], labels[1:, 1:, :])
-    _union_pairs(labels[:-1, 1:, :], labels[1:, :-1, :])
-
-    lut = np.zeros(max_lbl + 1, dtype=np.int32)
-    root_to_compact: dict[int, int] = {}
-    next_id = 1
-    for lbl in range(1, max_lbl + 1):
-        r = _find(lbl)
-        cid = root_to_compact.get(r)
-        if cid is None:
-            cid = next_id
-            root_to_compact[r] = cid
-            next_id += 1
-        lut[lbl] = cid
-    return lut[labels]
+    """Delegate 6/18/26-connected labeling to the shared spatial_boolean implementation."""
+    rule = _CONNECTIVITY_INT_TO_RULE.get(connectivity)
+    if rule is None:
+        raise P1OperatorError(
+            "INVALID_ARGUMENT",
+            f"Unsupported connectivity {connectivity}; expected 6, 18, or 26.",
+            details={"field": "connectivity"},
+        )
+    return label_connected_components_3d(mask_zyx, rule)
 
 
 def run_segmentation_filter_islands_operation(
@@ -981,61 +1018,90 @@ def run_segmentation_filter_islands_operation(
         target_segment, allowed_root=allowed_root, allowed_input_root=allowed_input_root
     )
     if is_cancelled and is_cancelled():
+        cleanup_staging_temp_files(output_dir)
         raise P1OperatorError("CANCELLED", "segmentation.filterIslands cancelled before compute.")
 
     roi_mask = _build_roi_mask((nz, ny, nx), v2w, roi_tuple, roi_polygon)
     work_mask = np.where(roi_mask, before_mask, 0).astype(np.uint8) if roi_mask is not None else before_mask
 
-    if emit_progress:
-        emit_progress(45, "labeling", f"Labeling {connectivity}-connected components.")
-
-    labels = _label_connected_components_3d(work_mask, connectivity)
-    max_lbl = int(labels.max())
-    kept_labels: set[int] = set()
     kept_comp_count = 0
     removed_comp_count = 0
     kept_voxels = 0
     removed_voxels = 0
+    filtered_work = np.zeros_like(work_mask, dtype=np.uint8)
 
-    if max_lbl > 0:
-        counts = np.bincount(labels.ravel())
-        # Compute deterministic (count DESC, bbox_ijk ASC) ordering
-        comp_stats: list[tuple[int, tuple[int, int, int, int, int, int], int]] = []
-        for lbl in range(1, max_lbl + 1):
-            cnt = int(counts[lbl])
-            if cnt <= 0:
-                continue
-            cz, cy, cx = np.nonzero(labels == lbl)
-            bbox = (
-                int(cx.min()),
-                int(cx.max()) + 1,
-                int(cy.min()),
-                int(cy.max()) + 1,
-                int(cz.min()),
-                int(cz.max()) + 1,
-            )
-            comp_stats.append((cnt, bbox, lbl))
+    if np.any(work_mask):
+        fz, fy, fx = np.nonzero(work_mask)
+        bx0, bx1 = int(fx.min()), int(fx.max()) + 1
+        by0, by1 = int(fy.min()), int(fy.max()) + 1
+        bz0, bz1 = int(fz.min()), int(fz.max()) + 1
+        crop_voxels = (bx1 - bx0) * (by1 - by0) * (bz1 - bz0)
+        _check_p1_memory_budget(
+            crop_voxels * (10 if connectivity == 18 else 6),
+            payload.get("limits"),
+            context_label=f"segmentation.filterIslands ({connectivity}-conn {bx1 - bx0}x{by1 - by0}x{bz1 - bz0})",
+            extra_details={"connectivity": connectivity},
+        )
 
-        comp_stats.sort(key=lambda item: (-item[0], item[1]))
+        if emit_progress:
+            emit_progress(45, "labeling", f"Labeling {connectivity}-connected components.")
 
-        if mode == "keep-largest":
-            selected = comp_stats[:1]
-        elif mode == "keep-top-k":
-            selected = comp_stats[: int(top_k)]
-        else:
-            assert min_volume_mm3 is not None
-            selected = [c for c in comp_stats if (c[0] * voxel_vol) >= min_volume_mm3 - 1e-9]
+        work_crop = work_mask[bz0:bz1, by0:by1, bx0:bx1]
+        labels_crop = _label_connected_components_3d(work_crop, connectivity)
+        max_lbl = int(labels_crop.max())
 
-        kept_labels = {c[2] for c in selected}
-        for cnt, _bbox, lbl in comp_stats:
-            if lbl in kept_labels:
-                kept_comp_count += 1
-                kept_voxels += cnt
+        if max_lbl > 0:
+            import SimpleITK as sitk
+
+            # Single-pass O(N) C++ extraction of exact counts and bounding boxes (no O(K*N) scan!).
+            lss = sitk.LabelShapeStatisticsImageFilter()
+            lss.Execute(sitk.GetImageFromArray(labels_crop))
+            comp_stats: list[tuple[int, tuple[int, int, int, int, int, int], int]] = []
+            for lbl in lss.GetLabels():
+                lbl_int = int(lbl)
+                cnt = int(lss.GetNumberOfPixels(lbl_int))
+                if cnt <= 0:
+                    continue
+                lx0, ly0, lz0, sx, sy, sz = lss.GetBoundingBox(lbl_int)
+                bbox = (
+                    bx0 + int(lx0),
+                    bx0 + int(lx0) + int(sx),
+                    by0 + int(ly0),
+                    by0 + int(ly0) + int(sy),
+                    bz0 + int(lz0),
+                    bz0 + int(lz0) + int(sz),
+                )
+                comp_stats.append((cnt, bbox, lbl_int))
+
+            comp_stats.sort(key=lambda item: (-item[0], item[1]))
+
+            if mode == "keep-largest":
+                selected = comp_stats[:1]
+            elif mode == "keep-top-k":
+                selected = comp_stats[: int(top_k)]
             else:
-                removed_comp_count += 1
-                removed_voxels += cnt
+                assert min_volume_mm3 is not None
+                selected = [c for c in comp_stats if (c[0] * voxel_vol) >= min_volume_mm3 - 1e-9]
 
-    filtered_work = np.isin(labels, list(kept_labels)).astype(np.uint8) if kept_labels else np.zeros_like(work_mask)
+            kept_labels = {c[2] for c in selected}
+            for cnt, _bbox, lbl_int in comp_stats:
+                if lbl_int in kept_labels:
+                    kept_comp_count += 1
+                    kept_voxels += cnt
+                else:
+                    removed_comp_count += 1
+                    removed_voxels += cnt
+
+            if kept_labels:
+                keep_lut = np.zeros(max_lbl + 1, dtype=np.uint8)
+                for kl in kept_labels:
+                    keep_lut[kl] = 1
+                filtered_work[bz0:bz1, by0:by1, bx0:bx1] = keep_lut[labels_crop]
+
+    if is_cancelled and is_cancelled():
+        cleanup_staging_temp_files(output_dir)
+        raise P1OperatorError("CANCELLED", "segmentation.filterIslands cancelled before staging.")
+
     if roi_mask is not None:
         after_mask = before_mask.copy()
         after_mask[roi_mask] = filtered_work[roi_mask]
@@ -1072,6 +1138,7 @@ def run_segmentation_filter_islands_operation(
         emit_progress(100, "staged", "Connected component filtering complete.")
 
     return {
+        **staged,
         "schemaVersion": SCHEMA_VERSION,
         "status": "ok",
         "mode": mode,
@@ -1083,7 +1150,6 @@ def run_segmentation_filter_islands_operation(
         "keptVolumeMl": kept_vol_ml,
         "removedVolumeMl": removed_vol_ml,
         "roiIjk": list(roi_tuple) if roi_tuple is not None else None,
-        **staged,
     }
 
 
@@ -1095,8 +1161,10 @@ def run_segmentation_filter_islands_operation(
 def _compute_symmetric_2d_sdf(
     slice_2d: np.ndarray,
     spacing_col_row: tuple[float, float],
-) -> sitk.Image:
+) -> Any:
     """Compute centered 2D physical SDF (negative inside, positive outside, 0 at true boundary)."""
+    import SimpleITK as sitk
+
     u8 = (slice_2d > 0).astype(np.uint8, copy=False)
     img = sitk.GetImageFromArray(u8)
     img.SetSpacing(spacing_col_row)
@@ -1264,11 +1332,21 @@ def run_segmentation_interpolate_operation(
     if emit_progress:
         emit_progress(40, "interpolating", f"Interpolating between {len(key_slices)} key slices along '{axis}'.")
 
+    _check_p1_memory_budget(
+        nx * ny * nz * 3 + max(nx * ny, nx * nz, ny * nz) * 24,
+        payload.get("limits"),
+        context_label=f"segmentation.interpolate (axis={axis} {nx}x{ny}x{nz})",
+        extra_details={"axis": axis},
+    )
+
+    import SimpleITK as sitk
+
     after_mask = before_mask.copy()
     interpolated_slice_count = 0
 
     for idx in range(len(key_slices) - 1):
         if is_cancelled and is_cancelled():
+            cleanup_staging_temp_files(output_dir)
             raise P1OperatorError("CANCELLED", "segmentation.interpolate cancelled during interpolation.")
         k0 = key_slices[idx]
         k1 = key_slices[idx + 1]
@@ -1537,6 +1615,14 @@ def run_segmentation_region_grow_operation(
         cy0, cy1 = max(cy0, roi_tuple[2]), min(cy1, roi_tuple[3])
         cz0, cz1 = max(cz0, roi_tuple[4]), min(cz1, roi_tuple[5])
 
+    crop_voxels = (cx1 - cx0) * (cy1 - cy0) * (cz1 - cz0)
+    _check_p1_memory_budget(
+        crop_voxels * 24 + nx * ny * nz * 2,
+        payload.get("limits"),
+        context_label=f"segmentation.regionGrow ({method} crop {cx1 - cx0}x{cy1 - cy0}x{cz1 - cz0})",
+        extra_details={"method": method, "maxRadiusMm": max_radius_mm},
+    )
+
     if emit_progress:
         emit_progress(20, "reading", "Loading calibrated volume subvolume for bounded region growing.")
 
@@ -1548,6 +1634,7 @@ def run_segmentation_region_grow_operation(
         label="volume",
     )
     if is_cancelled and is_cancelled():
+        cleanup_staging_temp_files(output_dir)
         raise P1OperatorError("CANCELLED", "segmentation.regionGrow cancelled before compute.")
 
     # Build exact physical Euclidean distance envelope from seeds in LPS mm
@@ -1571,10 +1658,24 @@ def run_segmentation_region_grow_operation(
     if roi_mask_full is not None:
         allowed_crop &= roi_mask_full[cz0:cz1, cy0:cy1, cx0:cx1]
 
+    local_seeds = [(vx - cx0, vy - cy0, vz - cz0) for (vx, vy, vz) in seed_voxels]
+    for idx, (lsx, lsy, lsz) in enumerate(local_seeds):
+        if not (0 <= lsx < lx and 0 <= lsy < ly and 0 <= lsz < lz) or not bool(allowed_crop[lsz, lsy, lsx]):
+            raise P1OperatorError(
+                "INVALID_ARGUMENT",
+                f"Seed [{idx}] maps to voxel {list(seed_voxels[idx])} whose center lies outside the maxRadiusMm ({max_radius_mm} mm) or ROI envelope.",
+                details={
+                    "reason": "SEED_OUTSIDE_MAX_RADIUS_ENVELOPE",
+                    "seedIndex": idx,
+                    "voxelIjk": list(seed_voxels[idx]),
+                    "maxRadiusMm": max_radius_mm,
+                },
+            )
+
     if emit_progress:
         emit_progress(50, "growing", f"Executing bounded '{method}' region growing.")
 
-    local_seeds = [(vx - cx0, vy - cy0, vz - cz0) for (vx, vy, vz) in seed_voxels]
+    import SimpleITK as sitk
 
     if method == "connected-threshold":
         assert lower_intensity is not None and upper_intensity is not None
@@ -1591,27 +1692,45 @@ def run_segmentation_region_grow_operation(
         )
         grown_crop = (sitk.GetArrayFromImage(grown_img) > 0).astype(np.uint8)
     else:
-        # Mask out outside-envelope voxels with a finite extreme sentinel far from valid intensities.
-        valid_vals = vol_crop[allowed_crop]
-        span = float(np.max(valid_vals) - np.min(valid_vals)) if valid_vals.size > 0 else 1.0
-        sentinel = float(np.max(valid_vals) + max(1e6, span * 1e4)) if valid_vals.size > 0 else 1e6
-        masked_crop = np.where(allowed_crop, vol_crop, sentinel).astype(np.float32)
-        crop_img = sitk.GetImageFromArray(masked_crop)
-        crop_img.SetSpacing(spacing)
-        grown_img = sitk.ConfidenceConnected(
-            crop_img,
-            seedList=local_seeds,
-            numberOfIterations=iterations,
-            multiplier=multiplier,
-            initialNeighborhoodRadius=init_radius,
-            replaceValue=1,
-        )
-        grown_crop = ((sitk.GetArrayFromImage(grown_img) > 0) & allowed_crop).astype(np.uint8)
-        # Keep strictly connected components attached to seeds after envelope enforcement
-        if np.any(grown_crop):
-            cc = _label_connected_components_3d(grown_crop, 6)
-            seed_labels = {int(cc[sz, sy, sx]) for (sx, sy, sz) in local_seeds if cc[sz, sy, sx] > 0}
-            grown_crop = np.isin(cc, list(seed_labels)).astype(np.uint8) if seed_labels else np.zeros_like(grown_crop)
+        # Masked confidence-connected: compute initial & iterative mean/sample-std STRICTLY over
+        # in-envelope (`allowed_crop`) voxels so sentinel values NEVER poison neighborhood statistics.
+        region = np.zeros((lz, ly, lx), dtype=bool)
+        for lsx, lsy, lsz in local_seeds:
+            z_lo, z_hi = max(0, lsz - init_radius), min(lz, lsz + init_radius + 1)
+            y_lo, y_hi = max(0, lsy - init_radius), min(ly, lsy + init_radius + 1)
+            x_lo, x_hi = max(0, lsx - init_radius), min(lx, lsx + init_radius + 1)
+            region[z_lo:z_hi, y_lo:y_hi, x_lo:x_hi] = True
+        region &= allowed_crop
+
+        for _ in range(iterations + 1):
+            vals = vol_crop[region].astype(np.float64, copy=False)
+            if vals.size == 0:
+                region.fill(False)
+                break
+            mean_val = float(np.mean(vals))
+            var_val = float(np.var(vals, ddof=1)) if vals.size > 1 else 0.0
+            std_val = math.sqrt(max(0.0, var_val))
+            lo = mean_val - multiplier * std_val
+            hi = mean_val + multiplier * std_val
+            sentinel = float(lo - max(1000.0, abs(hi - lo) + 1000.0))
+            masked_crop = np.where(allowed_crop, vol_crop, sentinel).astype(np.float32)
+            crop_img = sitk.GetImageFromArray(masked_crop)
+            crop_img.SetSpacing(spacing)
+            grown_img = sitk.ConnectedThreshold(
+                crop_img,
+                seedList=local_seeds,
+                lower=lo,
+                upper=hi,
+                replaceValue=1,
+            )
+            next_region = (sitk.GetArrayFromImage(grown_img) > 0) & allowed_crop
+            if np.array_equal(next_region, region):
+                break
+            region = next_region
+            if not np.any(region):
+                break
+
+        grown_crop = region.astype(np.uint8)
 
     grown_voxels = int(np.count_nonzero(grown_crop))
     # Mandatory Leak-Protection Fuse: fail closed BEFORE staging anything!
@@ -1699,7 +1818,7 @@ def run_segmentation_region_grow_operation(
 # =============================================================================
 
 
-def _sitk_linear_transform_to_mat4(tx: sitk.Transform) -> np.ndarray:
+def _sitk_linear_transform_to_mat4(tx: Any) -> np.ndarray:
     """Extract exact 4x4 homogeneous matrix (fixed LPS -> moving LPS) from any linear/composite ITK transform."""
     p0 = np.array(tx.TransformPoint((0.0, 0.0, 0.0)), dtype=np.float64)
     c0 = np.array(tx.TransformPoint((1.0, 0.0, 0.0)), dtype=np.float64) - p0
@@ -1776,17 +1895,43 @@ def run_spatial_register_operation(
     allowed_root = payload.get("allowedRoot")
     allowed_input_root = payload.get("allowedInputRoot")
 
+    fixed_spec = payload.get("fixedVolume")
+    moving_spec = payload.get("movingVolume")
+    if not isinstance(fixed_spec, dict) or not isinstance(moving_spec, dict):
+        raise P1OperatorError("INVALID_ARGUMENT", "fixedVolume and movingVolume must be objects.")
+
+    _, f_pre_dims, _, _, _, _, _ = _validate_grid_and_sitk(
+        fixed_spec.get("regularGrid"), label="fixedVolume.regularGrid"
+    )
+    _, m_pre_dims, _, _, _, _, _ = _validate_grid_and_sitk(
+        moving_spec.get("regularGrid"), label="movingVolume.regularGrid"
+    )
+    est_reg_bytes = (
+        f_pre_dims[0] * f_pre_dims[1] * f_pre_dims[2]
+        + m_pre_dims[0] * m_pre_dims[1] * m_pre_dims[2]
+    ) * 12
+    _check_p1_memory_budget(
+        est_reg_bytes,
+        payload.get("limits"),
+        context_label=f"spatial.register ({transform_type} {f_pre_dims} + {m_pre_dims})",
+        extra_details={
+            "transformType": transform_type,
+            "fixedDimsXYZ": list(f_pre_dims),
+            "movingDimsXYZ": list(m_pre_dims),
+        },
+    )
+
     if emit_progress:
         emit_progress(15, "reading", "Loading fixed and moving calibrated volumes.")
 
     fixed_arr, fixed_grid, f_dims, f_orig, f_sp, f_dir, f_mat = _load_calibrated_volume_float32(
-        payload.get("fixedVolume"),
+        fixed_spec,
         allowed_root=allowed_root,
         allowed_input_root=allowed_input_root,
         label="fixedVolume",
     )
     moving_arr, moving_grid, m_dims, m_orig, m_sp, m_dir, _m_mat = _load_calibrated_volume_float32(
-        payload.get("movingVolume"),
+        moving_spec,
         allowed_root=allowed_root,
         allowed_input_root=allowed_input_root,
         label="movingVolume",
@@ -1794,6 +1939,8 @@ def run_spatial_register_operation(
 
     if is_cancelled and is_cancelled():
         raise P1OperatorError("CANCELLED", "spatial.register cancelled before optimization.")
+
+    import SimpleITK as sitk
 
     fixed_img = sitk.GetImageFromArray(fixed_arr)
     fixed_img.SetOrigin(f_orig)
@@ -1805,7 +1952,7 @@ def run_spatial_register_operation(
     moving_img.SetSpacing(m_sp)
     moving_img.SetDirection(m_dir)
 
-    base_tx: sitk.Transform = (
+    base_tx: Any = (
         sitk.Euler3DTransform() if transform_type == "rigid" else sitk.AffineTransform(3)
     )
     init_tx = sitk.CenteredTransformInitializer(
@@ -1827,7 +1974,7 @@ def run_spatial_register_operation(
         shrink_factors = [1]
         smoothing_sigmas = [0.0]
 
-    def _configure_metric(reg_obj: sitk.ImageRegistrationMethod) -> None:
+    def _configure_metric(reg_obj: Any) -> None:
         reg_obj.SetMetricAsMattesMutualInformation(numberOfHistogramBins=histogram_bins)
         if raw_sampling_pct is not None and float(raw_sampling_pct) < 1.0:
             reg_obj.SetMetricSamplingStrategy(reg_obj.REGULAR)
@@ -2009,6 +2156,17 @@ def _compute_ridge_centerline(
             resolved_local.append((nz_i, ny_i, nx_i))
 
     start_zyx, end_zyx = resolved_local[0], resolved_local[1]
+    if start_zyx == end_zyx:
+        raise P1OperatorError(
+            "INVALID_ARGUMENT",
+            "Centerline start and end points map to the same vessel voxel; provide two distinct endpoints.",
+            details={
+                "reason": "COINCIDENT_CENTERLINE_ENDPOINTS",
+                "voxelIjk": [start_zyx[2] + ox, start_zyx[1] + oy, start_zyx[0] + oz],
+            },
+        )
+
+    import SimpleITK as sitk
 
     # Compute physical medial distance field (distance to nearest vessel wall) using SignedMaurerDistanceMap
     padded = np.pad((vessel_mask_crop > 0).astype(np.uint8, copy=False), 1, mode="constant", constant_values=0)
@@ -2130,6 +2288,23 @@ def run_vascular_territory_operation(
     compute_centerline = bool(payload.get("computeCenterline", False))
     raw_endpoints = payload.get("centerlineEndpointsLPS")
     centerline_seg_id = payload.get("centerlineSegmentId")
+    centerline_matched_idx: int | None = None
+    if isinstance(centerline_seg_id, str) and centerline_seg_id.strip():
+        trimmed_cl_id = centerline_seg_id.strip()
+        centerline_matched_idx = next(
+            (i for i, vs in enumerate(vessel_segs) if str(vs.get("segmentId", "")) == trimmed_cl_id),
+            None,
+        )
+        if centerline_matched_idx is None:
+            raise P1OperatorError(
+                "INVALID_ARGUMENT",
+                f"centerlineSegmentId '{trimmed_cl_id}' must be one of the supplied vesselSegments.",
+                details={
+                    "reason": "INVALID_CENTERLINE_SEGMENT",
+                    "field": "centerlineSegmentId",
+                    "centerlineSegmentId": trimmed_cl_id,
+                },
+            )
     endpoints_lps: list[list[float]] | None = None
     if compute_centerline:
         if (
@@ -2197,13 +2372,42 @@ def run_vascular_territory_operation(
     bz0, bz1 = int(uz.min()), int(uz.max()) + 1
 
     organ_crop = organ_mask[bz0:bz1, by0:by1, bx0:bx1] > 0
+    crop_voxels = (bx1 - bx0) * (by1 - by0) * (bz1 - bz0)
+    _check_p1_memory_budget(
+        crop_voxels * (4 * (len(vessel_segs) + 2) + 8) + nx * ny * nz * 2,
+        payload.get("limits"),
+        context_label=f"vascular.territory ({len(vessel_segs)} branches on {bx1 - bx0}x{by1 - by0}x{bz1 - bz0})",
+        extra_details={"vesselBranchCount": len(vessel_segs)},
+    )
+
+    # Validate & compute optional centerline BEFORE staging any territory files so errors fail cleanly with zero staged artifacts.
+    centerline_out: dict[str, Any] | None = None
+    if compute_centerline and endpoints_lps is not None:
+        if emit_progress:
+            emit_progress(30, "centerline", "Extracting medial-ridge vascular centerline.")
+        if centerline_matched_idx is not None:
+            cl_mask_crop = vessel_masks[centerline_matched_idx][bz0:bz1, by0:by1, bx0:bx1]
+        else:
+            cl_mask_crop = np.zeros(organ_crop.shape, dtype=np.uint8)
+            for vm in vessel_masks:
+                cl_mask_crop |= (vm[bz0:bz1, by0:by1, bx0:bx1] > 0).astype(np.uint8)
+        centerline_out = _compute_ridge_centerline(
+            vessel_mask_crop=cl_mask_crop,
+            crop_origin_ijk=(bx0, by0, bz0),
+            spacing=spacing,
+            v2w=v2w,
+            endpoints_lps=endpoints_lps,
+        )
 
     if emit_progress:
-        emit_progress(40, "computing", f"Computing physical-mm Danielsson distance maps for {len(vessel_segs)} vessel branches.")
+        emit_progress(45, "computing", f"Computing physical-mm Danielsson distance maps for {len(vessel_segs)} vessel branches.")
+
+    import SimpleITK as sitk
 
     dist_maps: list[np.ndarray] = []
     for idx, vm in enumerate(vessel_masks):
         if is_cancelled and is_cancelled():
+            cleanup_staging_temp_files(output_dir)
             raise P1OperatorError("CANCELLED", "vascular.territory cancelled during distance calculation.")
         v_crop = vm[bz0:bz1, by0:by1, bx0:bx1]
         if np.any(v_crop):
@@ -2221,7 +2425,7 @@ def run_vascular_territory_operation(
     owner_idx = np.argmin(dist_stack, axis=0)
 
     if emit_progress:
-        emit_progress(70, "encoding", "Encoding territory D05 checkpoints and verifying conservation.")
+        emit_progress(75, "encoding", "Encoding territory D05 checkpoints and verifying conservation.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     territories_out: list[dict[str, Any]] = []
@@ -2229,10 +2433,13 @@ def run_vascular_territory_operation(
     territory_voxel_sum = 0
 
     for idx, vs in enumerate(vessel_segs):
+        if is_cancelled and is_cancelled():
+            cleanup_staging_temp_files(output_dir)
+            raise P1OperatorError("CANCELLED", "vascular.territory cancelled during encoding.")
         v_seg_id = str(vs["segmentId"])
         v_label = str(vs["label"])
         t_num = idx + 1
-        t_seg_id = f"territory-{t_num}-{v_seg_id}"
+        t_seg_id = _cap_safe_id(f"territory-{t_num}-", v_seg_id, 256)
         t_label = f"Territory ({v_label})"
 
         t_crop = organ_crop & (owner_idx == idx)
@@ -2354,35 +2561,6 @@ def run_vascular_territory_operation(
         regular_grid=canonical_grid, segments=digest_records
     )
     seg_logical_digest = _compute_segmentation_logical_digest(canonical_grid, digest_records)
-
-    centerline_out: dict[str, Any] | None = None
-    if compute_centerline and endpoints_lps is not None:
-        if emit_progress:
-            emit_progress(88, "centerline", "Extracting medial-ridge vascular centerline.")
-        if isinstance(centerline_seg_id, str) and centerline_seg_id.strip():
-            matched_idx = next(
-                (i for i, vs in enumerate(vessel_segs) if str(vs["segmentId"]) == centerline_seg_id.strip()),
-                None,
-            )
-            if matched_idx is None:
-                raise P1OperatorError(
-                    "RESOURCE_NOT_FOUND",
-                    f"centerlineSegmentId '{centerline_seg_id}' is not among the supplied vesselSegments.",
-                    details={"field": "centerlineSegmentId"},
-                )
-            cl_mask_crop = vessel_masks[matched_idx][bz0:bz1, by0:by1, bx0:bx1]
-        else:
-            cl_mask_crop = np.zeros(organ_crop.shape, dtype=np.uint8)
-            for vm in vessel_masks:
-                cl_mask_crop |= (vm[bz0:bz1, by0:by1, bx0:bx1] > 0).astype(np.uint8)
-
-        centerline_out = _compute_ridge_centerline(
-            vessel_mask_crop=cl_mask_crop,
-            crop_origin_ijk=(bx0, by0, bz0),
-            spacing=spacing,
-            v2w=v2w,
-            endpoints_lps=endpoints_lps,
-        )
 
     organ_vol_mm3 = organ_voxels * voxel_vol
     organ_vol_ml = organ_vol_mm3 / 1000.0

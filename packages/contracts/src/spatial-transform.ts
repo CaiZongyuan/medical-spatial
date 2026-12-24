@@ -247,8 +247,11 @@ export const SpatialTransformPointInputSchema = z
       .optional()
       .default([])
       .describe(
-        "Explicit ordered affine transforms applied in declared order. Required when sourceFrameId !== targetFrameId.",
+        "Explicit ordered affine transforms applied in declared order. Required when sourceFrameId !== targetFrameId unless registration is provided.",
       ),
+    registration: ArtifactRefSchema.optional().describe(
+      "Optional pinned registration@rev artifact whose LPS 4x4 transform supplies the cross-frame mapping (mutually exclusive with non-empty transforms).",
+    ),
     verifyInverse: z
       .boolean()
       .optional()
@@ -277,6 +280,14 @@ export const SpatialTransformPointInputSchema = z
         code: "custom",
         path: ["targetFrameId"],
         message: 'Specify either "targetFrameId" or "targetArtifact".',
+      })
+    }
+    if (input.registration !== undefined && input.transforms.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["registration"],
+        message:
+          'Specify either "registration" or explicit "transforms", not both.',
       })
     }
   })
@@ -309,6 +320,7 @@ export const SpatialTransformPointOutputSchema = z.looseObject({
   outputFrameId: SafePublicStringSchema,
   sourceArtifact: ArtifactRefSchema.nullable(),
   targetArtifact: ArtifactRefSchema.nullable(),
+  registration: ArtifactRefSchema.nullable().optional(),
   unit: z.literal("mm"),
   coordinateSystem: z.literal("LPS"),
   direction: TransformDirectionSchema,
@@ -350,7 +362,10 @@ export const SpatialResampleInputSchema = z
       "Pinned volume@rev or segmentation@rev artifact whose RegularGrid defines the target sampling grid (mutually exclusive with targetGrid).",
     ),
     transform: SpatialExplicitTransformSpecSchema.optional().describe(
-      "Optional explicit ordered affine transform chain. Required whenever source and target spatial frameIds differ.",
+      "Optional explicit ordered affine transform chain. Required whenever source and target spatial frameIds differ unless registration is provided.",
+    ),
+    registration: ArtifactRefSchema.optional().describe(
+      "Optional pinned registration@rev artifact whose LPS 4x4 transform supplies the cross-frame mapping and is recorded in revision_sources provenance (mutually exclusive with non-empty transform).",
     ),
     interpolation: ResampleInterpolationSchema.optional().describe(
       "Interpolation policy: 'linear' | 'bspline' | 'nearest' for continuous volumes (default 'linear'); strictly 'nearest' for binary segmentations.",
@@ -391,6 +406,17 @@ export const SpatialResampleInputSchema = z
         path: ["targetGrid"],
         message:
           'Specify exactly one of "targetGrid" or "targetGridArtifact".',
+      })
+    }
+    if (
+      input.registration !== undefined &&
+      (input.transform?.transforms?.length ?? 0) > 0
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["registration"],
+        message:
+          'Specify either "registration" or explicit "transform", not both.',
       })
     }
   })
@@ -439,6 +465,7 @@ export const SpatialResampleOutputSchema = z.looseObject({
   source: ArtifactRefSchema,
   sourceKind: SpatialResourceKindSchema,
   targetGridArtifact: ArtifactRefSchema.nullable(),
+  registration: ArtifactRefSchema.nullable().optional(),
   output: ArtifactRefSchema,
   outputKind: SpatialResourceKindSchema,
   algorithmId: z.literal(SPATIAL_RESAMPLE_ALGORITHM_ID),

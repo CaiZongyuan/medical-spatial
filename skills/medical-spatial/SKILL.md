@@ -106,12 +106,17 @@ If `status` is `"partial"`, retain all succeeded items and re-invoke with `--fil
     --idempotency-key <k-reply> --json
   ```
 - **Branch B (`edit` grant with confirmed defect inside authorized ROI)**:
-  Open an isolated draft from the pinned baseline, apply bounded edit(s) strictly inside the grant's `roiIjk` and `allowedSegments`, and verify the exact voxel diff:
+  Open an isolated draft from the pinned baseline, apply bounded edit(s) strictly inside the grant's `roiIjk` and `allowedSegments`, and verify the exact voxel diff. Prefer 1-call deterministic P1 spatial operators (`segmentation morphology`, `segmentation filter-islands`, `segmentation interpolate`, `segmentation region-grow`) over slice-by-slice brush strokes whenever fixing 3D margins/holes, removing stray islands, interpolating sparse key slices, or growing bounded HU regions:
   ```bash
   medical draft create --from <segId>@<rev> --comment-grant <grantId> --idempotency-key <k-draft> --json
   medical draft stroke --draft <draftId> --expected-head <segId>@<rev> --segment <segId> \
     --op paint --plane axial --slice <z> --points "<x1,y1,z1;x2,y2,z2>" --radius-mm <r> \
     --roi <x0,x1,y0,y1,z0,z1> --comment-grant <grantId> --idempotency-key <k-stroke> --json
+  # Or 1-call ROI-bounded 3D operators on the same draft:
+  medical segmentation morphology --draft <draftId> --expected-revision <rev> --segment <segId> \
+    --op close --radius-mm 2.0 --comment-grant <grantId> --idempotency-key <k-morph> --json
+  medical segmentation filter-islands --draft <draftId> --expected-revision <rev> --segment <segId> \
+    --mode keep-largest --comment-grant <grantId> --idempotency-key <k-filter> --json
   medical history diff --from <segId>@<baseRev> --to <segId>@<candRev> --json
   ```
 - **Branch C (`edit` grant requesting formal 2-point LPS distance measurement)**:

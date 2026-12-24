@@ -474,19 +474,32 @@ Subcommands:
   history diff --from <seg@rev> --to <seg@rev>       Per-segment voxel and volume diff between pinned revisions
   history restore                                    Restore older revision into open draft (forbidden under comment grants)
 `,
-  spatial: `Usage: medical spatial <volume|reconstruct|inspect-mesh|compare-grids|transform-point|resample|split-by-plane|distance|inspect-distance> [options]
+  spatial: `Usage: medical spatial <volume|reconstruct|inspect-mesh|compare-grids|transform-point|resample|split-by-plane|distance|inspect-distance|register> [options]
 
 Key Subcommands:
   spatial volume --segmentation <seg@rev> [--segment <id>] [--wait]
   spatial distance --definition point-to-point|surface-min ...
   spatial compare-grids --source <a@rev> --target <b@rev>
+  spatial register --fixed <vol@rev> --moving <vol@rev> [--transform-type rigid|affine]
+  spatial transform-point --points "x,y,z" [--registration <reg@rev> | --matrix <16 floats>]
+  spatial resample --source <art@rev> --target-grid <tgt@rev> [--registration <reg@rev> | --matrix <16 floats>]
 `,
-  segmentation: `Usage: medical segmentation <import|inspect|read-mask|overlay|union|intersect|subtract|components> [options]
+  segmentation: `Usage: medical segmentation <import|inspect|read-mask|overlay|union|intersect|subtract|components|morphology|filter-islands|interpolate|region-grow> [options]
 
 Key Subcommands:
+  segmentation import --volume <vol@rev> --path <seg.dcm> [--fractional-threshold <0..1>]
   segmentation inspect --segmentation <seg@rev>
   segmentation overlay --volume <vol@rev> --segmentation <seg@rev> --plane axial --index <z>
   segmentation components --segmentation <seg@rev> --segment <id> [--connectivity 6-face|18-edge|26-corner]
+  segmentation morphology --segmentation <seg@rev>|--draft <id> --segment <id> --op dilate|erode|open|close|fillHoles [--radius-mm <mm>] [--roi <x0,x1,y0,y1,z0,z1>]
+  segmentation filter-islands --segmentation <seg@rev>|--draft <id> --segment <id> --mode keep-largest|keep-top-k|min-volume-mm3
+  segmentation interpolate --segmentation <seg@rev>|--draft <id> --segment <id> [--axis z|y|x] [--key-slices <k1,k2,...>]
+  segmentation region-grow --volume <vol@rev> --segmentation <seg@rev>|--draft <id> --segment <id> --seeds <x,y,z;...> --method connected-threshold|confidence-connected --max-radius-mm <mm> --max-growth-voxels <n>
+`,
+  vascular: `Usage: medical vascular territory [options]
+
+Subcommands:
+  vascular territory --segmentation <seg@rev> --organ <segId> --vessels <id1,id2,...> [--compute-centerline --centerline-endpoints <x1,y1,z1;x2,y2,z2> [--centerline-segment <id>]]
 `,
   serve: `Usage: medical serve --workspace <dir> [options]
 
@@ -1612,6 +1625,7 @@ export async function runMedicalCli(
         "compute-centerline": { type: "boolean" },
         "centerline-segment": { type: "string" },
         "centerline-endpoints": { type: "string" },
+        registration: { type: "string" },
       },
     })
 
@@ -2001,10 +2015,20 @@ export async function runMedicalCli(
       const idempotencyKey =
         values["idempotency-key"]?.trim() ||
         `cli-${opts.keyPrefix}-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+      const expectedLatestRevision =
+        values["expected-latest-revision"] !== undefined
+          ? parseIntArg(
+              values["expected-latest-revision"],
+              "expected-latest-revision",
+            )
+          : undefined
       const submitRes = await client.executeOperation(operationId, payload, {
         workspaceId: opts.wsId,
         projectId: opts.projId,
         idempotencyKey,
+        ...(expectedLatestRevision !== undefined
+          ? { expectedLatestRevision }
+          : {}),
       })
       if (isAsyncOperationResponse(submitRes) && !values["no-wait"]) {
         const finalJob = await client.waitForJob(submitRes.jobId, {
@@ -3622,7 +3646,9 @@ export async function runMedicalCli(
           if (values["key-slices"]?.trim()) {
             payload.keySlices = values["key-slices"]
               .split(",")
-              .map((s) => parseIntArg(s.trim(), "key-slices"))
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((s) => parseIntArg(s, "key-slices"))
           }
         } else {
           const volArg = values.volume?.trim()
@@ -5196,6 +5222,9 @@ export async function runMedicalCli(
           matrix: parseFloatTupleArg(rawMat, 16, "matrix"),
           orderIndex: idx,
         }))
+        const registrationRef = values.registration?.trim()
+          ? parsePinnedArtifactRef(values.registration.trim())
+          : undefined
 
         const result = await client.projects
           .open(projId, { workspaceId: wsId })
@@ -5206,7 +5235,8 @@ export async function runMedicalCli(
             ...(sourceArtifact !== undefined ? { sourceArtifact } : {}),
             ...(targetArtifact !== undefined ? { targetArtifact } : {}),
             ...(rawDirection !== undefined ? { direction: rawDirection } : {}),
-            transforms,
+            ...(transforms.length > 0 ? { transforms } : {}),
+            ...(registrationRef !== undefined ? { registration: registrationRef } : {}),
             verifyInverse: !values["no-verify-inverse"],
           })
 
@@ -5312,6 +5342,9 @@ export async function runMedicalCli(
           })
         }
         const matrixFlags = values.matrix ?? []
+        const registrationRef = values.registration?.trim()
+          ? parsePinnedArtifactRef(values.registration.trim())
+          : undefined
         const transformSpec =
           matrixFlags.length > 0 || rawDirection !== undefined
             ? {
@@ -5343,6 +5376,7 @@ export async function runMedicalCli(
           ...(targetGridArtifact ? { targetGridArtifact } : {}),
           ...(targetGridObj !== undefined ? { targetGrid: targetGridObj } : {}),
           ...(transformSpec ? { transform: transformSpec } : {}),
+          ...(registrationRef ? { registration: registrationRef } : {}),
           ...(rawInterp !== undefined ? { interpolation: rawInterp } : {}),
           ...(outsideValue !== undefined ? { outsideValue } : {}),
           ...(toleranceMm !== undefined ? { toleranceMm } : {}),

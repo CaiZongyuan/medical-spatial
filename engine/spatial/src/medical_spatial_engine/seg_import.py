@@ -476,7 +476,22 @@ def import_binary_seg_for_ct(
                     "Supply an explicit fractionalThreshold (e.g. 0.5) applied against MaximumFractionalValue."
                 ],
             )
-        raw_max_frac = getattr(seg_ds, "MaximumFractionalValue", 255)
+        raw_max_frac = getattr(seg_ds, "MaximumFractionalValue", None)
+        if raw_max_frac is None:
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                "FRACTIONAL SEG is missing mandatory DICOM tag MaximumFractionalValue (0062,000E).",
+                details={"reason": "MISSING_MAXIMUM_FRACTIONAL_VALUE"},
+                suggestions=[
+                    "Provide a compliant DICOM FRACTIONAL SEG with a positive integer MaximumFractionalValue (0062,000E)."
+                ],
+            )
+        if isinstance(raw_max_frac, bool) or isinstance(raw_max_frac, float):
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                "FRACTIONAL SEG MaximumFractionalValue must be a positive integer.",
+                details={"reason": "INVALID_MAXIMUM_FRACTIONAL_VALUE"},
+            )
         try:
             max_fractional_value = int(raw_max_frac)
         except (TypeError, ValueError) as exc:
@@ -489,7 +504,10 @@ def import_binary_seg_for_ct(
             raise DicomDecodeError(
                 "INVALID_ARGUMENT",
                 f"FRACTIONAL SEG MaximumFractionalValue must be >= 1 (got {max_fractional_value}).",
-                details={"reason": "INVALID_MAXIMUM_FRACTIONAL_VALUE", "maximumFractionalValue": max_fractional_value},
+                details={
+                    "reason": "INVALID_MAXIMUM_FRACTIONAL_VALUE",
+                    "maximumFractionalValue": max_fractional_value,
+                },
             )
 
     bits_allocated = int(getattr(seg_ds, "BitsAllocated", 0))
@@ -526,6 +544,18 @@ def import_binary_seg_for_ct(
                     "highBit": high_bit,
                 },
             )
+        if seg_type == "FRACTIONAL" and max_fractional_value is not None:
+            max_stored_value = (1 << bits_stored) - 1
+            if max_fractional_value > max_stored_value:
+                raise DicomDecodeError(
+                    "INVALID_ARGUMENT",
+                    f"FRACTIONAL SEG MaximumFractionalValue ({max_fractional_value}) exceeds {bits_stored}-bit representable maximum ({max_stored_value}).",
+                    details={
+                        "reason": "INVALID_MAXIMUM_FRACTIONAL_VALUE",
+                        "maximumFractionalValue": max_fractional_value,
+                        "bitsStored": bits_stored,
+                    },
+                )
 
     seg_study_uid = _require_non_empty_uid(seg_ds, "StudyInstanceUID", "segFile")
     seg_series_uid = _require_non_empty_uid(seg_ds, "SeriesInstanceUID", "segFile")
@@ -681,7 +711,8 @@ def import_binary_seg_for_ct(
         )
 
     # Pre-allocation cap checks for decoded SEG frames and independent per-segment uint8 masks
-    decoded_frames_bytes = frame_count * ny * nx
+    bytes_per_pixel = 2 if bits_allocated == 16 else 1
+    decoded_frames_bytes = frame_count * ny * nx * bytes_per_pixel
     if decoded_frames_bytes > max_allocation_bytes:
         raise DicomDecodeError(
             "LIMIT_EXCEEDED",
@@ -950,8 +981,24 @@ def import_binary_seg_for_ct(
         assert seg_num is not None
         key = (seg_num, ct_z)
         if seg_type == "FRACTIONAL":
+            assert max_fractional_value is not None
+            frame_pixels = seg_arr[fi]
+            if frame_pixels.size > 0:
+                frame_max_val = int(np.max(frame_pixels))
+                if frame_max_val > max_fractional_value:
+                    raise DicomDecodeError(
+                        "INVALID_ARGUMENT",
+                        f"FRACTIONAL SEG frame {fi} contains value {frame_max_val} exceeding MaximumFractionalValue ({max_fractional_value}).",
+                        details={
+                            "reason": "FRACTIONAL_VALUE_EXCEEDS_MAXIMUM",
+                            "frameIndex": fi,
+                            "segmentNumber": seg_num,
+                            "maxObservedValue": frame_max_val,
+                            "maximumFractionalValue": max_fractional_value,
+                        },
+                    )
             frame_bin = (
-                seg_arr[fi].astype(np.float64, copy=False) >= fractional_cutoff
+                frame_pixels.astype(np.float64, copy=False) >= fractional_cutoff
             ).astype(np.uint8, copy=False)
         else:
             frame_bin = (seg_arr[fi] > 0).astype(np.uint8, copy=False)

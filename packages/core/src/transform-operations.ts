@@ -8,6 +8,7 @@ import {
   DEFAULT_CT_OUTSIDE_VALUE_HU,
   NiftiVolumePayloadSchema,
   type RegularGrid,
+  RegistrationPayloadSchema,
   type ResampleInterpolation,
   type RevisionRecord,
   SCHEMA_VERSION,
@@ -16,10 +17,12 @@ import {
   SPATIAL_COMPARE_GRIDS_ALGORITHM_VERSION,
   SegmentationPayloadSchema,
   type SegmentationSegmentRecord,
+  type SpatialAffineTransformStep,
   type SpatialCompareGridsInput,
   SpatialCompareGridsInputSchema,
   type SpatialCompareGridsOutput,
   SpatialCompareGridsOutputSchema,
+  type SpatialExplicitTransformSpec,
   type SpatialResampleInput,
   SpatialResampleInputSchema,
   type SpatialResampleOutput,
@@ -640,9 +643,126 @@ interface ResolvedResamplePlan {
   readonly targetGrid: RegularGrid
   readonly targetGridArtifactRef: ArtifactRef | null
   readonly targetVolumeRefForSeg: ArtifactRef | null
+  readonly registrationRef: ArtifactRef | null
+  readonly resolvedTransform?: SpatialExplicitTransformSpec
   readonly interpolation: ResampleInterpolation
   readonly outsideValue: number
   readonly toleranceMm: number
+}
+
+function loadAndResolveRegistrationTransform(params: {
+  readonly store: WorkspaceStore
+  readonly projectId: string
+  readonly registrationRef: ArtifactRef
+  readonly sourceFrameId: string
+  readonly targetFrameId: string
+  readonly sourceArtifact?: ArtifactRef | null
+  readonly targetArtifact?: ArtifactRef | null
+}): {
+  readonly sourceToTargetMatrix: number[]
+  readonly targetToSourceMatrix: number[]
+  readonly stepName: string
+} {
+  const {
+    store,
+    projectId,
+    registrationRef,
+    sourceFrameId,
+    targetFrameId,
+    sourceArtifact,
+    targetArtifact,
+  } = params
+  const rev = store.getRevision(registrationRef)
+  if (!rev) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Registration revision ${registrationRef.id}@${registrationRef.revision} does not exist.`,
+      { details: { artifactId: registrationRef.id, revision: registrationRef.revision } },
+    )
+  }
+  if (rev.projectId !== projectId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Registration ${registrationRef.id}@${registrationRef.revision} does not belong to project "${projectId}".`,
+      { details: { projectId, artifactId: registrationRef.id, revision: registrationRef.revision } },
+    )
+  }
+  if (rev.kind !== "registration") {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      `Artifact ${registrationRef.id}@${registrationRef.revision} has kind "${rev.kind}", expected "registration".`,
+      {
+        details: {
+          artifactId: registrationRef.id,
+          revision: registrationRef.revision,
+          actualKind: rev.kind,
+        },
+      },
+    )
+  }
+
+  const parsed = RegistrationPayloadSchema.safeParse(rev.payload)
+  if (!parsed.success) {
+    throw new CoreStoreError(
+      "CORRUPT_ASSET",
+      `Registration ${registrationRef.id}@${registrationRef.revision} payload failed schema validation.`,
+      { details: { artifactId: registrationRef.id, revision: registrationRef.revision } },
+    )
+  }
+  const reg = parsed.data
+  const stepName = `registration:${registrationRef.id}@${registrationRef.revision}`
+
+  const matchesMovingToFixed =
+    sourceFrameId === reg.movingFrameId && targetFrameId === reg.fixedFrameId
+  const matchesFixedToMoving =
+    sourceFrameId === reg.fixedFrameId && targetFrameId === reg.movingFrameId
+
+  if (!matchesMovingToFixed && !matchesFixedToMoving) {
+    throw new CoreStoreError(
+      "SPATIAL_MISMATCH",
+      `Registration ${registrationRef.id}@${registrationRef.revision} maps between frames "${reg.movingFrameId}" and "${reg.fixedFrameId}", which does not match source="${sourceFrameId}" -> target="${targetFrameId}".`,
+      {
+        details: {
+          reason: "REGISTRATION_FRAME_MISMATCH",
+          registration: registrationRef,
+          registrationMovingFrameId: reg.movingFrameId,
+          registrationFixedFrameId: reg.fixedFrameId,
+          sourceFrameId,
+          targetFrameId,
+        },
+      },
+    )
+  }
+
+  // If both moving and fixed share a frameId, disambiguate direction via source/target artifact IDs when available.
+  let useFixedToMoving = false
+  if (matchesMovingToFixed && matchesFixedToMoving) {
+    if (
+      sourceArtifact?.id === reg.fixedVolumeRef.id &&
+      targetArtifact?.id === reg.movingVolumeRef.id
+    ) {
+      useFixedToMoving = true
+    } else if (
+      sourceArtifact?.id === reg.fixedVolumeRef.id &&
+      targetArtifact?.id !== reg.fixedVolumeRef.id
+    ) {
+      useFixedToMoving = true
+    }
+  } else if (matchesFixedToMoving) {
+    useFixedToMoving = true
+  }
+
+  return useFixedToMoving
+    ? {
+        sourceToTargetMatrix: [...reg.fixedToMovingLPS],
+        targetToSourceMatrix: [...reg.movingToFixedLPS],
+        stepName,
+      }
+    : {
+        sourceToTargetMatrix: [...reg.movingToFixedLPS],
+        targetToSourceMatrix: [...reg.fixedToMovingLPS],
+        stepName,
+      }
 }
 
 function resolveAndValidateResamplePlan(
@@ -685,7 +805,7 @@ function resolveAndValidateResamplePlan(
     )
   }
 
-  // Check cross-frame transform requirement BEFORE enqueue!
+  // Check cross-frame transform requirement BEFORE enqueue (supporting pinned registration@rev)!
   const srcFrame = sourceResource.regularGrid.spatial.frameId
   const tgtFrame = rawTargetGrid.spatial.frameId
   const srcUid = sourceResource.regularGrid.spatial.dicomFrameOfReferenceUID
@@ -693,7 +813,34 @@ function resolveAndValidateResamplePlan(
   const sameUid =
     srcUid === undefined || tgtUid === undefined || srcUid === tgtUid
   const sameFrame = srcFrame === tgtFrame && sameUid
-  const transformCount = input.transform?.transforms?.length ?? 0
+
+  let resolvedTransform: SpatialExplicitTransformSpec | undefined = input.transform
+  let registrationRef: ArtifactRef | null = null
+  if (input.registration) {
+    const resolvedReg = loadAndResolveRegistrationTransform({
+      store,
+      projectId,
+      registrationRef: input.registration,
+      sourceFrameId: srcFrame,
+      targetFrameId: tgtFrame,
+      sourceArtifact: input.source,
+      targetArtifact: targetGridArtifactRef,
+    })
+    registrationRef = input.registration
+    resolvedTransform = {
+      direction: "source-to-target",
+      transforms: [
+        {
+          kind: "affine4x4",
+          matrix: resolvedReg.sourceToTargetMatrix,
+          name: resolvedReg.stepName,
+          orderIndex: 0,
+        },
+      ],
+    }
+  }
+
+  const transformCount = resolvedTransform?.transforms?.length ?? 0
 
   if (!sameFrame && transformCount === 0) {
     throw new CoreStoreError(
@@ -706,7 +853,7 @@ function resolveAndValidateResamplePlan(
           targetFrameId: tgtFrame,
         },
         suggestions: [
-          'Provide an explicit "transform" with declared "direction" ("source-to-target" or "target-to-source") and ordered invertible affine4x4 matrices.',
+          'Provide a pinned "registration" artifact or an explicit "transform" with declared "direction" ("source-to-target" or "target-to-source") and ordered invertible affine4x4 matrices.',
         ],
       },
     )
@@ -803,6 +950,8 @@ function resolveAndValidateResamplePlan(
     targetGrid,
     targetGridArtifactRef,
     targetVolumeRefForSeg,
+    registrationRef,
+    resolvedTransform,
     interpolation,
     outsideValue,
     toleranceMm: input.toleranceMm,
@@ -903,6 +1052,7 @@ export function registerBuiltinTransformOperations(
       const body = rawInput as {
         sourceArtifact?: unknown
         targetArtifact?: unknown
+        registration?: unknown
       }
       assertRawArtifactRefOwnedByProject(
         store,
@@ -915,6 +1065,12 @@ export function registerBuiltinTransformOperations(
         projectId,
         body.targetArtifact,
         "Target artifact",
+      )
+      assertRawArtifactRefOwnedByProject(
+        store,
+        projectId,
+        body.registration,
+        "Registration artifact",
       )
     },
     async execute(input, ctx) {
@@ -985,9 +1141,33 @@ export function registerBuiltinTransformOperations(
         )
       }
 
+      let resolvedTransforms: SpatialAffineTransformStep[] = [...input.transforms]
+      if (input.registration) {
+        const resolvedReg = loadAndResolveRegistrationTransform({
+          store: ctx.store,
+          projectId,
+          registrationRef: input.registration,
+          sourceFrameId: resolvedSourceFrameId,
+          targetFrameId: resolvedTargetFrameId,
+          sourceArtifact: input.sourceArtifact ?? null,
+          targetArtifact: input.targetArtifact ?? null,
+        })
+        resolvedTransforms = [
+          {
+            kind: "affine4x4",
+            matrix:
+              input.direction === "target-to-source"
+                ? resolvedReg.targetToSourceMatrix
+                : resolvedReg.sourceToTargetMatrix,
+            name: resolvedReg.stepName,
+            orderIndex: 0,
+          },
+        ]
+      }
+
       if (
         resolvedSourceFrameId !== resolvedTargetFrameId &&
-        input.transforms.length === 0
+        resolvedTransforms.length === 0
       ) {
         throw new CoreStoreError(
           "SPATIAL_MISMATCH",
@@ -999,7 +1179,7 @@ export function registerBuiltinTransformOperations(
               targetFrameId: resolvedTargetFrameId,
             },
             suggestions: [
-              "Provide one or more explicit invertible affine4x4 transforms with declared direction.",
+              "Provide a pinned registration artifact or one or more explicit invertible affine4x4 transforms with declared direction.",
             ],
           },
         )
@@ -1023,7 +1203,7 @@ export function registerBuiltinTransformOperations(
             unit: input.unit,
             coordinateSystem: input.coordinateSystem,
             direction: input.direction,
-            transforms: input.transforms,
+            transforms: resolvedTransforms,
             verifyInverse: input.verifyInverse,
             inverseToleranceMm: input.inverseToleranceMm,
           },
@@ -1055,6 +1235,7 @@ export function registerBuiltinTransformOperations(
         outputFrameId: r.outputFrameId,
         sourceArtifact: input.sourceArtifact ?? null,
         targetArtifact: input.targetArtifact ?? null,
+        registration: input.registration ?? null,
         unit: r.unit,
         coordinateSystem: r.coordinateSystem,
         direction: r.direction,
@@ -1101,6 +1282,7 @@ export function registerBuiltinTransformOperations(
       const body = rawInput as {
         source?: unknown
         targetGridArtifact?: unknown
+        registration?: unknown
         outputArtifactId?: unknown
       }
       assertRawArtifactRefOwnedByProject(store, projectId, body.source, "Source artifact")
@@ -1109,6 +1291,12 @@ export function registerBuiltinTransformOperations(
         projectId,
         body.targetGridArtifact,
         "Target grid artifact",
+      )
+      assertRawArtifactRefOwnedByProject(
+        store,
+        projectId,
+        body.registration,
+        "Registration artifact",
       )
       if (
         typeof body.outputArtifactId === "string" &&
@@ -1327,7 +1515,7 @@ export function registerBuiltinTransformOperations(
             sourceKind: plan.sourceResource.kind,
             sourceGrid: plan.sourceResource.regularGrid,
             targetGrid: plan.targetGrid,
-            ...(input.transform ? { transform: input.transform } : {}),
+            ...(plan.resolvedTransform ? { transform: plan.resolvedTransform } : {}),
             interpolation: plan.interpolation,
             outsideValue: plan.outsideValue,
             toleranceMm: plan.toleranceMm,
@@ -1374,12 +1562,23 @@ export function registerBuiltinTransformOperations(
       ) {
         externalSources.push(plan.targetGridArtifactRef)
       }
+      if (
+        plan.registrationRef &&
+        !externalSources.some(
+          (s) =>
+            s.id === plan.registrationRef!.id &&
+            s.revision === plan.registrationRef!.revision,
+        )
+      ) {
+        externalSources.push(plan.registrationRef)
+      }
 
       const sourceKind: SpatialResourceKind = plan.sourceResource.kind
       const resampleMetadata = {
         source: input.source,
         sourceKind,
         targetGridArtifact: plan.targetGridArtifactRef,
+        ...(plan.registrationRef ? { registration: plan.registrationRef } : {}),
         algorithmId: computed.algorithmId,
         algorithmVersion: computed.algorithmVersion,
         simpleItkVersion: computed.simpleItkVersion,
@@ -1471,6 +1670,7 @@ export function registerBuiltinTransformOperations(
               source: input.source,
               sourceKind: "volume",
               targetGridArtifact: plan.targetGridArtifactRef,
+              registration: plan.registrationRef,
               output: refsByKey.resampled,
               outputKind: "volume",
               algorithmId: computed.algorithmId,
@@ -1634,6 +1834,7 @@ export function registerBuiltinTransformOperations(
             source: input.source,
             sourceKind: "segmentation",
             targetGridArtifact: plan.targetGridArtifactRef,
+            registration: plan.registrationRef,
             output: refsByKey.resampled,
             outputKind: "segmentation",
             algorithmId: computed.algorithmId,

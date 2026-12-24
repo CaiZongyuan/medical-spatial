@@ -71,10 +71,15 @@ import {
   resolveAndEnforceEditGrantScope,
 } from "./comment-operations.js"
 import { CoreStoreError } from "./errors.js"
-import type {
-  OperationExecutionContext,
-  OperationRegistry,
-  StagedMultiArtifactCommitSpec,
+import {
+  type CoreResourceBudget,
+  type OperationExecutionContext,
+  type OperationRegistry,
+  type ResolvedCoreResourceBudget,
+  type StagedDraftNoOpCommitSpec,
+  type StagedMultiArtifactCommitSpec,
+  evaluateHeavyMemoryBudget,
+  resolveCoreResourceBudget,
 } from "./operation-registry.js"
 import { assetDiskPath } from "./paths.js"
 import {
@@ -132,6 +137,7 @@ export interface P1SpatialWorkerAdapter {
 export interface P1SpatialOperationsOptions {
   readonly p1SpatialWorkerAdapter?: P1SpatialWorkerAdapter
   readonly getFaultHooks?: () => StoreFaultHooks | undefined
+  readonly resourceBudget?: Partial<CoreResourceBudget>
 }
 
 // =============================================================================
@@ -902,7 +908,7 @@ function authorizeP1SegOpHook(params: {
 
   assertPrincipalSegmentsAllowed(params.principal, targetSegIds, allowedList)
 
-  assertCommentGrantAuthorizedInAuthHook({
+  const grant = assertCommentGrantAuthorizedInAuthHook({
     principal: params.principal,
     workspaceId: params.workspaceId,
     projectId: params.projectId,
@@ -913,6 +919,79 @@ function authorizeP1SegOpHook(params: {
     rawDraftId: raw.draftId,
     targetSegmentIds: targetSegIds,
   })
+
+  if (grant !== null) {
+    const parsedDraftId = SafeIdSchema.safeParse(
+      typeof raw.draftId === "string" ? raw.draftId.trim() : raw.draftId,
+    )
+    if (!parsedDraftId.success) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Comment-grant-scoped edits for "${params.operationId}" must target a grant-bound open draft ("draftId").`,
+        {
+          details: {
+            reason: "COMMENT_GRANT_DRAFT_REQUIRED",
+            operationId: params.operationId,
+            grantId: grant.grantId,
+          },
+        },
+      )
+    }
+    const draft = store.getDraft(parsedDraftId.data)
+    if (draft && grant.target && draft.artifactId !== grant.target.id) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Comment edit grant "${grant.grantId}" targets segmentation "${grant.target.id}", not draft artifact "${draft.artifactId}".`,
+        {
+          details: {
+            reason: "GRANT_TARGET_MISMATCH",
+            grantId: grant.grantId,
+            draftId: draft.draftId,
+            grantTarget: grant.target,
+            draftArtifactId: draft.artifactId,
+          },
+        },
+      )
+    }
+  }
+}
+
+function resolveP1SegTargetArtifactId(
+  input: {
+    readonly draftId?: string
+    readonly expectedHead?: ArtifactRef
+    readonly segmentationArtifactId?: string
+  },
+  ctx?: { readonly store: WorkspaceStore },
+): string | undefined {
+  if (input.draftId) {
+    return input.expectedHead?.id ?? ctx?.store.getDraft(input.draftId)?.artifactId
+  }
+  return input.segmentationArtifactId
+}
+
+function buildDraftNoOpCommitSpec<TOutput extends Record<string, unknown>>(
+  target: ResolvedP1SegmentationTarget,
+  inputCommentGrantId: string | undefined,
+  output: TOutput,
+): StagedDraftNoOpCommitSpec<TOutput> {
+  return {
+    kind: "staged-draft-noop",
+    draftId: target.draft!.draftId,
+    expectedHead: target.expectedHead!,
+    commentGrantId: target.draft!.commentGrantId ?? inputCommentGrantId ?? null,
+    output,
+  }
+}
+
+function toWorkerBudgetLimits(budget: ResolvedCoreResourceBudget): {
+  readonly maxMemoryBytes: number
+  readonly reservedInteractiveBytes: number
+} {
+  return {
+    maxMemoryBytes: budget.maxWorkerBytes,
+    reservedInteractiveBytes: budget.reservedInteractiveBytes,
+  }
 }
 
 function requireP1JobContext(
@@ -923,6 +1002,7 @@ function requireP1JobContext(
   readonly adapter: P1SpatialWorkerAdapter
   readonly stagingDir: string
   readonly projectId: string
+  readonly resolvedBudget: ResolvedCoreResourceBudget
   readonly workerCallOptions: WorkerP1CallOptions
 } {
   if (!options?.p1SpatialWorkerAdapter) {
@@ -942,6 +1022,7 @@ function requireP1JobContext(
     adapter: options.p1SpatialWorkerAdapter,
     stagingDir: ctx.stagingDir,
     projectId: ctx.projectId,
+    resolvedBudget: resolveCoreResourceBudget(options.resourceBudget),
     workerCallOptions: {
       signal: ctx.signal,
       onProgress: (m) =>
@@ -1011,8 +1092,7 @@ export function registerBuiltinP1SpatialOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
-    resolveTargetArtifactId: (input) =>
-      input.draftId ? input.expectedHead?.id : input.segmentationArtifactId,
+    resolveTargetArtifactId: resolveP1SegTargetArtifactId,
     assertAuthorized: (ctx) =>
       authorizeP1SegOpHook({ operationId: "segmentation.morphology", ...ctx }),
     validateBeforeEnqueue: (input, ctx) => {
@@ -1025,7 +1105,7 @@ export function registerBuiltinP1SpatialOperations(
       })
     },
     async execute(input, ctx) {
-      const { adapter, stagingDir, projectId, workerCallOptions } =
+      const { adapter, stagingDir, projectId, resolvedBudget, workerCallOptions } =
         requireP1JobContext(options, ctx, "segmentation.morphology")
 
       const target = resolveP1SegmentationTarget({
@@ -1034,6 +1114,16 @@ export function registerBuiltinP1SpatialOperations(
         projectId,
         operationId: "segmentation.morphology",
         input,
+      })
+      const [nx, ny, nz] = target.segPayload.regularGrid.dimensionsXYZ
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: nx * ny * nz * 4 + 65_536,
+        budget: resolvedBudget,
+        contextLabel: `segmentation.morphology (${input.operation} ${nx}x${ny}x${nz})`,
+        details: { operation: input.operation, dimensionsXYZ: [nx, ny, nz] },
+        suggestions: [
+          "Reduce radiusMm, narrow roiIjk, or increase worker memory budget (maxWorkerBytes).",
+        ],
       })
       const { workerTarget, otherSegs } = prepareP1SegmentationWorkerInputs(
         ctx,
@@ -1059,6 +1149,7 @@ export function registerBuiltinP1SpatialOperations(
             outputDir: stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: stagingDir,
+            limits: toWorkerBudgetLimits(resolvedBudget),
           },
           workerCallOptions,
         ),
@@ -1090,7 +1181,11 @@ export function registerBuiltinP1SpatialOperations(
         })
 
       if (target.outputMode === "draft" && !r.changed) {
-        return makeOut(target.expectedHead!)
+        return buildDraftNoOpCommitSpec(
+          target,
+          input.commentGrantId,
+          makeOut(target.expectedHead!),
+        )
       }
 
       return buildSegmentationMutationCommitSpec({
@@ -1139,8 +1234,7 @@ export function registerBuiltinP1SpatialOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
-    resolveTargetArtifactId: (input) =>
-      input.draftId ? input.expectedHead?.id : input.segmentationArtifactId,
+    resolveTargetArtifactId: resolveP1SegTargetArtifactId,
     assertAuthorized: (ctx) =>
       authorizeP1SegOpHook({ operationId: "segmentation.filterIslands", ...ctx }),
     validateBeforeEnqueue: (input, ctx) => {
@@ -1153,7 +1247,7 @@ export function registerBuiltinP1SpatialOperations(
       })
     },
     async execute(input, ctx) {
-      const { adapter, stagingDir, projectId, workerCallOptions } =
+      const { adapter, stagingDir, projectId, resolvedBudget, workerCallOptions } =
         requireP1JobContext(options, ctx, "segmentation.filterIslands")
 
       const target = resolveP1SegmentationTarget({
@@ -1162,6 +1256,16 @@ export function registerBuiltinP1SpatialOperations(
         projectId,
         operationId: "segmentation.filterIslands",
         input,
+      })
+      const [nx, ny, nz] = target.segPayload.regularGrid.dimensionsXYZ
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: nx * ny * nz * 6 + 65_536,
+        budget: resolvedBudget,
+        contextLabel: `segmentation.filterIslands (${input.mode} ${nx}x${ny}x${nz})`,
+        details: { mode: input.mode, connectivity: input.connectivity, dimensionsXYZ: [nx, ny, nz] },
+        suggestions: [
+          "Narrow roiIjk or increase worker memory budget (maxWorkerBytes).",
+        ],
       })
       const { workerTarget, otherSegs } = prepareP1SegmentationWorkerInputs(
         ctx,
@@ -1190,6 +1294,7 @@ export function registerBuiltinP1SpatialOperations(
             outputDir: stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: stagingDir,
+            limits: toWorkerBudgetLimits(resolvedBudget),
           },
           workerCallOptions,
         ),
@@ -1221,7 +1326,11 @@ export function registerBuiltinP1SpatialOperations(
         })
 
       if (target.outputMode === "draft" && !r.changed) {
-        return makeOut(target.expectedHead!)
+        return buildDraftNoOpCommitSpec(
+          target,
+          input.commentGrantId,
+          makeOut(target.expectedHead!),
+        )
       }
 
       return buildSegmentationMutationCommitSpec({
@@ -1268,8 +1377,7 @@ export function registerBuiltinP1SpatialOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
-    resolveTargetArtifactId: (input) =>
-      input.draftId ? input.expectedHead?.id : input.segmentationArtifactId,
+    resolveTargetArtifactId: resolveP1SegTargetArtifactId,
     assertAuthorized: (ctx) =>
       authorizeP1SegOpHook({ operationId: "segmentation.interpolate", ...ctx }),
     validateBeforeEnqueue: (input, ctx) => {
@@ -1282,7 +1390,7 @@ export function registerBuiltinP1SpatialOperations(
       })
     },
     async execute(input, ctx) {
-      const { adapter, stagingDir, projectId, workerCallOptions } =
+      const { adapter, stagingDir, projectId, resolvedBudget, workerCallOptions } =
         requireP1JobContext(options, ctx, "segmentation.interpolate")
 
       const target = resolveP1SegmentationTarget({
@@ -1291,6 +1399,16 @@ export function registerBuiltinP1SpatialOperations(
         projectId,
         operationId: "segmentation.interpolate",
         input,
+      })
+      const [nx, ny, nz] = target.segPayload.regularGrid.dimensionsXYZ
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: nx * ny * nz * 3 + Math.max(nx * ny, nx * nz, ny * nz) * 24 + 65_536,
+        budget: resolvedBudget,
+        contextLabel: `segmentation.interpolate (axis=${input.axis} ${nx}x${ny}x${nz})`,
+        details: { axis: input.axis, dimensionsXYZ: [nx, ny, nz] },
+        suggestions: [
+          "Narrow roiIjk or increase worker memory budget (maxWorkerBytes).",
+        ],
       })
       const { workerTarget, otherSegs } = prepareP1SegmentationWorkerInputs(
         ctx,
@@ -1315,6 +1433,7 @@ export function registerBuiltinP1SpatialOperations(
             outputDir: stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: stagingDir,
+            limits: toWorkerBudgetLimits(resolvedBudget),
           },
           workerCallOptions,
         ),
@@ -1343,7 +1462,11 @@ export function registerBuiltinP1SpatialOperations(
         })
 
       if (target.outputMode === "draft" && !r.changed) {
-        return makeOut(target.expectedHead!)
+        return buildDraftNoOpCommitSpec(
+          target,
+          input.commentGrantId,
+          makeOut(target.expectedHead!),
+        )
       }
 
       return buildSegmentationMutationCommitSpec({
@@ -1389,8 +1512,7 @@ export function registerBuiltinP1SpatialOperations(
     ],
     idempotencyRequired: true,
     projectScoped: true,
-    resolveTargetArtifactId: (input) =>
-      input.draftId ? input.expectedHead?.id : input.segmentationArtifactId,
+    resolveTargetArtifactId: resolveP1SegTargetArtifactId,
     assertAuthorized: (ctx) =>
       authorizeP1SegOpHook({ operationId: "segmentation.regionGrow", ...ctx }),
     validateBeforeEnqueue: (input, ctx) => {
@@ -1414,7 +1536,7 @@ export function registerBuiltinP1SpatialOperations(
       )
     },
     async execute(input, ctx) {
-      const { adapter, stagingDir, projectId, workerCallOptions } =
+      const { adapter, stagingDir, projectId, resolvedBudget, workerCallOptions } =
         requireP1JobContext(options, ctx, "segmentation.regionGrow")
 
       const target = resolveP1SegmentationTarget({
@@ -1436,6 +1558,17 @@ export function registerBuiltinP1SpatialOperations(
         target.segPayload.regularGrid,
         "regionGrow volume and target segmentation",
       )
+
+      const [nx, ny, nz] = target.segPayload.regularGrid.dimensionsXYZ
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: nx * ny * nz * 4 + 65_536,
+        budget: resolvedBudget,
+        contextLabel: `segmentation.regionGrow (${input.method} ${nx}x${ny}x${nz})`,
+        details: { method: input.method, maxRadiusMm: input.maxRadiusMm, dimensionsXYZ: [nx, ny, nz] },
+        suggestions: [
+          "Reduce maxRadiusMm, narrow roiIjk, or increase worker memory budget (maxWorkerBytes).",
+        ],
+      })
 
       const { workerTarget, otherSegs } = prepareP1SegmentationWorkerInputs(
         ctx,
@@ -1479,6 +1612,7 @@ export function registerBuiltinP1SpatialOperations(
             outputDir: stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: stagingDir,
+            limits: toWorkerBudgetLimits(resolvedBudget),
           },
           workerCallOptions,
         ),
@@ -1513,7 +1647,11 @@ export function registerBuiltinP1SpatialOperations(
         })
 
       if (target.outputMode === "draft" && !r.changed) {
-        return makeOut(target.expectedHead!)
+        return buildDraftNoOpCommitSpec(
+          target,
+          input.commentGrantId,
+          makeOut(target.expectedHead!),
+        )
       }
 
       return buildSegmentationMutationCommitSpec({
@@ -1586,7 +1724,7 @@ export function registerBuiltinP1SpatialOperations(
       loadPinnedVolumeSpec(ctx.store, ctx.projectId, input.movingVolume, [])
     },
     async execute(input, ctx) {
-      const { adapter, stagingDir, projectId, workerCallOptions } =
+      const { adapter, stagingDir, projectId, resolvedBudget, workerCallOptions } =
         requireP1JobContext(options, ctx, "spatial.register")
 
       const pinnedAssets: string[] = []
@@ -1602,6 +1740,24 @@ export function registerBuiltinP1SpatialOperations(
         input.movingVolume,
         pinnedAssets,
       )
+      const fDims = fixed.volumeSpec.regularGrid.dimensionsXYZ
+      const mDims = moving.volumeSpec.regularGrid.dimensionsXYZ
+      const estRegBytes =
+        (fDims[0] * fDims[1] * fDims[2] + mDims[0] * mDims[1] * mDims[2]) * 12 +
+        65_536
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: estRegBytes,
+        budget: resolvedBudget,
+        contextLabel: `spatial.register (${input.transformType} ${fDims.join("x")} + ${mDims.join("x")})`,
+        details: {
+          transformType: input.transformType,
+          fixedDimensionsXYZ: fDims,
+          movingDimensionsXYZ: mDims,
+        },
+        suggestions: [
+          "Resample volumes to a coarser spacing before registration, or increase worker memory budget.",
+        ],
+      })
       if (ctx.jobId && pinnedAssets.length > 0) {
         ctx.store.pinJobAssets(ctx.jobId, pinnedAssets)
       }
@@ -1619,6 +1775,7 @@ export function registerBuiltinP1SpatialOperations(
               : {}),
             samplingSeed: input.samplingSeed,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
+            limits: toWorkerBudgetLimits(resolvedBudget),
           },
           workerCallOptions,
         ),
@@ -1788,9 +1945,25 @@ export function registerBuiltinP1SpatialOperations(
           )
         }
       }
+      if (
+        input.centerlineSegmentId !== undefined &&
+        !input.vesselSegmentIds.includes(input.centerlineSegmentId)
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `centerlineSegmentId "${input.centerlineSegmentId}" must be one of the supplied vesselSegmentIds.`,
+          {
+            details: {
+              reason: "INVALID_CENTERLINE_SEGMENT",
+              field: "centerlineSegmentId",
+              centerlineSegmentId: input.centerlineSegmentId,
+            },
+          },
+        )
+      }
     },
     async execute(input, ctx) {
-      const { adapter, stagingDir, projectId, workerCallOptions } =
+      const { adapter, stagingDir, projectId, resolvedBudget, workerCallOptions } =
         requireP1JobContext(options, ctx, "vascular.territory")
 
       inspectRawSegmentationPayloadGuards(
@@ -1822,6 +1995,33 @@ export function registerBuiltinP1SpatialOperations(
         }
         return s
       })
+      if (
+        input.centerlineSegmentId !== undefined &&
+        !input.vesselSegmentIds.includes(input.centerlineSegmentId)
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `centerlineSegmentId "${input.centerlineSegmentId}" must be one of the supplied vesselSegmentIds.`,
+          {
+            details: {
+              reason: "INVALID_CENTERLINE_SEGMENT",
+              field: "centerlineSegmentId",
+              centerlineSegmentId: input.centerlineSegmentId,
+            },
+          },
+        )
+      }
+
+      const [nx, ny, nz] = segPayload.regularGrid.dimensionsXYZ
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: nx * ny * nz * 3 + 65_536,
+        budget: resolvedBudget,
+        contextLabel: `vascular.territory (${vesselSegs.length} branches on ${nx}x${ny}x${nz})`,
+        details: { vesselBranchCount: vesselSegs.length, dimensionsXYZ: [nx, ny, nz] },
+        suggestions: [
+          "Reduce the number of vessel branches or increase worker memory budget (maxWorkerBytes).",
+        ],
+      })
 
       const pinnedAssets: string[] = []
       const workerOrgan = toWorkerTargetSegment(ctx.store, organSeg, pinnedAssets)
@@ -1848,6 +2048,7 @@ export function registerBuiltinP1SpatialOperations(
             outputDir: stagingDir,
             allowedInputRoot: ctx.store.paths.assetsRootDir,
             allowedOutputRoot: stagingDir,
+            limits: toWorkerBudgetLimits(resolvedBudget),
           },
           workerCallOptions,
         ),

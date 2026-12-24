@@ -29,7 +29,10 @@ from pydicom.uid import (
     UID,
 )
 
-from medical_spatial_engine.annotation import _decode_segment_full_mask
+from medical_spatial_engine.annotation import (
+    _decode_segment_full_mask,
+    count_voxels_outside_roi_polygon,
+)
 from medical_spatial_engine.dicom_decode import (
     DicomDecodeError,
     contains_local_filesystem_path,
@@ -50,6 +53,7 @@ from medical_spatial_engine.seg_import import (
     import_binary_seg_for_ct,
 )
 from medical_spatial_engine.spatial_transform import (
+    run_spatial_resample_operation,
     run_spatial_transform_point_operation,
 )
 
@@ -799,6 +803,36 @@ def test_spatial_register_rigid_and_affine_accuracy_and_interop(
     recovered_fixed_pt = np.array(tp_res["transformedPoints"][0], dtype=np.float64)
     assert float(np.linalg.norm(recovered_fixed_pt - landmarks[1][:3])) <= 1e-2
 
+    # Interop directly with spatial.resample using movingToFixedLPS
+    out_resamp = tmp_path / "out_resamp"
+    resamp_res = run_spatial_resample_operation(
+        {
+            "schemaVersion": 1,
+            "sourceKind": "volume",
+            "sourceGrid": m_grid,
+            "targetGrid": f_grid,
+            "transform": {
+                "direction": "source-to-target",
+                "transforms": [{"kind": "affine4x4", "matrix": res_rigid["movingToFixedLPS"]}],
+            },
+            "interpolation": "linear",
+            "outsideValue": 0.0,
+            "volume": {
+                "volumeBinaryPath": moving_rigid_spec["volumePath"],
+                "regularGrid": m_grid,
+            },
+            "outputDir": str(out_resamp),
+            "allowedInputRoot": str(tmp_path),
+            "allowedOutputRoot": str(out_resamp),
+        }
+    )
+    resamp_arr = np.fromfile(
+        out_resamp / resamp_res["stagedVolumeFileName"], dtype="<f4"
+    ).reshape((fnz, fny, fnx))
+    # Interior crop should closely match fixed_arr after registration + resampling
+    interior_diff = np.abs(resamp_arr[6:-6, 6:-6, 6:-6] - fixed_arr[6:-6, 6:-6, 6:-6])
+    assert float(np.mean(interior_diff)) < 1.0
+
     # B. Affine registration (scale + shear + rotation + translation)
     true_aff = sitk.AffineTransform(3)
     true_aff.SetMatrix((1.03, 0.02, -0.01, -0.015, 0.98, 0.02, 0.01, -0.01, 1.02))
@@ -1152,3 +1186,403 @@ def test_protocol_dispatch_supports_all_p1_operations(tmp_path: pathlib.Path) ->
     assert should_exit is False
     assert resp["ok"] is True
     assert resp["operation"] == "segmentation.morphology"
+
+
+# =============================================================================
+# Round-1 Review Regression Tests (HV-2, HV-3, HV-4, HV-5, HV-6)
+# =============================================================================
+
+
+def test_roi_polygon_oblique_grid_matches_annotation_and_rejects_malformed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """HV-2: roiPolygon on an oblique/tilted grid uses validated Gram-Schmidt basis matching annotation.py."""
+    theta = math.radians(28.0)
+    phi = math.radians(17.0)
+    rz = np.array(
+        [
+            [math.cos(theta), -math.sin(theta), 0.0],
+            [math.sin(theta), math.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    rx = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, math.cos(phi), -math.sin(phi)],
+            [0.0, math.sin(phi), math.cos(phi)],
+        ],
+        dtype=np.float64,
+    )
+    rot = rz @ rx
+    spacing = np.array([1.0, 1.0, 2.0], dtype=np.float64)
+    v2w = np.eye(4, dtype=np.float64)
+    v2w[:3, :3] = rot * spacing[None, :]
+    v2w[:3, 3] = np.array([-10.0, 5.0, -4.0], dtype=np.float64)
+
+    nx, ny, nz = 14, 14, 6
+    grid = {
+        "schemaVersion": 1,
+        "spatial": {
+            "kind": "patient",
+            "frameId": "frame-oblique-poly",
+            "coordinateSystem": "LPS",
+            "unit": "mm",
+        },
+        "dimensionsXYZ": [nx, ny, nz],
+        "voxelToWorld": [float(v) for v in v2w.reshape(16)],
+        "dtype": "uint8",
+        "storageOrder": "x-fastest",
+    }
+    mask = np.zeros((nz, ny, nx), dtype=np.uint8)
+    mask[2, 5:9, 5:9] = 1
+    seg = _stage_segment(tmp_path / "in_oblique", grid, mask)
+
+    # Polygon on tilted plane whose normal is tilted 12 deg away from grid k-axis (so step_u is NOT orthogonal to normal!)
+    tilt = math.radians(12.0)
+    normal = rot @ np.array([math.sin(tilt), 0.0, math.cos(tilt)], dtype=np.float64)
+    normal = normal / float(np.linalg.norm(normal))
+    plane_origin = (v2w @ np.array([6.0, 6.0, 2.0, 1.0]))[:3]
+    corners_ijk = [(3.0, 3.0, 2.0), (10.0, 3.0, 2.0), (10.0, 10.0, 2.0), (3.0, 10.0, 2.0)]
+    poly_lps = [(v2w @ np.array([x, y, z, 1.0]))[:3].tolist() for (x, y, z) in corners_ijk]
+    roi_polygon = {
+        "plane": "axial",
+        "sliceRange": [1, 4],
+        "planeOriginLPS": plane_origin.tolist(),
+        "normalLPS": normal.tolist(),
+        "polygonLPS": poly_lps,
+    }
+
+    out_dir = tmp_path / "out_oblique"
+    res = run_segmentation_morphology_operation(
+        {
+            "schemaVersion": 1,
+            "regularGrid": grid,
+            "targetSegment": seg,
+            "operation": "dilate",
+            "radiusMm": 3.0,
+            "roiPolygon": roi_polygon,
+            "outputDir": str(out_dir),
+            "allowedInputRoot": str(tmp_path),
+            "allowedOutputRoot": str(out_dir),
+        }
+    )
+    after = _decode_staged_segment_result(out_dir, res["updatedSegment"])
+    changed_z, changed_y, changed_x = np.nonzero(after != mask)
+    assert changed_x.size > 0
+    # Must have ZERO changed voxels outside annotation.py's canonical count_voxels_outside_roi_polygon!
+    oob = count_voxels_outside_roi_polygon(
+        v2w=v2w,
+        cx=changed_x,
+        cy=changed_y,
+        cz=changed_z,
+        roi_polygon=roi_polygon,
+    )
+    assert oob == 0
+
+    # Malformed plane, zero-norm normalLPS, and inverted sliceRange MUST fail closed with INVALID_ARGUMENT
+    for bad_poly in [
+        {**roi_polygon, "plane": "oblique"},
+        {**roi_polygon, "normalLPS": [0.0, 0.0, 0.0]},
+        {**roi_polygon, "sliceRange": [4, 2]},
+    ]:
+        with pytest.raises(P1OperatorError) as exc_bad:
+            run_segmentation_morphology_operation(
+                {
+                    "schemaVersion": 1,
+                    "regularGrid": grid,
+                    "targetSegment": seg,
+                    "operation": "dilate",
+                    "radiusMm": 1.0,
+                    "roiPolygon": bad_poly,
+                    "outputDir": str(tmp_path / "out_bad_poly"),
+                    "allowedInputRoot": str(tmp_path),
+                    "allowedOutputRoot": str(tmp_path / "out_bad_poly"),
+                }
+            )
+        assert exc_bad.value.code == "INVALID_ARGUMENT"
+
+
+def test_region_grow_confidence_connected_no_sentinel_poisoning_on_anisotropic_ct(
+    tmp_path: pathlib.Path,
+) -> None:
+    """HV-3 / Spec #1: confidence-connected on anisotropic (0.7, 0.7, 2.5) mm CT with maxRadiusMm=2.0 mm must NOT flood -500 HU background."""
+    nx, ny, nz = 20, 20, 7
+    spacing = (0.7, 0.7, 2.5)
+    origin = (0.0, 0.0, 0.0)
+    grid = _make_grid(nx, ny, nz, spacing=spacing, origin=origin, dtype="int16")
+
+    # Background = -500 HU everywhere; small bright lesion (+60 HU with slight realistic noise) on z=3, x=9..12, y=9..12
+    vol = np.full((nz, ny, nx), -500, dtype=np.int16)
+    vol[3, 9:12, 9:12] = np.array(
+        [[58, 60, 62], [59, 61, 60], [62, 59, 61]], dtype=np.int16
+    )
+    vol_spec = _stage_volume(tmp_path / "in_aniso_cc", "ct", vol, grid)
+    seg = _stage_segment(tmp_path / "in_aniso_cc", grid, np.zeros((nz, ny, nx), dtype=np.uint8))
+
+    # Seed at voxel (10, 10, 3); maxRadiusMm=2.0 mm excludes z=2 and z=4 (distance 2.5 mm > 2.0 mm)!
+    # With initialNeighborhoodRadius=1, z±1 falls outside allowed_crop; sentinel MUST NOT poison initial stats!
+    seed_lps = [10 * spacing[0], 10 * spacing[1], 3 * spacing[2]]
+    out_dir = tmp_path / "out_aniso_cc"
+    res = run_segmentation_region_grow_operation(
+        {
+            "schemaVersion": 1,
+            "regularGrid": grid,
+            "volume": vol_spec,
+            "targetSegment": seg,
+            "seedsLPS": [seed_lps],
+            "method": "confidence-connected",
+            "multiplier": 2.5,
+            "iterations": 3,
+            "initialNeighborhoodRadius": 1,
+            "maxRadiusMm": 2.0,
+            "maxGrowthVoxels": 500,
+            "outputDir": str(out_dir),
+            "allowedInputRoot": str(tmp_path),
+            "allowedOutputRoot": str(out_dir),
+        }
+    )
+    grown = _decode_staged_segment_result(out_dir, res["updatedSegment"])
+    assert res["grownVoxelCount"] == 9
+    assert int(np.count_nonzero((grown > 0) & (vol < 0))) == 0
+    assert np.all(grown[3, 9:12, 9:12] == 1)
+
+    # Seed whose snapped voxel center lies farther than maxRadiusMm from seedLPS must fail closed explicitly!
+    far_seed_lps = [10 * spacing[0], 10 * spacing[1], 3 * spacing[2] + 1.1]
+    with pytest.raises(P1OperatorError) as exc_seed:
+        run_segmentation_region_grow_operation(
+            {
+                "schemaVersion": 1,
+                "regularGrid": grid,
+                "volume": vol_spec,
+                "targetSegment": seg,
+                "seedsLPS": [far_seed_lps],
+                "method": "confidence-connected",
+                "multiplier": 2.5,
+                "iterations": 2,
+                "initialNeighborhoodRadius": 1,
+                "maxRadiusMm": 0.5,
+                "maxGrowthVoxels": 100,
+                "outputDir": str(tmp_path / "out_far_seed"),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(tmp_path / "out_far_seed"),
+            }
+        )
+    assert exc_seed.value.code == "INVALID_ARGUMENT"
+    assert exc_seed.value.details is not None
+    assert exc_seed.value.details.get("reason") == "SEED_OUTSIDE_MAX_RADIUS_ENVELOPE"
+
+
+def test_morphology_close_tight_bbox_and_memory_budget_guard(
+    tmp_path: pathlib.Path,
+) -> None:
+    """HV-4: morphology close crops to tight foreground bbox, stays extensive at FOV boundary, and enforces pre-alloc memory budget."""
+    grid = _make_grid(20, 20, 12, spacing=(0.5, 0.5, 0.5))
+    mask = np.zeros((12, 20, 20), dtype=np.uint8)
+    mask[0:3, 0:5, 0:5] = 1
+    # 1-voxel interior gap inside the FOV-boundary-touching block (closed cleanly by r=1.0 mm while z=0/y=0/x=0 stay extensive!)
+    mask[1, 2, 2] = 0
+    seg = _stage_segment(tmp_path / "in_close_b", grid, mask)
+
+    out_ok = tmp_path / "out_close_ok"
+    res = run_segmentation_morphology_operation(
+        {
+            "schemaVersion": 1,
+            "regularGrid": grid,
+            "targetSegment": seg,
+            "operation": "close",
+            "radiusMm": 1.0,
+            "outputDir": str(out_ok),
+            "allowedInputRoot": str(tmp_path),
+            "allowedOutputRoot": str(out_ok),
+        }
+    )
+    closed = _decode_staged_segment_result(out_ok, res["updatedSegment"])
+    assert np.all(closed[mask > 0] == 1)
+    assert closed[1, 2, 2] == 1
+
+    # Huge radiusMm=250 on 0.5 mm spacing with tight budget MUST fail closed BEFORE allocating!
+    out_oom = tmp_path / "out_close_oom"
+    with pytest.raises(P1OperatorError) as exc_mem:
+        run_segmentation_morphology_operation(
+            {
+                "schemaVersion": 1,
+                "regularGrid": grid,
+                "targetSegment": seg,
+                "operation": "close",
+                "radiusMm": 250.0,
+                "limits": {
+                    "maxMemoryBytes": 64 * 1024 * 1024,
+                    "reservedInteractiveBytes": 16 * 1024 * 1024,
+                },
+                "outputDir": str(out_oom),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(out_oom),
+            }
+        )
+    assert exc_mem.value.code == "LIMIT_EXCEEDED"
+    assert exc_mem.value.details is not None
+    assert exc_mem.value.details.get("reason") == "RESOURCE_BUDGET_EXCEEDED"
+
+
+def test_dicom_seg_16bit_fractional_mandatory_max_value_and_allocation_cap(
+    tmp_path: pathlib.Path,
+) -> None:
+    """HV-5 / Spec #2: 16-bit FRACTIONAL SEG requires MaximumFractionalValue, rejects values > max, and counts 2 bytes/pixel in budget."""
+    target_ct = _make_target_ct_for_seg(nx=16, ny=14, nz=5)
+    s2 = target_ct["slices"][2]
+
+    def _write_16bit_frac(
+        out_path: pathlib.Path,
+        plane_u16: np.ndarray,
+        max_frac: int | None,
+    ) -> pathlib.Path:
+        p = _write_seg_file(
+            out_path,
+            target_ct=target_ct,
+            segments=[{"number": 1, "label": "Frac16"}],
+            frames=[
+                {
+                    "segmentNumber": 1,
+                    "refSop": s2["sopInstanceUid"],
+                    "ipp": s2["imagePositionPatient"],
+                    "plane": np.zeros((14, 16), dtype=np.uint8),
+                }
+            ],
+            seg_type="FRACTIONAL",
+            max_fractional_value=1000,
+        )
+        ds = pydicom.dcmread(p)
+        ds.BitsAllocated = 16
+        ds.BitsStored = 16
+        ds.HighBit = 15
+        ds.PixelRepresentation = 0
+        if max_frac is None:
+            del ds.MaximumFractionalValue
+        else:
+            ds.MaximumFractionalValue = int(max_frac)
+        ds.PixelData = np.asarray(plane_u16, dtype="<u2")[np.newaxis, :, :].tobytes(order="C")
+        pydicom.dcmwrite(p, ds, enforce_file_format=True)
+        return p
+
+    plane_ok = np.zeros((14, 16), dtype=np.uint16)
+    plane_ok[2:4, 2:6] = 400
+    plane_ok[4:6, 2:6] = 600
+
+    # 1. Missing MaximumFractionalValue -> INVALID_ARGUMENT (never silently default to 255!)
+    p_missing = _write_16bit_frac(tmp_path / "frac16_missing.dcm", plane_ok, max_frac=None)
+    with pytest.raises(DicomDecodeError) as exc_miss:
+        import_binary_seg_for_ct(
+            p_missing,
+            tmp_path / "out_f16_miss",
+            target_ct=target_ct,
+            allowed_root=tmp_path,
+            fractional_threshold=0.5,
+        )
+    assert exc_miss.value.code == "INVALID_ARGUMENT"
+    assert exc_miss.value.details is not None
+    assert exc_miss.value.details.get("reason") == "MISSING_MAXIMUM_FRACTIONAL_VALUE"
+
+    # 2. Pixel value > MaximumFractionalValue -> INVALID_ARGUMENT
+    plane_over = plane_ok.copy()
+    plane_over[0, 0] = 1500
+    p_over = _write_16bit_frac(tmp_path / "frac16_over.dcm", plane_over, max_frac=1000)
+    with pytest.raises(DicomDecodeError) as exc_over:
+        import_binary_seg_for_ct(
+            p_over,
+            tmp_path / "out_f16_over",
+            target_ct=target_ct,
+            allowed_root=tmp_path,
+            fractional_threshold=0.5,
+        )
+    assert exc_over.value.code == "INVALID_ARGUMENT"
+    assert exc_over.value.details is not None
+    assert exc_over.value.details.get("reason") == "FRACTIONAL_VALUE_EXCEEDS_MAXIMUM"
+
+    # 3. 16-bit allocation budget accounts for 2 bytes/pixel: 1*14*16*2 = 448 bytes > 300 (while 1-byte=224 <= 300)!
+    p_valid = _write_16bit_frac(tmp_path / "frac16_valid.dcm", plane_ok, max_frac=1000)
+    with pytest.raises(DicomDecodeError) as exc_cap:
+        import_binary_seg_for_ct(
+            p_valid,
+            tmp_path / "out_f16_cap",
+            target_ct=target_ct,
+            allowed_root=tmp_path,
+            fractional_threshold=0.5,
+            max_allocation_bytes=300,
+        )
+    assert exc_cap.value.code == "LIMIT_EXCEEDED"
+    assert exc_cap.value.details is not None
+    assert exc_cap.value.details.get("requiredBytes") == 448
+
+    # 4. Valid 16-bit FRACTIONAL with explicit max=1000 and threshold=0.5 -> keeps 600 (8 voxels)
+    res_ok = import_binary_seg_for_ct(
+        p_valid,
+        tmp_path / "out_f16_ok",
+        target_ct=target_ct,
+        allowed_root=tmp_path,
+        fractional_threshold=0.5,
+    )
+    assert res_ok["segments"][0]["voxelCount"] == 8
+    assert res_ok["sourceSeg"]["maximumFractionalValue"] == 1000
+
+
+def test_vascular_territory_coincident_endpoints_and_invalid_centerline_segment(
+    tmp_path: pathlib.Path,
+) -> None:
+    """HV-6 / Spec #3: coincident endpoints and unknown centerlineSegmentId fail closed with INVALID_ARGUMENT & zero staged files."""
+    grid = _make_grid(12, 12, 6, spacing=(1.0, 1.0, 2.0))
+    organ = np.zeros((6, 12, 12), dtype=np.uint8)
+    organ[1:5, 2:10, 2:10] = 1
+    va = np.zeros((6, 12, 12), dtype=np.uint8)
+    va[2:4, 3:9, 3:5] = 1
+    vb = np.zeros((6, 12, 12), dtype=np.uint8)
+    vb[2:4, 3:9, 7:9] = 1
+
+    seg_o = _stage_segment(tmp_path / "in_vc", grid, organ, segment_id="seg-organ", segment_number=1, label="Organ")
+    seg_a = _stage_segment(tmp_path / "in_vc", grid, va, segment_id="seg-va", segment_number=2, label="VA")
+    seg_b = _stage_segment(tmp_path / "in_vc", grid, vb, segment_id="seg-vb", segment_number=3, label="VB")
+
+    # 1. Invalid centerlineSegmentId -> INVALID_ARGUMENT with zero staged files
+    out_bad_seg = tmp_path / "out_bad_cl_seg"
+    with pytest.raises(P1OperatorError) as exc_seg:
+        run_vascular_territory_operation(
+            {
+                "schemaVersion": 1,
+                "regularGrid": grid,
+                "organSegment": seg_o,
+                "vesselSegments": [seg_a, seg_b],
+                "computeCenterline": True,
+                "centerlineSegmentId": "seg-does-not-exist",
+                "centerlineEndpointsLPS": [[3.0, 4.0, 4.0], [3.0, 8.0, 4.0]],
+                "outputDir": str(out_bad_seg),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(out_bad_seg),
+            }
+        )
+    assert exc_seg.value.code == "INVALID_ARGUMENT"
+    assert exc_seg.value.details is not None
+    assert exc_seg.value.details.get("reason") == "INVALID_CENTERLINE_SEGMENT"
+    assert not out_bad_seg.exists() or list(out_bad_seg.iterdir()) == []
+
+    # 2. Coincident centerline endpoints -> INVALID_ARGUMENT (COINCIDENT_CENTERLINE_ENDPOINTS) & zero staged files!
+    out_coinc = tmp_path / "out_coinc"
+    with pytest.raises(P1OperatorError) as exc_coinc:
+        run_vascular_territory_operation(
+            {
+                "schemaVersion": 1,
+                "regularGrid": grid,
+                "organSegment": seg_o,
+                "vesselSegments": [seg_a, seg_b],
+                "computeCenterline": True,
+                "centerlineSegmentId": "seg-va",
+                "centerlineEndpointsLPS": [[3.0, 4.0, 4.0], [3.1, 4.1, 4.0]],
+                "outputDir": str(out_coinc),
+                "allowedInputRoot": str(tmp_path),
+                "allowedOutputRoot": str(out_coinc),
+            }
+        )
+    assert exc_coinc.value.code == "INVALID_ARGUMENT"
+    assert exc_coinc.value.details is not None
+    assert exc_coinc.value.details.get("reason") == "COINCIDENT_CENTERLINE_ENDPOINTS"
+    assert not out_coinc.exists() or list(out_coinc.iterdir()) == []

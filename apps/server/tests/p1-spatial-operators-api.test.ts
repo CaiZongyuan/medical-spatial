@@ -352,6 +352,8 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
       const adminToken = "d3_admin_token_001"
       const readOnlyToken = "d3_readonly_token_001"
       const otherProjToken = "d3_other_proj_token_001"
+      const segScopedAllowedToken = "d3_seg_scoped_allowed_001"
+      const segScopedDeniedToken = "d3_seg_scoped_denied_001"
       const wsId = "ws-d3-e2e"
       const projId = "proj-d3"
 
@@ -410,6 +412,36 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
                 SERVICE_PERMISSIONS.WORKSPACE_WRITE,
                 SERVICE_PERMISSIONS.ARTIFACT_READ,
                 SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+              ],
+            },
+          },
+          {
+            token: segScopedAllowedToken,
+            principal: {
+              actorId: "seg-scoped-liver-vasc",
+              principalKind: "cli",
+              allowedWorkspaces: [wsId],
+              allowedProjects: [`${wsId}:${projId}`],
+              allowedSegments: ["seg-1-liver", "seg-2-leftvessel", "seg-3-rightvessel"],
+              permissions: [
+                SERVICE_PERMISSIONS.WORKSPACE_READ,
+                SERVICE_PERMISSIONS.ARTIFACT_READ,
+                SERVICE_PERMISSIONS.ASSET_READ,
+              ],
+            },
+          },
+          {
+            token: segScopedDeniedToken,
+            principal: {
+              actorId: "seg-scoped-other-only",
+              principalKind: "cli",
+              allowedWorkspaces: [wsId],
+              allowedProjects: [`${wsId}:${projId}`],
+              allowedSegments: ["seg-4-tumorislands"],
+              permissions: [
+                SERVICE_PERMISSIONS.WORKSPACE_READ,
+                SERVICE_PERMISSIONS.ARTIFACT_READ,
+                SERVICE_PERMISSIONS.ASSET_READ,
               ],
             },
           },
@@ -610,6 +642,37 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
         { segmentId: islandsSeg.segmentId, roiIjk: [12, 18, 21, 26, 1, 4] },
       )
       expect(morphAfterOutside.dataSha256).toBe(morphBeforeOutside.dataSha256)
+
+      // Spec #6: Comment sideEffects.maskWriteCount and draft receipts MUST include P1 morphology edit!
+      const cmtInspected = await project.comments.inspect(
+        commentCreated.comment.commentId,
+      )
+      expect(cmtInspected.sideEffects.maskWriteCount).toBeGreaterThanOrEqual(1)
+      const draftInspected = await project.drafts.inspect(
+        grantDraft.draft.draftId,
+      )
+      expect(
+        draftInspected.receipts.some(
+          (r) => r.operationName === "segmentation.morphology",
+        ),
+      ).toBe(true)
+
+      // HV-1: Comment-grant edit WITHOUT draftId MUST fail Step 1 with PERMISSION_DENIED (COMMENT_GRANT_DRAFT_REQUIRED)!
+      await expect(
+        project.segmentations
+          .morphology({
+            segmentation: lmImport.segmentation,
+            segmentId: islandsSeg.segmentId,
+            operation: "dilate",
+            radiusMm: 1.0,
+            commentGrantId: grantId,
+            idempotencyKey: "d3-morph-grant-no-draft",
+          })
+          .then((h) => h.wait()),
+      ).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: { reason: "COMMENT_GRANT_DRAFT_REQUIRED" },
+      })
 
       // Stale CAS expectedRevision MUST fail closed with REVISION_CONFLICT
       await expect(
@@ -895,7 +958,7 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
       expect(parsedRegPayload.transformType).toBe("rigid")
       expect(hasLeakedPath(parsedRegPayload)).toBe(false)
 
-      // Feed registration.movingToFixedLPS directly into spatial.transformPoint!
+      // Feed pinned "registration" artifact DIRECTLY into spatial.transformPoint AND spatial.resample!
       const fixedProbePt: [number, number, number] = [0.0, 0.0, 0.0]
       const movingProbePt: [number, number, number] = [
         fixedProbePt[0] + fx.trueFixedToMovingTranslationMm[0],
@@ -907,11 +970,10 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
         targetArtifact: fixedVol,
         points: [movingProbePt],
         direction: "source-to-target",
-        transforms: [
-          { kind: "affine4x4", matrix: parsedRegPayload.movingToFixedLPS },
-        ],
+        registration: regOut.registration,
       })
       expect(tpRes.inverseVerified).toBe(true)
+      expect(tpRes.registration).toEqual(regOut.registration)
       const [rx, ry, rz] = tpRes.transformedPoints[0]
       const distErr = Math.hypot(
         rx - fixedProbePt[0],
@@ -919,6 +981,47 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
         rz - fixedProbePt[2],
       )
       expect(distErr).toBeLessThan(0.25)
+
+      // Resample movingVol onto fixedVol using the pinned "registration" artifact ref directly!
+      const resampHandle = await project.spatial.resample({
+        source: movingVol,
+        targetGridArtifact: fixedVol,
+        registration: regOut.registration,
+        interpolation: "linear",
+        idempotencyKey: "d3-resample-via-registration",
+      })
+      const resampRes = await resampHandle.waitForResult()
+      expect(resampRes.output.registration).toEqual(regOut.registration)
+      const resampRev = await project.artifacts.getRevision(
+        resampRes.artifact.id,
+        resampRes.artifact.revision,
+      )
+      expect(
+        resampRev.revision.sources.some(
+          (s) =>
+            s.id === regOut.registration.id &&
+            s.revision === regOut.registration.revision,
+        ),
+      ).toBe(true)
+      // Verify resampled volume aligns physically with fixed volume at the 60 HU box center!
+      const [fixedSample, resampSample] = await Promise.all([
+        project.observations.sample({
+          volume: fixedVol,
+          pointsLPS: [fx.regionGrowSeedLPS],
+        }),
+        project.observations.sample({
+          volume: resampRes.artifact,
+          pointsLPS: [fx.regionGrowSeedLPS],
+        }),
+      ])
+      expect(fixedSample.samples[0].calibratedValue).not.toBeNull()
+      expect(resampSample.samples[0].calibratedValue).not.toBeNull()
+      expect(
+        Math.abs(
+          resampSample.samples[0].calibratedValue! -
+            fixedSample.samples[0].calibratedValue!,
+        ),
+      ).toBeLessThan(5.0)
 
       // =======================================================================
       // Capability 7: Vascular Territory Partitioning & Ridge Centerline (CLI)
@@ -969,6 +1072,77 @@ describe("D3 E2E: P1 Deterministic Spatial Operators across HTTP, TS SDK & CLI",
       expect(vascOut.centerline!.pointCount).toBeGreaterThanOrEqual(2)
       expect(vascOut.centerline!.arcLengthMm).toBeGreaterThan(8.0)
       expect(hasLeakedPath(vascJson)).toBe(false)
+
+      // Spec #3: Early invalid centerlineSegmentId fails closed before enqueue, and coincident endpoints fail with COINCIDENT_CENTERLINE_ENDPOINTS
+      await expect(
+        project.vascular.territory({
+          segmentation: lmImport.segmentation,
+          organSegmentId: liverSeg.segmentId,
+          vesselSegmentIds: [leftVesselSeg.segmentId, rightVesselSeg.segmentId],
+          computeCenterline: true,
+          centerlineSegmentId: islandsSeg.segmentId,
+          centerlineEndpointsLPS: [fx.centerlineStartLPS, fx.centerlineEndLPS],
+          idempotencyKey: "d3-vasc-bad-cl-seg",
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" })
+
+      await expect(
+        project.vascular
+          .territory({
+            segmentation: lmImport.segmentation,
+            organSegmentId: liverSeg.segmentId,
+            vesselSegmentIds: [leftVesselSeg.segmentId, rightVesselSeg.segmentId],
+            computeCenterline: true,
+            centerlineSegmentId: leftVesselSeg.segmentId,
+            centerlineEndpointsLPS: [fx.centerlineStartLPS, fx.centerlineStartLPS],
+            idempotencyKey: "d3-vasc-coinc-cl",
+          })
+          .then((h) => h.wait()),
+      ).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        details: { reason: "COINCIDENT_CENTERLINE_ENDPOINTS" },
+      })
+
+      // Spec #6: Segment-scoped principal read auth for vascular.territory measurement artifact!
+      const scopedAllowedClient = createClient({
+        baseUrl: svc.baseUrl,
+        token: segScopedAllowedToken,
+        workspaceId: wsId,
+      })
+      const scopedMeas = await scopedAllowedClient.projects
+        .open(projId)
+        .artifacts.getRevision(
+          vascOut.measurement.id,
+          vascOut.measurement.revision,
+        )
+      expect(scopedMeas.revision.kind).toBe("measurement")
+
+      const scopedDeniedClient = createClient({
+        baseUrl: svc.baseUrl,
+        token: segScopedDeniedToken,
+        workspaceId: wsId,
+      })
+      await expect(
+        scopedDeniedClient.projects
+          .open(projId)
+          .artifacts.getRevision(
+            vascOut.measurement.id,
+            vascOut.measurement.revision,
+          ),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+
+      // CLI help sections include new P1 commands!
+      const vascHelp = await runCli(["vascular", "--help"])
+      expect(vascHelp.exitCode).toBe(0)
+      expect(vascHelp.stdout).toContain("vascular territory")
+      const segHelp = await runCli(["segmentation", "--help"])
+      expect(segHelp.exitCode).toBe(0)
+      expect(segHelp.stdout).toContain("segmentation morphology")
+      expect(segHelp.stdout).toContain("--fractional-threshold")
+      const spatialHelp = await runCli(["spatial", "--help"])
+      expect(spatialHelp.exitCode).toBe(0)
+      expect(spatialHelp.stdout).toContain("spatial register")
+      expect(spatialHelp.stdout).toContain("--registration")
 
       // =======================================================================
       // Security & RBAC: Read-Only 403 & Cross-Project Isolation

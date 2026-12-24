@@ -2647,6 +2647,7 @@ export interface SpatialTransformPointOptions {
   readonly coordinateSystem?: "LPS"
   readonly direction?: TransformDirection
   readonly transforms?: readonly SpatialAffineTransformStep[]
+  readonly registration?: ArtifactRef
   readonly verifyInverse?: boolean
   readonly inverseToleranceMm?: number
   readonly signal?: AbortSignal
@@ -2657,6 +2658,7 @@ export interface SpatialResampleOptions {
   readonly targetGrid?: RegularGrid
   readonly targetGridArtifact?: ArtifactRef
   readonly transform?: SpatialExplicitTransformSpec
+  readonly registration?: ArtifactRef
   readonly interpolation?: ResampleInterpolation
   readonly outsideValue?: number
   readonly toleranceMm?: number
@@ -4944,6 +4946,9 @@ export class ProjectClient {
         ...(options.transforms !== undefined
           ? { transforms: options.transforms }
           : {}),
+        ...(options.registration !== undefined
+          ? { registration: options.registration }
+          : {}),
         ...(options.verifyInverse !== undefined
           ? { verifyInverse: options.verifyInverse }
           : {}),
@@ -4974,6 +4979,9 @@ export class ProjectClient {
         : {}),
       ...(options.transform !== undefined
         ? { transform: options.transform }
+        : {}),
+      ...(options.registration !== undefined
+        ? { registration: options.registration }
         : {}),
       ...(options.interpolation !== undefined
         ? { interpolation: options.interpolation }

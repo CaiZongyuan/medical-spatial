@@ -217,6 +217,12 @@ export type SegmentationMorphologyOutput = z.infer<
   typeof SegmentationMorphologyOutputSchema
 >
 
+export const WorkerP1LimitsSchema = z.looseObject({
+  maxMemoryBytes: z.number().int().positive().optional(),
+  reservedInteractiveBytes: z.number().int().nonnegative().optional(),
+})
+export type WorkerP1Limits = z.infer<typeof WorkerP1LimitsSchema>
+
 export const WorkerSegmentationMorphologyPayloadSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   regularGrid: RegularGridSchema,
@@ -233,6 +239,7 @@ export const WorkerSegmentationMorphologyPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerP1LimitsSchema.optional(),
 })
 
 export type WorkerSegmentationMorphologyPayload = z.infer<
@@ -382,6 +389,7 @@ export const WorkerSegmentationFilterIslandsPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerP1LimitsSchema.optional(),
 })
 
 export type WorkerSegmentationFilterIslandsPayload = z.infer<
@@ -402,7 +410,6 @@ export const WorkerSegmentationFilterIslandsDataSchema = z.looseObject({
   roiIjk: MaskBboxXYZHalfOpenSchema.nullable(),
   changed: z.boolean(),
   addedVoxelCount: z.number().int().nonnegative(),
-  removedVoxelCountDelta: z.number().int().nonnegative().optional(),
   voxelCountBefore: z.number().int().nonnegative(),
   voxelCountAfter: z.number().int().nonnegative(),
   changedSlices: z.array(z.number().int().nonnegative()),
@@ -502,6 +509,7 @@ export const WorkerSegmentationInterpolatePayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerP1LimitsSchema.optional(),
 })
 
 export type WorkerSegmentationInterpolatePayload = z.infer<
@@ -684,6 +692,7 @@ export const WorkerSegmentationRegionGrowPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerP1LimitsSchema.optional(),
 })
 
 export type WorkerSegmentationRegionGrowPayload = z.infer<
@@ -827,6 +836,7 @@ export const WorkerSpatialRegisterPayloadSchema = z.looseObject({
   samplingSeed: z.number().int().nonnegative().default(42),
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
+  limits: WorkerP1LimitsSchema.optional(),
 })
 
 export type WorkerSpatialRegisterPayload = z.infer<
@@ -961,6 +971,17 @@ export const VascularTerritoryInputSchema = z
       })
     }
     if (
+      input.centerlineSegmentId !== undefined &&
+      !uniq.has(input.centerlineSegmentId)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["centerlineSegmentId"],
+        message:
+          '"centerlineSegmentId" must be one of the supplied "vesselSegmentIds".',
+      })
+    }
+    if (
       input.computeCenterline &&
       input.centerlineEndpointsLPS === undefined
     ) {
@@ -1013,6 +1034,7 @@ export const WorkerVascularTerritoryPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerP1LimitsSchema.optional(),
 })
 
 export type WorkerVascularTerritoryPayload = z.infer<
