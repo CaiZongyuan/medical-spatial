@@ -7,6 +7,13 @@ import type {
 
 export type ViewerLayout = "axial" | "mpr-3plane"
 
+export type VolumeBackingMode = "eager-shared" | "bounded-lazy-mpr"
+
+export type VolumeBackingStage = "unloaded" | "axial-bounded" | "shared-volume"
+
+/** Default axial LRU cache cap in bounded-lazy-mpr mode: 32 MiB (64 slices @ 512x512 int16). */
+export const DEFAULT_AXIAL_SLICE_CACHE_BUDGET_BYTES = 32 * 1024 * 1024
+
 export type ViewerLifecycleStage =
   | "idle"
   | "loading-first-frame"
@@ -293,6 +300,8 @@ export interface MountViewerOptions {
   readonly signal?: AbortSignal
   readonly layout?: ViewerLayout
   readonly autoHydrateMpr?: boolean
+  readonly volumeBackingMode?: VolumeBackingMode
+  readonly axialSliceCacheBudgetBytes?: number
   readonly windowWidth?: number
   readonly windowLevel?: number
   readonly prefetchRadius?: number
@@ -304,6 +313,8 @@ export interface MountViewerOptions {
   readonly onError?: (error: ViewerErrorEvent) => void
   readonly onIsolatedLateEvent?: (event: IsolatedLateEvent) => void
 }
+
+export type ViewerControllerOptions = MountViewerOptions
 
 export interface OpenVolumeOptions {
   readonly dataSource?: ViewerDataSource
@@ -318,6 +329,8 @@ export interface OpenVolumeOptions {
   readonly hydrateMpr?: boolean
   readonly waitForMpr?: boolean
   readonly allowPartialFrames?: boolean
+  readonly volumeBackingMode?: VolumeBackingMode
+  readonly axialSliceCacheBudgetBytes?: number
   readonly signal?: AbortSignal
 }
 
@@ -387,6 +400,8 @@ export interface ViewerCrosshairState {
 export interface ViewerTelemetry {
   readonly renderMode: "cornerstone-webgl2" | "canvas2d-fallback" | "empty"
   readonly renderStrategy: RenderStrategy
+  readonly volumeBackingMode: VolumeBackingMode
+  readonly volumeBackingStage: VolumeBackingStage
   readonly cachedVolumeCount: number
   readonly cornerstoneCachedVolumeCount: number
   readonly sharedVolumeCount: number
@@ -400,6 +415,9 @@ export interface ViewerTelemetry {
   readonly sharedVolumeBytes: number
   readonly maskBufferBytes: number
   readonly stagingArrayBytes: number
+  readonly totalCpuBufferBytes: number
+  readonly promotedFromBoundedCount: number
+  readonly reusedCachedSlicesOnPromotion: number
   readonly pinnedResourceCount: number
   readonly unpinnedResourceCount: number
   readonly evictedUnpinnedCount: number
@@ -421,6 +439,8 @@ export interface ViewerTelemetry {
   readonly driverLimits: WebGL2DriverLimits
   readonly fetchMetrics: SliceFetchMetrics
 }
+
+export type ViewerResourceTelemetry = ViewerTelemetry
 
 export interface ViewerState {
   readonly stage: ViewerLifecycleStage

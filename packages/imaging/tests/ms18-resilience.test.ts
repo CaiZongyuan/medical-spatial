@@ -657,10 +657,12 @@ describe("@medical-spatial/imaging MS-18 Resilience, Frame Quality & Degradation
     expect(beforeTel.renderStrategy).toBe("shared-volume-mpr")
     expect(beforeTel.previewMeshLod).toBe("full")
     expect(beforeTel.previewMeshBytes).toBe(600_000)
-    expect(beforeTel.imageCacheBytes).toBeGreaterThan(0)
+    // C2: shared-volume MPR owns slices directly without duplicating them in SliceFetchScheduler
+    expect(beforeTel.imageCacheBytes).toBe(0)
+    expect(beforeTel.sharedVolumeBytes).toBeGreaterThan(0)
     expect(beforeTel.extraArrayBytes).toBeGreaterThan(0)
     expect(beforeTel.pinnedResourceCount).toBeGreaterThanOrEqual(2)
-    expect(beforeTel.unpinnedResourceCount).toBeGreaterThanOrEqual(10)
+    expect(beforeTel.unpinnedResourceCount).toBe(0)
 
     // Trigger full 4-step degradation via tight CPU + VRAM budget
     const degradedSnap = await viewer.setBudgetLimits({
@@ -672,7 +674,6 @@ describe("@medical-spatial/imaging MS-18 Resilience, Frame Quality & Degradation
     })
 
     expect(degradedSnap.degradationLevel).toBe(4)
-    expect(degradedSnap.evictedUnpinnedCount).toBeGreaterThanOrEqual(10)
     expect(degradedSnap.unpinnedResourceCount).toBe(0)
     expect(degradedSnap.pinnedResourceCount).toBeGreaterThanOrEqual(2)
     expect(degradedSnap.prefetchPaused).toBe(true)
@@ -719,6 +720,40 @@ describe("@medical-spatial/imaging MS-18 Resilience, Frame Quality & Degradation
     expect(recovered.previewMeshBytes).toBe(600_000)
     expect(recovered.prefetchPaused).toBe(false)
     expect(recovered.renderStrategy).toBe("shared-volume-mpr")
+
+    // Verify Step-1 unpinned slice-cache eviction in bounded-lazy-mpr axial mode
+    const boundedContainer = document.createElement("div")
+    document.body.append(boundedContainer)
+    const boundedViewer = mountViewer({
+      container: boundedContainer,
+      dataSource: fix.dataSource,
+      layout: "axial",
+      volumeBackingMode: "bounded-lazy-mpr",
+      prefetchRadius: 0,
+    })
+    await boundedViewer.open(volRef, { initialCrosshairVoxel: [7, 6, 5] })
+    for (let z = 0; z < 12; z += 1) {
+      await boundedViewer.setSlice("axial", z)
+    }
+    await boundedViewer.setSlice("axial", 5)
+    const boundedBefore = boundedViewer.snapshot().telemetry
+    expect(boundedBefore.sharedVolumeBytes).toBe(0)
+    expect(boundedBefore.imageCacheBytes).toBeGreaterThan(0)
+    expect(boundedBefore.unpinnedResourceCount).toBe(11)
+    expect(boundedBefore.pinnedResourceCount).toBe(1)
+
+    const boundedEvicted = await boundedViewer.setBudgetLimits({
+      imageCacheBudgetBytes: 500,
+      watermarkHighRatio: 0.8,
+      watermarkCriticalRatio: 1.0,
+    })
+    expect(boundedEvicted.evictedUnpinnedCount).toBe(11)
+    expect(boundedEvicted.unpinnedResourceCount).toBe(0)
+    expect(boundedEvicted.pinnedResourceCount).toBe(1)
+    expect(boundedViewer.snapshot().crosshair?.hu).toBe(77)
+
+    boundedViewer.dispose()
+    boundedContainer.remove()
 
     viewer.dispose()
     container.remove()

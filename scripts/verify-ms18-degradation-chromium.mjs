@@ -795,14 +795,17 @@ async function main() {
     assert(
       degradationResult.beforeTelemetry.renderMode === "cornerstone-webgl2" &&
         degradationResult.beforeTelemetry.renderStrategy === "shared-volume-mpr" &&
-        degradationResult.beforeTelemetry.cornerstoneCachedVolumeCount === 1,
-      `Expected WebGL2 shared-volume-mpr before degradation: ${JSON.stringify(degradationResult.beforeTelemetry)}`,
+        degradationResult.beforeTelemetry.cornerstoneCachedVolumeCount === 1 &&
+        degradationResult.beforeTelemetry.imageCacheBytes === 0,
+      `Expected WebGL2 shared-volume-mpr with zero duplicate slice cache before degradation: ${JSON.stringify(degradationResult.beforeTelemetry)}`,
     )
     assert(
       degradationResult.degradedBudget.degradationLevel === 4 &&
         degradationResult.degradedBudget.renderStrategy ===
           "local-fullres-reslice" &&
-        degradationResult.degradedBudget.evictedUnpinnedCount >= 100 &&
+        degradationResult.degradedBudget.degradationReasons.some((r) =>
+          r.includes("EVICT_UNPINNED_CACHE"),
+        ) &&
         degradationResult.degradedBudget.unpinnedResourceCount === 0 &&
         degradationResult.degradedBudget.prefetchPaused === true &&
         degradationResult.degradedBudget.previewMeshLod === "disabled" &&
