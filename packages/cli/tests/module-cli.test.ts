@@ -166,6 +166,103 @@ describe("medical module CLI (list, run liver.remnant-ab, A/B swap & SDK parity)
     expect(capBad.getStderr()).toContain("INVALID_ARGUMENT")
   })
 
+  it("fails closed on empty CSV tokens, malformed JSON fields, and invalid persist/onPlaneSide/segmentIds", async () => {
+    const dummyEnv: NodeJS.ProcessEnv = {
+      MS_SERVICE_URL: "http://127.0.0.1:43199",
+      MS_TOKEN: "dummy",
+      MS_WORKSPACE_ID: "ws-1",
+      MS_PROJECT_ID: "proj-1",
+    }
+
+    const expectInvalidArg = async (args: string[]) => {
+      const cap = makeCaptureIo(dummyEnv)
+      const code = await runMedicalCli(
+        ["module", "run", "liver.remnant-ab", ...args, "--json"],
+        cap.io,
+      )
+      expect(code).toBe(2)
+      const out = JSON.parse(cap.getStdout()) as {
+        ok: boolean
+        error: { code: string }
+      }
+      expect(out.ok).toBe(false)
+      expect(out.error.code).toBe("INVALID_ARGUMENT")
+    }
+
+    // Empty CSV tokens must NOT be coerced to 0
+    await expectInvalidArg([
+      "--volume", "vol-1@1",
+      "--segmentation", "seg-1@1",
+      "--whole-liver", "whole",
+      "--reference-remnant", "ref",
+      "--origin", "1,,3",
+      "--normal", "-1,0,0",
+    ])
+    await expectInvalidArg([
+      "--volume", "vol-1@1",
+      "--segmentation", "seg-1@1",
+      "--whole-liver", "whole",
+      "--reference-remnant", "ref",
+      "--origin", "1,2,3",
+      "--normal", ",,1",
+    ])
+    await expectInvalidArg([
+      "--volume", "vol-1@1",
+      "--segmentation", "seg-1@1",
+      "--whole-liver", "whole",
+      "--reference-remnant", "ref",
+      "--origin", "1,2,3",
+      "--normal", "-1,0,0",
+      "--tolerance-mm", "",
+    ])
+
+    // Malformed JSON spec fields must fail closed (never silently dropped or coerced)
+    const baseSpec = {
+      volumeRef: "vol-1@1",
+      wholeLiver: { segmentation: "seg-1@1", segmentIds: ["whole"] },
+      planA: { kind: "reference-mask", segmentation: "seg-1@1", segmentIds: ["ref"] },
+      planB: {
+        kind: "plane",
+        planeOriginLPS: [1, 2, 3],
+        planeNormalLPS: [-1, 0, 0],
+        remnantSide: "positive",
+      },
+    }
+
+    await expectInvalidArg([
+      "--spec-json",
+      JSON.stringify({ ...baseSpec, persist: "false" }),
+    ])
+    await expectInvalidArg([
+      "--spec-json",
+      JSON.stringify({
+        ...baseSpec,
+        planB: { ...baseSpec.planB, onPlaneSide: "both" },
+      }),
+    ])
+    await expectInvalidArg([
+      "--spec-json",
+      JSON.stringify({
+        ...baseSpec,
+        planB: { ...baseSpec.planB, planeToleranceMm: "0.1" },
+      }),
+    ])
+    await expectInvalidArg([
+      "--spec-json",
+      JSON.stringify({
+        ...baseSpec,
+        wholeLiver: { segmentation: "seg-1@1", segmentIds: ["whole", 123] },
+      }),
+    ])
+    await expectInvalidArg([
+      "--spec-json",
+      JSON.stringify({
+        ...baseSpec,
+        idempotencyKeyPrefix: "C:\\Users\\alice\\key",
+      }),
+    ])
+  })
+
   it("runs `medical module run liver.remnant-ab --json` against live Core with bit-for-bit SDK parity & exact A/B swap sign flip", async () => {
     const fixtureDir = makeTempDir("cli-mod-fix-")
     const wsDir = makeTempDir("cli-mod-ws-")
@@ -386,7 +483,66 @@ describe("medical module CLI (list, run liver.remnant-ab, A/B swap & SDK parity)
       )
     }
 
-    // 4. `medical module runs --json` lists all 3 persisted runs cleanly
+    // 4. Explicit CLI flags override --input JSON spec + empty lesions segmentIds[] accepted cleanly!
+    const overrideSpecFile = join(fixtureDir, "liver-override-spec.json")
+    writeFileSync(
+      overrideSpecFile,
+      JSON.stringify({
+        volumeRef: volRes.volume,
+        wholeLiver: { segmentation: segRes.segmentation, segmentIds: ["whole"] },
+        lesions: { segmentation: segRes.segmentation, segmentIds: [] },
+        planA: {
+          kind: "reference-mask",
+          segmentation: segRes.segmentation,
+          segmentIds: ["ref"],
+        },
+        planB: {
+          kind: "plane",
+          planeOriginLPS: [6.5, 0, 0],
+          planeNormalLPS: [-1, 0, 0],
+          remnantSide: "positive",
+        },
+      }),
+      "utf8",
+    )
+
+    const capOverride = makeCaptureIo(env)
+    const overrideCode = await runMedicalCli(
+      [
+        "module",
+        "run",
+        "liver.remnant-ab",
+        "--input",
+        overrideSpecFile,
+        "--segmentation",
+        segStr,
+        "--reference-remnant",
+        "whole",
+        "--origin",
+        "6.5,0,0",
+        "--normal",
+        "-1,0,0",
+        "--remnant-side",
+        "negative",
+        "--no-persist",
+        "--json",
+      ],
+      capOverride.io,
+    )
+    expect(overrideCode).toBe(0)
+    const overrideOut = JSON.parse(capOverride.getStdout()) as {
+      ok: boolean
+      data: LiverRemnantAbRunRecord
+    }
+    expect(overrideOut.ok).toBe(true)
+    expect(overrideOut.data.results.lesionBound).toBe(false)
+    // CLI --reference-remnant whole overrode spec.planA ("ref") -> 100% of whole liver!
+    expect(overrideOut.data.results.planA.remnantFractionPct).toBeCloseTo(100, 6)
+    // CLI --remnant-side negative overrode spec.planB ("positive")!
+    expect(overrideOut.data.results.planB.remnantSide).toBe("negative")
+    expect(overrideOut.data.recordArtifactRef).toBeUndefined()
+
+    // 5. `medical module runs --json` lists all 3 persisted runs cleanly
     const capRuns = makeCaptureIo(env)
     const runsCode = await runMedicalCli(
       ["module", "runs", "--module", "liver.remnant-ab", "--json"],

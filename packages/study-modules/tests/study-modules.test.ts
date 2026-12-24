@@ -12,16 +12,21 @@ import { afterEach, describe, expect, it } from "vitest"
 import {
   LIVER_REMNANT_AB_MANIFEST,
   LIVER_REMNANT_AB_MODULE_ID,
+  LiverRemnantAbRunInputSchema,
   STUDY_MODULE_REGISTRY,
   type LiverRemnantAbRunRecord,
   type LiverRemnantPlanSpec,
   autoSuggestRoleBindings,
+  buildLiverRemnantRecomputeInput,
+  buildLiverRemnantSwapInput,
   checkStaleness,
   getStudyModule,
+  isStudyModuleRunRecord,
   listStudyModuleRuns,
   listStudyModules,
   runLiverRemnantAb,
 } from "../src/index.js"
+import type { ProjectClient } from "@medical-spatial/sdk"
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(THIS_DIR, "..", "..", "..")
@@ -361,6 +366,252 @@ describe("@medical-spatial/study-modules contracts & helpers", () => {
     expect(stale.summary).toContain("3 stale role binding(s)")
     expect(stale.summary).toContain("seg-a@1 -> seg-a@2")
   })
+
+  it("enforces strict Zod v4 schemas & path-leak rejection for records and run inputs", () => {
+    const validRecord = {
+      schemaVersion: 1 as const,
+      moduleId: "liver.remnant-ab",
+      moduleVersion: "1.0.0",
+      projectId: "proj-1",
+      volumeRef: { id: "vol-1", revision: 1 },
+      roleBindings: [
+        {
+          roleId: "whole_liver",
+          segmentation: { id: "seg-a", revision: 1 },
+          segmentIds: ["liver"],
+        },
+      ],
+      parameters: {
+        planA: {
+          kind: "reference-mask" as const,
+          segmentation: { id: "seg-a", revision: 1 },
+          segmentIds: ["remnant"],
+        },
+        planB: {
+          kind: "plane" as const,
+          planeOriginLPS: [0, 0, 0] as [number, number, number],
+          planeNormalLPS: [-1, 0, 0] as [number, number, number],
+          remnantSide: "positive" as const,
+        },
+      },
+      results: { wholeLiverVolumeMl: 100 },
+      provenance: {
+        algorithmName: "study-module.liver.remnant-ab",
+        algorithmVersion: "1.0.0",
+        executedOperations: [],
+        derivedArtifactRefs: [],
+        clinicalDisclaimer: "research-only",
+        idempotencyKeyPrefix: "key-1",
+      },
+      createdAt: "2026-12-24T00:00:00.000Z",
+    }
+
+    expect(isStudyModuleRunRecord(validRecord)).toBe(true)
+    // Reject arrays where plain records/objects are expected
+    expect(isStudyModuleRunRecord({ ...validRecord, parameters: [] })).toBe(false)
+    expect(isStudyModuleRunRecord({ ...validRecord, results: [] })).toBe(false)
+    expect(isStudyModuleRunRecord({ ...validRecord, provenance: [] })).toBe(false)
+    // Reject missing required provenance fields
+    expect(
+      isStudyModuleRunRecord({
+        ...validRecord,
+        provenance: { algorithmName: "study-module.liver.remnant-ab" },
+      }),
+    ).toBe(false)
+    // Reject local filesystem path leaks in nested strings
+    expect(
+      isStudyModuleRunRecord({
+        ...validRecord,
+        provenance: {
+          ...validRecord.provenance,
+          idempotencyKeyPrefix: "C:\\Users\\alice\\secret",
+        },
+      }),
+    ).toBe(false)
+    expect(
+      isStudyModuleRunRecord({
+        ...validRecord,
+        parameters: { note: "/Users/alice/private.nii.gz" },
+      }),
+    ).toBe(false)
+
+    // Input schema checks
+    const validInput = {
+      volumeRef: { id: "vol-1", revision: 1 },
+      wholeLiver: {
+        segmentation: { id: "seg-a", revision: 1 },
+        segmentIds: ["liver"],
+      },
+      lesions: {
+        segmentation: { id: "seg-a", revision: 1 },
+        segmentIds: [],
+      },
+      planA: {
+        kind: "reference-mask" as const,
+        segmentation: { id: "seg-a", revision: 1 },
+        segmentIds: ["remnant"],
+      },
+      planB: {
+        kind: "plane" as const,
+        planeOriginLPS: [0, 0, 0] as [number, number, number],
+        planeNormalLPS: [-1, 0, 0] as [number, number, number],
+        remnantSide: "positive" as const,
+      },
+    }
+    expect(LiverRemnantAbRunInputSchema.safeParse(validInput).success).toBe(true)
+    expect(
+      LiverRemnantAbRunInputSchema.safeParse({ ...validInput, persist: "false" })
+        .success,
+    ).toBe(false)
+    expect(
+      LiverRemnantAbRunInputSchema.safeParse({
+        ...validInput,
+        idempotencyKeyPrefix: "C:\\Users\\alice\\run",
+      }).success,
+    ).toBe(false)
+    expect(
+      LiverRemnantAbRunInputSchema.safeParse({
+        ...validInput,
+        measurementArtifactId: "/home/alice/meas",
+      }).success,
+    ).toBe(false)
+    expect(
+      LiverRemnantAbRunInputSchema.safeParse({
+        ...validInput,
+        planB: { ...validInput.planB, onPlaneSide: "both" },
+      }).success,
+    ).toBe(false)
+    expect(
+      LiverRemnantAbRunInputSchema.safeParse({
+        ...validInput,
+        wholeLiver: {
+          segmentation: { id: "seg-a", revision: 1 },
+          segmentIds: [123],
+        },
+      }).success,
+    ).toBe(false)
+
+    // Shared pure swap & recompute builders
+    const fakeRec = validRecord as unknown as LiverRemnantAbRunRecord
+    const swapped = buildLiverRemnantSwapInput(fakeRec)
+    expect(swapped?.planA).toEqual(validRecord.parameters.planB)
+    expect(swapped?.planB).toEqual(validRecord.parameters.planA)
+
+    const recomputed = buildLiverRemnantRecomputeInput(fakeRec, {
+      "seg-a": { id: "seg-a", revision: 2 },
+    })
+    expect(recomputed?.wholeLiver.segmentation).toEqual({ id: "seg-a", revision: 2 })
+    expect(
+      recomputed?.planA.kind === "reference-mask"
+        ? recomputed.planA.segmentation
+        : null,
+    ).toEqual({ id: "seg-a", revision: 2 })
+  })
+
+  it("invokes best-effort handle.cancel() when AbortSignal aborts an in-flight Core job", async () => {
+    let cancelCalls = 0
+    const ac = new AbortController()
+    const grid = {
+      schemaVersion: 1 as const,
+      spatial: {
+        kind: "patient" as const,
+        frameId: "frame-abort-test",
+        coordinateSystem: "LPS" as const,
+        unit: "mm" as const,
+      },
+      dimensionsXYZ: [4, 4, 4] as [number, number, number],
+      voxelToWorld: [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+      ],
+      storageOrder: "x-fastest" as const,
+      dtype: "int16" as const,
+    }
+    const mockProject = {
+      projectId: "proj-abort",
+      artifacts: {
+        getRevision: async () => ({
+          artifactRef: { id: "vol-1", revision: 1 },
+          payload: {
+            schemaVersion: 1,
+            kind: "volume",
+            grid,
+            arrayDescriptor: {
+              schemaVersion: 1,
+              memoryOrder: "zyx",
+              storageOrder: "x-fastest",
+              endianness: "little",
+              shapeZYX: [4, 4, 4],
+              dtype: "int16",
+              byteLength: 128,
+            },
+          },
+          assets: [
+            {
+              assetId: "asset-1",
+              sha256: "a".repeat(64),
+              mediaType: "application/octet-stream",
+              byteLength: 128,
+            },
+          ],
+        }),
+      },
+      segmentations: {
+        inspect: async () => ({
+          regularGrid: grid,
+          contentDigestSha256: "b".repeat(64),
+          segments: [
+            { segmentId: "liver", segmentNumber: 1, label: "Liver" },
+            { segmentId: "rem", segmentNumber: 2, label: "Remnant" },
+          ],
+        }),
+      },
+      spatial: {
+        volume: async () => ({
+          jobId: "job-vol-abort",
+          status: "running",
+          cancel: async () => {
+            cancelCalls += 1
+            return {}
+          },
+          waitForResult: ({ signal }: { signal?: AbortSignal } = {}) =>
+            new Promise((_resolve, reject) => {
+              signal?.addEventListener("abort", () => {
+                reject(new DOMException("Aborted", "AbortError"))
+              })
+              queueMicrotask(() => ac.abort())
+            }),
+        }),
+      },
+    } as unknown as ProjectClient
+
+    await expect(
+      runLiverRemnantAb(mockProject, {
+        volumeRef: { id: "vol-1", revision: 1 },
+        wholeLiver: {
+          segmentation: { id: "seg-1", revision: 1 },
+          segmentIds: ["liver"],
+        },
+        planA: {
+          kind: "reference-mask",
+          segmentation: { id: "seg-1", revision: 1 },
+          segmentIds: ["rem"],
+        },
+        planB: {
+          kind: "plane",
+          planeOriginLPS: [2, 2, 2],
+          planeNormalLPS: [-1, 0, 0],
+          remnantSide: "positive",
+        },
+        persist: false,
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow()
+
+    expect(cancelCalls).toBe(1)
+  })
 })
 
 describe("liver.remnant-ab live Core + Python spatial worker E2E", () => {
@@ -502,6 +753,43 @@ describe("liver.remnant-ab live Core + Python spatial worker E2E", () => {
       0.174,
       6,
     )
+
+    // 1b. Idempotent Retry Invariant: repeating with the EXACT same idempotencyKeyPrefix
+    // succeeds cleanly (zero 409 IDEMPOTENCY_CONFLICT) and returns the exact same recordArtifactRef & metrics!
+    const runABRetry = await runLiverRemnantAb(project1, {
+      volumeRef: volRes.volume,
+      wholeLiver: {
+        segmentation: maskRes.segmentation,
+        segmentIds: ["whole-liver"],
+      },
+      lesions: {
+        segmentation: maskRes.segmentation,
+        segmentIds: ["lesion-1", "lesion-2"],
+      },
+      planA,
+      planB,
+      idempotencyKeyPrefix: "d1-run-ab",
+    })
+    expect(runABRetry.recordArtifactRef).toEqual(runAB.recordArtifactRef)
+    expect(runABRetry.createdAt).toBe(runAB.createdAt)
+    expect(runABRetry.results.deltaBMinusA).toEqual(runAB.results.deltaBMinusA)
+
+    // Reusing the SAME idempotencyKeyPrefix with DIFFERENT inputs fails closed with 409 IDEMPOTENCY_CONFLICT!
+    await expect(
+      runLiverRemnantAb(project1, {
+        volumeRef: volRes.volume,
+        wholeLiver: {
+          segmentation: maskRes.segmentation,
+          segmentIds: ["whole-liver"],
+        },
+        planA: planB,
+        planB: planA,
+        idempotencyKeyPrefix: "d1-run-ab",
+      }),
+    ).rejects.toMatchObject({
+      code: "IDEMPOTENCY_CONFLICT",
+      httpStatus: 409,
+    })
 
     // 2. Hard Invariant: Swap Plan A and Plan B -> EVERY signed delta flips sign identically!
     const runBA = await runLiverRemnantAb(project1, {

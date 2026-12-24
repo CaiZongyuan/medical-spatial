@@ -30,6 +30,8 @@ import {
   type LiverRemnantPlanSpec,
   type StalenessCheckResult,
   autoSuggestRoleBindings,
+  buildLiverRemnantRecomputeInput,
+  buildLiverRemnantSwapInput,
   checkStaleness,
   listStudyModuleRuns,
   runLiverRemnantAb,
@@ -99,73 +101,6 @@ function recordKey(record: LiverRemnantAbRunRecord): string {
   return `${record.moduleId}:${record.createdAt}`
 }
 
-function remapSegmentationRef(
-  ref: ArtifactRef,
-  currentHeads: Readonly<Record<string, ArtifactRef>>,
-): ArtifactRef {
-  const live = currentHeads[ref.id]
-  return live ? { id: live.id, revision: live.revision } : ref
-}
-
-function buildUpdatedPlanForLatestHeads(
-  plan: LiverRemnantPlanSpec,
-  currentHeads: Readonly<Record<string, ArtifactRef>>,
-): LiverRemnantPlanSpec {
-  if (plan.kind === "reference-mask") {
-    return {
-      ...plan,
-      segmentation: remapSegmentationRef(plan.segmentation, currentHeads),
-    }
-  }
-  return plan
-}
-
-function buildRunInputFromRecord(
-  record: LiverRemnantAbRunRecord,
-  options: {
-    readonly swapPlans?: boolean
-    readonly remapHeads?: Readonly<Record<string, ArtifactRef>>
-  },
-): LiverRemnantAbRunInput | null {
-  const wholeBinding = record.roleBindings.find(
-    (b) => b.roleId === "whole_liver",
-  )
-  if (!wholeBinding) return null
-  const lesionsBinding = record.roleBindings.find((b) => b.roleId === "lesions")
-  const mapRef = (ref: ArtifactRef) =>
-    options.remapHeads ? remapSegmentationRef(ref, options.remapHeads) : ref
-  const mapPlan = (plan: LiverRemnantPlanSpec) =>
-    options.remapHeads
-      ? buildUpdatedPlanForLatestHeads(plan, options.remapHeads)
-      : plan
-
-  const planA = mapPlan(
-    options.swapPlans ? record.parameters.planB : record.parameters.planA,
-  )
-  const planB = mapPlan(
-    options.swapPlans ? record.parameters.planA : record.parameters.planB,
-  )
-
-  return {
-    volumeRef: record.volumeRef,
-    wholeLiver: {
-      segmentation: mapRef(wholeBinding.segmentation),
-      segmentIds: wholeBinding.segmentIds,
-    },
-    ...(lesionsBinding
-      ? {
-          lesions: {
-            segmentation: mapRef(lesionsBinding.segmentation),
-            segmentIds: lesionsBinding.segmentIds,
-          },
-        }
-      : {}),
-    planA,
-    planB,
-    persist: true,
-  }
-}
-
 function computeDefaultOriginLps(
   grid: RegularGrid,
   crosshairVoxel: readonly [number, number, number],
@@ -199,7 +134,10 @@ function PlanMetricsBox({
           {metrics.kind === "reference-mask" ? "参考掩膜" : "LPS 平面"}
         </Badge>
       </div>
-      <div className="truncate text-[11px] text-muted-foreground" title={metrics.label}>
+      <div
+        className="truncate text-[11px] text-muted-foreground"
+        title={metrics.label}
+      >
         {metrics.label}
       </div>
       <div className="grid grid-cols-2 gap-1.5 pt-0.5 font-mono text-[11px]">
@@ -253,6 +191,8 @@ export default function LiverRemnantModulePanel({
     () => activeSegmentationRef?.id ?? study.segmentations[0]?.ref.id ?? "",
   )
 
+  // Preserve B3 pinned-revision WYSIWYG: when `activeSegmentationRef` matches the selected
+  // segmentation artifact, run against that pinned revision rather than silently jumping to `currentHeads`.
   const boundSegmentation = React.useMemo(() => {
     const found =
       study.segmentations.find((s) => s.ref.id === selectedSegId) ??
@@ -262,12 +202,18 @@ export default function LiverRemnantModulePanel({
       study.segmentations[0] ??
       null
     if (!found) return null
-    const liveRef = currentHeads[found.ref.id] ?? found.ref
+    const effectiveRef: ArtifactRef =
+      activeSegmentationRef && found.ref.id === activeSegmentationRef.id
+        ? {
+            id: activeSegmentationRef.id,
+            revision: activeSegmentationRef.revision,
+          }
+        : { id: found.ref.id, revision: found.ref.revision }
     return {
       ...found,
-      effectiveRef: liveRef,
+      effectiveRef,
     }
-  }, [study.segmentations, selectedSegId, activeSegmentationRef, currentHeads])
+  }, [study.segmentations, selectedSegId, activeSegmentationRef])
 
   // Role binding segment IDs
   const [wholeLiverIds, setWholeLiverIds] = React.useState<string[]>([])
@@ -288,6 +234,7 @@ export default function LiverRemnantModulePanel({
   const [planOrder, setPlanOrder] = React.useState<
     "ref-vs-plane" | "plane-vs-ref"
   >("ref-vs-plane")
+  const [isFormDirty, setIsFormDirty] = React.useState<boolean>(false)
 
   // Execution & persisted runs state
   const [historyRuns, setHistoryRuns] = React.useState<LiverRemnantAbRunRecord[]>(
@@ -302,27 +249,39 @@ export default function LiverRemnantModulePanel({
   const [isRunning, setIsRunning] = React.useState<boolean>(false)
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null)
 
-  const applyAutoSuggest = React.useCallback(() => {
-    if (!boundSegmentation) return
-    const suggested = autoSuggestRoleBindings(
-      LIVER_REMNANT_AB_MANIFEST,
-      boundSegmentation.segments,
-      boundSegmentation.effectiveRef,
-    )
-    const whole = suggested.find((b) => b.roleId === "whole_liver")?.segmentIds ?? []
-    const ref =
-      suggested.find((b) => b.roleId === "reference_remnant")?.segmentIds ?? []
-    const les = suggested.find((b) => b.roleId === "lesions")?.segmentIds ?? []
-    setWholeLiverIds(
-      whole.length > 0
-        ? [...whole]
-        : boundSegmentation.segments[0]
-          ? [boundSegmentation.segments[0].segmentId]
-          : [],
-    )
-    setRefRemnantIds([...ref])
-    setLesionIds([...les])
-  }, [boundSegmentation])
+  // Component-scoped lifecycle & abort guards
+  const mountedRef = React.useRef<boolean>(true)
+  const historyAbortRef = React.useRef<AbortController | null>(null)
+  const runAbortRef = React.useRef<AbortController | null>(null)
+  const inFlightRef = React.useRef<boolean>(false)
+
+  const applyAutoSuggest = React.useCallback(
+    (markDirty = false) => {
+      if (!boundSegmentation) return
+      const suggested = autoSuggestRoleBindings(
+        LIVER_REMNANT_AB_MANIFEST,
+        boundSegmentation.segments,
+        boundSegmentation.effectiveRef,
+      )
+      const whole =
+        suggested.find((b) => b.roleId === "whole_liver")?.segmentIds ?? []
+      const ref =
+        suggested.find((b) => b.roleId === "reference_remnant")?.segmentIds ??
+        []
+      const les = suggested.find((b) => b.roleId === "lesions")?.segmentIds ?? []
+      setWholeLiverIds(
+        whole.length > 0
+          ? [...whole]
+          : boundSegmentation.segments[0]
+            ? [boundSegmentation.segments[0].segmentId]
+            : [],
+      )
+      setRefRemnantIds([...ref])
+      setLesionIds([...les])
+      if (markDirty) setIsFormDirty(true)
+    },
+    [boundSegmentation],
+  )
 
   // Auto-suggest roles whenever bound segmentation artifact changes
   const lastSuggestedSegIdRef = React.useRef<string | null>(null)
@@ -330,43 +289,52 @@ export default function LiverRemnantModulePanel({
     if (!boundSegmentation) return
     if (lastSuggestedSegIdRef.current === boundSegmentation.ref.id) return
     lastSuggestedSegIdRef.current = boundSegmentation.ref.id
-    applyAutoSuggest()
+    applyAutoSuggest(false)
   }, [boundSegmentation, applyAutoSuggest])
 
-  // Load persisted runs from Core on mount / study change
-  const refreshHistory = React.useCallback(
-    async (signal?: AbortSignal) => {
-      setLoadingHistory(true)
-      try {
-        const runs = (await listStudyModuleRuns(projectClient, {
-          moduleId: LIVER_REMNANT_AB_MODULE_ID,
-          volumeId: study.volumeRef.id,
-          signal,
-        })) as LiverRemnantAbRunRecord[]
-        if (signal?.aborted) return
-        setHistoryRuns(runs)
-        setSelectedRun((prev) => {
-          if (prev) {
-            const prevK = recordKey(prev)
-            const matched = runs.find((r) => recordKey(r) === prevK)
-            if (matched) return matched
-            return prev
-          }
-          return runs[0] ?? null
-        })
-      } catch {
-        // Non-fatal if measurement listing fails in a degraded or restricted scope
-      } finally {
-        if (!signal?.aborted) setLoadingHistory(false)
+  // Load persisted runs from Core with component-scoped AbortController & cross-study guard
+  const refreshHistory = React.useCallback(async () => {
+    historyAbortRef.current?.abort()
+    const controller = new AbortController()
+    historyAbortRef.current = controller
+    const targetVolumeId = study.volumeRef.id
+
+    setLoadingHistory(true)
+    try {
+      const runs = (await listStudyModuleRuns(projectClient, {
+        moduleId: LIVER_REMNANT_AB_MODULE_ID,
+        volumeId: targetVolumeId,
+        signal: controller.signal,
+      })) as LiverRemnantAbRunRecord[]
+      if (controller.signal.aborted || !mountedRef.current) return
+      setHistoryRuns(runs)
+      setSelectedRun((prev) => {
+        if (prev && prev.volumeRef.id === targetVolumeId) {
+          const prevK = recordKey(prev)
+          const matched = runs.find((r) => recordKey(r) === prevK)
+          if (matched) return matched
+          return prev
+        }
+        return runs[0] ?? null
+      })
+    } catch {
+      // Non-fatal if measurement listing fails in a degraded or restricted scope
+    } finally {
+      if (historyAbortRef.current === controller) {
+        historyAbortRef.current = null
       }
-    },
-    [projectClient, study.volumeRef.id],
-  )
+      if (!controller.signal.aborted && mountedRef.current) {
+        setLoadingHistory(false)
+      }
+    }
+  }, [projectClient, study.volumeRef.id])
 
   React.useEffect(() => {
-    const controller = new AbortController()
-    void refreshHistory(controller.signal)
-    return () => controller.abort()
+    void refreshHistory()
+    return () => {
+      historyAbortRef.current?.abort()
+      historyAbortRef.current = null
+    }
   }, [refreshHistory])
 
   // Compute validated plane preview & wire directly to MedicalMprViewport
@@ -392,8 +360,16 @@ export default function LiverRemnantModulePanel({
     })
   }, [showPlanePreview, parsedPlane, onResectionPlanePreviewChange])
 
+  // Unmount cleanup: abort in-flight runs/history requests and clear parent visual state
   React.useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
+      historyAbortRef.current?.abort()
+      historyAbortRef.current = null
+      runAbortRef.current?.abort()
+      runAbortRef.current = null
+      inFlightRef.current = false
       onResectionPlanePreviewChange(null)
       onStalenessStateChange(null)
     }
@@ -462,18 +438,27 @@ export default function LiverRemnantModulePanel({
 
   const executeRun = React.useCallback(
     async (input: LiverRemnantAbRunInput) => {
-      if (readOnly) return
+      if (readOnly || inFlightRef.current) return
+      inFlightRef.current = true
+      const controller = new AbortController()
+      runAbortRef.current = controller
       setIsRunning(true)
       setErrorMessage(null)
       try {
-        const record = await runLiverRemnantAb(projectClient, input)
+        const record = await runLiverRemnantAb(projectClient, {
+          ...input,
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted || !mountedRef.current) return
         setSelectedRun(record)
+        setIsFormDirty(false)
         setHistoryRuns((prev) => {
           const k = recordKey(record)
           return [record, ...prev.filter((r) => recordKey(r) !== k)]
         })
         onRunCompletedRef.current?.(record)
       } catch (err) {
+        if (controller.signal.aborted || !mountedRef.current) return
         if (err instanceof MedicalSpatialApiError) {
           setErrorMessage(`${err.code}: ${err.message}`)
         } else if (err instanceof Error) {
@@ -482,11 +467,23 @@ export default function LiverRemnantModulePanel({
           setErrorMessage("肝脏保留区 A/B 计算失败。")
         }
       } finally {
-        setIsRunning(false)
+        if (runAbortRef.current === controller) {
+          runAbortRef.current = null
+        }
+        inFlightRef.current = false
+        if (mountedRef.current) {
+          setIsRunning(false)
+        }
       }
     },
     [projectClient, readOnly],
   )
+
+  // Staleness detection via @medical-spatial/study-modules `checkStaleness()`
+  const activeStaleness = React.useMemo(() => {
+    if (!selectedRun) return null
+    return checkStaleness(selectedRun, currentHeads)
+  }, [selectedRun, currentHeads])
 
   const handleRunClick = React.useCallback(() => {
     const input = buildInputFromForm(planOrder)
@@ -498,23 +495,51 @@ export default function LiverRemnantModulePanel({
   }, [buildInputFromForm, planOrder, executeRun])
 
   const handleSwapAB = React.useCallback(() => {
+    if (inFlightRef.current) return
     const nextOrder =
       planOrder === "ref-vs-plane" ? "plane-vs-ref" : "ref-vs-plane"
     setPlanOrder(nextOrder)
 
-    if (selectedRun && !readOnly) {
-      const swappedInput = buildRunInputFromRecord(selectedRun, {
-        swapPlans: true,
-      })
-      if (swappedInput) void executeRun(swappedInput)
-    }
-  }, [planOrder, selectedRun, readOnly, executeRun])
+    if (readOnly) return
 
-  // Staleness detection via @medical-spatial/study-modules `checkStaleness()`
-  const activeStaleness = React.useMemo(() => {
-    if (!selectedRun) return null
-    return checkStaleness(selectedRun, currentHeads)
-  }, [selectedRun, currentHeads])
+    const selectedMatchesActiveSeg =
+      selectedRun !== null &&
+      boundSegmentation !== null &&
+      selectedRun.roleBindings.every(
+        (b) =>
+          b.segmentation.id !== boundSegmentation.effectiveRef.id ||
+          b.segmentation.revision === boundSegmentation.effectiveRef.revision,
+      )
+    const canReuseSelected =
+      selectedRun !== null &&
+      !isFormDirty &&
+      selectedMatchesActiveSeg &&
+      !(activeStaleness?.isStale ?? false)
+
+    if (canReuseSelected) {
+      const swappedInput = buildLiverRemnantSwapInput(selectedRun)
+      if (swappedInput) {
+        void executeRun(swappedInput)
+        return
+      }
+    }
+
+    const formInput = buildInputFromForm(nextOrder)
+    if (formInput) {
+      void executeRun(formInput)
+    } else if (isFormDirty) {
+      setErrorMessage("请先绑定全肝、参考保留区/肝段，并填写有效的 LPS 平面法向量。")
+    }
+  }, [
+    planOrder,
+    readOnly,
+    selectedRun,
+    boundSegmentation,
+    isFormDirty,
+    activeStaleness,
+    buildInputFromForm,
+    executeRun,
+  ])
 
   const handleKeepHistorical = React.useCallback(() => {
     if (!selectedRun) return
@@ -528,9 +553,10 @@ export default function LiverRemnantModulePanel({
 
   const handleRecomputeWithLatest = React.useCallback(() => {
     if (!selectedRun || readOnly) return
-    const updatedInput = buildRunInputFromRecord(selectedRun, {
-      remapHeads: currentHeads,
-    })
+    const updatedInput = buildLiverRemnantRecomputeInput(
+      selectedRun,
+      currentHeads,
+    )
     if (updatedInput) void executeRun(updatedInput)
   }, [selectedRun, readOnly, currentHeads, executeRun])
 
@@ -579,8 +605,11 @@ export default function LiverRemnantModulePanel({
     setter: React.Dispatch<React.SetStateAction<string[]>>,
     segId: string,
   ) => {
+    setIsFormDirty(true)
     setter((prev) =>
-      prev.includes(segId) ? prev.filter((id) => id !== segId) : [...prev, segId],
+      prev.includes(segId)
+        ? prev.filter((id) => id !== segId)
+        : [...prev, segId],
     )
   }
 
@@ -603,6 +632,9 @@ export default function LiverRemnantModulePanel({
       data-testid="liver-remnant-module-panel"
       data-module-id={LIVER_REMNANT_AB_MODULE_ID}
       data-plan-order={planOrder}
+      data-effective-seg-ref={
+        boundSegmentation ? formatArtifactRef(boundSegmentation.effectiveRef) : ""
+      }
     >
       {/* Header summary */}
       <div className="flex items-center justify-between gap-2">
@@ -625,7 +657,7 @@ export default function LiverRemnantModulePanel({
           size="xs"
           data-testid="liver-module-autosuggest-btn"
           disabled={!boundSegmentation}
-          onClick={applyAutoSuggest}
+          onClick={() => applyAutoSuggest(true)}
           title="根据对象标签自动推荐角色绑定"
         >
           <SparklesIcon data-icon="inline-start" aria-hidden="true" />
@@ -667,12 +699,16 @@ export default function LiverRemnantModulePanel({
                 value={boundSegmentation.ref.id}
                 onChange={(e) => {
                   lastSuggestedSegIdRef.current = null
+                  setIsFormDirty(true)
                   setSelectedSegId(e.target.value)
                 }}
                 className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
               >
                 {study.segmentations.map((s) => {
-                  const eff = currentHeads[s.ref.id] ?? s.ref
+                  const eff =
+                    activeSegmentationRef && s.ref.id === activeSegmentationRef.id
+                      ? activeSegmentationRef
+                      : s.ref
                   return (
                     <option key={s.ref.id} value={s.ref.id}>
                       {s.name} ({formatArtifactRef(eff)})
@@ -688,7 +724,10 @@ export default function LiverRemnantModulePanel({
             <legend className="px-1 text-[11px] font-semibold text-foreground">
               全肝 (Whole Liver) *
             </legend>
-            <div className="flex flex-wrap gap-1.5" data-testid="liver-role-whole-liver">
+            <div
+              className="flex flex-wrap gap-1.5"
+              data-testid="liver-role-whole-liver"
+            >
               {boundSegmentation.segments.map((seg) => {
                 const checked = wholeLiverIds.includes(seg.segmentId)
                 return (
@@ -719,7 +758,10 @@ export default function LiverRemnantModulePanel({
             <p className="text-[10px] text-muted-foreground">
               可单选参考保留区或多选肝段（自动先并集再与全肝求交）
             </p>
-            <div className="flex flex-wrap gap-1.5" data-testid="liver-role-reference-remnant">
+            <div
+              className="flex flex-wrap gap-1.5"
+              data-testid="liver-role-reference-remnant"
+            >
               {boundSegmentation.segments.map((seg) => {
                 const checked = refRemnantIds.includes(seg.segmentId)
                 return (
@@ -750,7 +792,10 @@ export default function LiverRemnantModulePanel({
             <p className="text-[10px] text-muted-foreground">
               多病灶先执行并集去重，绝不重复计入重叠体素
             </p>
-            <div className="flex flex-wrap gap-1.5" data-testid="liver-role-lesions">
+            <div
+              className="flex flex-wrap gap-1.5"
+              data-testid="liver-role-lesions"
+            >
               {boundSegmentation.segments.map((seg) => {
                 const checked = lesionIds.includes(seg.segmentId)
                 return (
@@ -773,49 +818,50 @@ export default function LiverRemnantModulePanel({
             </div>
           </fieldset>
 
-          {/* Plan B Resection Plane Controls */}
+          {/* Plan B Resection Plane Controls (<legend> as direct first child of <fieldset> for valid HTML semantics) */}
           <fieldset className="flex flex-col gap-2 rounded-lg border border-border p-2.5">
-            <div className="flex items-center justify-between gap-1">
-              <legend className="px-1 text-[11px] font-semibold text-foreground">
-                {planOrder === "ref-vs-plane" ? "方案 B" : "方案 A"} · LPS 切除平面
-              </legend>
-              <div className="flex items-center gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  data-testid="liver-plane-use-crosshair-btn"
-                  onClick={() =>
-                    setPlaneOriginInputs(
-                      computeDefaultOriginLps(study.regularGrid, crosshairVoxel),
-                    )
-                  }
-                  title="将平面原点设为当前十字线 LPS 坐标"
-                >
-                  <CrosshairIcon data-icon="inline-start" aria-hidden="true" />
-                  十字线
-                </Button>
-                <Button
-                  type="button"
-                  variant={showPlanePreview ? "secondary" : "ghost"}
-                  size="xs"
-                  aria-pressed={showPlanePreview}
-                  data-testid="liver-plane-preview-toggle-btn"
-                  onClick={() => setShowPlanePreview((v) => !v)}
-                  title="在 2D MPR 画布实时预览切除平面"
-                >
-                  {showPlanePreview ? (
-                    <EyeIcon data-icon="inline-start" aria-hidden="true" />
-                  ) : (
-                    <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
-                  )}
-                  预览
-                </Button>
-              </div>
+            <legend className="px-1 text-[11px] font-semibold text-foreground">
+              {planOrder === "ref-vs-plane" ? "方案 B" : "方案 A"} · LPS 切除平面
+            </legend>
+            <div className="flex items-center justify-end gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="liver-plane-use-crosshair-btn"
+                onClick={() => {
+                  setIsFormDirty(true)
+                  setPlaneOriginInputs(
+                    computeDefaultOriginLps(study.regularGrid, crosshairVoxel),
+                  )
+                }}
+                title="将平面原点设为当前十字线 LPS 坐标"
+              >
+                <CrosshairIcon data-icon="inline-start" aria-hidden="true" />
+                十字线
+              </Button>
+              <Button
+                type="button"
+                variant={showPlanePreview ? "secondary" : "ghost"}
+                size="xs"
+                aria-pressed={showPlanePreview}
+                data-testid="liver-plane-preview-toggle-btn"
+                onClick={() => setShowPlanePreview((v) => !v)}
+                title="在 2D MPR 画布实时预览切除平面"
+              >
+                {showPlanePreview ? (
+                  <EyeIcon data-icon="inline-start" aria-hidden="true" />
+                ) : (
+                  <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
+                )}
+                预览
+              </Button>
             </div>
 
             <div className="flex flex-col gap-1">
-              <span className="text-[10px] text-muted-foreground">原点 Origin LPS (mm)</span>
+              <span className="text-[10px] text-muted-foreground">
+                原点 Origin LPS (mm)
+              </span>
               <div className="grid grid-cols-3 gap-1">
                 {(["X", "Y", "Z"] as const).map((axis, idx) => (
                   <Input
@@ -824,8 +870,11 @@ export default function LiverRemnantModulePanel({
                     data-testid={`liver-plane-origin-${axis.toLowerCase()}`}
                     value={planeOriginInputs[idx]}
                     onChange={(e) => {
-                      const next: [string, string, string] = [...planeOriginInputs]
+                      const next: [string, string, string] = [
+                        ...planeOriginInputs,
+                      ]
                       next[idx] = e.target.value
+                      setIsFormDirty(true)
                       setPlaneOriginInputs(next)
                     }}
                     className="h-7 px-1.5 font-mono text-[11px]"
@@ -836,20 +885,37 @@ export default function LiverRemnantModulePanel({
 
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between gap-1">
-                <span className="text-[10px] text-muted-foreground">单位法向量 Normal LPS</span>
+                <span className="text-[10px] text-muted-foreground">
+                  单位法向量 Normal LPS
+                </span>
                 <div className="flex items-center gap-0.5">
                   {(
                     [
-                      { label: "-L", v: ["-1", "0", "0"] as [string, string, string] },
-                      { label: "+L", v: ["1", "0", "0"] as [string, string, string] },
-                      { label: "+P", v: ["0", "1", "0"] as [string, string, string] },
-                      { label: "+S", v: ["0", "0", "1"] as [string, string, string] },
+                      {
+                        label: "-L",
+                        v: ["-1", "0", "0"] as [string, string, string],
+                      },
+                      {
+                        label: "+L",
+                        v: ["1", "0", "0"] as [string, string, string],
+                      },
+                      {
+                        label: "+P",
+                        v: ["0", "1", "0"] as [string, string, string],
+                      },
+                      {
+                        label: "+S",
+                        v: ["0", "0", "1"] as [string, string, string],
+                      },
                     ] as const
                   ).map((preset) => (
                     <button
                       key={preset.label}
                       type="button"
-                      onClick={() => setPlaneNormalInputs([...preset.v])}
+                      onClick={() => {
+                        setIsFormDirty(true)
+                        setPlaneNormalInputs([...preset.v])
+                      }}
                       className="rounded border border-border px-1 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
                     >
                       {preset.label}
@@ -865,8 +931,11 @@ export default function LiverRemnantModulePanel({
                     data-testid={`liver-plane-normal-${axis.toLowerCase()}`}
                     value={planeNormalInputs[idx]}
                     onChange={(e) => {
-                      const next: [string, string, string] = [...planeNormalInputs]
+                      const next: [string, string, string] = [
+                        ...planeNormalInputs,
+                      ]
                       next[idx] = e.target.value
+                      setIsFormDirty(true)
                       setPlaneNormalInputs(next)
                     }}
                     className="h-7 px-1.5 font-mono text-[11px]"
@@ -876,13 +945,18 @@ export default function LiverRemnantModulePanel({
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-muted-foreground">保留侧 Remnant Side</span>
+              <span className="text-[10px] text-muted-foreground">
+                保留侧 Remnant Side
+              </span>
               <div className="grid grid-cols-2 gap-1 rounded-md bg-muted/60 p-0.5">
                 <button
                   type="button"
                   aria-pressed={remnantSide === "positive"}
                   data-testid="liver-plane-side-positive"
-                  onClick={() => setRemnantSide("positive")}
+                  onClick={() => {
+                    setIsFormDirty(true)
+                    setRemnantSide("positive")
+                  }}
                   className={`rounded px-2 py-0.5 text-[11px] font-medium ${
                     remnantSide === "positive"
                       ? "bg-background text-foreground shadow-xs"
@@ -895,7 +969,10 @@ export default function LiverRemnantModulePanel({
                   type="button"
                   aria-pressed={remnantSide === "negative"}
                   data-testid="liver-plane-side-negative"
-                  onClick={() => setRemnantSide("negative")}
+                  onClick={() => {
+                    setIsFormDirty(true)
+                    setRemnantSide("negative")
+                  }}
                   className={`rounded px-2 py-0.5 text-[11px] font-medium ${
                     remnantSide === "negative"
                       ? "bg-background text-foreground shadow-xs"
@@ -916,6 +993,7 @@ export default function LiverRemnantModulePanel({
               className="flex-1"
               disabled={!canRun}
               data-testid="liver-module-run-btn"
+              data-agent-confirm="运行肝脏保留区 A/B 定量计算并持久化至 Core"
               onClick={handleRunClick}
             >
               {isRunning ? (
@@ -935,6 +1013,7 @@ export default function LiverRemnantModulePanel({
               size="sm"
               disabled={isRunning || (readOnly && Boolean(selectedRun))}
               data-testid="liver-module-swap-btn"
+              data-agent-confirm="互换肝脏保留区方案 A 与方案 B 并重新计算持久化"
               onClick={handleSwapAB}
               title="互换方案 A 与方案 B（差值 B - A 严格反号）"
             >
@@ -949,7 +1028,9 @@ export default function LiverRemnantModulePanel({
         <Alert variant="destructive" data-testid="liver-module-error">
           <AlertTriangleIcon className="size-4" aria-hidden="true" />
           <AlertTitle className="text-xs">计算失败</AlertTitle>
-          <AlertDescription className="text-[11px]">{errorMessage}</AlertDescription>
+          <AlertDescription className="text-[11px]">
+            {errorMessage}
+          </AlertDescription>
         </Alert>
       ) : null}
 
@@ -965,7 +1046,9 @@ export default function LiverRemnantModulePanel({
           }
         >
           <div className="flex items-center justify-between gap-1.5">
-            <span className="font-semibold text-foreground">A/B 定量对比结果</span>
+            <span className="font-semibold text-foreground">
+              A/B 定量对比结果
+            </span>
             <div className="flex items-center gap-1">
               {activeStaleness?.isStale ? (
                 <Badge
@@ -1034,7 +1117,9 @@ export default function LiverRemnantModulePanel({
             </div>
             <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
               <div className="rounded bg-background/85 px-1.5 py-1">
-                <div className="text-[10px] text-muted-foreground">总保留区 Δ</div>
+                <div className="text-[10px] text-muted-foreground">
+                  总保留区 Δ
+                </div>
                 <div className="font-semibold text-foreground">
                   {formatSigned(
                     selectedRun.results.deltaBMinusA.remnantVolumeMl,
@@ -1082,8 +1167,9 @@ export default function LiverRemnantModulePanel({
               />
               <div className="flex flex-col gap-0.5">
                 <span className="font-medium text-foreground">
-                  平面分割守恒校验通过（交集 = {activePlaneConservation.intersectionVoxelCount} vx，
-                  正侧 {activePlaneConservation.positiveVoxelCount} + 负侧{" "}
+                  平面分割守恒校验通过（交集 ={" "}
+                  {activePlaneConservation.intersectionVoxelCount} vx， 正侧{" "}
+                  {activePlaneConservation.positiveVoxelCount} + 负侧{" "}
                   {activePlaneConservation.negativeVoxelCount} ={" "}
                   {activePlaneConservation.sourceVoxelCount} vx）
                 </span>
@@ -1095,7 +1181,10 @@ export default function LiverRemnantModulePanel({
           {selectedRun.recordArtifactRef ? (
             <div className="flex items-center justify-between text-[10px] text-muted-foreground">
               <span className="flex items-center gap-1">
-                <CheckCircle2Icon className="size-3 text-emerald-600" aria-hidden="true" />
+                <CheckCircle2Icon
+                  className="size-3 text-emerald-600"
+                  aria-hidden="true"
+                />
                 Core 持久化记录
               </span>
               <span className="font-mono">
@@ -1133,7 +1222,9 @@ export default function LiverRemnantModulePanel({
         </div>
         {historyRuns.length === 0 ? (
           <p className="text-[11px] text-muted-foreground">
-            {loadingHistory ? "正在加载历史记录…" : "暂无已保存的肝脏 A/B 运行记录。"}
+            {loadingHistory
+              ? "正在加载历史记录…"
+              : "暂无已保存的肝脏 A/B 运行记录。"}
           </p>
         ) : (
           <div className="flex flex-col gap-1">
@@ -1155,8 +1246,19 @@ export default function LiverRemnantModulePanel({
                 >
                   <div className="flex min-w-0 flex-col">
                     <span className="truncate font-mono font-medium">
-                      Δ {formatSigned(run.results.deltaBMinusA.remnantVolumeMl, 3, " mL")} (
-                      {formatSigned(run.results.deltaBMinusA.remnantFractionPct, 2, "%")})
+                      Δ{" "}
+                      {formatSigned(
+                        run.results.deltaBMinusA.remnantVolumeMl,
+                        3,
+                        " mL",
+                      )}{" "}
+                      (
+                      {formatSigned(
+                        run.results.deltaBMinusA.remnantFractionPct,
+                        2,
+                        "%",
+                      )}
+                      )
                     </span>
                     <span className="truncate text-[10px] text-muted-foreground">
                       {run.recordArtifactRef

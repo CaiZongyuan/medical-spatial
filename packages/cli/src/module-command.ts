@@ -8,6 +8,10 @@ import {
 import { MedicalSpatialApiError, type ProjectClient } from "@medical-spatial/sdk"
 import {
   LIVER_REMNANT_AB_MODULE_ID,
+  LiverRemnantAbRunInputSchema,
+  LiverRemnantOptionalLesionsInputSchema,
+  LiverRemnantPlanSpecSchema,
+  LiverRemnantRoleBindingInputSchema,
   type LiverRemnantAbRunInput,
   type LiverRemnantPlanSpec,
   type LiverRemnantRoleBindingInput,
@@ -61,6 +65,17 @@ function invalidArg(
   })
 }
 
+function formatSchemaIssue(
+  label: string,
+  issues: ReadonlyArray<{ readonly path: readonly PropertyKey[]; readonly message: string }>,
+): string {
+  const first = issues[0]
+  if (!first) return `${label} is invalid.`
+  const path =
+    first.path.length > 0 ? `.${first.path.map(String).join(".")}` : ""
+  return `${label}${path}: ${first.message}`
+}
+
 function parsePinnedRef(raw: string, label: string): ArtifactRef {
   const trimmed = raw.trim()
   const atIndex = trimmed.lastIndexOf("@")
@@ -70,7 +85,13 @@ function parsePinnedRef(raw: string, label: string): ArtifactRef {
     )
   }
   const id = trimmed.slice(0, atIndex).trim()
-  const revision = Number(trimmed.slice(atIndex + 1).trim())
+  const revToken = trimmed.slice(atIndex + 1).trim()
+  if (!revToken) {
+    throw invalidArg(
+      `${label} revision must be a positive integer ("<artifactId>@<revision>").`,
+    )
+  }
+  const revision = Number(revToken)
   if (!id || !Number.isInteger(revision) || revision < 1) {
     throw invalidArg(
       `${label} revision must be a positive integer ("<artifactId>@<revision>").`,
@@ -101,13 +122,29 @@ function coerceArtifactRef(value: unknown, label: string): ArtifactRef {
 }
 
 function parseVec3Csv(raw: string, flagName: string): Vec3 {
-  const parts = raw.split(",").map((p) => Number(p.trim()))
-  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+  const rawParts = raw.split(",").map((p) => p.trim())
+  if (rawParts.length !== 3 || rawParts.some((p) => p.length === 0)) {
+    throw invalidArg(
+      `Flag "--${flagName}" must contain 3 non-empty comma-separated finite numbers.`,
+    )
+  }
+  const nums = rawParts.map((p) => Number(p))
+  if (nums.some((n) => !Number.isFinite(n))) {
     throw invalidArg(
       `Flag "--${flagName}" must contain 3 comma-separated finite numbers.`,
     )
   }
-  return [parts[0], parts[1], parts[2]]
+  return [nums[0], nums[1], nums[2]]
+}
+
+function parseNonEmptySegmentCsv(raw: string, flagName: string): string[] {
+  const parts = raw.split(",").map((s) => s.trim())
+  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+    throw invalidArg(
+      `Flag "--${flagName}" must contain non-empty comma-separated segmentId values.`,
+    )
+  }
+  return parts
 }
 
 function parseRoleBindingFlag(
@@ -123,15 +160,7 @@ function parseRoleBindingFlag(
   if (colonIdx > 0) {
     const segRaw = trimmed.slice(0, colonIdx)
     const idsRaw = trimmed.slice(colonIdx + 1)
-    const segmentIds = idsRaw
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (segmentIds.length === 0) {
-      throw invalidArg(
-        `Flag "--${flagName}" must list at least one segmentId after ":".`,
-      )
-    }
+    const segmentIds = parseNonEmptySegmentCsv(idsRaw, flagName)
     return {
       segmentation: parsePinnedRef(segRaw, `--${flagName} segmentation`),
       segmentIds,
@@ -142,15 +171,7 @@ function parseRoleBindingFlag(
       `Flag "--${flagName}" requires "<segId>@<rev>:<segmentId[,...]>" or "--segmentation <segId>@<rev>".`,
     )
   }
-  const segmentIds = trimmed
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-  if (segmentIds.length === 0) {
-    throw invalidArg(
-      `Flag "--${flagName}" must list at least one segmentId.`,
-    )
-  }
+  const segmentIds = parseNonEmptySegmentCsv(trimmed, flagName)
   return {
     segmentation: defaultSegRef,
     segmentIds,
@@ -161,7 +182,7 @@ function parseJsonSpecSource(
   rawInput: string | undefined,
   rawSpecJson: string | undefined,
 ): Record<string, unknown> {
-  if (rawInput && rawSpecJson) {
+  if (rawInput !== undefined && rawSpecJson !== undefined) {
     throw invalidArg('Specify either "--input" or "--spec-json", not both.')
   }
   if (rawSpecJson !== undefined) {
@@ -181,7 +202,9 @@ function parseJsonSpecSource(
     if (rawInput.startsWith("@")) {
       const filePath = rawInput.slice(1)
       if (!filePath) {
-        throw invalidArg('Flag "--input" with "@" prefix must specify a JSON file path.')
+        throw invalidArg(
+          'Flag "--input" with "@" prefix must specify a JSON file path.',
+        )
       }
       try {
         text = readFileSync(filePath, "utf8")
@@ -215,6 +238,25 @@ function parseJsonSpecSource(
   return {}
 }
 
+function coercePlanSpec(raw: unknown, label: string): LiverRemnantPlanSpec {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw invalidArg(`${label} must be a JSON object.`)
+  }
+  const obj = raw as Record<string, unknown>
+  const normalized: Record<string, unknown> = { ...obj }
+  if (obj.kind === "reference-mask" && obj.segmentation !== undefined) {
+    normalized.segmentation = coerceArtifactRef(
+      obj.segmentation,
+      `${label}.segmentation`,
+    )
+  }
+  const parsed = LiverRemnantPlanSpecSchema.safeParse(normalized)
+  if (!parsed.success) {
+    throw invalidArg(formatSchemaIssue(label, parsed.error.issues))
+  }
+  return parsed.data
+}
+
 function parsePlanJsonFlag(
   raw: string,
   flagName: string,
@@ -228,106 +270,140 @@ function parsePlanJsonFlag(
   return coercePlanSpec(parsed, `--${flagName}`)
 }
 
-function coercePlanSpec(raw: unknown, label: string): LiverRemnantPlanSpec {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw invalidArg(`${label} must be a JSON object.`)
-  }
-  const obj = raw as Record<string, unknown>
-  if (obj.kind === "reference-mask") {
-    const segmentation = coerceArtifactRef(
-      obj.segmentation,
-      `${label}.segmentation`,
-    )
-    const segIds = Array.isArray(obj.segmentIds)
-      ? obj.segmentIds
-          .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-          .map((v) => v.trim())
-      : []
-    if (segIds.length === 0) {
-      throw invalidArg(`${label}.segmentIds must be a non-empty string array.`)
-    }
-    return {
-      kind: "reference-mask",
-      ...(typeof obj.label === "string" ? { label: obj.label } : {}),
-      segmentation,
-      segmentIds: segIds,
-    }
-  }
-  if (obj.kind === "plane") {
-    const origin = obj.planeOriginLPS
-    const normal = obj.planeNormalLPS
-    if (
-      !Array.isArray(origin) ||
-      origin.length !== 3 ||
-      !origin.every((n) => typeof n === "number" && Number.isFinite(n))
-    ) {
-      throw invalidArg(`${label}.planeOriginLPS must be a 3-number array.`)
-    }
-    if (
-      !Array.isArray(normal) ||
-      normal.length !== 3 ||
-      !normal.every((n) => typeof n === "number" && Number.isFinite(n))
-    ) {
-      throw invalidArg(`${label}.planeNormalLPS must be a 3-number array.`)
-    }
-    const side = obj.remnantSide
-    if (side !== "positive" && side !== "negative") {
-      throw invalidArg(`${label}.remnantSide must be "positive" or "negative".`)
-    }
-    return {
-      kind: "plane",
-      ...(typeof obj.label === "string" ? { label: obj.label } : {}),
-      planeOriginLPS: [origin[0], origin[1], origin[2]],
-      planeNormalLPS: [normal[0], normal[1], normal[2]],
-      remnantSide: side,
-      ...(obj.onPlaneSide === "positive" || obj.onPlaneSide === "negative"
-        ? { onPlaneSide: obj.onPlaneSide }
-        : {}),
-      ...(typeof obj.frameId === "string" ? { frameId: obj.frameId } : {}),
-      ...(typeof obj.planeToleranceMm === "number"
-        ? { planeToleranceMm: obj.planeToleranceMm }
-        : {}),
-    }
-  }
-  throw invalidArg(`${label}.kind must be "reference-mask" or "plane".`)
-}
-
 function coerceRoleBinding(
   raw: unknown,
   label: string,
+  allowEmptySegmentIds = false,
 ): LiverRemnantRoleBindingInput {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw invalidArg(`${label} must be an object with segmentation and segmentIds.`)
+    throw invalidArg(
+      `${label} must be an object with segmentation and segmentIds.`,
+    )
   }
   const obj = raw as Record<string, unknown>
-  const segmentation = coerceArtifactRef(
-    obj.segmentation,
-    `${label}.segmentation`,
-  )
-  const segmentIds = Array.isArray(obj.segmentIds)
-    ? obj.segmentIds
-        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-        .map((v) => v.trim())
-    : []
-  if (segmentIds.length === 0) {
-    throw invalidArg(`${label}.segmentIds must be a non-empty string array.`)
+  const normalized: Record<string, unknown> = {
+    ...obj,
+    segmentation: coerceArtifactRef(obj.segmentation, `${label}.segmentation`),
   }
-  return { segmentation, segmentIds }
+  // roleBindings entries include a roleId key; strip only that known routing key
+  delete normalized.roleId
+  const schema = allowEmptySegmentIds
+    ? LiverRemnantOptionalLesionsInputSchema
+    : LiverRemnantRoleBindingInputSchema
+  const parsed = schema.safeParse(normalized)
+  if (!parsed.success) {
+    throw invalidArg(formatSchemaIssue(label, parsed.error.issues))
+  }
+  return parsed.data
 }
 
 function extractRoleBindingFromArray(
   roles: unknown,
   roleId: string,
+  allowEmptySegmentIds = false,
 ): LiverRemnantRoleBindingInput | undefined {
-  if (!Array.isArray(roles)) return undefined
+  if (roles === undefined) return undefined
+  if (!Array.isArray(roles)) {
+    throw invalidArg("roleBindings/roles must be an array of role objects.")
+  }
   const found = roles.find(
     (entry) =>
       entry &&
       typeof entry === "object" &&
+      !Array.isArray(entry) &&
       (entry as Record<string, unknown>).roleId === roleId,
   )
   if (!found) return undefined
-  return coerceRoleBinding(found, `roleBindings[${roleId}]`)
+  return coerceRoleBinding(found, `roleBindings[${roleId}]`, allowEmptySegmentIds)
+}
+
+function parsePlaneOverridesFromFlags(values: ModuleCommandFlagValues): {
+  readonly hasAnyPlaneFlag: boolean
+  readonly origin?: Vec3
+  readonly normal?: Vec3
+  readonly remnantSide?: "positive" | "negative"
+  readonly onPlaneSide?: PlaneOnPlaneSide
+  readonly frameId?: string
+  readonly planeToleranceMm?: number
+} {
+  const hasAnyPlaneFlag =
+    values.origin !== undefined ||
+    values.normal !== undefined ||
+    values["remnant-side"] !== undefined ||
+    values["on-plane-side"] !== undefined ||
+    values["frame-id"] !== undefined ||
+    values["tolerance-mm"] !== undefined
+
+  if (!hasAnyPlaneFlag) {
+    return { hasAnyPlaneFlag: false }
+  }
+
+  const origin =
+    values.origin !== undefined
+      ? parseVec3Csv(values.origin, "origin")
+      : undefined
+  const normal =
+    values.normal !== undefined
+      ? parseVec3Csv(values.normal, "normal")
+      : undefined
+
+  let remnantSide: "positive" | "negative" | undefined
+  if (values["remnant-side"] !== undefined) {
+    const rawSide = values["remnant-side"].trim().toLowerCase()
+    if (rawSide !== "positive" && rawSide !== "negative") {
+      throw invalidArg(
+        'Flag "--remnant-side" must be "positive" or "negative".',
+      )
+    }
+    remnantSide = rawSide
+  }
+
+  let onPlaneSide: PlaneOnPlaneSide | undefined
+  if (values["on-plane-side"] !== undefined) {
+    const rawOnPlane = values["on-plane-side"].trim().toLowerCase()
+    if (rawOnPlane !== "positive" && rawOnPlane !== "negative") {
+      throw invalidArg(
+        'Flag "--on-plane-side" must be "positive" or "negative".',
+      )
+    }
+    onPlaneSide = rawOnPlane
+  }
+
+  let frameId: string | undefined
+  if (values["frame-id"] !== undefined) {
+    const trimmed = values["frame-id"].trim()
+    if (!trimmed) {
+      throw invalidArg('Flag "--frame-id" cannot be empty.')
+    }
+    frameId = trimmed
+  }
+
+  let planeToleranceMm: number | undefined
+  if (values["tolerance-mm"] !== undefined) {
+    const tolRaw = values["tolerance-mm"].trim()
+    if (tolRaw.length === 0) {
+      throw invalidArg(
+        'Flag "--tolerance-mm" must be a non-negative finite number.',
+      )
+    }
+    const tolNum = Number(tolRaw)
+    if (!Number.isFinite(tolNum) || tolNum < 0) {
+      throw invalidArg(
+        'Flag "--tolerance-mm" must be a non-negative finite number.',
+      )
+    }
+    planeToleranceMm = tolNum
+  }
+
+  return {
+    hasAnyPlaneFlag: true,
+    origin,
+    normal,
+    remnantSide,
+    onPlaneSide,
+    frameId,
+    planeToleranceMm,
+  }
 }
 
 function buildLiverRemnantInput(
@@ -335,26 +411,33 @@ function buildLiverRemnantInput(
   signal?: AbortSignal,
 ): LiverRemnantAbRunInput {
   const spec = parseJsonSpecSource(values.input, values["spec-json"])
-  const defaultSegRef = values.segmentation?.trim()
-    ? parsePinnedRef(values.segmentation, "--segmentation")
-    : undefined
+  const defaultSegRef =
+    values.segmentation !== undefined
+      ? parsePinnedRef(values.segmentation, "--segmentation")
+      : undefined
 
-  // volumeRef
-  const volumeRaw = values.volume?.trim() || spec.volumeRef || spec.volume
-  if (!volumeRaw) {
+  // volumeRef (CLI flag takes precedence over JSON spec)
+  const volumeRaw =
+    values.volume !== undefined
+      ? values.volume
+      : spec.volumeRef !== undefined
+        ? spec.volumeRef
+        : spec.volume
+  if (volumeRaw === undefined || volumeRaw === null || volumeRaw === "") {
     throw invalidArg(
       'Required volume reference missing: pass "--volume <volId>@<rev>" or include "volumeRef" in --input/--spec-json.',
     )
   }
   const volumeRef = coerceArtifactRef(volumeRaw, "volumeRef")
 
-  // wholeLiver
+  // wholeLiver (CLI flag takes precedence over JSON spec)
   const roleArray = spec.roleBindings ?? spec.roles
-  const wholeLiver = values["whole-liver"]?.trim()
-    ? parseRoleBindingFlag(values["whole-liver"], defaultSegRef, "whole-liver")
-    : spec.wholeLiver
-      ? coerceRoleBinding(spec.wholeLiver, "wholeLiver")
-      : extractRoleBindingFromArray(roleArray, "whole_liver")
+  const wholeLiver =
+    values["whole-liver"] !== undefined
+      ? parseRoleBindingFlag(values["whole-liver"], defaultSegRef, "whole-liver")
+      : spec.wholeLiver !== undefined
+        ? coerceRoleBinding(spec.wholeLiver, "wholeLiver", false)
+        : extractRoleBindingFromArray(roleArray, "whole_liver", false)
 
   if (!wholeLiver) {
     throw invalidArg(
@@ -362,24 +445,22 @@ function buildLiverRemnantInput(
     )
   }
 
-  // lesions (optional)
+  // lesions (optional; empty segmentIds[] accepted consistently with SDK)
   let lesions: LiverRemnantRoleBindingInput | null = null
-  if (values.lesions?.trim()) {
+  if (values.lesions !== undefined) {
     lesions = parseRoleBindingFlag(values.lesions, defaultSegRef, "lesions")
-  } else if (spec.lesions) {
-    lesions = coerceRoleBinding(spec.lesions, "lesions")
+  } else if (spec.lesions !== undefined && spec.lesions !== null) {
+    lesions = coerceRoleBinding(spec.lesions, "lesions", true)
   } else {
-    const fromRoles = extractRoleBindingFromArray(roleArray, "lesions")
+    const fromRoles = extractRoleBindingFromArray(roleArray, "lesions", true)
     if (fromRoles) lesions = fromRoles
   }
 
-  // planA
+  // planA: --plan-a-json > --reference-remnant > spec.planA > roleBindings[reference_remnant]
   let planA: LiverRemnantPlanSpec | undefined
-  if (values["plan-a-json"]?.trim()) {
+  if (values["plan-a-json"] !== undefined) {
     planA = parsePlanJsonFlag(values["plan-a-json"], "plan-a-json")
-  } else if (spec.planA) {
-    planA = coercePlanSpec(spec.planA, "planA")
-  } else if (values["reference-remnant"]?.trim()) {
+  } else if (values["reference-remnant"] !== undefined) {
     const refBinding = parseRoleBindingFlag(
       values["reference-remnant"],
       defaultSegRef,
@@ -390,10 +471,13 @@ function buildLiverRemnantInput(
       segmentation: refBinding.segmentation,
       segmentIds: refBinding.segmentIds,
     }
+  } else if (spec.planA !== undefined) {
+    planA = coercePlanSpec(spec.planA, "planA")
   } else {
     const refFromRoles = extractRoleBindingFromArray(
       roleArray,
       "reference_remnant",
+      false,
     )
     if (refFromRoles) {
       planA = {
@@ -404,55 +488,48 @@ function buildLiverRemnantInput(
     }
   }
 
-  // planB
+  // planB: --plan-b-json > explicit CLI plane flags (override/merge over spec.planB) > spec.planB
+  const specPlanB =
+    spec.planB !== undefined ? coercePlanSpec(spec.planB, "planB") : undefined
+  const planeFlags = parsePlaneOverridesFromFlags(values)
+
   let planB: LiverRemnantPlanSpec | undefined
-  if (values["plan-b-json"]?.trim()) {
+  if (values["plan-b-json"] !== undefined) {
     planB = parsePlanJsonFlag(values["plan-b-json"], "plan-b-json")
-  } else if (spec.planB) {
-    planB = coercePlanSpec(spec.planB, "planB")
-  } else if (values.origin?.trim() || values.normal?.trim()) {
-    if (!values.origin?.trim() || !values.normal?.trim()) {
+  } else if (planeFlags.hasAnyPlaneFlag) {
+    const basePlane = specPlanB?.kind === "plane" ? specPlanB : undefined
+    const mergedOrigin = planeFlags.origin ?? basePlane?.planeOriginLPS
+    const mergedNormal = planeFlags.normal ?? basePlane?.planeNormalLPS
+    if (!mergedOrigin || !mergedNormal) {
       throw invalidArg(
         'Plane plan requires both "--origin <x,y,z>" and "--normal <nx,ny,nz>".',
       )
     }
-    const rawSide = (values["remnant-side"]?.trim() || "positive").toLowerCase()
-    if (rawSide !== "positive" && rawSide !== "negative") {
-      throw invalidArg(
-        'Flag "--remnant-side" must be "positive" or "negative".',
-      )
-    }
-    const rawOnPlane = values["on-plane-side"]?.trim().toLowerCase()
-    let onPlaneSide: PlaneOnPlaneSide | undefined
-    if (rawOnPlane) {
-      if (rawOnPlane !== "positive" && rawOnPlane !== "negative") {
-        throw invalidArg(
-          'Flag "--on-plane-side" must be "positive" or "negative".',
-        )
-      }
-      onPlaneSide = rawOnPlane
-    }
-    const tolRaw = values["tolerance-mm"]?.trim()
-    const planeToleranceMm = tolRaw !== undefined ? Number(tolRaw) : undefined
-    if (
-      planeToleranceMm !== undefined &&
-      (!Number.isFinite(planeToleranceMm) || planeToleranceMm < 0)
-    ) {
-      throw invalidArg(
-        'Flag "--tolerance-mm" must be a non-negative finite number.',
-      )
-    }
-    planB = {
-      kind: "plane",
-      planeOriginLPS: parseVec3Csv(values.origin, "origin"),
-      planeNormalLPS: parseVec3Csv(values.normal, "normal"),
-      remnantSide: rawSide,
-      ...(onPlaneSide ? { onPlaneSide } : {}),
-      ...(values["frame-id"]?.trim()
-        ? { frameId: values["frame-id"].trim() }
-        : {}),
-      ...(planeToleranceMm !== undefined ? { planeToleranceMm } : {}),
-    }
+    const mergedRemnantSide =
+      planeFlags.remnantSide ?? basePlane?.remnantSide ?? "positive"
+    const mergedOnPlaneSide = planeFlags.onPlaneSide ?? basePlane?.onPlaneSide
+    const mergedFrameId = planeFlags.frameId ?? basePlane?.frameId
+    const mergedTolerance =
+      planeFlags.planeToleranceMm ?? basePlane?.planeToleranceMm
+    planB = coercePlanSpec(
+      {
+        kind: "plane",
+        ...(basePlane?.label ? { label: basePlane.label } : {}),
+        planeOriginLPS: mergedOrigin,
+        planeNormalLPS: mergedNormal,
+        remnantSide: mergedRemnantSide,
+        ...(mergedOnPlaneSide !== undefined
+          ? { onPlaneSide: mergedOnPlaneSide }
+          : {}),
+        ...(mergedFrameId !== undefined ? { frameId: mergedFrameId } : {}),
+        ...(mergedTolerance !== undefined
+          ? { planeToleranceMm: mergedTolerance }
+          : {}),
+      },
+      "planB",
+    )
+  } else if (specPlanB !== undefined) {
+    planB = specPlanB
   }
 
   if (!planA) {
@@ -469,35 +546,51 @@ function buildLiverRemnantInput(
   const finalPlanA = values["swap-ab"] ? planB : planA
   const finalPlanB = values["swap-ab"] ? planA : planB
 
+  // Strictly reject non-boolean spec.persist instead of silently coercing
+  if (spec.persist !== undefined && typeof spec.persist !== "boolean") {
+    throw invalidArg('Field "persist" must be a boolean.')
+  }
   const persist =
     values["no-persist"] === true
       ? false
-      : typeof spec.persist === "boolean"
+      : spec.persist !== undefined
         ? spec.persist
         : true
 
-  return {
+  const candidate: Record<string, unknown> = {
     volumeRef,
     wholeLiver,
     ...(lesions ? { lesions } : {}),
     planA: finalPlanA,
     planB: finalPlanB,
     persist,
-    ...(values["idempotency-key"]?.trim()
-      ? { idempotencyKeyPrefix: values["idempotency-key"].trim() }
-      : typeof spec.idempotencyKeyPrefix === "string"
-        ? { idempotencyKeyPrefix: spec.idempotencyKeyPrefix }
-        : {}),
-    ...(values["measurement-id"]?.trim()
-      ? { measurementArtifactId: values["measurement-id"].trim() }
-      : typeof spec.measurementArtifactId === "string"
-        ? { measurementArtifactId: spec.measurementArtifactId }
-        : {}),
-    ...(values.name?.trim()
-      ? { name: values.name.trim() }
-      : typeof spec.name === "string"
-        ? { name: spec.name }
-        : {}),
+  }
+
+  if (values["idempotency-key"] !== undefined) {
+    candidate.idempotencyKeyPrefix = values["idempotency-key"]
+  } else if (spec.idempotencyKeyPrefix !== undefined) {
+    candidate.idempotencyKeyPrefix = spec.idempotencyKeyPrefix
+  }
+
+  if (values["measurement-id"] !== undefined) {
+    candidate.measurementArtifactId = values["measurement-id"]
+  } else if (spec.measurementArtifactId !== undefined) {
+    candidate.measurementArtifactId = spec.measurementArtifactId
+  }
+
+  if (values.name !== undefined) {
+    candidate.name = values.name
+  } else if (spec.name !== undefined) {
+    candidate.name = spec.name
+  }
+
+  const validated = LiverRemnantAbRunInputSchema.safeParse(candidate)
+  if (!validated.success) {
+    throw invalidArg(formatSchemaIssue("input", validated.error.issues))
+  }
+
+  return {
+    ...validated.data,
     signal,
   }
 }
@@ -618,9 +711,17 @@ export async function handleModuleRunsCommand(params: {
     const atIdx = vRaw.lastIndexOf("@")
     volumeIdFilter = atIdx > 0 ? vRaw.slice(0, atIdx).trim() : vRaw
   }
-  const limit = values.limit?.trim() ? Number(values.limit.trim()) : undefined
-  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
-    throw invalidArg('Flag "--limit" must be a positive integer.', "module.runs")
+  let limit: number | undefined
+  if (values.limit !== undefined) {
+    const trimmed = values.limit.trim()
+    if (!trimmed) {
+      throw invalidArg('Flag "--limit" must be a positive integer.', "module.runs")
+    }
+    const parsedLimit = Number(trimmed)
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      throw invalidArg('Flag "--limit" must be a positive integer.', "module.runs")
+    }
+    limit = parsedLimit
   }
   const runs = await listStudyModuleRuns(projectClient, {
     ...(moduleFilter ? { moduleId: moduleFilter } : {}),

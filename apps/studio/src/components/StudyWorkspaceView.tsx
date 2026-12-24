@@ -67,7 +67,10 @@ import {
   type MedicalSpatialClient,
 } from "@medical-spatial/sdk"
 import { worldLPSToVoxel } from "@medical-spatial/spatial"
-import { getStudyModule, listStudyModules } from "@medical-spatial/study-modules"
+import {
+  getStudyModule,
+  listStudyModules,
+} from "@medical-spatial/study-modules/manifests"
 import { readStudioSettings } from "@/lib/studio-settings-store"
 import { AgentPresencePanel } from "@/components/AgentPresencePanel"
 import { CollapsedAgentStatusBar } from "@/components/CollapsedAgentStatusBar"
@@ -190,6 +193,62 @@ import { StudioVolumeStore } from "@/lib/studio-volume-store"
 const LazyLiverRemnantModulePanel = React.lazy(
   () => import("@/components/modules/LiverRemnantModulePanel"),
 )
+
+interface StudyModuleErrorBoundaryProps {
+  readonly moduleId: string
+  readonly onExitModule: () => void
+  readonly children: React.ReactNode
+}
+
+interface StudyModuleErrorBoundaryState {
+  readonly hasError: boolean
+}
+
+class StudyModuleErrorBoundary extends React.Component<
+  StudyModuleErrorBoundaryProps,
+  StudyModuleErrorBoundaryState
+> {
+  override state: StudyModuleErrorBoundaryState = { hasError: false }
+
+  static getDerivedStateFromError(): StudyModuleErrorBoundaryState {
+    return { hasError: true }
+  }
+
+  override componentDidUpdate(prevProps: StudyModuleErrorBoundaryProps) {
+    if (prevProps.moduleId !== this.props.moduleId && this.state.hasError) {
+      this.setState({ hasError: false })
+    }
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <Alert variant="destructive" data-testid="study-module-error-boundary">
+          <AlertTriangleIcon className="size-4" aria-hidden="true" />
+          <AlertTitle className="text-xs">研究模块加载异常</AlertTitle>
+          <AlertDescription className="flex flex-col gap-2 text-[11px]">
+            <span>当前专科研究模块未能正常渲染，基础 2D/3D 阅片未受影响。</span>
+            <div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="study-module-error-exit-btn"
+                onClick={() => {
+                  this.setState({ hasError: false })
+                  this.props.onExitModule()
+                }}
+              >
+                返回通用阅片
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )
+    }
+    return this.props.children
+  }
+}
 
 const EMPTY_ARTIFACT_REFS: readonly ArtifactRef[] = []
 
@@ -5564,12 +5623,43 @@ export function StudyWorkspaceView({
       recordHead(seg.ref)
     }
     for (const draft of study.drafts) {
-      recordHead(draft.head)
+      if (draft.status !== "closed") {
+        recordHead(draft.head)
+      }
     }
     recordHead(effectiveSegRef)
     recordHead(displayedSegRef)
     return heads
   }, [study.segmentations, study.drafts, effectiveSegRef, displayedSegRef])
+
+  const studyModuleSwitcherRef = React.useRef<HTMLDivElement | null>(null)
+  React.useEffect(() => {
+    if (!studyModuleMenuOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        setStudyModuleMenuOpen(false)
+      }
+    }
+    const handlePointerDown = (event: PointerEvent | MouseEvent) => {
+      const container = studyModuleSwitcherRef.current
+      if (
+        container &&
+        event.target instanceof Node &&
+        !container.contains(event.target)
+      ) {
+        setStudyModuleMenuOpen(false)
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    window.addEventListener("pointerdown", handlePointerDown)
+    window.addEventListener("mousedown", handlePointerDown)
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown)
+      window.removeEventListener("pointerdown", handlePointerDown)
+      window.removeEventListener("mousedown", handlePointerDown)
+    }
+  }, [studyModuleMenuOpen])
 
   const handleActivateStudyModule = React.useCallback(
     (moduleId: string) => {
@@ -6242,6 +6332,9 @@ export function StudyWorkspaceView({
                 aria-label="点评论"
                 aria-pressed={activeTool === "comment-point"}
                 onClick={() => {
+                  if (activeStudyModuleId) {
+                    handleExitStudyModule()
+                  }
                   selectTool("comment-point")
                   setInspectorCollapsed(false)
                   onOpenInspector?.()
@@ -6259,6 +6352,9 @@ export function StudyWorkspaceView({
                 aria-label="圈选评论"
                 aria-pressed={activeTool === "comment-roi"}
                 onClick={() => {
+                  if (activeStudyModuleId) {
+                    handleExitStudyModule()
+                  }
                   selectTool("comment-roi")
                   setInspectorCollapsed(false)
                   onOpenInspector?.()
@@ -6302,7 +6398,10 @@ export function StudyWorkspaceView({
           {/* Right Calm Action Pills: Study Module + Local AI Segmentation + Inspector + AI Agent (strict mutual exclusion!) */}
           <div className="flex shrink-0 items-center gap-1.5">
             {!embedMode ? (
-              <div className="relative inline-flex items-center gap-1">
+              <div
+                ref={studyModuleSwitcherRef}
+                className="relative inline-flex items-center gap-1"
+              >
                 <Button
                   type="button"
                   variant={activeStudyModuleManifest ? "secondary" : "outline"}
@@ -6729,6 +6828,7 @@ export function StudyWorkspaceView({
                     moduleStalenessBanner.isRecomputing
                   }
                   data-testid="study-module-recompute-btn"
+                  data-agent-confirm="基于最新分割修订重算研究模块并持久化新记录"
                   onClick={moduleStalenessBanner.onRecomputeWithLatest}
                 >
                   {moduleStalenessBanner.isRecomputing
@@ -7829,30 +7929,37 @@ export function StudyWorkspaceView({
 
         {/* Lazy On-Demand Specialty Study Module Panel (replaces generic inspector tabs cleanly, zero new column!) */}
         {activeStudyModuleId === "liver.remnant-ab" ? (
-          <React.Suspense
-            fallback={
-              <div
-                className="flex items-center gap-2 py-6 text-xs text-muted-foreground"
-                data-testid="study-module-lazy-fallback"
-              >
-                <RefreshCwIcon className="size-3.5 animate-spin" aria-hidden="true" />
-                正在按需加载研究模块…
-              </div>
-            }
+          <StudyModuleErrorBoundary
+            key={`${study.projectId}:${study.volumeRef.id}:${activeStudyModuleId}`}
+            moduleId={activeStudyModuleId}
+            onExitModule={handleExitStudyModule}
           >
-            <LazyLiverRemnantModulePanel
-              client={client}
-              workspaceId={workspaceId}
-              study={study}
-              activeSegmentationRef={displayedSegRef ?? effectiveSegRef}
-              crosshairVoxel={crosshairVoxel}
-              readOnly={isReadOnly}
-              currentHeads={studyModuleCurrentHeads}
-              onResectionPlanePreviewChange={setModuleResectionPlanePreview}
-              onStalenessStateChange={setModuleStalenessBanner}
-              onRunCompleted={handleStudyModuleRunCompleted}
-            />
-          </React.Suspense>
+            <React.Suspense
+              fallback={
+                <div
+                  className="flex items-center gap-2 py-6 text-xs text-muted-foreground"
+                  data-testid="study-module-lazy-fallback"
+                >
+                  <RefreshCwIcon className="size-3.5 animate-spin" aria-hidden="true" />
+                  正在按需加载研究模块…
+                </div>
+              }
+            >
+              <LazyLiverRemnantModulePanel
+                key={`${study.projectId}:${study.volumeRef.id}`}
+                client={client}
+                workspaceId={workspaceId}
+                study={study}
+                activeSegmentationRef={displayedSegRef ?? effectiveSegRef}
+                crosshairVoxel={crosshairVoxel}
+                readOnly={isReadOnly}
+                currentHeads={studyModuleCurrentHeads}
+                onResectionPlanePreviewChange={setModuleResectionPlanePreview}
+                onStalenessStateChange={setModuleStalenessBanner}
+                onRunCompleted={handleStudyModuleRunCompleted}
+              />
+            </React.Suspense>
+          </StudyModuleErrorBoundary>
         ) : null}
 
         <div className={activeStudyModuleId ? "hidden" : "flex flex-col"}>

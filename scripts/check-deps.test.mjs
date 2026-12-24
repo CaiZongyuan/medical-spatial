@@ -50,7 +50,7 @@ test("passes on the real Medical Spatial workspace", () => {
   )
   assert.deepEqual(
     result.graph["@medical-spatial/study-modules"].externalDependencies,
-    [],
+    ["zod"],
   )
   assert.deepEqual(
     result.graph["@medical-spatial/cli"].workspaceDependencies,
@@ -357,7 +357,7 @@ test("catches dependency direction and boundary escape violations", () => {
     )
     write(
       "packages/study-modules/src/index.ts",
-      'import { readFileSync } from "node:fs"\nexport const badStudyModules = readFileSync\n',
+      'import { readFileSync } from "node:fs"\nimport fs from "fs"\nexport const badStudyModules = [readFileSync, fs]\n',
     )
 
     const result = checkWorkspaceDependencies(fixtureRoot)
@@ -450,6 +450,7 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/study-modules:@cornerstonejs/core"))
     assert.ok(reasons.includes("@medical-spatial/study-modules:@ui-sdk/core"))
     assert.ok(reasons.includes("@medical-spatial/study-modules:node:fs"))
+    assert.ok(reasons.includes("@medical-spatial/study-modules:fs"))
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }

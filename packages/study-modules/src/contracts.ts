@@ -1,49 +1,95 @@
+import { z } from "zod"
 import {
   AlgorithmMeasurementPayloadSchema,
   type ArtifactRef,
+  ArtifactRefSchema,
   type OperationReceipt,
-  SCHEMA_VERSION,
+  OperationReceiptSchema,
+  SafeIdSchema,
   containsLocalFilesystemPath,
+  containsNestedLocalFilesystemPath,
 } from "@medical-spatial/contracts"
 import type { ProjectClient } from "@medical-spatial/sdk"
+import {
+  STUDY_MODULE_MEASUREMENT_KIND,
+  STUDY_MODULE_RECORD_SCHEMA_VERSION,
+  type StudyModuleRoleBinding,
+} from "./manifests.js"
 
-export const STUDY_MODULE_RECORD_SCHEMA_VERSION = SCHEMA_VERSION
-export const STUDY_MODULE_MEASUREMENT_KIND = "study-module-run" as const
+export {
+  STUDY_MODULE_MEASUREMENT_KIND,
+  STUDY_MODULE_RECORD_SCHEMA_VERSION,
+  autoSuggestRoleBindings,
+  type StudyModuleManifest,
+  type StudyModuleMetricDefinition,
+  type StudyModuleRoleBinding,
+  type StudyModuleRoleDefinition,
+  type SuggestibleSegmentLike,
+} from "./manifests.js"
 
-export interface StudyModuleRoleDefinition {
-  readonly roleId: string
-  readonly label: string
-  readonly required: boolean
-  readonly multiSelect: boolean
-  readonly description: string
-  readonly suggestedLabelPatterns: readonly string[]
-  readonly excludeLabelPatterns?: readonly string[]
-}
+export const SafeStudyModuleTextSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !containsLocalFilesystemPath(value), {
+    message: "Public text must not leak local filesystem paths.",
+  })
 
-export interface StudyModuleMetricDefinition {
-  readonly metricId: string
-  readonly label: string
-  readonly unit: string
-  readonly description: string
-}
+export const StrictArtifactRefSchema = ArtifactRefSchema.refine(
+  (ref) =>
+    ref.id.trim().length > 0 &&
+    !containsLocalFilesystemPath(ref.id) &&
+    !ref.id.includes("..") &&
+    !ref.id.includes("/") &&
+    !ref.id.includes("\\"),
+  {
+    message:
+      "ArtifactRef.id must be a safe non-empty identifier without local filesystem paths.",
+  },
+)
 
-export interface StudyModuleManifest {
-  readonly moduleId: string
-  readonly version: string
-  readonly title: string
-  readonly description: string
-  readonly domain: string
-  readonly supportedModalities: readonly string[]
-  readonly roles: readonly StudyModuleRoleDefinition[]
-  readonly metricDefinitions: readonly StudyModuleMetricDefinition[]
-  readonly defaultParameters: Readonly<Record<string, unknown>>
-}
+export const StudyModuleRoleBindingSchema = z.looseObject({
+  roleId: SafeIdSchema,
+  segmentation: StrictArtifactRefSchema,
+  segmentIds: z.array(SafeStudyModuleTextSchema).min(1),
+})
 
-export interface StudyModuleRoleBinding {
-  readonly roleId: string
-  readonly segmentation: ArtifactRef
-  readonly segmentIds: readonly string[]
-}
+export const StudyModuleOperationProvenanceSchema = z.looseObject({
+  step: SafeStudyModuleTextSchema,
+  operationId: SafeIdSchema,
+  jobId: SafeIdSchema.nullable().optional(),
+  receipt: OperationReceiptSchema.nullable().optional(),
+  artifactRefs: z.array(StrictArtifactRefSchema),
+})
+
+export const StudyModuleRunProvenanceSchema = z.looseObject({
+  algorithmName: SafeStudyModuleTextSchema,
+  algorithmVersion: SafeStudyModuleTextSchema,
+  executedOperations: z.array(StudyModuleOperationProvenanceSchema),
+  derivedArtifactRefs: z.array(StrictArtifactRefSchema),
+  clinicalDisclaimer: SafeStudyModuleTextSchema,
+  idempotencyKeyPrefix: SafeStudyModuleTextSchema.optional(),
+})
+
+const PlainObjectRecordSchema = z.record(z.string(), z.unknown())
+
+export const StudyModuleRunRecordSchema = z
+  .looseObject({
+    schemaVersion: z.literal(STUDY_MODULE_RECORD_SCHEMA_VERSION),
+    moduleId: SafeIdSchema,
+    moduleVersion: SafeStudyModuleTextSchema,
+    projectId: SafeIdSchema,
+    volumeRef: StrictArtifactRefSchema,
+    roleBindings: z.array(StudyModuleRoleBindingSchema),
+    parameters: PlainObjectRecordSchema,
+    results: PlainObjectRecordSchema,
+    provenance: StudyModuleRunProvenanceSchema,
+    createdAt: z.iso.datetime(),
+    recordArtifactRef: StrictArtifactRefSchema.optional(),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: "StudyModuleRunRecord must not contain local filesystem paths.",
+  })
 
 export interface StudyModuleOperationProvenance {
   readonly step: string
@@ -59,6 +105,7 @@ export interface StudyModuleRunProvenance {
   readonly executedOperations: readonly StudyModuleOperationProvenance[]
   readonly derivedArtifactRefs: readonly ArtifactRef[]
   readonly clinicalDisclaimer: string
+  readonly idempotencyKeyPrefix?: string
 }
 
 export interface StudyModuleRunRecord<
@@ -94,12 +141,6 @@ export interface StalenessCheckResult {
   readonly isStale: boolean
   readonly staleBindings: StaleBindingEntry[]
   readonly summary: string
-}
-
-export interface SuggestibleSegmentLike {
-  readonly segmentId: string
-  readonly label: string
-  readonly segmentNumber?: number
 }
 
 function formatRef(ref: ArtifactRef): string {
@@ -187,127 +228,10 @@ export function checkStaleness(
   }
 }
 
-function compilePatterns(patterns: readonly string[] | undefined): RegExp[] {
-  if (!patterns || patterns.length === 0) return []
-  const compiled: RegExp[] = []
-  for (const raw of patterns) {
-    try {
-      compiled.push(new RegExp(raw, "i"))
-    } catch {
-      // Ignore malformed pattern defensively
-    }
-  }
-  return compiled
-}
-
-function matchesRolePatterns(
-  seg: SuggestibleSegmentLike,
-  includePatterns: readonly RegExp[],
-  excludePatterns: readonly RegExp[],
-): boolean {
-  const candidates = [seg.label.trim(), seg.segmentId.trim()].filter(Boolean)
-  if (candidates.length === 0) return false
-  const excluded = excludePatterns.some((re) =>
-    candidates.some((text) => re.test(text)),
-  )
-  if (excluded) return false
-  return includePatterns.some((re) => candidates.some((text) => re.test(text)))
-}
-
-/**
- * Suggests initial `StudyModuleRoleBinding[]` for a module manifest from available
- * segment labels/IDs on a pinned segmentation artifact.
- */
-export function autoSuggestRoleBindings(
-  manifest: StudyModuleManifest,
-  segments: readonly SuggestibleSegmentLike[],
-  segmentationRef: ArtifactRef,
-): StudyModuleRoleBinding[] {
-  const bindings: StudyModuleRoleBinding[] = []
-  const pinnedSegRef: ArtifactRef = {
-    id: segmentationRef.id,
-    revision: segmentationRef.revision,
-  }
-
-  for (const role of manifest.roles) {
-    const includePatterns = compilePatterns(role.suggestedLabelPatterns)
-    const excludePatterns = compilePatterns(role.excludeLabelPatterns)
-    const matchedIds: string[] = []
-    const seen = new Set<string>()
-
-    for (const seg of segments) {
-      if (seen.has(seg.segmentId)) continue
-      if (matchesRolePatterns(seg, includePatterns, excludePatterns)) {
-        seen.add(seg.segmentId)
-        matchedIds.push(seg.segmentId)
-        if (!role.multiSelect) break
-      }
-    }
-
-    if (matchedIds.length > 0) {
-      bindings.push({
-        roleId: role.roleId,
-        segmentation: pinnedSegRef,
-        segmentIds: matchedIds,
-      })
-    }
-  }
-
-  return bindings
-}
-
-function isArtifactRefLike(value: unknown): value is ArtifactRef {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const obj = value as Record<string, unknown>
-  return (
-    typeof obj.id === "string" &&
-    obj.id.trim().length > 0 &&
-    !containsLocalFilesystemPath(obj.id) &&
-    typeof obj.revision === "number" &&
-    Number.isInteger(obj.revision) &&
-    obj.revision >= 1
-  )
-}
-
 export function isStudyModuleRunRecord(
   value: unknown,
 ): value is StudyModuleRunRecord {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const obj = value as Record<string, unknown>
-  if (obj.schemaVersion !== STUDY_MODULE_RECORD_SCHEMA_VERSION) return false
-  if (typeof obj.moduleId !== "string" || obj.moduleId.trim().length === 0) {
-    return false
-  }
-  if (
-    typeof obj.moduleVersion !== "string" ||
-    obj.moduleVersion.trim().length === 0
-  ) {
-    return false
-  }
-  if (typeof obj.projectId !== "string" || obj.projectId.trim().length === 0) {
-    return false
-  }
-  if (!isArtifactRefLike(obj.volumeRef)) return false
-  if (!Array.isArray(obj.roleBindings)) return false
-  for (const binding of obj.roleBindings) {
-    if (!binding || typeof binding !== "object") return false
-    const b = binding as Record<string, unknown>
-    if (
-      typeof b.roleId !== "string" ||
-      !isArtifactRefLike(b.segmentation) ||
-      !Array.isArray(b.segmentIds) ||
-      !b.segmentIds.every((id) => typeof id === "string" && id.length > 0)
-    ) {
-      return false
-    }
-  }
-  if (!obj.parameters || typeof obj.parameters !== "object") return false
-  if (!obj.results || typeof obj.results !== "object") return false
-  if (!obj.provenance || typeof obj.provenance !== "object") return false
-  if (typeof obj.createdAt !== "string" || obj.createdAt.trim().length === 0) {
-    return false
-  }
-  return true
+  return StudyModuleRunRecordSchema.safeParse(value).success
 }
 
 export interface ListStudyModuleRunsOptions {

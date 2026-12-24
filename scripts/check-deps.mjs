@@ -92,7 +92,7 @@ const FORBIDDEN_RULES = {
     /^better-sqlite3$/,
   ],
   cli: [
-    /^@medical-spatial\/(?!(?:contracts|sdk|study-modules)$)/,
+    /^@medical-spatial\/(?!(?:contracts|sdk|study-modules(?:\/manifests)?)$)/,
     /^hono(\/|$)/,
     /^@hono\//,
     /^react(\/|$)/,
@@ -291,6 +291,8 @@ export function checkWorkspaceDependencies(rootDir) {
       const relFromSrc = relative(srcDir, file).replaceAll("\\", "/")
       const isHostBrowserEntry =
         pkg.name === "@medical-spatial/host" && relFromSrc !== "runtime.ts"
+      const forbidBareNodeBuiltins =
+        isHostBrowserEntry || pkg.name === "@medical-spatial/study-modules"
       const fileForbidden = isHostBrowserEntry
         ? [...forbidden, /^node:/]
         : forbidden
@@ -321,12 +323,12 @@ export function checkWorkspaceDependencies(rootDir) {
           continue
         }
 
-        if (isHostBrowserEntry && BARE_NODE_BUILTINS.has(spec.split("/")[0])) {
+        if (forbidBareNodeBuiltins && BARE_NODE_BUILTINS.has(spec.split("/")[0])) {
           violations.push({
             package: pkg.name,
             location: relFile,
             specifier: spec,
-            reason: `Forbidden Node built-in import "${spec}" in browser entry ${relFile}`,
+            reason: `Forbidden bare Node built-in import "${spec}" in ${pkg.name} (${relFile})`,
           })
           continue
         }

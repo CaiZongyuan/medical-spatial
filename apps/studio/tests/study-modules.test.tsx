@@ -30,6 +30,7 @@ import {
   runLiverRemnantAb,
 } from "@medical-spatial/study-modules"
 import { StudyWorkspaceView } from "../src/components/StudyWorkspaceView.js"
+import LiverRemnantModulePanel from "../src/components/modules/LiverRemnantModulePanel.js"
 import type { StudioResumeSnapshot } from "../src/lib/studio-resume-sync.js"
 import type { StudioStudyItem } from "../src/lib/studio-types.js"
 
@@ -1426,7 +1427,30 @@ describe("Studio D1 Lazy Study Modules Mode, Parity & Staleness Banner", () => {
     const sliceBefore = container!.querySelector('[data-testid="slice-indicator"]')?.textContent
     expect(sliceBefore).toContain("5 / 8")
 
-    // 2. Activate liver.remnant-ab via top-bar switcher pill -> lazy loads inside existing inspector
+    // 2. Escape & outside-click dismiss study-module-switcher-menu cleanly
+    await act(async () => {
+      switcherBtn!.click()
+    })
+    await waitForSelector(container!, '[data-testid="study-module-switcher-menu"]')
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    })
+    expect(
+      container!.querySelector('[data-testid="study-module-switcher-menu"]'),
+    ).toBeNull()
+
+    await act(async () => {
+      switcherBtn!.click()
+    })
+    await waitForSelector(container!, '[data-testid="study-module-switcher-menu"]')
+    await act(async () => {
+      toolbar!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }))
+    })
+    expect(
+      container!.querySelector('[data-testid="study-module-switcher-menu"]'),
+    ).toBeNull()
+
+    // 2b. Activate liver.remnant-ab via top-bar switcher pill -> lazy loads inside existing inspector
     await act(async () => {
       switcherBtn!.click()
     })
@@ -1519,6 +1543,12 @@ describe("Studio D1 Lazy Study Modules Mode, Parity & Staleness Banner", () => {
     const runBtn = container!.querySelector<HTMLButtonElement>(
       '[data-testid="liver-module-run-btn"]',
     )!
+    expect(runBtn.getAttribute("data-agent-confirm")).toBeTruthy()
+    expect(
+      container!
+        .querySelector('[data-testid="liver-module-swap-btn"]')
+        ?.getAttribute("data-agent-confirm"),
+    ).toBeTruthy()
     await act(async () => {
       runBtn.click()
     })
@@ -1660,6 +1690,7 @@ describe("Studio D1 Lazy Study Modules Mode, Parity & Staleness Banner", () => {
     const recomputeBtn = container!.querySelector<HTMLButtonElement>(
       '[data-testid="study-module-recompute-btn"]',
     )!
+    expect(recomputeBtn.getAttribute("data-agent-confirm")).toBeTruthy()
     await act(async () => {
       recomputeBtn.click()
     })
@@ -1674,7 +1705,31 @@ describe("Studio D1 Lazy Study Modules Mode, Parity & Staleness Banner", () => {
       container!.querySelector('[data-testid="liver-result-fresh-badge"]'),
     ).not.toBeNull()
 
-    // 7. Exit study module -> returns to "通用阅片", preserves slice, clears resection plane preview
+    // 7. Clicking comment tool while study module is active exits module cleanly so review panel is visible
+    const commentBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="tool-comment-point-btn"]',
+    )!
+    await act(async () => {
+      commentBtn.click()
+    })
+    await flushEffects(60)
+    expect(
+      container!.querySelector('[data-testid="liver-remnant-module-panel"]'),
+    ).toBeNull()
+    expect(switcherBtn?.textContent).toContain("通用阅片")
+
+    // 7b. Re-enter & exit via `退出模块` button -> returns to "通用阅片", preserves slice, clears resection plane preview
+    await act(async () => {
+      switcherBtn!.click()
+    })
+    const liverOptionAgain = await waitForSelector<HTMLButtonElement>(
+      container!,
+      `[data-testid="study-module-option-${LIVER_REMNANT_AB_MODULE_ID}"]`,
+    )
+    await act(async () => {
+      liverOptionAgain.click()
+    })
+    await waitForSelector(container!, '[data-testid="liver-remnant-module-panel"]')
     const exitBtn = container!.querySelector<HTMLButtonElement>(
       '[data-testid="study-module-exit-btn"]',
     )!
@@ -1802,5 +1857,285 @@ describe("Studio D1 Lazy Study Modules Mode, Parity & Staleness Banner", () => {
       container!.querySelector<HTMLButtonElement>('[data-testid="study-module-recompute-btn"]')
         ?.disabled,
     ).toBe(true)
+  }, 20_000)
+
+  it("isolates cross-study state on Study A -> Study B switch (zero stale result/banner/plane bleed)", async () => {
+    const grid = makeGrid()
+    const seedMock = createLiverCoreMockFetch(grid)
+    const seedClient = createClient({
+      baseUrl: "http://127.0.0.1:43194",
+      token: "seed-token",
+      workspaceId: WORKSPACE_ID,
+      fetch: seedMock.fetch,
+    })
+    const studyARun = await runLiverRemnantAb(
+      seedClient.projects.open(PROJECT_ID, { workspaceId: WORKSPACE_ID }),
+      {
+        volumeRef: VOL_REF,
+        wholeLiver: {
+          segmentation: { id: SEG_ID, revision: 1 },
+          segmentIds: ["whole-liver"],
+        },
+        planA: {
+          kind: "reference-mask",
+          segmentation: { id: SEG_ID, revision: 1 },
+          segmentIds: ["couinaud-s2"],
+        },
+        planB: {
+          kind: "plane",
+          planeOriginLPS: [9.5, 0, 0],
+          planeNormalLPS: [-1, 0, 0],
+          remnantSide: "positive",
+          frameId: FRAME_ID,
+        },
+        persist: true,
+      },
+    )
+
+    const mock = createLiverCoreMockFetch(grid, [studyARun])
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:43195",
+      token: "switch-token",
+      workspaceId: WORKSPACE_ID,
+      fetch: mock.fetch,
+    })
+
+    const studyA = makeStudy(grid, 2)
+    const studyB: StudioStudyItem = {
+      ...makeStudy(grid, 1),
+      key: "proj-d1-b:vol-d1-ct-b@1",
+      projectId: "proj-d1-b",
+      projectName: "Study B Project",
+      name: "Study B CT",
+      volumeRef: { id: "vol-d1-ct-b", revision: 1 },
+      segmentations: [],
+      drafts: [],
+    }
+
+    const resumeForModule = (st: StudioStudyItem): WorkspaceResumeRecord => ({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: WORKSPACE_ID,
+      actorId: "clinician-switch",
+      projectId: st.projectId,
+      volumeRef: st.volumeRef,
+      segmentationRef: st.segmentations[0]?.ref ?? null,
+      draftId: null,
+      draftHeadRevision: null,
+      draftStatus: null,
+      activeModuleId: LIVER_REMNANT_AB_MODULE_ID,
+      viewportState: null,
+      linkedMeshRefs: [],
+      linkedMeasurementRefs: [],
+      latestSegmentationRevision: st.segmentations[0]?.ref.revision ?? null,
+      revisionStale: false,
+      updatedAt: NOW,
+    })
+
+    const renderStudy = async (st: StudioStudyItem) => {
+      await act(async () => {
+        root!.render(
+          <StudyWorkspaceView
+            client={client}
+            workspaceId={WORKSPACE_ID}
+            study={st}
+            sliceIndex={4}
+            activeDraftId={null}
+            initialResumeRecord={resumeForModule(st)}
+            onSliceChange={() => {}}
+            onSelectDraft={() => {}}
+            onCreateDraft={async () => {
+              throw new Error("unused")
+            }}
+            onOpenImportSeg={() => {}}
+            onReturnToProject={() => {}}
+            onRefreshStudy={async () => {}}
+          />,
+        )
+      })
+    }
+
+    // Mount Study A -> shows Study A's persisted @1 run + staleness banner (@1 -> @2)
+    await renderStudy(studyA)
+    await waitForSelector(container!, '[data-testid="liver-module-result-card"]')
+    await waitForSelector(container!, '[data-testid="study-module-staleness-banner"]')
+
+    // Switch to Study B -> Study A's run, staleness banner, and plane preview are cleanly gone!
+    await renderStudy(studyB)
+    await flushEffects(100)
+    expect(
+      container!.querySelector('[data-testid="liver-module-result-card"]'),
+    ).toBeNull()
+    expect(
+      container!.querySelector('[data-testid="study-module-staleness-banner"]'),
+    ).toBeNull()
+  }, 20_000)
+
+  it("respects B3 pinned @1 WYSIWYG, uses edited form on Swap A/B instead of stale @1 record, and aborts in-flight runs cleanly on unmount", async () => {
+    const grid = makeGrid()
+    const seedMock = createLiverCoreMockFetch(grid)
+    const seedClient = createClient({
+      baseUrl: "http://127.0.0.1:43196",
+      token: "wysiwyg-seed",
+      workspaceId: WORKSPACE_ID,
+      fetch: seedMock.fetch,
+    })
+    const staleV1Run = await runLiverRemnantAb(
+      seedClient.projects.open(PROJECT_ID, { workspaceId: WORKSPACE_ID }),
+      {
+        volumeRef: VOL_REF,
+        wholeLiver: {
+          segmentation: { id: SEG_ID, revision: 1 },
+          segmentIds: ["whole-liver"],
+        },
+        planA: {
+          kind: "reference-mask",
+          segmentation: { id: SEG_ID, revision: 1 },
+          segmentIds: ["couinaud-s2"],
+        },
+        planB: {
+          kind: "plane",
+          planeOriginLPS: [9.5, 0, 0],
+          planeNormalLPS: [-1, 0, 0],
+          remnantSide: "positive",
+          frameId: FRAME_ID,
+        },
+        persist: true,
+      },
+    )
+
+    // 1. Pinned @1 WYSIWYG when study.segmentations & currentHeads are already at @2
+    const mock = createLiverCoreMockFetch(grid, [staleV1Run])
+    const client = createClient({
+      baseUrl: "http://127.0.0.1:43197",
+      token: "wysiwyg-token",
+      workspaceId: WORKSPACE_ID,
+      fetch: mock.fetch,
+    })
+
+    const completedRuns: LiverRemnantAbRunRecord[] = []
+    await act(async () => {
+      root!.render(
+        <LiverRemnantModulePanel
+          client={client}
+          workspaceId={WORKSPACE_ID}
+          study={makeStudy(grid, 2)}
+          activeSegmentationRef={{ id: SEG_ID, revision: 1 }}
+          crosshairVoxel={[8, 6, 4]}
+          readOnly={false}
+          currentHeads={{ [SEG_ID]: { id: SEG_ID, revision: 2 } }}
+          onResectionPlanePreviewChange={() => {}}
+          onStalenessStateChange={() => {}}
+          onRunCompleted={(rec) => completedRuns.push(rec)}
+        />,
+      )
+    })
+
+    const panelV1 = await waitForSelector(
+      container!,
+      '[data-testid="liver-remnant-module-panel"]',
+    )
+    // Must stay pinned on @1 WYSIWYG, NOT silently jump to @2!
+    expect(panelV1.getAttribute("data-effective-seg-ref")).toBe(`${SEG_ID}@1`)
+
+    // 2. Now switch activeSegmentationRef to @2 while selectedRun is still stale @1, edit remnantSide -> negative, and click Swap A/B
+    await act(async () => {
+      root!.render(
+        <LiverRemnantModulePanel
+          client={client}
+          workspaceId={WORKSPACE_ID}
+          study={makeStudy(grid, 2)}
+          activeSegmentationRef={{ id: SEG_ID, revision: 2 }}
+          crosshairVoxel={[8, 6, 4]}
+          readOnly={false}
+          currentHeads={{ [SEG_ID]: { id: SEG_ID, revision: 2 } }}
+          onResectionPlanePreviewChange={() => {}}
+          onStalenessStateChange={() => {}}
+          onRunCompleted={(rec) => completedRuns.push(rec)}
+        />,
+      )
+    })
+    await waitForSelector(container!, '[data-testid="liver-module-result-card"]')
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="liver-plane-side-negative"]')!
+        .click()
+    })
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="liver-module-swap-btn"]')!
+        .click()
+    })
+    await flushEffects(150)
+
+    expect(completedRuns.length).toBeGreaterThanOrEqual(1)
+    const latestRun = completedRuns[completedRuns.length - 1]
+    // Executed on @2 (active seg) with edited remnantSide = "negative" (NOT stale @1)!
+    expect(latestRun.roleBindings[0]?.segmentation).toEqual({
+      id: SEG_ID,
+      revision: 2,
+    })
+    expect(latestRun.parameters.planA.kind).toBe("plane")
+    if (latestRun.parameters.planA.kind === "plane") {
+      expect(latestRun.parameters.planA.remnantSide).toBe("negative")
+    }
+
+    // 3. Unmounting during an in-flight run aborts its AbortSignal cleanly with zero React warnings
+    let capturedAbortSignal: AbortSignal | undefined
+    const hangingFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = String(input)
+      if (url.includes("/v1/operations/spatial.volume")) {
+        capturedAbortSignal = init?.signal ?? undefined
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"))
+          })
+        })
+      }
+      return mock.fetch(input, init)
+    }
+    const hangClient = createClient({
+      baseUrl: "http://127.0.0.1:43198",
+      token: "abort-token",
+      workspaceId: WORKSPACE_ID,
+      fetch: hangingFetch,
+    })
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      await act(async () => {
+        root!.render(
+          <LiverRemnantModulePanel
+            client={hangClient}
+            workspaceId={WORKSPACE_ID}
+            study={makeStudy(grid, 2)}
+            activeSegmentationRef={{ id: SEG_ID, revision: 2 }}
+            crosshairVoxel={[8, 6, 4]}
+            readOnly={false}
+            currentHeads={{ [SEG_ID]: { id: SEG_ID, revision: 2 } }}
+            onResectionPlanePreviewChange={() => {}}
+            onStalenessStateChange={() => {}}
+          />,
+        )
+      })
+      await flushEffects(40)
+      await act(async () => {
+        container!
+          .querySelector<HTMLButtonElement>('[data-testid="liver-module-run-btn"]')!
+          .click()
+      })
+      await flushEffects(60)
+      expect(capturedAbortSignal).toBeDefined()
+      expect(capturedAbortSignal?.aborted).toBe(false)
+
+      await act(async () => {
+        root!.unmount()
+        root = null
+      })
+      await flushEffects(40)
+      expect(capturedAbortSignal?.aborted).toBe(true)
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+    }
   }, 20_000)
 })

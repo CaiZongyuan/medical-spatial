@@ -1,3 +1,4 @@
+import { z } from "zod"
 import {
   type ArtifactRef,
   CtVolumePayloadSchema,
@@ -8,14 +9,18 @@ import {
   PLANE_NORMAL_ZERO_EPSILON,
   PLANE_UNIT_NORMAL_TOLERANCE,
   type PlaneOnPlaneSide,
+  PlaneOnPlaneSideSchema,
   type RegularGrid,
   SPLIT_CLINICAL_DISCLAIMER,
+  SafeIdSchema,
   type SegmentationInspectOutput,
   type SplitConservationReport,
   type SplitPlaneDefinition,
   type Vec3,
+  Vec3Schema,
   VolumePayloadSchema,
-  containsLocalFilesystemPath,
+  containsNestedLocalFilesystemPath,
+  sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
   MedicalSpatialApiError,
@@ -25,143 +30,101 @@ import { compareGrids } from "@medical-spatial/spatial"
 import {
   STUDY_MODULE_MEASUREMENT_KIND,
   STUDY_MODULE_RECORD_SCHEMA_VERSION,
-  type StudyModuleManifest,
+  SafeStudyModuleTextSchema,
+  StrictArtifactRefSchema,
   type StudyModuleOperationProvenance,
   type StudyModuleRoleBinding,
   type StudyModuleRunRecord,
+  listStudyModuleRuns,
 } from "./contracts.js"
+import {
+  LIVER_REMNANT_AB_MODULE_ID,
+  LIVER_REMNANT_AB_VERSION,
+} from "./manifests.js"
 
-export const LIVER_REMNANT_AB_MODULE_ID = "liver.remnant-ab" as const
-export const LIVER_REMNANT_AB_VERSION = "1.0.0" as const
+export {
+  LIVER_REMNANT_AB_MANIFEST,
+  LIVER_REMNANT_AB_MODULE_ID,
+  LIVER_REMNANT_AB_VERSION,
+} from "./manifests.js"
 
-export const LIVER_REMNANT_AB_MANIFEST: StudyModuleManifest = Object.freeze({
-  moduleId: LIVER_REMNANT_AB_MODULE_ID,
-  version: LIVER_REMNANT_AB_VERSION,
-  title: "肝脏保留区 A/B 对比",
-  description:
-    "Compare two hepatic remnant planning strategies (Plan A vs Plan B: reference mask / Couinaud segment union or patient-LPS resection plane) with lesion union deduplication, split conservation verification, and exact signed B - A deltas.",
-  domain: "hepatobiliary",
-  supportedModalities: ["CT", "MR"],
-  roles: [
-    {
-      roleId: "whole_liver",
-      label: "全肝 (Whole Liver)",
-      required: true,
-      multiSelect: true,
-      description:
-        "One or more segments defining total liver parenchyma (unioned automatically when multiple segments are selected).",
-      suggestedLabelPatterns: [
-        "^(?:whole[_\\s-]?)?liver$",
-        "liver[_\\s-]?parenchyma",
-        "whole[_\\s-]?liver",
-        "全肝",
-      ],
-      excludeLabelPatterns: [
-        "remnant",
-        "flr",
-        "vessel",
-        "vein",
-        "artery",
-        "portal",
-        "hepatic",
-        "tumor",
-        "tumour",
-        "lesion",
-        "metast",
-        "nodule",
-        "couinaud",
-        "segment[_\\s-]?[1-8]",
-        "(?:^|[_\\s-])s[1-8](?:$|[_\\s-])",
-      ],
-    },
-    {
-      roleId: "reference_remnant",
-      label: "参考保留区 / 肝段 (Reference Remnant)",
-      required: false,
-      multiSelect: true,
-      description:
-        "Reference remnant mask or one/more Couinaud segments (unioned before intersecting with Whole Liver) used by reference-mask plans.",
-      suggestedLabelPatterns: [
-        "remnant",
-        "\\bflr\\b",
-        "保留",
-        "couinaud",
-        "liver[_\\s-]?s[1-8]\\b",
-        "^segment[_\\s-]?[1-8]$",
-        "^s[1-8]$",
-      ],
-    },
-    {
-      roleId: "lesions",
-      label: "病灶 / 肿瘤 (Lesions)",
-      required: false,
-      multiSelect: true,
-      description:
-        "Zero or more lesion/tumor segments. When multiple lesions are bound, they are unioned first so overlapping voxels are never double-counted.",
-      suggestedLabelPatterns: [
-        "tumor",
-        "tumour",
-        "lesion",
-        "metast",
-        "nodule",
-        "mass",
-        "病灶",
-        "肿瘤",
-      ],
-    },
-  ],
-  metricDefinitions: [
-    {
-      metricId: "wholeLiverVolumeMl",
-      label: "全肝体积",
-      unit: "mL",
-      description: "Physical volume of Whole Liver mask (count * voxelVolumeMm3 / 1000).",
-    },
-    {
-      metricId: "remnantVolumeMl",
-      label: "保留区总体积 (Gross)",
-      unit: "mL",
-      description: "Physical volume of the candidate remnant region for each plan.",
-    },
-    {
-      metricId: "remnantFractionPct",
-      label: "保留区占比 (Gross %)",
-      unit: "%",
-      description: "remnantVolumeMm3 / wholeLiverVolumeMm3 * 100.",
-    },
-    {
-      metricId: "functionalRemnantVolumeMl",
-      label: "无病灶保留区体积 (Functional)",
-      unit: "mL",
-      description:
-        "Remnant volume minus unioned lesion volume intersecting that remnant (zero overlap double-counting).",
-    },
-    {
-      metricId: "functionalRemnantFractionPct",
-      label: "无病灶保留区占比 (Functional %)",
-      unit: "%",
-      description:
-        "functionalRemnantVolumeMm3 / functionalWholeLiverVolumeMm3 * 100.",
-    },
-    {
-      metricId: "deltaBMinusA.remnantVolumeMl",
-      label: "方案差值 B - A (体积)",
-      unit: "mL",
-      description: "Exact signed difference Plan B minus Plan A (swapping A/B flips sign identically).",
-    },
-    {
-      metricId: "deltaBMinusA.remnantFractionPct",
-      label: "方案差值 B - A (占比)",
-      unit: "%",
-      description: "Exact signed percentage difference Plan B minus Plan A.",
-    },
-  ],
-  defaultParameters: {
-    remnantSide: "positive",
-    onPlaneSide: "positive",
-    planeToleranceMm: DEFAULT_PLANE_TOLERANCE_MM,
-  },
+export const LiverRemnantRoleBindingInputSchema = z.strictObject({
+  segmentation: StrictArtifactRefSchema,
+  segmentIds: z.array(SafeStudyModuleTextSchema).min(1),
 })
+
+export const LiverRemnantOptionalLesionsInputSchema = z.strictObject({
+  segmentation: StrictArtifactRefSchema,
+  segmentIds: z.array(SafeStudyModuleTextSchema),
+})
+
+export const LiverRemnantReferenceMaskPlanSpecSchema = z.strictObject({
+  kind: z.literal("reference-mask"),
+  label: SafeStudyModuleTextSchema.optional(),
+  segmentation: StrictArtifactRefSchema,
+  segmentIds: z.array(SafeStudyModuleTextSchema).min(1),
+})
+
+export const LiverRemnantPlanePlanSpecSchema = z
+  .strictObject({
+    kind: z.literal("plane"),
+    label: SafeStudyModuleTextSchema.optional(),
+    planeOriginLPS: Vec3Schema,
+    planeNormalLPS: Vec3Schema,
+    remnantSide: z.enum(["positive", "negative"]),
+    onPlaneSide: PlaneOnPlaneSideSchema.optional(),
+    frameId: SafeStudyModuleTextSchema.optional(),
+    planeToleranceMm: z
+      .number()
+      .finite()
+      .min(0)
+      .max(MAX_PLANE_TOLERANCE_MM)
+      .optional(),
+  })
+  .superRefine((plan, ctx) => {
+    const norm = Math.hypot(
+      plan.planeNormalLPS[0],
+      plan.planeNormalLPS[1],
+      plan.planeNormalLPS[2],
+    )
+    if (!Number.isFinite(norm) || norm <= PLANE_NORMAL_ZERO_EPSILON) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["planeNormalLPS"],
+        message:
+          "planeNormalLPS must be a non-zero unit vector in LPS coordinates.",
+      })
+      return
+    }
+    if (Math.abs(norm - 1) > PLANE_UNIT_NORMAL_TOLERANCE) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["planeNormalLPS"],
+        message: `planeNormalLPS must be unit-length (||n||=${norm.toFixed(6)}, tolerance=${PLANE_UNIT_NORMAL_TOLERANCE}).`,
+      })
+    }
+  })
+
+export const LiverRemnantPlanSpecSchema = z.discriminatedUnion("kind", [
+  LiverRemnantReferenceMaskPlanSpecSchema,
+  LiverRemnantPlanePlanSpecSchema,
+])
+
+export const LiverRemnantAbRunInputSchema = z
+  .strictObject({
+    volumeRef: StrictArtifactRefSchema,
+    wholeLiver: LiverRemnantRoleBindingInputSchema,
+    lesions: LiverRemnantOptionalLesionsInputSchema.nullable().optional(),
+    planA: LiverRemnantPlanSpecSchema,
+    planB: LiverRemnantPlanSpecSchema,
+    persist: z.boolean().optional(),
+    idempotencyKeyPrefix: SafeStudyModuleTextSchema.max(200).optional(),
+    measurementArtifactId: SafeIdSchema.optional(),
+    name: SafeStudyModuleTextSchema.optional(),
+  })
+  .refine((value) => !containsNestedLocalFilesystemPath(value), {
+    message: "Run input must not contain local filesystem paths.",
+  })
 
 export interface LiverRemnantRoleBindingInput {
   readonly segmentation: ArtifactRef
@@ -196,6 +159,14 @@ export interface LiverRemnantAbRunInput {
   readonly lesions?: LiverRemnantRoleBindingInput | null
   readonly planA: LiverRemnantPlanSpec
   readonly planB: LiverRemnantPlanSpec
+  readonly persist?: boolean
+  readonly idempotencyKeyPrefix?: string
+  readonly measurementArtifactId?: string
+  readonly name?: string
+  readonly signal?: AbortSignal
+}
+
+export interface LiverRemnantDerivedRunOptions {
   readonly persist?: boolean
   readonly idempotencyKeyPrefix?: string
   readonly measurementArtifactId?: string
@@ -291,7 +262,10 @@ function makeInvalidArg(
 ): MedicalSpatialApiError {
   return new MedicalSpatialApiError({
     code: "INVALID_ARGUMENT",
-    message,
+    message: sanitizePublicMessage(
+      message,
+      "Invalid liver.remnant-ab run input.",
+    ),
     httpStatus: 400,
     retryable: false,
     details,
@@ -305,7 +279,7 @@ function makeSpatialMismatch(
 ): MedicalSpatialApiError {
   return new MedicalSpatialApiError({
     code: "SPATIAL_MISMATCH",
-    message,
+    message: sanitizePublicMessage(message, "Spatial grid mismatch detected."),
     httpStatus: 422,
     retryable: false,
     details,
@@ -313,154 +287,71 @@ function makeSpatialMismatch(
   })
 }
 
-function assertValidArtifactRef(ref: ArtifactRef, label: string): ArtifactRef {
-  if (
-    !ref ||
-    typeof ref.id !== "string" ||
-    ref.id.trim().length === 0 ||
-    containsLocalFilesystemPath(ref.id) ||
-    !Number.isInteger(ref.revision) ||
-    ref.revision < 1
-  ) {
-    throw makeInvalidArg(`${label} must be a valid ArtifactRef ({ id, revision >= 1 }).`)
-  }
-  return { id: ref.id.trim(), revision: ref.revision }
+function makeIdempotencyConflict(
+  message: string,
+  details?: Record<string, unknown>,
+): MedicalSpatialApiError {
+  return new MedicalSpatialApiError({
+    code: "IDEMPOTENCY_CONFLICT",
+    message: sanitizePublicMessage(
+      message,
+      "Idempotency key prefix was already used with different inputs.",
+    ),
+    httpStatus: 409,
+    retryable: false,
+    details,
+    operationId: `module.${LIVER_REMNANT_AB_MODULE_ID}`,
+  })
 }
 
-function assertUniqueSegmentIds(
-  segmentIds: readonly string[],
-  label: string,
-  required: boolean,
-): string[] {
-  if (!Array.isArray(segmentIds)) {
-    throw makeInvalidArg(`${label} segmentIds must be an array of strings.`)
-  }
+function dedupeSegmentIds(segmentIds: readonly string[]): string[] {
   const cleaned: string[] = []
   const seen = new Set<string>()
-  for (const raw of segmentIds) {
-    if (typeof raw !== "string" || raw.trim().length === 0) {
-      throw makeInvalidArg(`${label} contains an empty segmentId.`)
-    }
-    const id = raw.trim()
-    if (containsLocalFilesystemPath(id)) {
-      throw makeInvalidArg(`${label} segmentId must not contain local filesystem paths.`)
-    }
+  for (const id of segmentIds) {
     if (!seen.has(id)) {
       seen.add(id)
       cleaned.push(id)
     }
   }
-  if (required && cleaned.length === 0) {
-    throw makeInvalidArg(`${label} requires at least one segmentId.`)
-  }
   return cleaned
 }
 
-function assertValidVec3(v: unknown, label: string): Vec3 {
-  if (
-    !Array.isArray(v) ||
-    v.length !== 3 ||
-    !v.every((n) => typeof n === "number" && Number.isFinite(n))
-  ) {
-    throw makeInvalidArg(`${label} must be a 3-element tuple of finite numbers.`)
-  }
+function normalizeArtifactRef(ref: ArtifactRef): ArtifactRef {
+  return { id: ref.id.trim(), revision: ref.revision }
+}
+
+function normalizeVec3(v: Vec3): Vec3 {
   return [normalizeZero(v[0]), normalizeZero(v[1]), normalizeZero(v[2])]
 }
 
-function validatePlanSpec(
-  plan: LiverRemnantPlanSpec,
-  slotLabel: string,
-): LiverRemnantPlanSpec {
-  if (!plan || typeof plan !== "object") {
-    throw makeInvalidArg(`${slotLabel} specification is required.`)
-  }
-  if (plan.label !== undefined && containsLocalFilesystemPath(plan.label)) {
-    throw makeInvalidArg(`${slotLabel}.label must not contain local filesystem paths.`)
-  }
+function normalizePlanSpec(plan: LiverRemnantPlanSpec): LiverRemnantPlanSpec {
   if (plan.kind === "reference-mask") {
-    const segmentation = assertValidArtifactRef(
-      plan.segmentation,
-      `${slotLabel}.segmentation`,
-    )
-    const segmentIds = assertUniqueSegmentIds(
-      plan.segmentIds,
-      `${slotLabel}`,
-      true,
-    )
     return {
       kind: "reference-mask",
-      ...(plan.label ? { label: plan.label.trim() } : {}),
-      segmentation,
-      segmentIds,
+      ...(plan.label ? { label: plan.label } : {}),
+      segmentation: normalizeArtifactRef(plan.segmentation),
+      segmentIds: dedupeSegmentIds(plan.segmentIds),
     }
   }
-  if (plan.kind === "plane") {
-    const planeOriginLPS = assertValidVec3(
-      plan.planeOriginLPS,
-      `${slotLabel}.planeOriginLPS`,
-    )
-    const planeNormalLPS = assertValidVec3(
-      plan.planeNormalLPS,
-      `${slotLabel}.planeNormalLPS`,
-    )
-    const norm = Math.hypot(
-      planeNormalLPS[0],
-      planeNormalLPS[1],
-      planeNormalLPS[2],
-    )
-    if (!Number.isFinite(norm) || norm <= PLANE_NORMAL_ZERO_EPSILON) {
-      throw makeInvalidArg(
-        `${slotLabel}.planeNormalLPS must be a non-zero unit vector in LPS coordinates.`,
-        { norm },
-      )
-    }
-    if (Math.abs(norm - 1) > PLANE_UNIT_NORMAL_TOLERANCE) {
-      throw makeInvalidArg(
-        `${slotLabel}.planeNormalLPS must be unit-length (||n||=${norm.toFixed(6)}, tolerance=${PLANE_UNIT_NORMAL_TOLERANCE}).`,
-        { norm },
-      )
-    }
-    if (plan.remnantSide !== "positive" && plan.remnantSide !== "negative") {
-      throw makeInvalidArg(
-        `${slotLabel}.remnantSide must be "positive" or "negative".`,
-      )
-    }
-    const onPlaneSide: PlaneOnPlaneSide = plan.onPlaneSide ?? "positive"
-    if (onPlaneSide !== "positive" && onPlaneSide !== "negative") {
-      throw makeInvalidArg(
-        `${slotLabel}.onPlaneSide must be "positive" or "negative".`,
-      )
-    }
-    const planeToleranceMm =
-      plan.planeToleranceMm ?? DEFAULT_PLANE_TOLERANCE_MM
-    if (
-      typeof planeToleranceMm !== "number" ||
-      !Number.isFinite(planeToleranceMm) ||
-      planeToleranceMm < 0 ||
-      planeToleranceMm > MAX_PLANE_TOLERANCE_MM
-    ) {
-      throw makeInvalidArg(
-        `${slotLabel}.planeToleranceMm must be in [0, ${MAX_PLANE_TOLERANCE_MM}].`,
-      )
-    }
-    if (plan.frameId !== undefined && containsLocalFilesystemPath(plan.frameId)) {
-      throw makeInvalidArg(
-        `${slotLabel}.frameId must not contain local filesystem paths.`,
-      )
-    }
-    return {
-      kind: "plane",
-      ...(plan.label ? { label: plan.label.trim() } : {}),
-      planeOriginLPS,
-      planeNormalLPS,
-      remnantSide: plan.remnantSide,
-      onPlaneSide,
-      ...(plan.frameId ? { frameId: plan.frameId.trim() } : {}),
-      planeToleranceMm,
-    }
+  return {
+    kind: "plane",
+    ...(plan.label ? { label: plan.label } : {}),
+    planeOriginLPS: normalizeVec3(plan.planeOriginLPS),
+    planeNormalLPS: normalizeVec3(plan.planeNormalLPS),
+    remnantSide: plan.remnantSide,
+    onPlaneSide: plan.onPlaneSide ?? "positive",
+    ...(plan.frameId ? { frameId: plan.frameId } : {}),
+    planeToleranceMm: plan.planeToleranceMm ?? DEFAULT_PLANE_TOLERANCE_MM,
   }
-  throw makeInvalidArg(
-    `${slotLabel}.kind must be "reference-mask" or "plane".`,
+}
+
+function formatZodError(error: z.ZodError): string {
+  const first = error.issues[0]
+  if (!first) return "Invalid liver.remnant-ab run input."
+  const path = first.path.length > 0 ? `${first.path.join(".")}: ` : ""
+  return sanitizePublicMessage(
+    `${path}${first.message}`,
+    "Invalid liver.remnant-ab run input.",
   )
 }
 
@@ -490,7 +381,10 @@ function assertGridsCompatibleWithVolume(
 
 function extractVolumeGridAndDigest(detail: {
   readonly payload: Record<string, unknown>
-  readonly assets: ReadonlyArray<{ readonly assetId: string; readonly sha256: string }>
+  readonly assets: ReadonlyArray<{
+    readonly assetId: string
+    readonly sha256: string
+  }>
 }): { readonly regularGrid: RegularGrid; readonly volumeDigestSha256: string } {
   const ct = CtVolumePayloadSchema.safeParse(detail.payload)
   if (ct.success) {
@@ -510,7 +404,9 @@ function extractVolumeGridAndDigest(detail: {
   if (vol.success) {
     const assetSha = detail.assets[0]?.sha256
     if (!assetSha) {
-      throw makeInvalidArg("Pinned volume revision is missing a binary compute asset digest.")
+      throw makeInvalidArg(
+        "Pinned volume revision is missing a binary compute asset digest.",
+      )
     }
     return {
       regularGrid: vol.data.grid,
@@ -530,6 +426,35 @@ function makeRunNonce(): string {
     return globalThis.crypto.randomUUID().slice(0, 12)
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+interface CancellableJobHandle<TResult> {
+  readonly waitForResult: (options?: {
+    readonly signal?: AbortSignal
+  }) => Promise<TResult>
+  readonly cancel: () => Promise<unknown>
+}
+
+async function awaitJobWithAbortCancel<TResult>(
+  handle: CancellableJobHandle<TResult>,
+  signal?: AbortSignal,
+): Promise<TResult> {
+  if (!signal) {
+    return handle.waitForResult()
+  }
+  const onAbort = () => {
+    void handle.cancel().catch(() => {})
+  }
+  if (signal.aborted) {
+    onAbort()
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true })
+  }
+  try {
+    return await handle.waitForResult({ signal })
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+  }
 }
 
 interface ResolvedMaskTarget {
@@ -586,7 +511,7 @@ async function unionSegmentsIfMultiple(params: {
       idempotencyKey: `${keyPrefix}:${stepPrefix}-union-${i}`,
       signal,
     })
-    const res = await handle.waitForResult({ signal })
+    const res = await awaitJobWithAbortCancel(handle, signal)
     executedOperations.push({
       step: `${stepPrefix}.union.${i}`,
       operationId: "segmentation.union",
@@ -608,8 +533,14 @@ async function unionSegmentsIfMultiple(params: {
 
 async function intersectTwoMasks(params: {
   readonly project: ProjectClient
-  readonly left: { readonly segmentation: ArtifactRef; readonly segmentId: string }
-  readonly right: { readonly segmentation: ArtifactRef; readonly segmentId: string }
+  readonly left: {
+    readonly segmentation: ArtifactRef
+    readonly segmentId: string
+  }
+  readonly right: {
+    readonly segmentation: ArtifactRef
+    readonly segmentId: string
+  }
   readonly outputSegmentLabel: string
   readonly name: string
   readonly step: string
@@ -627,7 +558,7 @@ async function intersectTwoMasks(params: {
     idempotencyKey: params.key,
     signal: params.signal,
   })
-  const res = await handle.waitForResult({ signal: params.signal })
+  const res = await awaitJobWithAbortCancel(handle, params.signal)
   params.executedOperations.push({
     step: params.step,
     operationId: "segmentation.intersect",
@@ -644,7 +575,10 @@ async function intersectTwoMasks(params: {
 
 async function measureSingleSegmentVolume(params: {
   readonly project: ProjectClient
-  readonly target: { readonly segmentation: ArtifactRef; readonly segmentId: string }
+  readonly target: {
+    readonly segmentation: ArtifactRef
+    readonly segmentId: string
+  }
   readonly step: string
   readonly key: string
   readonly name: string
@@ -659,7 +593,7 @@ async function measureSingleSegmentVolume(params: {
     idempotencyKey: params.key,
     signal: params.signal,
   })
-  const res = await handle.waitForResult({ signal: params.signal })
+  const res = await awaitJobWithAbortCancel(handle, params.signal)
   const segStats =
     res.segments.find((s) => s.segmentId === params.target.segmentId) ??
     res.segments[0]
@@ -703,10 +637,8 @@ function buildRoleBindings(params: {
     },
   ]
 
-  const refA =
-    params.planA.kind === "reference-mask" ? params.planA : null
-  const refB =
-    params.planB.kind === "reference-mask" ? params.planB : null
+  const refA = params.planA.kind === "reference-mask" ? params.planA : null
+  const refB = params.planB.kind === "reference-mask" ? params.planB : null
 
   if (refA && refB) {
     if (
@@ -758,50 +690,281 @@ function buildRoleBindings(params: {
   return bindings
 }
 
+function canonicalRequestSignature(params: {
+  readonly volumeRef: ArtifactRef
+  readonly roleBindings: readonly StudyModuleRoleBinding[]
+  readonly parameters: LiverRemnantAbParameters
+}): string {
+  return JSON.stringify({
+    volumeRef: normalizeArtifactRef(params.volumeRef),
+    roleBindings: params.roleBindings.map((b) => ({
+      roleId: b.roleId,
+      segmentation: normalizeArtifactRef(b.segmentation),
+      segmentIds: [...b.segmentIds],
+    })),
+    parameters: {
+      planA: normalizePlanSpec(params.parameters.planA),
+      planB: normalizePlanSpec(params.parameters.planB),
+    },
+  })
+}
+
+async function findExistingPersistedRunByKeyPrefix(params: {
+  readonly project: ProjectClient
+  readonly explicitKeyPrefix: string
+  readonly expectedSignature: string
+  readonly expectedMeasurementArtifactId?: string
+  readonly signal?: AbortSignal
+}): Promise<LiverRemnantAbRunRecord | null> {
+  const existingRuns = (await listStudyModuleRuns<
+    LiverRemnantAbResults,
+    LiverRemnantAbParameters
+  >(params.project, {
+    moduleId: LIVER_REMNANT_AB_MODULE_ID,
+    signal: params.signal,
+  })) as LiverRemnantAbRunRecord[]
+
+  const matched = existingRuns.find(
+    (run) => run.provenance.idempotencyKeyPrefix === params.explicitKeyPrefix,
+  )
+  if (!matched) return null
+
+  const existingSig = canonicalRequestSignature({
+    volumeRef: matched.volumeRef,
+    roleBindings: matched.roleBindings,
+    parameters: matched.parameters,
+  })
+  const artifactIdMismatch =
+    params.expectedMeasurementArtifactId !== undefined &&
+    matched.recordArtifactRef !== undefined &&
+    matched.recordArtifactRef.id !== params.expectedMeasurementArtifactId
+
+  if (existingSig !== params.expectedSignature || artifactIdMismatch) {
+    throw makeIdempotencyConflict(
+      `Idempotency key prefix "${params.explicitKeyPrefix}" was already committed with different liver.remnant-ab inputs.`,
+      { idempotencyKeyPrefix: params.explicitKeyPrefix },
+    )
+  }
+
+  return matched
+}
+
+function remapArtifactRefFromHeads(
+  ref: ArtifactRef,
+  currentHeads: Readonly<Record<string, ArtifactRef>>,
+  roleId?: string,
+): ArtifactRef {
+  const byRole =
+    roleId && Object.prototype.hasOwnProperty.call(currentHeads, roleId)
+      ? currentHeads[roleId]
+      : undefined
+  const byId =
+    byRole === undefined &&
+    Object.prototype.hasOwnProperty.call(currentHeads, ref.id)
+      ? currentHeads[ref.id]
+      : undefined
+  const resolved = byRole ?? byId
+  return resolved
+    ? { id: resolved.id, revision: resolved.revision }
+    : { id: ref.id, revision: ref.revision }
+}
+
+function remapPlanSpecFromHeads(
+  plan: LiverRemnantPlanSpec,
+  currentHeads: Readonly<Record<string, ArtifactRef>>,
+  roleId?: string,
+): LiverRemnantPlanSpec {
+  if (plan.kind === "reference-mask") {
+    return {
+      ...plan,
+      segmentation: remapArtifactRefFromHeads(
+        plan.segmentation,
+        currentHeads,
+        roleId,
+      ),
+      segmentIds: [...plan.segmentIds],
+    }
+  }
+  return {
+    ...plan,
+    planeOriginLPS: [...plan.planeOriginLPS] as Vec3,
+    planeNormalLPS: [...plan.planeNormalLPS] as Vec3,
+  }
+}
+
+/**
+ * Pure shared builder that swaps Plan A and Plan B on an existing
+ * `LiverRemnantAbRunRecord` while preserving all pinned revisions and bindings.
+ */
+export function buildLiverRemnantSwapInput(
+  record: LiverRemnantAbRunRecord,
+  options?: LiverRemnantDerivedRunOptions,
+): LiverRemnantAbRunInput | null {
+  const wholeBinding = record.roleBindings.find(
+    (b) => b.roleId === "whole_liver",
+  )
+  if (!wholeBinding) return null
+  const lesionsBinding = record.roleBindings.find((b) => b.roleId === "lesions")
+  return {
+    volumeRef: { id: record.volumeRef.id, revision: record.volumeRef.revision },
+    wholeLiver: {
+      segmentation: {
+        id: wholeBinding.segmentation.id,
+        revision: wholeBinding.segmentation.revision,
+      },
+      segmentIds: [...wholeBinding.segmentIds],
+    },
+    ...(lesionsBinding && lesionsBinding.segmentIds.length > 0
+      ? {
+          lesions: {
+            segmentation: {
+              id: lesionsBinding.segmentation.id,
+              revision: lesionsBinding.segmentation.revision,
+            },
+            segmentIds: [...lesionsBinding.segmentIds],
+          },
+        }
+      : {}),
+    planA: record.parameters.planB,
+    planB: record.parameters.planA,
+    persist: options?.persist ?? true,
+    ...(options?.idempotencyKeyPrefix
+      ? { idempotencyKeyPrefix: options.idempotencyKeyPrefix }
+      : {}),
+    ...(options?.measurementArtifactId
+      ? { measurementArtifactId: options.measurementArtifactId }
+      : {}),
+    ...(options?.name ? { name: options.name } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  }
+}
+
+/**
+ * Pure shared builder that remaps an existing `LiverRemnantAbRunRecord` to the
+ * latest segmentation heads (`currentHeads`) for explicit non-destructive recompute.
+ */
+export function buildLiverRemnantRecomputeInput(
+  record: LiverRemnantAbRunRecord,
+  currentHeads: Readonly<Record<string, ArtifactRef>>,
+  options?: LiverRemnantDerivedRunOptions & { readonly swapPlans?: boolean },
+): LiverRemnantAbRunInput | null {
+  const wholeBinding = record.roleBindings.find(
+    (b) => b.roleId === "whole_liver",
+  )
+  if (!wholeBinding) return null
+  const lesionsBinding = record.roleBindings.find((b) => b.roleId === "lesions")
+  const hasSplitRefRoles = record.roleBindings.some(
+    (b) =>
+      b.roleId === "reference_remnant_a" || b.roleId === "reference_remnant_b",
+  )
+  const remappedPlanA = remapPlanSpecFromHeads(
+    record.parameters.planA,
+    currentHeads,
+    hasSplitRefRoles ? "reference_remnant_a" : "reference_remnant",
+  )
+  const remappedPlanB = remapPlanSpecFromHeads(
+    record.parameters.planB,
+    currentHeads,
+    hasSplitRefRoles ? "reference_remnant_b" : "reference_remnant",
+  )
+  const swapPlans = options?.swapPlans === true
+  return {
+    volumeRef: { id: record.volumeRef.id, revision: record.volumeRef.revision },
+    wholeLiver: {
+      segmentation: remapArtifactRefFromHeads(
+        wholeBinding.segmentation,
+        currentHeads,
+        "whole_liver",
+      ),
+      segmentIds: [...wholeBinding.segmentIds],
+    },
+    ...(lesionsBinding && lesionsBinding.segmentIds.length > 0
+      ? {
+          lesions: {
+            segmentation: remapArtifactRefFromHeads(
+              lesionsBinding.segmentation,
+              currentHeads,
+              "lesions",
+            ),
+            segmentIds: [...lesionsBinding.segmentIds],
+          },
+        }
+      : {}),
+    planA: swapPlans ? remappedPlanB : remappedPlanA,
+    planB: swapPlans ? remappedPlanA : remappedPlanB,
+    persist: options?.persist ?? true,
+    ...(options?.idempotencyKeyPrefix
+      ? { idempotencyKeyPrefix: options.idempotencyKeyPrefix }
+      : {}),
+    ...(options?.measurementArtifactId
+      ? { measurementArtifactId: options.measurementArtifactId }
+      : {}),
+    ...(options?.name ? { name: options.name } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  }
+}
+
 /**
  * Executes the flagship `liver.remnant-ab` specialty study module strictly through
  * public `@medical-spatial/sdk` (`ProjectClient`) operations, enforcing grid integrity,
- * lesion overlap deduplication, exact signed A/B delta symmetry, and Core persistence
- * as an immutable `"derived-measurement"` artifact.
+ * lesion overlap deduplication, exact signed A/B delta symmetry, idempotent retries,
+ * and Core persistence as an immutable `"derived-measurement"` artifact.
  */
 export async function runLiverRemnantAb(
   project: ProjectClient,
   rawInput: LiverRemnantAbRunInput,
 ): Promise<LiverRemnantAbRunRecord> {
-  const signal = rawInput.signal
-  const volumeRef = assertValidArtifactRef(rawInput.volumeRef, "volumeRef")
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    throw makeInvalidArg("liver.remnant-ab run input must be an object.")
+  }
+  const { signal, ...serializableInput } = rawInput
+  const parsed = LiverRemnantAbRunInputSchema.safeParse(serializableInput)
+  if (!parsed.success) {
+    throw makeInvalidArg(formatZodError(parsed.error))
+  }
+
+  const validated = parsed.data
+  const volumeRef = normalizeArtifactRef(validated.volumeRef)
   const wholeLiver: LiverRemnantRoleBindingInput = {
-    segmentation: assertValidArtifactRef(
-      rawInput.wholeLiver?.segmentation,
-      "wholeLiver.segmentation",
-    ),
-    segmentIds: assertUniqueSegmentIds(
-      rawInput.wholeLiver?.segmentIds,
-      "wholeLiver",
-      true,
-    ),
+    segmentation: normalizeArtifactRef(validated.wholeLiver.segmentation),
+    segmentIds: dedupeSegmentIds(validated.wholeLiver.segmentIds),
   }
 
   let lesions: LiverRemnantRoleBindingInput | null = null
-  if (rawInput.lesions && rawInput.lesions.segmentIds.length > 0) {
+  if (validated.lesions && validated.lesions.segmentIds.length > 0) {
     lesions = {
-      segmentation: assertValidArtifactRef(
-        rawInput.lesions.segmentation,
-        "lesions.segmentation",
-      ),
-      segmentIds: assertUniqueSegmentIds(
-        rawInput.lesions.segmentIds,
-        "lesions",
-        false,
-      ),
+      segmentation: normalizeArtifactRef(validated.lesions.segmentation),
+      segmentIds: dedupeSegmentIds(validated.lesions.segmentIds),
     }
   }
 
-  const planA = validatePlanSpec(rawInput.planA, "planA")
-  const planB = validatePlanSpec(rawInput.planB, "planB")
+  const planA = normalizePlanSpec(validated.planA)
+  const planB = normalizePlanSpec(validated.planB)
+  const roleBindings = buildRoleBindings({
+    wholeLiver,
+    lesions,
+    planA,
+    planB,
+  })
+  const explicitKeyPrefix = validated.idempotencyKeyPrefix
+  const requestSignature = canonicalRequestSignature({
+    volumeRef,
+    roleBindings,
+    parameters: { planA, planB },
+  })
 
-  if (rawInput.name !== undefined && containsLocalFilesystemPath(rawInput.name)) {
-    throw makeInvalidArg("name must not contain local filesystem paths.")
+  // Idempotent retry fast-path: return the previously persisted record without creating a duplicate upload session
+  if (explicitKeyPrefix && validated.persist !== false) {
+    const existing = await findExistingPersistedRunByKeyPrefix({
+      project,
+      explicitKeyPrefix,
+      expectedSignature: requestSignature,
+      expectedMeasurementArtifactId: validated.measurementArtifactId,
+      signal,
+    })
+    if (existing) {
+      return existing
+    }
   }
 
   // 1. Load pinned volume and extract RegularGrid + compute digest for Core verification
@@ -899,8 +1062,7 @@ export async function runLiverRemnantAb(
     )
   }
 
-  const keyPrefix =
-    rawInput.idempotencyKeyPrefix?.trim() || `mod-liver-ab-${makeRunNonce()}`
+  const keyPrefix = explicitKeyPrefix || `mod-liver-ab-${makeRunNonce()}`
   const executedOperations: StudyModuleOperationProvenance[] = []
   const derivedArtifactRefs: ArtifactRef[] = []
 
@@ -1071,7 +1233,7 @@ export async function runLiverRemnantAb(
         idempotencyKey: `${keyPrefix}:${slot}-plane-split`,
         signal,
       })
-      const splitRes = await splitHandle.waitForResult({ signal })
+      const splitRes = await awaitJobWithAbortCancel(splitHandle, signal)
       executedOperations.push({
         step: `${slot}.plane.splitByPlane`,
         operationId: "spatial.splitByPlane",
@@ -1254,13 +1416,6 @@ export async function runLiverRemnantAb(
     deltaBMinusA,
   }
 
-  const roleBindings = buildRoleBindings({
-    wholeLiver,
-    lesions,
-    planA,
-    planB,
-  })
-
   const baseRecord: LiverRemnantAbRunRecord = {
     schemaVersion: STUDY_MODULE_RECORD_SCHEMA_VERSION,
     moduleId: LIVER_REMNANT_AB_MODULE_ID,
@@ -1279,12 +1434,27 @@ export async function runLiverRemnantAb(
       executedOperations,
       derivedArtifactRefs,
       clinicalDisclaimer: SPLIT_CLINICAL_DISCLAIMER,
+      ...(explicitKeyPrefix ? { idempotencyKeyPrefix: explicitKeyPrefix } : {}),
     },
     createdAt: new Date().toISOString(),
   }
 
-  if (rawInput.persist === false) {
+  if (validated.persist === false) {
     return baseRecord
+  }
+
+  // Re-check before staging an upload session to guard against concurrent retries with the same keyPrefix
+  if (explicitKeyPrefix) {
+    const raced = await findExistingPersistedRunByKeyPrefix({
+      project,
+      explicitKeyPrefix,
+      expectedSignature: requestSignature,
+      expectedMeasurementArtifactId: validated.measurementArtifactId,
+      signal,
+    })
+    if (raced) {
+      return raced
+    }
   }
 
   // 6. Persist immutable StudyModuleRunRecord as Core "derived-measurement" artifact (zero SQLite migration)
@@ -1300,57 +1470,77 @@ export async function runLiverRemnantAb(
     },
   )
 
-  const submitHandle = await project.algorithm.submitResult({
-    upload: {
-      uploadSessionId: uploadSession.uploadSessionId,
-      fileName: stagedFile.file.fileName,
-      expectedSha256: stagedFile.file.sha256,
-      expectedByteLength: stagedFile.file.byteLength,
-    },
-    resultType: "derived-measurement",
-    declaredAlgorithm: {
-      algorithmName: `study-module.${LIVER_REMNANT_AB_MODULE_ID}`,
-      algorithmVersion: LIVER_REMNANT_AB_VERSION,
-      environment: "medical-spatial-study-modules",
-      parameters: {
-        moduleId: LIVER_REMNANT_AB_MODULE_ID,
-        moduleVersion: LIVER_REMNANT_AB_VERSION,
-        planAKind: planA.kind,
-        planBKind: planB.kind,
-        lesionSegmentCount: lesions?.segmentIds.length ?? 0,
+  try {
+    const submitHandle = await project.algorithm.submitResult({
+      upload: {
+        uploadSessionId: uploadSession.uploadSessionId,
+        fileName: stagedFile.file.fileName,
+        expectedSha256: stagedFile.file.sha256,
+        expectedByteLength: stagedFile.file.byteLength,
       },
-      description:
-        "Hepatic remnant A/B volumetric comparison composed via Medical Spatial public SDK.",
-    },
-    declaredInputs: {
-      sourceVolume: volumeRef,
-      sourceVolumeDigestSha256: volumeDigestSha256,
-      sourceSegmentation: wholeLiver.segmentation,
-      sourceSegmentationContentDigestSha256:
-        wholeLiverSegInfo.contentDigestSha256,
-    },
-    targetGrid: volumeGrid,
-    measurementPayload: {
-      format: "json",
-      measurementKind: STUDY_MODULE_MEASUREMENT_KIND,
-      unit: "mL",
-      ...(rawInput.measurementArtifactId
-        ? { measurementArtifactId: rawInput.measurementArtifactId }
-        : {}),
-    },
-    name:
-      rawInput.name?.trim() ||
-      `Liver Remnant A/B (${LIVER_REMNANT_AB_MODULE_ID})`,
-    idempotencyKey: `${keyPrefix}:persist-run`,
-    signal,
-  })
-  const submitRes = await submitHandle.waitForResult({ signal })
+      resultType: "derived-measurement",
+      declaredAlgorithm: {
+        algorithmName: `study-module.${LIVER_REMNANT_AB_MODULE_ID}`,
+        algorithmVersion: LIVER_REMNANT_AB_VERSION,
+        environment: "medical-spatial-study-modules",
+        parameters: {
+          moduleId: LIVER_REMNANT_AB_MODULE_ID,
+          moduleVersion: LIVER_REMNANT_AB_VERSION,
+          planAKind: planA.kind,
+          planBKind: planB.kind,
+          lesionSegmentCount: lesions?.segmentIds.length ?? 0,
+        },
+        description:
+          "Hepatic remnant A/B volumetric comparison composed via Medical Spatial public SDK.",
+      },
+      declaredInputs: {
+        sourceVolume: volumeRef,
+        sourceVolumeDigestSha256: volumeDigestSha256,
+        sourceSegmentation: wholeLiver.segmentation,
+        sourceSegmentationContentDigestSha256:
+          wholeLiverSegInfo.contentDigestSha256,
+      },
+      targetGrid: volumeGrid,
+      measurementPayload: {
+        format: "json",
+        measurementKind: STUDY_MODULE_MEASUREMENT_KIND,
+        unit: "mL",
+        ...(validated.measurementArtifactId
+          ? { measurementArtifactId: validated.measurementArtifactId }
+          : {}),
+      },
+      name:
+        validated.name ||
+        `Liver Remnant A/B (${LIVER_REMNANT_AB_MODULE_ID})`,
+      idempotencyKey: `${keyPrefix}:persist-run`,
+      signal,
+    })
+    const submitRes = await awaitJobWithAbortCancel(submitHandle, signal)
 
-  return {
-    ...baseRecord,
-    recordArtifactRef: {
-      id: submitRes.data.publishedArtifact.id,
-      revision: submitRes.data.publishedArtifact.revision,
-    },
+    return {
+      ...baseRecord,
+      recordArtifactRef: {
+        id: submitRes.data.publishedArtifact.id,
+        revision: submitRes.data.publishedArtifact.revision,
+      },
+    }
+  } catch (err) {
+    if (
+      explicitKeyPrefix &&
+      err instanceof MedicalSpatialApiError &&
+      err.code === "IDEMPOTENCY_CONFLICT"
+    ) {
+      const recovered = await findExistingPersistedRunByKeyPrefix({
+        project,
+        explicitKeyPrefix,
+        expectedSignature: requestSignature,
+        expectedMeasurementArtifactId: validated.measurementArtifactId,
+        signal,
+      })
+      if (recovered) {
+        return recovered
+      }
+    }
+    throw err
   }
 }
