@@ -198,10 +198,10 @@ export function createCoreViewerDataSource(
         computeAssetId = niftiParsed.data.computeAssetId
         defaultSlope = niftiParsed.data.rescaleSlope
         defaultIntercept = niftiParsed.data.rescaleIntercept
-        modality = niftiParsed.data.modality ?? "MR"
+        modality = niftiParsed.data.modality
         intensityUnit =
           niftiParsed.data.intensityUnit ??
-          (modality.toUpperCase() === "CT" ? "HU" : "arbitrary")
+          (modality && modality.toUpperCase() !== "CT" ? "arbitrary" : undefined)
         displayWindow =
           niftiParsed.data.displayWindow ??
           niftiParsed.data.intensityCalibration ??
