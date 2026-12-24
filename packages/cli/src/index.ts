@@ -110,10 +110,22 @@ import {
   createClient,
   isAsyncOperationResponse,
 } from "@medical-spatial/sdk"
+import {
+  MCP_EXCLUDED_OPERATIONS,
+  createMedicalMcpHandler,
+  runMedicalMcpStdioServer,
+} from "./mcp-server.js"
+
+export {
+  MCP_EXCLUDED_OPERATIONS,
+  createMedicalMcpHandler,
+  runMedicalMcpStdioServer,
+}
 
 export interface MedicalCliIo {
   stdout: (chunk: string) => void
   stderr: (chunk: string) => void
+  stdin?: NodeJS.ReadableStream
   env?: NodeJS.ProcessEnv
   fetch?: typeof globalThis.fetch
   spawn?: (
@@ -179,6 +191,7 @@ Commands:
   comment reassign-delivery             Atomically reassign a pending delivery (or return existing progress if claimed/replied)
   comment inspect-delivery              Inspect a comment delivery's lifecycle status, claim receipt, and linked replies
   comment list-deliveries               List spatial comment deliveries in a project (filterable by status/session/comment)
+  comment wait-delivery                 Wait until a pending/claimed delivery appears for --session (or timeout cleanly)
   comment cancel-delivery               Cancel a pending/claimed comment delivery and revoke its associated grant
   history diff                          Compute exact per-segment voxel and volume diff between two pinned revisions
   history restore                       Restore an older pinned revision into an open draft as a new child revision
@@ -217,8 +230,9 @@ Commands:
   artifacts list                        List authorized artifacts with pagination and optional kind/project filter
   artifacts get <artifactId>@<rev>      Inspect a pinned immutable artifact revision
   assets read <assetId>                 Read authorized asset bytes (supports HTTP Range and --out)
-  operations list [--authorized]        List registered operations (or only operations authorized for caller & active grant)
-  operations describe <id>              Inspect runtime schema, permissions, and parameters for an operation
+  operations list [--authorized]        List registered operations (supports --summary, --ids-only, --ids <csv>)
+  operations describe <id>              Inspect runtime schema, permissions, and parameters (supports --input-only)
+  mcp serve                             Run lightweight JSON-RPC 2.0 stdio MCP server exposing progressive Core tools
   run create                            Create a pinned Research Run (project, initiator, input revisions, budget, optional comment)
   run record-step                       Record a monotonic ordered step event on an active Research Run
   run complete                          Complete a Research Run with explicit status & terminal reason (never mutates approvedHead)
@@ -349,13 +363,25 @@ const COMMAND_HELP_SECTIONS: Readonly<Record<string, string>> = {
   operations: `Usage: medical operations <list|describe> [options]
 
 Subcommands:
-  operations list [--authorized]        List all registered operations (or only caller/grant-authorized operations with --authorized)
-  operations describe <operationId>     Print input/output JSON Schema, permissions, and idempotency requirements
+  operations list [--authorized] [--summary|--ids-only] [--ids <csv>]
+                                        List registered or authorized operations (use --summary or --ids-only for compact discovery)
+  operations describe <operationId> [--input-only]
+                                        Print input/output JSON Schema, permissions, and idempotency (--input-only omits outputJsonSchema)
 
 Examples:
-  medical operations list --authorized --workspace <wsId> --json
+  medical operations list --authorized --summary --workspace <wsId> --json
+  medical operations list --authorized --ids-only --workspace <wsId> --json
+  medical operations describe image.slice --input-only --json
   medical operations describe observation.bundle --json
-  medical operations describe annotation.applyStroke --json
+`,
+  mcp: `Usage: medical mcp serve [options]
+
+Subcommands:
+  mcp serve                             Start a local loopback-authenticated JSON-RPC 2.0 stdio MCP bridge over Core
+
+Notes:
+  - Strictly requires a loopback Core URL (MS_SERVICE_URL / --url).
+  - Honors caller principal permissions and strictly excludes human-only review approval / workspace admin operations.
 `,
   comment: `Usage: medical comment <subcommand> [options]
 
@@ -371,6 +397,7 @@ Subcommands:
   comment reassign-delivery             Reassign pending delivery to a new session (--delivery <id> --target-session <id>)
   comment inspect-delivery              Inspect delivery status, claim receipt, and linked replies
   comment list-deliveries               List deliveries (filter by --comment, --status, --session, --intent)
+  comment wait-delivery                 Wait for a pending/claimed delivery for --session [--timeout <sec>] [--poll-ms <ms>]
   comment cancel-delivery               Cancel pending/claimed delivery and revoke its grant
 `,
   observation: `Usage: medical observation bundle [options]
@@ -1201,6 +1228,12 @@ export async function runMedicalCli(
         help: { type: "boolean", short: "h" },
         json: { type: "boolean" },
         authorized: { type: "boolean" },
+        "ids-only": { type: "boolean" },
+        summary: { type: "boolean" },
+        "input-only": { type: "boolean" },
+        ids: { type: "string" },
+        timeout: { type: "string" },
+        "poll-ms": { type: "string" },
         url: { type: "string" },
         token: { type: "string" },
         workspace: { type: "string" },
@@ -5643,8 +5676,86 @@ export async function runMedicalCli(
       const sub = positionals[1]
       if (sub === "list") {
         const authorizedOnly = Boolean(values.authorized)
+        const idsOnly = Boolean(values["ids-only"])
+        const summaryMode = Boolean(values.summary)
+        const idsFilter = values.ids?.trim()
+          ? values.ids
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+
+        if (idsOnly) {
+          const ops = await client.listOperationsSummary({
+            authorizedOnly,
+            workspaceId: authorizedOnly ? workspaceId : undefined,
+            ids: idsFilter,
+          })
+          const operationIds = ops.map((op) => op.id)
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "operations.list",
+                  data: {
+                    ...(authorizedOnly ? { authorizedOnly: true } : {}),
+                    view: "ids-only",
+                    count: operationIds.length,
+                    operationIds,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            for (const id of operationIds) {
+              io.stdout(`${id}\n`)
+            }
+          }
+          return 0
+        }
+
+        if (summaryMode) {
+          const operations = await client.listOperationsSummary({
+            authorizedOnly,
+            workspaceId: authorizedOnly ? workspaceId : undefined,
+            ids: idsFilter,
+          })
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "operations.list",
+                  data: {
+                    ...(authorizedOnly ? { authorizedOnly: true } : {}),
+                    view: "summary",
+                    operations,
+                  },
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            for (const op of operations) {
+              io.stdout(
+                `${op.id}@${op.version} [${op.mode}/${op.effect}] perms=[${op.permissions.join(",")}] — ${op.description}\n`,
+              )
+            }
+          }
+          return 0
+        }
+
         const operations = await client.listOperations(
-          authorizedOnly ? { authorizedOnly: true, workspaceId } : undefined,
+          authorizedOnly || idsFilter
+            ? {
+                ...(authorizedOnly ? { authorizedOnly: true, workspaceId } : {}),
+                ...(idsFilter ? { ids: idsFilter } : {}),
+              }
+            : undefined,
         )
         if (jsonMode) {
           io.stdout(
@@ -5682,9 +5793,23 @@ export async function runMedicalCli(
           })
         }
         const descriptor = await client.describeOperation(opId)
+        const inputOnly = Boolean(values["input-only"])
         if (jsonMode) {
+          const data = inputOnly
+            ? {
+                schemaVersion: descriptor.schemaVersion,
+                id: descriptor.id,
+                version: descriptor.version,
+                description: descriptor.description,
+                mode: descriptor.mode,
+                effect: descriptor.effect,
+                permissions: descriptor.permissions,
+                idempotencyRequired: descriptor.idempotencyRequired,
+                inputJsonSchema: descriptor.inputJsonSchema,
+              }
+            : descriptor
           io.stdout(
-            `${JSON.stringify({ ok: true, operationId: "operations.describe", data: descriptor }, null, 2)}\n`,
+            `${JSON.stringify({ ok: true, operationId: "operations.describe", data }, null, 2)}\n`,
           )
         } else {
           io.stdout(formatOperationHelpText(descriptor))
@@ -5695,6 +5820,27 @@ export async function runMedicalCli(
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
         message: `Unknown operations subcommand "${sub ?? ""}". Expected "list" or "describe".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "mcp") {
+      const sub = positionals[1]
+      if (sub === "serve") {
+        const stdinStream = io.stdin ?? process.stdin
+        return runMedicalMcpStdioServer({
+          client,
+          workspaceId,
+          projectId,
+          stdin: stdinStream,
+          stdout: io.stdout,
+          stderr: io.stderr,
+        })
+      }
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown mcp subcommand "${sub ?? ""}". Expected "serve".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -9000,6 +9146,126 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "wait-delivery") {
+        const sessionId =
+          values.session?.trim() ||
+          values["target-session"]?.trim() ||
+          positionals[2]?.trim()
+        if (!sessionId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--session <sessionId>" is required for "medical comment wait-delivery".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const timeoutSec =
+          values.timeout !== undefined
+            ? parseFiniteNumArg(values.timeout, "timeout")
+            : 30
+        if (timeoutSec <= 0 || timeoutSec > 3600) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--timeout" must be a finite number in (0, 3600] seconds.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const pollMs =
+          values["poll-ms"] !== undefined
+            ? parseIntArg(values["poll-ms"], "poll-ms")
+            : 250
+        if (pollMs < 10 || pollMs > 60_000) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: 'Flag "--poll-ms" must be an integer in [10, 60000] milliseconds.',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+
+        const intentFilter = values.intent?.trim()
+          ? (CommentDispatchIntentSchema.parse(
+              values.intent.trim(),
+            ) as CommentDispatchIntent)
+          : undefined
+        const commentFilter = values.comment?.trim() || undefined
+
+        const startedAt = Date.now()
+        const deadline = startedAt + Math.round(timeoutSec * 1000)
+        let pollCount = 0
+        let matchedItem:
+          | Awaited<ReturnType<typeof projectClient.comments.listDeliveries>>["items"][number]
+          | null = null
+
+        while (true) {
+          pollCount += 1
+          const pending = await projectClient.comments.listDeliveries({
+            commentId: commentFilter,
+            deliveryStatus: "pending",
+            targetSessionId: sessionId,
+            intent: intentFilter,
+          })
+          if (pending.items.length > 0) {
+            matchedItem = pending.items[0] ?? null
+            break
+          }
+
+          const claimed = await projectClient.comments.listDeliveries({
+            commentId: commentFilter,
+            deliveryStatus: "claimed",
+            claimedBySessionId: sessionId,
+            intent: intentFilter,
+          })
+          if (claimed.items.length > 0) {
+            matchedItem = claimed.items[0] ?? null
+            break
+          }
+
+          const remainingMs = deadline - Date.now()
+          if (remainingMs <= 0) break
+          await new Promise((resolveSleep) =>
+            setTimeout(resolveSleep, Math.min(pollMs, remainingMs)),
+          )
+        }
+
+        const waitedMs = Math.max(0, Date.now() - startedAt)
+        const matched = matchedItem !== null
+        const data = {
+          matched,
+          timedOut: !matched,
+          sessionId,
+          waitedMs,
+          pollCount,
+          item: matchedItem,
+          delivery: matchedItem?.delivery ?? null,
+        }
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "comment.waitDelivery",
+                data,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else if (matchedItem) {
+          io.stdout(
+            `Delivery ${matchedItem.delivery.deliveryId} ready (status=${matchedItem.delivery.deliveryStatus}, comment=${matchedItem.delivery.commentId}, intent=${matchedItem.delivery.intent}, waited=${waitedMs}ms)\n`,
+          )
+        } else {
+          io.stdout(
+            `Timed out after ${waitedMs}ms waiting for delivery for session "${sessionId}".\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "cancel-delivery") {
         const deliveryId =
           values.delivery?.trim() ||
@@ -9047,7 +9313,7 @@ export async function runMedicalCli(
 
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", "resolve", "claim-delivery", "reassign-delivery", "inspect-delivery", "list-deliveries", or "cancel-delivery".`,
+        message: `Unknown comment subcommand "${sub ?? ""}". Expected "create", "send", "inspect", "list", "relocate", "reply", "resolve", "claim-delivery", "reassign-delivery", "inspect-delivery", "list-deliveries", "wait-delivery", or "cancel-delivery".`,
         httpStatus: 400,
         retryable: false,
       })

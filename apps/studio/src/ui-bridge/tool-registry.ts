@@ -8,6 +8,8 @@ import type {
 import type {
   ArtifactRef,
   CommentEvidenceRef,
+  DistanceDefinition,
+  DistancePointOperand,
   ExecEnvironmentLock,
   ExecExpectedOutputs,
   ExecInputScopeInput,
@@ -18,6 +20,7 @@ import type {
   ObservationBundleMode,
   ObservationPlane,
   PatchEncoding,
+  SurfaceDistanceApproximationMode,
   Vec3,
   VerificationEvidenceBundle,
   VerificationPillarName,
@@ -33,6 +36,7 @@ import {
   type StudioTaskAuthorizationScope,
 } from "./contracts"
 import type { StudioLiveUiBridge } from "./live-ui-bridge"
+import { getStudioToolSchemaCatalog } from "./tool-schemas"
 
 export interface StudioPiToolRegistryMetrics {
   observationCalls: number
@@ -45,6 +49,10 @@ export interface StudioPiToolRegistryMetrics {
   execRunCalls: number
   execAuthorizationRequests: number
   excludedToolRejections: number
+  discoveryPayloadBytes: number
+  toolPromptBytes: number
+  discoveryRoundTrips: number
+  invalidArgRetries: number
 }
 
 export interface StudioPiToolRegistryOptions {
@@ -74,12 +82,39 @@ export interface StudioPiToolRegistryHandle {
   readonly port: HostToolRegistryPort
   readonly getMetrics: () => StudioPiToolRegistryMetrics
   readonly resetMetrics: () => void
+  readonly invalidateDiscoveryCache: () => void
   readonly listExcludedToolNames: () => readonly string[]
   readonly checkCoreReceiptForIdempotencyKey: (
     toolName: string,
     idempotencyKey: string,
     contextArgs?: Record<string, unknown>,
   ) => Promise<StudioCoreReceiptPrecheckRecord>
+}
+
+const utf8Encoder = new TextEncoder()
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength
+}
+
+function isPermissionOrAuthError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const rec = err as { code?: unknown; httpStatus?: unknown; status?: unknown }
+  if (rec.httpStatus === 401 || rec.httpStatus === 403) return true
+  if (rec.status === 401 || rec.status === 403) return true
+  return rec.code === "PERMISSION_DENIED" || rec.code === "UNAUTHORIZED"
+}
+
+function isSameArtifactRef(a: ArtifactRef, b: ArtifactRef): boolean {
+  return a.id === b.id && a.revision === b.revision
+}
+
+function isFiniteVec3(value: unknown): value is Vec3 {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((n) => typeof n === "number" && Number.isFinite(n))
+  )
 }
 
 function asArtifactRef(value: unknown, fallback?: ArtifactRef | null): ArtifactRef {
@@ -206,6 +241,142 @@ export function createStudioPiToolRegistry(
     execRunCalls: 0,
     execAuthorizationRequests: 0,
     excludedToolRejections: 0,
+    discoveryPayloadBytes: 0,
+    toolPromptBytes: 0,
+    discoveryRoundTrips: 0,
+    invalidArgRetries: 0,
+  }
+
+  const discoveryCache = new Map<string, Set<string> | null>()
+  const schemaCatalog = getStudioToolSchemaCatalog()
+
+  const withSchemaMeta = (
+    schemaKey: string,
+    tool: HostToolDefinition,
+  ): HostToolDefinition => {
+    const meta = schemaCatalog[schemaKey]
+    if (!meta) return tool
+    return {
+      ...tool,
+      parameters: meta.parameters,
+      ...(meta.hostBoundFields ? { hostBoundFields: meta.hostBoundFields } : {}),
+      ...(meta.units ? { units: meta.units } : {}),
+      ...(meta.coreOperationId ? { coreOperationId: meta.coreOperationId } : {}),
+      actionKind: meta.actionKind,
+    }
+  }
+
+  const invalidateDiscoveryCache = () => {
+    discoveryCache.clear()
+  }
+
+  function assertHostPinnedArtifactRef(
+    value: unknown,
+    expectedRef: ArtifactRef,
+    toolName: string,
+    fieldName: string,
+  ): void {
+    if (value === undefined) return
+    const requested =
+      value &&
+      typeof value === "object" &&
+      typeof (value as ArtifactRef).id === "string" &&
+      typeof (value as ArtifactRef).revision === "number"
+        ? (value as ArtifactRef)
+        : null
+    if (!requested || !isSameArtifactRef(requested, expectedRef)) {
+      metrics.invalidArgRetries += 1
+      throw new StudioUiBridgeError(
+        "SCOPE_VERIFICATION_FAILED",
+        `${toolName} ${fieldName} is host-bound and cannot override pinnedVolumeRef.`,
+        { toolName, fieldName, pinnedVolumeRef: expectedRef },
+      )
+    }
+  }
+
+  /**
+   * Stage 1 progressive discovery: fetches compact authorized operation IDs via
+   * `workspace.inspect` (falling back to `project.inspect` when principal lacks
+   * `workspace:read`), cached per `(workspaceId, projectId, epoch, taskIntent)`.
+   */
+  async function discoverAuthorizedOperationIds(
+    scope: StudioTaskAuthorizationScope,
+  ): Promise<Set<string> | null> {
+    const cacheKey = `${scope.workspaceId}::${scope.projectId}::${scope.authorizationEpoch}::${scope.taskIntent}`
+    if (discoveryCache.has(cacheKey)) {
+      return discoveryCache.get(cacheKey) ?? null
+    }
+
+    const clientAny = options.client as {
+      workspaceInspect?: (opts?: {
+        workspaceId?: string
+        includeJobs?: boolean
+        projectLimit?: number
+      }) => Promise<{ availableOperationIds?: readonly string[] }>
+    }
+
+    let triedWorkspaceInspect = false
+    if (typeof clientAny.workspaceInspect === "function") {
+      triedWorkspaceInspect = true
+      metrics.discoveryRoundTrips += 1
+      try {
+        const inspected = await clientAny.workspaceInspect({
+          workspaceId: scope.workspaceId,
+          includeJobs: false,
+          projectLimit: 1,
+        })
+        metrics.discoveryPayloadBytes += utf8ByteLength(
+          JSON.stringify(inspected),
+        )
+        const ids = Array.isArray(inspected.availableOperationIds)
+          ? new Set(inspected.availableOperationIds)
+          : null
+        discoveryCache.set(cacheKey, ids)
+        return ids
+      } catch (err) {
+        if (!isPermissionOrAuthError(err)) {
+          throw err
+        }
+      }
+    }
+
+    const pc = projectClient(scope) as unknown as {
+      inspect?: (opts?: {
+        limit?: number
+      }) => Promise<{ availableOperationIds?: readonly string[] }>
+    }
+    if (typeof pc.inspect === "function") {
+      metrics.discoveryRoundTrips += 1
+      try {
+        const inspected = await pc.inspect({ limit: 1 })
+        metrics.discoveryPayloadBytes += utf8ByteLength(
+          JSON.stringify(inspected),
+        )
+        const ids = Array.isArray(inspected.availableOperationIds)
+          ? new Set(inspected.availableOperationIds)
+          : null
+        discoveryCache.set(cacheKey, ids)
+        return ids
+      } catch (err) {
+        if (isPermissionOrAuthError(err)) {
+          const empty = new Set<string>()
+          discoveryCache.set(cacheKey, empty)
+          return empty
+        }
+        throw err
+      }
+    }
+
+    if (triedWorkspaceInspect) {
+      // workspace.inspect denied and no project.inspect available -> fail closed
+      const empty = new Set<string>()
+      discoveryCache.set(cacheKey, empty)
+      return empty
+    }
+
+    // Minimal unit-test client stub without inspect methods
+    discoveryCache.set(cacheKey, null)
+    return null
   }
 
   const projectClient = (scope: StudioTaskAuthorizationScope) =>
@@ -599,12 +770,68 @@ export function createStudioPiToolRegistry(
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
-          const pc = projectClient(scope)
+          assertHostPinnedArtifactRef(
+            args.volume,
+            scope.pinnedVolumeRef,
+            "image.slice",
+            "volume",
+          )
+          const rawPlane = args.plane ?? "axial"
+          if (
+            rawPlane !== "axial" &&
+            rawPlane !== "coronal" &&
+            rawPlane !== "sagittal"
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "plane" must be "axial", "coronal", or "sagittal".',
+              { toolName: "image.slice", plane: rawPlane },
+            )
+          }
           const sliceIndex =
-            typeof args.sliceIndex === "number" ? args.sliceIndex : 0
+            args.sliceIndex === undefined ? 0 : args.sliceIndex
+          if (
+            typeof sliceIndex !== "number" ||
+            !Number.isInteger(sliceIndex) ||
+            sliceIndex < 0
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "sliceIndex" must be a non-negative integer (0-based voxel index).',
+              { toolName: "image.slice", sliceIndex },
+            )
+          }
+          if (
+            args.windowWidth !== undefined &&
+            (typeof args.windowWidth !== "number" ||
+              !Number.isFinite(args.windowWidth) ||
+              args.windowWidth <= 0)
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "windowWidth" must be a finite positive number (HU).',
+              { toolName: "image.slice", windowWidth: args.windowWidth },
+            )
+          }
+          if (
+            args.windowLevel !== undefined &&
+            (typeof args.windowLevel !== "number" ||
+              !Number.isFinite(args.windowLevel))
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "windowLevel" must be a finite number (HU).',
+              { toolName: "image.slice", windowLevel: args.windowLevel },
+            )
+          }
+          const pc = projectClient(scope)
           const out = await pc.observations.slice({
-            volume: asArtifactRef(args.volume, scope.pinnedVolumeRef),
-            plane: (args.plane as ObservationPlane | undefined) ?? "axial",
+            volume: scope.pinnedVolumeRef,
+            plane: rawPlane,
             sliceIndex,
             ...(typeof args.windowWidth === "number"
               ? { windowWidth: args.windowWidth }
@@ -807,10 +1034,34 @@ export function createStudioPiToolRegistry(
               { toolName: "comment.reply", taskIntent: scope.taskIntent },
             )
           }
+          if (
+            scope.taskIntent === "ask" &&
+            (args.candidate !== undefined ||
+              args.reviewId !== undefined ||
+              args.linkedReviewId !== undefined)
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              'comment.reply with taskIntent="ask" forbids candidate, reviewId, and linkedReviewId.',
+              { toolName: "comment.reply", taskIntent: scope.taskIntent },
+            )
+          }
+          if (
+            scope.commentId !== null &&
+            typeof args.commentId === "string" &&
+            args.commentId !== scope.commentId
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "comment.reply commentId is host-bound and cannot target another comment.",
+              { toolName: "comment.reply" },
+            )
+          }
           const commentId =
-            typeof args.commentId === "string"
-              ? args.commentId
-              : scope.commentId
+            scope.commentId ??
+            (typeof args.commentId === "string" ? args.commentId : null)
           if (!commentId) {
             throw new StudioUiBridgeError(
               "SCOPE_VERIFICATION_FAILED",
@@ -828,19 +1079,31 @@ export function createStudioPiToolRegistry(
               observationSummary: `Replayed existing Core receipt for comment.reply (${ctx.idempotencyKey})`,
             }
           }
+          const resolvedReviewId =
+            typeof args.reviewId === "string"
+              ? args.reviewId
+              : typeof args.linkedReviewId === "string"
+                ? args.linkedReviewId
+                : undefined
+          const resolvedNoChange =
+            typeof args.noChangeNeeded === "boolean"
+              ? args.noChangeNeeded
+              : typeof args.noChangeConclusion === "boolean"
+                ? args.noChangeConclusion
+                : undefined
           const pc = projectClient(scope)
           const out = await pc.comments.reply({
             commentId,
             replyId: `reply-${ctx.idempotencyKey}`,
-            ...(typeof args.commentGrantId === "string"
-              ? { commentGrantId: args.commentGrantId }
-              : scope.commentGrantId
-                ? { commentGrantId: scope.commentGrantId }
+            ...(scope.commentGrantId
+              ? { commentGrantId: scope.commentGrantId }
+              : typeof args.commentGrantId === "string"
+                ? { commentGrantId: args.commentGrantId }
                 : {}),
-            ...(typeof args.deliveryId === "string"
-              ? { deliveryId: args.deliveryId }
-              : scope.deliveryId
-                ? { deliveryId: scope.deliveryId }
+            ...(scope.deliveryId
+              ? { deliveryId: scope.deliveryId }
+              : typeof args.deliveryId === "string"
+                ? { deliveryId: args.deliveryId }
                 : {}),
             sessionId: scope.sessionId,
             message:
@@ -853,14 +1116,14 @@ export function createStudioPiToolRegistry(
             ...(Array.isArray(args.evidenceRefs)
               ? { evidenceRefs: args.evidenceRefs as CommentEvidenceRef[] }
               : {}),
-            ...(args.candidate
+            ...(scope.taskIntent === "edit" && args.candidate
               ? { candidate: asArtifactRef(args.candidate) }
               : {}),
-            ...(typeof args.reviewId === "string"
-              ? { reviewId: args.reviewId }
+            ...(scope.taskIntent === "edit" && resolvedReviewId
+              ? { reviewId: resolvedReviewId }
               : {}),
-            ...(typeof args.noChangeNeeded === "boolean"
-              ? { noChangeNeeded: args.noChangeNeeded }
+            ...(resolvedNoChange !== undefined
+              ? { noChangeNeeded: resolvedNoChange }
               : {}),
             idempotencyKey: ctx.idempotencyKey,
           })
@@ -887,6 +1150,37 @@ export function createStudioPiToolRegistry(
             output: out,
             externalReceiptId: out.receipt.operationId,
             observationSummary: `Posted comment reply ${out.reply.replyId}`,
+          }
+        },
+      },
+      {
+        name: "spatial.inspectDistance",
+        description:
+          "Inspect a pinned spatial.distance measurement artifact, endpoints, units, and live staleness diagnostics.",
+        sideEffectKind: "read",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          let measurement: ArtifactRef
+          try {
+            measurement = asArtifactRef(args.measurement)
+          } catch {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'spatial.inspectDistance requires "measurement" as { id, revision }.',
+              { toolName: "spatial.inspectDistance" },
+            )
+          }
+          const pc = projectClient(scope)
+          const out = await pc.spatial.inspectDistance(measurement)
+          metrics.observationCalls += 1
+          return {
+            output: out,
+            externalReceiptId: `${measurement.id}@${measurement.revision}`,
+            observationSummary: `Inspected distance ${measurement.id}@${measurement.revision} (${out.distanceMm} mm)`,
           }
         },
       },
@@ -925,6 +1219,278 @@ export function createStudioPiToolRegistry(
 
   function buildEditTools(): HostToolDefinition[] {
     return [
+      {
+        name: "annotation.createPoint",
+        description:
+          "Save a named patient-LPS 3D point landmark anchored to the pinned volume.",
+        sideEffectKind: "write",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent !== "edit") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `annotation.createPoint requires taskIntent="edit" (current: "${scope.taskIntent}").`,
+            )
+          }
+          assertHostPinnedArtifactRef(
+            args.referenceArtifact,
+            scope.pinnedVolumeRef,
+            "annotation.createPoint",
+            "referenceArtifact",
+          )
+          if (
+            scope.frameId &&
+            typeof args.frameId === "string" &&
+            args.frameId !== scope.frameId
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "annotation.createPoint frameId is host-bound and cannot target another frame.",
+              { toolName: "annotation.createPoint" },
+            )
+          }
+          const label = typeof args.label === "string" ? args.label.trim() : ""
+          if (!label || !isFiniteVec3(args.pointLPS)) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'annotation.createPoint requires non-empty "label" and 3-element finite "pointLPS" in mm.',
+              { toolName: "annotation.createPoint" },
+            )
+          }
+          const precheck = await checkCoreReceiptForIdempotencyKey(
+            "annotation.createPoint",
+            ctx.idempotencyKey,
+          )
+          if (precheck.foundInCore) {
+            return {
+              output: precheck.output,
+              externalReceiptId: precheck.externalReceiptId,
+              observationSummary: `Replayed existing Core receipt for annotation.createPoint (${ctx.idempotencyKey})`,
+            }
+          }
+          const pc = projectClient(scope)
+          const res = await pc.annotations.createPoint({
+            label,
+            pointLPS: args.pointLPS,
+            referenceArtifact: scope.pinnedVolumeRef,
+            ...(scope.frameId ? { frameId: scope.frameId } : {}),
+            ...(typeof args.segmentId === "string"
+              ? { segmentId: args.segmentId }
+              : {}),
+            ...(typeof args.description === "string"
+              ? { description: args.description }
+              : {}),
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            idempotencyKey: ctx.idempotencyKey,
+          })
+          metrics.coreWriteCalls += 1
+          if (res.replayed) metrics.coreDuplicateWriteCalls += 1
+          const receiptId =
+            res.receipt?.operationId ??
+            `${res.annotation.id}@${res.annotation.revision}`
+          await recordRunStepBestEffort(scope, {
+            idempotencyKey: ctx.idempotencyKey,
+            operationId: "annotation.createPoint",
+            stepParams: {
+              label,
+              annotation: res.annotation,
+              pointLPS: args.pointLPS,
+            },
+            inputs: [scope.pinnedVolumeRef],
+            outputs: [res.annotation],
+            receiptOperationId: receiptId,
+          })
+          await options.onAfterCoreWriteBeforePiPersist?.({
+            toolName: "annotation.createPoint",
+            idempotencyKey: ctx.idempotencyKey,
+            externalReceiptId: receiptId,
+            output: res.output,
+          })
+          return {
+            output: res.output,
+            externalReceiptId: receiptId,
+            observationSummary: `Created LPS landmark ${res.annotation.id}@${res.annotation.revision} ("${label}")`,
+          }
+        },
+      },
+      {
+        name: "spatial.distance",
+        description:
+          "Compute Euclidean point-to-point or continuous surface-to-surface physical distance (mm).",
+        sideEffectKind: "compute",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent !== "edit") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `spatial.distance requires taskIntent="edit" (current: "${scope.taskIntent}").`,
+            )
+          }
+          const definition = args.definition
+          if (
+            definition !== "point-to-point" &&
+            definition !== "surface-to-surface"
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'spatial.distance "definition" must be "point-to-point" or "surface-to-surface".',
+              { toolName: "spatial.distance" },
+            )
+          }
+
+          const bindPointOperand = (
+            raw: unknown,
+            fieldName: string,
+          ): DistancePointOperand => {
+            if (!raw || typeof raw !== "object") {
+              metrics.invalidArgRetries += 1
+              throw new StudioUiBridgeError(
+                "INVALID_TOOL_ARGUMENTS",
+                `spatial.distance "${fieldName}" is required for point-to-point distance.`,
+                { toolName: "spatial.distance", fieldName },
+              )
+            }
+            const obj = raw as Record<string, unknown>
+            if (obj.kind === "landmark") {
+              return {
+                kind: "landmark",
+                annotation: asArtifactRef(obj.annotation),
+              }
+            }
+            if (obj.kind === "inline") {
+              if (!isFiniteVec3(obj.pointLPS)) {
+                metrics.invalidArgRetries += 1
+                throw new StudioUiBridgeError(
+                  "INVALID_TOOL_ARGUMENTS",
+                  `spatial.distance "${fieldName}.pointLPS" must be 3 finite numbers in mm.`,
+                  { toolName: "spatial.distance", fieldName },
+                )
+              }
+              if (
+                scope.frameId &&
+                typeof obj.frameId === "string" &&
+                obj.frameId !== scope.frameId
+              ) {
+                metrics.invalidArgRetries += 1
+                throw new StudioUiBridgeError(
+                  "SCOPE_VERIFICATION_FAILED",
+                  `spatial.distance "${fieldName}.frameId" does not match host-bound frameId.`,
+                  { toolName: "spatial.distance", fieldName },
+                )
+              }
+              const resolvedFrameId =
+                scope.frameId ??
+                (typeof obj.frameId === "string" ? obj.frameId : null)
+              if (!resolvedFrameId) {
+                metrics.invalidArgRetries += 1
+                throw new StudioUiBridgeError(
+                  "SCOPE_VERIFICATION_FAILED",
+                  `spatial.distance "${fieldName}" requires a host-bound frameId or landmark reference.`,
+                  { toolName: "spatial.distance", fieldName },
+                )
+              }
+              return {
+                kind: "inline",
+                pointLPS: obj.pointLPS,
+                frameId: resolvedFrameId,
+                ...(typeof obj.label === "string" ? { label: obj.label } : {}),
+              }
+            }
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              `spatial.distance "${fieldName}.kind" must be "landmark" or "inline".`,
+              { toolName: "spatial.distance", fieldName },
+            )
+          }
+
+          const pointA =
+            definition === "point-to-point"
+              ? bindPointOperand(args.pointA, "pointA")
+              : undefined
+          const pointB =
+            definition === "point-to-point"
+              ? bindPointOperand(args.pointB, "pointB")
+              : undefined
+          const meshA =
+            definition === "surface-to-surface"
+              ? asArtifactRef(args.meshA)
+              : undefined
+          const meshB =
+            definition === "surface-to-surface"
+              ? asArtifactRef(args.meshB)
+              : undefined
+
+          const precheck = await checkCoreReceiptForIdempotencyKey(
+            "spatial.distance",
+            ctx.idempotencyKey,
+          )
+          if (precheck.foundInCore) {
+            return {
+              output: precheck.output,
+              externalReceiptId: precheck.externalReceiptId,
+              observationSummary: `Replayed existing Core receipt for spatial.distance (${ctx.idempotencyKey})`,
+            }
+          }
+
+          const pc = projectClient(scope)
+          const handle = await pc.spatial.distance({
+            definition: definition as DistanceDefinition,
+            ...(pointA ? { pointA } : {}),
+            ...(pointB ? { pointB } : {}),
+            ...(meshA ? { meshA } : {}),
+            ...(meshB ? { meshB } : {}),
+            ...(typeof args.approximationMode === "string"
+              ? {
+                  approximationMode:
+                    args.approximationMode as SurfaceDistanceApproximationMode,
+                }
+              : {}),
+            ...(typeof args.rejectStaleSources === "boolean"
+              ? { rejectStaleSources: args.rejectStaleSources }
+              : {}),
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            idempotencyKey: ctx.idempotencyKey,
+          })
+          const completed = await handle.waitForResult()
+          metrics.coreWriteCalls += 1
+          if (completed.replayed) metrics.coreDuplicateWriteCalls += 1
+          const receiptId =
+            completed.receipt?.operationId ??
+            `${completed.output.measurement.id}@${completed.output.measurement.revision}`
+          await recordRunStepBestEffort(scope, {
+            idempotencyKey: ctx.idempotencyKey,
+            operationId: "spatial.distance",
+            stepParams: {
+              definition,
+              measurement: completed.output.measurement,
+              distanceMm: completed.output.distanceMm,
+            },
+            outputs: [completed.output.measurement],
+            receiptOperationId: receiptId,
+          })
+          await options.onAfterCoreWriteBeforePiPersist?.({
+            toolName: "spatial.distance",
+            idempotencyKey: ctx.idempotencyKey,
+            externalReceiptId: receiptId,
+            output: completed.output,
+          })
+          return {
+            output: completed.output,
+            externalReceiptId: receiptId,
+            observationSummary: `Computed ${definition} distance ${completed.output.distanceMm} mm (${completed.output.measurement.id}@${completed.output.measurement.revision})`,
+          }
+        },
+      },
       {
         name: "draft.create",
         description:
@@ -1513,13 +2079,15 @@ export function createStudioPiToolRegistry(
     ]
   }
 
-  function resolveAuthorizedToolMap(
+  async function resolveAuthorizedToolMap(
     hostScope: HostSessionScope,
-  ): Map<string, HostToolDefinition> {
+  ): Promise<Map<string, HostToolDefinition>> {
     const taskScope = options.getTaskScope()
     assertScopeMatchesHostSession(taskScope, hostScope)
 
-    const tools: HostToolDefinition[] = buildReadTools().filter(
+    const authorizedOpIds = await discoverAuthorizedOperationIds(taskScope)
+
+    const rawTools: HostToolDefinition[] = buildReadTools().filter(
       (tool) =>
         !(
           taskScope.taskIntent === "readonly_replay" &&
@@ -1527,31 +2095,55 @@ export function createStudioPiToolRegistry(
         ),
     )
     if (taskScope.taskIntent === "edit") {
-      tools.push(...buildEditTools())
+      rawTools.push(...buildEditTools())
     }
     if (taskScope.allowLiveUiActions) {
-      tools.push(...buildLiveUiTools())
+      rawTools.push(...buildLiveUiTools())
     }
 
     const map = new Map<string, HostToolDefinition>()
-    for (const tool of tools) {
-      assertAgentToolNotExcluded(tool.name)
-      map.set(tool.name, tool)
+    for (const rawTool of rawTools) {
+      assertAgentToolNotExcluded(rawTool.name)
+      const schemaKey =
+        rawTool.name === "comment.reply"
+          ? taskScope.taskIntent === "edit"
+            ? "comment.reply:edit"
+            : "comment.reply:ask"
+          : rawTool.name
+      const enriched = withSchemaMeta(schemaKey, rawTool)
+      if (
+        authorizedOpIds !== null &&
+        enriched.coreOperationId !== undefined &&
+        !authorizedOpIds.has(enriched.coreOperationId)
+      ) {
+        continue
+      }
+      map.set(enriched.name, enriched)
     }
     return map
   }
 
   const port: HostToolRegistryPort = {
     async listTools(hostScope) {
-      const map = resolveAuthorizedToolMap(hostScope)
-      return Array.from(map.values())
+      const map = await resolveAuthorizedToolMap(hostScope)
+      const tools = Array.from(map.values())
+      const serializedDescriptors = tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+        ...(tool.units !== undefined ? { units: tool.units } : {}),
+      }))
+      metrics.toolPromptBytes = utf8ByteLength(
+        JSON.stringify(serializedDescriptors),
+      )
+      return tools
     },
     async getTool(name, hostScope) {
       if (isStrictlyExcludedAgentTool(name)) {
         metrics.excludedToolRejections += 1
         return null
       }
-      const map = resolveAuthorizedToolMap(hostScope)
+      const map = await resolveAuthorizedToolMap(hostScope)
       return map.get(name) ?? null
     },
   }
@@ -1570,7 +2162,12 @@ export function createStudioPiToolRegistry(
       metrics.execRunCalls = 0
       metrics.execAuthorizationRequests = 0
       metrics.excludedToolRejections = 0
+      metrics.discoveryPayloadBytes = 0
+      metrics.toolPromptBytes = 0
+      metrics.discoveryRoundTrips = 0
+      metrics.invalidArgRetries = 0
     },
+    invalidateDiscoveryCache,
     listExcludedToolNames: () => [...STUDIO_PI_STRICTLY_EXCLUDED_TOOLS],
     checkCoreReceiptForIdempotencyKey,
   }

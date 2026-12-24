@@ -10,6 +10,7 @@ export type StudioUiBridgeErrorCode =
   | "TOOL_FORBIDDEN_BY_POLICY"
   | "TASK_INTENT_DENIED"
   | "SCOPE_VERIFICATION_FAILED"
+  | "INVALID_TOOL_ARGUMENTS"
   | "EXEC_AUTHORIZATION_REQUIRED"
   | "LIVE_UI_DRAWING_DEFERRED"
   | "RECEIPT_PRECHECK_UNAVAILABLE"
@@ -46,9 +47,12 @@ export const STUDIO_PI_TASK_READ_TOOLS = [
   "comment.get",
   "comment.reply",
   "run.inspect",
+  "spatial.inspectDistance",
 ] as const
 
 export const STUDIO_PI_TASK_EDIT_TOOLS = [
+  "annotation.createPoint",
+  "spatial.distance",
   "draft.create",
   "draft.applyPatch",
   "draft.applyStroke",
@@ -112,6 +116,7 @@ export interface StudioTaskAuthorizationScope {
   readonly taskIntent: StudioTaskIntent
   readonly pinnedVolumeRef: ArtifactRef
   readonly pinnedSegmentationRef: ArtifactRef | null
+  readonly frameId?: string | null
   readonly commentId: string | null
   readonly deliveryId: string | null
   readonly commentGrantId: string | null

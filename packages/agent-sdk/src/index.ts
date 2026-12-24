@@ -105,8 +105,11 @@ export type {
   ModelToolCallProposal,
   ModelTurnRequest,
   ModelTurnResponse,
+  ModelTurnStreamEvent,
   SessionAccessAction,
+  ToolActionKind,
   ToolDescriptor,
+  ToolParameterSchema,
 } from "./ports.js"
 
 export {

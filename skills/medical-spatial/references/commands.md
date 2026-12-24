@@ -9,24 +9,46 @@ Common connection flags (or env vars):
 - `--project <id>` (`MS_PROJECT_ID`) — project ID (overrides caller-local `--context-file`)
 - `--help` / `medical <command> --help [--json]` — per-command help without contacting Core
 
-## 1. Discovery & Context
+## 1. Progressive Discovery, Context & MCP Bridge
 
 | CLI Command | Core Operation ID | Notes |
 | --- | --- | --- |
 | `medical health --json` | `health` | Verify Core, SQLite, and Python Spatial Worker health |
-| `medical operations list --authorized --json` | `operations.list` | Filter to operations allowed for caller principal & active `commentGrantId` |
-| `medical operations list --json` | `operations.list` | Full registered operation catalog |
-| `medical operations describe <opId> --json` | `operations.describe` | Runtime input/output JSON Schema, permissions, idempotency |
-| `medical workspace inspect --json` | `workspace.inspect` | Workspace metadata, authorized projects, active jobs (unscoped principals) |
-| `medical project inspect --json` | `project.inspect` | Project metadata, entry scene, artifact catalog (unscoped principals) |
+| `medical workspace inspect --json` | `workspace.inspect` | Preferred Stage 1 discovery (~3 KB): workspace metadata, authorized projects, active jobs, and `availableOperationIds` |
+| `medical project inspect --json` | `project.inspect` | Stage 1 fallback when principal lacks `workspace:read`; returns project catalog, entry scene, and `availableOperationIds` |
+| `medical operations list --authorized --ids-only --json` | `operations.list` | Ultra-compact authorized operation ID list (`view: "ids-only"`, ~2 KB) |
+| `medical operations list --authorized --summary --json` | `operations.list` | Compact authorized operation metadata without schemas (`view: "summary"`, ~10–20 KB vs 1.14 MB full; supports `--ids <op1,op2>`) |
+| `medical operations describe <opId> --input-only --json` | `operations.describe` | Preferred Stage 2 schema fetch: `inputJsonSchema` + permissions + idempotency (omits `outputJsonSchema`) |
+| `medical operations describe <opId> --json` | `operations.describe` | Full runtime input + output JSON Schema |
+| `medical mcp serve` | *(stdio MCP)* | Lightweight loopback-authenticated JSON-RPC 2.0 stdio MCP bridge (`initialize`, `tools/list`, `tools/call`); excludes human-only approval/admin tools |
+| `medical comment wait-delivery --session <id> [--timeout <sec>] [--poll-ms <ms>] [--comment <id>] [--intent ask\|edit] --json` | `comment.listDeliveries` | Poll cleanly until a `pending`/`claimed` delivery appears for `--session` or timeout expires (`timedOut: true`, exit `0`) |
 | `medical comment list-deliveries [--status pending] [--session <id>] [--intent ask\|edit] --json` | `comment.listDeliveries` | Discover deliveries assigned to your session or grant |
 | `medical comment claim-delivery --delivery <id> --session <id> --idempotency-key <k> --json` | `comment.claimDelivery` | Atomic single-winner claim; same session re-claim returns canonical receipt |
 | `medical comment inspect --comment <id> --json` | `comment.inspect` | Anchor geometry, grant ROI/segments, replies, live `baselineStatus` |
 | `medical comment list [--volume <id>] [--target <id>] [--segment <id>] [--intent note\|ask\|edit] [--status open\|resolved] --json` | `comment.list` | List spatial comments in project |
 | `medical comment relocate --comment <id> --json` | `comment.relocate` | Re-locate anchor on pinned volume & verify `voxelSetSha256` parity |
 | `medical comment inspect-delivery --delivery <id> --json` | `comment.inspectDelivery` | Inspect delivery status, claim receipt, reassignment history, linked replies |
+| `medical comment cancel-delivery --delivery <id> [--reason <text>] --idempotency-key <k> --json` | `comment.cancelDelivery` | Cancel a pending/claimed delivery and revoke its associated grant |
 
-## 2. Multi-Scale & Composite Observation
+## 2. Projects, NIfTI & Study Ingestion
+
+| CLI Command | Core Operation ID | Notes |
+| --- | --- | --- |
+| `medical project create --name <name> [--project-id <id>] --idempotency-key <k> --json` | `project.create` | Create a workspace-scoped research project |
+| `medical project list [--limit <n>] [--cursor <c>] --json` | `project.list` | List authorized projects in workspace |
+| `medical project use <projectId> [--context-file <path>]` | *(local CLI)* | Select active project in caller-local CLI context file |
+| `medical project export [projectId] [--out <file>] --idempotency-key <k> --json` | `project.export` | Export self-contained portable `.msproj.tar` bundle |
+| `medical project inspect-export --export <id> --json` | `project.inspectExport` | Inspect a committed project export bundle |
+| `medical project import <bundlePath> [--project-name <name>] [--duplicate-strategy <s...>] --idempotency-key <k> --json` | `project.import` | Offline-verify and import a `.msproj.tar` bundle into a fresh local project |
+| `medical project provenance [projectId] --json` | `project.inspectImportProvenance` | Inspect durable import provenance lineage and local vs source approval status |
+| `medical project verify-bundle <bundlePath> --json` | *(offline)* | Verify `.msproj.tar` integrity 100% offline (zero Core server required) |
+| `medical study import --path <dicomDir> \| --upload <id> [--wait] --idempotency-key <k> --json` | `study.import` | Import a single-frame CT DICOM series |
+| `medical segmentation import --volume <v@r> (--path <seg.dcm> \| --upload <id>) [--wait] --idempotency-key <k> --json` | `segmentation.import` | Import a multi-frame DICOM BINARY SEG bound to a pinned volume |
+| `medical nifti inspect (--path <file> \| --upload <id>) [--file <name>] [--reference-volume <v@r>] --json` | `nifti.inspectHeader` | Inspect NIfTI header, qform/sform selection, and spatial calibration diagnostics |
+| `medical nifti import-volume (--path <file> \| --upload <id>) [--file <name>] [--name <n>] [--intensity-unit <u>] [--wait] --idempotency-key <k> --json` | `nifti.importVolume` | Import `.nii`/`.nii.gz` volume |
+| `medical nifti import-mask --reference-volume <v@r> (--path <p> \| --upload <id>) --segment <id=label[:file[:val]]> [--wait] --idempotency-key <k> --json` | `nifti.importMask` | Import reference NIfTI label mask(s) bound to a pinned reference volume |
+
+## 3. Multi-Scale & Composite Observation
 
 | CLI Command | Core Operation ID | Notes |
 | --- | --- | --- |
@@ -34,21 +56,29 @@ Common connection flags (or env vars):
 | `medical image overview --volume <v@r> [--segmentation <s@r>] [--plane axial\|coronal\|sagittal] [--downsample <n>] [--stride <n>] [--run <id>] --json` | `image.overview` | Multi-scale overview + segment bounding boxes (not write-eligible alone) |
 | `medical image montage --volume <v@r> [--segmentation <s@r>] --plane axial --slices <z1,z2,...> [--columns <n>] [--rows <n>] [--run <id>] --json` | `image.montage` | Ordered multi-slice grid with per-tile LPS mapping & missing-frame flags |
 | `medical image crop --volume <v@r> --plane axial --anchor-lps <x,y,z> --size-px <w,h> [--orthogonal] [--run <id>] --json` | `image.crop` | Native-resolution ROI crop with optional 3-plane orthogonal views |
-| `medical image slice --volume <v@r> --plane axial --index <z> [--ww <n>] [--wl <n>] [--run <id>] --json` | `image.slice` | Single orthogonal slice with exact LPS affine mapping |
+| `medical image slice --volume <v@r> --plane axial --index <z> [--ww <n>] [--wl <n>] [--run <id>] --json` | `image.slice` | Single orthogonal slice with exact LPS affine mapping (0-based `--index`, HU `--ww`/`--wl`) |
 | `medical image sample --volume <v@r> [--point-lps <x,y,z>] [--voxel <x,y,z>] [--roi <x0,x1,y0,y1,z0,z1>] [--run <id>] --json` | `image.sample` | Calibrated physical intensity (HU) independent of display W/L; repeatable `--point-lps` and `--voxel` |
 | `medical segmentation inspect --segmentation <s@r> --json` | `segmentation.inspect` | Segment metadata, voxel counts, digests, overlap summary, `approvedHead` |
 | `medical segmentation overlay --volume <v@r> --segmentation <s@r> --plane axial --index <z> [--segments <id1,id2>] [--opacity <0..1>] [--run <id>] --json` | `segmentation.overlay` | Lossless RGB volume + mask overlay PNG with LPS back-projection |
 
-## 3. Quantified Spatial Statistics
+## 4. Spatial Geometry, Measurement, Boolean & Surface Operations
 
 | CLI Command | Core Operation ID | Notes |
 | --- | --- | --- |
-| `medical observation bundle ... --items-json '[{"itemId":"vol","kind":"spatial.volume"}]' --json` | `observation.bundle` | Read-only volume stats (`voxelCount`, `volumeMm3`, `volumeMl`) allowed under both `ask` and `edit` grants |
-| `medical spatial volume --segmentation <s@r> [--segment <id>] [--wait] --json` | `spatial.volume` | Async derived volume artifact (requires unscoped project write permission) |
-| `medical segmentation components --segmentation <s@r> --segment <id> [--connectivity 6-face\|18-edge\|26-corner] [--min-voxels <n>] [--wait] --json` | `segmentation.components` | 3D connected component labeling (requires unscoped project write permission) |
-| `medical spatial distance --definition point-to-point --point-a <x,y,z> --point-b <x,y,z> --frame-id <f> --json` | `spatial.distance` | Euclidean point-to-point or continuous surface-min distance (mm) |
+| `medical annotation create-point --label <name> --point-lps <x,y,z> (--reference <art@rev> \| --frame-id <f>) [--segment <id>] [--local-point <x,y,z> --local-cs RAS\|LPS] --idempotency-key <k> --json` | `annotation.createPoint` | Save a reproducible patient-LPS 3D point landmark (mm) anchored to a pinned artifact/frame |
+| `medical spatial distance --definition point-to-point --point-a <ann@r\|x,y,z> --point-b <ann@r\|x,y,z> [--frame-id <f>] [--reject-stale] [--no-wait] --idempotency-key <k> --json` | `spatial.distance` | Euclidean 3D LPS point-to-point distance (mm); also supports `--definition surface-to-surface --mesh-a <m@r> --mesh-b <m@r> [--approximation-mode exact-continuous-triangle\|vertex-sampled-approx]` |
+| `medical spatial inspect-distance --measurement <measId>@<rev> --json` | `spatial.inspectDistance` | Inspect a pinned distance measurement artifact, endpoints, provenance, and live staleness |
+| `medical spatial volume --segmentation <s@r> [--segment <id>] [--wait] --json` | `spatial.volume` | Async derived volume artifact (`voxelCount`, `volumeMm3`, `volumeMl`) |
+| `medical spatial reconstruct --segmentation <s@r> --segment <id> [--role formal\|preview] [--smooth <n>] [--pass-band <f>] [--decimate <f>] [--no-wait] --idempotency-key <k> --json` | `spatial.reconstruct` | Reconstruct patient-LPS VTK Flying Edges 3D surface mesh |
+| `medical spatial inspect-mesh --mesh <m@r> --json` | `spatial.inspectMesh` | Inspect pinned 3D mesh geometry, simplification metrics, and historical status |
+| `medical spatial compare-grids --source <a@r> --target <b@r> [--tolerance-mm <f>] --json` | `spatial.compareGrids` | Compare two resources' frames and regular grids with explainable diffs |
+| `medical spatial transform-point --points "<x,y,z;...>" (--source-frame <f> --target-frame <f> \| --source <a@r> --target <b@r>) --matrix <16-csv> [--direction forward\|inverse] --json` | `spatial.transformPoint` | Explicit affine point transform in LPS mm with inverse check |
+| `medical spatial resample --source <a@r> --target-grid <b@r> [--interpolation linear\|nearest] [--no-wait] --idempotency-key <k> --json` | `spatial.resample` | Explicitly resample a volume or binary segmentation onto a target grid |
+| `medical spatial split-by-plane --segmentation <s@r> --segment <id> --origin <x,y,z> --normal <nx,ny,nz> [--frame-id <f>] [--on-plane-side positive\|negative] [--output-mode derived-segmentation\|draft-segment] [--positive-label <l>] [--negative-label <l>] [--no-wait] --idempotency-key <k> --json` | `spatial.splitByPlane` | Split binary mask along an LPS plane into complementary halves with conservation report and volumes |
+| `medical segmentation union\|intersect\|subtract --left <s@r>:<segId> --right <s@r>:<segId> [--output-mode ...] --idempotency-key <k> --json` | `segmentation.union` / `intersect` / `subtract` | Binary set operations on same-grid segments |
+| `medical segmentation components --segmentation <s@r> --segment <id> [--connectivity 6-face\|18-edge\|26-corner] [--min-voxels <n>] [--wait] --json` | `segmentation.components` | 3D connected component labeling |
 
-## 4. Scoped Drafting, ROI-Bounded Editing & Diff
+## 5. Scoped Drafting, ROI-Bounded Editing & Diff
 
 All mutation commands require an `edit` grant (or unscoped write principal) and an explicit `--idempotency-key`.
 
@@ -64,7 +94,28 @@ All mutation commands require an `edit` grant (or unscoped write principal) and 
 | `medical draft redo --draft <id> --expected-head <s@r> --idempotency-key <k> --json` | `draft.redo` | Branch-safe redo into a new child revision |
 | `medical history diff --from <s@r1> --to <s@r2> --json` | `history.diff` | Exact per-segment voxel delta, volume delta, and changed slices |
 
-## 5. Verification, Review Submission, Comment Reply & Research Runs
+## 6. External Algorithms, Isolated Python Execution, Scenes & Exports
+
+| CLI Command | Core Operation ID | Notes |
+| --- | --- | --- |
+| `medical algorithm read-roi --volume <v@r> --roi <x0,x1,y0,y1,z0,z1> [--segmentation <s@r>] [--segment <id>] [--no-volume-data] --json` | `algorithm.readRoiInput` | Read authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests |
+| `medical algorithm submit-result (--input <json\|@file> \| --upload <id> --file-name <f> --result-type local-mask-draft\|derived-segmentation\|derived-measurement --algorithm-name <n> --algorithm-version <v> --environment <e> --source-volume <v@r> --source-volume-digest <sha>) --idempotency-key <k> --json` | `algorithm.submitResult` | Validate and atomically publish externally computed uploaded mask or measurement as unapproved candidate |
+| `medical algorithm inspect-result --artifact <a@r> --json` | `algorithm.inspectResult` | Inspect declared vs Core-measured algorithm provenance and approval state |
+| `medical exec availability --json` | `exec.getAvailability` | Check isolated Python research executor availability & sandbox kind |
+| `medical exec request --run <runId> --purpose <text> (--code <src> \| --code-file <f>) --env-lock-json <json> --input-scope-json <json> --expected-outputs-json <json> [--budget-json <json>] --idempotency-key <k> --json` | `exec.requestAuthorization` | Request cryptographically bound single-use Python Execution Authorization Card |
+| `medical exec inspect <authorizationId> --json` | `exec.inspectAuthorization` | Inspect authorization card, binding digest, human decision, and execution receipt |
+| `medical exec list [--run <id>] [--status pending\|approved\|rejected\|consumed] --json` | `exec.listAuthorizations` | List Python Execution Authorization Cards in project |
+| `medical exec run <authorizationId> [--binding-digest <sha>] --idempotency-key <k> --json` | `exec.run` | Consume a human-approved single-use card (`exec decide` is strictly human-only) |
+| `medical exec cancel <authorizationId> [--reason <text>] --json` | `exec.cancel` | Cancel an active Python execution job |
+| `medical scene save --input <json\|@file> --idempotency-key <k> --json` | `scene.save` | Save presentation scene artifact separately from medical revisions |
+| `medical scene inspect --scene <sceneId>@<rev> --json` | `scene.inspect` | Inspect viewport state and verify medical digest parity |
+| `medical scene list [--volume <v@r>] [--limit <n>] --json` | `scene.list` | List saved presentation scenes in project |
+| `medical export nifti --segmentation <s@r> [--out-dir <dir>] [--compression gzip\|none] [--nifti-version nii1\|nii2] [--no-wait] --idempotency-key <k> --json` | `export.nifti` | Export pinned segmentation as per-object NIfTI masks + label manifest |
+| `medical export seg --segmentation <s@r> [--out-dir <dir>] [--series-description <t>] [--no-wait] --idempotency-key <k> --json` | `export.seg` | Export pinned segmentation as verified multi-frame DICOM BINARY SEG |
+| `medical export mesh --mesh <m@r> [--out-dir <dir>] [--no-wait] --idempotency-key <k> --json` | `export.mesh` | Export pinned formal 3D VTP surface with spatial & simplification metadata |
+| `medical export inspect --export <exportId> --json` | `export.inspect` | Inspect committed export bundle, manifest, approval status, and asset refs |
+
+## 7. Verification, Review Submission, Comment Reply & Research Runs
 
 | CLI Command | Core Operation ID | Notes |
 | --- | --- | --- |

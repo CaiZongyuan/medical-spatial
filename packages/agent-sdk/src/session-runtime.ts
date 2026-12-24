@@ -762,6 +762,17 @@ export class AgentSessionRuntime {
         sideEffectKind: tool.sideEffectKind,
         requiresHumanApproval: tool.requiresHumanApproval,
         idempotent: tool.idempotent,
+        ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+        ...(tool.hostBoundFields !== undefined
+          ? { hostBoundFields: [...tool.hostBoundFields] }
+          : {}),
+        ...(tool.units !== undefined ? { units: { ...tool.units } } : {}),
+        ...(tool.coreOperationId !== undefined
+          ? { coreOperationId: tool.coreOperationId }
+          : {}),
+        ...(tool.actionKind !== undefined
+          ? { actionKind: tool.actionKind }
+          : {}),
       }))
 
       const turnId = input.turnId ?? this.#nextId("turn")

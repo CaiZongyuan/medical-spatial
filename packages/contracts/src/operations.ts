@@ -45,6 +45,17 @@ export const OperationDescriptorSchema = z.looseObject({
 })
 export type OperationDescriptor = z.infer<typeof OperationDescriptorSchema>
 
+export const OperationSummarySchema = z.looseObject({
+  id: SafeIdSchema,
+  version: z.string().min(1),
+  description: SafePublicTextSchema,
+  mode: OperationModeSchema,
+  effect: OperationEffectSchema,
+  permissions: z.array(ServicePermissionSchema),
+  idempotencyRequired: z.boolean(),
+})
+export type OperationSummary = z.infer<typeof OperationSummarySchema>
+
 export const OperationExecuteRequestSchema = z.looseObject({
   workspaceId: SafeIdSchema,
   projectId: SafeIdSchema.optional(),
@@ -303,5 +314,240 @@ export function operationSchemaToJsonSchema(
     schema,
     options?.io ? { io: options.io } : undefined,
   ) as Record<string, unknown>
+}
+
+export type ProjectedToolActionKind =
+  | "read"
+  | "write"
+  | "draft"
+  | "compute"
+  | "ui"
+
+export interface ProjectedToolParameterSchema {
+  type: "object"
+  properties: Record<string, unknown>
+  required?: string[]
+  additionalProperties?: boolean
+}
+
+export interface OperationToolBinding {
+  name?: string
+  description?: string
+  hostBoundFields?: readonly string[]
+  pickFields?: readonly string[]
+  omitFields?: readonly string[]
+  overrides?: Readonly<Record<string, Record<string, unknown>>>
+  requiredFields?: readonly string[]
+  units?: Readonly<Record<string, string>>
+  actionKind?: ProjectedToolActionKind
+  additionalProperties?: boolean
+}
+
+export interface ProjectedToolDescriptor {
+  name: string
+  coreOperationId: string
+  description: string
+  actionKind: ProjectedToolActionKind
+  idempotent: boolean
+  parameters: ProjectedToolParameterSchema
+  hostBoundFields: string[]
+  units?: Record<string, string>
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function resolveLocalRef(
+  ref: string,
+  defs: Record<string, unknown>,
+): unknown | undefined {
+  const prefixDefs = "#/$defs/"
+  const prefixDefinitions = "#/definitions/"
+  if (ref.startsWith(prefixDefs)) {
+    return defs[ref.slice(prefixDefs.length)]
+  }
+  if (ref.startsWith(prefixDefinitions)) {
+    return defs[ref.slice(prefixDefinitions.length)]
+  }
+  return undefined
+}
+
+function compactJsonSchemaNode(
+  node: unknown,
+  defs: Record<string, unknown>,
+  seenRefs: ReadonlySet<string>,
+): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => compactJsonSchemaNode(item, defs, seenRefs))
+  }
+  if (!isPlainRecord(node)) {
+    return node
+  }
+
+  if (typeof node.$ref === "string" && !seenRefs.has(node.$ref)) {
+    const resolved = resolveLocalRef(node.$ref, defs)
+    if (resolved !== undefined) {
+      const nextSeen = new Set(seenRefs)
+      nextSeen.add(node.$ref)
+      const expanded = compactJsonSchemaNode(resolved, defs, nextSeen)
+      if (isPlainRecord(expanded)) {
+        const merged: Record<string, unknown> = { ...expanded }
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "$ref" || k === "$schema" || k === "$defs" || k === "definitions") {
+            continue
+          }
+          merged[k] = compactJsonSchemaNode(v, defs, nextSeen)
+        }
+        return merged
+      }
+      return expanded
+    }
+  }
+
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(node)) {
+    if (
+      key === "$schema" ||
+      key === "$defs" ||
+      key === "definitions" ||
+      key === "propertyNames"
+    ) {
+      continue
+    }
+    if (
+      key === "additionalProperties" &&
+      isPlainRecord(value) &&
+      Object.keys(value).length === 0
+    ) {
+      continue
+    }
+    if (key === "minimum" && value === Number.MIN_SAFE_INTEGER) {
+      continue
+    }
+    if (key === "maximum" && value === Number.MAX_SAFE_INTEGER) {
+      continue
+    }
+    out[key] = compactJsonSchemaNode(value, defs, seenRefs)
+  }
+  return out
+}
+
+function inferActionKind(effect: OperationEffect): ProjectedToolActionKind {
+  switch (effect) {
+    case "read":
+      return "read"
+    case "draft-write":
+      return "draft"
+    case "derive":
+      return "compute"
+    default:
+      return "write"
+  }
+}
+
+/**
+ * Projects a Core `OperationDescriptor` directly into a compact, model-fillable
+ * tool descriptor by stripping `outputJsonSchema`, stripping `hostBoundFields`
+ * and `omitFields`, optionally restricting to `pickFields`, applying schema
+ * `overrides`, and attaching explicit physical/index `units`.
+ */
+export function projectOperationDescriptorToTool(
+  descriptor: Pick<
+    OperationDescriptor,
+    "id" | "description" | "effect" | "idempotencyRequired" | "inputJsonSchema"
+  >,
+  binding: OperationToolBinding = {},
+): ProjectedToolDescriptor {
+  const hostBoundSet = new Set(binding.hostBoundFields ?? [])
+  const omitSet = new Set(binding.omitFields ?? [])
+  const pickList = binding.pickFields ? [...binding.pickFields] : null
+  const pickSet = pickList ? new Set(pickList) : null
+
+  const inputSchema = isPlainRecord(descriptor.inputJsonSchema)
+    ? descriptor.inputJsonSchema
+    : {}
+  const defs: Record<string, unknown> = {
+    ...(isPlainRecord(inputSchema.$defs) ? inputSchema.$defs : {}),
+    ...(isPlainRecord(inputSchema.definitions) ? inputSchema.definitions : {}),
+  }
+  const rawProperties = isPlainRecord(inputSchema.properties)
+    ? inputSchema.properties
+    : {}
+  const rawRequired = Array.isArray(inputSchema.required)
+    ? inputSchema.required.filter((item): item is string => typeof item === "string")
+    : []
+
+  const candidateKeys = pickList
+    ? pickList
+    : [
+        ...Object.keys(rawProperties),
+        ...Object.keys(binding.overrides ?? {}).filter(
+          (k) => !(k in rawProperties),
+        ),
+      ]
+
+  const properties: Record<string, unknown> = {}
+  for (const key of candidateKeys) {
+    if (hostBoundSet.has(key) || omitSet.has(key)) continue
+    if (pickSet && !pickSet.has(key)) continue
+    const rawProp = rawProperties[key]
+    const compacted =
+      rawProp !== undefined
+        ? compactJsonSchemaNode(rawProp, defs, new Set())
+        : undefined
+    const override = binding.overrides?.[key]
+    if (compacted === undefined && override === undefined) continue
+    if (override && isPlainRecord(compacted)) {
+      const merged: Record<string, unknown> = { ...compacted, ...override }
+      if ("oneOf" in override && !("anyOf" in override)) {
+        delete merged.anyOf
+      }
+      if ("anyOf" in override && !("oneOf" in override)) {
+        delete merged.oneOf
+      }
+      if ("type" in override && !("anyOf" in override) && !("oneOf" in override)) {
+        delete merged.anyOf
+        delete merged.oneOf
+      }
+      if ("items" in override && !("prefixItems" in override)) {
+        delete merged.prefixItems
+      }
+      properties[key] = merged
+    } else if (override) {
+      properties[key] = { ...override }
+    } else {
+      properties[key] = compacted
+    }
+  }
+
+  const requiredSource = binding.requiredFields
+    ? [...binding.requiredFields]
+    : rawRequired
+  const required = requiredSource.filter((field) => field in properties)
+
+  const parameters: ProjectedToolParameterSchema = {
+    type: "object",
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties: binding.additionalProperties ?? false,
+  }
+
+  const unitsEntries = binding.units ? Object.entries(binding.units) : []
+  const units =
+    unitsEntries.length > 0
+      ? Object.fromEntries(unitsEntries)
+      : undefined
+
+  return {
+    name: binding.name ?? descriptor.id,
+    coreOperationId: descriptor.id,
+    description: binding.description ?? descriptor.description,
+    actionKind: binding.actionKind ?? inferActionKind(descriptor.effect),
+    idempotent: descriptor.effect === "read" || descriptor.idempotencyRequired,
+    parameters,
+    hostBoundFields: [...(binding.hostBoundFields ?? [])],
+    ...(units ? { units } : {}),
+  }
 }
 

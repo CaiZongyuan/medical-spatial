@@ -124,12 +124,26 @@ export interface HostToolExecutionResult {
   observationSummary?: string
 }
 
+export type ToolActionKind = "read" | "write" | "draft" | "compute" | "ui"
+
+export interface ToolParameterSchema {
+  type: "object"
+  properties: Record<string, unknown>
+  required?: readonly string[]
+  additionalProperties?: boolean
+}
+
 export interface HostToolDefinition {
   name: string
   description: string
   sideEffectKind: ToolSideEffectKind
   requiresHumanApproval: boolean
   idempotent: boolean
+  parameters?: ToolParameterSchema
+  hostBoundFields?: readonly string[]
+  units?: Readonly<Record<string, string>>
+  coreOperationId?: string
+  actionKind?: ToolActionKind
   execute(
     args: Record<string, unknown>,
     context: HostToolExecutionContext,
@@ -142,6 +156,11 @@ export interface ToolDescriptor {
   sideEffectKind: ToolSideEffectKind
   requiresHumanApproval: boolean
   idempotent: boolean
+  parameters?: ToolParameterSchema
+  hostBoundFields?: readonly string[]
+  units?: Readonly<Record<string, string>>
+  coreOperationId?: string
+  actionKind?: ToolActionKind
 }
 
 /**
@@ -193,12 +212,45 @@ export interface CompactionSummaryRequest {
   instructions?: string
 }
 
+export type ModelTurnStreamEvent =
+  | {
+      type: "start"
+      providerId?: string
+      modelId?: string
+    }
+  | {
+      type: "thinking_delta"
+      delta: string
+    }
+  | {
+      type: "text_delta"
+      delta: string
+    }
+  | {
+      type: "tool_call"
+      toolCall: ModelToolCallProposal
+    }
+  | {
+      type: "done"
+      response: ModelTurnResponse
+    }
+  | {
+      type: "error"
+      code?: string
+      message: string
+    }
+
 /**
  * Pluggable inference backend supporting the Pi Durable 1.7.0 turn/tool-wait/
  * resume protocol (backed by explicit MockModelDriver or host provider adapters).
  */
 export interface ModelInferenceDriverPort {
   invokeTurn(request: ModelTurnRequest): Promise<ModelTurnResponse>
+  streamTurn?(
+    request: ModelTurnRequest,
+    onEvent: (event: ModelTurnStreamEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<ModelTurnResponse>
   summarizeForCompaction?(request: CompactionSummaryRequest): Promise<string>
 }
 
