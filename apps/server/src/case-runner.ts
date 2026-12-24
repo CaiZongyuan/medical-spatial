@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from "node:os"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import { containsLocalFilesystemPath } from "@medical-spatial/contracts"
 import { CoreStoreError } from "@medical-spatial/core"
 
 export interface CaseScriptParamOption {
@@ -118,6 +119,61 @@ export interface WorkbenchModelConfig {
   weightsDir: string
   modelPresets: Record<string, ModelPresetOverride>
   backendLabels: Record<string, string>
+}
+
+export interface PublicWorkbenchModelConfig {
+  readonly backend: string
+  readonly task: string
+  readonly device: string
+  readonly defaultModelId: string
+  readonly autoReconstruct3d: boolean
+  readonly modelEndpoint: string
+  readonly atlasDirConfigured: boolean
+  readonly weightsDirConfigured: boolean
+  readonly modelPresets: Record<string, ModelPresetOverride>
+  readonly backendLabels: Record<string, string>
+}
+
+function redactLocalPath(value: string, fallback = ""): string {
+  return containsLocalFilesystemPath(value) ? fallback : value
+}
+
+function toPublicModelConfig(config: WorkbenchModelConfig): PublicWorkbenchModelConfig {
+  const backendLabels: Record<string, string> = {}
+  for (const [id, label] of Object.entries(config.backendLabels)) {
+    const clean = redactLocalPath(label)
+    if (clean) backendLabels[id] = clean
+  }
+
+  const modelPresets: Record<string, ModelPresetOverride> = {}
+  for (const [id, preset] of Object.entries(config.modelPresets)) {
+    const entry: ModelPresetOverride = {}
+    if (preset.displayName) {
+      const cleanName = redactLocalPath(preset.displayName)
+      if (cleanName) entry.displayName = cleanName
+    }
+    if (typeof preset.enabled === "boolean") {
+      entry.enabled = preset.enabled
+    }
+    if (preset.note) {
+      const cleanNote = redactLocalPath(preset.note)
+      if (cleanNote) entry.note = cleanNote
+    }
+    modelPresets[id] = entry
+  }
+
+  return {
+    backend: redactLocalPath(config.backend, "totalsegmentator"),
+    task: redactLocalPath(config.task, "liver_and_lesions"),
+    device: redactLocalPath(config.device, "auto"),
+    defaultModelId: redactLocalPath(config.defaultModelId, "liver_vessels"),
+    autoReconstruct3d: config.autoReconstruct3d,
+    modelEndpoint: redactLocalPath(config.modelEndpoint),
+    atlasDirConfigured: config.atlasDir.trim().length > 0,
+    weightsDirConfigured: config.weightsDir.trim().length > 0,
+    modelPresets,
+    backendLabels,
+  }
 }
 
 const TOTALSEG_MODEL_SPECS = [
@@ -906,11 +962,13 @@ export class CaseScriptRunner {
       : undefined
     const torchInstalled = Boolean(sitePackages && existsSync(join(sitePackages, "torch")))
     const totalsegInstalled = Boolean(sitePackages && existsSync(join(sitePackages, "totalsegmentator")))
-    const gpuName = detectNvidiaGpuName()
+    const rawGpuName = detectNvidiaGpuName()
+    const gpuName = rawGpuName && !containsLocalFilesystemPath(rawGpuName) ? rawGpuName : null
     const cudaAvailable = Boolean(torchInstalled && gpuName)
+    const publicConfig = toPublicModelConfig(config)
 
     return {
-      config,
+      config: publicConfig,
       runtime: {
         torchInstalled,
         totalsegmentatorInstalled: totalsegInstalled,
@@ -920,12 +978,12 @@ export class CaseScriptRunner {
       },
       backends: INFERENCE_BACKEND_SPECS.map((b) => ({
         id: b.id,
-        label: config.backendLabels[b.id] || b.defaultLabel,
+        label: publicConfig.backendLabels[b.id] || b.defaultLabel,
         defaultLabel: b.defaultLabel,
-        customLabel: config.backendLabels[b.id] ?? "",
+        customLabel: publicConfig.backendLabels[b.id] ?? "",
       })),
       models: TOTALSEG_MODEL_SPECS.map((spec) => {
-        const preset = config.modelPresets[spec.id]
+        const preset = publicConfig.modelPresets[spec.id]
         const displayName = preset?.displayName || spec.label
         return {
           id: spec.id,
@@ -938,7 +996,7 @@ export class CaseScriptRunner {
           customAlias: preset?.displayName ?? "",
           customNote: preset?.note ?? "",
           enabled: preset?.enabled !== false,
-          isDefault: config.defaultModelId === spec.id,
+          isDefault: publicConfig.defaultModelId === spec.id,
           taskId: spec.taskId,
           outputs: [...spec.outputs],
           description: preset?.note || spec.description,

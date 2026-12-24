@@ -3,6 +3,7 @@ packages:
   - "apps/*"
   - "integrations/*"
 allowBuilds:
+  core-js-pure: false
   esbuild: true
 minimumReleaseAgeExclude:
   - '@hono/node-server@2.1.13'

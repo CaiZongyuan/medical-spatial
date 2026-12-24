@@ -12,10 +12,12 @@ export interface RuntimeOptions {
 export interface OpenOptions {
   workspaceDir: string
   parentOrigin: string
+  readOnly?: boolean
 }
 
 interface Instance {
   parentOrigin: string
+  readOnly: boolean
   ready: Promise<StudioSession>
   closed: Promise<void>
   stop(): Promise<void>
@@ -32,31 +34,39 @@ export function createStudioRuntime({ root, maxSessions = 4, projectId = "resear
   const instances = new Map<string, Instance>()
   let disposed = false
 
-  async function open({ workspaceDir, parentOrigin }: OpenOptions): Promise<StudioSession> {
-    if (disposed || !workspaceDir?.trim() || !isLocalOrigin(parentOrigin)) throw new Error("Invalid Studio launch")
+  async function open({ workspaceDir, parentOrigin, readOnly = false }: OpenOptions): Promise<StudioSession> {
+    if (disposed || !workspaceDir?.trim() || !isLocalOrigin(parentOrigin) || typeof readOnly !== "boolean") {
+      throw new Error("Invalid Studio launch")
+    }
     const key = resolve(workspaceDir)
     const existing = instances.get(key)
     if (existing?.stopping) {
       await existing.closed
-      return open({ workspaceDir, parentOrigin })
+      return open({ workspaceDir, parentOrigin, readOnly })
     }
     if (existing) {
-      if (existing.parentOrigin !== parentOrigin) throw new Error("Workspace already bound")
+      if (existing.parentOrigin !== parentOrigin || existing.readOnly !== readOnly) {
+        throw new Error("Workspace already bound")
+      }
       clearTimeout(existing.idle)
       return existing.ready
     }
     if (instances.size >= maxSessions) throw new Error("Studio busy")
-    const child = fork(join(directory, "scripts/studio-worker.mjs"), [key, parentOrigin, projectId], {
-      cwd: directory, execArgv: [], windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
-      env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-        /^(path|systemroot|comspec|pathext|userprofile|home|temp|tmp|localappdata|appdata|lang)$/i.test(name))),
-    })
+    const child = fork(
+      join(directory, "scripts/studio-worker.mjs"),
+      [key, parentOrigin, projectId, readOnly ? "readonly" : "readwrite"],
+      {
+        cwd: directory, execArgv: [], windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
+        env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+          /^(path|systemroot|comspec|pathext|userprofile|home|temp|tmp|localappdata|appdata|lang)$/i.test(name))),
+      },
+    )
     let finish!: () => void
     const closed = new Promise<void>(resolve => { finish = resolve })
     let rejectStartup!: (reason: Error) => void
     let forceStop: NodeJS.Timeout | undefined
     const instance: Instance = {
-      parentOrigin, closed, stopping: false, leases: new Set(),
+      parentOrigin, readOnly, closed, stopping: false, leases: new Set(),
       ready: new Promise((resolve, reject) => {
         rejectStartup = reject
         child.once("message", value => {

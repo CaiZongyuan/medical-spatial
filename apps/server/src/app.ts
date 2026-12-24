@@ -550,6 +550,14 @@ function respondAuthorizedAsset(params: {
   })
 }
 
+const STUDY_SEGMENTATION_CHILD_PERMISSIONS = [
+  SERVICE_PERMISSIONS.WORKSPACE_READ,
+  SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+  SERVICE_PERMISSIONS.ARTIFACT_READ,
+  SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+  SERVICE_PERMISSIONS.ASSET_READ,
+] as const
+
 export function createServerRuntime(options: ServerAppOptions = {}): ServerRuntime {
   const sqlitePath = options.sqlitePath ?? process.env.MS_SQLITE_PATH ?? ":memory:"
   const workerScheduler =
@@ -4868,6 +4876,13 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       if (typeof body.projectId !== "string" || !body.projectId.trim()) {
         throw new CoreStoreError("INVALID_ARGUMENT", "projectId is required.")
       }
+      const targetProjectId = body.projectId.trim()
+      assertProjectPermission(
+        principal,
+        targetWs,
+        targetProjectId,
+        SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+      )
       if (typeof body.volumeId !== "string" || !body.volumeId.trim()) {
         throw new CoreStoreError("INVALID_ARGUMENT", "volumeId is required.")
       }
@@ -4881,33 +4896,39 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
           actorType: "service",
           principalKind: "cli",
           allowedWorkspaces: [targetWs],
-          allowedProjects: [body.projectId.trim()],
-          permissions: Object.values(SERVICE_PERMISSIONS),
+          allowedProjects: [targetProjectId],
+          permissions: [...STUDY_SEGMENTATION_CHILD_PERMISSIONS],
         },
       })
 
       const origin = new URL(c.req.url).origin
-      const job = caseRunner.runStudySegmentation(
-        {
-          projectId: body.projectId.trim(),
-          volumeId: body.volumeId.trim(),
-          ...(typeof body.volumeRevision === "number" ? { volumeRevision: body.volumeRevision } : {}),
-          modelId: body.modelId.trim(),
-          ...(typeof body.backend === "string" ? { backend: body.backend.trim() } : {}),
-          ...(typeof body.device === "string" ? { device: body.device.trim() } : {}),
-          ...(typeof body.autoReconstruct3d === "boolean"
-            ? { autoReconstruct3d: body.autoReconstruct3d }
-            : {}),
-        },
-        {
-          baseUrl: origin,
-          workspaceId: targetWs,
-          token: issued.token,
-          revokeToken: () => {
-            authManager.revokeToken(issued.token)
+      let job
+      try {
+        job = caseRunner.runStudySegmentation(
+          {
+            projectId: targetProjectId,
+            volumeId: body.volumeId.trim(),
+            ...(typeof body.volumeRevision === "number" ? { volumeRevision: body.volumeRevision } : {}),
+            modelId: body.modelId.trim(),
+            ...(typeof body.backend === "string" ? { backend: body.backend.trim() } : {}),
+            ...(typeof body.device === "string" ? { device: body.device.trim() } : {}),
+            ...(typeof body.autoReconstruct3d === "boolean"
+              ? { autoReconstruct3d: body.autoReconstruct3d }
+              : {}),
           },
-        },
-      )
+          {
+            baseUrl: origin,
+            workspaceId: targetWs,
+            token: issued.token,
+            revokeToken: () => {
+              authManager.revokeToken(issued.token)
+            },
+          },
+        )
+      } catch (err) {
+        authManager.revokeToken(issued.token)
+        throw err
+      }
       return c.json({ ok: true, data: job }, 202)
     } catch (err) {
       return respondError(c, err)

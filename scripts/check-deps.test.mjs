@@ -65,6 +65,10 @@ test("passes on the real Medical Spatial workspace", () => {
     ["react", "react-dom"],
   )
   assert.deepEqual(
+    result.graph["@medical-spatial/host"].workspaceDependencies,
+    [],
+  )
+  assert.deepEqual(
     result.graph["@medical-spatial/host-example"].workspaceDependencies,
     [
       "@medical-spatial/contracts",
@@ -274,6 +278,46 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { readFileSync } from "node:fs"\nexport const badAgentSdkUi = readFileSync\n',
     )
 
+    // 12. host importing forbidden packages, node:sqlite in runtime, and node:* in browser entries
+    write(
+      "packages/host/package.json",
+      JSON.stringify({
+        name: "@medical-spatial/host",
+        dependencies: {
+          "@medical-spatial/studio": "workspace:*",
+          "@medical-spatial/server": "workspace:*",
+          "@medical-spatial/core": "workspace:*",
+          hono: "5.0.3",
+          "@hono/node-server": "2.1.13",
+          "better-sqlite3": "^11.0.0",
+          "@cornerstonejs/core": "5.29.5",
+          "@earendil-works/pi-durable": "1.7.0",
+          "@ui-sdk/core": "0.1.0-beta.25",
+          "react-dom": "^19.0.0",
+        },
+      }),
+    )
+    write(
+      "packages/host/src/runtime.ts",
+      'import { fork } from "node:child_process"\nimport { DatabaseSync } from "node:sqlite"\nexport const badHostRuntime = [fork, DatabaseSync]\n',
+    )
+    write(
+      "packages/host/src/viewer.ts",
+      'import { readFileSync } from "node:fs"\nexport const badHostViewer = readFileSync\n',
+    )
+    write(
+      "packages/host/src/react.ts",
+      'import { join } from "node:path"\nexport const badHostReact = join\n',
+    )
+    write(
+      "packages/host/src/agent.ts",
+      'import { randomUUID } from "node:crypto"\nexport const badHostAgent = randomUUID\n',
+    )
+    write(
+      "packages/host/src/session.ts",
+      'import { fileURLToPath } from "node:url"\nexport const badHostSession = fileURLToPath\n',
+    )
+
     const result = checkWorkspaceDependencies(fixtureRoot)
     assert.equal(result.ok, false)
 
@@ -330,6 +374,26 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/agent-sdk-ui:hono"))
     assert.ok(reasons.includes("@medical-spatial/agent-sdk-ui:@cornerstonejs/core"))
     assert.ok(reasons.includes("@medical-spatial/agent-sdk-ui:node:fs"))
+    assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/studio"))
+    assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/server"))
+    assert.ok(reasons.includes("@medical-spatial/host:@medical-spatial/core"))
+    assert.ok(reasons.includes("@medical-spatial/host:hono"))
+    assert.ok(reasons.includes("@medical-spatial/host:@hono/node-server"))
+    assert.ok(reasons.includes("@medical-spatial/host:better-sqlite3"))
+    assert.ok(reasons.includes("@medical-spatial/host:@cornerstonejs/core"))
+    assert.ok(reasons.includes("@medical-spatial/host:@earendil-works/pi-durable"))
+    assert.ok(reasons.includes("@medical-spatial/host:@ui-sdk/core"))
+    assert.ok(reasons.includes("@medical-spatial/host:react-dom"))
+    assert.ok(reasons.includes("@medical-spatial/host:node:sqlite"))
+    assert.ok(reasons.includes("@medical-spatial/host:node:fs"))
+    assert.ok(reasons.includes("@medical-spatial/host:node:path"))
+    assert.ok(reasons.includes("@medical-spatial/host:node:crypto"))
+    assert.ok(reasons.includes("@medical-spatial/host:node:url"))
+    assert.equal(
+      reasons.includes("@medical-spatial/host:node:child_process"),
+      false,
+      "packages/host/src/runtime.ts should be permitted to import node:child_process",
+    )
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true })
   }

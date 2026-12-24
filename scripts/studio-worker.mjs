@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { subscribe } from "node:diagnostics_channel"
-import { resolve } from "node:path"
+import { existsSync } from "node:fs"
+import { join, resolve } from "node:path"
 import { ensureWorkspaceService } from "../apps/server/dist/service-manager.js"
 import { SERVICE_PERMISSIONS as permissions } from "../packages/contracts/dist/index.js"
 import { createClient } from "../packages/sdk/dist/index.js"
@@ -9,6 +10,36 @@ const projectId = process.argv[4]
 const volumeId = projectId === "clinmesh-research" ? "clinmesh-phantom" : "demo-ct"
 const segmentationId = projectId === "clinmesh-research" ? "clinmesh-masks" : "demo-masks"
 const lifetime = 60 * 60 * 1000
+
+const READ_ONLY_PERMISSIONS = [
+  permissions.WORKSPACE_READ,
+  permissions.PROJECT_READ,
+  permissions.ARTIFACT_READ,
+  permissions.ASSET_READ,
+  permissions.EVENTS_READ,
+  permissions.COMMENT_READ,
+]
+
+const READ_WRITE_PERMISSIONS = [
+  ...READ_ONLY_PERMISSIONS,
+  permissions.WORKSPACE_WRITE,
+  permissions.PROJECT_WRITE,
+  permissions.ARTIFACT_WRITE,
+  permissions.ARTIFACT_EXPORT,
+  permissions.COMMENT_WRITE,
+  permissions.REVIEW_APPROVE,
+  permissions.REVIEW_REJECT,
+]
+
+const BOOTSTRAP_PERMISSIONS = [
+  permissions.WORKSPACE_READ,
+  permissions.WORKSPACE_WRITE,
+  permissions.PROJECT_READ,
+  permissions.PROJECT_WRITE,
+  permissions.ARTIFACT_READ,
+  permissions.ARTIFACT_WRITE,
+  permissions.ASSET_READ,
+]
 
 function makePhantom() {
   const width = 128
@@ -110,12 +141,34 @@ async function prepareStudy(client) {
   }
 }
 
-async function launch(workspaceDir, parentOrigin) {
+async function findExistingStudy(client) {
+  const { totalCount } = await client.projects.list({ limit: 1 })
+  if (!totalCount) return null
+  const { artifacts } = await client.projects.open(projectId).inspect()
+  const volume = artifacts.find(entry => entry.pinnedRef.id === volumeId)?.pinnedRef
+  const segmentation = artifacts.find(entry => entry.pinnedRef.id === segmentationId)?.pinnedRef
+  if (!volume || !segmentation) return null
+  return {
+    volumeRef: volume.id + "@" + volume.revision,
+    segmentationRef: segmentation.id + "@" + segmentation.revision,
+  }
+}
+
+async function launch(workspaceDir, parentOrigin, _projectIdArg, accessMode = "readwrite") {
   const parent = new URL(parentOrigin)
-  if (!workspaceDir?.trim() || parent.origin !== parentOrigin || parent.protocol !== "http:" ||
-      parent.hostname !== "127.0.0.1" || parent.port === "0" || !process.send || !projectId) {
+  if (
+    !workspaceDir?.trim() ||
+    parent.origin !== parentOrigin ||
+    parent.protocol !== "http:" ||
+    parent.hostname !== "127.0.0.1" ||
+    parent.port === "0" ||
+    !process.send ||
+    !projectId ||
+    (accessMode !== "readonly" && accessMode !== "readwrite")
+  ) {
     throw new Error("Invalid launch parameters")
   }
+  const readOnly = accessMode === "readonly"
   const shutdown = Promise.withResolvers()
   process.once("disconnect", shutdown.resolve)
   process.once("SIGINT", () => shutdown.resolve())
@@ -130,13 +183,14 @@ async function launch(workspaceDir, parentOrigin) {
   })
   try {
     process.env.MS_RESEARCH_EXECUTOR_MODE = "unavailable"
+    const defaultWebDir = resolve(import.meta.dirname, "../apps/studio/dist")
     service = await ensureWorkspaceService({
       workspaceDir: resolve(workspaceDir),
       host: "127.0.0.1",
       port: 0,
       mode: "host-managed",
       persistentWorker: true,
-      webDir: resolve(import.meta.dirname, "../apps/studio/dist"),
+      ...(existsSync(join(defaultWebDir, "index.html")) ? { webDir: defaultWebDir } : {}),
       allowedEmbedOrigins: [parentOrigin],
       allowedImportRoots: [],
       allowedRestoreRoots: [],
@@ -154,17 +208,34 @@ async function launch(workspaceDir, parentOrigin) {
         allowedWorkspaces: [workspaceId],
         allowedProjects: [projectId],
         expiresAt: new Date(Date.now() + lifetime).toISOString(),
-        permissions: [
-          permissions.WORKSPACE_READ, permissions.WORKSPACE_WRITE,
-          permissions.PROJECT_READ, permissions.PROJECT_WRITE,
-          permissions.ARTIFACT_READ, permissions.ARTIFACT_WRITE, permissions.ARTIFACT_EXPORT,
-          permissions.ASSET_READ, permissions.EVENTS_READ, permissions.COMMENT_READ,
-          permissions.COMMENT_WRITE, permissions.REVIEW_APPROVE, permissions.REVIEW_REJECT,
-        ],
+        permissions: readOnly ? READ_ONLY_PERMISSIONS : READ_WRITE_PERMISSIONS,
       },
     })
-    const client = createClient({ baseUrl: origin, origin, workspaceId, sessionToken })
-    const study = await Promise.race([prepareStudy(client), shutdown.promise])
+    const sessionClient = createClient({ baseUrl: origin, origin, workspaceId, sessionToken })
+    const resolveStudy = async () => {
+      const existing = await findExistingStudy(sessionClient)
+      if (existing) return existing
+      if (!readOnly) return prepareStudy(sessionClient)
+      // Empty workspace in readOnly mode: bootstrap synthetic study with an ephemeral internal token, then revoke immediately.
+      const { token: bootstrapToken } = service.authManager.issueCredential({
+        principal: {
+          actorId: "studio-bootstrap",
+          actorType: "service",
+          principalKind: "cli",
+          allowedWorkspaces: [workspaceId],
+          allowedProjects: [projectId],
+          expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+          permissions: BOOTSTRAP_PERMISSIONS,
+        },
+      })
+      try {
+        const bootstrapClient = createClient({ baseUrl: origin, workspaceId, token: bootstrapToken })
+        return await prepareStudy(bootstrapClient)
+      } finally {
+        service.authManager.revokeToken(bootstrapToken)
+      }
+    }
+    const study = await Promise.race([resolveStudy(), shutdown.promise])
     if (study) {
       if (process.connected) process.send({ origin, workspaceId, projectId, ...study, sessionToken })
       await shutdown.promise

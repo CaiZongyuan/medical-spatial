@@ -63,8 +63,8 @@ interface AiModelsPayload {
     readonly defaultModelId?: string
     readonly autoReconstruct3d?: boolean
     readonly modelEndpoint: string
-    readonly atlasDir: string
-    readonly weightsDir: string
+    readonly atlasDirConfigured?: boolean
+    readonly weightsDirConfigured?: boolean
     readonly modelPresets?: Readonly<Record<string, AiModelPresetRecord>>
     readonly backendLabels?: Readonly<Record<string, string>>
   }

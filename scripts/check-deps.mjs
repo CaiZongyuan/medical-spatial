@@ -121,6 +121,20 @@ const FORBIDDEN_RULES = {
     /^better-sqlite3$/,
     /^node:/,
   ],
+  host: [
+    /^@medical-spatial\/studio$/,
+    /^@medical-spatial\/server$/,
+    /^@medical-spatial\/core$/,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^node:sqlite$/,
+    /^better-sqlite3$/,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^react-dom(\/|$)/,
+  ],
   hostExample: [
     /^react(\/|$)/,
     /^react-dom(\/|$)/,
@@ -154,6 +168,7 @@ function getForbiddenPatterns(pkgName) {
   if (pkgName === "@medical-spatial/cli") return FORBIDDEN_RULES.cli
   if (pkgName === "@medical-spatial/agent-sdk") return FORBIDDEN_RULES.agentSdk
   if (pkgName === "@medical-spatial/agent-sdk-ui") return FORBIDDEN_RULES.agentSdkUi
+  if (pkgName === "@medical-spatial/host") return FORBIDDEN_RULES.host
   if (CORE_NODE_PACKAGES.has(pkgName)) return FORBIDDEN_RULES.coreNode
   if (pkgName === "@medical-spatial/host-example") return FORBIDDEN_RULES.hostExample
   if (pkgName === "@medical-spatial/studio") return FORBIDDEN_RULES.studio
@@ -254,6 +269,11 @@ export function checkWorkspaceDependencies(rootDir) {
     for (const file of files) {
       const text = readFileSync(file, "utf8")
       const relFile = relative(rootDir, file).replaceAll("\\", "/")
+      const relFromSrc = relative(srcDir, file).replaceAll("\\", "/")
+      const fileForbidden =
+        pkg.name === "@medical-spatial/host" && relFromSrc !== "runtime.ts"
+          ? [...forbidden, /^node:/]
+          : forbidden
       for (const spec of extractImports(text)) {
         if (spec.startsWith(".")) {
           const target = resolve(dirname(file), spec)
@@ -269,7 +289,7 @@ export function checkWorkspaceDependencies(rootDir) {
           continue
         }
 
-        for (const pattern of forbidden) {
+        for (const pattern of fileForbidden) {
           if (pattern.test(spec)) {
             violations.push({
               package: pkg.name,
