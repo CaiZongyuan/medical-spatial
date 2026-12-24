@@ -274,10 +274,21 @@ export type CasePackageActionResponse = z.infer<
   typeof CasePackageActionResponseSchema
 >
 
+const CREATION_REQUEST_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+export const CreationRequestKeySchema = SafeIdSchema.max(128)
+  .regex(CREATION_REQUEST_KEY_RE, {
+    message:
+      "creationRequestKey must start with an ASCII alphanumeric character and contain only letters, digits, '.', '_', or '-' (max 128 chars).",
+  })
+  .refine((value) => !value.includes(".."), {
+    message: "creationRequestKey must not contain '..'.",
+  })
+
 export const CasePackageInstantiateRequestSchema = z
   .looseObject({
     workspaceId: SafeIdSchema,
-    creationRequestKey: SafeIdSchema.max(180),
+    creationRequestKey: CreationRequestKeySchema,
     projectName: SafePublicStringSchema.max(256).optional(),
     resumeProjectId: SafeIdSchema.optional(),
   })

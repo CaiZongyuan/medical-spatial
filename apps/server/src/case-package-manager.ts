@@ -1645,12 +1645,15 @@ export class CasePackageManager {
     def: ResolvedCasePackageDefinition,
     verificationIssues?: CasePackageError[],
     detailOverride?: CasePackageDetail,
+    countAssociatedProjects?: (caseId: string, caseVersion: string) => number,
   ): CasePackageActionData {
     return {
       schemaVersion: SCHEMA_VERSION,
       action,
       accepted,
-      casePackage: detailOverride ?? this.buildDetail(def),
+      casePackage:
+        detailOverride ??
+        this.buildDetail(def, { countAssociatedProjects }),
       ...(verificationIssues !== undefined ? { verificationIssues } : {}),
     }
   }
@@ -2135,6 +2138,7 @@ export class CasePackageManager {
     overrides?: {
       state?: PersistedPackageVersionState
       lastKnownGoodVersion?: string | null
+      countAssociatedProjects?: (caseId: string, caseVersion: string) => number
     },
   ): CasePackageSummary {
     const state =
@@ -2143,6 +2147,8 @@ export class CasePackageManager {
       overrides?.lastKnownGoodVersion !== undefined
         ? overrides.lastKnownGoodVersion
         : (this.lastKnownGoodByCaseId.get(def.caseId) ?? null)
+    const counter =
+      overrides?.countAssociatedProjects ?? this.countAssociatedProjects
     return CasePackageSummarySchema.parse({
       schemaVersion: SCHEMA_VERSION,
       caseId: def.caseId,
@@ -2165,10 +2171,7 @@ export class CasePackageManager {
       lastKnownGoodVersion,
       progress: buildProgress(def, state),
       lastError: state.lastError,
-      associatedProjectCount: this.countAssociatedProjects(
-        def.caseId,
-        def.caseVersion,
-      ),
+      associatedProjectCount: counter(def.caseId, def.caseVersion),
     })
   }
 
@@ -2178,6 +2181,7 @@ export class CasePackageManager {
       state?: PersistedPackageVersionState
       lastKnownGoodVersion?: string | null
       publishedAvailable?: boolean
+      countAssociatedProjects?: (caseId: string, caseVersion: string) => number
     },
   ): CasePackageDetail {
     return CasePackageDetailSchema.parse({
@@ -2194,6 +2198,7 @@ export class CasePackageManager {
     baseState: PersistedPackageVersionState,
     issues: readonly CasePackageError[],
     sourceKindOverride?: CasePackageSourceKind,
+    countAssociatedProjects?: (caseId: string, caseVersion: string) => number,
   ): CasePackageDetail {
     const snapshot: PersistedPackageVersionState = {
       ...baseState,
@@ -2239,12 +2244,20 @@ export class CasePackageManager {
       state: snapshot,
       lastKnownGoodVersion,
       publishedAvailable: false,
+      countAssociatedProjects,
     })
   }
 
-  list(): CasePackageListData {
+  list(options?: {
+    readonly countAssociatedProjects?: (
+      caseId: string,
+      caseVersion: string,
+    ) => number
+  }): CasePackageListData {
     const items = this.definitionOrder.map((key) =>
-      this.buildSummary(this.definitions.get(key)!),
+      this.buildSummary(this.definitions.get(key)!, {
+        countAssociatedProjects: options?.countAssociatedProjects,
+      }),
     )
     return {
       schemaVersion: SCHEMA_VERSION,
@@ -2253,10 +2266,21 @@ export class CasePackageManager {
     }
   }
 
-  get(caseId: string, caseVersion: string): CasePackageDetail | null {
+  get(
+    caseId: string,
+    caseVersion: string,
+    options?: {
+      readonly countAssociatedProjects?: (
+        caseId: string,
+        caseVersion: string,
+      ) => number
+    },
+  ): CasePackageDetail | null {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
-    return this.buildDetail(def)
+    return this.buildDetail(def, {
+      countAssociatedProjects: options?.countAssociatedProjects,
+    })
   }
 
   getPreviewPng(caseId: string, caseVersion: string): Buffer | null {
@@ -2291,12 +2315,22 @@ export class CasePackageManager {
   async prepare(
     caseId: string,
     caseVersion: string,
-    options?: { wait?: boolean },
+    options?: {
+      wait?: boolean
+      countAssociatedProjects?: (caseId: string, caseVersion: string) => number
+    },
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
     if (def.isSynthetic) {
-      return this.buildActionResult("prepare", false, def)
+      return this.buildActionResult(
+        "prepare",
+        false,
+        def,
+        undefined,
+        undefined,
+        options?.countAssociatedProjects,
+      )
     }
 
     const { task, accepted } = await this.runSerialized(def.key, async () => {
@@ -2314,17 +2348,34 @@ export class CasePackageManager {
       await task.promise
     }
 
-    return this.buildActionResult("prepare", accepted, def)
+    return this.buildActionResult(
+      "prepare",
+      accepted,
+      def,
+      undefined,
+      undefined,
+      options?.countAssociatedProjects,
+    )
   }
 
   async pause(
     caseId: string,
     caseVersion: string,
+    options?: {
+      countAssociatedProjects?: (caseId: string, caseVersion: string) => number
+    },
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
     if (def.isSynthetic) {
-      return this.buildActionResult("pause", false, def)
+      return this.buildActionResult(
+        "pause",
+        false,
+        def,
+        undefined,
+        undefined,
+        options?.countAssociatedProjects,
+      )
     }
 
     return this.runSerialized(def.key, async () => {
@@ -2332,7 +2383,14 @@ export class CasePackageManager {
       if (active) {
         active.controller.abort()
         await active.promise
-        return this.buildActionResult("pause", true, def)
+        return this.buildActionResult(
+          "pause",
+          true,
+          def,
+          undefined,
+          undefined,
+          options?.countAssociatedProjects,
+        )
       }
 
       const state = this.states.get(def.key)!
@@ -2343,13 +2401,23 @@ export class CasePackageManager {
         state.cacheStatus = "paused"
         state.updatedAt = this.nowIso()
         await this.persistState()
-        return this.buildActionResult("pause", true, def)
+        return this.buildActionResult(
+          "pause",
+          true,
+          def,
+          undefined,
+          undefined,
+          options?.countAssociatedProjects,
+        )
       }
 
       return this.buildActionResult(
         "pause",
         state.cacheStatus === "paused",
         def,
+        undefined,
+        undefined,
+        options?.countAssociatedProjects,
       )
     })
   }
@@ -2357,12 +2425,23 @@ export class CasePackageManager {
   async retry(
     caseId: string,
     caseVersion: string,
-    options?: { clean?: boolean; wait?: boolean },
+    options?: {
+      clean?: boolean
+      wait?: boolean
+      countAssociatedProjects?: (caseId: string, caseVersion: string) => number
+    },
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
     if (def.isSynthetic) {
-      return this.buildActionResult("retry", false, def)
+      return this.buildActionResult(
+        "retry",
+        false,
+        def,
+        undefined,
+        undefined,
+        options?.countAssociatedProjects,
+      )
     }
 
     const clean = Boolean(options?.clean)
@@ -2384,28 +2463,46 @@ export class CasePackageManager {
       await task.promise
     }
 
-    return this.buildActionResult("retry", true, def)
+    return this.buildActionResult(
+      "retry",
+      true,
+      def,
+      undefined,
+      undefined,
+      options?.countAssociatedProjects,
+    )
   }
 
   async verify(
     caseId: string,
     caseVersion: string,
-    options?: { allowQuarantine?: boolean },
+    options?: {
+      allowQuarantine?: boolean
+      countAssociatedProjects?: (caseId: string, caseVersion: string) => number
+    },
   ): Promise<CasePackageActionData | null> {
     const def = this.getRequiredDefinition(caseId, caseVersion)
     if (!def) return null
     if (def.isSynthetic) {
-      return this.buildActionResult("verify", true, def, [])
+      return this.buildActionResult(
+        "verify",
+        true,
+        def,
+        [],
+        undefined,
+        options?.countAssociatedProjects,
+      )
     }
 
     const allowQuarantine = options?.allowQuarantine ?? true
+    const counter = options?.countAssociatedProjects
 
     return this.runSerialized(def.key, async () =>
       this.runPublishCritical(def.key, async () => {
         const state = this.states.get(def.key)!
         const active = this.activeTasks.get(def.key)
         if (active && !active.controller.signal.aborted) {
-          return this.buildActionResult("verify", false, def, [])
+          return this.buildActionResult("verify", false, def, [], undefined, counter)
         }
         const publishedDir = this.publishedDirFor(def.caseId, def.caseVersion)
 
@@ -2416,7 +2513,7 @@ export class CasePackageManager {
               this.markReadyState(state, def, state.sourceKind, this.nowIso())
               await this.persistState()
             }
-            return this.buildActionResult("verify", true, def, [])
+            return this.buildActionResult("verify", true, def, [], undefined, counter)
           }
 
           if (!allowQuarantine) {
@@ -2425,14 +2522,28 @@ export class CasePackageManager {
               true,
               def,
               result.issues,
-              this.buildReadOnlyCorruptDetail(def, state, result.issues),
+              this.buildReadOnlyCorruptDetail(
+                def,
+                state,
+                result.issues,
+                undefined,
+                counter,
+              ),
+              counter,
             )
           }
 
           await this.quarantinePublishedDir(def.caseId, def.caseVersion)
           this.applyCorruptionState(state, def, result.issues)
           await this.persistState()
-          return this.buildActionResult("verify", true, def, result.issues)
+          return this.buildActionResult(
+            "verify",
+            true,
+            def,
+            result.issues,
+            undefined,
+            counter,
+          )
         }
 
         const bundledCandidate =
@@ -2450,7 +2561,7 @@ export class CasePackageManager {
               )
               this.verifiedBundledDirs.set(def.key, bundledCandidate)
             }
-            return this.buildActionResult("verify", true, def, [])
+            return this.buildActionResult("verify", true, def, [], undefined, counter)
           }
 
           if (!allowQuarantine) {
@@ -2464,7 +2575,9 @@ export class CasePackageManager {
                 state,
                 result.issues,
                 "bundled-offline-pack",
+                counter,
               ),
+              counter,
             )
           }
 
@@ -2472,7 +2585,14 @@ export class CasePackageManager {
           state.sourceKind = "bundled-offline-pack"
           this.applyCorruptionState(state, def, result.issues)
           await this.persistState()
-          return this.buildActionResult("verify", true, def, result.issues)
+          return this.buildActionResult(
+            "verify",
+            true,
+            def,
+            result.issues,
+            undefined,
+            counter,
+          )
         }
 
         // Neither publishedDir nor bundledCandidate exists on disk.
@@ -2490,16 +2610,30 @@ export class CasePackageManager {
               true,
               def,
               [missingIssue],
-              this.buildReadOnlyCorruptDetail(def, state, [missingIssue]),
+              this.buildReadOnlyCorruptDetail(
+                def,
+                state,
+                [missingIssue],
+                undefined,
+                counter,
+              ),
+              counter,
             )
           }
           this.verifiedBundledDirs.delete(def.key)
           this.applyCorruptionState(state, def, [missingIssue])
           await this.persistState()
-          return this.buildActionResult("verify", true, def, [missingIssue])
+          return this.buildActionResult(
+            "verify",
+            true,
+            def,
+            [missingIssue],
+            undefined,
+            counter,
+          )
         }
 
-        return this.buildActionResult("verify", true, def, [])
+        return this.buildActionResult("verify", true, def, [], undefined, counter)
       }),
     )
   }

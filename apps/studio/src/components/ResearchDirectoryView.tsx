@@ -290,6 +290,7 @@ export interface CaseProjectChooserDialogProps {
   readonly starting?: boolean
   readonly onOpenChange: (open: boolean) => void
   readonly onContinueProject: (project: ProjectSummary) => void
+  readonly onResumeCaseSetup?: (project: ProjectSummary) => void
   readonly onCreateNewResearch: (casePkg: CasePackageSummary) => void
 }
 
@@ -302,6 +303,7 @@ export function CaseProjectChooserDialog({
   starting = false,
   onOpenChange,
   onContinueProject,
+  onResumeCaseSetup,
   onCreateNewResearch,
 }: CaseProjectChooserDialogProps) {
   if (!open || !casePkg) return null
@@ -352,6 +354,8 @@ export function CaseProjectChooserDialog({
                 const versionLabel = origin?.caseVersion
                   ? `v${origin.caseVersion}`
                   : `v${casePkg.caseVersion}`
+                const typedOrigin = proj.caseOrigin ?? null
+                const incompleteSetup = isCaseSetupIncomplete(typedOrigin)
                 return (
                   <tr
                     key={proj.projectId}
@@ -359,9 +363,22 @@ export function CaseProjectChooserDialog({
                     className="border-t border-border first:border-t-0"
                   >
                     <td className="px-3.5 py-2.5 font-medium text-foreground">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <FolderIcon className="size-3.5 shrink-0 text-warm-clay" />
                         <span className="truncate">{proj.name}</span>
+                        {incompleteSetup && typedOrigin ? (
+                          <Badge
+                            variant={
+                              typedOrigin.setupStatus === "failed"
+                                ? "destructive"
+                                : "secondary"
+                            }
+                            className="text-[10px]"
+                            data-testid={`case-chooser-incomplete-badge-${proj.projectId}`}
+                          >
+                            {caseSetupStatusLabel(typedOrigin.setupStatus)}
+                          </Badge>
+                        ) : null}
                       </div>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-muted-foreground">
@@ -375,13 +392,19 @@ export function CaseProjectChooserDialog({
                         type="button"
                         size="xs"
                         variant="outline"
+                        disabled={incompleteSetup && readOnly}
                         data-testid={`case-chooser-continue-${proj.projectId}`}
+                        data-incomplete-setup={incompleteSetup ? "true" : "false"}
                         onClick={() => {
                           onOpenChange(false)
-                          onContinueProject(proj)
+                          if (incompleteSetup && onResumeCaseSetup) {
+                            onResumeCaseSetup(proj)
+                          } else {
+                            onContinueProject(proj)
+                          }
                         }}
                       >
-                        继续
+                        {incompleteSetup ? "继续准备" : "继续"}
                         <ChevronRightIcon data-icon="inline-end" />
                       </Button>
                     </td>
@@ -486,10 +509,15 @@ export interface ResearchDirectoryViewProps {
   readonly onResumeProject: (project: ProjectSummary) => void
   readonly onResumeCaseSetup?: (project: ProjectSummary) => Promise<void> | void
   readonly resumingSetupProjectId?: string | null
+  readonly caseStartStatus?: {
+    readonly caseId: string
+    readonly label: string
+  } | null
   readonly onInspectProject: (project: ProjectSummary) => void
   readonly onStartCaseProject: (
     casePkg: CasePackageSummary,
     mode: CaseStartMode,
+    options?: { readonly forceNewRequestKey?: boolean },
   ) => Promise<void> | void
   readonly onOpenCreateProject: () => void
   readonly onOpenImportData: () => void
@@ -517,6 +545,7 @@ export function ResearchDirectoryView({
   onResumeProject,
   onResumeCaseSetup,
   resumingSetupProjectId = null,
+  caseStartStatus = null,
   onInspectProject,
   onStartCaseProject,
   onOpenCreateProject,
@@ -557,6 +586,13 @@ export function ResearchDirectoryView({
     readonly text: string
     readonly tone: "info" | "error"
   } | null>(null)
+  const [projectActionError, setProjectActionError] = React.useState<{
+    readonly projectId: string
+    readonly text: string
+  } | null>(null)
+  const [localResumingProjectId, setLocalResumingProjectId] = React.useState<
+    string | null
+  >(null)
   const [verifyIssuesByCase, setVerifyIssuesByCase] = React.useState<
     Readonly<Record<string, readonly CasePackageError[]>>
   >({})
@@ -569,15 +605,18 @@ export function ResearchDirectoryView({
   const casePollGenRef = React.useRef(0)
   const startingCaseRef = React.useRef<string | null>(null)
   const activeCaseActionsRef = React.useRef<Set<string>>(new Set())
+  const activeResumeProjectsRef = React.useRef<Set<string>>(new Set())
   const actionAbortRef = React.useRef<AbortController | null>(null)
 
   React.useEffect(() => {
     const controller = new AbortController()
     actionAbortRef.current = controller
     const activeActions = activeCaseActionsRef.current
+    const activeResumes = activeResumeProjectsRef.current
     return () => {
       controller.abort()
       activeActions.clear()
+      activeResumes.clear()
       startingCaseRef.current = null
     }
   }, [client])
@@ -1045,14 +1084,18 @@ export function ResearchDirectoryView({
   )
 
   const runStartCaseProject = React.useCallback(
-    async (pkg: CasePackageSummary, mode: CaseStartMode) => {
+    async (
+      pkg: CasePackageSummary,
+      mode: CaseStartMode,
+      options?: { readonly forceNewRequestKey?: boolean },
+    ) => {
       if (startingCaseRef.current !== null) return
       const signal = actionAbortRef.current?.signal
       startingCaseRef.current = pkg.caseId
       setStartingCaseId(pkg.caseId)
       setCaseActionMessage(null)
       try {
-        await onStartCaseProject(pkg, mode)
+        await onStartCaseProject(pkg, mode, options)
       } catch (err) {
         if (!signal?.aborted && !isAbortError(err)) {
           setCaseActionMessage({
@@ -1072,6 +1115,52 @@ export function ResearchDirectoryView({
       }
     },
     [onStartCaseProject],
+  )
+
+  const runResumeCaseSetup = React.useCallback(
+    async (proj: ProjectSummary) => {
+      if (activeResumeProjectsRef.current.has(proj.projectId)) return
+      const signal = actionAbortRef.current?.signal
+      activeResumeProjectsRef.current.add(proj.projectId)
+      setLocalResumingProjectId(proj.projectId)
+      setProjectActionError((prev) =>
+        prev?.projectId === proj.projectId ? null : prev,
+      )
+      setCaseActionMessage(null)
+      try {
+        if (onResumeCaseSetup) {
+          await onResumeCaseSetup(proj)
+        } else {
+          onResumeProject(proj)
+        }
+      } catch (err) {
+        if (!signal?.aborted && !isAbortError(err)) {
+          const safeText = sanitizePublicMessage(
+            err instanceof Error ? err.message : String(err),
+            "继续准备失败，请检查案例状态后重试。",
+          )
+          setProjectActionError({
+            projectId: proj.projectId,
+            text: safeText,
+          })
+          if (proj.caseOrigin) {
+            setCaseActionMessage({
+              caseId: proj.caseOrigin.caseId,
+              text: safeText,
+              tone: "error",
+            })
+          }
+        }
+      } finally {
+        activeResumeProjectsRef.current.delete(proj.projectId)
+        if (!signal?.aborted) {
+          setLocalResumingProjectId((cur) =>
+            cur === proj.projectId ? null : cur,
+          )
+        }
+      }
+    },
+    [onResumeCaseSetup, onResumeProject],
   )
 
   const handleSelectCaseCta = React.useCallback(
@@ -1297,6 +1386,16 @@ export function ResearchDirectoryView({
                 </span>
               </div>
 
+              {projectActionError &&
+              selectedProject?.projectId !== projectActionError.projectId ? (
+                <p
+                  data-testid="project-resume-setup-error"
+                  className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+                >
+                  {projectActionError.text}
+                </p>
+              ) : null}
+
               {projects.length === 0 ? (
                 <div
                   className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-border bg-card px-4 py-3.5"
@@ -1479,18 +1578,21 @@ export function ResearchDirectoryView({
                                   type="button"
                                   size="xs"
                                   variant={selected ? "default" : "outline"}
-                                  disabled={readOnly || isResumingThis}
+                                  disabled={
+                                    readOnly ||
+                                    isResumingThis ||
+                                    localResumingProjectId === proj.projectId
+                                  }
                                   data-testid={`directory-project-resume-setup-${proj.projectId}`}
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    if (onResumeCaseSetup) {
-                                      void onResumeCaseSetup(proj)
-                                    } else {
-                                      onResumeProject(proj)
-                                    }
+                                    void runResumeCaseSetup(proj)
                                   }}
                                 >
-                                  {isResumingThis ? "准备中…" : "继续准备"}
+                                  {isResumingThis ||
+                                  localResumingProjectId === proj.projectId
+                                    ? "准备中…"
+                                    : "继续准备"}
                                 </Button>
                               ) : (
                                 <Button
@@ -1816,6 +1918,11 @@ export function ResearchDirectoryView({
               syntheticCase={syntheticCase}
               isBusy={Boolean(busyActionByCaseId[selectedCase.caseId])}
               starting={startingCaseId === selectedCase.caseId}
+              startingLabel={
+                caseStartStatus?.caseId === selectedCase.caseId
+                  ? caseStartStatus.label
+                  : null
+              }
               readOnly={readOnly}
               actionMessage={
                 caseActionMessage?.caseId === selectedCase.caseId
@@ -1840,13 +1947,17 @@ export function ResearchDirectoryView({
               recent={recentByProjectId.get(selectedProject.projectId) ?? null}
               origin={projectOriginById.get(selectedProject.projectId) ?? null}
               readOnly={readOnly}
-              resumingSetup={resumingSetupProjectId === selectedProject.projectId}
-              onResume={() => onResumeProject(selectedProject)}
-              onResumeCaseSetup={
-                onResumeCaseSetup
-                  ? () => void onResumeCaseSetup(selectedProject)
-                  : undefined
+              resumingSetup={
+                resumingSetupProjectId === selectedProject.projectId ||
+                localResumingProjectId === selectedProject.projectId
               }
+              resumeSetupError={
+                projectActionError?.projectId === selectedProject.projectId
+                  ? projectActionError.text
+                  : null
+              }
+              onResume={() => onResumeProject(selectedProject)}
+              onResumeCaseSetup={() => void runResumeCaseSetup(selectedProject)}
               onInspect={() => onInspectProject(selectedProject)}
             />
           ) : selectedScript ? (
@@ -1883,8 +1994,13 @@ export function ResearchDirectoryView({
           if (!nextOpen) setChooserCaseId(null)
         }}
         onContinueProject={(proj) => onResumeProject(proj)}
+        onResumeCaseSetup={(proj) => {
+          void runResumeCaseSetup(proj)
+        }}
         onCreateNewResearch={(pkg) => {
-          void runStartCaseProject(pkg, "create-new")
+          void runStartCaseProject(pkg, "create-new", {
+            forceNewRequestKey: true,
+          })
         }}
       />
 
@@ -1914,6 +2030,7 @@ function CaseDetailContent({
   syntheticCase,
   isBusy,
   starting,
+  startingLabel,
   readOnly,
   actionMessage,
   verifyIssues,
@@ -1928,6 +2045,7 @@ function CaseDetailContent({
   readonly syntheticCase: CasePackageSummary | null
   readonly isBusy: boolean
   readonly starting: boolean
+  readonly startingLabel?: string | null
   readonly readOnly: boolean
   readonly actionMessage: {
     readonly text: string
@@ -2231,7 +2349,7 @@ function CaseDetailContent({
         className="w-full"
         onClick={onStartCase}
       >
-        {starting ? "正在准备研究项目…" : "选择案例"}
+        {starting ? (startingLabel ?? "正在准备研究项目…") : "选择案例"}
         <ArrowRightIcon data-icon="inline-end" />
       </Button>
     </>
@@ -2339,6 +2457,7 @@ function ProjectDetailContent({
   origin,
   readOnly,
   resumingSetup,
+  resumeSetupError,
   onResume,
   onResumeCaseSetup,
   onInspect,
@@ -2349,6 +2468,7 @@ function ProjectDetailContent({
   readonly origin: ProjectCaseOriginMeta | null
   readonly readOnly: boolean
   readonly resumingSetup: boolean
+  readonly resumeSetupError?: string | null
   readonly onResume: () => void
   readonly onResumeCaseSetup?: () => void
   readonly onInspect: () => void
@@ -2445,6 +2565,15 @@ function ProjectDetailContent({
             ) : null}
           </AlertDescription>
         </Alert>
+      ) : null}
+
+      {resumeSetupError ? (
+        <p
+          data-testid="project-resume-setup-error"
+          className="text-xs text-destructive"
+        >
+          {resumeSetupError}
+        </p>
       ) : null}
 
       <Separator />

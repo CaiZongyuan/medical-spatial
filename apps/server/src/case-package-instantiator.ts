@@ -18,13 +18,16 @@ import {
   SceneSaveOutputSchema,
   SegmentationImportOutputSchema,
   StudyImportOutputSchema,
+  isProjectAllowedForPrincipal,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
   CoreStoreError,
   type OperationRegistry,
   type WorkspaceStore,
+  assertSafeSegment,
   createUploadSession,
+  removeUploadSessionDir,
   stageUploadFileFromStream,
 } from "@medical-spatial/core"
 import type { CasePackageManager } from "./case-package-manager.js"
@@ -525,7 +528,8 @@ export class CasePackageInstantiator {
     readonly baseKey: string
   }): string {
     const { store, projectId, actorId, operationName, baseKey } = params
-    let candidate = baseKey
+    const canonicalStem = baseKey.replace(/-r\d+$/, "")
+    let candidate = canonicalStem
     for (let attempt = 0; attempt < 16; attempt += 1) {
       const existingJob = store.getJobByIdempotencyKey({
         projectId,
@@ -543,9 +547,9 @@ export class CasePackageInstantiator {
         return candidate
       }
       // A prior failed/cancelled job with an upload session has a different inputHash once we stage fresh files.
-      candidate = `${baseKey}-r${attempt + 2}`
+      candidate = `${canonicalStem}-r${attempt + 2}`
     }
-    return `${baseKey}-r${Date.now()}`
+    return `${canonicalStem}-r${Date.now()}`
   }
 
   private async runAsyncCoreOperation(params: {
@@ -637,19 +641,24 @@ export class CasePackageInstantiator {
       actorId,
       ttlSeconds: 1800,
     })
-    for (const fileName of entries) {
-      const fullPath = join(dirPath, fileName)
-      const stream = Readable.toWeb(
-        createReadStream(fullPath),
-      ) as ReadableStream<Uint8Array>
-      await stageUploadFileFromStream(store, {
-        uploadSessionId: session.uploadSessionId,
-        fileName,
-        mediaType,
-        stream,
-      })
+    try {
+      for (const fileName of entries) {
+        const fullPath = join(dirPath, fileName)
+        const stream = Readable.toWeb(
+          createReadStream(fullPath),
+        ) as ReadableStream<Uint8Array>
+        await stageUploadFileFromStream(store, {
+          uploadSessionId: session.uploadSessionId,
+          fileName,
+          mediaType,
+          stream,
+        })
+      }
+      return { uploadSessionId: session.uploadSessionId, fileNames: entries }
+    } catch (err) {
+      removeUploadSessionDir(store.paths.rootDir, session.uploadSessionId)
+      throw err
     }
-    return { uploadSessionId: session.uploadSessionId, fileNames: entries }
   }
 
   async instantiate(params: {
@@ -660,7 +669,21 @@ export class CasePackageInstantiator {
   }): Promise<CasePackageInstantiateData> {
     const { principal, caseId, caseVersion, request } = params
     const workspaceId = request.workspaceId
-    const reqKey = request.creationRequestKey
+    const reqKey = assertSafeSegment(
+      request.creationRequestKey,
+      "creationRequestKey",
+    )
+
+    if (
+      request.resumeProjectId &&
+      !isProjectAllowedForPrincipal(principal, workspaceId, request.resumeProjectId)
+    ) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `Principal "${principal.actorId}" is not authorized to resume setup on project "${request.resumeProjectId}".`,
+        { details: { workspaceId, projectId: request.resumeProjectId } },
+      )
+    }
 
     const lockKeys = [`${workspaceId}::req::${reqKey}`]
     if (request.resumeProjectId) {
@@ -712,6 +735,20 @@ export class CasePackageInstantiator {
         }
         origin = byProject
       } else if (byRequestKey) {
+        // Fail closed BEFORE checking case mismatch, returning replay data, or mutating any checkpoint!
+        if (
+          !isProjectAllowedForPrincipal(
+            principal,
+            workspaceId,
+            byRequestKey.projectId,
+          )
+        ) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Principal "${principal.actorId}" is not authorized to access the project associated with this creationRequestKey.`,
+            { details: { workspaceId } },
+          )
+        }
         if (
           byRequestKey.caseId !== detail.caseId ||
           byRequestKey.caseVersion !== detail.caseVersion
@@ -882,7 +919,7 @@ export class CasePackageInstantiator {
               projectId,
               actorId: principal.actorId,
               operationName: ctOpId,
-              baseKey: ctKey,
+              baseKey: `${reqKey}:import-ct`,
             })
             checkpoint("importing_ct", null)
 
@@ -893,31 +930,35 @@ export class CasePackageInstantiator {
                 actorId: principal.actorId,
                 ttlSeconds: 1800,
               })
-              await stageUploadFileFromStream(store, {
-                uploadSessionId: session.uploadSessionId,
-                fileName: phantom.ctFileName,
-                mediaType: "application/octet-stream",
-                stream: bytesToReadableStream(phantom.ctBytes),
-              })
-              const rawResult = await this.runAsyncCoreOperation({
-                store,
-                workspaceId,
-                projectId,
-                principal,
-                operationId: "nifti.importVolume",
-                idempotencyKey: ctKey,
-                input: {
-                  source: {
-                    kind: "upload",
-                    uploadId: session.uploadSessionId,
-                    fileName: phantom.ctFileName,
+              try {
+                await stageUploadFileFromStream(store, {
+                  uploadSessionId: session.uploadSessionId,
+                  fileName: phantom.ctFileName,
+                  mediaType: "application/octet-stream",
+                  stream: bytesToReadableStream(phantom.ctBytes),
+                })
+                const rawResult = await this.runAsyncCoreOperation({
+                  store,
+                  workspaceId,
+                  projectId,
+                  principal,
+                  operationId: "nifti.importVolume",
+                  idempotencyKey: ctKey,
+                  input: {
+                    source: {
+                      kind: "upload",
+                      uploadId: session.uploadSessionId,
+                      fileName: phantom.ctFileName,
+                    },
+                    name: `${detail.patientId} CT (Synthetic)`,
+                    intensityUnit: "HU",
                   },
-                  name: `${detail.patientId} CT (Synthetic)`,
-                  intensityUnit: "HU",
-                },
-              })
-              const parsed = NiftiImportVolumeOutputSchema.parse(rawResult)
-              volumeRef = parsed.volume
+                })
+                const parsed = NiftiImportVolumeOutputSchema.parse(rawResult)
+                volumeRef = parsed.volume
+              } finally {
+                removeUploadSessionDir(store.paths.rootDir, session.uploadSessionId)
+              }
             } else {
               const stagedCt = await this.stageDirectoryFilesIntoUpload({
                 store,
@@ -926,24 +967,31 @@ export class CasePackageInstantiator {
                 dirPath: join(verifiedPackDir!, "ct"),
                 mediaType: "application/dicom",
               })
-              const rawResult = await this.runAsyncCoreOperation({
-                store,
-                workspaceId,
-                projectId,
-                principal,
-                operationId: "study.import",
-                idempotencyKey: ctKey,
-                input: {
-                  source: {
-                    kind: "uploadSession",
-                    uploadSessionId: stagedCt.uploadSessionId,
+              try {
+                const rawResult = await this.runAsyncCoreOperation({
+                  store,
+                  workspaceId,
+                  projectId,
+                  principal,
+                  operationId: "study.import",
+                  idempotencyKey: ctKey,
+                  input: {
+                    source: {
+                      kind: "uploadSession",
+                      uploadSessionId: stagedCt.uploadSessionId,
+                    },
+                    name: `${detail.patientId} CT`,
                   },
-                  name: `${detail.patientId} CT`,
-                },
-              })
-              const parsed = StudyImportOutputSchema.parse(rawResult)
-              studyRef = parsed.study
-              volumeRef = parsed.volume
+                })
+                const parsed = StudyImportOutputSchema.parse(rawResult)
+                studyRef = parsed.study
+                volumeRef = parsed.volume
+              } finally {
+                removeUploadSessionDir(
+                  store.paths.rootDir,
+                  stagedCt.uploadSessionId,
+                )
+              }
             }
           }
 
@@ -995,7 +1043,7 @@ export class CasePackageInstantiator {
               projectId,
               actorId: principal.actorId,
               operationName: segOpId,
-              baseKey: segKey,
+              baseKey: `${reqKey}:import-seg`,
             })
             checkpoint("importing_seg", null)
 
@@ -1006,41 +1054,45 @@ export class CasePackageInstantiator {
                 actorId: principal.actorId,
                 ttlSeconds: 1800,
               })
-              for (const mask of phantom.masks) {
-                await stageUploadFileFromStream(store, {
-                  uploadSessionId: session.uploadSessionId,
-                  fileName: mask.fileName,
-                  mediaType: "application/octet-stream",
-                  stream: bytesToReadableStream(mask.bytes),
-                })
-              }
-              const rawResult = await this.runAsyncCoreOperation({
-                store,
-                workspaceId,
-                projectId,
-                principal,
-                operationId: "nifti.importMask",
-                idempotencyKey: segKey,
-                input: {
-                  referenceVolume: volumeRef,
-                  source: {
-                    kind: "upload",
-                    uploadId: session.uploadSessionId,
+              try {
+                for (const mask of phantom.masks) {
+                  await stageUploadFileFromStream(store, {
+                    uploadSessionId: session.uploadSessionId,
+                    fileName: mask.fileName,
+                    mediaType: "application/octet-stream",
+                    stream: bytesToReadableStream(mask.bytes),
+                  })
+                }
+                const rawResult = await this.runAsyncCoreOperation({
+                  store,
+                  workspaceId,
+                  projectId,
+                  principal,
+                  operationId: "nifti.importMask",
+                  idempotencyKey: segKey,
+                  input: {
+                    referenceVolume: volumeRef,
+                    source: {
+                      kind: "upload",
+                      uploadId: session.uploadSessionId,
+                    },
+                    name: `${detail.patientId} Reference Segmentation`,
+                    segments: phantom.masks.map((m) => ({
+                      segmentId: m.segmentId,
+                      segmentNumber: m.segmentNumber,
+                      label: m.label,
+                      fileName: m.fileName,
+                    })),
                   },
-                  name: `${detail.patientId} Reference Segmentation`,
-                  segments: phantom.masks.map((m) => ({
-                    segmentId: m.segmentId,
-                    segmentNumber: m.segmentNumber,
-                    label: m.label,
-                    fileName: m.fileName,
-                  })),
-                },
-              })
-              const parsed = NiftiImportMaskOutputSchema.parse(rawResult)
-              segmentationRef = parsed.segmentation
-              segmentNumberMap = {}
-              for (const seg of parsed.segments) {
-                segmentNumberMap[String(seg.segmentNumber)] = seg.segmentId
+                })
+                const parsed = NiftiImportMaskOutputSchema.parse(rawResult)
+                segmentationRef = parsed.segmentation
+                segmentNumberMap = {}
+                for (const seg of parsed.segments) {
+                  segmentNumberMap[String(seg.segmentNumber)] = seg.segmentId
+                }
+              } finally {
+                removeUploadSessionDir(store.paths.rootDir, session.uploadSessionId)
               }
             } else {
               const stagedSeg = await this.stageDirectoryFilesIntoUpload({
@@ -1050,28 +1102,35 @@ export class CasePackageInstantiator {
                 dirPath: join(verifiedPackDir!, "seg"),
                 mediaType: "application/dicom",
               })
-              const rawResult = await this.runAsyncCoreOperation({
-                store,
-                workspaceId,
-                projectId,
-                principal,
-                operationId: "segmentation.import",
-                idempotencyKey: segKey,
-                input: {
-                  volume: volumeRef,
-                  source: {
-                    kind: "upload",
-                    uploadId: stagedSeg.uploadSessionId,
-                    fileName: stagedSeg.fileNames[0],
+              try {
+                const rawResult = await this.runAsyncCoreOperation({
+                  store,
+                  workspaceId,
+                  projectId,
+                  principal,
+                  operationId: "segmentation.import",
+                  idempotencyKey: segKey,
+                  input: {
+                    volume: volumeRef,
+                    source: {
+                      kind: "upload",
+                      uploadId: stagedSeg.uploadSessionId,
+                      fileName: stagedSeg.fileNames[0],
+                    },
+                    name: `${detail.patientId} Reference SEG`,
                   },
-                  name: `${detail.patientId} Reference SEG`,
-                },
-              })
-              const parsed = SegmentationImportOutputSchema.parse(rawResult)
-              segmentationRef = parsed.segmentation
-              segmentNumberMap = {}
-              for (const seg of parsed.segments) {
-                segmentNumberMap[String(seg.segmentNumber)] = seg.segmentId
+                })
+                const parsed = SegmentationImportOutputSchema.parse(rawResult)
+                segmentationRef = parsed.segmentation
+                segmentNumberMap = {}
+                for (const seg of parsed.segments) {
+                  segmentNumberMap[String(seg.segmentNumber)] = seg.segmentId
+                }
+              } finally {
+                removeUploadSessionDir(
+                  store.paths.rootDir,
+                  stagedSeg.uploadSessionId,
+                )
               }
             }
           }

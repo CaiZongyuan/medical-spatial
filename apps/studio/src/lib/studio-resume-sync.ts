@@ -44,14 +44,23 @@ export class StudioResumeSyncController {
   private readonly getGeneration: () => number
   private readonly onPersisted?: (record: WorkspaceResumeRecord) => void
 
-  private timerId: ReturnType<typeof setTimeout> | null = null
-  private pending: {
-    readonly snapshot: StudioResumeSnapshot
-    readonly generation: number
-    readonly fingerprint: string
-  } | null = null
-  private lastSentFingerprintByKey = new Map<string, string>()
-  private activeAbort: AbortController | null = null
+  private readonly timerByKey = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly pendingByKey = new Map<
+    string,
+    {
+      readonly snapshot: StudioResumeSnapshot
+      readonly generation: number
+      readonly fingerprint: string
+    }
+  >()
+  private readonly lastSentFingerprintByKey = new Map<string, string>()
+  private readonly inFlightByKey = new Map<
+    string,
+    {
+      readonly controller: AbortController
+      readonly fingerprint: string
+    }
+  >()
 
   constructor(options: StudioResumeSyncOptions) {
     this.debounceMs = options.debounceMs ?? 400
@@ -79,53 +88,89 @@ export class StudioResumeSyncController {
     this.lastSentFingerprintByKey.set(key, snapshotFingerprint(seeded))
   }
 
+  private clearTimerForKey(key: string): void {
+    const existingTimer = this.timerByKey.get(key)
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer)
+      this.timerByKey.delete(key)
+    }
+  }
+
   schedule(snapshot: StudioResumeSnapshot): void {
     if (this.isReadOnly() || !snapshot.workspaceId) return
     const key = `${snapshot.workspaceId}:${snapshot.projectId}:${snapshot.volumeRef.id}`
     const fp = snapshotFingerprint(snapshot)
-    if (this.lastSentFingerprintByKey.get(key) === fp) return
+
+    // Short-circuit identical pending snapshot WITHOUT resetting its timer (prevents debounce starvation!)
+    const currentPending = this.pendingByKey.get(key)
+    if (currentPending && currentPending.fingerprint === fp) {
+      return
+    }
+
+    const inFlight = this.inFlightByKey.get(key)
+    if (inFlight) {
+      if (inFlight.fingerprint === fp) {
+        this.clearTimerForKey(key)
+        this.pendingByKey.delete(key)
+        return
+      }
+      // Abort any older in-flight PUT for this SAME key so a slower stale PUT (e.g. slice 20)
+      // cannot supersede a quick revert back to slice 10!
+      inFlight.controller.abort()
+    } else if (this.lastSentFingerprintByKey.get(key) === fp) {
+      this.clearTimerForKey(key)
+      this.pendingByKey.delete(key)
+      return
+    }
 
     const generation = this.getGeneration()
-    this.pending = { snapshot, generation, fingerprint: fp }
-    if (this.timerId !== null) {
-      clearTimeout(this.timerId)
-    }
-    this.timerId = setTimeout(() => {
-      this.timerId = null
-      void this.flush()
+    this.pendingByKey.set(key, { snapshot, generation, fingerprint: fp })
+    this.clearTimerForKey(key)
+    const timer = setTimeout(() => {
+      this.timerByKey.delete(key)
+      void this.flushKey(key)
     }, this.debounceMs)
+    this.timerByKey.set(key, timer)
   }
 
-  flush(): Promise<void> {
-    if (this.timerId !== null) {
-      clearTimeout(this.timerId)
-      this.timerId = null
-    }
-    const next = this.pending
-    this.pending = null
+  private flushKey(key: string): Promise<void> {
+    this.clearTimerForKey(key)
+    const next = this.pendingByKey.get(key)
+    this.pendingByKey.delete(key)
     if (!next || this.isReadOnly()) {
       return Promise.resolve()
     }
     if (next.generation !== this.getGeneration()) {
       return Promise.resolve()
     }
-    const key = `${next.snapshot.workspaceId}:${next.snapshot.projectId}:${next.snapshot.volumeRef.id}`
-    if (this.lastSentFingerprintByKey.get(key) === next.fingerprint) {
+    const inFlight = this.inFlightByKey.get(key)
+    if (inFlight && inFlight.fingerprint === next.fingerprint) {
+      return Promise.resolve()
+    }
+    if (!inFlight && this.lastSentFingerprintByKey.get(key) === next.fingerprint) {
       return Promise.resolve()
     }
     return this.sendSnapshot(next.snapshot, next.generation, next.fingerprint, key)
   }
 
+  flush(): Promise<void> {
+    const keys = [...this.pendingByKey.keys()]
+    if (keys.length === 0) {
+      return Promise.resolve()
+    }
+    return Promise.all(keys.map((key) => this.flushKey(key))).then(() => undefined)
+  }
+
   cancelAll(): void {
-    if (this.timerId !== null) {
-      clearTimeout(this.timerId)
-      this.timerId = null
+    for (const timer of this.timerByKey.values()) {
+      clearTimeout(timer)
     }
-    this.pending = null
-    if (this.activeAbort) {
-      this.activeAbort.abort()
-      this.activeAbort = null
+    this.timerByKey.clear()
+    this.pendingByKey.clear()
+    for (const entry of this.inFlightByKey.values()) {
+      entry.controller.abort()
     }
+    this.inFlightByKey.clear()
     this.lastSentFingerprintByKey.clear()
   }
 
@@ -137,9 +182,14 @@ export class StudioResumeSyncController {
   ): Promise<void> {
     if (this.isReadOnly() || generation !== this.getGeneration()) return
 
-    this.activeAbort?.abort()
+    // Abort ONLY an older in-flight PUT for the SAME (workspace, project, volume) key;
+    // never abort Study A's flushed save when opening Study B!
+    const existingInFlight = this.inFlightByKey.get(key)
+    if (existingInFlight) {
+      existingInFlight.controller.abort()
+    }
     const controller = new AbortController()
-    this.activeAbort = controller
+    this.inFlightByKey.set(key, { controller, fingerprint })
 
     try {
       const client = this.getClient()
@@ -168,8 +218,8 @@ export class StudioResumeSyncController {
       if (controller.signal.aborted || isAbortError(err)) return
       // Non-fatal background sync error; study editing & viewing remain unaffected
     } finally {
-      if (this.activeAbort === controller) {
-        this.activeAbort = null
+      if (this.inFlightByKey.get(key)?.controller === controller) {
+        this.inFlightByKey.delete(key)
       }
     }
   }

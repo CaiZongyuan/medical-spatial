@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import {
   type AuthPrincipal,
   PROJECT_PACKAGE_MANIFEST_PATH,
@@ -403,6 +404,63 @@ describe("Core SQLite Migration v11: project_case_origins & workspace_resume_rec
         allowedProjectIds: [],
       }),
     ).toEqual([])
+
+    // Verify draftStatus covers "submitted", "closed", and "missing"
+    const { draft: draftClosed } = store.createDraft({
+      projectId: "proj-a",
+      base: { id: "seg-a", revision: 2 },
+      actorId: "actor-1",
+      idempotencyKey: "draft-create-a-closed",
+      inputHash: "b".repeat(64),
+    })
+
+    const rawDb = new DatabaseSync(store.paths.dbPath)
+    try {
+      rawDb
+        .prepare("UPDATE drafts SET status = 'submitted' WHERE draft_id = ?")
+        .run(draft.draftId)
+      rawDb
+        .prepare("UPDATE drafts SET status = 'closed' WHERE draft_id = ?")
+        .run(draftClosed.draftId)
+    } finally {
+      rawDb.close()
+    }
+
+    const submittedList = store.listWorkspaceResumeRecords({
+      actorId: "actor-1",
+      projectId: "proj-a",
+    })
+    expect(submittedList[0]!.draftStatus).toBe("submitted")
+
+    const closedRec = store.upsertWorkspaceResumeRecord({
+      actorId: "actor-1",
+      projectId: "proj-a",
+      volumeRef: { id: volA.revision.id, revision: volA.revision.revision },
+      segmentationRef: { id: "seg-a", revision: 2 },
+      draftId: draftClosed.draftId,
+      draftHeadRevision: 2,
+    })
+    expect(closedRec.draftStatus).toBe("closed")
+
+    const missingRec = store.upsertWorkspaceResumeRecord({
+      actorId: "actor-1",
+      projectId: "proj-a",
+      volumeRef: { id: volA.revision.id, revision: volA.revision.revision },
+      segmentationRef: { id: "seg-a", revision: 2 },
+      draftId: "draft-deleted-missing-404",
+      draftHeadRevision: 2,
+    })
+    expect(missingRec.draftStatus).toBe("missing")
+
+    // Verify renameProject rejects local filesystem paths (SafePublicTextSchema) and accepts clean names
+    expect(() =>
+      store.renameProject("proj-a", "Cohort at C:\\Users\\secret\\scan"),
+    ).toThrowError(CoreStoreError)
+    expect(() =>
+      store.renameProject("proj-a", "Cohort /home/alice/ct-study"),
+    ).toThrowError(CoreStoreError)
+    const renamed = store.renameProject("proj-a", "Renamed Clean Cohort A")
+    expect(renamed.name).toBe("Renamed Clean Cohort A")
   })
 
   it("never exports workspace_resume_records into portable .msproj.tar project packages", async () => {

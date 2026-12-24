@@ -118,6 +118,7 @@ import type { StudioResumeSnapshot } from "@/lib/studio-resume-sync"
 import {
   formatArtifactRef,
   formatSpacingMm,
+  isAbortError,
   studyStatusLabel,
   toStudioDiagnosticError,
 } from "@/lib/studio-core"
@@ -165,6 +166,21 @@ import type {
   StudioStudyItem,
 } from "@/lib/studio-types"
 import { StudioVolumeStore } from "@/lib/studio-volume-store"
+
+const EMPTY_ARTIFACT_REFS: readonly ArtifactRef[] = []
+
+type InspectorModuleTab = "layers" | "analysis" | "review" | "drafts"
+
+function isKnownInspectorTab(
+  mod: string | null | undefined,
+): mod is InspectorModuleTab {
+  return (
+    mod === "layers" ||
+    mod === "analysis" ||
+    mod === "review" ||
+    mod === "drafts"
+  )
+}
 
 export interface StudyUnsavedGuardState {
   readonly dirty: boolean
@@ -378,14 +394,24 @@ export function StudyWorkspaceView({
   // Latch the authoritative resume record for this mounted study session so subsequent
   // background resume-record PUT saves never clear the initial draft notice, stale banner,
   // or historical @2 linked references before the user explicitly acts on them.
-  const [matchedResumeRecord] = React.useState<WorkspaceResumeRecord | null>(
-    () =>
-      initialResumeRecord &&
-      initialResumeRecord.projectId === study.projectId &&
-      initialResumeRecord.volumeRef.id === study.volumeRef.id
-        ? initialResumeRecord
-        : null,
-  )
+  const studyIdentity = `${study.projectId}:${study.volumeRef.id}`
+  const computeMatchedResumeRecord = (
+    rec: WorkspaceResumeRecord | null,
+    projId: string,
+    volId: string,
+  ): WorkspaceResumeRecord | null =>
+    rec && rec.projectId === projId && rec.volumeRef.id === volId ? rec : null
+
+  const [latchedStudyIdentity, setLatchedStudyIdentity] =
+    React.useState<string>(studyIdentity)
+  const [matchedResumeRecord, setMatchedResumeRecord] =
+    React.useState<WorkspaceResumeRecord | null>(() =>
+      computeMatchedResumeRecord(
+        initialResumeRecord,
+        study.projectId,
+        study.volumeRef.id,
+      ),
+    )
   const resumedViewport = matchedResumeRecord?.viewportState ?? null
 
   const [nx, ny, nz] = study.dimensionsXYZ
@@ -441,31 +467,19 @@ export function StudyWorkspaceView({
     },
   )
   const hasUnifiedAgentSidebar = Boolean(onToggleAgentSidebar)
-  const [inspectorTab, setInspectorTab] = React.useState<
-    "layers" | "analysis" | "review" | "drafts"
-  >(() => {
-    const mod = matchedResumeRecord?.activeModuleId
-    if (mod === "layers" || mod === "analysis" || mod === "review" || mod === "drafts") {
-      return mod
-    }
-    return "layers"
-  })
-  const [customActiveModuleId, setCustomActiveModuleId] = React.useState<string | null>(
+  const [inspectorTab, setInspectorTab] = React.useState<InspectorModuleTab>(
     () => {
-      const mod = matchedResumeRecord?.activeModuleId ?? null
-      if (
-        mod &&
-        mod !== "layers" &&
-        mod !== "analysis" &&
-        mod !== "review" &&
-        mod !== "drafts"
-      ) {
-        return mod
-      }
-      return null
+      const mod = matchedResumeRecord?.activeModuleId
+      return isKnownInspectorTab(mod) ? mod : "layers"
     },
   )
-  const effectiveActiveModuleId = customActiveModuleId ?? inspectorTab
+  const resumedMissingModuleId = React.useMemo(() => {
+    const mod = matchedResumeRecord?.activeModuleId?.trim() ?? ""
+    if (!mod || isKnownInspectorTab(mod)) return null
+    return mod
+  }, [matchedResumeRecord])
+  const [missingModuleNoticeDismissed, setMissingModuleNoticeDismissed] =
+    React.useState(false)
   const [statusPopoverOpen, setStatusPopoverOpen] = React.useState(false)
   const [internalLocalAiSegOpen, setInternalLocalAiSegOpen] = React.useState(false)
   const isLocalAiSegOpen =
@@ -509,6 +523,8 @@ export function StudyWorkspaceView({
     const newestId = study.segmentations[0]?.ref.id ?? null
     if (newestId && newestId !== prevTopSegIdRef.current) {
       // A newer segmentation just arrived (e.g. from AI auto-segmentation): activate it immediately!
+      setResumedPinnedSegRef(null)
+      setSwitchedLatestSegRef(null)
       setSelectedSegIdPref(newestId)
     }
     prevTopSegIdRef.current = newestId
@@ -583,13 +599,11 @@ export function StudyWorkspaceView({
     return null
   }, [matchedResumeRecord, study.segmentations])
 
+  // ONLY pin resumedPinnedSegRef when genuinely resuming a STALE revision (@2 while @3 exists).
+  // Normal non-stale resumes leave resumedPinnedSegRef = null so edits & layer switches stay live!
   const [resumedPinnedSegRef, setResumedPinnedSegRef] =
     React.useState<ArtifactRef | null>(() =>
-      initialStaleResume
-        ? { ...initialStaleResume.pinnedRef }
-        : matchedResumeRecord?.segmentationRef
-          ? { ...matchedResumeRecord.segmentationRef }
-          : null,
+      initialStaleResume ? { ...initialStaleResume.pinnedRef } : null,
     )
   const [switchedLatestSegRef, setSwitchedLatestSegRef] =
     React.useState<ArtifactRef | null>(null)
@@ -604,6 +618,17 @@ export function StudyWorkspaceView({
     readonly changedSlices: readonly number[]
   } | null>(null)
   const staleDiffAbortRef = React.useRef<AbortController | null>(null)
+  const [draftHeadMismatchResolved, setDraftHeadMismatchResolved] =
+    React.useState(false)
+  const [unreadableResumedRevision, setUnreadableResumedRevision] =
+    React.useState<{
+      readonly ref: ArtifactRef
+      readonly status: number
+      readonly message: string
+    } | null>(null)
+  const [entryScenePending, setEntryScenePending] = React.useState<boolean>(() =>
+    Boolean(!matchedResumeRecord && initialEntrySceneRef),
+  )
 
   React.useEffect(() => {
     return () => {
@@ -611,9 +636,10 @@ export function StudyWorkspaceView({
     }
   }, [])
 
-  const resumedLinkedMeshRefs = matchedResumeRecord?.linkedMeshRefs ?? []
+  const resumedLinkedMeshRefs =
+    matchedResumeRecord?.linkedMeshRefs ?? EMPTY_ARTIFACT_REFS
   const resumedLinkedMeasurementRefs =
-    matchedResumeRecord?.linkedMeasurementRefs ?? []
+    matchedResumeRecord?.linkedMeasurementRefs ?? EMPTY_ARTIFACT_REFS
   const resumedBaselineSegRef = matchedResumeRecord?.segmentationRef ?? null
 
   const resumedDraftStatusNotice = React.useMemo(() => {
@@ -629,11 +655,68 @@ export function StudyWorkspaceView({
   const [resumedDraftNoticeDismissed, setResumedDraftNoticeDismissed] =
     React.useState(false)
 
+  // A2: Verify saved draftHeadRevision against live open draft head so we never silently edit @3 while viewing @2!
+  const resumedDraftHeadMismatch = React.useMemo(() => {
+    const recDraftId = matchedResumeRecord?.draftId
+    const savedHeadRev = matchedResumeRecord?.draftHeadRevision
+    if (!recDraftId || savedHeadRev == null) return null
+    const liveDraft = study.drafts.find((d) => d.draftId === recDraftId)
+    if (!liveDraft || liveDraft.status !== "open") return null
+    if (liveDraft.head.revision === savedHeadRev) return null
+    return {
+      draftId: recDraftId,
+      savedHeadRevision: savedHeadRev,
+      liveHeadRevision: liveDraft.head.revision,
+      liveHead: liveDraft.head,
+    }
+  }, [matchedResumeRecord, study.drafts])
+
+  // A4: Verify pinned resumed segmentation revision is readable (surface calm notice on 403/404)
+  React.useEffect(() => {
+    const pinnedSeg = matchedResumeRecord?.segmentationRef ?? null
+    if (!pinnedSeg) {
+      setUnreadableResumedRevision(null)
+      return
+    }
+    const controller = new AbortController()
+    setUnreadableResumedRevision(null)
+    void client.artifacts
+      .getRevision(pinnedSeg.id, pinnedSeg.revision, {
+        projectId: study.projectId,
+        workspaceId,
+        signal: controller.signal,
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || !mountedRef.current || isAbortError(err)) {
+          return
+        }
+        const status =
+          err instanceof MedicalSpatialApiError ? err.httpStatus : 0
+        if (status === 403 || status === 404) {
+          setUnreadableResumedRevision({
+            ref: pinnedSeg,
+            status,
+            message:
+              status === 403
+                ? "当前会话无权读取上次保存的分割修订，请返回研究目录或重新选择项目。"
+                : "上次保存的分割修订已不存在或不可读取，请返回研究目录或项目重新打开。",
+          })
+        }
+      })
+    return () => {
+      controller.abort()
+    }
+  }, [client, matchedResumeRecord, study.projectId, workspaceId])
+
   const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
-  const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(
-    () => hasUnifiedAgentSidebar && !embedMode,
-  )
+  const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(() => {
+    const mod = matchedResumeRecord?.activeModuleId
+    if (mod === "analysis" || mod === "review" || mod === "drafts") {
+      return false
+    }
+    return hasUnifiedAgentSidebar && !embedMode
+  })
   const [assistantEnabled, setAssistantEnabled] = React.useState<boolean>(false)
   const piAuthorizationEpochRef = React.useRef<string>("studio-pi-epoch-1")
   const [busyApprovalIds, setBusyApprovalIds] = React.useState<readonly string[]>([])
@@ -654,8 +737,18 @@ export function StudyWorkspaceView({
     >
   >({})
   const applyingFromCollabRef = React.useRef(false)
+  const isDraftHeadMismatchActive = Boolean(
+    resumedDraftHeadMismatch && !draftHeadMismatchResolved,
+  )
   const activeDraft = React.useMemo(() => {
     if (resumedDraftStatusNotice && activeDraftId === resumedDraftStatusNotice.draftId) {
+      return null
+    }
+    if (
+      isDraftHeadMismatchActive &&
+      resumedDraftHeadMismatch &&
+      (!activeDraftId || activeDraftId === resumedDraftHeadMismatch.draftId)
+    ) {
       return null
     }
     if (activeDraftId) {
@@ -663,7 +756,13 @@ export function StudyWorkspaceView({
       return found && found.status === "open" ? found : null
     }
     return study.drafts.find((d) => d.status === "open") ?? null
-  }, [activeDraftId, resumedDraftStatusNotice, study.drafts])
+  }, [
+    activeDraftId,
+    isDraftHeadMismatchActive,
+    resumedDraftHeadMismatch,
+    resumedDraftStatusNotice,
+    study.drafts,
+  ])
 
   const [selectedSegmentPref, setSelectedSegmentPref] = React.useState<string | null>(
     () => resumedViewport?.selectedSegmentId ?? activeSeg?.segments[0]?.segmentId ?? null,
@@ -810,9 +909,16 @@ export function StudyWorkspaceView({
     const allSegmentIds = activeSeg?.segments.map((s) => s.segmentId) ?? []
     draftController.setCallbacks({
       onDraftCreated: (createdDraft) => {
+        setResumedPinnedSegRef(null)
+        setSwitchedLatestSegRef(null)
+        setDraftHeadMismatchResolved(true)
         onSelectDraft(study.projectId, study.volumeRef.id, createdDraft.draftId)
       },
       onHeadCommitted: (info) => {
+        // C1/HV-4: Any committed edit unpins stale/switched overrides immediately so effectiveSegRef tracks live head!
+        setResumedPinnedSegRef(null)
+        setSwitchedLatestSegRef(null)
+        setDraftHeadMismatchResolved(true)
         const modifiedSet = new Set(info.modifiedSegmentIds)
         volumeStore.carryForwardUnmodifiedMasks(
           info.previousHead,
@@ -918,8 +1024,82 @@ export function StudyWorkspaceView({
     return () => window.removeEventListener("beforeunload", handleBeforeUnload)
   }, [draftState.hasUnconfirmedChanges])
 
-  // Active segmentation reference respects resumed pinned revision (@2 before switching to @3),
-  // explicit switch to latest (@3), latest confirmed draft head, or selected activeSeg!
+  // Release temporary switchedLatestSegRef as soon as activeSeg or confirmedHead catches up (C1/HV-4)
+  React.useEffect(() => {
+    if (!switchedLatestSegRef) return
+    const liveHead = activeDraft
+      ? (draftState.confirmedHead ?? activeDraft.head)
+      : (activeSeg?.ref ?? draftState.confirmedHead ?? null)
+    if (
+      liveHead &&
+      liveHead.id === switchedLatestSegRef.id &&
+      liveHead.revision >= switchedLatestSegRef.revision
+    ) {
+      setSwitchedLatestSegRef(null)
+    }
+  }, [
+    activeDraft,
+    activeSeg?.ref,
+    draftState.confirmedHead,
+    switchedLatestSegRef,
+  ])
+
+  // Reset latched resume & stale revision state cleanly if StudyWorkspaceView stays mounted across study changes
+  React.useEffect(() => {
+    if (studyIdentity === latchedStudyIdentity) return
+    setLatchedStudyIdentity(studyIdentity)
+    const nextMatched = computeMatchedResumeRecord(
+      initialResumeRecord,
+      study.projectId,
+      study.volumeRef.id,
+    )
+    setMatchedResumeRecord(nextMatched)
+    const nextPinned = nextMatched?.segmentationRef ?? null
+    const nextLiveSeg = nextPinned
+      ? study.segmentations.find((s) => s.ref.id === nextPinned.id)
+      : null
+    const nextLatestRev = nextPinned
+      ? Math.max(
+          nextMatched?.latestSegmentationRevision ?? 0,
+          nextLiveSeg?.ref.revision ?? 0,
+        )
+      : 0
+    const isNextStale = Boolean(
+      nextPinned &&
+        (nextLatestRev > nextPinned.revision ||
+          (nextMatched?.revisionStale && nextLatestRev >= nextPinned.revision)),
+    )
+    setResumedPinnedSegRef(isNextStale && nextPinned ? { ...nextPinned } : null)
+    setSwitchedLatestSegRef(null)
+    setPinnedSceneSegRef(null)
+    setStaleBannerDismissed(false)
+    staleDiffAbortRef.current?.abort()
+    setStaleRevisionDiff(null)
+    setResumedDraftNoticeDismissed(false)
+    setMissingModuleNoticeDismissed(false)
+    setDraftHeadMismatchResolved(false)
+    setUnreadableResumedRevision(null)
+    setSelectedSegIdPref(nextPinned?.id ?? null)
+    const nextMod = nextMatched?.activeModuleId
+    setInspectorTab(isKnownInspectorTab(nextMod) ? nextMod : "layers")
+    if (nextMod === "analysis" || nextMod === "review" || nextMod === "drafts") {
+      setInspectorCollapsed(false)
+    }
+    appliedEntrySceneRef.current = null
+    appliedEntrySceneDoneRef.current = null
+    setEntryScenePending(Boolean(!nextMatched && initialEntrySceneRef))
+  }, [
+    initialEntrySceneRef,
+    initialResumeRecord,
+    latchedStudyIdentity,
+    study.projectId,
+    study.segmentations,
+    study.volumeRef.id,
+    studyIdentity,
+  ])
+
+  // Active segmentation reference respects resumed stale pin (@2 before switching to @3),
+  // brief transition override until live activeSeg/draft catches up, latest confirmed draft head, or selected activeSeg!
   const effectiveSegRef: ArtifactRef | null = resumedPinnedSegRef
     ? resumedPinnedSegRef
     : switchedLatestSegRef
@@ -2017,8 +2197,16 @@ export function StudyWorkspaceView({
         return
       }
       if (!activeSeg || !selectedSegmentId) return
+      if (isDraftHeadMismatchActive && resumedDraftHeadMismatch) {
+        setDraftError({
+          code: "REVISION_CONFLICT",
+          message: `草稿头已从 @${resumedDraftHeadMismatch.savedHeadRevision} 更新至 @${resumedDraftHeadMismatch.liveHeadRevision}，请先切换至最新修订或新建草稿后再编辑。`,
+          retryable: false,
+        })
+        return
+      }
       void draftController.enqueueStroke({
-        baseSegmentation: activeSeg.ref,
+        baseSegmentation: effectiveSegRef ?? activeSeg.ref,
         segmentId: selectedSegmentId,
         operation: payload.operation,
         plane: payload.plane,
@@ -2032,7 +2220,16 @@ export function StudyWorkspaceView({
         previewMask: payload.previewMask,
       })
     },
-    [isReadOnly, onWriteRejected, activeSeg, selectedSegmentId, draftController],
+    [
+      isReadOnly,
+      onWriteRejected,
+      activeSeg,
+      selectedSegmentId,
+      isDraftHeadMismatchActive,
+      resumedDraftHeadMismatch,
+      effectiveSegRef,
+      draftController,
+    ],
   )
 
   const handleCommitContour = React.useCallback(
@@ -2050,12 +2247,20 @@ export function StudyWorkspaceView({
         return
       }
       if (!activeSeg || !selectedSegmentId) return
+      if (isDraftHeadMismatchActive && resumedDraftHeadMismatch) {
+        setDraftError({
+          code: "REVISION_CONFLICT",
+          message: `草稿头已从 @${resumedDraftHeadMismatch.savedHeadRevision} 更新至 @${resumedDraftHeadMismatch.liveHeadRevision}，请先切换至最新修订或新建草稿后再编辑。`,
+          retryable: false,
+        })
+        return
+      }
       setActiveContourPoints([])
       const hiddenSegmentIds = segmentLayers
         .filter((l) => !l.visible)
         .map((l) => l.segmentId)
       void draftController.applyContour({
-        baseSegmentation: activeSeg.ref,
+        baseSegmentation: effectiveSegRef ?? activeSeg.ref,
         segmentId: selectedSegmentId,
         action: payload.action,
         plane: payload.plane,
@@ -2066,7 +2271,17 @@ export function StudyWorkspaceView({
         hiddenSegmentIds,
       })
     },
-    [isReadOnly, onWriteRejected, activeSeg, selectedSegmentId, segmentLayers, draftController],
+    [
+      isReadOnly,
+      onWriteRejected,
+      activeSeg,
+      selectedSegmentId,
+      isDraftHeadMismatchActive,
+      resumedDraftHeadMismatch,
+      effectiveSegRef,
+      segmentLayers,
+      draftController,
+    ],
   )
 
   const commitActiveContourPoints = React.useCallback(() => {
@@ -2117,6 +2332,9 @@ export function StudyWorkspaceView({
         activeSeg.ref.revision,
       )
       if (!mountedRef.current) return
+      setResumedPinnedSegRef(null)
+      setSwitchedLatestSegRef(null)
+      setDraftHeadMismatchResolved(true)
       draftController.bindDraft(created)
       onSelectDraft(ownerProjectId, ownerVolumeId, created.draftId)
     } catch (err) {
@@ -2578,19 +2796,44 @@ export function StudyWorkspaceView({
     [spatialController, updateCrosshair, effectiveSegRef],
   )
 
-  // Auto-apply initial display scene on first open of an instantiated case project (when no resume record exists yet)
+  // Auto-apply initial display scene on first open of an instantiated case project (when no resume record exists yet).
+  // C3: Hold off resume snapshot persistence until initialEntrySceneRef finishes applying so default W400/L40
+  // never overwrites the case's initial display scene (W150/L30, crosshair) in workspace_resume_records!
+  const handleReopenSceneRef = React.useRef(handleReopenScene)
+  handleReopenSceneRef.current = handleReopenScene
   const appliedEntrySceneRef = React.useRef<string | null>(null)
+  const appliedEntrySceneDoneRef = React.useRef<string | null>(null)
   React.useEffect(() => {
-    if (matchedResumeRecord || !initialEntrySceneRef) return
+    if (matchedResumeRecord || !initialEntrySceneRef) {
+      setEntryScenePending(false)
+      return
+    }
     const key = `${initialEntrySceneRef.id}@${initialEntrySceneRef.revision}`
-    if (appliedEntrySceneRef.current === key) return
+    if (appliedEntrySceneDoneRef.current === key) {
+      setEntryScenePending(false)
+      return
+    }
+    if (appliedEntrySceneRef.current === key) {
+      // Still in-flight from mount: keep entryScenePending=true until .finally() resolves!
+      return
+    }
     appliedEntrySceneRef.current = key
-    void handleReopenScene(initialEntrySceneRef)
-  }, [handleReopenScene, initialEntrySceneRef, matchedResumeRecord])
+    setEntryScenePending(true)
+    void handleReopenSceneRef.current(initialEntrySceneRef).finally(() => {
+      appliedEntrySceneDoneRef.current = key
+      if (mountedRef.current) {
+        setEntryScenePending(false)
+      }
+    })
+  }, [
+    initialEntrySceneRef?.id,
+    initialEntrySceneRef?.revision,
+    matchedResumeRecord,
+  ])
 
   // Report authoritative resume snapshot changes to parent (debounced & skipped in readOnly by App.tsx)
   React.useEffect(() => {
-    if (!onResumeSnapshotChange || isReadOnly) return
+    if (!onResumeSnapshotChange || isReadOnly || entryScenePending) return
     const mergeUniqueRefs = (
       primary: readonly ArtifactRef[],
       secondary: readonly ArtifactRef[],
@@ -2623,7 +2866,7 @@ export function StudyWorkspaceView({
       draftId: draftState.draftId ?? activeDraft?.draftId ?? null,
       draftHeadRevision:
         draftState.confirmedHead?.revision ?? activeDraft?.head.revision ?? null,
-      activeModuleId: effectiveActiveModuleId,
+      activeModuleId: inspectorTab,
       viewportState: {
         layout: viewMode,
         show3DPanel,
@@ -2658,7 +2901,8 @@ export function StudyWorkspaceView({
     displayedSegRef,
     draftState.confirmedHead?.revision,
     draftState.draftId,
-    effectiveActiveModuleId,
+    entryScenePending,
+    inspectorTab,
     isReadOnly,
     onResumeSnapshotChange,
     pan,
@@ -3301,10 +3545,23 @@ export function StudyWorkspaceView({
     setResumedPinnedSegRef(null)
     setPinnedSceneSegRef(null)
     setSelectedSegIdPref(latestRef.id)
-    setSwitchedLatestSegRef({ ...latestRef })
     setStaleBannerDismissed(true)
+    if (
+      resumedDraftHeadMismatch &&
+      resumedDraftHeadMismatch.liveHead.id === latestRef.id &&
+      resumedDraftHeadMismatch.liveHeadRevision === latestRef.revision
+    ) {
+      setDraftHeadMismatchResolved(true)
+    }
+    const matchingLiveSeg = study.segmentations.find(
+      (s) => s.ref.id === latestRef.id,
+    )
+    const liveMatchesLatest = Boolean(
+      matchingLiveSeg && matchingLiveSeg.ref.revision >= latestRef.revision,
+    )
+    setSwitchedLatestSegRef(liveMatchesLatest ? null : { ...latestRef })
     setLiveAnnouncement(`已切换至最新修订 ${formatArtifactRef(latestRef)}`)
-  }, [initialStaleResume])
+  }, [initialStaleResume, resumedDraftHeadMismatch, study.segmentations])
 
   const handleKeepPinnedRevision = React.useCallback(() => {
     setStaleBannerDismissed(true)
@@ -4997,6 +5254,122 @@ export function StudyWorkspaceView({
           </Alert>
         ) : null}
 
+        {/* Resumed Unreadable Revision Notice (A4: 403/404 when restoring pinned revision, outside canvas) */}
+        {unreadableResumedRevision ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+            data-testid="resume-revision-unreadable-notice"
+            data-http-status={String(unreadableResumedRevision.status)}
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                无法读取恢复修订{" "}
+                <strong className="font-mono">
+                  {formatArtifactRef(unreadableResumedRevision.ref)}
+                </strong>
+                （HTTP {unreadableResumedRevision.status}）：
+                {unreadableResumedRevision.message}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {onNavigateCases ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="resume-unreadable-return-directory-btn"
+                  onClick={onNavigateCases}
+                >
+                  返回研究目录
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="resume-unreadable-return-project-btn"
+                onClick={onReturnToProject}
+              >
+                返回项目
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Resumed Missing Tool Module Notice (A3: falls back cleanly to layers without persisting unknown ID) */}
+        {resumedMissingModuleId && !missingModuleNoticeDismissed ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs"
+            data-testid="resume-missing-module-notice"
+            data-missing-module-id={resumedMissingModuleId}
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangleIcon className="size-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              <span>
+                上次使用的工具模块{" "}
+                <strong className="font-mono">{resumedMissingModuleId}</strong>{" "}
+                当前不可用，已回退到默认阅片图层工具。
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => setMissingModuleNoticeDismissed(true)}
+            >
+              知道了
+            </Button>
+          </div>
+        ) : null}
+
+        {/* Resumed Open Draft Head Mismatch Notice (A2: never silently bind/edit @3 while displaying @2) */}
+        {isDraftHeadMismatchActive && resumedDraftHeadMismatch ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-1.5 text-xs"
+            data-testid="resume-draft-head-mismatch-notice"
+            data-saved-head={String(resumedDraftHeadMismatch.savedHeadRevision)}
+            data-live-head={String(resumedDraftHeadMismatch.liveHeadRevision)}
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangleIcon className="size-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <span>
+                草稿 <strong className="font-mono">{resumedDraftHeadMismatch.draftId}</strong>{" "}
+                的草稿头已从{" "}
+                <strong className="font-mono">
+                  @{resumedDraftHeadMismatch.savedHeadRevision}
+                </strong>{" "}
+                更新至{" "}
+                <strong className="font-mono">
+                  @{resumedDraftHeadMismatch.liveHeadRevision}
+                </strong>
+                ，已暂停直接写入以避免基于旧视图误编辑。
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="resume-draft-head-switch-btn"
+              onClick={() => {
+                staleDiffAbortRef.current?.abort()
+                setStaleRevisionDiff(null)
+                setResumedPinnedSegRef(null)
+                setSwitchedLatestSegRef(null)
+                setPinnedSceneSegRef(null)
+                setStaleBannerDismissed(true)
+                setSelectedSegIdPref(resumedDraftHeadMismatch.liveHead.id)
+                setDraftHeadMismatchResolved(true)
+                setLiveAnnouncement(
+                  `已切换至最新草稿头 ${formatArtifactRef(resumedDraftHeadMismatch.liveHead)}`,
+                )
+              }}
+            >
+              切换到草稿头 @{resumedDraftHeadMismatch.liveHeadRevision}
+            </Button>
+          </div>
+        ) : null}
+
         {/* Resumed Non-Open Draft Notice (placed cleanly outside canvas) */}
         {resumedDraftStatusNotice && !resumedDraftNoticeDismissed ? (
           <div
@@ -5751,7 +6124,6 @@ export function StudyWorkspaceView({
                   title={tab.title}
                   data-testid={`inspector-rail-tab-${tab.id}`}
                   onClick={() => {
-                    setCustomActiveModuleId(null)
                     setInspectorTab(tab.id)
                   }}
                   className={`relative flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
@@ -6162,7 +6534,11 @@ export function StudyWorkspaceView({
                   <select
                     value={activeSeg.ref.id}
                     data-testid="inspector-seg-selector"
-                    onChange={(e) => setSelectedSegIdPref(e.target.value)}
+                    onChange={(e) => {
+                      setResumedPinnedSegRef(null)
+                      setSwitchedLatestSegRef(null)
+                      setSelectedSegIdPref(e.target.value)
+                    }}
                     className="h-8 rounded-lg border border-input bg-background px-2 text-xs text-foreground"
                   >
                     {study.segmentations.map((seg, idx) => (
@@ -6543,7 +6919,8 @@ export function StudyWorkspaceView({
                             <Badge
                               variant="outline"
                               className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[10px] text-amber-800 dark:text-amber-300"
-                              data-testid="historical-revision-badge"
+                              data-testid="volume-historical-badge"
+                              data-historical-revision="true"
                             >
                               历史版本
                             </Badge>
@@ -6981,6 +7358,9 @@ export function StudyWorkspaceView({
                     type="button"
                     data-testid={`draft-item-${draft.draftId}`}
                     onClick={() => {
+                      setResumedPinnedSegRef(null)
+                      setSwitchedLatestSegRef(null)
+                      setDraftHeadMismatchResolved(true)
                       draftController.bindDraft(draft)
                       onSelectDraft(study.projectId, study.volumeRef.id, draft.draftId)
                     }}

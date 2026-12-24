@@ -5102,6 +5102,29 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
     return parsed.data
   }
 
+  const makeAuthorizedCaseProjectCounter = (principal: AuthPrincipal) => {
+    return (caseId: string, caseVersion: string): number => {
+      let total = 0
+      for (const wsId of workspaceRegistry.listWorkspaceIds()) {
+        if (!isWorkspaceAllowed(principal, wsId)) continue
+        const allowed = resolveAuthorizedProjectIds(principal, wsId)
+        if (allowed !== "all" && allowed.length === 0) continue
+        try {
+          total += workspaceRegistry
+            .getMountedWorkspace(wsId)
+            .store.countProjectsByCaseOrigin(
+              caseId,
+              caseVersion,
+              allowed === "all" ? undefined : allowed,
+            )
+        } catch {
+          // ignore unmounted workspace during authorized count
+        }
+      }
+      return total
+    }
+  }
+
   app.get("/v1/case-packages", (c) => {
     c.header("Cache-Control", "no-store")
     try {
@@ -5110,7 +5133,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const body = CasePackageListResponseSchema.parse({
         ok: true,
         operationId: "casePackages.list",
-        data: casePackageManager.list(),
+        data: casePackageManager.list({
+          countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
+        }),
       })
       return c.json(body, 200)
     } catch (err) {
@@ -5124,7 +5149,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const principal = authenticate(c, authManager)
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_READ)
       const { caseId, version } = parseCasePackageParams(c)
-      const detail = casePackageManager.get(caseId, version)
+      const detail = casePackageManager.get(caseId, version, {
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
+      })
       if (!detail) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
       }
@@ -5172,6 +5199,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const reqBody = await parseOptionalJsonBody(c, CasePackagePrepareRequestSchema)
       const result = await casePackageManager.prepare(caseId, version, {
         wait: reqBody.wait,
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
       })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
@@ -5199,7 +5227,9 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const principal = authenticate(c, authManager)
       assertGlobalPermission(principal, SERVICE_PERMISSIONS.WORKSPACE_WRITE)
       const { caseId, version } = parseCasePackageParams(c)
-      const result = await casePackageManager.pause(caseId, version)
+      const result = await casePackageManager.pause(caseId, version, {
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
+      })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
       }
@@ -5224,6 +5254,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       const result = await casePackageManager.retry(caseId, version, {
         clean: reqBody.clean,
         wait: reqBody.wait,
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
       })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")
@@ -5257,6 +5288,7 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       )
       const result = await casePackageManager.verify(caseId, version, {
         allowQuarantine,
+        countAssociatedProjects: makeAuthorizedCaseProjectCounter(principal),
       })
       if (!result) {
         throw new CoreStoreError("RESOURCE_NOT_FOUND", "Case package not found.")

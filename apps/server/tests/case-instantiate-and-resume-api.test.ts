@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -426,6 +427,12 @@ print(json.dumps({
   return { packDir, override }
 }
 
+function assertZeroStagedUploads(wsDir: string): void {
+  const uploadsDir = join(wsDir, "staging", "uploads")
+  if (!existsSync(uploadsDir)) return
+  expect(readdirSync(uploadsDir)).toEqual([])
+}
+
 afterEach(async () => {
   while (runningServices.length > 0) {
     const svc = runningServices.pop()!
@@ -576,6 +583,145 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
       { projectId: instB.projectId },
     )
     expect(projBSegLatest.artifact.latestRevision).toBe(1)
+
+    // 5. HV-6: Zero leftover staged upload directories in <workspace>/staging/uploads/
+    assertZeroStagedUploads(wsDir)
+
+    // 6. HV-3: Invalid creationRequestKey returns 400 INVALID_ARGUMENT and creates ZERO orphan projects!
+    const countBeforeInvalid = (await client.projects.list()).items.length
+    for (const badKey of [
+      "bad key with spaces",
+      "req..traversal",
+      "a".repeat(129),
+    ]) {
+      const badResp = await fetch(
+        `${svc.baseUrl}/v1/case-packages/synthetic-liver-phantom/1.0.0/instantiate`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer tok-b3-admin",
+          },
+          body: JSON.stringify({
+            workspaceId: "ws-b3-synth",
+            creationRequestKey: badKey,
+          }),
+        },
+      )
+      expect(badResp.status).toBe(400)
+      const badJson = (await badResp.json()) as { ok: boolean; error?: { code?: string } }
+      expect(badJson.ok).toBe(false)
+      expect(badJson.error?.code).toBe("INVALID_ARGUMENT")
+    }
+    expect((await client.projects.list()).items).toHaveLength(countBeforeInvalid)
+
+    // 7. HV-1 / C2a: Restricted principal calling /instantiate with another project's creationRequestKey
+    //    (WITHOUT resumeProjectId) MUST receive 403 PERMISSION_DENIED with zero metadata leak!
+    svc.authManager.issueCredential({
+      principal: {
+        actorId: "restricted-writer",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-b3-synth"],
+        allowedProjects: [`ws-b3-synth:${instB.projectId}`],
+        permissions: Object.values(SERVICE_PERMISSIONS),
+      },
+      token: "tok-b3-restricted-writer",
+    })
+    const restrictedWriter = createClient({
+      baseUrl: svc.baseUrl,
+      workspaceId: "ws-b3-synth",
+      token: "tok-b3-restricted-writer",
+    })
+
+    // Attempt replay of instA1's key (same caseId) without resumeProjectId -> 403!
+    await expect(
+      restrictedWriter.casePackages.instantiate("synthetic-liver-phantom", "1.0.0", {
+        creationRequestKey: "req-synth-A",
+      }),
+    ).rejects.toMatchObject({
+      httpStatus: 403,
+      code: "PERMISSION_DENIED",
+    })
+
+    // Attempt with DIFFERENT caseId using instA1's key -> STILL 403 (must NOT leak 409 existingCaseId!)
+    let crossCaseErr: unknown
+    try {
+      await restrictedWriter.casePackages.instantiate(
+        "default-case-crlm-ct-1005",
+        "1.0.0",
+        { creationRequestKey: "req-synth-A" },
+      )
+    } catch (err) {
+      crossCaseErr = err
+    }
+    expect(crossCaseErr).toBeInstanceOf(MedicalSpatialApiError)
+    const apiErr = crossCaseErr as MedicalSpatialApiError
+    expect(apiErr.httpStatus).toBe(403)
+    expect(apiErr.code).toBe("PERMISSION_DENIED")
+    expect(JSON.stringify(apiErr.details ?? {})).not.toContain("synthetic-liver-phantom")
+    expect(JSON.stringify(apiErr.details ?? {})).not.toContain(instA1.projectId)
+
+    // 8. HV-2 / C2b: GET /v1/case-packages & GET /v1/case-packages/:id/:ver count ONLY authorized projects
+    //    across ONLY authorized workspaces!
+    const restrictedPkgs = await restrictedWriter.casePackages.list()
+    const restrictedSynth = restrictedPkgs.items.find(
+      (i) => i.caseId === "synthetic-liver-phantom",
+    )
+    expect(restrictedSynth?.associatedProjectCount).toBe(1)
+
+    const restrictedDetail = await restrictedWriter.casePackages.get(
+      "synthetic-liver-phantom",
+      "1.0.0",
+    )
+    expect(restrictedDetail.associatedProjectCount).toBe(1)
+
+    // Mount a second workspace with another synthetic project and verify ws-b3-synth-only principal NEVER counts it!
+    const wsDir2 = makeTempDir("b3-inst-synth-ws2-")
+    const mountedWs2 = await svc.workspaceRegistry.mountWorkspace({
+      workspaceDir: wsDir2,
+      workspaceId: "ws-b3-second",
+      host: "127.0.0.1",
+    })
+    mountedWs2.store.createProject({ projectId: "proj-ws2-1", name: "WS2 Case Study" })
+    mountedWs2.store.upsertProjectCaseOrigin({
+      projectId: "proj-ws2-1",
+      caseId: "synthetic-liver-phantom",
+      caseVersion: "1.0.0",
+      manifestSha256: instA1.caseOrigin.manifestSha256,
+      creationRequestKey: "req-ws2-1",
+      setupStatus: "ready",
+    })
+
+    // Admin allowed ONLY on ws-b3-synth still sees associatedProjectCount === 2 (NOT 3!)
+    const ws1AdminPkgs = await client.casePackages.list()
+    expect(
+      ws1AdminPkgs.items.find((i) => i.caseId === "synthetic-liver-phantom")
+        ?.associatedProjectCount,
+    ).toBe(2)
+
+    // Multi-workspace admin sees 3!
+    svc.authManager.issueCredential({
+      principal: {
+        actorId: "multi-ws-admin",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-b3-synth", "ws-b3-second"],
+        allowedProjects: ["ws-b3-synth:*", "ws-b3-second:*"],
+        permissions: [SERVICE_PERMISSIONS.WORKSPACE_READ],
+      },
+      token: "tok-b3-multi-ws-admin",
+    })
+    const multiWsClient = createClient({
+      baseUrl: svc.baseUrl,
+      workspaceId: "ws-b3-synth",
+      token: "tok-b3-multi-ws-admin",
+    })
+    expect(
+      (await multiWsClient.casePackages.list()).items.find(
+        (i) => i.caseId === "synthetic-liver-phantom",
+      )?.associatedProjectCount,
+    ).toBe(3)
   }, 60_000)
 
   it("handles CT-succeeds / SEG-fails partial failure, resumes skipping CT, deletes case cache after ready without breaking project, and rejects uncached clinical packs with zero orphans", async () => {
@@ -672,6 +818,44 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
 
     const committedVolumeBeforeResume = partialProj.caseOrigin!.volumeRef!
     const committedStudyBeforeResume = partialProj.caseOrigin!.studyRef!
+    const failedUpdatedAtBefore = partialProj.caseOrigin!.updatedAt
+    const failedLastErrorBefore = partialProj.caseOrigin!.lastError
+
+    // HV-6: Even after partial failure, staged upload directories MUST be cleaned up!
+    assertZeroStagedUploads(wsDir)
+
+    // HV-1 / C2a: Unauthorized restricted principal trying to resume failed project via creationRequestKey
+    // (without resumeProjectId) MUST receive 403 and MUST NOT mutate failed origin state!
+    svc.authManager.issueCredential({
+      principal: {
+        actorId: "unauth-resumer",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: ["ws-b3-dicom"],
+        allowedProjects: ["ws-b3-dicom:proj-unrelated-only"],
+        permissions: Object.values(SERVICE_PERMISSIONS),
+      },
+      token: "tok-b3-dicom-unauth",
+    })
+    const unauthDicomClient = createClient({
+      baseUrl: svc.baseUrl,
+      workspaceId: "ws-b3-dicom",
+      token: "tok-b3-dicom-unauth",
+    })
+    await expect(
+      unauthDicomClient.casePackages.instantiate("test-clinical-crlm-mini", "1.0.0", {
+        creationRequestKey: "req-dicom-resume-1",
+      }),
+    ).rejects.toMatchObject({
+      httpStatus: 403,
+      code: "PERMISSION_DENIED",
+    })
+    const originAfterUnauth = svc.workspaceRegistry
+      .getMountedWorkspace("ws-b3-dicom")
+      .store.getProjectCaseOrigin(partialProj.projectId)
+    expect(originAfterUnauth?.setupStatus).toBe("failed")
+    expect(originAfterUnauth?.updatedAt).toBe(failedUpdatedAtBefore)
+    expect(originAfterUnauth?.lastError).toEqual(failedLastErrorBefore)
 
     // 3. Resume with SAME creationRequestKey + resumeProjectId -> skips CT, finishes SEG & Scene!
     const resumed = await client.casePackages.instantiate(
@@ -736,6 +920,9 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
     )
     expect(replayAfterDelete.replayed).toBe(true)
     expect(replayAfterDelete.projectId).toBe(resumed.projectId)
+
+    // HV-6: Zero leftover staged upload directories after successful DICOM resume!
+    assertZeroStagedUploads(wsDir)
   }, 60_000)
 
   it("persists cross-port resume records, enforces restricted principal isolation & read-only/comment-grant 403, and flags revisionStale on external @3", async () => {

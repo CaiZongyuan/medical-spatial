@@ -2368,7 +2368,13 @@ describe("B1 Unified Research Directory Home (Prototype C) & Launcher Alignment"
         ),
       ).not.toBeNull()
 
-      // Rapid double-click on 选择案例 MUST fire only 1 project.create call
+      // Select ready synthetic case & rapid double-click on 选择案例 MUST fire only 1 instantiate call
+      const synthRow = container.querySelector<HTMLElement>(
+        '[data-testid="directory-case-row-synthetic-liver-phantom"]',
+      )
+      await act(async () => {
+        synthRow?.click()
+      })
       const cta = container.querySelector<HTMLButtonElement>(
         '[data-testid="directory-primary-cta"]',
       )

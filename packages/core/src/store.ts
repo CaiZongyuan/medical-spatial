@@ -204,6 +204,7 @@ import {
   type RevisionRecord,
   RevisionRecordSchema,
   SCHEMA_VERSION,
+  SafePublicTextSchema,
   type ServiceRecoverySummary,
   ServiceRecoverySummarySchema,
   type SpatialReference,
@@ -2055,13 +2056,16 @@ export class WorkspaceStore {
     this.assertOpen()
     const safeId = assertSafeSegment(projectId, "projectId")
     const trimmed = name.trim()
-    if (!trimmed) {
+    const parsedName = SafePublicTextSchema.max(256).safeParse(trimmed)
+    if (!parsedName.success) {
       throw new CoreStoreError(
         "INVALID_ARGUMENT",
-        "Project name must be a non-empty string.",
+        parsedName.error.issues[0]?.message ??
+          "Project name must be a safe non-empty public string (max 256 chars).",
         { details: { field: "name" } },
       )
     }
+    const safeName = parsedName.data
     const existing = this.getProject(safeId)
     if (!existing) {
       throw new CoreStoreError(
@@ -2075,7 +2079,7 @@ export class WorkspaceStore {
     try {
       this.db
         .prepare("UPDATE projects SET name = ?, updated_at = ? WHERE project_id = ?")
-        .run(trimmed, now, safeId)
+        .run(safeName, now, safeId)
       this.db.exec("COMMIT;")
     } catch (err) {
       try {
@@ -25419,57 +25423,57 @@ export class WorkspaceStore {
       ArtifactRefSchema.parse(r),
     )
 
-    if (!this.getProject(projectId)) {
-      throw new CoreStoreError(
-        "RESOURCE_NOT_FOUND",
-        `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
-        { details: { workspaceId: this.workspaceId, projectId } },
-      )
-    }
-
-    this.assertRevisionBelongsToProject(projectId, volumeRef, "volume", "volumeRef")
-    if (segmentationRef) {
-      this.assertRevisionBelongsToProject(
-        projectId,
-        segmentationRef,
-        "segmentation",
-        "segmentationRef",
-      )
-    }
-    for (const meshRef of linkedMeshRefs) {
-      this.assertRevisionBelongsToProject(
-        projectId,
-        meshRef,
-        "mesh",
-        "linkedMeshRef",
-      )
-    }
-    for (const measRef of linkedMeasurementRefs) {
-      this.assertRevisionBelongsToProject(
-        projectId,
-        measRef,
-        ["measurement", "annotation", "geometry"],
-        "linkedMeasurementRef",
-      )
-    }
-    if (draftId) {
-      const draftRow = this.db
-        .prepare(
-          "SELECT project_id FROM drafts WHERE workspace_id = ? AND draft_id = ?",
-        )
-        .get(this.workspaceId, draftId) as { project_id: string } | undefined
-      if (draftRow && draftRow.project_id !== projectId) {
-        throw new CoreStoreError(
-          "PERMISSION_DENIED",
-          `Draft "${draftId}" does not belong to project "${projectId}".`,
-          { details: { projectId, draftId } },
-        )
-      }
-    }
-
     const now = this.nowFn()
     this.db.exec("BEGIN IMMEDIATE;")
     try {
+      if (!this.getProject(projectId)) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+          { details: { workspaceId: this.workspaceId, projectId } },
+        )
+      }
+
+      this.assertRevisionBelongsToProject(projectId, volumeRef, "volume", "volumeRef")
+      if (segmentationRef) {
+        this.assertRevisionBelongsToProject(
+          projectId,
+          segmentationRef,
+          "segmentation",
+          "segmentationRef",
+        )
+      }
+      for (const meshRef of linkedMeshRefs) {
+        this.assertRevisionBelongsToProject(
+          projectId,
+          meshRef,
+          "mesh",
+          "linkedMeshRef",
+        )
+      }
+      for (const measRef of linkedMeasurementRefs) {
+        this.assertRevisionBelongsToProject(
+          projectId,
+          measRef,
+          ["measurement", "annotation", "geometry"],
+          "linkedMeasurementRef",
+        )
+      }
+      if (draftId) {
+        const draftRow = this.db
+          .prepare(
+            "SELECT project_id FROM drafts WHERE workspace_id = ? AND draft_id = ?",
+          )
+          .get(this.workspaceId, draftId) as { project_id: string } | undefined
+        if (draftRow && draftRow.project_id !== projectId) {
+          throw new CoreStoreError(
+            "PERMISSION_DENIED",
+            `Draft "${draftId}" does not belong to project "${projectId}".`,
+            { details: { projectId, draftId } },
+          )
+        }
+      }
+
       this.db
         .prepare(
           `INSERT INTO workspace_resume_records (
