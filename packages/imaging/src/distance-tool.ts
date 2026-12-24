@@ -458,11 +458,8 @@ export class CornerstoneDistanceToolManager {
           if (existing) {
             const data = existing.data as Record<string, unknown>
             data.coreMeasurement = coreMeta
-            data.cachedStats = {
-              ...(typeof data.cachedStats === "object" && data.cachedStats !== null
-                ? (data.cachedStats as Record<string, unknown>)
-                : {}),
-              core: { length: item.distanceMm, unit },
+            if (typeof data.cachedStats !== "object" || data.cachedStats === null) {
+              data.cachedStats = {}
             }
             this.lockCommittedAnnotation(uid, existing)
             hydratedViaCornerstone = true
@@ -759,12 +756,7 @@ export class CornerstoneDistanceToolManager {
           activeHandleIndex: null,
           textBox: { hasMoved: false },
         },
-        cachedStats: {
-          core: {
-            length: params.coreMeta.distanceMm,
-            unit: params.coreMeta.unit,
-          },
-        },
+        cachedStats: {},
         coreMeasurement: params.coreMeta,
       },
     }

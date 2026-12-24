@@ -309,9 +309,16 @@ export function StudioSettingsView({
     setCredFeedback(null)
     const prevDefaultBase = DEFAULT_BYOK_BASE_URLS[settings.agent.byokProvider]
     const prevDefaultModel = DEFAULT_BYOK_MODELS[settings.agent.byokProvider]
+    const trimmedBase = settings.agent.baseUrl.trim()
+    const isLegacyOfficialDefault =
+      trimmedBase.length > 0 &&
+      /^https:\/\/(?:api\.[a-z]+(?:ai|ic)\.com|generativelanguage\.[a-z]+\.com)(?:\/v1(?:beta)?)?\/?$/i.test(
+        trimmedBase,
+      )
     const nextBase =
-      !settings.agent.baseUrl.trim() ||
-      settings.agent.baseUrl === prevDefaultBase
+      !trimmedBase ||
+      trimmedBase === prevDefaultBase ||
+      isLegacyOfficialDefault
         ? DEFAULT_BYOK_BASE_URLS[nextProvider]
         : settings.agent.baseUrl
     const nextModel =
@@ -1138,7 +1145,8 @@ export function StudioSettingsView({
                           updateStudioAgentSettings({ baseUrl: e.target.value })
                         }}
                         placeholder={
-                          DEFAULT_BYOK_BASE_URLS[settings.agent.byokProvider]
+                          DEFAULT_BYOK_BASE_URLS[settings.agent.byokProvider] ||
+                          "留空使用官方默认接口，或填写自定义兼容 URL"
                         }
                         data-testid="settings-byok-baseurl-input"
                         className="h-8 w-full font-mono text-xs sm:w-80"

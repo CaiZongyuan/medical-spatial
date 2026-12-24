@@ -320,8 +320,12 @@ test("catches dependency direction and boundary escape violations", () => {
       'import { fork } from "node:child_process"\nimport { DatabaseSync } from "node:sqlite"\nimport sqliteBare from "sqlite"\nimport { ensureWorkspaceService } from "@medical-spatial/server/service-manager"\nexport const badHostRuntime = [fork, DatabaseSync, sqliteBare, ensureWorkspaceService]\n',
     )
     write(
+      "packages/host/src/runtime-worker.ts",
+      'import { pathToFileURL } from "node:url"\nimport { DatabaseSync } from "node:sqlite"\nexport const badHostWorker = [pathToFileURL, DatabaseSync]\n',
+    )
+    write(
       "packages/host/src/viewer.ts",
-      'import { createStudioRuntime } from "./runtime.js"\nexport const badHostViewer = async () => [createStudioRuntime, await import("node:fs")]\n',
+      'import { createStudioRuntime } from "./runtime.js"\nimport "./runtime-worker.js"\nexport const badHostViewer = async () => [createStudioRuntime, await import("node:fs")]\n',
     )
     write(
       "packages/host/src/react.ts",
@@ -432,6 +436,7 @@ test("catches dependency direction and boundary escape violations", () => {
     assert.ok(reasons.includes("@medical-spatial/host:node:sqlite"))
     assert.ok(reasons.includes("@medical-spatial/host:sqlite"))
     assert.ok(reasons.includes("@medical-spatial/host:./runtime.js"))
+    assert.ok(reasons.includes("@medical-spatial/host:./runtime-worker.js"))
     assert.ok(reasons.includes("@medical-spatial/host:node:fs"))
     assert.ok(reasons.includes("@medical-spatial/host:fs"))
     assert.ok(reasons.includes("@medical-spatial/host:node:path"))

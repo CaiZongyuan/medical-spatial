@@ -49,6 +49,15 @@ export const WEB_FIRST_PARTY_DELIVERABLES = Object.freeze([
       "Zero-dependency standalone second-site iframe host demonstrating cross-origin embed handshake, read-only enforcement, remount isolation, and adversarial message rejection.",
   },
   {
+    name: "@medical-spatial/host",
+    relDir: "packages/host",
+    scope: "web-embed-host-sdk",
+    optional: false,
+    type: "library",
+    description:
+      "Decoupled local iframe host SDK (@medical-spatial/host/runtime, /viewer, /react, /agent) for embedding Medical Spatial Studio into external Node/browser applications.",
+  },
+  {
     name: "@medical-spatial/agent-sdk",
     relDir: "packages/agent-sdk",
     scope: "web-optional-agent-sdk",
@@ -65,6 +74,28 @@ export const WEB_FIRST_PARTY_DELIVERABLES = Object.freeze([
     type: "library",
     description:
       "Optional shared React assistant UI primitives (model picker, thinking picker, waiting line, status bar, grouped event timeline, and approval card) built on @medical-spatial/agent-sdk.",
+  },
+])
+
+export const WEB_HOST_NPM_PACKAGES = Object.freeze([
+  {
+    name: "@medical-spatial/host",
+    relDir: "packages/host",
+    scope: "web-embed-host-sdk",
+    requiredDistEntries: [
+      "package/dist/runtime.js",
+      "package/dist/runtime.d.ts",
+      "package/dist/runtime-worker.js",
+      "package/dist/runtime-worker.d.ts",
+      "package/dist/viewer.js",
+      "package/dist/viewer.d.ts",
+      "package/dist/react.js",
+      "package/dist/react.d.ts",
+      "package/dist/agent.js",
+      "package/dist/agent.d.ts",
+      "package/dist/session.js",
+      "package/dist/session.d.ts",
+    ],
   },
 ])
 
@@ -107,6 +138,7 @@ export const FORBIDDEN_WEB_PATTERNS = Object.freeze([
 
 const WORKSPACE_PACKAGE_TO_RELDIR = Object.freeze({
   "@medical-spatial/studio": "apps/studio",
+  "@medical-spatial/host": "packages/host",
   "@medical-spatial/agent-sdk": "packages/agent-sdk",
   "@medical-spatial/agent-sdk-ui": "packages/agent-sdk-ui",
   "@medical-spatial/contracts": "packages/contracts",
@@ -139,6 +171,7 @@ const VERIFIED_WEB_SPDX_FALLBACKS = Object.freeze({
   zod: "MIT",
   "@cornerstonejs/core": "MIT",
   "@cornerstonejs/metadata": "MIT",
+  "@cornerstonejs/tools": "MIT",
   "@cornerstonejs/utils": "MIT",
   "@dcmjs-org/core": "MIT",
   "@dcmjs-org/legacy": "MIT",
@@ -170,6 +203,7 @@ const VERIFIED_WEB_SPDX_FALLBACKS = Object.freeze({
   "js-sha256": "MIT",
   "lodash.clonedeep": "MIT",
   "lodash.debounce": "MIT",
+  "lodash.get": "MIT",
   "lodash.isequal": "MIT",
   "lodash.merge": "MIT",
   "lodash.throttle": "MIT",
@@ -543,6 +577,7 @@ export function parsePnpmLockWebProductionDeps(repoRoot) {
   }
 
   const studioGraph = walkImporters(["apps/studio"], { followWorkspaceLinks: true })
+  const hostGraph = walkImporters(["packages/host"], { followWorkspaceLinks: true })
   const optionalAgentGraph = walkImporters(
     ["packages/agent-sdk", "packages/agent-sdk-ui"],
     { followWorkspaceLinks: true },
@@ -551,6 +586,7 @@ export function parsePnpmLockWebProductionDeps(repoRoot) {
   return {
     lockfileDigest: digestCanonicalTextFile(lockPath),
     studioGraph,
+    hostGraph,
     optionalAgentGraph,
   }
 }
@@ -630,6 +666,7 @@ export function buildWebSbom({ repoRoot, releaseArtifacts = [] }) {
 
     const directRefs =
       npmLock.studioGraph.directByImporter.get(item.relDir) ??
+      npmLock.hostGraph.directByImporter.get(item.relDir) ??
       npmLock.optionalAgentGraph.directByImporter.get(item.relDir) ??
       []
     const depRefs = []
@@ -689,9 +726,10 @@ export function buildWebSbom({ repoRoot, releaseArtifacts = [] }) {
     })
   }
 
-  // 3. Third-party production npm dependencies (Web Studio + optional Agent SDK)
+  // 3. Third-party production npm dependencies (Web Studio + host SDK + optional Agent SDK)
   const graphs = [
     { graph: npmLock.studioGraph, scope: "web-studio-frontend" },
+    { graph: npmLock.hostGraph, scope: "web-embed-host-sdk" },
     { graph: npmLock.optionalAgentGraph, scope: "web-optional-agent-sdk" },
   ]
   for (const { graph, scope } of graphs) {
@@ -838,6 +876,7 @@ export function validateWebSbomDocument(sbom) {
 
   for (const required of [
     "@medical-spatial/studio",
+    "@medical-spatial/host",
     "medical-spatial-embed-host",
     "@medical-spatial/agent-sdk",
     "@medical-spatial/agent-sdk-ui",
@@ -1203,10 +1242,19 @@ export function buildWebCompatibilityMatrix({
       protocolVersion: WEB_EMBED_PROTOCOL_VERSION,
       frameAncestorsDefault: "'none'",
       wildcardOriginsForbidden: true,
-      inboundCommands: ["open", "focusComment", "queryUnsavedState", "closeCheck"],
+      inboundCommands: [
+        "open",
+        "view",
+        "operate",
+        "focusComment",
+        "queryUnsavedState",
+        "closeCheck",
+      ],
       outboundEvents: [
         "ready",
         "frameShown",
+        "viewState",
+        "operationResult",
         "dirtyChanged",
         "revisionCommitted",
         "commentCreated",
@@ -1227,6 +1275,20 @@ export function buildWebCompatibilityMatrix({
         sourcePath: "examples/embed-host",
         externalNpmDependencies: 0,
       },
+      hostSdkPackage: (() => {
+        const hostMeta = WEB_HOST_NPM_PACKAGES[0]
+        const hostPkg = JSON.parse(
+          readFileSync(join(repoRoot, hostMeta.relDir, "package.json"), "utf8"),
+        )
+        return {
+          name: hostMeta.name,
+          version: hostPkg.version,
+          archivePath: `npm/medical-spatial-host-${hostPkg.version}.tgz`,
+          scope: hostMeta.scope,
+          workspacePath: hostMeta.relDir,
+          optional: false,
+        }
+      })(),
       optionalAgentPackages: WEB_OPTIONAL_NPM_PACKAGES.map((pkg) => {
         const pkgJson = JSON.parse(
           readFileSync(join(repoRoot, pkg.relDir, "package.json"), "utf8"),

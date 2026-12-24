@@ -90,7 +90,7 @@ test("committed Web license inventory is complete with zero unknown and zero str
   assert.deepEqual(findLocalPathOrSecretLeaks(committed), [])
 })
 
-test("committed Web compatibility matrix aligns Core v1.0 & Web v1.0 digests, SQLite v10, evidence reports & separate verdicts", () => {
+test("committed Web compatibility matrix aligns Core v1.0 & Web v1.0 digests, SQLite v11, evidence reports & separate verdicts", () => {
   const matrixPath = join(WEB_RELEASE_DOCS_DIR, "compatibility-matrix.json")
   assert.equal(existsSync(matrixPath), true)
   const committed = JSON.parse(readFileSync(matrixPath, "utf8"))
@@ -110,9 +110,12 @@ test("committed Web compatibility matrix aligns Core v1.0 & Web v1.0 digests, SQ
   assert.deepEqual(committed.lockfiles, live.lockfiles)
   assert.deepEqual(committed.requiredCoreRelease.lockfiles, live.requiredCoreRelease.lockfiles)
   assert.deepEqual(committed.deliverables, live.deliverables)
+  assert.equal(committed.deliverables.hostSdkPackage?.name, "@medical-spatial/host")
   assert.ok(
-    Array.isArray(committed.releaseArtifacts) && committed.releaseArtifacts.length >= 4,
-    "Web compatibility-matrix.json must record packed Web release artifact SHA-256 digests",
+    Array.isArray(committed.releaseArtifacts) &&
+      committed.releaseArtifacts.length >= 5 &&
+      committed.releaseArtifacts.some((a) => a.packageName === "@medical-spatial/host"),
+    "Web compatibility-matrix.json must record packed Web release artifact SHA-256 digests including @medical-spatial/host",
   )
 
   // Separate Core vs Web acceptance verdicts MUST be recorded explicitly
@@ -686,7 +689,7 @@ test("live upgrade-failure rollback preserves workspaceId, projectId & approvedH
     })
     assert.equal(appRes.kind, "sync")
     assert.deepEqual(appRes.response.data.approvedHead, segRef)
-    assert.equal(seedStore.getWorkspaceInfo().sqlite.schemaUserVersion, 10)
+    assert.equal(seedStore.getWorkspaceInfo().sqlite.schemaUserVersion, CORE_SQLITE_SCHEMA_VERSION)
     seedStore.close()
 
     // 2. Take authoritative online backup via Core Service
@@ -799,7 +802,7 @@ test("live upgrade-failure rollback preserves workspaceId, projectId & approvedH
         new OperationRegistry({ resolveStore: () => restoredStore }),
       )
       assert.equal(restoredStore.getWorkspaceInfo().workspaceId, wsId)
-      assert.equal(restoredStore.getWorkspaceInfo().sqlite.schemaUserVersion, 10)
+      assert.equal(restoredStore.getWorkspaceInfo().sqlite.schemaUserVersion, CORE_SQLITE_SCHEMA_VERSION)
       assert.equal(restoredStore.getProject(projId)?.projectId, projId)
       const headRes = await restoredRegistry.execute({
         operationId: "review.getApprovedHead",

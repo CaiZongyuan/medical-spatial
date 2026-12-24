@@ -8,8 +8,8 @@
     "releaseName": "medical-spatial-core",
     "releaseVersion": "0.1.0",
     "releaseProfile": "standalone-core-v1",
-    "sqliteSchemaVersion": 10,
-    "sqliteUpgradePath": "v1 -> v10",
+    "sqliteSchemaVersion": 12,
+    "sqliteUpgradePath": "v1 -> v12",
     "serviceProtocolVersion": 1,
     "workerProtocolVersion": 1,
     "contractSchemaVersion": 1,
@@ -19,9 +19,9 @@
       "compatibilityMatrix": "docs/release/core-v1/compatibility-matrix.json",
       "apiAndPermissions": "docs/release/core-v1/api-and-permissions.md"
     },
-    "coreCompatibilityMatrixSha256": "ae5c75757bda22e0172938a2e5f8884f7ec7df66e2737a0a06a45d3fb51b4467",
-    "coreSbomComponentCount": 107,
-    "coreReleaseArtifactCount": 17,
+    "coreCompatibilityMatrixSha256": "b650ecfbfbf203c659c132b4f025cb0d2cad10ea940a230d77c2dcca03ef4aff",
+    "coreSbomComponentCount": 126,
+    "coreReleaseArtifactCount": 21,
     "lockfiles": {
       "engine/spatial/uv.lock": {
         "byteLength": 42776,
@@ -32,8 +32,8 @@
         "sha256": "7594c0b9fc42dd98bc650fda5ccef61e0e1a03c73a366d0d7e99450d28247e28"
       },
       "pnpm-lock.yaml": {
-        "byteLength": 164614,
-        "sha256": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
+        "byteLength": 171480,
+        "sha256": "79f1ff3a4a7349c10f96013133809677fadc63f670d9e063f4450c32f518deec"
       }
     }
   },
@@ -73,6 +73,8 @@
     "wildcardOriginsForbidden": true,
     "inboundCommands": [
       "open",
+      "view",
+      "operate",
       "focusComment",
       "queryUnsavedState",
       "closeCheck"
@@ -80,6 +82,8 @@
     "outboundEvents": [
       "ready",
       "frameShown",
+      "viewState",
+      "operationResult",
       "dirtyChanged",
       "revisionCommitted",
       "commentCreated",
@@ -99,6 +103,14 @@
       "archivePath": "examples/embed-host-v1.0.tar.gz",
       "sourcePath": "examples/embed-host",
       "externalNpmDependencies": 0
+    },
+    "hostSdkPackage": {
+      "name": "@medical-spatial/host",
+      "version": "0.1.0",
+      "archivePath": "npm/medical-spatial-host-0.1.0.tgz",
+      "scope": "web-embed-host-sdk",
+      "workspacePath": "packages/host",
+      "optional": false
     },
     "optionalAgentPackages": [
       {
@@ -126,8 +138,8 @@
   },
   "lockfiles": {
     "pnpm-lock.yaml": {
-      "byteLength": 164614,
-      "sha256": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
+      "byteLength": 171480,
+      "sha256": "79f1ff3a4a7349c10f96013133809677fadc63f670d9e063f4450c32f518deec"
     }
   },
   "releaseArtifacts": [
@@ -144,8 +156,8 @@
       "packageName": "@medical-spatial/agent-sdk",
       "relativePath": "npm/medical-spatial-agent-sdk-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 56368,
-      "sha256": "70d9afcb398833a40d3b8030547d1d0c1a063c976a7c72a8f7c426897aa068b6"
+      "byteLength": 58662,
+      "sha256": "08411fb0f9d09a6fffaa1feff780d37511fc0b12ce71a58d845015cb76816bb3"
     },
     {
       "kind": "optional-npm-tarball",
@@ -156,12 +168,20 @@
       "sha256": "29e2a06c781504e8d822dbc9821a6845a9b6b49484feec5ba5d94ee36957fcaf"
     },
     {
+      "kind": "host-npm-tarball",
+      "packageName": "@medical-spatial/host",
+      "relativePath": "npm/medical-spatial-host-0.1.0.tgz",
+      "mediaType": "application/gzip",
+      "byteLength": 32824,
+      "sha256": "75b08bfa45bd63532811b5d33b99e63672bced7d96157ee595188121256b92db"
+    },
+    {
       "kind": "studio-web-bundle",
       "packageName": "@medical-spatial/studio",
       "relativePath": "web/studio-web-bundle-v1.0.tar.gz",
       "mediaType": "application/gzip",
-      "byteLength": 505316,
-      "sha256": "343f39607befaf7c592c0e5aa94e59e3dbaf675fdd7b4500b29c379f7daeb675"
+      "byteLength": 730010,
+      "sha256": "a984ac9ee0775c9a6f31366873f2fa518e6cf422789b9ec2914b4a51b9d4cc2e"
     }
   ],
   "linkedEvidenceReports": {

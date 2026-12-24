@@ -682,8 +682,11 @@ function extractDimensionsXYZ(
   return null
 }
 
-function findFixturesRoot(): string {
+function findFixturesRoot(): string | null {
+  const envDir = process.env.MS_CASE_FIXTURES_DIR?.trim()
   const candidates = [
+    ...(envDir ? [resolve(envDir)] : []),
+    resolve(dirname(fileURLToPath(import.meta.url)), "fixtures"),
     resolve(
       dirname(fileURLToPath(import.meta.url)),
       "..",
@@ -699,9 +702,7 @@ function findFixturesRoot(): string {
       return cand
     }
   }
-  throw new Error(
-    "Authoritative fixtures/default-case-crlm-ct-1005/manifest.json not found.",
-  )
+  return null
 }
 
 interface RawDefaultCaseManifest {
@@ -771,6 +772,7 @@ function loadClinicalManifestDefinition(
   options: { readonly isDefault: boolean },
 ): ResolvedCasePackageDefinition | null {
   const fixturesRoot = findFixturesRoot()
+  if (!fixturesRoot) return null
   const packFixtureDir = join(fixturesRoot, "default-case-crlm-ct-1005")
   const manifestPath = join(packFixtureDir, manifestFileName)
   if (!existsSync(manifestPath)) return null
@@ -865,14 +867,8 @@ function loadClinicalManifestDefinition(
   }
 }
 
-function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
-  const def = loadClinicalManifestDefinition("manifest.json", { isDefault: true })
-  if (!def) {
-    throw new Error(
-      "Authoritative fixtures/default-case-crlm-ct-1005/manifest.json not found.",
-    )
-  }
-  return def
+function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition | null {
+  return loadClinicalManifestDefinition("manifest.json", { isDefault: true })
 }
 
 function loadLegacyV100ClinicalDefinition(): ResolvedCasePackageDefinition | null {
@@ -1014,7 +1010,8 @@ function applyManifestOverride(
 ): ResolvedCasePackageDefinition {
   const base =
     baseByCaseId.get(override.caseId) ??
-    baseByCaseId.get(DEFAULT_CLINICAL_CASE_ID)!
+    baseByCaseId.get(DEFAULT_CLINICAL_CASE_ID) ??
+    baseByCaseId.get(SYNTHETIC_FALLBACK_CASE_ID)!
   const ctFiles = override.ctFiles
   const segFiles = override.segFiles
   const ctBytes = ctFiles.reduce((acc, f) => acc + f.byteLength, 0)
@@ -1221,13 +1218,17 @@ export class CasePackageManager {
     const syntheticFallback = buildSyntheticFallbackDefinition()
 
     const baseByCaseId = new Map<string, ResolvedCasePackageDefinition>([
-      [defaultClinical.caseId, defaultClinical],
+      ...(defaultClinical
+        ? [[defaultClinical.caseId, defaultClinical] as const]
+        : []),
       [syntheticFallback.caseId, syntheticFallback],
     ])
 
-    this.registerDefinition(defaultClinical, { listed: true })
-    if (legacyClinicalV100 && legacyClinicalV100.key !== defaultClinical.key) {
-      this.registerDefinition(legacyClinicalV100, { listed: false })
+    if (defaultClinical) {
+      this.registerDefinition(defaultClinical, { listed: true })
+      if (legacyClinicalV100 && legacyClinicalV100.key !== defaultClinical.key) {
+        this.registerDefinition(legacyClinicalV100, { listed: false })
+      }
     }
     this.registerDefinition(syntheticFallback, { listed: true })
 

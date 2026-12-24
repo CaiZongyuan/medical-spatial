@@ -5,9 +5,16 @@ import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createMedicalTools } from "../src/agent.js"
 import { createStudioRuntime } from "../src/runtime.js"
+import { sanitizeWorkerErrorMessage } from "../src/runtime-worker.js"
 import { validateSession } from "../src/session.js"
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
+const SERVER_ENTRY = join(REPO_ROOT, "apps", "server", "dist", "service-manager.js")
+const STUDIO_WEB_DIR = join(REPO_ROOT, "apps", "studio", "dist")
+const ENGINE_PYTHON =
+  process.platform === "win32"
+    ? join(REPO_ROOT, "engine", "spatial", ".venv", "Scripts", "python.exe")
+    : join(REPO_ROOT, "engine", "spatial", ".venv", "bin", "python")
 
 function makeSmallNiftiPair() {
   const width = 8
@@ -44,6 +51,22 @@ function makeSmallNiftiPair() {
   }
 }
 
+async function waitUntilServerStops(origin: string, timeoutMs = 8_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      await fetch(`${origin}/`, { signal: AbortSignal.timeout(1_500) })
+    } catch (err) {
+      if (err instanceof Error && err.name === "TimeoutError") {
+        continue
+      }
+      return true
+    }
+    await new Promise((r) => setTimeout(r, 80))
+  }
+  return false
+}
+
 describe("host adapter", () => {
   it("projects only slice numbers, with one-based tool arguments", async () => {
     const view = vi.fn(async () => ({ sliceIndex: 3, sliceCount: 5, private: "ignored" }))
@@ -63,22 +86,87 @@ describe("host adapter", () => {
     const operate = vi.fn(async () => ({ voxelCount: 7, volumeMl: 0.014, extra: 1 }))
     const viewer = { view: vi.fn(), operate }
     const tools = createMedicalTools(viewer, ["read", "navigate"])
-    expect(tools.map(t => t.name)).toEqual(["medical_view", "medical_display"])
+    expect(tools.map((t) => t.name)).toEqual(["medical_view", "medical_display"])
     await expect(tools[1].execute({ action: "volume" })).rejects.toThrow()
     const compute = createMedicalTools(viewer, ["read", "compute"])[1]
     await expect(compute.execute({ action: "volume", file: "extra" })).rejects.toThrow()
     expect(operate).not.toHaveBeenCalled()
-    expect(await compute.execute({ action: "volume" })).toEqual({ output: { voxelCount: 7, volumeMl: 0.014 } })
+    expect(await compute.execute({ action: "volume" })).toEqual({
+      output: { voxelCount: 7, volumeMl: 0.014 },
+    })
     await expect(compute.execute({ action: "reconstruct" })).rejects.toThrow()
   })
 
   it("rejects unexpected origins and does not forward unrelated session properties", () => {
-    const info = { workspaceId: "w", projectId: "p", sessionToken: "demo", volumeRef: "v@1", segmentationRef: "s@1" }
+    const info = {
+      workspaceId: "w",
+      projectId: "p",
+      sessionToken: "demo",
+      volumeRef: "v@1",
+      segmentationRef: "s@1",
+    }
     for (const origin of ["http://127.0.0.1:42/", "http://example.com:81", "http://127.0.0.1:0"]) {
       expect(() => validateSession({ ...info, origin })).toThrow()
     }
     const origin = "http://127.0.0.1:43222"
     expect(validateSession({ ...info, origin, extra: true })).toEqual({ ...info, origin })
+
+    // Empty-workspace session without volumeRef/segmentationRef is valid and strips extra fields
+    expect(
+      validateSession({
+        origin,
+        workspaceId: "w",
+        projectId: "p",
+        sessionToken: "demo",
+        extra: "strip-me",
+      }),
+    ).toEqual({
+      origin,
+      workspaceId: "w",
+      projectId: "p",
+      sessionToken: "demo",
+    })
+    expect(() =>
+      validateSession({
+        origin,
+        workspaceId: "w",
+        projectId: "p",
+        sessionToken: "demo",
+        volumeRef: "",
+      }),
+    ).toThrow()
+  })
+
+  it("validates runtime configuration options strictly and sanitizes worker errors against path and token leaks", () => {
+    expect(() => createStudioRuntime({})).toThrow(/Invalid Studio runtime configuration/i)
+    expect(() =>
+      createStudioRuntime({ serverEntry: SERVER_ENTRY, workerArgs: ["-m", "x"] }),
+    ).toThrow(/workerArgs/i)
+    expect(() =>
+      createStudioRuntime({ serverEntry: SERVER_ENTRY, leaseTtlMs: 10 }),
+    ).toThrow(/Invalid Studio runtime configuration/i)
+    expect(() =>
+      createStudioRuntime({ serverEntry: SERVER_ENTRY, maxLifetimeMs: 10 }),
+    ).toThrow(/Invalid Studio runtime configuration/i)
+
+    // Path & token redaction parity with packages/contracts/src/paths.ts
+    const leakedSamples = [
+      "ENOENT: no such file C:\\Users\\alice\\ws\\core.sqlite",
+      "Failed reading \\\\fileserver\\share\\study.dcm",
+      "Import failed at file:///D:/Projects/secret/app.js",
+      "Permission denied: /tmp/ms-ws/core.sqlite",
+      "Permission denied: /var/lib/medical/db",
+      "Permission denied: /Users/bob/Documents/scan.nii",
+      "Permission denied: /home/bob/data/scan.nii",
+      "Auth failed for Bearer eyJhbGciOiJIUzI1NiJ9.secret",
+      "Token rejected: ms_browser_abc123456789",
+    ]
+    for (const sample of leakedSamples) {
+      expect(sanitizeWorkerErrorMessage(new Error(sample), "Safe fallback")).toBe("Safe fallback")
+    }
+    expect(sanitizeWorkerErrorMessage(new Error("Studio web bundle not found"), "Safe fallback")).toBe(
+      "Studio web bundle not found",
+    )
   })
 
   const cleanups: Array<() => Promise<void> | void> = []
@@ -90,13 +178,151 @@ describe("host adapter", () => {
   })
 
   it("rejects new launches after shutdown", async () => {
-    const runtime = createStudioRuntime({ root: process.cwd() })
+    const runtime = createStudioRuntime({ serverEntry: SERVER_ENTRY })
     await runtime.shutdown()
-    await expect(runtime.open({ workspaceDir: "demo", parentOrigin: "http://127.0.0.1:43100" })).rejects.toThrow()
+    await expect(
+      runtime.open({ workspaceDir: "demo", parentOrigin: "http://127.0.0.1:43100", headless: true }),
+    ).rejects.toThrow()
   })
 
   it(
-    "fails closed without writing to disk on an empty workspace when readOnly: true, and enforces Core HTTP 403 on populated demo and custom-named studies",
+    "launches strictly from explicit serverEntry/webDir/workerCommand without root, creates zero silent phantom data by default, and enforces lease TTL heartbeats",
+    async () => {
+      const parentOrigin = "http://127.0.0.1:43211"
+      const emptyWsDir = mkdtempSync(join(tmpdir(), "ms-host-explicit-empty-"))
+      cleanups.push(() => rmSync(emptyWsDir, { recursive: true, force: true }))
+
+      const runtime = createStudioRuntime({
+        serverEntry: SERVER_ENTRY,
+        webDir: STUDIO_WEB_DIR,
+        ...(existsSync(ENGINE_PYTHON)
+          ? {
+              workerCommand: ENGINE_PYTHON,
+              workerArgs: ["-m", "medical_spatial_engine.worker"],
+            }
+          : {}),
+        projectId: "clinmesh-research", // must NOT trigger any legacy magic phantom seeding
+        leaseTtlMs: 1_500,
+        idleGraceMs: 80,
+      })
+      cleanups.push(() => runtime.shutdown())
+
+      const lease = await runtime.acquire({
+        workspaceDir: emptyWsDir,
+        parentOrigin,
+        readOnly: false,
+        headless: !existsSync(join(STUDIO_WEB_DIR, "index.html")),
+      })
+
+      expect(lease.projectId).toBe("clinmesh-research")
+      expect(lease.volumeRef).toBeUndefined()
+      expect(lease.segmentationRef).toBeUndefined()
+      expect(typeof lease.leaseId).toBe("string")
+      expect(lease.leaseId.length).toBeGreaterThan(0)
+
+      // Verify zero projects were silently fabricated
+      const listResp = await fetch(`${lease.origin}/v1/operations/project.list`, {
+        method: "POST",
+        headers: {
+          Origin: lease.origin,
+          "X-MS-Session": lease.sessionToken,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ workspaceId: lease.workspaceId, input: { limit: 10 } }),
+      })
+      expect(listResp.status).toBe(200)
+      const listBody = (await listResp.json()) as { data: { totalCount: number } }
+      expect(listBody.data.totalCount).toBe(0)
+
+      // When Studio bundle is built, verify Studio index.html is served from explicit webDir
+      if (existsSync(join(STUDIO_WEB_DIR, "index.html"))) {
+        const htmlResp = await fetch(`${lease.origin}/`)
+        expect(htmlResp.status).toBe(200)
+        const htmlText = await htmlResp.text()
+        expect(htmlText).toContain("<!doctype html>")
+      }
+
+      // Renew lease before TTL expires so worker stays alive past initial 1500ms TTL
+      await new Promise((r) => setTimeout(r, 700))
+      expect(runtime.renewLease(emptyWsDir, lease.leaseId)).toBe(true)
+      await new Promise((r) => setTimeout(r, 950))
+      // Now ~1650ms past acquire (> initial 1500ms TTL) and ~550ms before renewed deadline
+      const stillAliveResp = await fetch(`${lease.origin}/v1/operations/project.list`, {
+        method: "POST",
+        headers: {
+          Origin: lease.origin,
+          "X-MS-Session": lease.sessionToken,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ workspaceId: lease.workspaceId, input: { limit: 1 } }),
+      })
+      expect(stillAliveResp.status).toBe(200)
+
+      // Stop renewing -> lease expires after remaining TTL + 80ms idle grace and reaps worker automatically
+      const stopped = await waitUntilServerStops(lease.origin, 6_000)
+      expect(stopped).toBe(true)
+      expect(runtime.renewLease(emptyWsDir, lease.leaseId)).toBe(false)
+    },
+    60_000,
+  )
+
+  it(
+    "rejects directory serverEntry cleanly and extends worker maxLifetimeMs when renewLease is called",
+    async () => {
+      const parentOrigin = "http://127.0.0.1:43212"
+      const tmpDir = mkdtempSync(join(tmpdir(), "ms-host-lifetime-"))
+      cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }))
+
+      // 1. Passing a directory instead of a file as serverEntry must fail closed without leaking paths
+      const badRuntime = createStudioRuntime({ serverEntry: tmpDir })
+      cleanups.push(() => badRuntime.shutdown())
+      await expect(
+        badRuntime.open({ workspaceDir: tmpDir, parentOrigin, headless: true }),
+      ).rejects.toThrow(/Core server entry file was not found/i)
+
+      // 2. renewLease extends worker maxLifetimeMs past initial maxLifetimeMs
+      const runtime = createStudioRuntime({
+        serverEntry: SERVER_ENTRY,
+        ...(existsSync(ENGINE_PYTHON)
+          ? { workerCommand: ENGINE_PYTHON, workerArgs: ["-m", "medical_spatial_engine.worker"] }
+          : {}),
+        leaseTtlMs: 2_000,
+        maxLifetimeMs: 2_200,
+        idleGraceMs: 80,
+      })
+      cleanups.push(() => runtime.shutdown())
+
+      const lease = await runtime.acquire({
+        workspaceDir: tmpDir,
+        parentOrigin,
+        headless: true,
+      })
+
+      // Renew at 1.2s -> resets maxLifetimeMs deadline to ~3.4s from start
+      await new Promise((r) => setTimeout(r, 1_200))
+      expect(runtime.renewLease(tmpDir, lease.leaseId)).toBe(true)
+
+      // At ~2.5s from start (> initial 2.2s maxLifetimeMs), worker MUST still be alive!
+      await new Promise((r) => setTimeout(r, 1_300))
+      const resp = await fetch(`${lease.origin}/v1/operations/project.list`, {
+        method: "POST",
+        headers: {
+          Origin: lease.origin,
+          "X-MS-Session": lease.sessionToken,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ workspaceId: lease.workspaceId, input: { limit: 1 } }),
+      })
+      expect(resp.status).toBe(200)
+
+      // Stop renewing -> expires cleanly
+      expect(await waitUntilServerStops(lease.origin, 6_000)).toBe(true)
+    },
+    60_000,
+  )
+
+  it(
+    "fails closed without writing to disk on an empty workspace when readOnly: true, and enforces Core HTTP 403 on populated seeded and custom-named studies",
     async () => {
       const parentOrigin = "http://127.0.0.1:43201"
 
@@ -115,7 +341,19 @@ describe("host adapter", () => {
       ).rejects.toThrow()
       expect(readdirSync(emptyDir)).toEqual([])
 
-      // 2. Populated workspace: initialize once via readOnly: false, then reopen with readOnly: true
+      // readOnly: true + explicit seedFixture MUST reject immediately with ZERO disk writes
+      await expect(
+        emptyRuntime.open({
+          workspaceDir: emptyDir,
+          parentOrigin,
+          readOnly: true,
+          headless: true,
+          seedFixture: "synthetic-phantom",
+        }),
+      ).rejects.toThrow(/read-only/i)
+      expect(readdirSync(emptyDir)).toEqual([])
+
+      // 2. Populated workspace: seed explicitly via seedFixture: "synthetic-phantom", then reopen readOnly: true
       const wsDir = mkdtempSync(join(tmpdir(), "ms-host-ro-ws-"))
       cleanups.push(() => rmSync(wsDir, { recursive: true, force: true }))
 
@@ -129,14 +367,17 @@ describe("host adapter", () => {
         ).rejects.toThrow()
       }
 
-      // Populate study in read-write mode (headless: true), and verify write access works
+      // Populate study in read-write mode (headless: true, explicit seedFixture), and verify write access works
       const rwSession = await runtime.open({
         workspaceDir: wsDir,
         parentOrigin,
         readOnly: false,
         headless: true,
+        seedFixture: "synthetic-phantom",
       })
-      const [segId, segRevRaw] = rwSession.segmentationRef.split("@")
+      expect(rwSession.volumeRef).toBe("phantom-ct@1")
+      expect(rwSession.segmentationRef).toBe("phantom-masks@1")
+      const [segId, segRevRaw] = rwSession.segmentationRef!.split("@")
       const rwDraftResp = await fetch(`${rwSession.origin}/v1/operations/draft.create`, {
         method: "POST",
         headers: {
@@ -177,7 +418,7 @@ describe("host adapter", () => {
         "X-MS-Session": session.sessionToken,
         "Content-Type": "application/json",
       }
-      const [volId, volRev] = session.volumeRef.split("@")
+      const [volId, volRev] = session.volumeRef!.split("@")
 
       // Positive read check proves the browser session credential is valid and authenticated
       const readResp = await fetch(
@@ -243,7 +484,10 @@ describe("host adapter", () => {
       const customWsDir = mkdtempSync(join(tmpdir(), "ms-host-ro-custom-"))
       cleanups.push(() => rmSync(customWsDir, { recursive: true, force: true }))
       const customProjectId = "clinical-liver-case"
-      const customRuntime = createStudioRuntime({ root: REPO_ROOT, projectId: customProjectId })
+      const customRuntime = createStudioRuntime({
+        serverEntry: SERVER_ENTRY,
+        projectId: customProjectId,
+      })
       cleanups.push(() => customRuntime.shutdown())
 
       // Seed workspace with custom non-demo volume & segmentation IDs via ensureWorkspaceService + public HTTP API
@@ -258,6 +502,7 @@ describe("host adapter", () => {
       )
       const seedSvc = await ensureWorkspaceService({
         workspaceDir: customWsDir,
+        hostName: "host-custom-seed",
         host: "127.0.0.1",
         port: 0,
         mode: "standalone",

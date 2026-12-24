@@ -5,7 +5,15 @@ import { resolve } from "node:path"
 import { createStudioRuntime } from "@medical-spatial/host/runtime"
 
 const root = resolve(process.argv[2] ?? "../..")
-const runtime = createStudioRuntime({ root })
+const runtime = createStudioRuntime(
+  process.env.MS_SERVER_ENTRY
+    ? {
+        serverEntry: process.env.MS_SERVER_ENTRY,
+        webDir: process.env.MS_WEB_DIR,
+        workerCommand: process.env.MS_WORKER_BIN,
+      }
+    : { root },
+)
 const workspaceDir = resolve(root, ".scratch/host-example")
 const viewer = import.meta.resolve("@medical-spatial/host/viewer")
 const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -36,7 +44,11 @@ const server = createServer(async (request, response) => {
   if ("http://" + request.headers.host !== parentOrigin) return response.writeHead(403).end()
   try {
     if (request.url === "/session" && request.method === "POST" && request.headers.origin === parentOrigin) {
-      const session = await runtime.open({ workspaceDir, parentOrigin })
+      const session = await runtime.open({
+        workspaceDir,
+        parentOrigin,
+        seedFixture: "synthetic-phantom",
+      })
       return response.writeHead(200, {"Content-Type":"application/json"}).end(JSON.stringify(session))
     }
     if (request.url === "/") return response.writeHead(200, {"Content-Type":"text/html"}).end(html)

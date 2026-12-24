@@ -6,8 +6,8 @@ export const CORE_RELEASE_VERSION = "0.1.0"
 export const CORE_PROTOCOL_VERSION = 1
 export const CORE_WORKER_PROTOCOL_VERSION = 1
 export const CORE_CONTRACT_SCHEMA_VERSION = 1
-export const CORE_SQLITE_SCHEMA_VERSION = 10
-export const CORE_SQLITE_UPGRADE_PATH = "v1 -> v10"
+export const CORE_SQLITE_SCHEMA_VERSION = 12
+export const CORE_SQLITE_UPGRADE_PATH = "v1 -> v12"
 
 export const CORE_NODE_PACKAGES = Object.freeze([
   {
@@ -29,7 +29,7 @@ export const CORE_NODE_PACKAGES = Object.freeze([
     relDir: "packages/core",
     scope: "core-server-node",
     description:
-      "Authoritative SQLite v10 + CAS Artifact/Revision Store, Operation Registry, drafts, reviews, comments, research runs, project bundles, and workspace backup/restore.",
+      "Authoritative SQLite v12 + CAS Artifact/Revision Store, Operation Registry, drafts, reviews, comments, research runs, project bundles, and workspace backup/restore.",
     bins: ["medical-core"],
   },
   {
@@ -161,6 +161,7 @@ const VERIFIED_SPDX_LICENSES = Object.freeze({
   "@hono/node-server": "MIT",
   "@cornerstonejs/core": "MIT",
   "@cornerstonejs/metadata": "MIT",
+  "@cornerstonejs/tools": "MIT",
   "@cornerstonejs/utils": "MIT",
   "@dcmjs-org/core": "MIT",
   "@dcmjs-org/legacy": "MIT",
@@ -191,6 +192,7 @@ const VERIFIED_SPDX_LICENSES = Object.freeze({
   "js-sha256": "MIT",
   "lodash.clonedeep": "MIT",
   "lodash.debounce": "MIT",
+  "lodash.get": "MIT",
   "lodash.isequal": "MIT",
   "lodash.merge": "MIT",
   "lodash.throttle": "MIT",

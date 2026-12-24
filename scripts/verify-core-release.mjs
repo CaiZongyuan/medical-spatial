@@ -9,7 +9,7 @@
  *     - Clean Server + CLI + TS SDK install from packed .tgz tarballs (verifies ZERO browser/Studio/Agent deps)
  *     - Clean Minimal Host install & standalone `vite build` from packed public .tgz tarballs
  *     - Clean Python Spatial Worker venv (`medical_spatial_engine` wheel) + Dual Python SDK venvs (base & [numpy])
- *     - SQLite schema upgrade migrations (`v1 -> v10`, `v7 -> v10`, `v9 -> v10`) via clean-installed Core
+ *     - SQLite schema upgrade migrations (`v1 -> latest`, `v7 -> latest`, `v9 -> latest`) via clean-installed Core
  *     - Actionable diagnostics: missing Spatial Worker (`WORKER_UNAVAILABLE`), future SQLite schema (`999` ->
  *       `UNSUPPORTED_SCHEMA_VERSION`), protocol/schema negotiation (`426`), base Python SDK missing NumPy
  *   Phase 2 (AC2):
@@ -50,6 +50,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
+  CORE_SQLITE_SCHEMA_VERSION,
   FORBIDDEN_CORE_SERVER_PATTERNS,
   FORBIDDEN_PYTHON_SDK_BASE_MODULES,
   FORBIDDEN_PYTHON_SDK_NUMPY_MODULES,
@@ -242,7 +243,8 @@ const out = {
 }
 
 try {
-  // 1. Upgrade migration checks: v1 -> v10, v7 -> v10, v9 -> v10
+  // 1. Upgrade migration checks: v1 -> latest, v7 -> latest, v9 -> latest
+  const expectedSchemaVer = ${CORE_SQLITE_SCHEMA_VERSION}
   for (const startVer of [1, 7, 9]) {
     const dir = join(baseTmp, "ws-v" + startVer)
     const oldStore = WorkspaceStore.open({
@@ -263,10 +265,10 @@ try {
     const proj = upgradedStore.getProject("proj-legacy")
     upgradedStore.close()
 
-    if (beforeVer !== startVer || afterVer !== 10 || !verify.ok || !proj) {
-      throw new Error("Upgrade migration failed for v" + startVer)
+    if (beforeVer !== startVer || afterVer !== expectedSchemaVer || !verify.ok || !proj) {
+      throw new Error("Upgrade migration failed for v" + startVer + " (got v" + afterVer + ", expected v" + expectedSchemaVer + ")")
     }
-    out.migrations["v" + startVer + "_to_v10"] = {
+    out.migrations["v" + startVer + "_to_v" + expectedSchemaVer] = {
       beforeSchemaVersion: beforeVer,
       afterSchemaVersion: afterVer,
       verifyOk: verify.ok,
