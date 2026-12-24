@@ -72,6 +72,7 @@ import {
   OperationEffectSchema,
   OperationExecuteRequestSchema,
   OperationModeSchema,
+  OperationSummarySchema,
   ProbeAsyncComputeInputSchema,
   ProbeAsyncComputeOutputSchema,
   ProbeSyncReadInputSchema,
@@ -936,6 +937,7 @@ export interface ContractJsonSchemas {
     OperationMode: Record<string, unknown>
     OperationEffect: Record<string, unknown>
     OperationDescriptor: Record<string, unknown>
+    OperationSummary: Record<string, unknown>
     OperationExecuteRequest: Record<string, unknown>
     SyncOperationResponse: Record<string, unknown>
     AsyncOperationResponse: Record<string, unknown>
@@ -1649,6 +1651,10 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
         unknown
       >,
       OperationDescriptor: z.toJSONSchema(OperationDescriptorSchema) as Record<
+        string,
+        unknown
+      >,
+      OperationSummary: z.toJSONSchema(OperationSummarySchema) as Record<
         string,
         unknown
       >,

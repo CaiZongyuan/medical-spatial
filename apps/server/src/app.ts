@@ -938,6 +938,48 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
       }
       const authorizedRaw = c.req.query("authorized")?.trim().toLowerCase()
       const authorizedOnly = authorizedRaw === "true" || authorizedRaw === "1"
+      const viewRaw = c.req.query("view")?.trim().toLowerCase()
+      if (
+        viewRaw !== undefined &&
+        viewRaw !== "" &&
+        viewRaw !== "full" &&
+        viewRaw !== "summary"
+      ) {
+        throw new CoreStoreError(
+          "INVALID_ARGUMENT",
+          `Invalid operations view "${sanitizePublicMessage(viewRaw, "unknown")}". Expected "full" or "summary".`,
+          {
+            details: {
+              view: sanitizePublicMessage(viewRaw, "unknown"),
+              operationId: "operations.list",
+            },
+          },
+        )
+      }
+      const isSummaryView = viewRaw === "summary"
+      const idsRaw = c.req.query("ids")
+      let requestedIdSet: Set<string> | null = null
+      if (idsRaw !== undefined) {
+        const parsedIds = idsRaw
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+        if (parsedIds.length > 256) {
+          throw new CoreStoreError(
+            "INVALID_ARGUMENT",
+            "Query parameter 'ids' supports at most 256 operation IDs.",
+            {
+              details: {
+                count: parsedIds.length,
+                maxCount: 256,
+                operationId: "operations.list",
+              },
+            },
+          )
+        }
+        requestedIdSet = new Set(parsedIds)
+      }
+
       let operations = operationRegistry.listDescriptors()
       if (authorizedOnly) {
         const inferredWs =
@@ -951,14 +993,29 @@ export function createServerRuntime(options: ServerAppOptions = {}): ServerRunti
         )
         operations = operations.filter((op) => allowedIds.has(op.id))
       }
+      if (requestedIdSet !== null) {
+        operations = operations.filter((op) => requestedIdSet.has(op.id))
+      }
+      const responseOperations = isSummaryView
+        ? operations.map((op) => ({
+            id: op.id,
+            version: op.version,
+            description: op.description,
+            mode: op.mode,
+            effect: op.effect,
+            permissions: op.permissions,
+            idempotencyRequired: op.idempotencyRequired,
+          }))
+        : operations
       return c.json(
         {
           ok: true,
           operationId: "operations.list",
           data: {
             schemaVersion: SCHEMA_VERSION,
+            ...(isSummaryView ? { view: "summary" as const } : {}),
             ...(authorizedOnly ? { authorizedOnly: true } : {}),
-            operations,
+            operations: responseOperations,
           },
         },
         200,

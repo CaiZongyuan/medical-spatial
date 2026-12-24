@@ -888,7 +888,7 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     const cliSchemas = await execFileAsync(
       process.execPath,
       [honoCliJs, "request", "/v1/schemas", "src/app.ts"],
-      { cwd: serverDir, timeout: 20_000, maxBuffer: 10 * 1024 * 1024 },
+      { cwd: serverDir, timeout: 20_000, maxBuffer: 32 * 1024 * 1024 },
     )
     const cliSchemasEnvelope = JSON.parse(cliSchemas.stdout.trim()) as {
       ok: boolean
@@ -1095,4 +1095,134 @@ describe("MS-10 3-entrypoint Operations, Jobs, D03 Idempotency & SSE Recovery", 
     ).toBe("RESOURCE_NOT_FOUND")
     void writerToken
   }, 45_000)
+
+  it("supports compact GET /v1/operations?view=summary and ?ids=... with orders-of-magnitude smaller payload and exact authorized ID parity", async () => {
+    const { baseUrl, writerToken, readerToken } = await startTestService({
+      persistentWorker: false,
+    })
+
+    // 1. Compare full authorized catalog vs summary view for writer & reader
+    const fullRes = await fetch(
+      `${baseUrl}/v1/operations?authorized=true&workspaceId=ws-ms10-test`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(fullRes.status).toBe(200)
+    const fullBuf = await fullRes.arrayBuffer()
+    const fullBytes = fullBuf.byteLength
+    const fullJson = JSON.parse(new TextDecoder().decode(fullBuf)) as {
+      ok: true
+      data: { operations: Array<{ id: string }> }
+    }
+
+    const summaryRes = await fetch(
+      `${baseUrl}/v1/operations?authorized=true&workspaceId=ws-ms10-test&view=summary`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(summaryRes.status).toBe(200)
+    const summaryBuf = await summaryRes.arrayBuffer()
+    const summaryBytes = summaryBuf.byteLength
+    const summaryJson = JSON.parse(new TextDecoder().decode(summaryBuf)) as {
+      ok: true
+      data: {
+        view: string
+        authorizedOnly: boolean
+        operations: Array<Record<string, unknown>>
+      }
+    }
+
+    expect(summaryJson.data.view).toBe("summary")
+    expect(summaryJson.data.authorizedOnly).toBe(true)
+    expect(summaryJson.data.operations.map((o) => o.id)).toEqual(
+      fullJson.data.operations.map((o) => o.id),
+    )
+    for (const op of summaryJson.data.operations) {
+      expect(typeof op.id).toBe("string")
+      expect(typeof op.version).toBe("string")
+      expect(typeof op.mode).toBe("string")
+      expect(typeof op.effect).toBe("string")
+      expect(typeof op.description).toBe("string")
+      expect(Array.isArray(op.permissions)).toBe(true)
+      expect(typeof op.idempotencyRequired).toBe("boolean")
+      expect("inputJsonSchema" in op).toBe(false)
+      expect("outputJsonSchema" in op).toBe(false)
+    }
+
+    // Orders-of-magnitude reduction (full catalog is ~1 MB+, summary is ~10-25 KB)
+    expect(fullBytes).toBeGreaterThan(200_000)
+    expect(summaryBytes).toBeLessThan(fullBytes / 15)
+
+    // 2. ?ids= filter respects authorized=true (reader cannot pull write ops via ?ids)
+    const readerFilteredRes = await fetch(
+      `${baseUrl}/v1/operations?authorized=true&workspaceId=ws-ms10-test&view=summary&ids=probe.syncRead,probe.asyncCompute`,
+      { headers: { Authorization: `Bearer ${readerToken}` } },
+    )
+    expect(readerFilteredRes.status).toBe(200)
+    const readerFilteredJson = (await readerFilteredRes.json()) as {
+      ok: true
+      data: { operations: Array<{ id: string }> }
+    }
+    expect(readerFilteredJson.data.operations.map((o) => o.id)).toEqual([
+      "probe.syncRead",
+    ])
+
+    // 3. Invalid ?view returns 400 INVALID_ARGUMENT
+    const invalidViewRes = await fetch(
+      `${baseUrl}/v1/operations?view=invalid`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(invalidViewRes.status).toBe(400)
+    expect(
+      ApiErrorResponseSchema.parse(await invalidViewRes.json()).error.code,
+    ).toBe("INVALID_ARGUMENT")
+
+    // 4. SDK listOperationsSummary & listOperations({ view: "summary", ids }) parity
+    const sdk = createClient({
+      baseUrl,
+      token: writerToken,
+      workspaceId: "ws-ms10-test",
+      projectId: "proj-liver",
+    })
+    const sdkSummary = await sdk.listOperationsSummary({ authorizedOnly: true })
+    expect(sdkSummary.map((o) => o.id)).toEqual(
+      fullJson.data.operations.map((o) => o.id),
+    )
+
+    const sdkFiltered = await sdk.listOperations({
+      view: "summary",
+      authorizedOnly: true,
+      ids: ["probe.syncRead", "workspace.inspect"],
+    })
+    expect(sdkFiltered.map((o) => o.id)).toEqual([
+      "probe.syncRead",
+      "workspace.inspect",
+    ])
+
+    // 5. Empty ids: [] / ?ids= / ?ids=, return empty list instead of dumping full catalog
+    const emptyIdsSdk = await sdk.listOperations({
+      view: "summary",
+      authorizedOnly: true,
+      ids: [],
+    })
+    expect(emptyIdsSdk).toEqual([])
+    const emptyIdsHttp = await fetch(
+      `${baseUrl}/v1/operations?authorized=true&workspaceId=ws-ms10-test&view=summary&ids=,`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(emptyIdsHttp.status).toBe(200)
+    expect(
+      ((await emptyIdsHttp.json()) as { data: { operations: unknown[] } }).data
+        .operations,
+    ).toEqual([])
+
+    // 6. Excessively large ?ids (>256) returns 400 INVALID_ARGUMENT
+    const tooManyIds = Array.from({ length: 257 }, (_, i) => `op.${i}`).join(",")
+    const tooManyRes = await fetch(
+      `${baseUrl}/v1/operations?view=summary&ids=${tooManyIds}`,
+      { headers: { Authorization: `Bearer ${writerToken}` } },
+    )
+    expect(tooManyRes.status).toBe(400)
+    expect(
+      ApiErrorResponseSchema.parse(await tooManyRes.json()).error.code,
+    ).toBe("INVALID_ARGUMENT")
+  })
 })

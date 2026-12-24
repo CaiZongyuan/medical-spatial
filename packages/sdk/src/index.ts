@@ -225,6 +225,8 @@ import {
   type VolumeOrientationMetadata,
   type OperationDescriptor,
   OperationDescriptorSchema,
+  type OperationSummary,
+  OperationSummarySchema,
   type OperationReceipt,
   OperationReceiptSchema,
   type PartitionPolicy,
@@ -9541,11 +9543,27 @@ export class MedicalSpatialClient {
     return UploadSessionResponseSchema.parse(json).data
   }
 
-  async listOperations(options?: {
+  async listOperations(options: {
+    view: "summary"
     authorizedOnly?: boolean
     workspaceId?: string
+    ids?: readonly string[]
     signal?: AbortSignal
-  }): Promise<OperationDescriptor[]> {
+  }): Promise<OperationSummary[]>
+  async listOperations(options?: {
+    view?: "full"
+    authorizedOnly?: boolean
+    workspaceId?: string
+    ids?: readonly string[]
+    signal?: AbortSignal
+  }): Promise<OperationDescriptor[]>
+  async listOperations(options?: {
+    view?: "full" | "summary"
+    authorizedOnly?: boolean
+    workspaceId?: string
+    ids?: readonly string[]
+    signal?: AbortSignal
+  }): Promise<OperationDescriptor[] | OperationSummary[]> {
     const params = new URLSearchParams()
     if (options?.authorizedOnly) {
       params.set("authorized", "true")
@@ -9553,6 +9571,12 @@ export class MedicalSpatialClient {
       if (wsId) {
         params.set("workspaceId", wsId)
       }
+    }
+    if (options?.view === "summary") {
+      params.set("view", "summary")
+    }
+    if (options?.ids !== undefined) {
+      params.set("ids", options.ids.join(","))
     }
     const qs = params.toString()
     const path = qs ? `/v1/operations?${qs}` : "/v1/operations"
@@ -9572,7 +9596,19 @@ export class MedicalSpatialClient {
         operationId: "operations.list",
       })
     }
+    if (options?.view === "summary") {
+      return rawOps.map((item) => OperationSummarySchema.parse(item))
+    }
     return rawOps.map((item) => OperationDescriptorSchema.parse(item))
+  }
+
+  async listOperationsSummary(options?: {
+    authorizedOnly?: boolean
+    workspaceId?: string
+    ids?: readonly string[]
+    signal?: AbortSignal
+  }): Promise<OperationSummary[]> {
+    return this.listOperations({ ...options, view: "summary" })
   }
 
   async describeOperation(

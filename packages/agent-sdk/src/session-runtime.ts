@@ -36,6 +36,9 @@ import type {
   HostStoragePort,
   HostToolRegistryPort,
   ModelInferenceDriverPort,
+  ModelTurnRequest,
+  ModelTurnResponse,
+  ModelTurnStreamEvent,
   SessionAccessAction,
   ToolDescriptor,
 } from "./ports.js"
@@ -74,6 +77,8 @@ export interface SubmitTurnInput extends SessionActorOptions {
   parts?: readonly TurnContentPart[]
   requireTools?: boolean
   turnId?: string
+  signal?: AbortSignal
+  onStreamEvent?: (event: ModelTurnStreamEvent) => void
 }
 
 export interface SelectModelInput extends SessionActorOptions {
@@ -762,6 +767,17 @@ export class AgentSessionRuntime {
         sideEffectKind: tool.sideEffectKind,
         requiresHumanApproval: tool.requiresHumanApproval,
         idempotent: tool.idempotent,
+        ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+        ...(tool.hostBoundFields !== undefined
+          ? { hostBoundFields: [...tool.hostBoundFields] }
+          : {}),
+        ...(tool.units !== undefined ? { units: { ...tool.units } } : {}),
+        ...(tool.coreOperationId !== undefined
+          ? { coreOperationId: tool.coreOperationId }
+          : {}),
+        ...(tool.actionKind !== undefined
+          ? { actionKind: tool.actionKind }
+          : {}),
       }))
 
       const turnId = input.turnId ?? this.#nextId("turn")
@@ -861,7 +877,45 @@ export class AgentSessionRuntime {
 
       try {
         const effectiveTools = model.supportsTools ? toolDescriptors : []
-        const modelResponse = await this.#driver.invokeTurn({
+        const callDriverTurn = async (
+          turnRequest: ModelTurnRequest,
+        ): Promise<{
+          readonly response: ModelTurnResponse
+          readonly streamedTextDelta: boolean
+        }> => {
+          if (typeof this.#driver.streamTurn === "function") {
+            let streamedTextDelta = false
+            let eventChain = Promise.resolve()
+            let response: ModelTurnResponse
+            try {
+              response = await this.#driver.streamTurn(
+                turnRequest,
+                (evt) => {
+                  input.onStreamEvent?.(evt)
+                  if (evt.type === "text_delta" && evt.delta.length > 0) {
+                    streamedTextDelta = true
+                    const safeDelta = redactSecrets(evt.delta)
+                    eventChain = eventChain.then(async () => {
+                      await this.#emitEvent(session, "turn.text_delta", {
+                        turnId,
+                        text: safeDelta,
+                      })
+                    })
+                  }
+                },
+                input.signal,
+              )
+            } finally {
+              await eventChain.catch(() => {})
+            }
+            await eventChain
+            return { response, streamedTextDelta }
+          }
+          const response = await this.#driver.invokeTurn(turnRequest)
+          return { response, streamedTextDelta: false }
+        }
+
+        const initialCall = await callDriverTurn({
           sessionId,
           turnId,
           model,
@@ -874,6 +928,8 @@ export class AgentSessionRuntime {
           parts,
           tools: effectiveTools,
         })
+        const modelResponse = initialCall.response
+        let emittedFinalTextDelta = initialCall.streamedTextDelta
 
         // Fail closed if a driver emits toolCalls on a model that declares supportsTools: false.
         if (
@@ -1087,7 +1143,7 @@ export class AgentSessionRuntime {
         }
 
         if (finalText.length === 0 && toolReceipts.length > 0) {
-          const followUp = await this.#driver.invokeTurn({
+          const followUpCall = await callDriverTurn({
             sessionId,
             turnId,
             model,
@@ -1099,8 +1155,13 @@ export class AgentSessionRuntime {
             history: session.activeMessages,
             parts,
             tools: effectiveTools,
+            ...(modelResponse.toolCalls && modelResponse.toolCalls.length > 0
+              ? { assistantToolCalls: modelResponse.toolCalls }
+              : {}),
             toolResults: toolReceipts,
           })
+          const followUp = followUpCall.response
+          emittedFinalTextDelta = followUpCall.streamedTextDelta
           finalText = redactSecrets(followUp.assistantText)
           if (followUp.usage) {
             finalUsage = {
@@ -1113,10 +1174,12 @@ export class AgentSessionRuntime {
         }
 
         if (finalText.length > 0) {
-          await this.#emitEvent(session, "turn.text_delta", {
-            turnId,
-            text: finalText,
-          })
+          if (!emittedFinalTextDelta) {
+            await this.#emitEvent(session, "turn.text_delta", {
+              turnId,
+              text: finalText,
+            })
+          }
           session.activeMessages.push({
             turnId,
             role: "assistant",

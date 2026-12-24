@@ -8,6 +8,8 @@ import type {
 import type {
   ArtifactRef,
   CommentEvidenceRef,
+  DistanceDefinition,
+  DistancePointOperand,
   ExecEnvironmentLock,
   ExecExpectedOutputs,
   ExecInputScopeInput,
@@ -18,6 +20,7 @@ import type {
   ObservationBundleMode,
   ObservationPlane,
   PatchEncoding,
+  SurfaceDistanceApproximationMode,
   Vec3,
   VerificationEvidenceBundle,
   VerificationPillarName,
@@ -31,8 +34,10 @@ import {
   type StudioCoreReceiptPrecheckRecord,
   type StudioLiveUiFocusRequest,
   type StudioTaskAuthorizationScope,
+  type StudioToolWorkflowGroup,
 } from "./contracts"
 import type { StudioLiveUiBridge } from "./live-ui-bridge"
+import { getStudioToolSchemaCatalog } from "./tool-schemas"
 
 export interface StudioPiToolRegistryMetrics {
   observationCalls: number
@@ -45,6 +50,10 @@ export interface StudioPiToolRegistryMetrics {
   execRunCalls: number
   execAuthorizationRequests: number
   excludedToolRejections: number
+  discoveryPayloadBytes: number
+  toolPromptBytes: number
+  discoveryRoundTrips: number
+  invalidArgRetries: number
 }
 
 export interface StudioPiToolRegistryOptions {
@@ -74,12 +83,52 @@ export interface StudioPiToolRegistryHandle {
   readonly port: HostToolRegistryPort
   readonly getMetrics: () => StudioPiToolRegistryMetrics
   readonly resetMetrics: () => void
+  readonly invalidateDiscoveryCache: () => void
+  readonly setActiveWorkflowGroups: (
+    groups: readonly StudioToolWorkflowGroup[] | null,
+  ) => void
+  readonly getActiveWorkflowGroups: (
+    scope?: StudioTaskAuthorizationScope,
+  ) => readonly StudioToolWorkflowGroup[]
+  readonly listToolsForGroups: (
+    hostScope: HostSessionScope,
+    groups?: readonly StudioToolWorkflowGroup[],
+  ) => Promise<readonly HostToolDefinition[]>
+  readonly listAllAuthorizedTools: (
+    hostScope: HostSessionScope,
+  ) => Promise<readonly HostToolDefinition[]>
   readonly listExcludedToolNames: () => readonly string[]
   readonly checkCoreReceiptForIdempotencyKey: (
     toolName: string,
     idempotencyKey: string,
     contextArgs?: Record<string, unknown>,
   ) => Promise<StudioCoreReceiptPrecheckRecord>
+}
+
+const utf8Encoder = new TextEncoder()
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength
+}
+
+function isPermissionOrAuthError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const rec = err as { code?: unknown; httpStatus?: unknown; status?: unknown }
+  if (rec.httpStatus === 401 || rec.httpStatus === 403) return true
+  if (rec.status === 401 || rec.status === 403) return true
+  return rec.code === "PERMISSION_DENIED" || rec.code === "UNAUTHORIZED"
+}
+
+function isSameArtifactRef(a: ArtifactRef, b: ArtifactRef): boolean {
+  return a.id === b.id && a.revision === b.revision
+}
+
+function isFiniteVec3(value: unknown): value is Vec3 {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((n) => typeof n === "number" && Number.isFinite(n))
+  )
 }
 
 function asArtifactRef(value: unknown, fallback?: ArtifactRef | null): ArtifactRef {
@@ -206,6 +255,442 @@ export function createStudioPiToolRegistry(
     execRunCalls: 0,
     execAuthorizationRequests: 0,
     excludedToolRejections: 0,
+    discoveryPayloadBytes: 0,
+    toolPromptBytes: 0,
+    discoveryRoundTrips: 0,
+    invalidArgRetries: 0,
+  }
+
+  const MAX_DISCOVERY_CACHE_ENTRIES = 64
+  const discoveryCache = new Map<string, Set<string> | null>()
+  const inFlightDiscovery = new Map<string, Promise<Set<string> | null>>()
+  let cacheGeneration = 0
+  let explicitWorkflowGroups: readonly StudioToolWorkflowGroup[] | null = null
+  const schemaCatalog = getStudioToolSchemaCatalog()
+
+  function resolveDefaultWorkflowGroups(
+    scope: StudioTaskAuthorizationScope,
+  ): readonly StudioToolWorkflowGroup[] {
+    if (explicitWorkflowGroups !== null) {
+      return [...explicitWorkflowGroups]
+    }
+    if (scope.workflowGroups && scope.workflowGroups.length > 0) {
+      return [...scope.workflowGroups]
+    }
+    const base: StudioToolWorkflowGroup[] =
+      scope.taskIntent === "edit"
+        ? ["observe", "comment"]
+        : scope.taskIntent === "readonly_replay"
+          ? ["observe", "comment", "measure", "review_run"]
+          : ["observe", "comment", "measure"]
+    if (scope.allowLiveUiActions && !base.includes("live_ui")) {
+      base.push("live_ui")
+    }
+    return base
+  }
+
+  function resolveObservationRunId(
+    scope: StudioTaskAuthorizationScope,
+  ): string | undefined {
+    if (
+      scope.taskIntent === "readonly_replay" ||
+      options.isReplayOrRestoreMode?.() === true
+    ) {
+      return undefined
+    }
+    return scope.runId ?? undefined
+  }
+
+  function setCacheBounded(key: string, value: Set<string> | null): void {
+    if (discoveryCache.size >= MAX_DISCOVERY_CACHE_ENTRIES && !discoveryCache.has(key)) {
+      const oldestKey = discoveryCache.keys().next().value
+      if (oldestKey !== undefined) {
+        discoveryCache.delete(oldestKey)
+      }
+    }
+    discoveryCache.set(key, value)
+  }
+
+  function assertHostPinnedArtifactRef(
+    value: unknown,
+    expectedRef: ArtifactRef | null,
+    toolName: string,
+    fieldName: string,
+  ): void {
+    if (value === undefined) return
+    const requested =
+      value &&
+      typeof value === "object" &&
+      typeof (value as ArtifactRef).id === "string" &&
+      typeof (value as ArtifactRef).revision === "number"
+        ? (value as ArtifactRef)
+        : null
+    if (!expectedRef || !requested || !isSameArtifactRef(requested, expectedRef)) {
+      metrics.invalidArgRetries += 1
+      throw new StudioUiBridgeError(
+        "SCOPE_VERIFICATION_FAILED",
+        `${toolName} "${fieldName}" is host-bound and cannot override pinned scope.`,
+        { toolName, fieldName },
+      )
+    }
+  }
+
+  function isSameRoiTuple(
+    candidate: unknown,
+    expected: MaskBboxXYZHalfOpen,
+  ): boolean {
+    return (
+      Array.isArray(candidate) &&
+      candidate.length === 6 &&
+      candidate.every((v, idx) => typeof v === "number" && v === expected[idx])
+    )
+  }
+
+  function enforceHostBoundArgs(
+    toolName: string,
+    hostBoundFields: readonly string[] | undefined,
+    args: Record<string, unknown>,
+    scope: StudioTaskAuthorizationScope,
+  ): void {
+    if (!hostBoundFields || hostBoundFields.length === 0) return
+    for (const field of hostBoundFields) {
+      const provided = args[field]
+      if (provided === undefined) continue
+      switch (field) {
+        case "volume":
+        case "referenceArtifact":
+          assertHostPinnedArtifactRef(
+            provided,
+            scope.pinnedVolumeRef,
+            toolName,
+            field,
+          )
+          break
+        case "segmentation":
+        case "base":
+        case "from":
+          assertHostPinnedArtifactRef(
+            provided,
+            scope.pinnedSegmentationRef,
+            toolName,
+            field,
+          )
+          break
+        case "runId":
+          if (typeof provided !== "string" || scope.runId === null || provided !== scope.runId) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "runId" is host-bound and cannot target another run.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "commentId":
+          if (typeof provided !== "string" || scope.commentId === null || provided !== scope.commentId) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "commentId" is host-bound and cannot target another comment.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "deliveryId":
+          if (typeof provided !== "string" || scope.deliveryId === null || provided !== scope.deliveryId) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "deliveryId" is host-bound and cannot target another delivery.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "commentGrantId":
+          if (
+            typeof provided !== "string" ||
+            scope.commentGrantId === null ||
+            provided !== scope.commentGrantId
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "commentGrantId" is host-bound and cannot override grant scope.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "sessionId":
+          if (typeof provided !== "string" || provided !== scope.sessionId) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "sessionId" is host-bound and cannot target another session.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "frameId":
+          if (
+            typeof provided !== "string" ||
+            !scope.frameId ||
+            provided !== scope.frameId
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "frameId" is host-bound and cannot target another frame.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "roiIjk":
+          if (!scope.roiBoundsIjk || !isSameRoiTuple(provided, scope.roiBoundsIjk)) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "roiIjk" is host-bound and cannot expand or override authorized ROI.`,
+              { toolName, field },
+            )
+          }
+          break
+        case "allowedSegmentIds": {
+          const allowedSet = new Set(scope.allowedSegmentIds)
+          const validSubset =
+            Array.isArray(provided) &&
+            allowedSet.size > 0 &&
+            provided.every(
+              (seg) => typeof seg === "string" && allowedSet.has(seg),
+            )
+          if (!validSubset) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "allowedSegmentIds" is host-bound and cannot expand authorized segments.`,
+              { toolName, field },
+            )
+          }
+          break
+        }
+        case "schemaVersion":
+          if (provided !== 1) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              `${toolName} "schemaVersion" is host-bound.`,
+              { toolName, field },
+            )
+          }
+          break
+        default:
+          // Strictly forbid model overriding host-owned identifiers (replyId, idempotencyKey, dicomFrameOfReferenceUID, etc.)
+          metrics.invalidArgRetries += 1
+          throw new StudioUiBridgeError(
+            "SCOPE_VERIFICATION_FAILED",
+            `${toolName} "${field}" is host-bound and cannot be supplied by the model.`,
+            { toolName, field },
+          )
+      }
+    }
+  }
+
+  const withSchemaMeta = (
+    schemaKey: string,
+    tool: HostToolDefinition,
+  ): HostToolDefinition => {
+    const meta = schemaCatalog[schemaKey]
+    if (!meta) return tool
+    const wrappedExecute: HostToolDefinition["execute"] = async (args, ctx) => {
+      const scope = options.getTaskScope()
+      assertScopeMatchesHostSession(scope, ctx.scope)
+      enforceHostBoundArgs(tool.name, meta.hostBoundFields, args, scope)
+      return tool.execute(args, ctx)
+    }
+    return {
+      ...tool,
+      ...(meta.description ? { description: meta.description } : {}),
+      execute: wrappedExecute,
+      parameters: meta.parameters,
+      ...(meta.hostBoundFields ? { hostBoundFields: meta.hostBoundFields } : {}),
+      ...(meta.units ? { units: meta.units } : {}),
+      ...(meta.coreOperationId ? { coreOperationId: meta.coreOperationId } : {}),
+      actionKind: meta.actionKind,
+    }
+  }
+
+  const invalidateDiscoveryCache = () => {
+    cacheGeneration += 1
+    discoveryCache.clear()
+    inFlightDiscovery.clear()
+  }
+
+  /**
+   * Stage 1 progressive discovery (3-tier fail-closed):
+   * 1. `workspace.inspect` (~3 KB, unscoped workspace readers)
+   * 2. `project.inspect` (~2 KB, project-scoped principals lacking `workspace:read`)
+   * 3. `GET /v1/operations?authorized=true&view=summary` (comment-grant-scoped tokens
+   *    for which both workspace.inspect & project.inspect return 403!)
+   *
+   * Coalesces concurrent requests, bounds cache size, and guards against TOCTOU
+   * stale writes using monotonic `cacheGeneration`.
+   */
+  async function discoverAuthorizedOperationIds(
+    scope: StudioTaskAuthorizationScope,
+  ): Promise<Set<string> | null> {
+    const cacheKey = `${scope.workspaceId}::${scope.projectId}::${scope.principalId}::${scope.authorizationEpoch}::${scope.taskIntent}::${scope.commentGrantId ?? ""}`
+    if (discoveryCache.has(cacheKey)) {
+      return discoveryCache.get(cacheKey) ?? null
+    }
+
+    const gen = cacheGeneration
+    const inFlightKey = `${gen}::${cacheKey}`
+    const existingFlight = inFlightDiscovery.get(inFlightKey)
+    if (existingFlight) {
+      return existingFlight
+    }
+
+    const runDiscovery = async (): Promise<Set<string> | null> => {
+      const clientAny = options.client as {
+        workspaceInspect?: (opts?: {
+          workspaceId?: string
+          includeJobs?: boolean
+          projectLimit?: number
+        }) => Promise<{ availableOperationIds?: readonly string[] }>
+        listOperationsSummary?: (opts?: {
+          authorizedOnly?: boolean
+          workspaceId?: string
+        }) => Promise<readonly { id: string }[]>
+        listOperations?: (opts?: {
+          view?: "full" | "summary"
+          authorizedOnly?: boolean
+          workspaceId?: string
+        }) => Promise<readonly { id: string }[]>
+      }
+
+      let triedAnyLiveDiscovery = false
+
+      // Tier 1: workspace.inspect
+      if (typeof clientAny.workspaceInspect === "function") {
+        triedAnyLiveDiscovery = true
+        metrics.discoveryRoundTrips += 1
+        try {
+          const inspected = await clientAny.workspaceInspect({
+            workspaceId: scope.workspaceId,
+            includeJobs: false,
+            projectLimit: 1,
+          })
+          metrics.discoveryPayloadBytes += utf8ByteLength(
+            JSON.stringify(inspected),
+          )
+          if (Array.isArray(inspected.availableOperationIds)) {
+            const ids = new Set(inspected.availableOperationIds)
+            if (gen === cacheGeneration) {
+              setCacheBounded(cacheKey, ids)
+            }
+            return ids
+          }
+          // Non-array availableOperationIds -> do NOT fall open to null; continue to lower tiers
+        } catch (err) {
+          if (!isPermissionOrAuthError(err)) {
+            throw err
+          }
+        }
+      }
+
+      // Tier 2: project.inspect
+      const pc = projectClient(scope) as unknown as {
+        inspect?: (opts?: {
+          limit?: number
+        }) => Promise<{ availableOperationIds?: readonly string[] }>
+      }
+      if (typeof pc.inspect === "function") {
+        triedAnyLiveDiscovery = true
+        metrics.discoveryRoundTrips += 1
+        try {
+          const inspected = await pc.inspect({ limit: 1 })
+          metrics.discoveryPayloadBytes += utf8ByteLength(
+            JSON.stringify(inspected),
+          )
+          if (Array.isArray(inspected.availableOperationIds)) {
+            const ids = new Set(inspected.availableOperationIds)
+            if (gen === cacheGeneration) {
+              setCacheBounded(cacheKey, ids)
+            }
+            return ids
+          }
+        } catch (err) {
+          if (!isPermissionOrAuthError(err)) {
+            throw err
+          }
+        }
+      }
+
+      // Tier 3: compact authorized summary catalog (works for comment-grant-scoped tokens!)
+      const fetchSummary =
+        typeof clientAny.listOperationsSummary === "function"
+          ? () =>
+              clientAny.listOperationsSummary!({
+                authorizedOnly: true,
+                workspaceId: scope.workspaceId,
+              })
+          : typeof clientAny.listOperations === "function"
+            ? () =>
+                clientAny.listOperations!({
+                  view: "summary",
+                  authorizedOnly: true,
+                  workspaceId: scope.workspaceId,
+                })
+            : null
+
+      if (fetchSummary !== null) {
+        triedAnyLiveDiscovery = true
+        metrics.discoveryRoundTrips += 1
+        try {
+          const summaries = await fetchSummary()
+          metrics.discoveryPayloadBytes += utf8ByteLength(
+            JSON.stringify(summaries),
+          )
+          if (Array.isArray(summaries)) {
+            const ids = new Set(
+              summaries
+                .map((op) => (op && typeof op.id === "string" ? op.id : null))
+                .filter((id): id is string => id !== null),
+            )
+            if (gen === cacheGeneration) {
+              setCacheBounded(cacheKey, ids)
+            }
+            return ids
+          }
+        } catch (err) {
+          if (!isPermissionOrAuthError(err)) {
+            throw err
+          }
+        }
+      }
+
+      if (triedAnyLiveDiscovery) {
+        // Every available live discovery tier returned 401/403 or malformed payload -> fail closed!
+        const empty = new Set<string>()
+        if (gen === cacheGeneration) {
+          setCacheBounded(cacheKey, empty)
+        }
+        return empty
+      }
+
+      // Minimal unit-test client stub without any discovery methods
+      if (gen === cacheGeneration) {
+        setCacheBounded(cacheKey, null)
+      }
+      return null
+    }
+
+    const promise = runDiscovery().finally(() => {
+      if (inFlightDiscovery.get(inFlightKey) === promise) {
+        inFlightDiscovery.delete(inFlightKey)
+      }
+    })
+    inFlightDiscovery.set(inFlightKey, promise)
+    return promise
   }
 
   const projectClient = (scope: StudioTaskAuthorizationScope) =>
@@ -521,35 +1006,50 @@ export function createStudioPiToolRegistry(
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
           const pc = projectClient(scope)
+          const bundleSeg =
+            args.segmentation !== undefined
+              ? asArtifactRef(args.segmentation)
+              : scope.pinnedSegmentationRef
+          if (
+            args.segmentation !== undefined &&
+            scope.pinnedSegmentationRef &&
+            bundleSeg &&
+            bundleSeg.id !== scope.pinnedSegmentationRef.id
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "observation.bundle segmentation must belong to pinnedSegmentationRef artifact.",
+              { toolName: "observation.bundle" },
+            )
+          }
+          const baselineSeg =
+            args.baselineSegmentation !== undefined
+              ? asArtifactRef(args.baselineSegmentation)
+              : undefined
+          if (
+            baselineSeg &&
+            scope.pinnedSegmentationRef &&
+            baselineSeg.id !== scope.pinnedSegmentationRef.id
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "observation.bundle baselineSegmentation must belong to pinnedSegmentationRef artifact.",
+              { toolName: "observation.bundle" },
+            )
+          }
+          const obsRunId = resolveObservationRunId(scope)
           const out = await pc.observations.bundle({
-            volume: asArtifactRef(args.volume, scope.pinnedVolumeRef),
-            ...(args.segmentation || scope.pinnedSegmentationRef
-              ? {
-                  segmentation: asArtifactRef(
-                    args.segmentation,
-                    scope.pinnedSegmentationRef,
-                  ),
-                }
-              : {}),
-            ...(args.baselineSegmentation
-              ? {
-                  baselineSegmentation: asArtifactRef(args.baselineSegmentation),
-                }
-              : {}),
+            volume: scope.pinnedVolumeRef,
+            ...(bundleSeg ? { segmentation: bundleSeg } : {}),
+            ...(baselineSeg ? { baselineSegmentation: baselineSeg } : {}),
             ...(typeof args.draftId === "string" ? { draftId: args.draftId } : {}),
             ...(Array.isArray(args.anchorLPS)
               ? { anchorLPS: args.anchorLPS as Vec3 }
               : {}),
-            ...(typeof args.commentId === "string"
-              ? { commentId: args.commentId }
-              : scope.commentId
-                ? { commentId: scope.commentId }
-                : {}),
-            ...(Array.isArray(args.roiIjk)
-              ? { roiIjk: args.roiIjk as MaskBboxXYZHalfOpen }
-              : scope.roiBoundsIjk
-                ? { roiIjk: scope.roiBoundsIjk }
-                : {}),
+            ...(scope.commentId ? { commentId: scope.commentId } : {}),
+            ...(scope.roiBoundsIjk ? { roiIjk: scope.roiBoundsIjk } : {}),
             ...(typeof args.mode === "string"
               ? { mode: args.mode as ObservationBundleMode }
               : {}),
@@ -565,7 +1065,7 @@ export function createStudioPiToolRegistry(
             ...(typeof args.windowLevel === "number"
               ? { windowLevel: args.windowLevel }
               : {}),
-            ...(scope.runId ? { runId: scope.runId } : {}),
+            ...(obsRunId ? { runId: obsRunId } : {}),
             ...(Array.isArray(args.items)
               ? { items: args.items as ObservationBundleItemRequest[] }
               : {}),
@@ -599,12 +1099,63 @@ export function createStudioPiToolRegistry(
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
-          const pc = projectClient(scope)
+          const rawPlane = args.plane ?? "axial"
+          if (
+            rawPlane !== "axial" &&
+            rawPlane !== "coronal" &&
+            rawPlane !== "sagittal"
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "plane" must be "axial", "coronal", or "sagittal".',
+              { toolName: "image.slice", plane: rawPlane },
+            )
+          }
           const sliceIndex =
-            typeof args.sliceIndex === "number" ? args.sliceIndex : 0
+            args.sliceIndex === undefined ? 0 : args.sliceIndex
+          if (
+            typeof sliceIndex !== "number" ||
+            !Number.isInteger(sliceIndex) ||
+            sliceIndex < 0
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "sliceIndex" must be a non-negative integer (0-based voxel index).',
+              { toolName: "image.slice", sliceIndex },
+            )
+          }
+          if (
+            args.windowWidth !== undefined &&
+            (typeof args.windowWidth !== "number" ||
+              !Number.isFinite(args.windowWidth) ||
+              args.windowWidth <= 0)
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "windowWidth" must be a finite positive number (HU).',
+              { toolName: "image.slice", windowWidth: args.windowWidth },
+            )
+          }
+          if (
+            args.windowLevel !== undefined &&
+            (typeof args.windowLevel !== "number" ||
+              !Number.isFinite(args.windowLevel))
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'image.slice "windowLevel" must be a finite number (HU).',
+              { toolName: "image.slice", windowLevel: args.windowLevel },
+            )
+          }
+          const pc = projectClient(scope)
+          const obsRunId = resolveObservationRunId(scope)
           const out = await pc.observations.slice({
-            volume: asArtifactRef(args.volume, scope.pinnedVolumeRef),
-            plane: (args.plane as ObservationPlane | undefined) ?? "axial",
+            volume: scope.pinnedVolumeRef,
+            plane: rawPlane,
             sliceIndex,
             ...(typeof args.windowWidth === "number"
               ? { windowWidth: args.windowWidth }
@@ -612,7 +1163,7 @@ export function createStudioPiToolRegistry(
             ...(typeof args.windowLevel === "number"
               ? { windowLevel: args.windowLevel }
               : {}),
-            ...(scope.runId ? { runId: scope.runId } : {}),
+            ...(obsRunId ? { runId: obsRunId } : {}),
           })
           metrics.observationCalls += 1
           metrics.observationPixelsTotal += out.widthPx * out.heightPx
@@ -634,15 +1185,11 @@ export function createStudioPiToolRegistry(
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
           const pc = projectClient(scope)
+          const obsRunId = resolveObservationRunId(scope)
           const out = await pc.observations.montage({
-            volume: asArtifactRef(args.volume, scope.pinnedVolumeRef),
-            ...(args.segmentation || scope.pinnedSegmentationRef
-              ? {
-                  segmentation: asArtifactRef(
-                    args.segmentation,
-                    scope.pinnedSegmentationRef,
-                  ),
-                }
+            volume: scope.pinnedVolumeRef,
+            ...(scope.pinnedSegmentationRef
+              ? { segmentation: scope.pinnedSegmentationRef }
               : {}),
             plane: (args.plane as ObservationPlane | undefined) ?? "axial",
             ...(Array.isArray(args.sliceIndices)
@@ -658,7 +1205,7 @@ export function createStudioPiToolRegistry(
             ...(typeof args.windowLevel === "number"
               ? { windowLevel: args.windowLevel }
               : {}),
-            ...(scope.runId ? { runId: scope.runId } : {}),
+            ...(obsRunId ? { runId: obsRunId } : {}),
           })
           metrics.observationCalls += 1
           metrics.observationPixelsTotal += out.widthPx * out.heightPx
@@ -680,8 +1227,9 @@ export function createStudioPiToolRegistry(
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
           const pc = projectClient(scope)
+          const obsRunId = resolveObservationRunId(scope)
           const out = await pc.observations.crop({
-            volume: asArtifactRef(args.volume, scope.pinnedVolumeRef),
+            volume: scope.pinnedVolumeRef,
             plane: (args.plane as ObservationPlane | undefined) ?? "axial",
             ...(typeof args.sliceIndex === "number"
               ? { sliceIndex: args.sliceIndex }
@@ -695,7 +1243,7 @@ export function createStudioPiToolRegistry(
             ...(Array.isArray(args.sizePx)
               ? { sizePx: args.sizePx as [number, number] }
               : {}),
-            ...(scope.runId ? { runId: scope.runId } : {}),
+            ...(obsRunId ? { runId: obsRunId } : {}),
           })
           metrics.observationCalls += 1
           metrics.observationPixelsTotal += out.widthPx * out.heightPx
@@ -713,13 +1261,16 @@ export function createStudioPiToolRegistry(
         sideEffectKind: "read",
         requiresHumanApproval: false,
         idempotent: true,
-        async execute(args, ctx) {
+        async execute(_args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
-          const segRef = asArtifactRef(
-            args.segmentation,
-            scope.pinnedSegmentationRef,
-          )
+          const segRef = scope.pinnedSegmentationRef
+          if (!segRef) {
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "pinnedSegmentationRef is required for segmentation.inspect.",
+            )
+          }
           const pc = projectClient(scope)
           const out = await pc.segmentations.inspect(segRef.id, segRef.revision)
           metrics.observationCalls += 1
@@ -741,7 +1292,13 @@ export function createStudioPiToolRegistry(
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
           const pc = projectClient(scope)
-          const from = asArtifactRef(args.from, scope.pinnedSegmentationRef)
+          const from = scope.pinnedSegmentationRef
+          if (!from) {
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "pinnedSegmentationRef is required for history.diff.",
+            )
+          }
           const to = asArtifactRef(args.to)
           const out = await pc.history.diff({
             from,
@@ -765,13 +1322,10 @@ export function createStudioPiToolRegistry(
         sideEffectKind: "read",
         requiresHumanApproval: false,
         idempotent: true,
-        async execute(args, ctx) {
+        async execute(_args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
-          const commentId =
-            typeof args.commentId === "string"
-              ? args.commentId
-              : scope.commentId
+          const commentId = scope.commentId
           if (!commentId) {
             throw new StudioUiBridgeError(
               "SCOPE_VERIFICATION_FAILED",
@@ -807,10 +1361,20 @@ export function createStudioPiToolRegistry(
               { toolName: "comment.reply", taskIntent: scope.taskIntent },
             )
           }
-          const commentId =
-            typeof args.commentId === "string"
-              ? args.commentId
-              : scope.commentId
+          if (
+            scope.taskIntent === "ask" &&
+            (args.candidate !== undefined ||
+              args.reviewId !== undefined ||
+              args.linkedReviewId !== undefined)
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              'comment.reply with taskIntent="ask" forbids candidate, reviewId, and linkedReviewId.',
+              { toolName: "comment.reply", taskIntent: scope.taskIntent },
+            )
+          }
+          const commentId = scope.commentId
           if (!commentId) {
             throw new StudioUiBridgeError(
               "SCOPE_VERIFICATION_FAILED",
@@ -828,20 +1392,26 @@ export function createStudioPiToolRegistry(
               observationSummary: `Replayed existing Core receipt for comment.reply (${ctx.idempotencyKey})`,
             }
           }
+          const resolvedReviewId =
+            typeof args.reviewId === "string"
+              ? args.reviewId
+              : typeof args.linkedReviewId === "string"
+                ? args.linkedReviewId
+                : undefined
+          const resolvedNoChange =
+            typeof args.noChangeNeeded === "boolean"
+              ? args.noChangeNeeded
+              : typeof args.noChangeConclusion === "boolean"
+                ? args.noChangeConclusion
+                : undefined
           const pc = projectClient(scope)
           const out = await pc.comments.reply({
             commentId,
             replyId: `reply-${ctx.idempotencyKey}`,
-            ...(typeof args.commentGrantId === "string"
-              ? { commentGrantId: args.commentGrantId }
-              : scope.commentGrantId
-                ? { commentGrantId: scope.commentGrantId }
-                : {}),
-            ...(typeof args.deliveryId === "string"
-              ? { deliveryId: args.deliveryId }
-              : scope.deliveryId
-                ? { deliveryId: scope.deliveryId }
-                : {}),
+            ...(scope.commentGrantId
+              ? { commentGrantId: scope.commentGrantId }
+              : {}),
+            ...(scope.deliveryId ? { deliveryId: scope.deliveryId } : {}),
             sessionId: scope.sessionId,
             message:
               typeof args.message === "string"
@@ -853,14 +1423,14 @@ export function createStudioPiToolRegistry(
             ...(Array.isArray(args.evidenceRefs)
               ? { evidenceRefs: args.evidenceRefs as CommentEvidenceRef[] }
               : {}),
-            ...(args.candidate
+            ...(scope.taskIntent === "edit" && args.candidate
               ? { candidate: asArtifactRef(args.candidate) }
               : {}),
-            ...(typeof args.reviewId === "string"
-              ? { reviewId: args.reviewId }
+            ...(scope.taskIntent === "edit" && resolvedReviewId
+              ? { reviewId: resolvedReviewId }
               : {}),
-            ...(typeof args.noChangeNeeded === "boolean"
-              ? { noChangeNeeded: args.noChangeNeeded }
+            ...(resolvedNoChange !== undefined
+              ? { noChangeNeeded: resolvedNoChange }
               : {}),
             idempotencyKey: ctx.idempotencyKey,
           })
@@ -891,17 +1461,47 @@ export function createStudioPiToolRegistry(
         },
       },
       {
-        name: "run.inspect",
+        name: "spatial.inspectDistance",
         description:
-          "Inspect the current ResearchRun status, event sequence, and persisted Core operation receipts.",
+          "Inspect a pinned spatial.distance measurement artifact, endpoints, units, and live staleness diagnostics.",
         sideEffectKind: "read",
         requiresHumanApproval: false,
         idempotent: true,
         async execute(args, ctx) {
           const scope = options.getTaskScope()
           assertScopeMatchesHostSession(scope, ctx.scope)
-          const runId =
-            typeof args.runId === "string" ? args.runId : scope.runId
+          let measurement: ArtifactRef
+          try {
+            measurement = asArtifactRef(args.measurement)
+          } catch {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'spatial.inspectDistance requires "measurement" as { id, revision }.',
+              { toolName: "spatial.inspectDistance" },
+            )
+          }
+          const pc = projectClient(scope)
+          const out = await pc.spatial.inspectDistance(measurement)
+          metrics.observationCalls += 1
+          return {
+            output: out,
+            externalReceiptId: `${measurement.id}@${measurement.revision}`,
+            observationSummary: `Inspected distance ${measurement.id}@${measurement.revision} (${out.distanceMm} mm)`,
+          }
+        },
+      },
+      {
+        name: "run.inspect",
+        description:
+          "Inspect the current ResearchRun status, event sequence, and persisted Core operation receipts.",
+        sideEffectKind: "read",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(_args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          const runId = scope.runId
           if (!runId) {
             throw new StudioUiBridgeError(
               "SCOPE_VERIFICATION_FAILED",
@@ -925,6 +1525,260 @@ export function createStudioPiToolRegistry(
 
   function buildEditTools(): HostToolDefinition[] {
     return [
+      {
+        name: "annotation.createPoint",
+        description:
+          "Save a named patient-LPS 3D point landmark anchored to the pinned volume.",
+        sideEffectKind: "write",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent !== "edit") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `annotation.createPoint requires taskIntent="edit" (current: "${scope.taskIntent}").`,
+            )
+          }
+          const label = typeof args.label === "string" ? args.label.trim() : ""
+          if (!label || !isFiniteVec3(args.pointLPS)) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'annotation.createPoint requires non-empty "label" and 3-element finite "pointLPS" in mm.',
+              { toolName: "annotation.createPoint" },
+            )
+          }
+          const precheck = await checkCoreReceiptForIdempotencyKey(
+            "annotation.createPoint",
+            ctx.idempotencyKey,
+          )
+          if (precheck.foundInCore) {
+            return {
+              output: precheck.output,
+              externalReceiptId: precheck.externalReceiptId,
+              observationSummary: `Replayed existing Core receipt for annotation.createPoint (${ctx.idempotencyKey})`,
+            }
+          }
+          const pc = projectClient(scope)
+          const res = await pc.annotations.createPoint({
+            label,
+            pointLPS: args.pointLPS,
+            referenceArtifact: scope.pinnedVolumeRef,
+            ...(scope.frameId ? { frameId: scope.frameId } : {}),
+            ...(typeof args.segmentId === "string"
+              ? { segmentId: args.segmentId }
+              : {}),
+            ...(typeof args.description === "string"
+              ? { description: args.description }
+              : {}),
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            idempotencyKey: ctx.idempotencyKey,
+          })
+          metrics.coreWriteCalls += 1
+          if (res.replayed) metrics.coreDuplicateWriteCalls += 1
+          const receiptId =
+            res.receipt?.operationId ??
+            `${res.annotation.id}@${res.annotation.revision}`
+          await recordRunStepBestEffort(scope, {
+            idempotencyKey: ctx.idempotencyKey,
+            operationId: "annotation.createPoint",
+            stepParams: {
+              label,
+              annotation: res.annotation,
+              pointLPS: args.pointLPS,
+            },
+            inputs: [scope.pinnedVolumeRef],
+            outputs: [res.annotation],
+            receiptOperationId: receiptId,
+          })
+          await options.onAfterCoreWriteBeforePiPersist?.({
+            toolName: "annotation.createPoint",
+            idempotencyKey: ctx.idempotencyKey,
+            externalReceiptId: receiptId,
+            output: res.output,
+          })
+          return {
+            output: res.output,
+            externalReceiptId: receiptId,
+            observationSummary: `Created LPS landmark ${res.annotation.id}@${res.annotation.revision} ("${label}")`,
+          }
+        },
+      },
+      {
+        name: "spatial.distance",
+        description:
+          "Compute Euclidean point-to-point or continuous surface-to-surface physical distance (mm).",
+        sideEffectKind: "compute",
+        requiresHumanApproval: false,
+        idempotent: true,
+        async execute(args, ctx) {
+          const scope = options.getTaskScope()
+          assertScopeMatchesHostSession(scope, ctx.scope)
+          if (scope.taskIntent !== "edit") {
+            throw new StudioUiBridgeError(
+              "TASK_INTENT_DENIED",
+              `spatial.distance requires taskIntent="edit" (current: "${scope.taskIntent}").`,
+            )
+          }
+          const definition = args.definition
+          if (
+            definition !== "point-to-point" &&
+            definition !== "surface-to-surface"
+          ) {
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              'spatial.distance "definition" must be "point-to-point" or "surface-to-surface".',
+              { toolName: "spatial.distance" },
+            )
+          }
+
+          const bindPointOperand = (
+            raw: unknown,
+            fieldName: string,
+          ): DistancePointOperand => {
+            if (!raw || typeof raw !== "object") {
+              metrics.invalidArgRetries += 1
+              throw new StudioUiBridgeError(
+                "INVALID_TOOL_ARGUMENTS",
+                `spatial.distance "${fieldName}" is required for point-to-point distance.`,
+                { toolName: "spatial.distance", fieldName },
+              )
+            }
+            const obj = raw as Record<string, unknown>
+            if (obj.kind === "landmark") {
+              return {
+                kind: "landmark",
+                annotation: asArtifactRef(obj.annotation),
+              }
+            }
+            if (obj.kind === "inline") {
+              if (!isFiniteVec3(obj.pointLPS)) {
+                metrics.invalidArgRetries += 1
+                throw new StudioUiBridgeError(
+                  "INVALID_TOOL_ARGUMENTS",
+                  `spatial.distance "${fieldName}.pointLPS" must be 3 finite numbers in mm.`,
+                  { toolName: "spatial.distance", fieldName },
+                )
+              }
+              if (
+                scope.frameId &&
+                typeof obj.frameId === "string" &&
+                obj.frameId !== scope.frameId
+              ) {
+                metrics.invalidArgRetries += 1
+                throw new StudioUiBridgeError(
+                  "SCOPE_VERIFICATION_FAILED",
+                  `spatial.distance "${fieldName}.frameId" does not match host-bound frameId.`,
+                  { toolName: "spatial.distance", fieldName },
+                )
+              }
+              const resolvedFrameId =
+                scope.frameId ??
+                (typeof obj.frameId === "string" ? obj.frameId : null)
+              if (!resolvedFrameId) {
+                metrics.invalidArgRetries += 1
+                throw new StudioUiBridgeError(
+                  "SCOPE_VERIFICATION_FAILED",
+                  `spatial.distance "${fieldName}" requires a host-bound frameId or landmark reference.`,
+                  { toolName: "spatial.distance", fieldName },
+                )
+              }
+              return {
+                kind: "inline",
+                pointLPS: obj.pointLPS,
+                frameId: resolvedFrameId,
+                ...(typeof obj.label === "string" ? { label: obj.label } : {}),
+              }
+            }
+            metrics.invalidArgRetries += 1
+            throw new StudioUiBridgeError(
+              "INVALID_TOOL_ARGUMENTS",
+              `spatial.distance "${fieldName}.kind" must be "landmark" or "inline".`,
+              { toolName: "spatial.distance", fieldName },
+            )
+          }
+
+          const pointA =
+            definition === "point-to-point"
+              ? bindPointOperand(args.pointA, "pointA")
+              : undefined
+          const pointB =
+            definition === "point-to-point"
+              ? bindPointOperand(args.pointB, "pointB")
+              : undefined
+          const meshA =
+            definition === "surface-to-surface"
+              ? asArtifactRef(args.meshA)
+              : undefined
+          const meshB =
+            definition === "surface-to-surface"
+              ? asArtifactRef(args.meshB)
+              : undefined
+
+          const precheck = await checkCoreReceiptForIdempotencyKey(
+            "spatial.distance",
+            ctx.idempotencyKey,
+          )
+          if (precheck.foundInCore) {
+            return {
+              output: precheck.output,
+              externalReceiptId: precheck.externalReceiptId,
+              observationSummary: `Replayed existing Core receipt for spatial.distance (${ctx.idempotencyKey})`,
+            }
+          }
+
+          const pc = projectClient(scope)
+          const handle = await pc.spatial.distance({
+            definition: definition as DistanceDefinition,
+            ...(pointA ? { pointA } : {}),
+            ...(pointB ? { pointB } : {}),
+            ...(meshA ? { meshA } : {}),
+            ...(meshB ? { meshB } : {}),
+            ...(typeof args.approximationMode === "string"
+              ? {
+                  approximationMode:
+                    args.approximationMode as SurfaceDistanceApproximationMode,
+                }
+              : {}),
+            ...(typeof args.rejectStaleSources === "boolean"
+              ? { rejectStaleSources: args.rejectStaleSources }
+              : {}),
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            idempotencyKey: ctx.idempotencyKey,
+          })
+          const completed = await handle.waitForResult()
+          metrics.coreWriteCalls += 1
+          if (completed.replayed) metrics.coreDuplicateWriteCalls += 1
+          const receiptId =
+            completed.receipt?.operationId ??
+            `${completed.output.measurement.id}@${completed.output.measurement.revision}`
+          await recordRunStepBestEffort(scope, {
+            idempotencyKey: ctx.idempotencyKey,
+            operationId: "spatial.distance",
+            stepParams: {
+              definition,
+              measurement: completed.output.measurement,
+              distanceMm: completed.output.distanceMm,
+            },
+            outputs: [completed.output.measurement],
+            receiptOperationId: receiptId,
+          })
+          await options.onAfterCoreWriteBeforePiPersist?.({
+            toolName: "spatial.distance",
+            idempotencyKey: ctx.idempotencyKey,
+            externalReceiptId: receiptId,
+            output: completed.output,
+          })
+          return {
+            output: completed.output,
+            externalReceiptId: receiptId,
+            observationSummary: `Computed ${definition} distance ${completed.output.distanceMm} mm (${completed.output.measurement.id}@${completed.output.measurement.revision})`,
+          }
+        },
+      },
       {
         name: "draft.create",
         description:
@@ -953,18 +1807,22 @@ export function createStudioPiToolRegistry(
             }
           }
           const pc = projectClient(scope)
-          const base = asArtifactRef(args.base, scope.pinnedSegmentationRef)
+          const base = scope.pinnedSegmentationRef
+          if (!base) {
+            throw new StudioUiBridgeError(
+              "SCOPE_VERIFICATION_FAILED",
+              "pinnedSegmentationRef is required for draft.create.",
+            )
+          }
           const out = await pc.drafts.create({
             base,
             draftId:
               typeof args.draftId === "string"
                 ? args.draftId
                 : `draft-${ctx.idempotencyKey}`,
-            ...(typeof args.commentGrantId === "string"
-              ? { commentGrantId: args.commentGrantId }
-              : scope.commentGrantId
-                ? { commentGrantId: scope.commentGrantId }
-                : {}),
+            ...(scope.commentGrantId
+              ? { commentGrantId: scope.commentGrantId }
+              : {}),
             idempotencyKey: ctx.idempotencyKey,
           })
           metrics.coreWriteCalls += 1
@@ -1061,9 +1919,9 @@ export function createStudioPiToolRegistry(
             ...(Array.isArray(args.segmentPatches)
               ? { segmentPatches: args.segmentPatches as LocalBinaryPatchSpec[] }
               : {}),
-            ...(Array.isArray(args.roiIjk)
+            ...(scope.roiBoundsIjk
               ? {
-                  roiIjk: args.roiIjk as [
+                  roiIjk: [...scope.roiBoundsIjk] as [
                     number,
                     number,
                     number,
@@ -1072,19 +1930,13 @@ export function createStudioPiToolRegistry(
                     number,
                   ],
                 }
-              : scope.roiBoundsIjk
-                ? { roiIjk: [...scope.roiBoundsIjk] as [number, number, number, number, number, number] }
-                : {}),
-            ...(Array.isArray(args.allowedSegmentIds)
-              ? { allowedSegmentIds: args.allowedSegmentIds as string[] }
-              : scope.allowedSegmentIds.length > 0
-                ? { allowedSegmentIds: [...scope.allowedSegmentIds] }
-                : {}),
-            ...(typeof args.commentGrantId === "string"
-              ? { commentGrantId: args.commentGrantId }
-              : scope.commentGrantId
-                ? { commentGrantId: scope.commentGrantId }
-                : {}),
+              : {}),
+            ...(scope.allowedSegmentIds.length > 0
+              ? { allowedSegmentIds: [...scope.allowedSegmentIds] }
+              : {}),
+            ...(scope.commentGrantId
+              ? { commentGrantId: scope.commentGrantId }
+              : {}),
             idempotencyKey: ctx.idempotencyKey,
           })
           metrics.coreWriteCalls += 1
@@ -1235,6 +2087,9 @@ export function createStudioPiToolRegistry(
             ...(typeof args.validationId === "string"
               ? { validationId: args.validationId }
               : {}),
+            ...(typeof args.verificationId === "string"
+              ? { verificationId: args.verificationId }
+              : {}),
             ...(typeof args.expectedContentHash === "string"
               ? { expectedContentHash: args.expectedContentHash }
               : {}),
@@ -1250,11 +2105,9 @@ export function createStudioPiToolRegistry(
                     args.requireVerificationEvidence,
                 }
               : {}),
-            ...(typeof args.commentGrantId === "string"
-              ? { commentGrantId: args.commentGrantId }
-              : scope.commentGrantId
-                ? { commentGrantId: scope.commentGrantId }
-                : {}),
+            ...(scope.commentGrantId
+              ? { commentGrantId: scope.commentGrantId }
+              : {}),
             note: baseNote.includes(`[idem:${ctx.idempotencyKey}]`)
               ? baseNote
               : `${baseNote} [idem:${ctx.idempotencyKey}]`,
@@ -1317,13 +2170,12 @@ export function createStudioPiToolRegistry(
             }
           }
           const pc = projectClient(scope)
-          const runId =
-            typeof args.runId === "string" ? args.runId : scope.runId ?? ""
+          const runId = scope.runId ?? ""
           const out = await pc.exec.requestAuthorization({
             authorizationId: `auth-${ctx.idempotencyKey}`,
             runId,
-            ...(typeof args.commentGrantId === "string"
-              ? { commentGrantId: args.commentGrantId }
+            ...(scope.commentGrantId
+              ? { commentGrantId: scope.commentGrantId }
               : {}),
             purpose: String(args.purpose ?? "Bounded Python ROI quantitative check"),
             expectedOutputs: args.expectedOutputs as ExecExpectedOutputs,
@@ -1513,13 +2365,20 @@ export function createStudioPiToolRegistry(
     ]
   }
 
-  function resolveAuthorizedToolMap(
+  async function resolveAuthorizedToolMap(
     hostScope: HostSessionScope,
-  ): Map<string, HostToolDefinition> {
+    workflowGroupFilter?: readonly StudioToolWorkflowGroup[] | null,
+  ): Promise<Map<string, HostToolDefinition>> {
     const taskScope = options.getTaskScope()
     assertScopeMatchesHostSession(taskScope, hostScope)
 
-    const tools: HostToolDefinition[] = buildReadTools().filter(
+    const authorizedOpIds = await discoverAuthorizedOperationIds(taskScope)
+    const allowedGroupSet =
+      workflowGroupFilter && workflowGroupFilter.length > 0
+        ? new Set<StudioToolWorkflowGroup>(workflowGroupFilter)
+        : null
+
+    const rawTools: HostToolDefinition[] = buildReadTools().filter(
       (tool) =>
         !(
           taskScope.taskIntent === "readonly_replay" &&
@@ -1527,31 +2386,81 @@ export function createStudioPiToolRegistry(
         ),
     )
     if (taskScope.taskIntent === "edit") {
-      tools.push(...buildEditTools())
+      rawTools.push(...buildEditTools())
     }
     if (taskScope.allowLiveUiActions) {
-      tools.push(...buildLiveUiTools())
+      rawTools.push(...buildLiveUiTools())
     }
 
     const map = new Map<string, HostToolDefinition>()
-    for (const tool of tools) {
-      assertAgentToolNotExcluded(tool.name)
-      map.set(tool.name, tool)
+    for (const rawTool of rawTools) {
+      assertAgentToolNotExcluded(rawTool.name)
+      const schemaKey =
+        rawTool.name === "comment.reply"
+          ? taskScope.taskIntent === "edit"
+            ? "comment.reply:edit"
+            : "comment.reply:ask"
+          : rawTool.name
+      const meta = schemaCatalog[schemaKey]
+      if (allowedGroupSet && meta && !allowedGroupSet.has(meta.workflowGroup)) {
+        continue
+      }
+      const enriched = withSchemaMeta(schemaKey, rawTool)
+      if (
+        authorizedOpIds !== null &&
+        enriched.coreOperationId !== undefined &&
+        !authorizedOpIds.has(enriched.coreOperationId)
+      ) {
+        continue
+      }
+      map.set(enriched.name, enriched)
     }
     return map
   }
 
+  function recordToolPromptBytes(tools: readonly HostToolDefinition[]): void {
+    const serializedDescriptors = tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+      ...(tool.units !== undefined ? { units: tool.units } : {}),
+    }))
+    metrics.toolPromptBytes = utf8ByteLength(
+      JSON.stringify(serializedDescriptors),
+    )
+  }
+
+  async function listToolsForGroups(
+    hostScope: HostSessionScope,
+    groups?: readonly StudioToolWorkflowGroup[],
+  ): Promise<readonly HostToolDefinition[]> {
+    const taskScope = options.getTaskScope()
+    const effectiveGroups =
+      groups !== undefined ? groups : resolveDefaultWorkflowGroups(taskScope)
+    const map = await resolveAuthorizedToolMap(hostScope, effectiveGroups)
+    const tools = Array.from(map.values())
+    recordToolPromptBytes(tools)
+    return tools
+  }
+
+  async function listAllAuthorizedTools(
+    hostScope: HostSessionScope,
+  ): Promise<readonly HostToolDefinition[]> {
+    const map = await resolveAuthorizedToolMap(hostScope, null)
+    return Array.from(map.values())
+  }
+
   const port: HostToolRegistryPort = {
     async listTools(hostScope) {
-      const map = resolveAuthorizedToolMap(hostScope)
-      return Array.from(map.values())
+      return listToolsForGroups(hostScope)
     },
     async getTool(name, hostScope) {
       if (isStrictlyExcludedAgentTool(name)) {
         metrics.excludedToolRejections += 1
         return null
       }
-      const map = resolveAuthorizedToolMap(hostScope)
+      // getTool resolves any tool authorized for the session's intent & Core ops
+      const map = await resolveAuthorizedToolMap(hostScope, null)
       return map.get(name) ?? null
     },
   }
@@ -1570,7 +2479,19 @@ export function createStudioPiToolRegistry(
       metrics.execRunCalls = 0
       metrics.execAuthorizationRequests = 0
       metrics.excludedToolRejections = 0
+      metrics.discoveryPayloadBytes = 0
+      metrics.toolPromptBytes = 0
+      metrics.discoveryRoundTrips = 0
+      metrics.invalidArgRetries = 0
     },
+    invalidateDiscoveryCache,
+    setActiveWorkflowGroups: (groups) => {
+      explicitWorkflowGroups = groups ? [...groups] : null
+    },
+    getActiveWorkflowGroups: (scopeOverride) =>
+      resolveDefaultWorkflowGroups(scopeOverride ?? options.getTaskScope()),
+    listToolsForGroups,
+    listAllAuthorizedTools,
     listExcludedToolNames: () => [...STUDIO_PI_STRICTLY_EXCLUDED_TOOLS],
     checkCoreReceiptForIdempotencyKey,
   }

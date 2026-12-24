@@ -1,9 +1,9 @@
 ---
 name: medical-spatial
-description: Headless medical image inspection, bounded ROI segmentation editing, 4-pillar candidate verification, in-place spatial comment replies, and Research Run auditing via the local `medical` CLI. Use when handling a dispatched spatial comment (`ask` or `edit`), inspecting pinned CT/NIfTI volumes and segmentations without a GUI, applying ROI-bounded draft edits for human review, recovering from Core conflict/verification errors, or replaying an archived Research Run.
+description: Headless medical image inspection, 2-point LPS quantitative measurement, bounded ROI segmentation editing, 4-pillar candidate verification, in-place spatial comment replies, Research Run auditing, and local stdio MCP bridging via the `medical` CLI. Use when handling a dispatched spatial comment (`ask` or `edit`), inspecting pinned CT/NIfTI volumes and segmentations without a GUI, performing reproducible LPS distance measurements, applying ROI-bounded draft edits for human review, recovering from Core conflict/verification errors, or replaying an archived Research Run.
 ---
 
-Operate Medical Spatial Core headlessly through the `medical` CLI (`--json` on stdout, diagnostics on stderr). Every command targets the local loopback Core service (`MS_SERVICE_URL=http://127.0.0.1:<port>`, `MS_TOKEN`, `MS_WORKSPACE_ID`, `MS_PROJECT_ID`).
+Operate Medical Spatial Core headlessly through the `medical` CLI (`--json` on stdout, diagnostics on stderr) or the local stdio MCP bridge (`medical mcp serve`). Every command targets the local loopback Core service (`MS_SERVICE_URL=http://127.0.0.1:<port>`, `MS_TOKEN`, `MS_WORKSPACE_ID`, `MS_PROJECT_ID`).
 
 ## Authority & Boundaries
 
@@ -11,29 +11,52 @@ Core enforces every permission, spatial bound, revision CAS, and audit rule serv
 
 - **Local-only**: Connect strictly to the loopback Core service (`127.0.0.1` / `localhost`). Remote hosts fail closed (`DISALLOWED_REMOTE_HOST`, exit `3`). Keep patient/case data local.
 - **Scoped grants**:
-  - `intent="ask"` — read-only observation, raw intensity sampling, and grounded `comment.reply` (`--no-change-needed`). Draft creation, mask mutation, and candidate/review attachments are blocked (`403 COMMENT_INTENT_WRITE_FORBIDDEN`).
-  - `intent="edit"` — bounded draft creation, ROI-constrained edits on authorized segments only, 4-pillar verification, `draft.submitReview`, and `comment.reply`. Voxels outside the authorized ROI or sibling segments fail closed (`403 STROKE_OUT_OF_ROI` / `SEGMENT_NOT_AUTHORIZED`).
-- **Human review authority**: Submit candidates for review; leave adjudication (`review.approve`, `review.reject`, `review.setPolicy`) strictly to authenticated human reviewers (`403 HUMAN_REVIEWER_REQUIRED`).
-- **Deterministic retries**: Pass an explicit `--idempotency-key` on every write (`claim-delivery`, `run create`, `draft create/stroke/contour/apply-patch/submit-review`, `comment reply`, `run complete/archive`). Reusing a key with identical input replays safely (`replayed: true`); reusing it with modified input fails (`409 IDEMPOTENCY_CONFLICT`).
+  - `intent="ask"` — read-only observation, raw intensity sampling, `spatial.inspectDistance`, and grounded `comment.reply` (`--no-change-needed`). Draft creation, mask mutation, and candidate/review attachments are blocked (`403 COMMENT_INTENT_WRITE_FORBIDDEN`).
+  - `intent="edit"` — bounded draft creation, ROI-constrained edits on authorized segments only, 2-point LPS landmark/distance measurements (`annotation.createPoint`, `spatial.distance`), 4-pillar verification, `draft.submitReview`, and `comment.reply`. Voxels outside the authorized ROI or sibling segments fail closed (`403 STROKE_OUT_OF_ROI` / `SEGMENT_NOT_AUTHORIZED`).
+- **Human review authority**: Submit candidates for review; leave adjudication (`review.approve`, `review.reject`, `review.setPolicy`) and compute approval (`exec.decideAuthorization`) strictly to authenticated human reviewers (`403 HUMAN_REVIEWER_REQUIRED`).
+- **Deterministic retries**: Pass an explicit `--idempotency-key` on every write (`claim-delivery`, `run create`, `annotation create-point`, `spatial distance`, `draft create/stroke/contour/apply-patch/submit-review`, `comment reply`, `run complete/archive`). Reusing a key with identical input replays safely (`replayed: true`); reusing it with modified input fails (`409 IDEMPOTENCY_CONFLICT`).
 
 ## Headless Workflow Loop
 
 Execute in order. Complete each step's checkable criterion before advancing.
 
-### 1. Discover Authorized Surface & Schemas
+### 1. Progressive 2-Stage Discovery (Avoid Full 1.14 MB Schema Dump)
+
+Use lightweight Stage 1 discovery (~2–3 KB) to confirm authorized operation IDs, then Stage 2 `--input-only` schema inspection strictly for the operations you will invoke:
 
 ```bash
-medical operations list --authorized --json
-medical operations describe observation.bundle --json
-medical operations describe annotation.applyStroke --json
+# Stage 1 for comment-grant-scoped agents (ask/edit tokens — note: workspace/project inspect return 403 for grant-scoped tokens!):
+medical operations list --authorized --ids-only --json
+medical operations list --authorized --summary --json
+
+# Stage 1 for unscoped principals (~3 KB, includes project/job summaries + availableOperationIds):
+medical workspace inspect --json
+# Fallback for unscoped principals lacking workspace:read:
+medical project inspect --json
+
+# Stage 2: inspect compact input schema ONLY for operations you need
+medical operations describe observation.bundle --input-only --json
+medical operations describe annotation.applyStroke --input-only --json
 ```
 
-**Done when**: You have confirmed the live authorized operation set for your active token/grant (e.g., `draft.create` present for `edit`, absent for `ask`) and checked parameter schemas for any operation you will call.
+> Avoid running bare `medical operations list --authorized --json` in an agent context—it includes every operation's full `inputJsonSchema` and `outputJsonSchema` (~1.14 MB).
+
+For MCP-capable agents (Claude Code, Codex, or custom MCP hosts), start the local loopback stdio bridge instead of shelling out per command:
+
+```bash
+medical mcp serve
+```
+
+**Done when**: You have confirmed the live authorized operation IDs for your active token/grant (e.g., `draft.create`, `annotation.createPoint`, `spatial.distance` present for `edit`, absent for `ask`) and checked `--input-only` schemas for the specific operations you will call.
 
 ### 2. Claim Delivery, Inspect Context & Open Research Run
 
 ```bash
-medical comment list-deliveries --status pending --json
+# Block/poll cleanly until a pending or claimed delivery exists for your session:
+medical comment wait-delivery --session <sessionId> --timeout 30 --json
+# Or list once:
+medical comment list-deliveries --status pending --session <sessionId> --json
+
 medical comment claim-delivery --delivery <deliveryId> --session <sessionId> --idempotency-key <k-claim> --json
 medical comment inspect --comment <commentId> --json
 medical run create --title "<short-task-title>" \
@@ -72,7 +95,7 @@ If `status` is `"partial"`, retain all succeeded items and re-invoke with `--fil
 
 **Done when**: Every required evidence item succeeded (`status: "ok"`) on the pinned revision and your decision is grounded in native-resolution ROI observations and calibrated physical intensities (never solely a downsampled overview or missing frame).
 
-### 4. Branch: Read-Only / No-Change vs Bounded Edit
+### 4. Branch: Read-Only / Formal Measurement vs Bounded Edit
 
 - **Branch A (`ask` grant, or `edit` grant where no defect is confirmed)**:
   Reply in-place with observation IDs and `--no-change-needed` (omit `--candidate` and `--review`), then skip to Step 6 to complete and archive the run:
@@ -91,6 +114,8 @@ If `status` is `"partial"`, retain all succeeded items and re-invoke with `--fil
     --roi <x0,x1,y0,y1,z0,z1> --comment-grant <grantId> --idempotency-key <k-stroke> --json
   medical history diff --from <segId>@<baseRev> --to <segId>@<candRev> --json
   ```
+- **Branch C (`edit` grant requesting formal 2-point LPS distance measurement)**:
+  Follow [`references/measurement.md`](references/measurement.md) to create pinned LPS landmarks (`annotation create-point`), compute reproducible physical distance (`spatial distance`), inspect (`spatial inspect-distance`), and link the measurement artifact in `comment reply`.
 
 **Done when**: For Branch A, reply receipt is persisted with zero edits. For Branch B, new candidate revision `<segId>@<candRev>` is committed and `history diff` confirms changes match the intended segment and stay strictly inside the authorized ROI.
 
@@ -137,5 +162,6 @@ If an unrecoverable failure occurs (e.g., stale baseline or unauthorized scope),
 
 ## References
 
-- Read [`references/commands.md`](references/commands.md) when you need exact CLI flags, subcommand-to-operationId mappings, or examples for `draft contour`, `draft apply-patch`, `spatial volume`, `segmentation components`, `spatial distance`, `workspace inspect`, `project inspect`, or `run replay`.
+- Read [`references/commands.md`](references/commands.md) for exact CLI flags, compact discovery flags, `comment wait-delivery`, `mcp serve`, and full subcommand mappings (`project`, `nifti`, `spatial`, `algorithm`, `export`, `scene`, `exec`, `draft`, `review`, `run`).
+- Read [`references/measurement.md`](references/measurement.md) for the formal 2-point patient-LPS measurement workflow (`annotation create-point` -> `spatial distance` -> `spatial inspect-distance` -> `comment reply` -> cross-entry verification).
 - Read [`references/error-recovery.md`](references/error-recovery.md) whenever any `medical` command exits non-zero (`2`–`7`), returns `"status": "partial"`, or fails with a Core error code or `details.reason`.

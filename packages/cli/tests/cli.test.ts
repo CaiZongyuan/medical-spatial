@@ -662,6 +662,16 @@ describe("@medical-spatial/cli (MS-10)", () => {
       "references",
       "error-recovery.md",
     )
+    const measurementRefPath = resolve(
+      import.meta.dirname,
+      "..",
+      "..",
+      "..",
+      "skills",
+      "medical-spatial",
+      "references",
+      "measurement.md",
+    )
     const cliSource = readFileSync(
       resolve(import.meta.dirname, "..", "src", "index.ts"),
       "utf8",
@@ -670,15 +680,18 @@ describe("@medical-spatial/cli (MS-10)", () => {
     const skillText = readFileSync(skillPath, "utf8")
     const commandsText = readFileSync(commandsRefPath, "utf8")
     const errorText = readFileSync(errorRefPath, "utf8")
+    const measurementText = readFileSync(measurementRefPath, "utf8")
 
     expect(skillText).toMatch(/^---\r?\nname:\s*medical-spatial\r?\ndescription:/m)
     expect(skillText).toContain("references/commands.md")
+    expect(skillText).toContain("references/measurement.md")
     expect(skillText).toContain("references/error-recovery.md")
     expect(containsLocalFilesystemPath(skillText)).toBe(false)
     expect(containsLocalFilesystemPath(commandsText)).toBe(false)
+    expect(containsLocalFilesystemPath(measurementText)).toBe(false)
     expect(containsLocalFilesystemPath(errorText)).toBe(false)
 
-    // Verify every `medical <cmd> <sub>` documented in code spans or code blocks of SKILL.md and references/commands.md maps to a real handler in cli/src/index.ts
+    // Verify every `medical <cmd> <sub>` documented in code spans or code blocks of SKILL.md and references maps to a real handler in cli/src/index.ts
     const documented = new Set<string>()
     const extractFromText = (text: string) => {
       const codeSnippets: string[] = []
@@ -705,6 +718,7 @@ describe("@medical-spatial/cli (MS-10)", () => {
     }
     extractFromText(skillText)
     extractFromText(commandsText)
+    extractFromText(measurementText)
     expect(documented.size).toBeGreaterThanOrEqual(25)
     for (const pair of documented) {
       const [cmd, sub] = pair.split(" ")
@@ -712,7 +726,8 @@ describe("@medical-spatial/cli (MS-10)", () => {
       if (sub) {
         const hasSubCheck =
           cliSource.includes(`sub === "${sub}"`) ||
-          cliSource.includes(`sub !== "${sub}"`)
+          cliSource.includes(`sub !== "${sub}"`) ||
+          cliSource.includes(`positionals[1] === "${sub}"`)
         expect(hasSubCheck, `Missing subcommand "${cmd} ${sub}"`).toBe(true)
       }
     }
