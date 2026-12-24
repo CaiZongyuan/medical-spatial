@@ -61,6 +61,11 @@
       "types": "./dist/distance-tool.d.ts",
       "import": "./dist/distance-tool.js",
       "default": "./dist/distance-tool.js"
+    },
+    "./clinmesh-adapter": {
+      "types": "./dist/clinmesh-tier2-adapter.d.ts",
+      "import": "./dist/clinmesh-tier2-adapter.js",
+      "default": "./dist/clinmesh-tier2-adapter.js"
     }
   },
   "files": [
