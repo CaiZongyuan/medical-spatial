@@ -334,6 +334,20 @@ def convert_flirt_to_lps(
             details={"reason": "SINGULAR_LPS_REGISTRATION"},
         )
 
+    if transform_type == "rigid":
+        r_mat = moving_to_fixed_lps[:3, :3]
+        ortho_err = float(np.max(np.abs(r_mat.T @ r_mat - np.eye(3, dtype=np.float64))))
+        if det_m2f <= 0.0 or not math.isfinite(ortho_err) or ortho_err > 1e-3:
+            raise FlirtRegistrationError(
+                "INVALID_ARGUMENT",
+                f'FLIRT matrix is not a proper rigid transform (det={det_m2f:.6f}, ||R^T R - I||_max={ortho_err:.3e}). Use transformType="affine" for scaled/sheared matrices.',
+                details={
+                    "reason": "NON_RIGID_FLIRT_MATRIX",
+                    "determinant": det_m2f,
+                    "orthogonalityMaxError": ortho_err,
+                },
+            )
+
     try:
         fixed_to_moving_lps = invert_affine_4x4(moving_to_fixed_lps)
     except GeometryValidationError as exc:
@@ -447,15 +461,26 @@ def rotate_bvecs_by_registration(
 
     mat = validate_flirt_matrix_array(moving_to_fixed_lps)
     linear = mat[:3, :3]
+    det_linear = float(np.linalg.det(linear))
+    if not math.isfinite(det_linear) or det_linear <= 0.0:
+        raise FlirtRegistrationError(
+            "SPATIAL_MISMATCH",
+            f"Cannot rotate DWI bvecs using a reflected/mirrored registration matrix (det={det_linear:.6f} <= 0).",
+            details={
+                "reason": "REFLECTED_REGISTRATION_MATRIX",
+                "determinant": det_linear if math.isfinite(det_linear) else None,
+            },
+        )
 
-    # Polar decomposition via SVD: linear = U @ diag(S) @ Vt -> closest orthogonal matrix R = U @ Vt.
-    # Enforce proper rotation (det(R) == +1) for physical patient-LPS registration.
+    # Polar decomposition via SVD: linear = U @ diag(S) @ Vt -> closest proper rotation matrix R = U @ Vt.
     u_mat, _s_vals, vt_mat = np.linalg.svd(linear)
     rot = u_mat @ vt_mat
     if float(np.linalg.det(rot)) < 0.0:
-        u_fixed = u_mat.copy()
-        u_fixed[:, -1] *= -1.0
-        rot = u_fixed @ vt_mat
+        raise FlirtRegistrationError(
+            "SPATIAL_MISMATCH",
+            "Polar decomposition produced an improper reflection matrix; refusing to rotate DWI bvecs.",
+            details={"reason": "IMPROPER_ROTATION_MATRIX"},
+        )
 
     out = np.zeros_like(arr, dtype=np.float64)
     for idx in range(arr.shape[0]):

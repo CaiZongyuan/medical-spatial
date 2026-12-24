@@ -283,6 +283,18 @@ export async function loadProjectDetail(
         const genericParsed = VolumePayloadSchema.safeParse(detail.payload)
         if (genericParsed.success) {
           grid = genericParsed.data.grid
+          const metaMod =
+            typeof genericParsed.data.metadata?.modality === "string"
+              ? genericParsed.data.metadata.modality.trim()
+              : ""
+          const genUnit = genericParsed.data.intensityUnit?.trim()
+          if (metaMod) {
+            modality = metaMod
+          } else if (genUnit && genUnit.toUpperCase() !== "HU") {
+            modality = "OT"
+          }
+          intensityUnit =
+            genUnit ?? (modality.toUpperCase() === "CT" ? "HU" : "arbitrary")
         }
       }
     }

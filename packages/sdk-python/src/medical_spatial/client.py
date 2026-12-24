@@ -603,6 +603,54 @@ class AlgorithmSubmitJobHandle(JobHandle):
         return _format_algorithm_submit_result(job, replayed=self.replayed)
 
 
+def _extract_volume_nifti_metadata(
+    output: Mapping[str, Any],
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Extract `(nifti_version, compression, regular_grid)` from Core's `ExportVolumeNiftiOutput`."""
+    manifest = output.get("manifest") if isinstance(output.get("manifest"), Mapping) else {}
+    nifti_file = (
+        manifest.get("niftiFile") if isinstance(manifest.get("niftiFile"), Mapping) else {}
+    )
+    nifti_version = nifti_file.get("niftiVersion") or output.get("niftiVersion")
+    compression = nifti_file.get("compression") or output.get("compression")
+
+    regular_grid: dict[str, Any] | None = None
+    spatial = output.get("spatial") if isinstance(output.get("spatial"), Mapping) else None
+    if (
+        spatial is not None
+        and isinstance(spatial.get("dimensionsXYZ"), list)
+        and isinstance(spatial.get("voxelToWorld"), list)
+        and isinstance(spatial.get("frameId"), str)
+        and isinstance(manifest.get("dtype"), str)
+    ):
+        spatial_ref: dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "kind": "patient",
+            "frameId": spatial["frameId"],
+            "coordinateSystem": str(spatial.get("coordinateSystem") or "LPS"),
+            "unit": str(spatial.get("unit") or "mm"),
+        }
+        if isinstance(spatial.get("dicomFrameOfReferenceUID"), str):
+            spatial_ref["dicomFrameOfReferenceUID"] = spatial["dicomFrameOfReferenceUID"]
+        regular_grid = {
+            "schemaVersion": SCHEMA_VERSION,
+            "spatial": spatial_ref,
+            "dimensionsXYZ": [int(v) for v in spatial["dimensionsXYZ"]],
+            "voxelToWorld": [float(v) for v in spatial["voxelToWorld"]],
+            "voxelConvention": "zero-based-voxel-center",
+            "storageOrder": "x-fastest",
+            "dtype": manifest["dtype"],
+        }
+    elif isinstance(output.get("regularGrid"), Mapping):
+        regular_grid = dict(output["regularGrid"])
+
+    return (
+        str(nifti_version) if isinstance(nifti_version, str) else None,
+        str(compression) if isinstance(compression, str) else None,
+        regular_grid,
+    )
+
+
 class ExportVolumeNiftiJobHandle(JobHandle):
     """Typed handle for an asynchronous `export.volumeNifti` job."""
 
@@ -624,6 +672,7 @@ class ExportVolumeNiftiJobHandle(JobHandle):
         if job.get("status") != "succeeded" or not isinstance(job.get("result"), Mapping):
             raise _job_failure_to_error(job, fallback_operation_id="export.volumeNifti")
         output = dict(job["result"])
+        nifti_version, compression, regular_grid = _extract_volume_nifti_metadata(output)
         return {
             "jobId": job["jobId"],
             "status": job["status"],
@@ -633,10 +682,10 @@ class ExportVolumeNiftiJobHandle(JobHandle):
             "output": output,
             "exportId": output.get("exportId"),
             "files": output.get("files", []),
-            "niftiVersion": output.get("niftiVersion"),
-            "compression": output.get("compression"),
+            "niftiVersion": nifti_version,
+            "compression": compression,
             "sourceVolume": output.get("sourceVolume"),
-            "regularGrid": output.get("regularGrid"),
+            "regularGrid": regular_grid,
         }
 
 
@@ -926,6 +975,9 @@ class ExportsAPI(_ScopedNamespace):
                 pass
             raise
 
+        nifti_version_out, compression_out, regular_grid_out = (
+            _extract_volume_nifti_metadata(output)
+        )
         return {
             "exportId": output["exportId"],
             "fileName": primary["fileName"],
@@ -933,10 +985,10 @@ class ExportsAPI(_ScopedNamespace):
             "sha256": computed_sha256,
             "byteLength": total_bytes,
             "sha256Verified": True,
-            "compression": output.get("compression"),
-            "niftiVersion": output.get("niftiVersion"),
+            "compression": compression_out,
+            "niftiVersion": nifti_version_out,
             "sourceVolume": output.get("sourceVolume"),
-            "regularGrid": output.get("regularGrid"),
+            "regularGrid": regular_grid_out,
             "output": output,
         }
 
@@ -2648,6 +2700,8 @@ class SpatialAPI(_ScopedNamespace):
         points_lps: Sequence[Sequence[float]],
         *,
         registration: ArtifactRef | Mapping[str, Any] | str | None = None,
+        source_artifact: ArtifactRef | Mapping[str, Any] | str | None = None,
+        target_artifact: ArtifactRef | Mapping[str, Any] | str | None = None,
         source_frame_id: str | None = None,
         target_frame_id: str | None = None,
         direction: str = "source-to-target",
@@ -2665,6 +2719,10 @@ class SpatialAPI(_ScopedNamespace):
         }
         if registration is not None:
             payload["registration"] = ArtifactRef.parse(registration).to_dict()
+        if source_artifact is not None:
+            payload["sourceArtifact"] = ArtifactRef.parse(source_artifact).to_dict()
+        if target_artifact is not None:
+            payload["targetArtifact"] = ArtifactRef.parse(target_artifact).to_dict()
         if source_frame_id is not None:
             payload["sourceFrameId"] = source_frame_id
         if target_frame_id is not None:

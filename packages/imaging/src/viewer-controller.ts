@@ -569,6 +569,8 @@ export class ViewerController {
   private volumeModality: string | null = null
   private volumeIntensityUnit: string | null = null
   private readonly hasExplicitInitialWindow: boolean
+  private readonly defaultWindowWidth: number
+  private readonly defaultWindowLevel: number
   private segmentationRef: ArtifactRef | null = null
   private segmentationApprovedHead: ArtifactRef | null = null
   private segmentationReferenceLabel: string | null = null
@@ -655,8 +657,10 @@ export class ViewerController {
     this.prefetchRadius = Math.max(0, options.prefetchRadius ?? 2)
     this.hasExplicitInitialWindow =
       options.windowWidth !== undefined || options.windowLevel !== undefined
-    this.windowWidth = options.windowWidth ?? 400
-    this.windowLevel = options.windowLevel ?? 40
+    this.defaultWindowWidth = options.windowWidth ?? 400
+    this.defaultWindowLevel = options.windowLevel ?? 40
+    this.windowWidth = this.defaultWindowWidth
+    this.windowLevel = this.defaultWindowLevel
     this.onFirstFrameCb = options.onFirstFrame
     this.onMprReadyCb = options.onMprReady
     this.onProgressCb = options.onProgress
@@ -2283,19 +2287,24 @@ export class ViewerController {
         resolveModalityAndIntensityUnit(volDesc.modality, volDesc.intensityUnit)
       this.volumeModality = resolvedModality
       this.volumeIntensityUnit = resolvedIntensityUnit
-      if (
-        !this.hasExplicitInitialWindow &&
-        volDesc.displayWindow &&
-        Number.isFinite(volDesc.displayWindow.recommendedWindowWidth) &&
-        volDesc.displayWindow.recommendedWindowWidth > 0 &&
-        Number.isFinite(volDesc.displayWindow.recommendedWindowLevel)
-      ) {
-        this.windowWidth = volDesc.displayWindow.recommendedWindowWidth
-        this.windowLevel = volDesc.displayWindow.recommendedWindowLevel
-        this.windowPresetId =
-          volDesc.displayWindow.source === "cal_minmax"
-            ? "nifti-cal"
-            : "robust-auto"
+      if (!this.hasExplicitInitialWindow) {
+        if (
+          volDesc.displayWindow &&
+          Number.isFinite(volDesc.displayWindow.recommendedWindowWidth) &&
+          volDesc.displayWindow.recommendedWindowWidth > 0 &&
+          Number.isFinite(volDesc.displayWindow.recommendedWindowLevel)
+        ) {
+          this.windowWidth = volDesc.displayWindow.recommendedWindowWidth
+          this.windowLevel = volDesc.displayWindow.recommendedWindowLevel
+          this.windowPresetId =
+            volDesc.displayWindow.source === "cal_minmax"
+              ? "nifti-cal"
+              : "robust-auto"
+        } else {
+          this.windowWidth = this.defaultWindowWidth
+          this.windowLevel = this.defaultWindowLevel
+          this.windowPresetId = "soft-tissue"
+        }
       }
       this.sliceRescale = rescaleList
       if (useBoundedStage1) {
@@ -3815,10 +3824,12 @@ export class ViewerController {
       rescaleSlope: 1,
       rescaleIntercept: 0,
     }
-    const lowerHu = this.windowLevel - this.windowWidth / 2
-    const upperHu = this.windowLevel + this.windowWidth / 2
-    const lowerRaw = (lowerHu - rescale.rescaleIntercept) / rescale.rescaleSlope
-    const upperRaw = (upperHu - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerCal = this.windowLevel - this.windowWidth / 2
+    const upperCal = this.windowLevel + this.windowWidth / 2
+    const rawA = (lowerCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const rawB = (upperCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerRaw = Math.min(rawA, rawB)
+    const upperRaw = Math.max(rawA, rawB)
 
     const viewportIds: string[] = []
     for (const plane of MPR_PLANES) {

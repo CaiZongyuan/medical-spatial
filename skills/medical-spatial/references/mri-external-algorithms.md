@@ -72,8 +72,8 @@ with MedicalSpatialClient(base_url, token=token, workspace_id=ws_id) as client:
 Two sanctioned external execution paths exist (both enforce `shell: false` argument arrays, isolated temp directories cleaned in `finally`, zero local filesystem path leaks, strict exact `RegularGrid` mask validation with zero silent resampling, and human-reviewable unapproved candidate submission via `algorithm.submitResult` with `approvedHead: null`):
 
 1. **Server opt-in `ExternalCliAiProviderAdapter` (`fsl_bet`)**:
-   - Configure `createFslBetExternalCliHandler({ runtime: "native" | "wsl", executablePath, fractionalIntensity, timeoutMs })` on the server's `ExternalCliAiProviderAdapter`.
-   - On Linux/macOS use `runtime: "native"` (`bet`); on Windows use `runtime: "wsl"` (`wsl bet`, automatically mapping temp paths to `/mnt/<drive>/...`).
+   - Configure `createFslBetExternalCliHandler({ runtime: "native" | "wsl", executable, prefixArgs, fractionalIntensity, timeoutMs })` on the server's `ExternalCliAiProviderAdapter`.
+   - On Linux/macOS use `runtime: "native"` (`bet`); on Windows use `runtime: "wsl"` (defaults to `wsl -- bet`, automatically mapping temp paths to `/mnt/<drive>/...`).
    - Run through `ai.runSegmentation` with `modelId: "fsl_bet"`. Any mask whose dimensions or LPS affine diverge from the input `RegularGrid` fails closed with `SPATIAL_MISMATCH`.
 2. **Standalone Python SDK bridge (`packages/sdk-python/examples/fsl_bet_external.py`)**:
    - Calls `project.download_nifti(...)` → invokes user-installed `bet` (or `wsl bet` via `--wsl`) → validates exact NIfTI header `RegularGrid` parity → submits the validated binary mask via `project.algorithm.submit_result(...)` with non-commercial FSL provenance (`algorithmName: "fsl-bet"`, `bundled: false`).
@@ -134,6 +134,8 @@ reg = project.import_flirt_registration(
 )
 transformed = project.spatial.transform_point(
     [[12.5, -18.0, 44.2]],
+    source_artifact="vol_t2@1",
+    target_artifact="vol_t1@1",
     registration=reg["registration"],
     direction="source-to-target",
 )

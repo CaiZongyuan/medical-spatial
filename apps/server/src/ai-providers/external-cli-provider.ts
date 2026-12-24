@@ -7,6 +7,7 @@ import { gunzipSync, gzipSync } from "node:zlib"
 import {
   type AiModelConfig,
   type RegularGrid,
+  SafeIdSchema,
   type Vec3,
   type VoxelDtype,
   sanitizePublicMessage,
@@ -147,6 +148,11 @@ function writeLosslessNifti1Gz(params: {
   readonly rawVolumeBytes: Buffer
   readonly rescaleSlope?: number
   readonly rescaleIntercept?: number
+  readonly sliceRescale?: ReadonlyArray<{
+    readonly zIndex: number
+    readonly slope: number
+    readonly intercept: number
+  }>
 }): void {
   const [nx, ny, nz] = params.regularGrid.dimensionsXYZ
   const dtypeMap: Record<VoxelDtype, readonly [number, number, number]> = {
@@ -155,12 +161,106 @@ function writeLosslessNifti1Gz(params: {
     uint16: [512, 16, 2],
     float32: [16, 32, 4],
   }
-  const [dtCode, bitpix, bpp] = dtypeMap[params.dtype]
-  const expectedBytes = nx * ny * nz * bpp
+  const [srcDtCode, srcBitpix, srcBpp] = dtypeMap[params.dtype]
+  const expectedBytes = nx * ny * nz * srcBpp
   if (params.rawVolumeBytes.byteLength !== expectedBytes) {
     throw new CoreStoreError(
       "CORRUPT_ASSET",
       `Volume binary byte length (${params.rawVolumeBytes.byteLength}) does not match expected ${expectedBytes}.`,
+    )
+  }
+
+  const baseSlope =
+    params.rescaleSlope !== undefined &&
+    Number.isFinite(params.rescaleSlope) &&
+    params.rescaleSlope !== 0
+      ? params.rescaleSlope
+      : 1.0
+  const baseIntercept =
+    params.rescaleIntercept !== undefined &&
+    Number.isFinite(params.rescaleIntercept)
+      ? params.rescaleIntercept
+      : 0.0
+
+  // Detect per-slice varying DICOM rescale slope/intercept and bake into float32
+  // so external tools receive physically calibrated intensities without distortion.
+  let hasVaryingSliceRescale = false
+  const sliceSlopes = new Float64Array(nz).fill(baseSlope)
+  const sliceIntercepts = new Float64Array(nz).fill(baseIntercept)
+  if (params.sliceRescale && params.sliceRescale.length > 0) {
+    for (const entry of params.sliceRescale) {
+      if (
+        Number.isInteger(entry.zIndex) &&
+        entry.zIndex >= 0 &&
+        entry.zIndex < nz &&
+        Number.isFinite(entry.slope) &&
+        entry.slope !== 0 &&
+        Number.isFinite(entry.intercept)
+      ) {
+        sliceSlopes[entry.zIndex] = entry.slope
+        sliceIntercepts[entry.zIndex] = entry.intercept
+      }
+    }
+    const refSlope = sliceSlopes[0]!
+    const refIntercept = sliceIntercepts[0]!
+    for (let z = 1; z < nz; z += 1) {
+      if (
+        Math.abs(sliceSlopes[z]! - refSlope) > 1e-9 ||
+        Math.abs(sliceIntercepts[z]! - refIntercept) > 1e-9
+      ) {
+        hasVaryingSliceRescale = true
+        break
+      }
+    }
+  }
+
+  let outDtCode = srcDtCode
+  let outBitpix = srcBitpix
+  let outSclSlope = sliceSlopes[0]!
+  let outSclInter = sliceIntercepts[0]!
+  let outPayloadBytes: Buffer = params.rawVolumeBytes
+
+  if (hasVaryingSliceRescale) {
+    const sliceLen = nx * ny
+    const calibrated = new Float32Array(sliceLen * nz)
+    const srcDv = new DataView(
+      params.rawVolumeBytes.buffer,
+      params.rawVolumeBytes.byteOffset,
+      params.rawVolumeBytes.byteLength,
+    )
+    for (let z = 0; z < nz; z += 1) {
+      const slope = sliceSlopes[z]!
+      const inter = sliceIntercepts[z]!
+      const zVoxelBase = z * sliceLen
+      for (let i = 0; i < sliceLen; i += 1) {
+        const idx = zVoxelBase + i
+        const off = idx * srcBpp
+        let rawVal: number
+        switch (params.dtype) {
+          case "uint8":
+            rawVal = srcDv.getUint8(off)
+            break
+          case "int16":
+            rawVal = srcDv.getInt16(off, true)
+            break
+          case "uint16":
+            rawVal = srcDv.getUint16(off, true)
+            break
+          case "float32":
+            rawVal = srcDv.getFloat32(off, true)
+            break
+        }
+        calibrated[idx] = rawVal * slope + inter
+      }
+    }
+    outDtCode = 16
+    outBitpix = 32
+    outSclSlope = 1.0
+    outSclInter = 0.0
+    outPayloadBytes = Buffer.from(
+      calibrated.buffer,
+      calibrated.byteOffset,
+      calibrated.byteLength,
     )
   }
 
@@ -208,15 +308,15 @@ function writeLosslessNifti1Gz(params: {
   dv.setInt16(50, 1, true)
   dv.setInt16(52, 1, true)
   dv.setInt16(54, 1, true)
-  dv.setInt16(70, dtCode, true)
-  dv.setInt16(72, bitpix, true)
+  dv.setInt16(70, outDtCode, true)
+  dv.setInt16(72, outBitpix, true)
   dv.setFloat32(76, qfac, true)
   dv.setFloat32(80, sx, true)
   dv.setFloat32(84, sy, true)
   dv.setFloat32(88, sz, true)
   dv.setFloat32(108, 352.0, true)
-  dv.setFloat32(112, params.rescaleSlope ?? 1.0, true)
-  dv.setFloat32(116, params.rescaleIntercept ?? 0.0, true)
+  dv.setFloat32(112, outSclSlope, true)
+  dv.setFloat32(116, outSclInter, true)
   dv.setUint8(123, 2) // NIFTI_UNITS_MM
   dv.setInt16(252, qformCode, true)
   dv.setInt16(254, 1, true) // sform_code = 1
@@ -233,8 +333,34 @@ function writeLosslessNifti1Gz(params: {
   }
   hdr.write("n+1\0", 344, "ascii")
 
-  const combined = Buffer.concat([hdr, params.rawVolumeBytes])
+  const combined = Buffer.concat([hdr, outPayloadBytes])
   writeFileSync(params.outPath, gzipSync(combined, { level: 6 }))
+}
+
+function linearDet3x3(m: readonly number[]): number {
+  return (
+    m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) -
+    m[1]! * (m[4]! * m[10]! - m[6]! * m[8]!) +
+    m[2]! * (m[4]! * m[9]! - m[5]! * m[8]!)
+  )
+}
+
+function assertFiniteInvertibleAffine(mat: readonly number[], label: string): void {
+  if (mat.length !== 16 || !mat.every((v) => Number.isFinite(v))) {
+    throw new CoreStoreError(
+      "SPATIAL_MISMATCH",
+      `FSL BET output mask ${label} contains non-finite affine entries.`,
+      { details: { reason: "NON_FINITE_MASK_AFFINE", transform: label } },
+    )
+  }
+  const det = linearDet3x3(mat)
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) {
+    throw new CoreStoreError(
+      "SPATIAL_MISMATCH",
+      `FSL BET output mask ${label} affine is singular or degenerate.`,
+      { details: { reason: "SINGULAR_MASK_AFFINE", transform: label } },
+    )
+  }
 }
 
 function buildQformRas(
@@ -247,6 +373,24 @@ function buildQformRas(
   qz: number,
   unitScale: number,
 ): number[] {
+  if (
+    !pixdim.every((v) => Number.isFinite(v)) ||
+    pixdim[1]! <= 0 ||
+    pixdim[2]! <= 0 ||
+    pixdim[3]! <= 0 ||
+    !Number.isFinite(qb) ||
+    !Number.isFinite(qc) ||
+    !Number.isFinite(qd) ||
+    !Number.isFinite(qx) ||
+    !Number.isFinite(qy) ||
+    !Number.isFinite(qz)
+  ) {
+    throw new CoreStoreError(
+      "SPATIAL_MISMATCH",
+      "FSL BET output mask has non-finite or non-positive qform/pixdim spatial calibration.",
+      { details: { reason: "INVALID_QFORM_CALIBRATION" } },
+    )
+  }
   const normSq = qb * qb + qc * qc + qd * qd
   if (!Number.isFinite(normSq) || normSq > 1 + 1e-6) {
     throw new CoreStoreError(
@@ -291,14 +435,20 @@ function maxCornerDeltaMm(
       for (const cz of [0, maxCz]) {
         const pa = applyAffine4x4(matA, [cx, cy, cz] as Vec3)
         const pb = applyAffine4x4(matB, [cx, cy, cz] as Vec3)
-        maxDelta = Math.max(maxDelta, euclideanDistance3D(pa, pb))
+        const dist = euclideanDistance3D(pa, pb)
+        if (!Number.isFinite(dist)) {
+          return Number.NaN
+        }
+        maxDelta = Math.max(maxDelta, dist)
       }
     }
   }
   return maxDelta
 }
 
-function readAndValidateNiftiBinaryMask(params: {
+const NIFTI2_MAGIC = Buffer.from([0x6e, 0x2b, 0x32, 0x00, 0x0d, 0x0a, 0x1a, 0x0a])
+
+export function validateExternalNiftiBinaryMask(params: {
   readonly maskPath: string
   readonly expectedGrid: RegularGrid
 }): { readonly maskU8: Uint8Array; readonly voxelCount: number } {
@@ -353,7 +503,7 @@ function readAndValidateNiftiBinaryMask(params: {
   let ndim: number
   let nx: number, ny: number, nz: number
   let dtCode: number
-  let voxOffset: number
+  let rawVoxOffset: number
   let sclSlope: number, sclInter: number
   let xyztUnits: number
   let qformCode: number, sformCode: number
@@ -385,7 +535,7 @@ function readAndValidateNiftiBinaryMask(params: {
     }
     dtCode = dv.getInt16(70, littleEndian)
     pixdim = Array.from({ length: 4 }, (_, i) => dv.getFloat32(76 + i * 4, littleEndian))
-    voxOffset = Math.trunc(dv.getFloat32(108, littleEndian))
+    rawVoxOffset = dv.getFloat32(108, littleEndian)
     sclSlope = dv.getFloat32(112, littleEndian)
     sclInter = dv.getFloat32(116, littleEndian)
     xyztUnits = dv.getUint8(123)
@@ -407,13 +557,29 @@ function readAndValidateNiftiBinaryMask(params: {
         "FSL BET output mask NIfTI-2 header is truncated.",
       )
     }
+    if (!buf.subarray(4, 12).equals(NIFTI2_MAGIC)) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_FORMAT",
+        "FSL BET output mask has invalid NIfTI-2 magic bytes.",
+        { details: { reason: "INVALID_NIFTI_MAGIC" } },
+      )
+    }
     dtCode = dv.getInt16(12, littleEndian)
     ndim = Number(dv.getBigInt64(16, littleEndian))
     nx = Number(dv.getBigInt64(24, littleEndian))
     ny = Number(dv.getBigInt64(32, littleEndian))
     nz = Number(dv.getBigInt64(40, littleEndian))
+    for (let k = 4; k <= Math.min(ndim, 7); k += 1) {
+      if (Number(dv.getBigInt64(16 + k * 8, littleEndian)) > 1) {
+        throw new CoreStoreError(
+          "SPATIAL_MISMATCH",
+          "FSL BET output mask must be a 3D scalar mask volume.",
+          { details: { reason: "MASK_NDIM_MISMATCH", ndim } },
+        )
+      }
+    }
     pixdim = Array.from({ length: 4 }, (_, i) => dv.getFloat64(104 + i * 8, littleEndian))
-    voxOffset = Number(dv.getBigInt64(168, littleEndian))
+    rawVoxOffset = Number(dv.getBigInt64(168, littleEndian))
     sclSlope = dv.getFloat64(176, littleEndian)
     sclInter = dv.getFloat64(184, littleEndian)
     qformCode = dv.getInt32(344, littleEndian)
@@ -430,8 +596,18 @@ function readAndValidateNiftiBinaryMask(params: {
     xyztUnits = dv.getInt32(500, littleEndian)
   }
 
+  const minHeaderBytes = isNifti2 ? 540 : 348
+  if (!Number.isFinite(rawVoxOffset)) {
+    throw new CoreStoreError(
+      "CORRUPT_ASSET",
+      "FSL BET output mask has non-finite vox_offset.",
+      { details: { reason: "NON_FINITE_VOX_OFFSET" } },
+    )
+  }
+  const voxOffset = Math.trunc(rawVoxOffset)
+
   const [ex, ey, ez] = params.expectedGrid.dimensionsXYZ
-  if (ndim < 3 || nx !== ex || ny !== ey || nz !== ez) {
+  if (ndim < 3 || ndim > 7 || nx !== ex || ny !== ey || nz !== ez) {
     throw new CoreStoreError(
       "SPATIAL_MISMATCH",
       `FSL BET output mask dimensions [${nx}, ${ny}, ${nz}] do not match input volume RegularGrid [${ex}, ${ey}, ${ez}]. Medical Spatial never silently resamples external masks.`,
@@ -476,13 +652,16 @@ function readAndValidateNiftiBinaryMask(params: {
         ])
       : null
 
+  if (qformLps) assertFiniteInvertibleAffine(qformLps, "qform")
+  if (sformLps) assertFiniteInvertibleAffine(sformLps, "sform")
+
   if (qformLps && sformLps) {
     const qsDelta = maxCornerDeltaMm(qformLps, sformLps, [ex, ey, ez])
-    if (qsDelta > GRID_CORNER_TOLERANCE_MM) {
+    if (!Number.isFinite(qsDelta) || qsDelta > GRID_CORNER_TOLERANCE_MM) {
       throw new CoreStoreError(
         "SPATIAL_MISMATCH",
-        `FSL BET output mask has conflicting qform/sform transforms (max corner delta ${qsDelta.toFixed(6)} mm).`,
-        { details: { reason: "QFORM_SFORM_CONFLICT", maxCornerDeltaMm: qsDelta } },
+        `FSL BET output mask has conflicting qform/sform transforms (max corner delta ${Number.isFinite(qsDelta) ? qsDelta.toFixed(6) : "NaN"} mm).`,
+        { details: { reason: "QFORM_SFORM_CONFLICT", maxCornerDeltaMm: Number.isFinite(qsDelta) ? qsDelta : null } },
       )
     }
   }
@@ -493,14 +672,14 @@ function readAndValidateNiftiBinaryMask(params: {
     params.expectedGrid.voxelToWorld,
     [ex, ey, ez],
   )
-  if (refDelta > GRID_CORNER_TOLERANCE_MM) {
+  if (!Number.isFinite(refDelta) || refDelta > GRID_CORNER_TOLERANCE_MM) {
     throw new CoreStoreError(
       "SPATIAL_MISMATCH",
-      `FSL BET output mask LPS grid disagrees with input volume RegularGrid (max corner delta ${refDelta.toFixed(6)} mm > ${GRID_CORNER_TOLERANCE_MM} mm). Medical Spatial refuses to silently resample external outputs.`,
+      `FSL BET output mask LPS grid disagrees with input volume RegularGrid (max corner delta ${Number.isFinite(refDelta) ? refDelta.toFixed(6) : "NaN"} mm > ${GRID_CORNER_TOLERANCE_MM} mm). Medical Spatial refuses to silently resample external outputs.`,
       {
         details: {
           reason: "SAME_SHAPE_SPATIAL_MISMATCH",
-          maxCornerDeltaMm: refDelta,
+          maxCornerDeltaMm: Number.isFinite(refDelta) ? refDelta : null,
           toleranceMm: GRID_CORNER_TOLERANCE_MM,
           bundled: false,
         },
@@ -528,7 +707,7 @@ function readAndValidateNiftiBinaryMask(params: {
     )
   }
   const dataBytes = voxelTotal * bpp
-  if (voxOffset < 348 || voxOffset + dataBytes > buf.byteLength) {
+  if (voxOffset < minHeaderBytes || voxOffset + dataBytes > buf.byteLength) {
     throw new CoreStoreError(
       "CORRUPT_ASSET",
       "FSL BET output mask voxel payload is truncated.",
@@ -536,8 +715,16 @@ function readAndValidateNiftiBinaryMask(params: {
     )
   }
 
-  const effSlope = !Number.isFinite(sclSlope) || sclSlope === 0 ? 1.0 : sclSlope
-  const effInter = !Number.isFinite(sclSlope) || sclSlope === 0 ? 0.0 : sclInter
+  const scalingActive = Number.isFinite(sclSlope) && sclSlope !== 0
+  if (scalingActive && !Number.isFinite(sclInter)) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "FSL BET output mask has non-finite scl_inter with active scl_slope.",
+      { details: { reason: "NON_FINITE_SCL_INTER" } },
+    )
+  }
+  const effSlope = scalingActive ? sclSlope : 1.0
+  const effInter = scalingActive ? sclInter : 0.0
   const maskU8 = new Uint8Array(voxelTotal)
   let voxelCount = 0
 
@@ -599,12 +786,47 @@ function readAndValidateNiftiBinaryMask(params: {
  *    (failing closed with `SPATIAL_MISMATCH` on mismatch — never silently resampling);
  * 4. Stages the validated binary mask for Core `algorithm.submitResult` as an unapproved candidate (`approvedHead: null`).
  */
+export function resolveFslBetSpawnSpec(
+  options: FslBetExternalCliOptions,
+  inputHostPath: string,
+  outputBaseHostPath: string,
+): { readonly executable: string; readonly args: readonly string[] } {
+  const runtime = options.runtime
+  const executable =
+    options.executable?.trim() || (runtime === "wsl" ? "wsl" : "bet")
+  const prefixArgs =
+    options.prefixArgs !== undefined
+      ? [...options.prefixArgs]
+      : runtime === "wsl"
+        ? ["--", "bet"]
+        : []
+  const fractionalIntensity = options.fractionalIntensity ?? 0.5
+  const extraArgs = [...(options.extraArgs ?? [])]
+  const mapPath =
+    options.mapHostPathToGuest ??
+    (runtime === "wsl" ? windowsPathToWslPath : (p: string) => p)
+
+  const guestInput = mapPath(inputHostPath)
+  const guestOutputBase = mapPath(outputBaseHostPath)
+  return {
+    executable,
+    args: [
+      ...prefixArgs,
+      guestInput,
+      guestOutputBase,
+      "-m",
+      "-n",
+      "-f",
+      String(fractionalIntensity),
+      ...extraArgs,
+    ],
+  }
+}
+
 export function createFslBetExternalCliHandler(
   options: FslBetExternalCliOptions,
 ): ExternalCliToolHandler {
   const runtime = options.runtime
-  const executable = options.executable?.trim() || (runtime === "wsl" ? "wsl" : "bet")
-  const prefixArgs = [...(options.prefixArgs ?? [])]
   const fractionalIntensity = options.fractionalIntensity ?? 0.5
   if (
     !Number.isFinite(fractionalIntensity) ||
@@ -617,13 +839,41 @@ export function createFslBetExternalCliHandler(
       { details: { field: "fractionalIntensity" } },
     )
   }
-  const extraArgs = [...(options.extraArgs ?? [])]
   const timeoutMs = options.timeoutMs ?? 180_000
-  const segmentId = options.segmentId?.trim() || "brain"
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "FSL BET timeoutMs must be a positive finite number.",
+      { details: { field: "timeoutMs" } },
+    )
+  }
+  const extraArgs = [...(options.extraArgs ?? [])]
+  for (const arg of extraArgs) {
+    if (
+      typeof arg !== "string" ||
+      arg.length === 0 ||
+      arg.includes("\0") ||
+      /[\r\n]/.test(arg)
+    ) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "FSL BET extraArgs must contain only non-empty single-line strings without NUL bytes.",
+        { details: { field: "extraArgs" } },
+      )
+    }
+  }
+  const segmentIdParsed = SafeIdSchema.safeParse(
+    options.segmentId?.trim() || "brain",
+  )
+  if (!segmentIdParsed.success) {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      "FSL BET segmentId must be a valid SafeId.",
+      { details: { field: "segmentId" } },
+    )
+  }
+  const segmentId = segmentIdParsed.data
   const segmentLabel = options.segmentLabel?.trim() || "Brain (FSL BET)"
-  const mapPath =
-    options.mapHostPathToGuest ??
-    (runtime === "wsl" ? windowsPathToWslPath : (p: string) => p)
 
   return {
     toolId: "fsl_bet",
@@ -657,20 +907,14 @@ export function createFslBetExternalCliHandler(
           rawVolumeBytes: rawVolBytes,
           rescaleSlope: request.rescaleSlope,
           rescaleIntercept: request.rescaleIntercept,
+          sliceRescale: request.sliceRescale,
         })
 
-        const guestInput = mapPath(inputNiiHostPath)
-        const guestOutputBase = mapPath(outputBaseHostPath)
-        const spawnArgs = [
-          ...prefixArgs,
-          guestInput,
-          guestOutputBase,
-          "-m",
-          "-n",
-          "-f",
-          String(fractionalIntensity),
-          ...extraArgs,
-        ]
+        const { executable, args: spawnArgs } = resolveFslBetSpawnSpec(
+          options,
+          inputNiiHostPath,
+          outputBaseHostPath,
+        )
 
         request.reportProgress({
           percent: 45,
@@ -679,9 +923,9 @@ export function createFslBetExternalCliHandler(
         })
 
         await new Promise<void>((resolveRun, rejectRun) => {
-          const child = spawn(executable, spawnArgs, {
+          const child = spawn(executable, [...spawnArgs], {
             shell: false,
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: ["ignore", "ignore", "pipe"],
             windowsHide: true,
             detached: process.platform !== "win32",
           })
@@ -811,7 +1055,7 @@ export function createFslBetExternalCliHandler(
           )
         }
 
-        const { maskU8, voxelCount } = readAndValidateNiftiBinaryMask({
+        const { maskU8, voxelCount } = validateExternalNiftiBinaryMask({
           maskPath,
           expectedGrid: request.regularGrid,
         })
@@ -859,7 +1103,16 @@ export function createFslBetExternalCliHandler(
           },
         }
       } finally {
-        rmSync(workDir, { recursive: true, force: true })
+        try {
+          rmSync(workDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 5,
+            retryDelay: 50,
+          })
+        } catch {
+          // Best-effort cleanup so Windows EBUSY never masks CANCELLED/WORKER_FAILED errors.
+        }
       }
     },
   }

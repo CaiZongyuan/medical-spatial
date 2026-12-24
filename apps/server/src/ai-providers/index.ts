@@ -495,7 +495,13 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
     const { workspaceId, projectId, config, input, store, principal, signal } =
       request
     const { spec, displayName } = this.resolveModelSpec(input.modelId, config)
-    const backend: AiProviderBackendId = input.backend ?? config.backend
+    const defaultBackendForModel: AiProviderBackendId =
+      spec.providerId === "external-cli"
+        ? "external-cli"
+        : spec.providerId === "interactive-prompt"
+          ? "interactive-prompt"
+          : config.backend
+    const backend: AiProviderBackendId = input.backend ?? defaultBackendForModel
     const device = input.device ?? config.device
     const autoReconstruct3d =
       input.autoReconstruct3d ?? config.autoReconstruct3d
@@ -504,6 +510,24 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
       throw new CoreStoreError(
         "UNSUPPORTED_OPERATION",
         `No AI provider adapter is registered for backend "${backend}".`,
+      )
+    }
+    if (
+      (spec.providerId === "external-cli" ||
+        spec.providerId === "interactive-prompt") &&
+      provider.id !== spec.providerId
+    ) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Model "${spec.id}" requires provider "${spec.providerId}" and cannot run on backend "${backend}" (provider "${provider.id}").`,
+        {
+          details: {
+            modelId: spec.id,
+            expectedProviderId: spec.providerId,
+            requestedBackend: backend,
+            resolvedProviderId: provider.id,
+          },
+        },
       )
     }
 

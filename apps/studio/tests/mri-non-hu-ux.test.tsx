@@ -75,6 +75,21 @@ describe("Ticket D4 Stage 1 — Studio Non-HU MRI Windowing & Intensity Readout"
     expect(mriCalPresets[0]?.label).toBe("MRI 校准窗")
     expect(mriCalPresets[0]?.width).toBeCloseTo(0.8, 3)
     expect(mriCalPresets[0]?.level).toBeCloseTo(0.5, 3)
+
+    // Small-dynamic-range DWI ADC (e.g. 0..0.0004 mm^2/s) MUST NEVER round width to 0!
+    const adcPresets = getWindowPresetsForStudy({
+      modality: "MR",
+      intensityUnit: "mm^2/s",
+      displayWindow: {
+        recommendedWindowWidth: 0.0004,
+        recommendedWindowLevel: 0.0002,
+        source: "robust_center50_p2_p98",
+      },
+    })
+    expect(adcPresets[0]?.width).toBeGreaterThan(0)
+    expect(adcPresets[0]?.width).toBeCloseTo(0.0004, 6)
+    expect(adcPresets[1]?.width).toBeGreaterThan(0)
+    expect(adcPresets[2]?.width).toBeGreaterThan(0)
   })
 
   it("formats CT intensities as HU and never labels MRI/non-HU intensities as HU", () => {
@@ -82,6 +97,7 @@ describe("Ticket D4 Stage 1 — Studio Non-HU MRI Windowing & Intensity Readout"
     expect(formatIntensityReadout(42.4, undefined, "CT")).toBe("42 HU")
     expect(formatIntensityReadout(512.3, "signal", "MR")).toBe("512 signal")
     expect(formatIntensityReadout(0.742, "arbitrary", "MR")).toBe("0.74 a.u.")
+    expect(formatIntensityReadout(0.00042, "mm^2/s", "MR")).toBe("0.00042 mm^2/s")
     expect(formatIntensityReadout(180, null, "MR")).toBe("180 a.u.")
     expect(formatIntensityReadout(512.3, "signal", "MR")).not.toContain("HU")
   })

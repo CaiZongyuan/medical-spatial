@@ -6065,7 +6065,7 @@ export async function runMedicalCli(
               wsTokens.length === 16 &&
               wsTokens.every((t) => Number.isFinite(Number(t)))
             ) {
-              flirtMatrixText = matrixArg
+              flirtMatrix = wsTokens.map(Number)
             } else {
               throw new MedicalSpatialApiError({
                 code: "INVALID_ARGUMENT",
@@ -10739,6 +10739,16 @@ export async function runMedicalCli(
         }
         const volume = parsePinnedArtifactRef(volRaw)
         const outPathRaw = values.out?.trim()
+        if (values.gzip && values["no-gzip"]) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Conflicting flags "--gzip" and "--no-gzip" cannot be specified together.',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.volumeNifti",
+          })
+        }
         let compression: NiftiExportCompression | undefined
         if (values.compression?.trim()) {
           const parsedComp = NiftiExportCompressionSchema.safeParse(
@@ -10748,6 +10758,19 @@ export async function runMedicalCli(
             throw new MedicalSpatialApiError({
               code: "INVALID_ARGUMENT",
               message: 'Flag "--compression" must be "gzip" or "none".',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "export.volumeNifti",
+            })
+          }
+          if (
+            (parsedComp.data === "none" && values.gzip) ||
+            (parsedComp.data === "gzip" && values["no-gzip"])
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Conflicting "--compression" and "--gzip"/"--no-gzip" flags.',
               httpStatus: 400,
               retryable: false,
               operationId: "export.volumeNifti",
@@ -10886,8 +10909,9 @@ export async function runMedicalCli(
             )}\n`,
           )
         } else {
+          const niftiMeta = result.output.manifest.niftiFile
           io.stdout(
-            `Exported volume NIfTI ${result.output.exportId} (${result.output.niftiVersion}, compression=${result.output.compression}, files=${result.output.files.length})\n`,
+            `Exported volume NIfTI ${result.output.exportId} (${niftiMeta.niftiVersion}, compression=${niftiMeta.compression}, files=${result.output.files.length})\n`,
           )
         }
         return 0

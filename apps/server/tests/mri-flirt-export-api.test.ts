@@ -17,7 +17,12 @@ import {
 } from "@medical-spatial/contracts"
 import { createClient } from "@medical-spatial/sdk"
 import { afterEach, describe, expect, it } from "vitest"
-import { createFslBetExternalCliHandler } from "../src/ai-providers/index.js"
+import {
+  createFslBetExternalCliHandler,
+  resolveFslBetSpawnSpec,
+  validateExternalNiftiBinaryMask,
+  windowsPathToWslPath,
+} from "../src/ai-providers/index.js"
 import { ensureWorkspaceService } from "../src/service-manager.js"
 
 const execFileAsync = promisify(execFile)
@@ -505,6 +510,51 @@ describe("Ticket D4 — MRI 4-Stage Blueprint (Non-HU, export.volumeNifti, Exter
     const cliDiskSha = createHash("sha256").update(readFileSync(cliOutPath)).digest("hex")
     expect(cliDiskSha).toBe(parsedCli.downloadedFiles[0].sha256)
 
+    // CLI non-JSON text output prints actual niftiVersion & compression (never undefined)
+    const { stdout: cliTextOut } = await execFileAsync(process.execPath, [
+      CLI_DIST_PATH,
+      "export",
+      "volume-nifti",
+      "--url",
+      svc.baseUrl,
+      "--token",
+      token,
+      "--workspace",
+      "ws-d4-mri",
+      "--project",
+      "proj-mri",
+      "--volume",
+      `${imported.volume.id}@${imported.volume.revision}`,
+      "--gzip",
+      "--idempotency-key",
+      "d4-cli-exp-vol-text",
+    ])
+    expect(cliTextOut).toContain("nifti-1")
+    expect(cliTextOut).toContain("compression=gzip")
+    expect(cliTextOut).not.toContain("undefined")
+
+    // CLI rejects conflicting --gzip and --no-gzip flags fail-closed
+    await expect(
+      execFileAsync(process.execPath, [
+        CLI_DIST_PATH,
+        "export",
+        "volume-nifti",
+        "--url",
+        svc.baseUrl,
+        "--token",
+        token,
+        "--workspace",
+        "ws-d4-mri",
+        "--project",
+        "proj-mri",
+        "--volume",
+        `${imported.volume.id}@${imported.volume.revision}`,
+        "--gzip",
+        "--no-gzip",
+        "--json",
+      ]),
+    ).rejects.toMatchObject({ code: expect.any(Number) })
+
     // Stage 4: 4D fMRI NIfTI fails closed with structured temporal metadata
     const fmri4d = buildNifti1Gz({
       dimsXYZ: [4, 4, 4],
@@ -593,10 +643,10 @@ describe("Ticket D4 — MRI 4-Stage Blueprint (Non-HU, export.volumeNifti, Exter
     const configuredFsl = listedConfigured.models.find((m) => m.id === "fsl_bet")
     expect(configuredFsl?.weightsReady).toBe(true)
 
+    // Omitting `backend` for modelId="fsl_bet" MUST auto-route to "external-cli" (not config.backend)
     const runHandle = await sdk.ai.runSegmentation({
       volume: mri.volume,
       modelId: "fsl_bet",
-      backend: "external-cli",
       idempotencyKey: "d4-bet-run-1",
     })
     const betRes = await runHandle.waitForResult()
@@ -605,6 +655,17 @@ describe("Ticket D4 — MRI 4-Stage Blueprint (Non-HU, export.volumeNifti, Exter
     expect(betRes.output.predictionStatus).toBe("ok")
     expect(betRes.output.segments[0]?.voxelCount).toBe(expectedBrainVoxels)
     expect(containsLocalFilesystemPath(JSON.stringify(betRes.output))).toBe(false)
+
+    // Explicit incompatible backend for external-cli model fails closed with INVALID_ARGUMENT
+    const mismatchBackendHandle = await sdk.ai.runSegmentation({
+      volume: mri.volume,
+      modelId: "fsl_bet",
+      backend: "totalsegmentator",
+      idempotencyKey: "d4-bet-wrong-backend",
+    })
+    await expect(mismatchBackendHandle.waitForResult()).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    })
 
     // Verify submitted candidate provenance explicitly records non-bundled external FSL provenance
     const inspectedAlg = await project.algorithm.inspectResult(betRes.output.segmentation)
@@ -801,5 +862,151 @@ describe("Ticket D4 — MRI 4-Stage Blueprint (Non-HU, export.volumeNifti, Exter
     expect(parsedFlirtCli.operationId).toBe("spatial.importFlirtRegistration")
     expect(parsedFlirtCli.data.movingHandedness).toBe("neurological")
     expect(parsedFlirtCli.data.fixedHandedness).toBe("radiological")
+
+    // 5. CLI single-line 16 whitespace-separated numbers also accepted (sent as flirtMatrix array)
+    const singleLineFlirt = F.map((v) => v.toFixed(12)).join(" ")
+    const { stdout: flirtInlineOut } = await execFileAsync(process.execPath, [
+      CLI_DIST_PATH,
+      "spatial",
+      "import-flirt",
+      "--url",
+      svc.baseUrl,
+      "--token",
+      token,
+      "--workspace",
+      "ws-d4-mri",
+      "--project",
+      "proj-mri",
+      "--fixed",
+      `${fixedVol.volume.id}@${fixedVol.volume.revision}`,
+      "--moving",
+      `${movingVol.volume.id}@${movingVol.volume.revision}`,
+      "--matrix",
+      singleLineFlirt,
+      "--transform-type",
+      "affine",
+      "--idempotency-key",
+      "d4-flirt-cli-inline",
+      "--json",
+    ])
+    const parsedInline = JSON.parse(flirtInlineOut)
+    expect(parsedInline.ok).toBe(true)
+    expect(parsedInline.data.movingHandedness).toBe("neurological")
+    expect(parsedInline.data.fixedHandedness).toBe("radiological")
+  })
+
+  it("Stage 2 Security & Fail-Closed Hardening: WSL default args and NIfTI NaN / vox_offset / NIfTI-2 4D mask guards", () => {
+    // 1. WSL runtime defaults to `wsl -- bet <wslInput> <wslOut> -m -n -f <val>`
+    const wslSpec = resolveFslBetSpawnSpec(
+      { runtime: "wsl", fractionalIntensity: 0.4 },
+      "X:/tmp/ms-fsl/input.nii.gz",
+      "X:/tmp/ms-fsl/bet_out",
+    )
+    expect(wslSpec.executable).toBe("wsl")
+    expect(wslSpec.args.slice(0, 4)).toEqual([
+      "--",
+      "bet",
+      "/mnt/x/tmp/ms-fsl/input.nii.gz",
+      "/mnt/x/tmp/ms-fsl/bet_out",
+    ])
+    expect(wslSpec.args.slice(4)).toEqual(["-m", "-n", "-f", "0.4"])
+    expect(windowsPathToWslPath("Z:/work/case/a.nii.gz")).toBe("/mnt/z/work/case/a.nii.gz")
+
+    // 2. Fail-closed NIfTI mask validation guards
+    const tmpDir = mkdtempSync(join(tmpdir(), "ms-d4-mask-guards-"))
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }))
+    const expectedGrid = {
+      schemaVersion: 1 as const,
+      spatial: {
+        schemaVersion: 1 as const,
+        kind: "patient" as const,
+        frameId: "frame-guard",
+        coordinateSystem: "LPS" as const,
+        unit: "mm" as const,
+      },
+      dimensionsXYZ: [4, 4, 2] as [number, number, number],
+      voxelToWorld: [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+      ],
+      storageOrder: "x-fastest" as const,
+      dtype: "float32" as const,
+    }
+
+    const makeBaseNifti1 = () => {
+      const buf = Buffer.alloc(352 + 32, 0)
+      buf.writeInt32LE(348, 0)
+      buf.writeInt16LE(3, 40)
+      buf.writeInt16LE(4, 42)
+      buf.writeInt16LE(4, 44)
+      buf.writeInt16LE(2, 46)
+      buf.writeInt16LE(2, 70) // uint8
+      buf.writeInt16LE(8, 72)
+      buf.writeFloatLE(1, 76)
+      buf.writeFloatLE(1, 80)
+      buf.writeFloatLE(1, 84)
+      buf.writeFloatLE(1, 88)
+      buf.writeFloatLE(352, 108)
+      buf.writeFloatLE(1, 112)
+      buf.writeFloatLE(0, 116)
+      buf.writeUInt8(2, 123) // mm
+      buf.writeInt16LE(0, 252)
+      buf.writeInt16LE(1, 254)
+      // sform RAS = diag(-1,-1,1,1) @ I_lps
+      buf.writeFloatLE(-1, 280)
+      buf.writeFloatLE(-1, 300)
+      buf.writeFloatLE(1, 320)
+      buf.write("n+1\0", 344, 4, "ascii")
+      return buf
+    }
+
+    // 2a. NaN entry in sform affine MUST fail closed (never bypassed by `NaN > tol === false`)
+    const nanAffineBuf = makeBaseNifti1()
+    nanAffineBuf.writeFloatLE(Number.NaN, 292)
+    const nanAffinePath = join(tmpDir, "nan_affine.nii")
+    writeFileSync(nanAffinePath, nanAffineBuf)
+    expect(() =>
+      validateExternalNiftiBinaryMask({ maskPath: nanAffinePath, expectedGrid }),
+    ).toThrowError(/non-finite affine/i)
+
+    // 2b. NaN vox_offset MUST fail closed
+    const nanVoxOffBuf = makeBaseNifti1()
+    nanVoxOffBuf.writeFloatLE(Number.NaN, 108)
+    const nanVoxOffPath = join(tmpDir, "nan_voxoff.nii")
+    writeFileSync(nanVoxOffPath, nanVoxOffBuf)
+    expect(() =>
+      validateExternalNiftiBinaryMask({ maskPath: nanVoxOffPath, expectedGrid }),
+    ).toThrowError(/vox_offset/i)
+
+    // 2c. NIfTI-2 4D mask MUST fail closed (dim[4] > 1) & invalid magic MUST fail closed
+    const makeBaseNifti2 = () => {
+      const buf = Buffer.alloc(540 + 32, 0)
+      buf.writeInt32LE(540, 0)
+      Buffer.from([0x6e, 0x2b, 0x32, 0x00, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 4)
+      buf.writeInt16LE(2, 12) // uint8
+      buf.writeBigInt64LE(4n, 16) // ndim = 4
+      buf.writeBigInt64LE(4n, 24)
+      buf.writeBigInt64LE(4n, 32)
+      buf.writeBigInt64LE(2n, 40)
+      buf.writeBigInt64LE(5n, 48) // dim[4] = 5 (4D!)
+      buf.writeBigInt64LE(540n, 168)
+      buf.writeInt32LE(2, 500)
+      return buf
+    }
+    const n2FourDPath = join(tmpDir, "nifti2_4d.nii")
+    writeFileSync(n2FourDPath, makeBaseNifti2())
+    expect(() =>
+      validateExternalNiftiBinaryMask({ maskPath: n2FourDPath, expectedGrid }),
+    ).toThrowError(/3D scalar mask/i)
+
+    const n2BadMagic = makeBaseNifti2()
+    n2BadMagic.write("badmagic", 4, 8, "ascii")
+    const n2BadMagicPath = join(tmpDir, "nifti2_badmagic.nii")
+    writeFileSync(n2BadMagicPath, n2BadMagic)
+    expect(() =>
+      validateExternalNiftiBinaryMask({ maskPath: n2BadMagicPath, expectedGrid }),
+    ).toThrowError(/NIfTI-2 magic/i)
   })
 })

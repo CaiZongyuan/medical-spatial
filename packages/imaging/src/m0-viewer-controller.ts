@@ -287,6 +287,10 @@ export class M0ViewerController {
       this.windowWidth = dataset.displayWindow.width
       this.windowLevel = dataset.displayWindow.level
       this.windowPresetId = dataset.displayWindow.presetId ?? "auto"
+    } else {
+      this.windowPresetId = DEFAULT_WINDOW_LEVEL_PRESETS[0].id
+      this.windowWidth = DEFAULT_WINDOW_LEVEL_PRESETS[0].width
+      this.windowLevel = DEFAULT_WINDOW_LEVEL_PRESETS[0].level
     }
     this.segments = dataset.segments.map((seg) => ({
       input: seg,
@@ -790,10 +794,12 @@ export class M0ViewerController {
       rescaleSlope: 1.0,
       rescaleIntercept: 0.0,
     }
-    const lowerHu = this.windowLevel - this.windowWidth / 2
-    const upperHu = this.windowLevel + this.windowWidth / 2
-    const lowerRaw = (lowerHu - rescale.rescaleIntercept) / rescale.rescaleSlope
-    const upperRaw = (upperHu - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerCal = this.windowLevel - this.windowWidth / 2
+    const upperCal = this.windowLevel + this.windowWidth / 2
+    const rawA = (lowerCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const rawB = (upperCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerRaw = Math.min(rawA, rawB)
+    const upperRaw = Math.max(rawA, rawB)
 
     const viewportIds: string[] = []
     for (const plane of MPR_PLANES) {

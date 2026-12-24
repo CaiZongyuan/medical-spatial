@@ -78,10 +78,20 @@ export function getWindowPresetsForStudy(study: {
     dw && Number.isFinite(dw.recommendedWindowLevel)
       ? dw.recommendedWindowLevel
       : 500
-  const roundVal = (v: number): number =>
-    Math.abs(baseWidth) < 10 ? Math.round(v * 1000) / 1000 : Math.round(v)
-  const w = roundVal(baseWidth)
-  const l = roundVal(baseLevel)
+  const roundVal = (v: number, isWidth = false): number => {
+    const mag = Math.abs(baseWidth)
+    let out: number
+    if (mag >= 10) {
+      out = Math.round(v)
+    } else if (mag >= 0.1) {
+      out = Math.round(v * 1000) / 1000
+    } else {
+      out = Number(v.toPrecision(4))
+    }
+    return isWidth ? Math.max(1e-6, out) : out
+  }
+  const w = roundVal(baseWidth, true)
+  const l = roundVal(baseLevel, false)
   const mod = (study.modality ?? "MR").trim().toUpperCase()
   const modPrefix = mod === "MR" || mod === "NIFTI" ? "MRI" : mod
   const primaryLabel =
@@ -91,13 +101,13 @@ export function getWindowPresetsForStudy(study: {
     {
       id: "mri-high-contrast",
       label: "高对比",
-      width: roundVal(Math.max(1e-6, baseWidth * 0.65)),
+      width: roundVal(Math.max(1e-6, baseWidth * 0.65), true),
       level: l,
     },
     {
       id: "mri-wide",
       label: "宽动态",
-      width: roundVal(baseWidth * 1.6),
+      width: roundVal(baseWidth * 1.6, true),
       level: l,
     },
   ]
@@ -116,7 +126,11 @@ export function formatIntensityReadout(
     unit.length > 0 && unit.toLowerCase() !== "arbitrary" ? unit : "a.u."
   const absV = Math.abs(value)
   const formatted =
-    absV > 0 && absV < 10 ? value.toFixed(2) : String(Math.round(value))
+    absV > 0 && absV < 0.01
+      ? Number(value.toPrecision(3)).toString()
+      : absV > 0 && absV < 10
+        ? value.toFixed(2)
+        : String(Math.round(value))
   return `${formatted} ${unitLabel}`
 }
 

@@ -5,6 +5,7 @@ import {
   ApiErrorResponseSchema,
   AsyncOperationResponseSchema,
   ErrorCodeSchema,
+  ExportVolumeNiftiInputSchema,
   JobProgressSchema,
   JobRecordSchema,
   JobStatusSchema,
@@ -215,6 +216,27 @@ describe("@medical-spatial/contracts operations & jobs (MS-10)", () => {
     ).toBe(false)
     expect(
       JobRecordSchema.safeParse({ ...job, schemaVersion: 2 }).success,
+    ).toBe(false)
+  })
+
+  it("ExportVolumeNiftiInputSchema rejects conflicting compression and gzip flags", () => {
+    const base = { volume: { id: "vol_mri", revision: 1 } }
+    expect(ExportVolumeNiftiInputSchema.safeParse(base).success).toBe(true)
+    expect(
+      ExportVolumeNiftiInputSchema.safeParse({ ...base, compression: "gzip", gzip: true })
+        .success,
+    ).toBe(true)
+    expect(
+      ExportVolumeNiftiInputSchema.safeParse({ ...base, compression: "none", gzip: false })
+        .success,
+    ).toBe(true)
+    expect(
+      ExportVolumeNiftiInputSchema.safeParse({ ...base, compression: "none", gzip: true })
+        .success,
+    ).toBe(false)
+    expect(
+      ExportVolumeNiftiInputSchema.safeParse({ ...base, compression: "gzip", gzip: false })
+        .success,
     ).toBe(false)
   })
 })

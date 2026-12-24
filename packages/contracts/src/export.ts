@@ -804,29 +804,43 @@ export const WorkerExportMeshResponseSchema = z.looseObject({
 
 // --- 6. Lossless Volume NIfTI Export Contracts (`export.volumeNifti`) ---
 
-export const ExportVolumeNiftiInputSchema = z.looseObject({
-  schemaVersion: z
-    .literal(SCHEMA_VERSION)
-    .optional()
-    .default(SCHEMA_VERSION)
-    .describe("Contract schema version (1)."),
-  volume: ArtifactRefSchema.describe(
-    "Pinned volume artifact reference ({ id, revision }) to export as lossless NIfTI.",
-  ),
-  compression: NiftiExportCompressionSchema.optional().describe(
-    'NIfTI compression mode: "gzip" (.nii.gz, default) or "none" (.nii).',
-  ),
-  gzip: z
-    .boolean()
-    .optional()
-    .describe("Convenience boolean for gzip compression (default true when compression is omitted)."),
-  niftiVersion: NiftiExportVersionSchema.optional()
-    .default("nifti-1")
-    .describe('NIfTI header version: "nifti-1" (default) or "nifti-2".'),
-  exportId: SafeIdSchema.optional().describe(
-    "Optional explicit export bundle identifier.",
-  ),
-})
+export const ExportVolumeNiftiInputSchema = z
+  .looseObject({
+    schemaVersion: z
+      .literal(SCHEMA_VERSION)
+      .optional()
+      .default(SCHEMA_VERSION)
+      .describe("Contract schema version (1)."),
+    volume: ArtifactRefSchema.describe(
+      "Pinned volume artifact reference ({ id, revision }) to export as lossless NIfTI.",
+    ),
+    compression: NiftiExportCompressionSchema.optional().describe(
+      'NIfTI compression mode: "gzip" (.nii.gz, default) or "none" (.nii).',
+    ),
+    gzip: z
+      .boolean()
+      .optional()
+      .describe("Convenience boolean for gzip compression (default true when compression is omitted)."),
+    niftiVersion: NiftiExportVersionSchema.optional()
+      .default("nifti-1")
+      .describe('NIfTI header version: "nifti-1" (default) or "nifti-2".'),
+    exportId: SafeIdSchema.optional().describe(
+      "Optional explicit export bundle identifier.",
+    ),
+  })
+  .superRefine((input, ctx) => {
+    if (
+      (input.compression === "none" && input.gzip === true) ||
+      (input.compression === "gzip" && input.gzip === false)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["compression"],
+        message:
+          'Conflicting "compression" and "gzip" flags: do not combine compression="none" with gzip=true or compression="gzip" with gzip=false.',
+      })
+    }
+  })
 export type ExportVolumeNiftiInput = z.infer<typeof ExportVolumeNiftiInputSchema>
 
 export const VolumeNiftiExportManifestSchema = z.looseObject({

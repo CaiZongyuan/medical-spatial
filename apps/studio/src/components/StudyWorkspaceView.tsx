@@ -145,7 +145,9 @@ import {
   type MprPlane,
   type PickedPlanePointLPS,
   STUDIO_WINDOW_PRESETS,
+  formatIntensityReadout,
   getWindowPresetsForStudy,
+  isHuIntensityStudy,
   type StudioToolId,
   type StudioViewMode,
   clampVoxel,
@@ -4535,7 +4537,7 @@ export function StudyWorkspaceView({
         const img = ctx.createImageData(desc.width, desc.height)
         const rgba = img.data
         const low = params.windowLevel - params.windowWidth / 2
-        const invW = 255 / Math.max(1, params.windowWidth)
+        const invW = 255 / Math.max(1e-6, params.windowWidth)
         for (let i = 0; i < hu.length; i += 1) {
           const raw = (hu[i] - low) * invW
           const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
@@ -9138,9 +9140,19 @@ export function StudyWorkspaceView({
               </dd>
             </div>
             <div>
-              <dt className="text-muted-foreground">强度 HU</dt>
+              <dt className="text-muted-foreground">
+                {isHuIntensityStudy(study.intensityUnit, study.modality)
+                  ? "强度 HU"
+                  : "信号强度"}
+              </dt>
               <dd className="font-mono font-medium" data-testid="inspector-crosshair-hu">
-                {crosshairHu !== null ? `${Math.round(crosshairHu)} HU` : "—"}
+                {crosshairHu !== null
+                  ? formatIntensityReadout(
+                      crosshairHu,
+                      study.intensityUnit,
+                      study.modality,
+                    )
+                  : "—"}
               </dd>
             </div>
             <div className="col-span-2">

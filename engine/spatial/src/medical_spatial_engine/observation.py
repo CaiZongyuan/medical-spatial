@@ -586,29 +586,17 @@ def _resolve_window_level(
             )
 
     if calibrated is not None and calibrated.size > 0:
-        h, w = int(calibrated.shape[0]), int(calibrated.shape[1])
-        y0, y1 = (h // 4, max(h // 4 + 1, h - h // 4)) if h >= 4 else (0, h)
-        x0, x1 = (w // 4, max(w // 4 + 1, w - w // 4)) if w >= 4 else (0, w)
-        center = calibrated[y0:y1, x0:x1]
-        finite_center = center[np.isfinite(center)]
-        if finite_center.size > 0:
-            c_min = float(np.min(finite_center))
-            nonzero = finite_center[np.abs(finite_center) > 1e-12]
-            zero_frac = float(finite_center.size - nonzero.size) / float(finite_center.size)
-            sample_vals = (
-                nonzero
-                if (c_min >= -1e-6 and zero_frac > 0.15 and nonzero.size >= 8)
-                else finite_center
+        from .nifti_io import compute_center50_robust_percentiles
+
+        robust = compute_center50_robust_percentiles(calibrated)
+        if robust is not None and robust[1] > robust[0]:
+            auto_ww = max(robust[1] - robust[0], 1e-6)
+            auto_wl = (robust[0] + robust[1]) * 0.5
+            return (
+                ww if ww is not None else auto_ww,
+                wl if wl is not None else auto_wl,
+                "robust_center50_p2_p98",
             )
-            p2, p98 = np.percentile(sample_vals, [2.0, 98.0])
-            if math.isfinite(float(p2)) and math.isfinite(float(p98)) and float(p98) > float(p2):
-                auto_ww = max(float(p98) - float(p2), 1e-6)
-                auto_wl = (float(p2) + float(p98)) * 0.5
-                return (
-                    ww if ww is not None else auto_ww,
-                    wl if wl is not None else auto_wl,
-                    "robust_center50_p2_p98",
-                )
         vmin = float(np.nanmin(calibrated))
         vmax = float(np.nanmax(calibrated))
         if math.isfinite(vmin) and math.isfinite(vmax):
@@ -1948,10 +1936,6 @@ def run_segmentation_overlay_operation(
     result["visibleSegments"] = visible_segments
     result["hitCountsOnSlice"] = hit_counts_on_slice
     result["overlapPixelCount"] = overlap_pixel_count
-    result["intensityUnit"] = vol["unit"]
-    result["windowSource"] = window_source
-    if vol["modality"] is not None:
-        result["modality"] = vol["modality"]
 
     if emit_stderr is not None:
         emit_stderr(

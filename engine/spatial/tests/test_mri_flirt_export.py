@@ -167,6 +167,87 @@ def test_nifti_cal_minmax_and_robust_center50_windowing(
     assert dw_rob["recommendedWindowWidth"] == pytest.approx(
         dw_rob["robustMax"] - dw_rob["robustMin"], abs=1e-4
     )
+    assert dw_rob["recommendedWindowLevel"] == pytest.approx(
+        0.5 * (dw_rob["robustMax"] + dw_rob["robustMin"]), abs=1e-4
+    )
+    # Case C: NiiVue bogus cal_min=0, cal_max=255 on non-uint8 (float32) MUST be ignored
+    path_bogus_cal = tmp_path / f"t1_bogus_u8cal_v{nifti_version}.nii.gz"
+    write_nifti_file(
+        path_bogus_cal,
+        vol,
+        affine_ras,
+        nifti_version=nifti_version,
+        compress=True,
+        cal_min=0.0,
+        cal_max=255.0,
+    )
+    hdr_bogus = inspect_nifti_header(path_bogus_cal)
+    assert hdr_bogus["valid"] is True
+    assert hdr_bogus["calibration"]["calMin"] is None
+    assert hdr_bogus["calibration"]["calMax"] is None
+    out_bogus_dir = tmp_path / f"out_bogus_v{nifti_version}"
+    out_bogus_dir.mkdir(parents=True, exist_ok=True)
+    decoded_bogus = decode_nifti_volume(path_bogus_cal, out_bogus_dir)
+    assert decoded_bogus["displayWindow"]["source"] == "robust_center50_p2_p98"
+    assert decoded_bogus["displayWindow"]["calMin"] is None
+    assert decoded_bogus["displayWindow"]["calMax"] is None
+
+
+def test_nifti_cal_0_255_still_honored_for_uint8_volumes(tmp_path: Path) -> None:
+    dims = (8, 8, 8)
+    affine_ras = np.eye(4, dtype=np.float64)
+    vol_u8 = np.full((8, 8, 8), 100, dtype=np.uint8)
+    vol_u8[2:6, 2:6, 2:6] = 200
+    path_u8 = tmp_path / "u8_cal.nii.gz"
+    write_nifti_file(path_u8, vol_u8, affine_ras, nifti_version=1, compress=True, cal_min=0.0, cal_max=255.0)
+    hdr = inspect_nifti_header(path_u8)
+    assert hdr["valid"] is True
+    assert hdr["calibration"]["calMin"] == pytest.approx(0.0, abs=1e-6)
+    assert hdr["calibration"]["calMax"] == pytest.approx(255.0, abs=1e-6)
+
+
+def test_export_volume_nifti1_large_clinical_offset_succeeds_within_float32_tolerance(
+    tmp_path: Path,
+) -> None:
+    dims = (16, 16, 8)
+    affine_lps = _make_lps_affine(
+        handedness="radiological",
+        spacing=(0.75, 0.75, 1.5),
+        rotation_deg=(3.0, -4.0, 6.0),
+        origin_lps=(-250.123456, -310.654321, -1250.987654),
+    )
+    voxels = np.arange(dims[0] * dims[1] * dims[2], dtype=np.int16).reshape((dims[2], dims[1], dims[0]))
+    raw_path = tmp_path / "large_offset.bin"
+    raw_path.write_bytes(voxels.tobytes(order="C"))
+    grid = _make_regular_grid(dims, affine_lps, frame_id="frame-large-offset", dtype="int16")
+    out_dir = tmp_path / "export_large_offset"
+    res = export_nifti_volume(
+        {
+            "schemaVersion": 1,
+            "exportId": "exp-large-offset",
+            "outputDir": str(out_dir),
+            "compression": "gzip",
+            "niftiVersion": "nifti-1",
+            "grid": grid,
+            "volumeBinaryPath": str(raw_path),
+            "sourceVolume": {"id": "vol_large", "revision": 1},
+            "approvalStatus": {
+                "status": "unapproved-reference",
+                "approvedHead": None,
+                "isExportingApprovedHead": False,
+                "notice": "Unapproved test volume.",
+            },
+            "provenance": {
+                "workspaceId": "ws-test",
+                "projectId": "proj-test",
+                "actorId": "tester",
+                "exportedAt": "2026-12-24T00:00:00Z",
+            },
+        }
+    )
+    assert res["status"] == "ok"
+    assert res["manifest"]["niftiFile"]["verifiedCornerMaxDeltaMm"] <= 1e-3
+    assert res["manifest"]["niftiFile"]["verifiedExactVoxelParity"] is True
 
 
 def test_nifti_sheared_affine_diagnostics_and_fail_closed_import(tmp_path: Path) -> None:
@@ -605,6 +686,26 @@ def test_flirt_rejects_singular_and_non_affine_matrices() -> None:
         )
     assert exc_na.value.code == "INVALID_ARGUMENT"
 
+    # Non-rigid (scaled) matrix rejected when transformType == "rigid"
+    scaled_mat = [
+        1.2, 0.0, 0.0, 0.0,
+        0.0, 0.85, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    with pytest.raises(FlirtRegistrationError) as exc_non_rigid:
+        run_spatial_import_flirt_operation(
+            {
+                "schemaVersion": 1,
+                "fixedGrid": grid,
+                "movingGrid": grid,
+                "flirtMatrix": scaled_mat,
+                "transformType": "rigid",
+            }
+        )
+    assert exc_non_rigid.value.code == "INVALID_ARGUMENT"
+    assert exc_non_rigid.value.details["reason"] == "NON_RIGID_FLIRT_MATRIX"
+
     # Malformed text
     with pytest.raises(FlirtRegistrationError) as exc_txt:
         run_spatial_import_flirt_operation(
@@ -650,3 +751,11 @@ def test_stage4_rotate_bvecs_extracts_pure_rotation_and_preserves_b0() -> None:
         actual = np.array(rotated[idx], dtype=np.float64)
         assert np.linalg.norm(actual) == pytest.approx(1.0, abs=1e-6)
         assert np.linalg.norm(actual - expected) <= 1e-6
+
+
+def test_stage4_rotate_bvecs_rejects_reflected_matrix_fail_closed() -> None:
+    reflected = np.diag([-1.0, 1.0, 1.0, 1.0])
+    with pytest.raises(FlirtRegistrationError) as exc_info:
+        rotate_bvecs_by_registration([[1.0, 0.0, 0.0]], reflected.reshape(16))
+    assert exc_info.value.code == "SPATIAL_MISMATCH"
+    assert exc_info.value.details["reason"] == "REFLECTED_REGISTRATION_MATRIX"

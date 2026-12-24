@@ -228,9 +228,113 @@ describe("Ticket D4 Stage 1 — Non-HU MRI Generalization in @medical-spatial/im
       expect(snap.crosshair?.hu).toBeNull()
       expect(snap.crosshair?.calibratedValue).toBeCloseTo(312.5, 4)
       expect(snap.crosshair?.intensityUnit).toBe("signal")
+
+      // Switching from MRI (custom displayWindow) to CT without displayWindow MUST reset W/L to CT defaults
+      await ctrl.openDataset({
+        caseId: "case-ct-after-mri",
+        grid: makeGrid("int16", "frame-m0-ct"),
+        ctRawData: new Int16Array(total).fill(50),
+        sliceRescale: Array.from({ length: nz }, () => ({
+          rescaleSlope: 1,
+          rescaleIntercept: 0,
+        })),
+        segments: [
+          {
+            segmentNumber: 1,
+            label: "Liver",
+            colorRgb: [200, 100, 80],
+            maskData: brainMask,
+            voxelCount: total,
+            volumeMm3: total * 2,
+            volumeMl: (total * 2) / 1000,
+          },
+        ],
+      })
+      const ctSnap = ctrl.snapshot()
+      expect(ctSnap.modality).toBe("CT")
+      expect(ctSnap.intensityUnit).toBe("HU")
+      expect(ctSnap.windowLevel.width).toBe(150)
+      expect(ctSnap.windowLevel.level).toBe(30)
+      expect(ctSnap.crosshair?.hu).toBe(50)
     } finally {
       ctrl.dispose()
       Object.values(elements).forEach((el) => el.remove())
+    }
+  })
+
+  it("ViewerController resets W/L to CT defaults when opening CT without displayWindow after MRI", async () => {
+    const mriGrid = makeGrid("float32", "frame-mri-seq")
+    const ctGrid = makeGrid("int16", "frame-ct-seq")
+    const [nx, ny, nz] = mriGrid.dimensionsXYZ
+    const mriVoxels = new Float32Array(nx * ny * nz).fill(0.5)
+    const ctVoxels = new Int16Array(nx * ny * nz).fill(40)
+
+    const dataSource: ViewerDataSource = {
+      async getVolumeMetadata(vol): Promise<ViewerVolumeDescriptor> {
+        if (vol.id === MRI_VOL_REF.id) {
+          return {
+            volumeRef: MRI_VOL_REF,
+            modality: "MR",
+            intensityUnit: "signal",
+            displayWindow: {
+              recommendedWindowWidth: 0.8,
+              recommendedWindowLevel: 0.5,
+              source: "robust_center50_p2_p98",
+            },
+            grid: mriGrid,
+          }
+        }
+        return {
+          volumeRef: CT_VOL_REF,
+          grid: ctGrid,
+        }
+      },
+      async readAxialSlice(vol, z): Promise<ViewerAxialSliceData> {
+        const start = z * nx * ny
+        if (vol.id === MRI_VOL_REF.id) {
+          const sl = mriVoxels.slice(start, start + nx * ny)
+          return {
+            sliceIndex: z,
+            width: nx,
+            height: ny,
+            dtype: "float32",
+            rawValues: sl,
+            rescaleSlope: 1,
+            rescaleIntercept: 0,
+            byteLength: sl.byteLength,
+          }
+        }
+        const sl = ctVoxels.slice(start, start + nx * ny)
+        return {
+          sliceIndex: z,
+          width: nx,
+          height: ny,
+          dtype: "int16",
+          rawValues: sl,
+          rescaleSlope: 1,
+          rescaleIntercept: 0,
+          byteLength: sl.byteLength,
+        }
+      },
+    }
+
+    const container = document.createElement("div")
+    document.body.append(container)
+    const viewer = mountViewer({ container, dataSource })
+    try {
+      const mriState = await viewer.open(MRI_VOL_REF, { waitForMpr: true })
+      expect(mriState.windowLevel.width).toBeCloseTo(0.8, 5)
+      expect(mriState.windowLevel.level).toBeCloseTo(0.5, 5)
+
+      const ctState = await viewer.open(CT_VOL_REF, { waitForMpr: true })
+      expect(ctState.modality).toBe("CT")
+      expect(ctState.intensityUnit).toBe("HU")
+      expect(ctState.windowLevel.width).toBe(400)
+      expect(ctState.windowLevel.level).toBe(40)
+      expect(ctState.windowLevel.presetId).toBe("soft-tissue")
+    } finally {
+      viewer.dispose()
+      container.remove()
     }
   })
 })

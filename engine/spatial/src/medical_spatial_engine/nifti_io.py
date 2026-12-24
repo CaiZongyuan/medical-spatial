@@ -1057,8 +1057,17 @@ def parse_and_validate_nifti_header(
 
     raw_cal_min = raw_hdr["headerCalMin"]
     raw_cal_max = raw_hdr["headerCalMax"]
+    # NiiVue convention: ignore bogus default cal_min=0 / cal_max=255 tags on non-uint8 volumes
+    bogus_u8_cal = (
+        raw_dtype_name != "uint8"
+        and math.isfinite(raw_cal_min)
+        and math.isfinite(raw_cal_max)
+        and abs(raw_cal_min) <= 1e-6
+        and abs(raw_cal_max - 255.0) <= 1e-6
+    )
     if (
-        math.isfinite(raw_cal_min)
+        not bogus_u8_cal
+        and math.isfinite(raw_cal_min)
         and math.isfinite(raw_cal_max)
         and raw_cal_max > raw_cal_min
     ):
@@ -1699,6 +1708,7 @@ def decode_nifti_volume(
         cal_max=calibration.get("calMax"),
         scaled_min=scaled_min,
         scaled_max=scaled_max,
+        dtype_name=str(calibration.get("rawDatatype") or stored_dtype),
     )
 
     # Verify index <-> world roundtrip within 1e-4 mm
@@ -2313,6 +2323,49 @@ def _decompose_ras_affine_for_qform(
     return qfac, (sx, sy, sz), (qb, qc, qd), qoffset
 
 
+def compute_center50_robust_percentiles(
+    arr: np.ndarray,
+    *,
+    scl_slope: float = 1.0,
+    scl_inter: float = 0.0,
+) -> tuple[float, float] | None:
+    """Shared NiiVue-style center-50% robust 2%-98% percentile window helper (2D or 3D).
+
+    Crops the central 50% sub-region ONCE before float64 scaling, excluding dominant
+    zero-signal air background on non-negative MRI volumes while preserving CT HU volumes
+    (where air is negative ~ -1024 HU). Returns `(p2, p98)` or `None`.
+    """
+    if arr.size == 0:
+        return None
+    slices = tuple(
+        slice(0, length)
+        if length < 4
+        else slice(length // 4, max(length // 4 + 1, length - length // 4))
+        for length in arr.shape
+    )
+    center_raw = arr[slices]
+    if scl_slope != 1.0 or scl_inter != 0.0:
+        center = center_raw.astype(np.float64) * float(scl_slope) + float(scl_inter)
+    else:
+        center = center_raw.astype(np.float64, copy=False)
+    finite_center = center[np.isfinite(center)]
+    if finite_center.size == 0:
+        return None
+    c_min = float(np.min(finite_center))
+    nonzero = finite_center[np.abs(finite_center) > 1e-12]
+    zero_fraction = float(finite_center.size - nonzero.size) / float(finite_center.size)
+    sample_vals = (
+        nonzero
+        if (c_min >= -1e-6 and zero_fraction > 0.15 and nonzero.size >= 8)
+        else finite_center
+    )
+    p2, p98 = np.percentile(sample_vals, [2.0, 98.0])
+    p2_f, p98_f = float(p2), float(p98)
+    if not (math.isfinite(p2_f) and math.isfinite(p98_f)):
+        return None
+    return p2_f, p98_f
+
+
 def compute_nifti_intensity_calibration(
     arr_zyx: np.ndarray,
     *,
@@ -2322,20 +2375,9 @@ def compute_nifti_intensity_calibration(
     cal_max: float | None = None,
     scaled_min: float | None = None,
     scaled_max: float | None = None,
+    dtype_name: str | None = None,
 ) -> dict[str, Any]:
     """Compute NiiVue-style center-50% robust 2%-98% percentile windowing + NIfTI cal_min/cal_max."""
-    nz, ny, nx = (int(v) for v in arr_zyx.shape)
-
-    def _center_slice(length: int) -> slice:
-        if length < 4:
-            return slice(0, length)
-        margin = length // 4
-        return slice(margin, max(margin + 1, length - margin))
-
-    center_raw = arr_zyx[_center_slice(nz), _center_slice(ny), _center_slice(nx)]
-    center_cal = center_raw.astype(np.float64) * float(scl_slope) + float(scl_inter)
-    finite_center = center_cal[np.isfinite(center_cal)]
-
     if scaled_min is None or scaled_max is None:
         arr_min = float(arr_zyx.min()) * float(scl_slope) + float(scl_inter)
         arr_max = float(arr_zyx.max()) * float(scl_slope) + float(scl_inter)
@@ -2345,26 +2387,29 @@ def compute_nifti_intensity_calibration(
         global_min = _norm_zero(float(scaled_min))
         global_max = _norm_zero(float(scaled_max))
 
-    if finite_center.size > 0:
-        c_min = float(np.min(finite_center))
-        nonzero = finite_center[np.abs(finite_center) > 1e-12]
-        zero_fraction = float(finite_center.size - nonzero.size) / float(finite_center.size)
-        # Prefer excluding dominant zero-signal air background on non-negative MRI volumes
-        # while never distorting CT HU volumes (where air is negative ~ -1024 HU).
-        sample_vals = (
-            nonzero
-            if (c_min >= -1e-6 and zero_fraction > 0.15 and nonzero.size >= 8)
-            else finite_center
-        )
-        p2, p98 = np.percentile(sample_vals, [2.0, 98.0])
-        robust_min = _round_val(float(p2), 6)
-        robust_max = _round_val(float(p98), 6)
+    robust = compute_center50_robust_percentiles(
+        arr_zyx, scl_slope=scl_slope, scl_inter=scl_inter
+    )
+    if robust is not None:
+        robust_min = _round_val(robust[0], 6)
+        robust_max = _round_val(robust[1], 6)
     else:
         robust_min = global_min
         robust_max = global_max
 
+    effective_dtype = dtype_name or str(arr_zyx.dtype)
+    bogus_u8_cal = (
+        effective_dtype != "uint8"
+        and cal_min is not None
+        and cal_max is not None
+        and math.isfinite(float(cal_min))
+        and math.isfinite(float(cal_max))
+        and abs(float(cal_min)) <= 1e-6
+        and abs(float(cal_max) - 255.0) <= 1e-6
+    )
     valid_cal = (
-        cal_min is not None
+        not bogus_u8_cal
+        and cal_min is not None
         and cal_max is not None
         and math.isfinite(float(cal_min))
         and math.isfinite(float(cal_max))
@@ -2712,11 +2757,22 @@ def export_nifti_volume(
             details={"reason": "VOLUME_NIFTI_VERIFY_FAILED", "diagnostic": inspected.get("diagnostic")},
         )
     corner_delta_mm = _norm_zero(float(inspected.get("gridAlignmentMaxCornerDeltaMm") or 0.0))
-    if corner_delta_mm > INDEX_WORLD_ROUNDTRIP_TOLERANCE_MM:
+    # NIfTI-1 encodes affine rows as float32 (~1e-7 relative precision => up to ~1e-3 mm at large offsets),
+    # whereas NIfTI-2 uses float64 (<= 1e-4 mm). Match nifti_io.QFORM_SFORM_CORNER_TOLERANCE_MM & export_io.py.
+    verify_tol_mm = (
+        QFORM_SFORM_CORNER_TOLERANCE_MM
+        if nifti_version_int == 1
+        else INDEX_WORLD_ROUNDTRIP_TOLERANCE_MM
+    )
+    if corner_delta_mm > verify_tol_mm:
         raise NiftiIoError(
             "SPATIAL_MISMATCH",
-            f"Exported NIfTI volume round-trip corner delta ({corner_delta_mm:.6f} mm) exceeds 1e-4 mm tolerance.",
-            details={"reason": "VOLUME_NIFTI_GEOMETRY_DRIFT", "cornerDeltaMm": corner_delta_mm},
+            f"Exported NIfTI volume round-trip corner delta ({corner_delta_mm:.6f} mm) exceeds {verify_tol_mm} mm tolerance.",
+            details={
+                "reason": "VOLUME_NIFTI_GEOMETRY_DRIFT",
+                "cornerDeltaMm": corner_delta_mm,
+                "toleranceMm": verify_tol_mm,
+            },
         )
 
     staged_nifti_bytes = nifti_target_path.read_bytes()
