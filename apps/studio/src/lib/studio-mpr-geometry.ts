@@ -41,6 +41,85 @@ export const STUDIO_WINDOW_PRESETS: readonly WindowLevelPreset[] = [
   { id: "bone", label: "骨窗", width: 1800, level: 400 },
 ] as const
 
+export interface StudyDisplayWindowSummary {
+  readonly calMin?: number | null
+  readonly calMax?: number | null
+  readonly robustMin?: number
+  readonly robustMax?: number
+  readonly recommendedWindowWidth: number
+  readonly recommendedWindowLevel: number
+  readonly source?: string
+}
+
+export function isHuIntensityStudy(
+  intensityUnit?: string | null,
+  modality?: string | null,
+): boolean {
+  if (intensityUnit !== undefined && intensityUnit !== null) {
+    return intensityUnit.trim().toUpperCase() === "HU"
+  }
+  return (modality ?? "CT").trim().toUpperCase() === "CT"
+}
+
+export function getWindowPresetsForStudy(study: {
+  readonly modality?: string | null
+  readonly intensityUnit?: string | null
+  readonly displayWindow?: StudyDisplayWindowSummary | null
+}): readonly WindowLevelPreset[] {
+  if (isHuIntensityStudy(study.intensityUnit, study.modality)) {
+    return STUDIO_WINDOW_PRESETS
+  }
+  const dw = study.displayWindow
+  const baseWidth =
+    dw && Number.isFinite(dw.recommendedWindowWidth) && dw.recommendedWindowWidth > 0
+      ? dw.recommendedWindowWidth
+      : 1000
+  const baseLevel =
+    dw && Number.isFinite(dw.recommendedWindowLevel)
+      ? dw.recommendedWindowLevel
+      : 500
+  const roundVal = (v: number): number =>
+    Math.abs(baseWidth) < 10 ? Math.round(v * 1000) / 1000 : Math.round(v)
+  const w = roundVal(baseWidth)
+  const l = roundVal(baseLevel)
+  const mod = (study.modality ?? "MR").trim().toUpperCase()
+  const modPrefix = mod === "MR" || mod === "NIFTI" ? "MRI" : mod
+  const primaryLabel =
+    dw?.source === "cal_minmax" ? `${modPrefix} 校准窗` : `${modPrefix} 鲁棒窗`
+  return [
+    { id: "mri-robust", label: primaryLabel, width: w, level: l },
+    {
+      id: "mri-high-contrast",
+      label: "高对比",
+      width: roundVal(Math.max(1e-6, baseWidth * 0.65)),
+      level: l,
+    },
+    {
+      id: "mri-wide",
+      label: "宽动态",
+      width: roundVal(baseWidth * 1.6),
+      level: l,
+    },
+  ]
+}
+
+export function formatIntensityReadout(
+  value: number,
+  intensityUnit?: string | null,
+  modality?: string | null,
+): string {
+  if (isHuIntensityStudy(intensityUnit, modality)) {
+    return `${Math.round(value)} HU`
+  }
+  const unit = (intensityUnit ?? "").trim()
+  const unitLabel =
+    unit.length > 0 && unit.toLowerCase() !== "arbitrary" ? unit : "a.u."
+  const absV = Math.abs(value)
+  const formatted =
+    absV > 0 && absV < 10 ? value.toFixed(2) : String(Math.round(value))
+  return `${formatted} ${unitLabel}`
+}
+
 export const SEGMENT_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
   [217, 119, 87], // clay terracotta (Liver)
   [255, 203, 90], // amber gold (Tumor / Lesion)

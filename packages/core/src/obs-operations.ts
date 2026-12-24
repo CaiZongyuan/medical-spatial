@@ -233,6 +233,8 @@ export function loadPinnedVolumeForObservation(
     | Array<{ zIndex: number; slope: number; intercept: number }>
     | undefined
   let intensityUnit: string | null = null
+  let modality: string | null = null
+  let displayWindow: WorkerObsVolumeSpec["displayWindow"]
 
   const ctParsed = CtVolumePayloadSchema.safeParse(rev.payload)
   if (ctParsed.success) {
@@ -246,6 +248,7 @@ export function loadPinnedVolumeForObservation(
       intercept: s.intercept,
     }))
     intensityUnit = ctParsed.data.intensityUnit
+    modality = ctParsed.data.modality
   } else {
     const niftiParsed = NiftiVolumePayloadSchema.safeParse(rev.payload)
     if (niftiParsed.success) {
@@ -254,6 +257,9 @@ export function loadPinnedVolumeForObservation(
       rescaleSlope = niftiParsed.data.rescaleSlope
       rescaleIntercept = niftiParsed.data.rescaleIntercept
       intensityUnit = niftiParsed.data.intensityUnit ?? null
+      modality = niftiParsed.data.modality ?? null
+      displayWindow =
+        niftiParsed.data.displayWindow ?? niftiParsed.data.intensityCalibration
     } else {
       const volParsed = VolumePayloadSchema.safeParse(rev.payload)
       if (!volParsed.success) {
@@ -307,6 +313,8 @@ export function loadPinnedVolumeForObservation(
       ...(rescaleIntercept !== undefined ? { rescaleIntercept } : {}),
       ...(sliceRescale !== undefined ? { sliceRescale } : {}),
       intensityUnit,
+      ...(modality !== null ? { modality } : {}),
+      ...(displayWindow !== undefined ? { displayWindow } : {}),
     },
   }
 }
@@ -1181,6 +1189,9 @@ export function commitRenderedSliceObservation(params: {
     transformsApplied: r.transformsApplied,
     windowWidth: r.windowWidth,
     windowLevel: r.windowLevel,
+    ...(r.modality !== undefined ? { modality: r.modality } : {}),
+    ...(r.intensityUnit !== undefined ? { intensityUnit: r.intensityUnit } : {}),
+    ...(r.windowSource !== undefined ? { windowSource: r.windowSource } : {}),
     frameId: r.frameId,
     observationViewState: buildIndependentObservationViewState({
       ownerRunId: params.ownerRunId,
@@ -2892,7 +2903,9 @@ export function registerBuiltinObservationOperations(
         projectId,
         volume: input.volume,
         frameId: r.frameId,
+        ...(r.modality !== undefined ? { modality: r.modality } : {}),
         unit: r.unit,
+        intensityUnit: r.intensityUnit ?? r.unit,
         displayWindowLevelApplied: false,
         samples: r.samples,
         ...(r.roiStats ? { roiStats: r.roiStats } : {}),

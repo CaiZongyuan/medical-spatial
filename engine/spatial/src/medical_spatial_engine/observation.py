@@ -408,6 +408,10 @@ def _validate_volume_spec(
 
     raw_unit = raw_volume.get("intensityUnit")
     intensity_unit = raw_unit if isinstance(raw_unit, str) and raw_unit.strip() else None
+    raw_modality = raw_volume.get("modality")
+    modality = raw_modality.strip() if isinstance(raw_modality, str) and raw_modality.strip() else None
+    raw_dw = raw_volume.get("displayWindow")
+    display_window = raw_dw if isinstance(raw_dw, dict) else None
 
     v2w = np.asarray(grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
     w2v = invert_affine_4x4(v2w)
@@ -423,6 +427,8 @@ def _validate_volume_spec(
         "slopes": slopes,
         "intercepts": intercepts,
         "unit": intensity_unit,
+        "modality": modality,
+        "displayWindow": display_window,
         "frameId": str(grid["spatial"]["frameId"]),
     }
 
@@ -540,7 +546,9 @@ def _resolve_window_level(
     intensity_unit: str | None,
     raw_ww: Any,
     raw_wl: Any,
-) -> tuple[float, float]:
+    *,
+    display_window: dict[str, Any] | None = None,
+) -> tuple[float, float, str]:
     has_ww = _is_finite_num(raw_ww)
     has_wl = _is_finite_num(raw_wl)
     if has_ww:
@@ -557,20 +565,66 @@ def _resolve_window_level(
     wl = float(raw_wl) if has_wl else None
 
     if ww is not None and wl is not None:
-        return ww, wl
+        return ww, wl, "explicit"
 
     if intensity_unit == "HU":
-        return (ww if ww is not None else 400.0, wl if wl is not None else 40.0)
+        return (
+            ww if ww is not None else 400.0,
+            wl if wl is not None else 40.0,
+            "ct_default",
+        )
+
+    if isinstance(display_window, dict):
+        rec_ww = display_window.get("recommendedWindowWidth")
+        rec_wl = display_window.get("recommendedWindowLevel")
+        if _is_finite_num(rec_ww) and float(rec_ww) > 0.0 and _is_finite_num(rec_wl):
+            src = str(display_window.get("source") or "display_window")
+            return (
+                ww if ww is not None else float(rec_ww),
+                wl if wl is not None else float(rec_wl),
+                src,
+            )
 
     if calibrated is not None and calibrated.size > 0:
+        h, w = int(calibrated.shape[0]), int(calibrated.shape[1])
+        y0, y1 = (h // 4, max(h // 4 + 1, h - h // 4)) if h >= 4 else (0, h)
+        x0, x1 = (w // 4, max(w // 4 + 1, w - w // 4)) if w >= 4 else (0, w)
+        center = calibrated[y0:y1, x0:x1]
+        finite_center = center[np.isfinite(center)]
+        if finite_center.size > 0:
+            c_min = float(np.min(finite_center))
+            nonzero = finite_center[np.abs(finite_center) > 1e-12]
+            zero_frac = float(finite_center.size - nonzero.size) / float(finite_center.size)
+            sample_vals = (
+                nonzero
+                if (c_min >= -1e-6 and zero_frac > 0.15 and nonzero.size >= 8)
+                else finite_center
+            )
+            p2, p98 = np.percentile(sample_vals, [2.0, 98.0])
+            if math.isfinite(float(p2)) and math.isfinite(float(p98)) and float(p98) > float(p2):
+                auto_ww = max(float(p98) - float(p2), 1e-6)
+                auto_wl = (float(p2) + float(p98)) * 0.5
+                return (
+                    ww if ww is not None else auto_ww,
+                    wl if wl is not None else auto_wl,
+                    "robust_center50_p2_p98",
+                )
         vmin = float(np.nanmin(calibrated))
         vmax = float(np.nanmax(calibrated))
         if math.isfinite(vmin) and math.isfinite(vmax):
             auto_ww = max(vmax - vmin, 1.0)
             auto_wl = (vmin + vmax) * 0.5
-            return (ww if ww is not None else auto_ww, wl if wl is not None else auto_wl)
+            return (
+                ww if ww is not None else auto_ww,
+                wl if wl is not None else auto_wl,
+                "minmax",
+            )
 
-    return (ww if ww is not None else 400.0, wl if wl is not None else 40.0)
+    return (
+        ww if ww is not None else 400.0,
+        wl if wl is not None else 40.0,
+        "fallback_default",
+    )
 
 
 def _apply_window_u8(calibrated: np.ndarray, ww: float, wl: float) -> np.ndarray:
@@ -1393,11 +1447,12 @@ def _run_slice_or_crop(
     )
 
     if plan["missingFrameFlag"]:
-        ww, wl = _resolve_window_level(
+        ww, wl, window_source = _resolve_window_level(
             None,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
         gray_crop = np.zeros((plan["hCrop"], plan["wCrop"]), dtype=np.uint8)
     else:
@@ -1412,11 +1467,12 @@ def _run_slice_or_crop(
                 plan["cropV0"],
                 plan["cropV1"],
             )
-        ww, wl = _resolve_window_level(
+        ww, wl, window_source = _resolve_window_level(
             calibrated,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
         gray_crop = _apply_window_u8(calibrated, ww, wl)
 
@@ -1453,6 +1509,10 @@ def _run_slice_or_crop(
     result["originLPS"] = _vec3_out(origin_out)
     result["stepULPS"] = _vec3_out(step_u_out)
     result["stepVLPS"] = _vec3_out(step_v_out)
+    result["intensityUnit"] = vol["unit"]
+    result["windowSource"] = window_source
+    if vol["modality"] is not None:
+        result["modality"] = vol["modality"]
 
     if emit_stderr is not None:
         emit_stderr(
@@ -1583,9 +1643,11 @@ def run_image_sample_operation(
                     "inBounds": in_bounds,
                     "rawValue": raw_out,
                     "calibratedValue": cal_out,
+                    "hu": cal_out if unit == "HU" else None,
                     "rescaleSlope": sl_out,
                     "rescaleIntercept": ic_out,
                     "unit": unit,
+                    "intensityUnit": unit,
                 }
             )
 
@@ -1619,9 +1681,11 @@ def run_image_sample_operation(
                     "inBounds": in_bounds,
                     "rawValue": raw_out,
                     "calibratedValue": cal_out,
+                    "hu": cal_out if unit == "HU" else None,
                     "rescaleSlope": sl_out,
                     "rescaleIntercept": ic_out,
                     "unit": unit,
+                    "intensityUnit": unit,
                 }
             )
 
@@ -1649,6 +1713,7 @@ def run_image_sample_operation(
                     "mean": _norm_zero(float(np.mean(sub_cal))),
                     "std": _norm_zero(float(np.std(sub_cal, ddof=0))),
                     "unit": unit,
+                    "intensityUnit": unit,
                 }
             else:
                 roi_stats_out = {
@@ -1665,6 +1730,7 @@ def run_image_sample_operation(
                     "mean": None,
                     "std": None,
                     "unit": unit,
+                    "intensityUnit": unit,
                 }
 
     out: dict[str, Any] = {
@@ -1672,9 +1738,12 @@ def run_image_sample_operation(
         "status": "ok",
         "frameId": vol["frameId"],
         "unit": unit,
+        "intensityUnit": unit,
         "displayWindowLevelApplied": False,
         "samples": samples_out,
     }
+    if vol["modality"] is not None:
+        out["modality"] = vol["modality"]
     if roi_stats_out is not None:
         out["roiStats"] = roi_stats_out
 
@@ -1752,11 +1821,12 @@ def run_segmentation_overlay_operation(
     w_crop = int(plan["wCrop"])
 
     if plan["missingFrameFlag"]:
-        ww, wl = _resolve_window_level(
+        ww, wl, window_source = _resolve_window_level(
             None,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
         gray_u8 = np.zeros((h_crop, w_crop), dtype=np.uint8)
     else:
@@ -1771,11 +1841,12 @@ def run_segmentation_overlay_operation(
                 plan["cropV0"],
                 plan["cropV1"],
             )
-        ww, wl = _resolve_window_level(
+        ww, wl, window_source = _resolve_window_level(
             calibrated,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
         gray_u8 = _apply_window_u8(calibrated, ww, wl)
 
@@ -1870,9 +1941,17 @@ def run_segmentation_overlay_operation(
     result["originLPS"] = _vec3_out(origin_out)
     result["stepULPS"] = _vec3_out(step_u_out)
     result["stepVLPS"] = _vec3_out(step_v_out)
+    result["intensityUnit"] = vol["unit"]
+    result["windowSource"] = window_source
+    if vol["modality"] is not None:
+        result["modality"] = vol["modality"]
     result["visibleSegments"] = visible_segments
     result["hitCountsOnSlice"] = hit_counts_on_slice
     result["overlapPixelCount"] = overlap_pixel_count
+    result["intensityUnit"] = vol["unit"]
+    result["windowSource"] = window_source
+    if vol["modality"] is not None:
+        result["modality"] = vol["modality"]
 
     if emit_stderr is not None:
         emit_stderr(
@@ -2002,11 +2081,12 @@ def run_image_overview_operation(
             plan["cropV0"],
             plan["cropV1"],
         )
-    ww, wl = _resolve_window_level(
+    ww, wl, _ = _resolve_window_level(
         calibrated,
         vol["unit"],
         raw_payload.get("windowWidth"),
         raw_payload.get("windowLevel"),
+        display_window=vol["displayWindow"],
     )
     gray_u8 = _apply_window_u8(calibrated, ww, wl)
 
@@ -2268,11 +2348,12 @@ def run_image_montage_operation(
         _is_finite_num(raw_payload.get("windowWidth"))
         and _is_finite_num(raw_payload.get("windowLevel"))
     ):
-        ww, wl = _resolve_window_level(
+        ww, wl, _ = _resolve_window_level(
             None,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
     elif first_valid_plan is not None:
         with _open_volume_view(vol) as vol_zyx:
@@ -2286,18 +2367,20 @@ def run_image_montage_operation(
                 first_valid_plan["cropV0"],
                 first_valid_plan["cropV1"],
             )
-        ww, wl = _resolve_window_level(
+        ww, wl, _ = _resolve_window_level(
             sample_cal,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
     else:
-        ww, wl = _resolve_window_level(
+        ww, wl, _ = _resolve_window_level(
             None,
             vol["unit"],
             raw_payload.get("windowWidth"),
             raw_payload.get("windowLevel"),
+            display_window=vol["displayWindow"],
         )
 
     if has_seg:

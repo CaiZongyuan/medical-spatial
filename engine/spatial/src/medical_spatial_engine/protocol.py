@@ -1779,6 +1779,108 @@ def handle_message(
                 False,
             )
 
+        if operation == "export.volumeNifti":
+            from .nifti_io import NiftiIoError, export_nifti_volume
+
+            def _emit_vol_export_progress(pct: int, phase: str, msg: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": max(0, min(100, int(pct))),
+                            "phase": phase,
+                            "message": msg,
+                        }
+                    )
+
+            try:
+                result = export_nifti_volume(
+                    payload.get("payload"),
+                    emit_progress=_emit_vol_export_progress,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
+                )
+            except NiftiIoError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing export.volumeNifti.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "export.volumeNifti",
+                    "result": result,
+                },
+                False,
+            )
+
+        if operation == "spatial.importFlirtRegistration":
+            from .flirt_registration import (
+                FlirtRegistrationError,
+                run_spatial_import_flirt_operation,
+            )
+
+            try:
+                result = run_spatial_import_flirt_operation(payload.get("payload"))
+            except FlirtRegistrationError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": "Spatial worker failed while executing spatial.importFlirtRegistration.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": "spatial.importFlirtRegistration",
+                    "result": result,
+                },
+                False,
+            )
+
         if operation in ("export.nifti", "export.seg", "export.mesh"):
             from .export_io import (
                 ExportIoError,

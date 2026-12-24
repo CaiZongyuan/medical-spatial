@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { Sha256HexSchema } from "./dicom-decode.js"
+import { NiftiDisplayWindowSchema } from "./io-nifti.js"
 import { MaskBboxXYZHalfOpenSchema, MaskCheckpointManifestSchema } from "./mask-checkpoint.js"
 import {
   ArtifactRefSchema,
@@ -296,6 +297,9 @@ export const SliceObservationBaseSchema = z.looseObject({
   transformsApplied: ObservationTransformsAppliedSchema,
   windowWidth: z.number().finite().positive(),
   windowLevel: z.number().finite(),
+  modality: z.string().min(1).max(32).nullable().optional(),
+  intensityUnit: z.string().min(1).nullable().optional(),
+  windowSource: z.string().min(1).optional(),
   frameId: z.string().min(1),
   sourceViewportRevision: z.number().int().nonnegative().optional(),
   observationViewState: ObservationViewStateSchema.optional(),
@@ -1108,9 +1112,11 @@ export const ImageSamplePointResultSchema = z.looseObject({
   inBounds: z.boolean(),
   rawValue: z.number().finite().nullable(),
   calibratedValue: z.number().finite().nullable(),
+  hu: z.number().finite().nullable().optional(),
   rescaleSlope: z.number().finite().nullable(),
   rescaleIntercept: z.number().finite().nullable(),
   unit: z.string().min(1).nullable(),
+  intensityUnit: z.string().min(1).nullable().optional(),
 })
 
 export type ImageSamplePointResult = z.infer<typeof ImageSamplePointResultSchema>
@@ -1125,6 +1131,7 @@ export const ImageSampleRoiStatsSchema = z.looseObject({
   mean: z.number().finite().nullable(),
   std: z.number().finite().nullable(),
   unit: z.string().min(1).nullable(),
+  intensityUnit: z.string().min(1).nullable().optional(),
 })
 
 export type ImageSampleRoiStats = z.infer<typeof ImageSampleRoiStatsSchema>
@@ -1135,7 +1142,9 @@ export const ImageSampleOutputSchema = z.looseObject({
   projectId: SafeIdSchema,
   volume: ArtifactRefSchema,
   frameId: z.string().min(1),
+  modality: z.string().min(1).max(32).nullable().optional(),
   unit: z.string().min(1).nullable(),
+  intensityUnit: z.string().min(1).nullable().optional(),
   displayWindowLevelApplied: z.literal(false),
   samples: z.array(ImageSamplePointResultSchema),
   roiStats: ImageSampleRoiStatsSchema.optional(),
@@ -1631,6 +1640,8 @@ export const WorkerObsVolumeSpecSchema = z.looseObject({
     )
     .optional(),
   intensityUnit: z.string().min(1).nullable().optional(),
+  modality: z.string().min(1).max(32).nullable().optional(),
+  displayWindow: NiftiDisplayWindowSchema.optional(),
 })
 
 export type WorkerObsVolumeSpec = z.infer<typeof WorkerObsVolumeSpecSchema>
@@ -1679,6 +1690,9 @@ export const WorkerObsRenderDataSchema = z.looseObject({
   transformsApplied: ObservationTransformsAppliedSchema,
   windowWidth: z.number().finite().positive(),
   windowLevel: z.number().finite(),
+  modality: z.string().min(1).max(32).nullable().optional(),
+  intensityUnit: z.string().min(1).nullable().optional(),
+  windowSource: z.string().min(1).optional(),
   frameId: z.string().min(1),
 })
 
@@ -1787,7 +1801,9 @@ export const WorkerImageSampleDataSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   status: z.literal("ok"),
   frameId: z.string().min(1),
+  modality: z.string().min(1).max(32).nullable().optional(),
   unit: z.string().min(1).nullable(),
+  intensityUnit: z.string().min(1).nullable().optional(),
   displayWindowLevelApplied: z.literal(false),
   samples: z.array(ImageSamplePointResultSchema),
   roiStats: ImageSampleRoiStatsSchema.optional(),

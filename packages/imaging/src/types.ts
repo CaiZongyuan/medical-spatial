@@ -51,14 +51,47 @@ export interface SurfaceMeshInput {
   opacity?: number
 }
 
+export type ViewerScalarArray =
+  | Int16Array
+  | Uint16Array
+  | Uint8Array
+  | Float32Array
+
+export interface ViewerDisplayWindowInput {
+  width: number
+  level: number
+  presetId?: string
+}
+
+export function resolveModalityAndIntensityUnit(
+  modality?: string,
+  intensityUnit?: string | null,
+): { readonly modality: string; readonly intensityUnit: string | null } {
+  const resolvedModality =
+    modality ?? (intensityUnit && intensityUnit !== "HU" ? "OT" : "CT")
+  const resolvedIntensityUnit =
+    intensityUnit !== undefined
+      ? intensityUnit
+      : resolvedModality.toUpperCase() === "CT"
+        ? "HU"
+        : "arbitrary"
+  return {
+    modality: resolvedModality,
+    intensityUnit: resolvedIntensityUnit,
+  }
+}
+
 export interface ViewerDatasetInput {
   caseId: string
   grid: RegularGrid
-  ctRawData: Int16Array
+  ctRawData: ViewerScalarArray
   sliceRescale: readonly SliceRescaleEntry[]
   segments: readonly SegmentOverlayInput[]
   surfaces?: readonly SurfaceMeshInput[]
   initialCrosshairVoxel?: [number, number, number]
+  modality?: string
+  intensityUnit?: string | null
+  displayWindow?: ViewerDisplayWindowInput | null
 }
 
 export type QuantitativeBlockReason =
@@ -76,6 +109,8 @@ export interface CrosshairReadout {
   voxelXYZ: [number, number, number]
   worldLPS: Vec3
   rawValue: number | null
+  calibratedValue: number | null
+  intensityUnit: string | null
   hu: number | null
   hitSegments: Array<{ segmentNumber: number; label: string }>
 }
@@ -138,6 +173,8 @@ export interface M0ViewerState {
   mounted: boolean
   disposed: boolean
   caseId: string | null
+  modality: string | null
+  intensityUnit: string | null
   renderMode: "cornerstone-webgl2" | "canvas2d-fallback" | "empty"
   windowLevel: {
     presetId: string

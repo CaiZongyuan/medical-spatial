@@ -36,6 +36,10 @@ import {
   SegmentationRegionGrowOutputSchema,
   type SegmentationSegmentRecord,
   SegmentationSegmentRecordSchema,
+  type SpatialImportFlirtRegistrationInput,
+  SpatialImportFlirtRegistrationInputSchema,
+  type SpatialImportFlirtRegistrationOutput,
+  SpatialImportFlirtRegistrationOutputSchema,
   type SpatialRegisterInput,
   SpatialRegisterInputSchema,
   type SpatialRegisterOutput,
@@ -59,6 +63,8 @@ import {
   type WorkerSegmentationMorphologyPayload,
   type WorkerSegmentationRegionGrowData,
   type WorkerSegmentationRegionGrowPayload,
+  type WorkerSpatialImportFlirtData,
+  type WorkerSpatialImportFlirtPayload,
   type WorkerSpatialRegisterData,
   type WorkerSpatialRegisterPayload,
   type WorkerVascularTerritoryData,
@@ -128,6 +134,10 @@ export interface P1SpatialWorkerAdapter {
     request: Omit<WorkerSpatialRegisterPayload, "schemaVersion">,
     options?: WorkerP1CallOptions,
   ): Promise<WorkerP1Result<WorkerSpatialRegisterData>>
+  executeSpatialImportFlirt?(
+    request: Omit<WorkerSpatialImportFlirtPayload, "schemaVersion">,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WorkerP1Result<WorkerSpatialImportFlirtData>>
   executeVascularTerritory(
     request: Omit<WorkerVascularTerritoryPayload, "schemaVersion">,
     options?: WorkerP1CallOptions,
@@ -2191,6 +2201,177 @@ export function registerBuiltinP1SpatialOperations(
             segmentationLogicalDigestSha256: r.segmentationLogicalDigestSha256,
             computedAt: r.computedAt,
           }),
+      }
+    },
+  })
+
+  // 7. spatial.importFlirtRegistration (sync, pure-NumPy FLIRT -> LPS converter persisting immutable "registration" artifact)
+  registry.register<
+    SpatialImportFlirtRegistrationInput,
+    SpatialImportFlirtRegistrationOutput
+  >({
+    id: "spatial.importFlirtRegistration",
+    version: "1.0.0",
+    description:
+      "Converts an external FSL FLIRT 4x4 affine matrix (.mat text or 16-number array) into exact invertible patient-LPS mm transforms accounting for individual moving/fixed radiological vs neurological handedness, and persists an immutable 'registration' artifact compatible with spatial.transformPoint and spatial.resample.",
+    inputSchema: SpatialImportFlirtRegistrationInputSchema,
+    outputSchema: SpatialImportFlirtRegistrationOutputSchema,
+    mode: "sync",
+    effect: "derive",
+    permissions: [
+      SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+      SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+    ],
+    idempotencyRequired: true,
+    projectScoped: true,
+    resolveTargetArtifactId: (input) => input.registrationArtifactId,
+    assertAuthorized: ({ principal, workspaceId, projectId, rawInput, resolveStore }) => {
+      assertNoCommentGrantOnUnscopedOp(principal, "spatial.importFlirtRegistration")
+      if (!projectId || rawInput === null || typeof rawInput !== "object") return
+      const store = resolveStore(workspaceId)
+      const raw = rawInput as {
+        fixedVolume?: unknown
+        movingVolume?: unknown
+        registrationArtifactId?: unknown
+      }
+      assertArtifactRefOwnedByProject(store, projectId, raw.fixedVolume, "Fixed volume")
+      assertArtifactRefOwnedByProject(store, projectId, raw.movingVolume, "Moving volume")
+      assertArtifactIdOwnedByProject(
+        store,
+        projectId,
+        raw.registrationArtifactId,
+        "Target registration artifact",
+      )
+    },
+    async execute(input, ctx) {
+      if (!options?.p1SpatialWorkerAdapter?.executeSpatialImportFlirt) {
+        throw new CoreStoreError(
+          "WORKER_UNAVAILABLE",
+          "Spatial worker FLIRT registration adapter is not configured.",
+          { retryable: true },
+        )
+      }
+      if (!ctx.projectId || !ctx.idempotencyKey) {
+        throw new CoreStoreError(
+          "INTERNAL_ERROR",
+          "Missing projectId or idempotencyKey for spatial.importFlirtRegistration.",
+        )
+      }
+      const projectId = ctx.projectId
+      const fixed = loadPinnedVolumeSpec(
+        ctx.store,
+        projectId,
+        input.fixedVolume,
+        [],
+      )
+      const moving = loadPinnedVolumeSpec(
+        ctx.store,
+        projectId,
+        input.movingVolume,
+        [],
+      )
+
+      const r = unwrapWorkerP1Result(
+        await options.p1SpatialWorkerAdapter.executeSpatialImportFlirt(
+          {
+            fixedGrid: fixed.volumeSpec.regularGrid,
+            movingGrid: moving.volumeSpec.regularGrid,
+            ...(input.flirtMatrix !== undefined
+              ? { flirtMatrix: input.flirtMatrix }
+              : {}),
+            ...(input.flirtMatrixText !== undefined
+              ? { flirtMatrixText: input.flirtMatrixText }
+              : {}),
+            transformType: input.transformType,
+          },
+          { signal: ctx.signal },
+        ),
+      )
+
+      const regPayload = RegistrationPayloadSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        kind: "registration",
+        fixedVolumeRef: input.fixedVolume,
+        movingVolumeRef: input.movingVolume,
+        fixedFrameId: r.fixedFrameId,
+        movingFrameId: r.movingFrameId,
+        transformType: r.transformType,
+        coordinateSystem: "LPS",
+        unit: "mm",
+        movingToFixedLPS: r.movingToFixedLPS,
+        fixedToMovingLPS: r.fixedToMovingLPS,
+        metric: "external-flirt",
+        sourceMethod: "fsl-flirt",
+        flirtMatrix: r.flirtMatrix,
+        movingHandedness: r.movingHandedness,
+        fixedHandedness: r.fixedHandedness,
+        xAxisFlipAppliedMoving: r.xAxisFlipAppliedMoving,
+        xAxisFlipAppliedFixed: r.xAxisFlipAppliedFixed,
+        determinantMovingToFixed: r.determinantMovingToFixed,
+        matrixInverseMaxError: r.matrixInverseMaxError,
+        inverseRoundTripMaxErrorMm: r.inverseRoundTripMaxErrorMm,
+        computedAt: r.computedAt,
+      })
+
+      const regBytes = Buffer.from(canonicalJsonStringify(regPayload), "utf8")
+      const displayName =
+        input.name?.trim() ||
+        `FLIRT Registration (${input.movingVolume.id} -> ${input.fixedVolume.id})`
+
+      const committed = ctx.store.putArtifact(
+        {
+          projectId,
+          artifactId: input.registrationArtifactId,
+          kind: "registration",
+          name: displayName,
+          actorId: ctx.principal.actorId,
+          idempotencyKey: ctx.idempotencyKey,
+          operationName: "spatial.importFlirtRegistration",
+          operationVersion: "1.0.0",
+          bytes: regBytes,
+          mediaType: "application/json",
+          assetRole: "registration-transform",
+          sources: [input.fixedVolume, input.movingVolume],
+          spatial: fixed.volumeSpec.regularGrid.spatial,
+          payload: regPayload as unknown as Record<string, unknown>,
+          inputHashOverride: ctx.inputHash,
+          buildResult: ({ artifactRef }) =>
+            SpatialImportFlirtRegistrationOutputSchema.parse({
+              schemaVersion: SCHEMA_VERSION,
+              workspaceId: ctx.workspaceId,
+              projectId,
+              registration: artifactRef,
+              fixedVolumeRef: input.fixedVolume,
+              movingVolumeRef: input.movingVolume,
+              fixedFrameId: r.fixedFrameId,
+              movingFrameId: r.movingFrameId,
+              transformType: r.transformType,
+              sourceMethod: "fsl-flirt",
+              metric: "external-flirt",
+              flirtMatrix: r.flirtMatrix,
+              movingToFixedLPS: r.movingToFixedLPS,
+              fixedToMovingLPS: r.fixedToMovingLPS,
+              movingHandedness: r.movingHandedness,
+              fixedHandedness: r.fixedHandedness,
+              xAxisFlipAppliedMoving: r.xAxisFlipAppliedMoving,
+              xAxisFlipAppliedFixed: r.xAxisFlipAppliedFixed,
+              determinantMovingToFixed: r.determinantMovingToFixed,
+              matrixInverseMaxError: r.matrixInverseMaxError,
+              inverseRoundTripMaxErrorMm: r.inverseRoundTripMaxErrorMm,
+              computedAt: r.computedAt,
+            }) as unknown as Record<string, unknown>,
+        },
+        options?.getFaultHooks?.(),
+      )
+
+      const output = SpatialImportFlirtRegistrationOutputSchema.parse(
+        committed.receipt.result,
+      )
+      return {
+        kind: "sync-with-receipt",
+        output,
+        receipt: committed.receipt,
+        replayed: committed.replayed,
       }
     },
   })

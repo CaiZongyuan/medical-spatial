@@ -19,6 +19,7 @@ import { sanitizeUploadFileName } from "./studio-storage"
 import type {
   StudioConnectionConfig,
   StudioDiagnosticError,
+  StudioDisplayWindow,
   StudioProjectDetail,
   StudioRecentPosition,
   StudioSearchResults,
@@ -253,6 +254,8 @@ export async function loadProjectDetail(
     let grid: RegularGrid | null = null
     let studyRef: ArtifactRef | null = null
     let modality = "CT"
+    let intensityUnit: string | null = "HU"
+    let displayWindow: StudioDisplayWindow | null = null
     let huRange: { readonly min: number; readonly max: number } | null = null
     let sourceSeriesDigestSha256: string | null = null
 
@@ -261,13 +264,21 @@ export async function loadProjectDetail(
       grid = ctParsed.data.regularGrid
       studyRef = ctParsed.data.studyRef
       modality = ctParsed.data.modality
+      intensityUnit = modality.toUpperCase() === "CT" ? "HU" : "arbitrary"
       huRange = ctParsed.data.huRange
       sourceSeriesDigestSha256 = ctParsed.data.sourceSeriesDigestSha256
     } else {
       const niftiParsed = NiftiVolumePayloadSchema.safeParse(detail.payload)
       if (niftiParsed.success) {
         grid = niftiParsed.data.regularGrid
-        modality = "NIfTI"
+        modality = niftiParsed.data.modality ?? "NIfTI"
+        intensityUnit =
+          niftiParsed.data.intensityUnit ??
+          (modality.toUpperCase() === "CT" ? "HU" : "arbitrary")
+        displayWindow =
+          niftiParsed.data.displayWindow ??
+          niftiParsed.data.intensityCalibration ??
+          null
       } else {
         const genericParsed = VolumePayloadSchema.safeParse(detail.payload)
         if (genericParsed.success) {
@@ -303,6 +314,8 @@ export async function loadProjectDetail(
       projectName: summary.name,
       name: detail.artifact.name,
       modality,
+      intensityUnit,
+      displayWindow,
       studyRef,
       volumeRef: detail.artifactRef,
       dimensionsXYZ: grid.dimensionsXYZ,

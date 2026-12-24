@@ -73,6 +73,8 @@ QFORM_SFORM_CORNER_TOLERANCE_MM = 1e-3
 GRID_CORNER_MATCH_TOLERANCE_MM = 1e-3
 GRID_MATRIX_ENTRY_TOLERANCE = 1e-4
 INDEX_WORLD_ROUNDTRIP_TOLERANCE_MM = 1e-4
+AFFINE_SHEAR_ORTHOGONALITY_TOLERANCE = 1e-4
+OBLIQUE_ANGLE_THRESHOLD_DEG = 1e-2
 NIFTI_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB gzip bomb guard
 NIFTI_MAX_VOLUME_ALLOCATION_BYTES = max(DEFAULT_MAX_ALLOCATION_BYTES, 512 * 1024 * 1024)
 MAX_SAMPLE_VOXELS = 256
@@ -84,6 +86,13 @@ NIFTI_SPATIAL_UNITS: dict[int, tuple[str, float]] = {
     1: ("m", 1000.0),
     2: ("mm", 1.0),
     3: ("um", 0.001),
+}
+
+# NIfTI xyzt_units temporal code (bits 3..5) -> (unit_name, scale_to_seconds)
+NIFTI_TEMPORAL_UNITS: dict[int, tuple[str, float]] = {
+    8: ("s", 1.0),
+    16: ("ms", 1e-3),
+    24: ("us", 1e-6),
 }
 
 # Supported NIfTI datatype codes:
@@ -592,6 +601,7 @@ def _parse_raw_nifti_header(
         pixdim = struct.unpack_from(f"{endian}8f", decompressed, 76)
         vox_offset_f, scl_slope, scl_inter = struct.unpack_from(f"{endian}3f", decompressed, 108)
         xyzt_units = struct.unpack_from("B", decompressed, 123)[0]
+        cal_max, cal_min = struct.unpack_from(f"{endian}2f", decompressed, 124)
         qform_code, sform_code = struct.unpack_from(f"{endian}2h", decompressed, 252)
         quatern_b, quatern_c, quatern_d, qoffset_x, qoffset_y, qoffset_z = struct.unpack_from(
             f"{endian}6f", decompressed, 256
@@ -656,6 +666,7 @@ def _parse_raw_nifti_header(
         pixdim = struct.unpack_from(f"{endian}8d", decompressed, 104)
         vox_offset = int(struct.unpack_from(f"{endian}q", decompressed, 168)[0])
         scl_slope, scl_inter = struct.unpack_from(f"{endian}2d", decompressed, 176)
+        cal_max, cal_min = struct.unpack_from(f"{endian}2d", decompressed, 192)
         qform_code, sform_code = struct.unpack_from(f"{endian}2i", decompressed, 344)
         quatern_b, quatern_c, quatern_d, qoffset_x, qoffset_y, qoffset_z = struct.unpack_from(
             f"{endian}6d", decompressed, 352
@@ -678,8 +689,11 @@ def _parse_raw_nifti_header(
         "minVoxOffset": min_vox_offset,
         "headerSclSlope": float(scl_slope),
         "headerSclIntercept": float(scl_inter),
+        "headerCalMin": float(cal_min),
+        "headerCalMax": float(cal_max),
         "xyztUnits": int(xyzt_units),
         "spatialUnitCode": int(xyzt_units) & 0x07,
+        "temporalUnitCode": int(xyzt_units) & 0x38,
         "qformCode": int(qform_code),
         "sformCode": int(sform_code),
         "quatern": (float(quatern_b), float(quatern_c), float(quatern_d)),
@@ -724,11 +738,45 @@ def parse_and_validate_nifti_header(
                 "reason": "INVALID_DIMENSIONS",
             },
         )
+    if ndim >= 4 and raw_hdr["dim"][4] > 1:
+        temporal_length = int(raw_hdr["dim"][4])
+        temporal_unit_code = int(raw_hdr["temporalUnitCode"])
+        temporal_unit_info = NIFTI_TEMPORAL_UNITS.get(temporal_unit_code)
+        temporal_unit_name = temporal_unit_info[0] if temporal_unit_info is not None else None
+        raw_tr = float(raw_hdr["pixdim"][4]) if len(raw_hdr["pixdim"]) > 4 else 0.0
+        tr_seconds: float | None = None
+        if (
+            temporal_unit_info is not None
+            and math.isfinite(raw_tr)
+            and raw_tr > 0.0
+        ):
+            tr_seconds = _round_val(raw_tr * temporal_unit_info[1], 6)
+        tr_note = f", TR={tr_seconds}s" if tr_seconds is not None else ""
+        raise NiftiIoError(
+            "UNSUPPORTED_FORMAT",
+            (
+                f"4D temporal/multi-volume NIfTI series (dim[4]={temporal_length}{tr_note}) "
+                "is not yet enabled; Medical Spatial fails closed rather than silently dropping timepoints or DWI volumes."
+            ),
+            details={
+                "fileName": source_file_name,
+                "ndim": ndim,
+                "dim": list(raw_hdr["dim"][: ndim + 1]),
+                "temporalLength": temporal_length,
+                "trSeconds": tr_seconds,
+                "temporalUnit": temporal_unit_name,
+                "reason": "NIFTI_4D_TEMPORAL_NOT_YET_ENABLED",
+            },
+            suggestions=[
+                "Extract a single 3D structural or reference volume (e.g. b0 or mean EPI) before importing into a 3D workspace.",
+                "For DWI diffusion gradients, preserve accompanying .bval/.bvec metadata and rotate bvecs via rotate_bvecs_by_registration after affine registration.",
+            ],
+        )
     for extra_axis in range(4, ndim + 1):
         if raw_hdr["dim"][extra_axis] > 1:
             raise NiftiIoError(
                 "UNSUPPORTED_FORMAT",
-                f"Unsupported multi-component/4D NIfTI volume (dim[{extra_axis}]={raw_hdr['dim'][extra_axis]} > 1); only 3D scalar volumes are supported.",
+                f"Unsupported multi-component NIfTI volume (dim[{extra_axis}]={raw_hdr['dim'][extra_axis]} > 1); only 3D scalar volumes are supported.",
                 details={
                     "fileName": source_file_name,
                     "dim": list(raw_hdr["dim"][: ndim + 1]),
@@ -985,11 +1033,40 @@ def parse_and_validate_nifti_header(
     linear_det_lps = _validate_invertible_affine(selected_lps, selected_transform, source_file_name)
     handedness_lps = "right-handed" if linear_det_lps > 0.0 else "left-handed"
 
-    # Compute effective physical voxel spacing (mm) from selected affine column norms
+    # Compute effective physical voxel spacing (mm), oblique angle, and affine shear diagnostics
     col_norms = [
         _norm_zero(float(np.linalg.norm(selected_lps[:3, axis])))
         for axis in range(3)
     ]
+    unit_cols = [selected_lps[:3, axis] / col_norms[axis] for axis in range(3)]
+    max_shear_cosine = _round_val(
+        max(
+            abs(float(np.dot(unit_cols[0], unit_cols[1]))),
+            abs(float(np.dot(unit_cols[0], unit_cols[2]))),
+            abs(float(np.dot(unit_cols[1], unit_cols[2]))),
+        ),
+        8,
+    )
+    is_sheared = max_shear_cosine > AFFINE_SHEAR_ORTHOGONALITY_TOLERANCE
+    oblique_angles_deg = [
+        math.degrees(math.acos(min(1.0, max(0.0, float(np.max(np.abs(u)))))))
+        for u in unit_cols
+    ]
+    oblique_angle_deg = _round_val(max(oblique_angles_deg), 6)
+    has_oblique_orientation = oblique_angle_deg > OBLIQUE_ANGLE_THRESHOLD_DEG
+
+    raw_cal_min = raw_hdr["headerCalMin"]
+    raw_cal_max = raw_hdr["headerCalMax"]
+    if (
+        math.isfinite(raw_cal_min)
+        and math.isfinite(raw_cal_max)
+        and raw_cal_max > raw_cal_min
+    ):
+        cal_min_out: float | None = _norm_zero(raw_cal_min)
+        cal_max_out: float | None = _norm_zero(raw_cal_max)
+    else:
+        cal_min_out = None
+        cal_max_out = None
 
     calibration: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
@@ -1012,6 +1089,12 @@ def parse_and_validate_nifti_header(
         "headerSclSlope": _norm_zero(raw_slope) if math.isfinite(raw_slope) else 0.0,
         "headerSclIntercept": _norm_zero(raw_inter) if math.isfinite(raw_inter) else 0.0,
         "scalingApplied": scaling_applied,
+        "calMin": cal_min_out,
+        "calMax": cal_max_out,
+        "obliqueAngleDeg": oblique_angle_deg,
+        "hasObliqueOrientation": has_oblique_orientation,
+        "maxShearCosine": max_shear_cosine,
+        "isSheared": is_sheared,
         "qformCode": qform_code,
         "sformCode": sform_code,
         "selectedTransform": selected_transform,
@@ -1562,6 +1645,28 @@ def decode_nifti_volume(
         raw_file_byte_length=raw_len,
     )
 
+    if calibration.get("isSheared"):
+        raise NiftiIoError(
+            "SPATIAL_MISMATCH",
+            (
+                f"NIfTI volume '{source_file_name}' has affine shear (max axis cosine={calibration['maxShearCosine']:.6f} "
+                f"> orthogonality tolerance {AFFINE_SHEAR_ORTHOGONALITY_TOLERANCE:.1e}). "
+                "Medical Spatial refuses to silently resample sheared volumes onto an orthogonal grid."
+            ),
+            details={
+                "fileName": source_file_name,
+                "maxShearCosine": calibration["maxShearCosine"],
+                "tolerance": AFFINE_SHEAR_ORTHOGONALITY_TOLERANCE,
+                "obliqueAngleDeg": calibration["obliqueAngleDeg"],
+                "hasObliqueOrientation": calibration["hasObliqueOrientation"],
+                "isSheared": True,
+                "reason": "AFFINE_SHEAR_EXCEEDS_TOLERANCE",
+            },
+            suggestions=[
+                "Explicitly resample the sheared volume onto an orthogonal RegularGrid prior to import so resampling provenance is recorded."
+            ],
+        )
+
     _progress(55, "decoding", "Decoding NIfTI voxel array to canonical little-endian [z, y, x].")
     raw_arr = _extract_raw_array_zyx(decompressed, internal, source_file_name)
     stored_dtype = calibration["storedDtype"]
@@ -1586,6 +1691,15 @@ def decode_nifti_volume(
         )
     scaled_min = _norm_zero(min(v0, v1))
     scaled_max = _norm_zero(max(v0, v1))
+    intensity_cal = compute_nifti_intensity_calibration(
+        canonical_arr,
+        scl_slope=eff_slope,
+        scl_inter=eff_inter,
+        cal_min=calibration.get("calMin"),
+        cal_max=calibration.get("calMax"),
+        scaled_min=scaled_min,
+        scaled_max=scaled_max,
+    )
 
     # Verify index <-> world roundtrip within 1e-4 mm
     mat_lps = internal["selectedLps"]
@@ -1675,6 +1789,8 @@ def decode_nifti_volume(
         "rawBinaryByteLength": len(array_bytes),
         "rawValueRange": {"min": raw_min, "max": raw_max},
         "scaledValueRange": {"min": scaled_min, "max": scaled_max},
+        "displayWindow": intensity_cal,
+        "intensityCalibration": intensity_cal,
         "fovBoundsLPS": fov_bounds,
         "maxRoundtripErrorMm": _norm_zero(max_rt_err),
     }
@@ -2197,6 +2313,91 @@ def _decompose_ras_affine_for_qform(
     return qfac, (sx, sy, sz), (qb, qc, qd), qoffset
 
 
+def compute_nifti_intensity_calibration(
+    arr_zyx: np.ndarray,
+    *,
+    scl_slope: float = 1.0,
+    scl_inter: float = 0.0,
+    cal_min: float | None = None,
+    cal_max: float | None = None,
+    scaled_min: float | None = None,
+    scaled_max: float | None = None,
+) -> dict[str, Any]:
+    """Compute NiiVue-style center-50% robust 2%-98% percentile windowing + NIfTI cal_min/cal_max."""
+    nz, ny, nx = (int(v) for v in arr_zyx.shape)
+
+    def _center_slice(length: int) -> slice:
+        if length < 4:
+            return slice(0, length)
+        margin = length // 4
+        return slice(margin, max(margin + 1, length - margin))
+
+    center_raw = arr_zyx[_center_slice(nz), _center_slice(ny), _center_slice(nx)]
+    center_cal = center_raw.astype(np.float64) * float(scl_slope) + float(scl_inter)
+    finite_center = center_cal[np.isfinite(center_cal)]
+
+    if scaled_min is None or scaled_max is None:
+        arr_min = float(arr_zyx.min()) * float(scl_slope) + float(scl_inter)
+        arr_max = float(arr_zyx.max()) * float(scl_slope) + float(scl_inter)
+        global_min = _norm_zero(min(arr_min, arr_max))
+        global_max = _norm_zero(max(arr_min, arr_max))
+    else:
+        global_min = _norm_zero(float(scaled_min))
+        global_max = _norm_zero(float(scaled_max))
+
+    if finite_center.size > 0:
+        c_min = float(np.min(finite_center))
+        nonzero = finite_center[np.abs(finite_center) > 1e-12]
+        zero_fraction = float(finite_center.size - nonzero.size) / float(finite_center.size)
+        # Prefer excluding dominant zero-signal air background on non-negative MRI volumes
+        # while never distorting CT HU volumes (where air is negative ~ -1024 HU).
+        sample_vals = (
+            nonzero
+            if (c_min >= -1e-6 and zero_fraction > 0.15 and nonzero.size >= 8)
+            else finite_center
+        )
+        p2, p98 = np.percentile(sample_vals, [2.0, 98.0])
+        robust_min = _round_val(float(p2), 6)
+        robust_max = _round_val(float(p98), 6)
+    else:
+        robust_min = global_min
+        robust_max = global_max
+
+    valid_cal = (
+        cal_min is not None
+        and cal_max is not None
+        and math.isfinite(float(cal_min))
+        and math.isfinite(float(cal_max))
+        and float(cal_max) > float(cal_min)
+    )
+    cal_min_out = _round_val(float(cal_min), 6) if valid_cal else None
+    cal_max_out = _round_val(float(cal_max), 6) if valid_cal else None
+
+    if valid_cal:
+        assert cal_min_out is not None and cal_max_out is not None
+        source = "cal_minmax"
+        rec_ww = max(cal_max_out - cal_min_out, 1e-6)
+        rec_wl = (cal_min_out + cal_max_out) * 0.5
+    elif robust_max > robust_min:
+        source = "robust_center50_p2_p98"
+        rec_ww = max(robust_max - robust_min, 1e-6)
+        rec_wl = (robust_min + robust_max) * 0.5
+    else:
+        source = "minmax"
+        rec_ww = max(global_max - global_min, 1.0)
+        rec_wl = (global_min + global_max) * 0.5
+
+    return {
+        "calMin": cal_min_out,
+        "calMax": cal_max_out,
+        "robustMin": robust_min,
+        "robustMax": robust_max,
+        "recommendedWindowWidth": _round_val(rec_ww, 6),
+        "recommendedWindowLevel": _round_val(rec_wl, 6),
+        "source": source,
+    }
+
+
 def write_nifti_file(
     out_path: str | pathlib.Path,
     array_zyx: np.ndarray,
@@ -2208,12 +2409,18 @@ def write_nifti_file(
     qform_ras: np.ndarray | None = None,
     sform_ras: np.ndarray | None = None,
     spatial_unit_code: int = 2,
+    temporal_unit_code: int = 0,
     scl_slope: float = 0.0,
     scl_inter: float = 0.0,
+    cal_min: float = 0.0,
+    cal_max: float = 0.0,
+    descrip: str = "",
+    dim4_length: int | None = None,
+    tr_value: float = 0.0,
     endian: str = "<",
     compress: bool | None = None,
 ) -> pathlib.Path:
-    """Write a deterministic NIfTI-1 or NIfTI-2 .nii/.nii.gz file for testing & traceable generation."""
+    """Write a deterministic NIfTI-1 or NIfTI-2 .nii/.nii.gz file for export, testing, & traceable generation."""
     target = pathlib.Path(out_path)
     if compress is None:
         compress = target.name.lower().endswith(".gz")
@@ -2233,19 +2440,38 @@ def write_nifti_file(
         raise ValueError(f"Unsupported array dtype for write_nifti_file: {array_zyx.dtype}")
     dt_code, bitpix, np_code = dtype_map[base_dtype]
 
-    nz, ny, nx = (int(v) for v in array_zyx.shape)
+    if array_zyx.ndim == 4:
+        nt, nz, ny, nx = (int(v) for v in array_zyx.shape)
+        ndim_hdr = 4
+        dim4 = nt
+    elif array_zyx.ndim == 3:
+        nz, ny, nx = (int(v) for v in array_zyx.shape)
+        if dim4_length is not None and int(dim4_length) > 1:
+            ndim_hdr = 4
+            dim4 = int(dim4_length)
+        else:
+            ndim_hdr = 3
+            dim4 = 1
+    else:
+        raise ValueError(f"write_nifti_file expects a 3D or 4D array, got ndim={array_zyx.ndim}")
+
     q_mat = (qform_ras if qform_ras is not None else affine_ras).astype(np.float64)
     s_mat = (sform_ras if sform_ras is not None else affine_ras).astype(np.float64)
     qfac, (sx, sy, sz), (qb, qc, qd), (qx, qy, qz) = _decompose_ras_affine_for_qform(q_mat)
+    xyzt_code = (int(spatial_unit_code) & 0x07) | (int(temporal_unit_code) & 0x38)
+    desc_bytes = sanitize_public_text(descrip, "").encode("ascii", errors="replace")[:80]
 
     if nifti_version == 1:
         hdr = bytearray(352)  # 348 header + 4-byte empty extension marker
         struct.pack_into(f"{endian}i", hdr, 0, 348)
-        struct.pack_into(f"{endian}8h", hdr, 40, 3, nx, ny, nz, 1, 1, 1, 1)
+        struct.pack_into(f"{endian}8h", hdr, 40, ndim_hdr, nx, ny, nz, dim4, 1, 1, 1)
         struct.pack_into(f"{endian}2h", hdr, 70, dt_code, bitpix)
-        struct.pack_into(f"{endian}8f", hdr, 76, qfac, sx, sy, sz, 0.0, 0.0, 0.0, 0.0)
+        struct.pack_into(f"{endian}8f", hdr, 76, qfac, sx, sy, sz, float(tr_value), 0.0, 0.0, 0.0)
         struct.pack_into(f"{endian}3f", hdr, 108, 352.0, float(scl_slope), float(scl_inter))
-        struct.pack_into("B", hdr, 123, spatial_unit_code & 0xFF)
+        struct.pack_into("B", hdr, 123, xyzt_code & 0xFF)
+        struct.pack_into(f"{endian}2f", hdr, 124, float(cal_max), float(cal_min))
+        if desc_bytes:
+            hdr[148 : 148 + len(desc_bytes)] = desc_bytes
         struct.pack_into(f"{endian}2h", hdr, 252, int(qform_code), int(sform_code))
         struct.pack_into(f"{endian}6f", hdr, 256, qb, qc, qd, qx, qy, qz)
         struct.pack_into(f"{endian}4f", hdr, 280, *[float(v) for v in s_mat[0, :]])
@@ -2257,16 +2483,19 @@ def write_nifti_file(
         struct.pack_into(f"{endian}i", hdr, 0, 540)
         hdr[4:12] = b"n+2\x00\r\n\x1a\n"
         struct.pack_into(f"{endian}2h", hdr, 12, dt_code, bitpix)
-        struct.pack_into(f"{endian}8q", hdr, 16, 3, nx, ny, nz, 1, 1, 1, 1)
-        struct.pack_into(f"{endian}8d", hdr, 104, qfac, sx, sy, sz, 0.0, 0.0, 0.0, 0.0)
+        struct.pack_into(f"{endian}8q", hdr, 16, ndim_hdr, nx, ny, nz, dim4, 1, 1, 1)
+        struct.pack_into(f"{endian}8d", hdr, 104, qfac, sx, sy, sz, float(tr_value), 0.0, 0.0, 0.0)
         struct.pack_into(f"{endian}q", hdr, 168, 544)
         struct.pack_into(f"{endian}2d", hdr, 176, float(scl_slope), float(scl_inter))
+        struct.pack_into(f"{endian}2d", hdr, 192, float(cal_max), float(cal_min))
+        if desc_bytes:
+            hdr[240 : 240 + len(desc_bytes)] = desc_bytes
         struct.pack_into(f"{endian}2i", hdr, 344, int(qform_code), int(sform_code))
         struct.pack_into(f"{endian}6d", hdr, 352, qb, qc, qd, qx, qy, qz)
         struct.pack_into(f"{endian}4d", hdr, 400, *[float(v) for v in s_mat[0, :]])
         struct.pack_into(f"{endian}4d", hdr, 432, *[float(v) for v in s_mat[1, :]])
         struct.pack_into(f"{endian}4d", hdr, 464, *[float(v) for v in s_mat[2, :]])
-        struct.pack_into(f"{endian}i", hdr, 500, int(spatial_unit_code))
+        struct.pack_into(f"{endian}i", hdr, 500, xyzt_code)
     else:
         raise ValueError(f"nifti_version must be 1 or 2, got {nifti_version}")
 
@@ -2282,6 +2511,318 @@ def write_nifti_file(
     else:
         _atomic_write_bytes(target, full_bytes)
     return target
+
+
+def export_nifti_volume(
+    payload: dict[str, Any],
+    *,
+    emit_progress: Callable[[int, str, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Export a pinned 3D volume as lossless NIfTI-1/NIfTI-2 (.nii.gz or .nii) with LPS->RAS+ verification."""
+    if not isinstance(payload, dict):
+        raise NiftiIoError("INVALID_ARGUMENT", "export.volumeNifti payload must be a JSON object.")
+    try:
+        check_schema_version(payload, SCHEMA_VERSION)
+        grid = validate_regular_grid(payload.get("grid"))
+    except GeometryValidationError as exc:
+        raise NiftiIoError(exc.code, exc.message, details=exc.details) from exc
+
+    export_id = str(payload.get("exportId") or "").strip()
+    if not export_id:
+        raise NiftiIoError("INVALID_ARGUMENT", "exportId must be a non-empty string.")
+    compression = str(payload.get("compression") or "gzip").strip()
+    if compression not in ("gzip", "none"):
+        raise NiftiIoError("UNSUPPORTED_FORMAT", f"Unsupported NIfTI compression '{compression}'.")
+    nifti_version_str = str(payload.get("niftiVersion") or "nifti-1").strip()
+    if nifti_version_str not in ("nifti-1", "nifti-2"):
+        raise NiftiIoError("UNSUPPORTED_FORMAT", f"Unsupported NIfTI version '{nifti_version_str}'.")
+    nifti_version_int = 1 if nifti_version_str == "nifti-1" else 2
+
+    allowed_in = payload.get("allowedInputRoot")
+    allowed_out = payload.get("allowedOutputRoot")
+    vol_path = _resolve_authorized_path(
+        payload.get("volumeBinaryPath"),
+        allowed_root=allowed_in,
+        label="volumeBinaryPath",
+    )
+    output_dir = _resolve_authorized_path(
+        payload.get("outputDir"),
+        allowed_root=allowed_out,
+        label="outputDir",
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if is_cancelled is not None and is_cancelled():
+        raise NiftiIoError("CANCELLED", "export.volumeNifti was cancelled before reading volume.")
+
+    if not vol_path.exists() or not vol_path.is_file():
+        raise NiftiIoError(
+            "CORRUPT_ASSET",
+            "Source volume binary asset is missing from immutable storage.",
+            details={"reason": "MISSING_VOLUME_ASSET"},
+        )
+
+    nx, ny, nz = (int(v) for v in grid["dimensionsXYZ"])
+    dtype_name = str(grid["dtype"])
+    dtype_to_le: dict[str, tuple[str, int]] = {
+        "uint8": ("<u1", 1),
+        "int16": ("<i2", 2),
+        "uint16": ("<u2", 2),
+        "float32": ("<f4", 4),
+    }
+    if dtype_name not in dtype_to_le:
+        raise NiftiIoError("UNSUPPORTED_FORMAT", f"Unsupported volume dtype '{dtype_name}'.")
+    le_dtype, bpp = dtype_to_le[dtype_name]
+    expected_bytes = nx * ny * nz * bpp
+    actual_bytes = int(vol_path.stat().st_size)
+    if actual_bytes != expected_bytes:
+        raise NiftiIoError(
+            "CORRUPT_ASSET",
+            f"Volume binary byte length ({actual_bytes}) does not match expected {expected_bytes}.",
+            details={"reason": "VOLUME_BYTE_LENGTH_MISMATCH"},
+        )
+
+    from .spatial_compute import resolve_worker_memory_budget
+
+    budget_bytes, reserved_bytes, available_heavy, _ = resolve_worker_memory_budget(
+        payload.get("limits")
+    )
+    estimated_bytes = max(262_144, expected_bytes * 3 + 262_144)
+    if estimated_bytes > available_heavy:
+        raise NiftiIoError(
+            "LIMIT_EXCEEDED",
+            f"export.volumeNifti estimated {estimated_bytes} bytes exceeds available heavy worker budget ({available_heavy} bytes).",
+            details={
+                "reason": "RESOURCE_BUDGET_EXCEEDED",
+                "estimatedBytes": estimated_bytes,
+                "budgetBytes": budget_bytes,
+                "reservedInteractiveBytes": reserved_bytes,
+                "availableHeavyBytes": available_heavy,
+            },
+        )
+
+    if emit_progress is not None:
+        emit_progress(15, "reading", "Loading pinned volume binary and LPS spatial grid.")
+
+    raw_bytes = vol_path.read_bytes()
+    arr_zyx = np.frombuffer(raw_bytes, dtype=le_dtype).reshape((nz, ny, nx))
+
+    raw_slope = payload.get("rescaleSlope")
+    raw_inter = payload.get("rescaleIntercept")
+    scl_slope = float(raw_slope) if raw_slope is not None and math.isfinite(float(raw_slope)) and float(raw_slope) != 0.0 else 1.0
+    scl_inter = float(raw_inter) if raw_inter is not None and math.isfinite(float(raw_inter)) else 0.0
+
+    out_arr = arr_zyx
+    out_dtype_name = dtype_name
+    raw_slice_rescale = payload.get("sliceRescale")
+    if isinstance(raw_slice_rescale, list) and len(raw_slice_rescale) > 0:
+        slopes = np.full(nz, scl_slope, dtype=np.float64)
+        inters = np.full(nz, scl_inter, dtype=np.float64)
+        for entry in raw_slice_rescale:
+            if not isinstance(entry, dict):
+                continue
+            zi = entry.get("zIndex")
+            sl = entry.get("slope")
+            ic = entry.get("intercept")
+            if _is_strict_int(zi) and 0 <= zi < nz and sl is not None and ic is not None:
+                slopes[zi] = float(sl)
+                inters[zi] = float(ic)
+        if np.allclose(slopes, slopes[0], rtol=0.0, atol=1e-12) and np.allclose(inters, inters[0], rtol=0.0, atol=1e-12):
+            scl_slope = _norm_zero(float(slopes[0]))
+            scl_inter = _norm_zero(float(inters[0]))
+        else:
+            # Per-slice varying rescale: materialize calibrated float32 so no slice loses calibration!
+            out_arr = np.ascontiguousarray(
+                (arr_zyx.astype(np.float64) * slopes[:, None, None] + inters[:, None, None]).astype(np.float32),
+                dtype="<f4",
+            )
+            out_dtype_name = "float32"
+            scl_slope = 1.0
+            scl_inter = 0.0
+
+    raw_cal_min = payload.get("calMin")
+    raw_cal_max = payload.get("calMax")
+    has_cal = (
+        raw_cal_min is not None
+        and raw_cal_max is not None
+        and math.isfinite(float(raw_cal_min))
+        and math.isfinite(float(raw_cal_max))
+        and float(raw_cal_max) > float(raw_cal_min)
+    )
+    cal_min_hdr = float(raw_cal_min) if has_cal else 0.0
+    cal_max_hdr = float(raw_cal_max) if has_cal else 0.0
+
+    v2w_lps = np.asarray(grid["voxelToWorld"], dtype=np.float64).reshape((4, 4))
+    _validate_invertible_affine(v2w_lps, "voxelToWorld", "volume.nii")
+    v2w_ras = RAS_TO_LPS_4X4 @ v2w_lps
+
+    col_norms = [float(np.linalg.norm(v2w_ras[:3, i])) for i in range(3)]
+    u_cols = [v2w_ras[:3, i] / col_norms[i] for i in range(3)]
+    max_ortho_dot = max(
+        abs(float(np.dot(u_cols[0], u_cols[1]))),
+        abs(float(np.dot(u_cols[0], u_cols[2]))),
+        abs(float(np.dot(u_cols[1], u_cols[2]))),
+    )
+    has_shear = max_ortho_dot > AFFINE_SHEAR_ORTHOGONALITY_TOLERANCE
+    qform_code = 0 if has_shear else 1
+    sform_code = 1
+
+    if is_cancelled is not None and is_cancelled():
+        raise NiftiIoError("CANCELLED", "export.volumeNifti was cancelled before writing NIfTI.")
+
+    if emit_progress is not None:
+        emit_progress(50, "encoding", "Writing lossless NIfTI volume with LPS->RAS+ sform/qform.")
+
+    ext = ".nii.gz" if compression == "gzip" else ".nii"
+    media_type = "application/gzip" if compression == "gzip" else "application/octet-stream"
+    nifti_file_name = f"volume{ext}"
+    nifti_target_path = output_dir / nifti_file_name
+
+    write_nifti_file(
+        nifti_target_path,
+        out_arr,
+        v2w_ras,
+        nifti_version=nifti_version_int,
+        qform_code=qform_code,
+        sform_code=sform_code,
+        spatial_unit_code=2,
+        scl_slope=scl_slope,
+        scl_inter=scl_inter,
+        cal_min=cal_min_hdr,
+        cal_max=cal_max_hdr,
+        descrip=f"MedicalSpatial {export_id}",
+        compress=(compression == "gzip"),
+    )
+
+    if emit_progress is not None:
+        emit_progress(80, "verifying", "Verifying NIfTI header geometry and exact voxel parity.")
+
+    # Self-verify round-trip: header LPS alignment <= 1e-4 mm & exact voxel byte parity!
+    verify_grid = {**grid, "dtype": out_dtype_name}
+    inspected = inspect_nifti_header(
+        nifti_target_path,
+        reference_grid=verify_grid,
+        allowed_input_root=output_dir,
+    )
+    if not inspected.get("valid"):
+        raise NiftiIoError(
+            "WORKER_FAILED",
+            "Staged volume NIfTI failed independent header verification.",
+            details={"reason": "VOLUME_NIFTI_VERIFY_FAILED", "diagnostic": inspected.get("diagnostic")},
+        )
+    corner_delta_mm = _norm_zero(float(inspected.get("gridAlignmentMaxCornerDeltaMm") or 0.0))
+    if corner_delta_mm > INDEX_WORLD_ROUNDTRIP_TOLERANCE_MM:
+        raise NiftiIoError(
+            "SPATIAL_MISMATCH",
+            f"Exported NIfTI volume round-trip corner delta ({corner_delta_mm:.6f} mm) exceeds 1e-4 mm tolerance.",
+            details={"reason": "VOLUME_NIFTI_GEOMETRY_DRIFT", "cornerDeltaMm": corner_delta_mm},
+        )
+
+    staged_nifti_bytes = nifti_target_path.read_bytes()
+    nifti_sha = _sha256_bytes(staged_nifti_bytes)
+    decompressed_verify = (
+        gzip.decompress(staged_nifti_bytes)
+        if compression == "gzip"
+        else staged_nifti_bytes
+    )
+    vox_off = int(inspected["calibration"]["voxOffset"])
+    expected_out_bytes = np.ascontiguousarray(out_arr).tobytes(order="C")
+    readback_bytes = decompressed_verify[vox_off : vox_off + len(expected_out_bytes)]
+    if readback_bytes != expected_out_bytes:
+        raise NiftiIoError(
+            "WORKER_FAILED",
+            "Exported NIfTI volume failed exact byte-for-byte voxel parity verification.",
+            details={"reason": "VOLUME_NIFTI_VOXEL_PARITY_MISMATCH"},
+        )
+
+    spatial_summary = {
+        "coordinateSystem": "LPS",
+        "niftiCoordinateSystem": "RAS+",
+        "rasToLpsConversion": "diag(-1,-1,1,1)",
+        "unit": "mm",
+        "frameId": str(grid["spatial"]["frameId"]),
+        **(
+            {"dicomFrameOfReferenceUID": str(grid["spatial"]["dicomFrameOfReferenceUID"])}
+            if grid["spatial"].get("dicomFrameOfReferenceUID")
+            else {}
+        ),
+        "dimensionsXYZ": [nx, ny, nz],
+        "voxelToWorld": _mat_to_list(v2w_lps),
+        "voxelToWorldRas": _mat_to_list(v2w_ras),
+        "spacingMm": [_norm_zero(v) for v in col_norms],
+        "hasShear": has_shear,
+        "qformCode": qform_code,
+        "sformCode": sform_code,
+        "qformOmittedDueToShear": has_shear,
+    }
+
+    manifest_file_name = "volume-export-manifest.json"
+    manifest = {
+        "schemaVersion": SCHEMA_VERSION,
+        "format": "nifti-volume-v1",
+        "exportId": export_id,
+        "nonClinicalNotice": str(payload.get("nonClinicalNotice") or ""),
+        "sourceVolume": payload["sourceVolume"],
+        "approvalStatus": payload["approvalStatus"],
+        "spatial": spatial_summary,
+        "dtype": out_dtype_name,
+        "sclSlope": _norm_zero(scl_slope),
+        "sclIntercept": _norm_zero(scl_inter),
+        "calMin": _norm_zero(cal_min_hdr) if has_cal else None,
+        "calMax": _norm_zero(cal_max_hdr) if has_cal else None,
+        "modality": payload.get("modality"),
+        "intensityUnit": payload.get("intensityUnit"),
+        "niftiFile": {
+            "fileName": nifti_file_name,
+            "sha256": nifti_sha,
+            "byteLength": len(staged_nifti_bytes),
+            "mediaType": media_type,
+            "compression": compression,
+            "niftiVersion": nifti_version_str,
+            "verifiedCornerMaxDeltaMm": _round_val(corner_delta_mm, 8),
+            "verifiedExactVoxelParity": True,
+        },
+        "provenance": payload["provenance"],
+    }
+
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    manifest_sha = _atomic_write_bytes(output_dir / manifest_file_name, manifest_bytes)
+
+    staged_files = [
+        {
+            "fileName": nifti_file_name,
+            "role": "nifti-volume",
+            "sha256": nifti_sha,
+            "byteLength": len(staged_nifti_bytes),
+            "mediaType": media_type,
+        },
+        {
+            "fileName": manifest_file_name,
+            "role": "nifti-volume-manifest",
+            "sha256": manifest_sha,
+            "byteLength": len(manifest_bytes),
+            "mediaType": "application/json",
+        },
+    ]
+
+    if emit_progress is not None:
+        emit_progress(100, "staged", "Lossless NIfTI volume exported and verified.")
+
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "status": "ok",
+        "exportId": export_id,
+        "spatial": spatial_summary,
+        "niftiFileName": nifti_file_name,
+        "niftiSha256": nifti_sha,
+        "niftiByteLength": len(staged_nifti_bytes),
+        "manifestFileName": manifest_file_name,
+        "manifestSha256": manifest_sha,
+        "manifestByteLength": len(manifest_bytes),
+        "manifest": manifest,
+        "stagedFiles": staged_files,
+    }
 
 
 def _slugify_label(label: str) -> str:

@@ -720,7 +720,14 @@ export function registerBuiltinNiftiImportOperations(
                 rawBinarySha256: decoded.rawBinarySha256,
                 rescaleSlope: cal.sclSlope,
                 rescaleIntercept: cal.sclIntercept,
+                ...(input.modality ? { modality: input.modality } : {}),
                 ...(input.intensityUnit ? { intensityUnit: input.intensityUnit } : {}),
+                ...(decoded.displayWindow
+                  ? { displayWindow: decoded.displayWindow }
+                  : {}),
+                ...(decoded.intensityCalibration
+                  ? { intensityCalibration: decoded.intensityCalibration }
+                  : {}),
                 rawValueRange: decoded.rawValueRange,
                 scaledValueRange: decoded.scaledValueRange,
                 fovBoundsLPS: decoded.fovBoundsLPS,
@@ -749,6 +756,16 @@ export function registerBuiltinNiftiImportOperations(
             rawDatatype: cal.rawDatatype,
             sclSlope: cal.sclSlope,
             sclIntercept: cal.sclIntercept,
+            ...(input.modality ? { modality: input.modality } : {}),
+            ...(input.intensityUnit !== undefined
+              ? { intensityUnit: input.intensityUnit }
+              : {}),
+            ...(decoded.displayWindow
+              ? { displayWindow: decoded.displayWindow }
+              : {}),
+            ...(decoded.intensityCalibration
+              ? { intensityCalibration: decoded.intensityCalibration }
+              : {}),
             voxelToWorld: cal.voxelToWorld,
             dimensionsXYZ: cal.dimensionsXYZ,
             rawValueRange: decoded.rawValueRange,

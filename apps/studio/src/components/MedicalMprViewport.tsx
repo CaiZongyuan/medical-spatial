@@ -36,10 +36,12 @@ import {
   computePointRoiBoundsLPS,
   computeViewportDrawRect,
   describePlaneGeometry,
+  formatIntensityReadout,
   getSliceIndexForPlane,
   isCommentAnchorTool,
   isContourTool,
   isDistanceTool,
+  isHuIntensityStudy,
   mapImagePixelToLocalPoint,
   mapLocalPointToImagePixel,
   parseHexColorRgb,
@@ -130,6 +132,8 @@ export interface MedicalMprViewportProps {
   readonly pan: readonly [number, number]
   readonly windowWidth: number
   readonly windowLevel: number
+  readonly modality?: string | null
+  readonly intensityUnit?: string | null
   readonly brushRadiusMm: number
   readonly segmentationRef: ArtifactRef | null
   readonly selectedSegmentId: string | null
@@ -233,6 +237,8 @@ export function MedicalMprViewport({
   pan,
   windowWidth,
   windowLevel,
+  modality = "CT",
+  intensityUnit,
   brushRadiusMm,
   segmentationRef,
   selectedSegmentId,
@@ -523,7 +529,7 @@ export function MedicalMprViewport({
         const img = offCtx.createImageData(planeDesc.width, planeDesc.height)
         const rgba = img.data
         const low = windowLevel - windowWidth / 2
-        const invW = 255 / Math.max(1, windowWidth)
+        const invW = 255 / Math.max(1e-6, windowWidth)
 
         for (let i = 0; i < hu.length; i += 1) {
           const raw = (hu[i] - low) * invW
@@ -1755,9 +1761,16 @@ export function MedicalMprViewport({
       return
     }
     if (drag.mode === "window-level") {
-      const nextWW = Math.max(10, Math.min(4000, Math.round(drag.startWW + dx * 2)))
-      const nextWL = Math.max(-1000, Math.min(2000, Math.round(drag.startWL - dy * 2)))
-      onWindowLevelChange(nextWW, nextWL)
+      if (isHuIntensityStudy(intensityUnit, modality)) {
+        const nextWW = Math.max(10, Math.min(4000, Math.round(drag.startWW + dx * 2)))
+        const nextWL = Math.max(-1000, Math.min(2000, Math.round(drag.startWL - dy * 2)))
+        onWindowLevelChange(nextWW, nextWL)
+      } else {
+        const step = Math.max(1e-4, Math.abs(drag.startWW) / 200)
+        const nextWW = Math.max(1e-6, drag.startWW + dx * 2 * step)
+        const nextWL = drag.startWL - dy * 2 * step
+        onWindowLevelChange(nextWW, nextWL)
+      }
       return
     }
     if (drag.mode === "crosshair") {
@@ -1866,18 +1879,23 @@ export function MedicalMprViewport({
   const isVolumeHydrated = store.isVolumeReady()
   const isSliceAvailable = store.extractPlaneHu(plane, sliceIndex) !== null
 
-  // Real-time hover HU + LPS mm readout (Core radiology ergonomics)
+  // Real-time hover calibrated intensity + LPS mm readout (HU for CT, modality unit for MRI/non-HU)
   const hoverTelemetry = React.useMemo(() => {
     if (!hoverPixel) return null
     const huSlice = store.extractPlaneHu(plane, sliceIndex)
     if (!huSlice) return null
     const u = Math.max(0, Math.min(planeDesc.width - 1, Math.round(hoverPixel[0])))
     const v = Math.max(0, Math.min(planeDesc.height - 1, Math.round(hoverPixel[1])))
-    const huVal = huSlice[v * planeDesc.width + u]
-    if (!Number.isFinite(huVal)) return null
+    const rawVal = huSlice[v * planeDesc.width + u]
+    if (!Number.isFinite(rawVal)) return null
     const lps = planePixelToWorldLPS(store.grid, plane, sliceIndex, u, v)
-    return { hu: Math.round(huVal), lps }
-  }, [hoverPixel, store, plane, sliceIndex, planeDesc.width, planeDesc.height])
+    return {
+      hu: Math.round(rawVal),
+      value: rawVal,
+      formattedValue: formatIntensityReadout(rawVal, intensityUnit, modality),
+      lps,
+    }
+  }, [hoverPixel, store, plane, sliceIndex, planeDesc.width, planeDesc.height, intensityUnit, modality])
 
   return (
     <div
@@ -1951,7 +1969,10 @@ export function MedicalMprViewport({
         className="pointer-events-none absolute top-2 right-2 flex flex-col items-end gap-0.5 rounded bg-black/65 px-2 py-1 font-mono text-[10px] leading-tight text-medical-canvas-fg"
         data-testid={`hud-topright-${plane}`}
       >
-        <div>W/L {windowWidth}/{windowLevel}</div>
+        <div>
+          W/L {Math.abs(windowWidth) < 10 ? windowWidth.toFixed(2) : Math.round(windowWidth)}/
+          {Math.abs(windowWidth) < 10 ? windowLevel.toFixed(2) : Math.round(windowLevel)}
+        </div>
         <div className="text-medical-canvas-muted">{Math.round(zoom * 100)}%</div>
       </div>
 
@@ -1989,7 +2010,7 @@ export function MedicalMprViewport({
           className="pointer-events-none absolute bottom-2 left-2 max-w-[46%] truncate rounded bg-black/70 px-2 py-1 font-mono text-[10px] text-medical-canvas-fg"
           data-testid={`hud-hover-hu-${plane}`}
         >
-          <span className="font-semibold text-warm-clay">{hoverTelemetry.hu} HU</span>
+          <span className="font-semibold text-warm-clay">{hoverTelemetry.formattedValue}</span>
           <span className="ml-1.5 text-medical-canvas-muted">
             ({hoverTelemetry.lps[0].toFixed(0)}, {hoverTelemetry.lps[1].toFixed(0)}, {hoverTelemetry.lps[2].toFixed(0)})
           </span>

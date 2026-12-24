@@ -212,6 +212,24 @@ export const AI_MODEL_CATALOG: readonly AiModelCatalogSpec[] = [
     vramRequiredMb: 4096,
     providerId: "uv-python",
   },
+  {
+    id: "fsl_bet",
+    category: "neuro",
+    organLabel: "脑部 · MRI 脑提取 (FSL BET)",
+    modality: "MR",
+    defaultLabel: "FSL BET 脑组织提取 (外部非商业 CLI)",
+    taskId: 0,
+    requiredDatasets: [],
+    outputs: ["brain"],
+    description:
+      "调用用户自行安装的外部 FSL BET（Linux/macOS 或 Windows WSL2）提取 3D T1 MRI 脑掩膜，经全卷格网校验后作为待审候选进入 Core",
+    license: "FSL Academic / Non-Commercial License (External User-Installed Binary — Not Bundled)",
+    nonCommercial: true,
+    estimatedSecondsGpu: 8,
+    estimatedSecondsCpu: 8,
+    vramRequiredMb: 0,
+    providerId: "external-cli",
+  },
 ] as const
 
 export const AI_BACKEND_DEFAULTS: ReadonlyArray<{
@@ -267,6 +285,7 @@ export interface AiProviderAvailability {
   readonly freeVramMb?: number | null
   readonly totalVramMb?: number | null
   readonly installAiHint?: string
+  readonly configuredToolIds?: readonly string[]
   readonly datasetChecksByModelId?: Readonly<
     Record<string, readonly AiDatasetWeightCheck[]>
   >

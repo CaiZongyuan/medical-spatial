@@ -410,8 +410,19 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
       const checks =
         uvAvail?.datasetChecksByModelId?.[spec.id] ??
         spec.requiredDatasets.map((d) => ({ ...d, ready: false, sha256: null }))
-      // Composite weight check: ALL required datasets MUST be ready!
-      const weightsReady = checks.length > 0 && checks.every((c) => c.ready)
+      const providerAvail = availById.get(spec.providerId)
+      const isExternalCli = spec.providerId === "external-cli"
+      const externalToolReady = Boolean(
+        providerAvail?.configuredToolIds?.includes(spec.id),
+      )
+      // Composite weight check: ALL required datasets MUST be ready for uv-python;
+      // external-cli tools have no bundled weights and rely on explicit operator configuration.
+      const weightsReady = isExternalCli
+        ? externalToolReady
+        : checks.length > 0 && checks.every((c) => c.ready)
+      const runtimeReady = isExternalCli
+        ? externalToolReady
+        : runtime.totalsegmentatorInstalled
       return {
         id: spec.id,
         category: spec.category,
@@ -435,7 +446,7 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
         estimatedSecondsCpu: spec.estimatedSecondsCpu,
         vramRequiredMb: spec.vramRequiredMb,
         weightsReady,
-        runtimeReady: runtime.totalsegmentatorInstalled,
+        runtimeReady,
         providerId: spec.providerId,
       }
     }).filter((m) => includeDisabled || m.enabled)
