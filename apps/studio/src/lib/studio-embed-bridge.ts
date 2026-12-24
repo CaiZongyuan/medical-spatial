@@ -258,6 +258,7 @@ export class StudioEmbedBridge {
 
   private lastDirtySignature: string | null = null
   private lastFrameSignature: string | null = null
+  private pendingOpenRequestId: string | undefined = undefined
 
   private readonly boundOnMessage: (event: MessageEvent) => void
 
@@ -367,7 +368,9 @@ export class StudioEmbedBridge {
     ].join("|")
     if (sig === this.lastFrameSignature) return false
     this.lastFrameSignature = sig
-    return this.postToParent("frameShown", payload)
+    const openRequestId = this.pendingOpenRequestId
+    this.pendingOpenRequestId = undefined
+    return this.postToParent("frameShown", payload, openRequestId)
   }
 
   resetFrameSignature(): void {
@@ -408,6 +411,9 @@ export class StudioEmbedBridge {
 
   emitError(payload: EmbedErrorPayload, requestId?: string): boolean {
     if (this.disposed) return false
+    if (payload.commandType === "open") {
+      this.pendingOpenRequestId = undefined
+    }
     return this.postToParent(
       "error",
       {
@@ -423,6 +429,7 @@ export class StudioEmbedBridge {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.pendingOpenRequestId = undefined
     this.targetWindow.removeEventListener("message", this.boundOnMessage)
   }
 
@@ -503,18 +510,77 @@ export class StudioEmbedBridge {
       return
     }
 
-    if (commandType === "operate" && this.handlers.operate && requestId) {
+    if (commandType === "operate" && this.handlers.operate) {
       const action = payloadObj.action
-      const fail = () => this.emitError({ code: "INVALID_ARGUMENT", message: "Study operation unavailable.", retryable: false, commandType }, requestId)
-      if (typeof action !== "string" || this.handlers.getUnsavedState().dirty ||
-          (this.readOnly && (action === "volume" || action === "reconstruct"))) {
-        fail()
+      if (typeof action !== "string" || !action.trim()) {
+        this.emitError(
+          {
+            code: "INVALID_ARGUMENT",
+            message: 'Embed command "operate" requires a non-empty string "action".',
+            retryable: false,
+            commandType,
+          },
+          requestId,
+        )
         return
       }
-      void this.handlers.operate(action).then(result => {
-        if (result) this.postToParent("operationResult", result, requestId)
-        else fail()
-      }, fail)
+      if (this.readOnly && (action === "volume" || action === "reconstruct")) {
+        this.emitError(
+          {
+            code: "PERMISSION_DENIED",
+            message: `Study operation "${action}" is disabled in read-only embed mode.`,
+            retryable: false,
+            commandType,
+          },
+          requestId,
+        )
+        return
+      }
+      if (this.handlers.getUnsavedState().dirty) {
+        this.emitError(
+          {
+            code: "UNSAVED_CHANGES",
+            message: "Save or discard unsaved changes before running study operations.",
+            retryable: true,
+            commandType,
+          },
+          requestId,
+        )
+        return
+      }
+      this.acceptedCommandCount += 1
+      void Promise.resolve(this.handlers.operate(action)).then(
+        (result) => {
+          if (this.disposed) return
+          if (result) {
+            this.postToParent("operationResult", result, requestId)
+          } else {
+            this.emitError(
+              {
+                code: "INVALID_ARGUMENT",
+                message: "Study operation unavailable.",
+                retryable: false,
+                commandType,
+              },
+              requestId,
+            )
+          }
+        },
+        (err) => {
+          if (this.disposed) return
+          const code =
+            err && typeof err === "object" && "code" in err && typeof err.code === "string"
+              ? err.code
+              : "INTERNAL_ERROR"
+          const message =
+            err instanceof Error
+              ? err.message
+              : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+                ? err.message
+                : "Study operation failed."
+          this.emitError({ code, message, retryable: false, commandType }, requestId)
+        },
+      )
       return
     }
 
@@ -640,6 +706,7 @@ export class StudioEmbedBridge {
 
       this.acceptedCommandCount += 1
       this.lastFrameSignature = null
+      this.pendingOpenRequestId = requestId
       Promise.resolve(
         this.handlers.onOpen(openPayload, { sessionId: this.sessionId, requestId }),
       ).catch((err) => {

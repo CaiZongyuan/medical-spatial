@@ -979,6 +979,12 @@ async function main() {
 
     const studioBundleTgz = join(webReleaseDir, "web", "studio-web-bundle-v1.0.tar.gz")
     const embedHostTgz = join(webReleaseDir, "examples", "embed-host-v1.0.tar.gz")
+    const hostSdkTgz = findSingleFile(
+      join(webReleaseDir, "npm"),
+      (f) => f.startsWith("medical-spatial-host-") && f.endsWith(".tgz"),
+      "@medical-spatial/host tgz",
+    )
+    assert(existsSync(hostSdkTgz), "Missing @medical-spatial/host tarball in Web release")
     const unpackedStudioEntries = extractTarGzSafe(studioBundleTgz, cleanStudioUnpack)
     const unpackedEmbedEntries = extractTarGzSafe(embedHostTgz, cleanEmbedUnpack)
     const cleanStudioWebDir = join(cleanStudioUnpack, "studio-web-v1.0")

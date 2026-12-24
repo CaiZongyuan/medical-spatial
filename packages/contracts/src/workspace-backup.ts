@@ -17,7 +17,7 @@ export const WORKSPACE_BACKUP_FILE_EXTENSION = ".msbackup.tar" as const
 export const WORKSPACE_BACKUP_MANIFEST_PATH = "backup-manifest.json" as const
 export const WORKSPACE_BACKUP_SQLITE_PATH = "core.sqlite" as const
 export const WORKSPACE_BACKUP_MIN_COMPATIBLE_SCHEMA_VERSION = 1 as const
-export const WORKSPACE_BACKUP_MAX_COMPATIBLE_SCHEMA_VERSION = 10 as const
+export const WORKSPACE_BACKUP_MAX_COMPATIBLE_SCHEMA_VERSION = 11 as const
 export const WORKSPACE_BACKUP_NON_CLINICAL_NOTICE = EXPORT_NON_CLINICAL_NOTICE
 
 export const WorkspaceBackupAssetEntrySchema = z.looseObject({

@@ -37,6 +37,7 @@ import {
   sha256File,
 } from "./core-release-lib.mjs"
 import {
+  WEB_HOST_NPM_PACKAGES,
   WEB_OPTIONAL_NPM_PACKAGES,
   WEB_RELEASE_NAME,
   WEB_RELEASE_PROFILE,
@@ -88,6 +89,7 @@ function inspectNpmTarball(tgzPath) {
   const tarBuf = gunzipSync(readFileSync(tgzPath))
   const entries = []
   let packageJson = null
+  const textFiles = new Map()
   let offset = 0
 
   while (offset + 512 <= tarBuf.length) {
@@ -106,17 +108,19 @@ function inspectNpmTarball(tgzPath) {
       entries.push(entryName)
       if (entryName === "package/package.json") {
         packageJson = JSON.parse(tarBuf.subarray(dataStart, dataEnd).toString("utf8"))
+      } else if (entryName.startsWith("package/dist/") && entryName.endsWith(".js")) {
+        textFiles.set(entryName, tarBuf.subarray(dataStart, dataEnd).toString("utf8"))
       }
     }
 
     offset = dataStart + Math.ceil(size / 512) * 512
   }
 
-  return { entries, packageJson }
+  return { entries, packageJson, textFiles }
 }
 
-function verifyPackedOptionalAgentTarball(pkgMeta, tgzPath) {
-  const { entries, packageJson } = inspectNpmTarball(tgzPath)
+function verifyPackedWebNpmTarball(pkgMeta, tgzPath) {
+  const { entries, packageJson, textFiles } = inspectNpmTarball(tgzPath)
   if (!packageJson) {
     throw new Error(`Packed tarball ${tgzPath} is missing package/package.json`)
   }
@@ -137,6 +141,19 @@ function verifyPackedOptionalAgentTarball(pkgMeta, tgzPath) {
   const hasDistDts = entries.some((e) => e.startsWith("package/dist/") && e.endsWith(".d.ts"))
   if (!hasDistJs || !hasDistDts) {
     throw new Error(`Tarball ${pkgMeta.name} is missing compiled dist/*.js or dist/*.d.ts`)
+  }
+  for (const reqEntry of pkgMeta.requiredDistEntries ?? []) {
+    if (!entries.includes(reqEntry)) {
+      throw new Error(`Tarball ${pkgMeta.name} is missing required compiled entry: ${reqEntry}`)
+    }
+  }
+  if (pkgMeta.name === "@medical-spatial/host") {
+    const runtimeJs = textFiles.get("package/dist/runtime.js") ?? ""
+    if (runtimeJs.includes("studio-worker.mjs")) {
+      throw new Error(
+        `Tarball ${pkgMeta.name} dist/runtime.js must not reference monorepo scripts/studio-worker.mjs`,
+      )
+    }
   }
   const leakedSource = entries.filter(
     (e) => e.startsWith("package/src/") || e.startsWith("package/tests/"),
@@ -189,6 +206,8 @@ export async function buildWebRelease(options = {}) {
   if (shouldBuild) {
     runCmd("pnpm", [
       "--filter",
+      "@medical-spatial/host",
+      "--filter",
       "@medical-spatial/agent-sdk",
       "--filter",
       "@medical-spatial/agent-sdk-ui",
@@ -208,7 +227,7 @@ export async function buildWebRelease(options = {}) {
   if (!existsSync(join(embedHostDir, "embed-host.mjs"))) {
     throw new Error(`Missing standalone embed-host example (${embedHostDir}).`)
   }
-  for (const pkg of WEB_OPTIONAL_NPM_PACKAGES) {
+  for (const pkg of [...WEB_HOST_NPM_PACKAGES, ...WEB_OPTIONAL_NPM_PACKAGES]) {
     const distDir = join(REPO_ROOT, pkg.relDir, "dist")
     if (!existsSync(distDir)) {
       throw new Error(
@@ -270,8 +289,12 @@ export async function buildWebRelease(options = {}) {
     entryCount: embedTarInfo.entryCount,
   })
 
-  // 3. Pack optional Shared Agent SDK packages (`pnpm pack`)
-  for (const pkg of WEB_OPTIONAL_NPM_PACKAGES) {
+  // 3. Pack Host SDK + optional Shared Agent SDK packages (`pnpm pack`)
+  const npmDeliverables = [
+    ...WEB_HOST_NPM_PACKAGES.map((pkg) => ({ ...pkg, kind: "host-npm-tarball" })),
+    ...WEB_OPTIONAL_NPM_PACKAGES.map((pkg) => ({ ...pkg, kind: "optional-npm-tarball" })),
+  ]
+  for (const pkg of npmDeliverables) {
     const pkgDir = join(REPO_ROOT, pkg.relDir)
     const beforeFiles = new Set(readdirSync(npmOutDir))
     runCmd("pnpm", ["pack", "--pack-destination", npmOutDir], { cwd: pkgDir })
@@ -281,10 +304,10 @@ export async function buildWebRelease(options = {}) {
       throw new Error(`pnpm pack did not emit a .tgz for ${pkg.name}`)
     }
     const tgzPath = join(npmOutDir, tgzName)
-    const verified = verifyPackedOptionalAgentTarball(pkg, tgzPath)
+    const verified = verifyPackedWebNpmTarball(pkg, tgzPath)
     const digest = sha256File(tgzPath)
     releaseArtifacts.push({
-      kind: "optional-npm-tarball",
+      kind: pkg.kind,
       packageName: pkg.name,
       version: verified.version,
       scope: pkg.scope,

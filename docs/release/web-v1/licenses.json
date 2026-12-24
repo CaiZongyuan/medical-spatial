@@ -4,10 +4,10 @@
   "releaseVersion": "0.1.0",
   "releaseProfile": "studio-web-v1",
   "auditSummary": {
-    "totalComponents": 189,
-    "firstPartyWebCount": 4,
+    "totalComponents": 208,
+    "firstPartyWebCount": 5,
     "firstPartyCoreRefCount": 4,
-    "thirdPartyCount": 181,
+    "thirdPartyCount": 199,
     "unknownLicenseCount": 0,
     "unknownLicensePackages": [],
     "strongCopyleftCount": 0,
@@ -18,9 +18,10 @@
       "Apache-2.0": 6,
       "BlueOak-1.0.0": 1,
       "BSD-3-Clause": 4,
+      "BSL-1.0": 1,
       "CC-BY-4.0": 1,
-      "ISC": 19,
-      "MIT": 141,
+      "ISC": 21,
+      "MIT": 157,
       "MPL-2.0": 12,
       "OFL-1.1": 1,
       "Python-2.0": 1
@@ -57,6 +58,15 @@
       "spdxLicense": "MIT"
     },
     {
+      "name": "@babel/runtime-corejs3",
+      "version": "7.29.2",
+      "purl": "pkg:npm/%40babel/runtime-corejs3@7.29.2",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
       "name": "@cornerstonejs/calculate-suv",
       "version": "1.0.3",
       "purl": "pkg:npm/%40cornerstonejs/calculate-suv@1.0.3",
@@ -78,6 +88,15 @@
       "name": "@cornerstonejs/metadata",
       "version": "5.29.5",
       "purl": "pkg:npm/%40cornerstonejs/metadata@5.29.5",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@cornerstonejs/tools",
+      "version": "5.29.5",
+      "purl": "pkg:npm/%40cornerstonejs/tools@5.29.5",
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "MIT",
@@ -438,6 +457,14 @@
       "purl": "pkg:npm/%40medical-spatial/contracts@0.1.0",
       "origin": "first-party-core-ref",
       "scope": "core-client-consumed-by-web",
+      "spdxLicense": "MIT"
+    },
+    {
+      "name": "@medical-spatial/host",
+      "version": "0.1.0",
+      "purl": "pkg:npm/%40medical-spatial/host@0.1.0",
+      "origin": "first-party",
+      "scope": "web-embed-host-sdk",
       "spdxLicense": "MIT"
     },
     {
@@ -815,9 +842,45 @@
       "lockfile": "pnpm-lock.yaml"
     },
     {
+      "name": "@types/d3-array",
+      "version": "3.2.1",
+      "purl": "pkg:npm/%40types/d3-array@3.2.1",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@types/d3-color",
+      "version": "3.1.3",
+      "purl": "pkg:npm/%40types/d3-color@3.1.3",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@types/d3-interpolate",
+      "version": "3.0.4",
+      "purl": "pkg:npm/%40types/d3-interpolate@3.0.4",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
       "name": "@types/node",
       "version": "24.19.5",
       "purl": "pkg:npm/%40types/node@24.19.5",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "@types/offscreencanvas",
+      "version": "2019.7.3",
+      "purl": "pkg:npm/%40types/offscreencanvas@2019.7.3",
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "MIT",
@@ -857,6 +920,15 @@
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "Apache-2.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "adm-zip",
+      "version": "0.5.17",
+      "purl": "pkg:npm/adm-zip@0.5.17",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
       "lockfile": "pnpm-lock.yaml"
     },
     {
@@ -932,6 +1004,15 @@
       "lockfile": "pnpm-lock.yaml"
     },
     {
+      "name": "clipper2-ts",
+      "version": "2.0.1",
+      "purl": "pkg:npm/clipper2-ts@2.0.1",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "BSL-1.0",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
       "name": "clsx",
       "version": "2.1.1",
       "purl": "pkg:npm/clsx@2.1.1",
@@ -977,12 +1058,30 @@
       "lockfile": "pnpm-lock.yaml"
     },
     {
+      "name": "core-js-pure",
+      "version": "3.52.0",
+      "purl": "pkg:npm/core-js-pure@3.52.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
       "name": "csstype",
       "version": "3.2.4",
       "purl": "pkg:npm/csstype@3.2.4",
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-array",
+      "version": "3.2.4",
+      "purl": "pkg:npm/d3-array@3.2.4",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "ISC",
       "lockfile": "pnpm-lock.yaml"
     },
     {
@@ -1007,6 +1106,15 @@
       "name": "d3-format",
       "version": "3.1.3",
       "purl": "pkg:npm/d3-format@3.1.3",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "d3-interpolate",
+      "version": "3.0.1",
+      "purl": "pkg:npm/d3-interpolate@3.0.1",
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "ISC",
@@ -1046,6 +1154,15 @@
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "ISC",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "dcmjs",
+      "version": "0.52.0",
+      "purl": "pkg:npm/dcmjs@0.52.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
       "lockfile": "pnpm-lock.yaml"
     },
     {
@@ -1175,6 +1292,15 @@
       "lockfile": "pnpm-lock.yaml"
     },
     {
+      "name": "gl-matrix",
+      "version": "3.4.4",
+      "purl": "pkg:npm/gl-matrix@3.4.4",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
       "name": "glob",
       "version": "7.2.0",
       "purl": "pkg:npm/glob@7.2.0",
@@ -1232,6 +1358,24 @@
       "name": "interpret",
       "version": "1.4.0",
       "purl": "pkg:npm/interpret@1.4.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "iota-array",
+      "version": "1.0.0",
+      "purl": "pkg:npm/iota-array@1.0.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "is-buffer",
+      "version": "1.1.6",
+      "purl": "pkg:npm/is-buffer@1.1.6",
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "MIT",
@@ -1373,6 +1517,24 @@
       "lockfile": "pnpm-lock.yaml"
     },
     {
+      "name": "lodash.clonedeep",
+      "version": "4.5.0",
+      "purl": "pkg:npm/lodash.clonedeep@4.5.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "lodash.get",
+      "version": "4.4.2",
+      "purl": "pkg:npm/lodash.get@4.4.2",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
       "name": "loglevel",
       "version": "1.9.2",
       "purl": "pkg:npm/loglevel@1.9.2",
@@ -1421,6 +1583,15 @@
       "name": "napi-windows-process-start-time",
       "version": "0.1.0",
       "purl": "pkg:npm/napi-windows-process-start-time@0.1.0",
+      "origin": "third-party",
+      "scope": "web-studio-frontend",
+      "spdxLicense": "MIT",
+      "lockfile": "pnpm-lock.yaml"
+    },
+    {
+      "name": "ndarray",
+      "version": "1.0.19",
+      "purl": "pkg:npm/ndarray@1.0.19",
       "origin": "third-party",
       "scope": "web-studio-frontend",
       "spdxLicense": "MIT",

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import {
   CORE_NODE_PACKAGES,
   CORE_SQLITE_SCHEMA_VERSION,
+  CORE_SQLITE_UPGRADE_PATH,
   FORBIDDEN_CORE_SERVER_PATTERNS,
   auditInstalledNodeModulesTree,
   buildCompatibilityMatrix,
@@ -79,7 +80,7 @@ test("committed production license inventory is complete with zero unknown or st
   assert.deepEqual(findLocalPathOrSecretLeaks(committed), [])
 })
 
-test("committed compatibility matrix aligns with SQLite v10, lockfiles, and all Core packages", () => {
+test("committed compatibility matrix aligns with SQLite v11, lockfiles, and all Core packages", () => {
   const matrixPath = join(RELEASE_DOCS_DIR, "compatibility-matrix.json")
   assert.equal(existsSync(matrixPath), true)
   const committed = JSON.parse(readFileSync(matrixPath, "utf8"))
@@ -87,7 +88,7 @@ test("committed compatibility matrix aligns with SQLite v10, lockfiles, and all 
   const live = buildCompatibilityMatrix({ repoRoot: REPO_ROOT, lockDigests })
 
   assert.equal(committed.protocolsAndSchemas.sqliteSchemaVersion, CORE_SQLITE_SCHEMA_VERSION)
-  assert.equal(committed.protocolsAndSchemas.sqliteUpgradePath, "v1 -> v10")
+  assert.equal(committed.protocolsAndSchemas.sqliteUpgradePath, CORE_SQLITE_UPGRADE_PATH)
   assert.equal(committed.protocolsAndSchemas.serviceProtocolVersion, 1)
   assert.equal(committed.protocolsAndSchemas.contractSchemaVersion, 1)
   assert.deepEqual(committed.exclusions, {
@@ -216,7 +217,7 @@ test("leak scanner and installed node_modules auditor catch forbidden inputs rel
   }
 })
 
-test("live Core upgrade migration (v1 -> v10) and actionable diagnostics for missing worker and incompatible versions", async () => {
+test("live Core upgrade migration (v1 -> v11) and actionable diagnostics for missing worker and incompatible versions", async () => {
   const serverDist = join(REPO_ROOT, "apps", "server", "dist", "index.js")
   const coreDist = join(REPO_ROOT, "packages", "core", "dist", "index.js")
   if (!existsSync(serverDist) || !existsSync(coreDist)) {
@@ -243,7 +244,7 @@ test("live Core upgrade migration (v1 -> v10) and actionable diagnostics for mis
       workspaceDir: migDir,
       workspaceId: "ws-mig-unit",
     })
-    assert.equal(v10Store.getWorkspaceInfo().sqlite.schemaUserVersion, 10)
+    assert.equal(v10Store.getWorkspaceInfo().sqlite.schemaUserVersion, CORE_SQLITE_SCHEMA_VERSION)
     assert.equal(v10Store.verifyWorkspace().ok, true)
     assert.equal(v10Store.getProject("proj-v1")?.projectId, "proj-v1")
     v10Store.close()

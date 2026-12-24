@@ -55,9 +55,9 @@ export interface StudioSettingsState {
 }
 
 export const DEFAULT_BYOK_BASE_URLS: Readonly<Record<LlmByokProviderKind, string>> = {
-  "openai-compatible": "https://api.openai.com/v1",
-  anthropic: "https://api.anthropic.com",
-  gemini: "https://generativelanguage.googleapis.com/v1beta",
+  "openai-compatible": "",
+  anthropic: "",
+  gemini: "",
   ollama: "http://127.0.0.1:11434/v1",
 }
 

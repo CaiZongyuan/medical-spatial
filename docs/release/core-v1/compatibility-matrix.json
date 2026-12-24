@@ -33,8 +33,8 @@
     "serviceProtocolVersion": 1,
     "workerProtocolVersion": 1,
     "contractSchemaVersion": 1,
-    "sqliteSchemaVersion": 10,
-    "sqliteUpgradePath": "v1 -> v10",
+    "sqliteSchemaVersion": 11,
+    "sqliteUpgradePath": "v1 -> v11",
     "projectPackageFormat": {
       "formatId": "msproj-pax-tar-v1",
       "formatVersion": "1.0.0",
@@ -170,8 +170,8 @@
       "sha256": "7594c0b9fc42dd98bc650fda5ccef61e0e1a03c73a366d0d7e99450d28247e28"
     },
     "pnpm-lock.yaml": {
-      "byteLength": 164614,
-      "sha256": "f64ce0e71f8e773a4ca98597702df5cc0afd48debcf50397a0ede318b996a45d"
+      "byteLength": 170854,
+      "sha256": "8bc889359cceeef1921511dd4e747bc8a5ba432727d0d41590191b0f1d63ae27"
     }
   },
   "releaseArtifacts": [
@@ -188,64 +188,64 @@
       "packageName": "default-case-crlm-ct-1005",
       "relativePath": "case-tools/default-case-crlm-ct-1005-manifest.json",
       "mediaType": "application/json",
-      "byteLength": 79955,
-      "sha256": "18ddd69845c513fc8ae3fb281ad40257bec1cc28081c1c3d54827282095dc33f"
+      "byteLength": 80616,
+      "sha256": "5e7fb0db6b3d5752cb6ec368a06a2bf9b164efb8c1899ae4e3d41cb19a5554c0"
     },
     {
       "kind": "case-tool",
       "packageName": "default-case-crlm-ct-1005",
       "relativePath": "case-tools/default-case-pack.mjs",
       "mediaType": "text/javascript",
-      "byteLength": 33858,
-      "sha256": "b700b3f9b669da02f2dbd745c05c8709e4561452e0bb9d436d1e9494ff333608"
+      "byteLength": 37186,
+      "sha256": "df31d6a7575b4dd9ac87c20e468876c5aadd8e1dcf827cbfc429641f25a36f9c"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/cli",
       "relativePath": "npm/medical-spatial-cli-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 95664,
-      "sha256": "0af928365f673cc98ddd7ea22795a77516d0404db514b3ed5c55e5a226989d56"
+      "byteLength": 114696,
+      "sha256": "d967bdb04e17757a1e7935d2ba5e29f82996b51e55aa3c490128ee2938a77f7a"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/contracts",
       "relativePath": "npm/medical-spatial-contracts-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 389753,
-      "sha256": "3692af633a2e4f58dbf3153a94cd8aeadcff70902e90ab871b41af28869df330"
+      "byteLength": 413050,
+      "sha256": "cca1cca064df001deff316d006cb18cd065b4aa1b1d53fb455e303e19645ca64"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/core",
       "relativePath": "npm/medical-spatial-core-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 871619,
-      "sha256": "6f1a1d61c30e3ab3721676e8bedfd40cedbead4555c59b43f520ae60210fa404"
+      "byteLength": 884239,
+      "sha256": "59ea2dedd6fe901c096112707541f1b01cee8ccec50d58b2265597ae6238ad4f"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/imaging",
       "relativePath": "npm/medical-spatial-imaging-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 169858,
-      "sha256": "96629f83a933579f9f3f9f7a39ac6fe00a1d5a4b5f843acc2e90ca82b46c8649"
+      "byteLength": 230294,
+      "sha256": "1d4f41940028421b1df351157298a77b31a3c01ec483e10784e9ece5f73120c4"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/sdk",
       "relativePath": "npm/medical-spatial-sdk-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 74148,
-      "sha256": "93d010557a5dc67917397f08d3ec614ef5a2076b16d22c57bd39bc82a933fdad"
+      "byteLength": 76873,
+      "sha256": "9ea4ba4475b3e40260b3fdc271c941f7a12ad1646d3fb3d0f561edd3800bcde5"
     },
     {
       "kind": "npm-tarball",
       "packageName": "@medical-spatial/server",
       "relativePath": "npm/medical-spatial-server-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 95304,
-      "sha256": "6dd6ebaab3b2a3baca221c947b003ccaac934d94fa310497c576de0bd48ba633"
+      "byteLength": 250383,
+      "sha256": "08ebfa176361c9633dcce05ab49eab33a278af4bda0d8f4465ca22bb1370bbf6"
     },
     {
       "kind": "npm-tarball",
@@ -268,8 +268,8 @@
       "packageName": "medical-spatial",
       "relativePath": "python/sdk/medical_spatial-0.1.0.tar.gz",
       "mediaType": "application/gzip",
-      "byteLength": 69425,
-      "sha256": "8c155038b757ef51722f67cff2c2c1573988d5320973b7816d8641a86af991c8"
+      "byteLength": 69433,
+      "sha256": "7c3771f709d7c12006ceafe7ea7d6279b43d7f0189fbe1e70065499c807f17be"
     },
     {
       "kind": "python-wheel",
@@ -284,16 +284,16 @@
       "packageName": "medical-spatial-engine",
       "relativePath": "python/worker/medical_spatial_engine-0.1.0.tar.gz",
       "mediaType": "application/gzip",
-      "byteLength": 410248,
-      "sha256": "4bb72303f4462dd7190f7df6f7fd4b51085ad33b7c49b35b01ec5fb6ee4ee554"
+      "byteLength": 410352,
+      "sha256": "425702c78691849cc4439e0ccafa0e540f3a174f4a541c2b7b9ce5c21efe15c3"
     },
     {
       "kind": "skill-file",
       "packageName": "medical-spatial-skill",
       "relativePath": "skill/medical-spatial/references/commands.md",
       "mediaType": "text/markdown",
-      "byteLength": 10802,
-      "sha256": "f2e24ea6abe3d6a4fd7472912bc627718cdf87b519f603c9ed57ec66dd0b4d0c"
+      "byteLength": 20278,
+      "sha256": "f3a171f75ccaf7b747276555874a2a10c54b5473cbc2e98de5a0af6d4aa5be12"
     },
     {
       "kind": "skill-file",
@@ -306,10 +306,18 @@
     {
       "kind": "skill-file",
       "packageName": "medical-spatial-skill",
+      "relativePath": "skill/medical-spatial/references/measurement.md",
+      "mediaType": "text/markdown",
+      "byteLength": 5258,
+      "sha256": "5fb5ffa3dd7111c0e11fee96e836ff7775d8dad1d89b508332059eca2041c1e5"
+    },
+    {
+      "kind": "skill-file",
+      "packageName": "medical-spatial-skill",
       "relativePath": "skill/medical-spatial/SKILL.md",
       "mediaType": "text/markdown",
-      "byteLength": 10075,
-      "sha256": "d20dc5181e59b4bac5825044d7eaafad98038112068c1f476a2788f4484d539f"
+      "byteLength": 12386,
+      "sha256": "92b741ed067b21c0d486f67a631538c3f1a6211546dd279cf27446b1236031ef"
     }
   ],
   "verificationAndPerformanceReports": {

@@ -161,6 +161,9 @@ const FORBIDDEN_RULES = {
   ],
 }
 
+const HOST_NODE_SOURCE_FILES = new Set(["runtime.ts", "runtime-worker.ts"])
+const HOST_NODE_RELATIVE_TARGETS = new Set(["runtime", "runtime-worker"])
+
 const IMPORT_RE =
   /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)|require\(\s*["']([^"']+)["']\s*\)/g
 
@@ -276,7 +279,7 @@ export function checkWorkspaceDependencies(rootDir) {
       const relFile = relative(rootDir, file).replaceAll("\\", "/")
       const relFromSrc = relative(srcDir, file).replaceAll("\\", "/")
       const isHostBrowserEntry =
-        pkg.name === "@medical-spatial/host" && relFromSrc !== "runtime.ts"
+        pkg.name === "@medical-spatial/host" && !HOST_NODE_SOURCE_FILES.has(relFromSrc)
       const fileForbidden = isHostBrowserEntry
         ? [...forbidden, /^node:/]
         : forbidden
@@ -295,7 +298,7 @@ export function checkWorkspaceDependencies(rootDir) {
             const relTargetFromSrc = relative(srcDir, target)
               .replaceAll("\\", "/")
               .replace(/\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/, "")
-            if (relTargetFromSrc === "runtime") {
+            if (HOST_NODE_RELATIVE_TARGETS.has(relTargetFromSrc)) {
               violations.push({
                 package: pkg.name,
                 location: relFile,

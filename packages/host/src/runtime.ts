@@ -1,12 +1,40 @@
 import { fork } from "node:child_process"
-import { join, resolve } from "node:path"
+import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { isLocalOrigin, validateSession, type StudioSession } from "./session.js"
+import type { WorkerLaunchConfig, WorkerSeedFixture } from "./runtime-worker.js"
+
+export type { StudioSession } from "./session.js"
+export type SeedFixtureMode = WorkerSeedFixture
 
 export interface RuntimeOptions {
-  /** Trusted local installation containing the built Core, Studio and worker. */
-  root: string
+  /**
+   * Explicit path to the installed `@medical-spatial/server` service-manager entry
+   * (e.g. `node_modules/@medical-spatial/server/dist/service-manager.js`).
+   */
+  serverEntry?: string
+  /**
+   * Explicit path to the unpacked Studio static web bundle directory containing `index.html`.
+   * Required when launching with `headless: false` (default).
+   */
+  webDir?: string
+  /** Explicit executable for the managed Python Spatial Worker (e.g. venv python or `uv`). */
+  workerCommand?: string
+  /** Explicit arguments passed to `workerCommand` (e.g. `["-m", "medical_spatial_engine.worker"]`). */
+  workerArgs?: readonly string[]
+  /**
+   * Backward-compatible installation root directory used to resolve `serverEntry` and `webDir`
+   * when explicit paths are omitted.
+   */
+  root?: string
   maxSessions?: number
   projectId?: string
+  /** Lease heartbeat TTL in milliseconds for `acquire()`. Default: 300_000 ms (5 min). */
+  leaseTtlMs?: number
+  /** Idle grace period in milliseconds after last lease releases/expires. Default: 3_000 ms. */
+  idleGraceMs?: number
 }
 
 export interface OpenOptions {
@@ -15,6 +43,26 @@ export interface OpenOptions {
   readOnly?: boolean
   /** Explicit opt-in for API-only launches when a built Studio web bundle is not required. */
   headless?: boolean
+  /**
+   * Explicit opt-in fixture seeding for empty writable workspaces.
+   * Defaults to `"none"` (never silently writes synthetic phantom data).
+   * Forbidden when `readOnly: true`.
+   */
+  seedFixture?: SeedFixtureMode
+}
+
+export interface StudioLease extends StudioSession {
+  leaseId: string
+  leaseExpiresAt: string
+}
+
+export interface StudioRuntime {
+  open(options: OpenOptions): Promise<StudioSession>
+  acquire(options: OpenOptions): Promise<StudioLease>
+  renewLease(workspaceDir: string, leaseId: string): boolean
+  release(workspaceDir: string, leaseId: string): void
+  close(workspaceDir: string): Promise<void>
+  shutdown(): Promise<void>
 }
 
 interface Instance {
@@ -25,38 +73,155 @@ interface Instance {
   closed: Promise<void>
   stop(): Promise<void>
   stopping: boolean
-  leases: Set<string>
+  leases: Map<string, NodeJS.Timeout>
   idle?: NodeJS.Timeout
 }
 
-export function createStudioRuntime({ root, maxSessions = 4, projectId = "research" }: RuntimeOptions) {
-  if (!root || !Number.isSafeInteger(maxSessions) || maxSessions < 1 || !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId)) {
+const DEFAULT_LEASE_TTL_MS = 5 * 60 * 1000
+const DEFAULT_IDLE_GRACE_MS = 3_000
+const MAX_LEASES_PER_WORKSPACE = 32
+const STARTUP_TIMEOUT_MS = 60_000
+
+const ALLOWED_WORKER_ENV_RE =
+  /^(path|systemroot|comspec|pathext|userprofile|home|temp|tmp|localappdata|appdata|lang|ms_worker_command)$/i
+
+function resolveBundledWorkerEntry(): string {
+  const siblingJs = fileURLToPath(new URL("./runtime-worker.js", import.meta.url))
+  if (existsSync(siblingJs)) return siblingJs
+  const distSiblingJs = fileURLToPath(new URL("../dist/runtime-worker.js", import.meta.url))
+  if (existsSync(distSiblingJs)) return distSiblingJs
+  return fileURLToPath(new URL("./runtime-worker.ts", import.meta.url))
+}
+
+function resolveDefaultServerEntryFromRoot(rootDir: string): string {
+  const monorepoEntry = join(rootDir, "apps", "server", "dist", "service-manager.js")
+  if (existsSync(monorepoEntry)) return monorepoEntry
+  const installedEntry = join(
+    rootDir,
+    "node_modules",
+    "@medical-spatial",
+    "server",
+    "dist",
+    "service-manager.js",
+  )
+  if (existsSync(installedEntry)) return installedEntry
+  return monorepoEntry
+}
+
+function resolveDefaultWebDirFromRoot(rootDir: string): string {
+  return join(rootDir, "apps", "studio", "dist")
+}
+
+export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
+  const {
+    root,
+    serverEntry,
+    webDir,
+    workerCommand,
+    workerArgs,
+    maxSessions = 4,
+    projectId = "research",
+    leaseTtlMs = DEFAULT_LEASE_TTL_MS,
+    idleGraceMs = DEFAULT_IDLE_GRACE_MS,
+  } = options ?? {}
+
+  const hasRoot = typeof root === "string" && root.trim().length > 0
+  const hasServerEntry = typeof serverEntry === "string" && serverEntry.trim().length > 0
+  if (
+    (!hasRoot && !hasServerEntry) ||
+    !Number.isSafeInteger(maxSessions) ||
+    maxSessions < 1 ||
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId) ||
+    !Number.isSafeInteger(leaseTtlMs) ||
+    leaseTtlMs < 50 ||
+    !Number.isSafeInteger(idleGraceMs) ||
+    idleGraceMs < 0
+  ) {
     throw new Error("Invalid Studio runtime configuration")
   }
-  const directory = resolve(root)
+  if (
+    workerCommand !== undefined &&
+    (typeof workerCommand !== "string" || !workerCommand.trim())
+  ) {
+    throw new Error("Invalid Studio runtime workerCommand")
+  }
+  if (
+    workerArgs !== undefined &&
+    (!workerCommand ||
+      !Array.isArray(workerArgs) ||
+      !workerArgs.every((arg) => typeof arg === "string"))
+  ) {
+    throw new Error("Invalid Studio runtime workerArgs")
+  }
+  if (webDir !== undefined && (typeof webDir !== "string" || !webDir.trim())) {
+    throw new Error("Invalid Studio runtime webDir")
+  }
+
+  const resolvedRoot = hasRoot ? resolve(root!) : undefined
+  const resolvedServerEntry = hasServerEntry
+    ? resolve(serverEntry!)
+    : resolveDefaultServerEntryFromRoot(resolvedRoot!)
+  const resolvedWebDir = webDir
+    ? resolve(webDir)
+    : resolvedRoot
+      ? resolveDefaultWebDirFromRoot(resolvedRoot)
+      : undefined
+  const workerCwd = resolvedRoot ?? dirname(resolvedServerEntry)
+  const workerModulePath = resolveBundledWorkerEntry()
+
   const instances = new Map<string, Instance>()
   let disposed = false
+
+  function scheduleIdleIfUnleased(instance: Instance): void {
+    if (instance.leases.size > 0 || instance.stopping) return
+    clearTimeout(instance.idle)
+    instance.idle = setTimeout(() => {
+      if (instance.leases.size === 0 && !instance.stopping) {
+        void instance.stop()
+      }
+    }, idleGraceMs)
+  }
+
+  function armLeaseTimer(instance: Instance, leaseId: string): void {
+    const existing = instance.leases.get(leaseId)
+    if (existing) clearTimeout(existing)
+    const expiry = setTimeout(() => {
+      if (!instance.leases.delete(leaseId)) return
+      scheduleIdleIfUnleased(instance)
+    }, leaseTtlMs)
+    instance.leases.set(leaseId, expiry)
+  }
 
   async function openInstance({
     workspaceDir,
     parentOrigin,
     readOnly = false,
     headless = false,
+    seedFixture = "none",
   }: OpenOptions): Promise<{ instance: Instance; session: StudioSession }> {
     if (
       disposed ||
-      !workspaceDir?.trim() ||
+      typeof workspaceDir !== "string" ||
+      !workspaceDir.trim() ||
       !isLocalOrigin(parentOrigin) ||
       typeof readOnly !== "boolean" ||
-      typeof headless !== "boolean"
+      typeof headless !== "boolean" ||
+      (seedFixture !== "none" && seedFixture !== "synthetic-phantom")
     ) {
       throw new Error("Invalid Studio launch")
     }
+    if (readOnly && seedFixture !== "none") {
+      throw new Error("Fixture seeding is forbidden in read-only mode")
+    }
+    if (!headless && !resolvedWebDir) {
+      throw new Error("Studio webDir is required unless headless mode is enabled")
+    }
+
     const key = resolve(workspaceDir)
     const existing = instances.get(key)
     if (existing?.stopping) {
       await existing.closed
-      return openInstance({ workspaceDir, parentOrigin, readOnly, headless })
+      return openInstance({ workspaceDir, parentOrigin, readOnly, headless, seedFixture })
     }
     if (existing) {
       if (
@@ -70,98 +235,187 @@ export function createStudioRuntime({ root, maxSessions = 4, projectId = "resear
       return { instance: existing, session: await existing.ready }
     }
     if (instances.size >= maxSessions) throw new Error("Studio busy")
-    const child = fork(
-      join(directory, "scripts/studio-worker.mjs"),
-      [
-        key,
-        parentOrigin,
-        projectId,
-        readOnly ? "readonly" : "readwrite",
-        headless ? "headless" : "web",
-      ],
-      {
-        cwd: directory, execArgv: [], windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
-        env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-          /^(path|systemroot|comspec|pathext|userprofile|home|temp|tmp|localappdata|appdata|lang)$/i.test(name))),
-      },
+
+    const childEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => ALLOWED_WORKER_ENV_RE.test(name)),
     )
+    if (workerCommand) {
+      delete childEnv.MS_WORKER_COMMAND
+    }
+
+    const child = fork(workerModulePath, [], {
+      cwd: workerCwd,
+      execArgv: [],
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      env: childEnv,
+    })
+
     let finish!: () => void
-    const closed = new Promise<void>(resolve => { finish = resolve })
+    const closed = new Promise<void>((res) => {
+      finish = res
+    })
     let rejectStartup!: (reason: Error) => void
     let forceStop: NodeJS.Timeout | undefined
+
     const instance: Instance = {
-      parentOrigin, readOnly, headless, closed, stopping: false, leases: new Set(),
-      ready: new Promise((resolve, reject) => {
-        rejectStartup = reject
-        child.once("message", value => {
-          clearTimeout(timeout)
-          try {
-            const session = validateSession(value)
-            if (session.projectId !== projectId) throw new Error("Unexpected project")
-            resolve(session)
-          } catch { void instance.stop() }
+      parentOrigin,
+      readOnly,
+      headless,
+      closed,
+      stopping: false,
+      leases: new Map(),
+      ready: new Promise((res, rej) => {
+        rejectStartup = rej
+        child.on("message", (value: unknown) => {
+          if (!value || typeof value !== "object") {
+            void instance.stop()
+            return
+          }
+          const msg = value as { type?: unknown; session?: unknown; message?: unknown }
+          if (msg.type === "error") {
+            clearTimeout(timeout)
+            const errMsg =
+              typeof msg.message === "string" && msg.message.trim()
+                ? msg.message.trim()
+                : "Studio unavailable"
+            rejectStartup(new Error(errMsg))
+            void instance.stop()
+            return
+          }
+          if (msg.type === "ready") {
+            clearTimeout(timeout)
+            try {
+              const session = validateSession(msg.session)
+              if (session.projectId !== projectId) throw new Error("Unexpected project")
+              res(session)
+            } catch (err) {
+              rejectStartup(
+                err instanceof Error ? err : new Error("Invalid Studio session"),
+              )
+              void instance.stop()
+            }
+          }
         })
       }),
       stop() {
         if (!instance.stopping) {
           instance.stopping = true
           rejectStartup(new Error("Studio unavailable"))
-          if (child.connected) child.disconnect()
-          forceStop = setTimeout(() => child.kill(), 5000)
+          for (const timer of instance.leases.values()) clearTimeout(timer)
+          instance.leases.clear()
+          clearTimeout(instance.idle)
+          if (child.connected) {
+            try {
+              child.send({ type: "stop" })
+            } catch {
+              // ignore IPC send race on exit
+            }
+            child.disconnect()
+          }
+          forceStop = setTimeout(() => {
+            try {
+              child.kill()
+            } catch {
+              // ignore already exited child
+            }
+          }, 5_000)
         }
         return closed
       },
     }
-    const timeout = setTimeout(() => void instance.stop(), 60_000)
+
+    const timeout = setTimeout(() => void instance.stop(), STARTUP_TIMEOUT_MS)
     instances.set(key, instance)
+
     const cleanup = () => {
       clearTimeout(timeout)
       clearTimeout(forceStop)
       clearTimeout(instance.idle)
+      for (const timer of instance.leases.values()) clearTimeout(timer)
+      instance.leases.clear()
       instances.delete(key)
       rejectStartup(new Error("Studio closed"))
       finish()
     }
-    child.once("error", () => child.pid ? void instance.stop() : cleanup())
+    child.once("error", () => (child.pid ? void instance.stop() : cleanup()))
     child.once("exit", cleanup)
+
+    const launchConfig: WorkerLaunchConfig = {
+      workspaceDir: key,
+      parentOrigin,
+      projectId,
+      readOnly,
+      headless,
+      seedFixture,
+      serverEntry: resolvedServerEntry,
+      ...(resolvedWebDir ? { webDir: resolvedWebDir } : {}),
+      ...(workerCommand ? { workerCommand } : {}),
+      ...(workerArgs ? { workerArgs: [...workerArgs] } : {}),
+    }
+    if (child.connected) {
+      child.send({ type: "start", config: launchConfig })
+    }
+
     return { instance, session: await instance.ready }
   }
 
-  async function open(options: OpenOptions): Promise<StudioSession> {
-    return (await openInstance(options)).session
+  async function open(openOpts: OpenOptions): Promise<StudioSession> {
+    return (await openInstance(openOpts)).session
   }
 
   return {
     open,
-    async acquire(options: OpenOptions) {
-      const readOnly = options.readOnly ?? false
-      const headless = options.headless ?? false
-      const { instance, session } = await openInstance(options)
-      const key = resolve(options.workspaceDir)
+    async acquire(openOpts: OpenOptions): Promise<StudioLease> {
+      const readOnly = openOpts.readOnly ?? false
+      const headless = openOpts.headless ?? false
+      const { instance, session } = await openInstance(openOpts)
+      const key = resolve(openOpts.workspaceDir)
       if (
         instances.get(key) !== instance ||
         instance.stopping ||
-        instance.parentOrigin !== options.parentOrigin ||
+        instance.parentOrigin !== openOpts.parentOrigin ||
         instance.readOnly !== readOnly ||
         instance.headless !== headless ||
-        instance.leases.size >= 32
+        instance.leases.size >= MAX_LEASES_PER_WORKSPACE
       ) {
         throw new Error("Studio unavailable")
       }
-      const leaseId = crypto.randomUUID()
-      instance.leases.add(leaseId)
-      return { ...session, leaseId }
+      clearTimeout(instance.idle)
+      const leaseId = randomUUID()
+      armLeaseTimer(instance, leaseId)
+      return {
+        ...session,
+        leaseId,
+        leaseExpiresAt: new Date(Date.now() + leaseTtlMs).toISOString(),
+      }
     },
-    release(workspaceDir: string, leaseId: string) {
+    renewLease(workspaceDir: string, leaseId: string): boolean {
+      if (!workspaceDir?.trim() || !leaseId?.trim()) return false
       const instance = instances.get(resolve(workspaceDir))
-      if (!instance?.leases.delete(leaseId) || instance.leases.size || instance.stopping) return
-      // Allow a quick remount to reuse the same worker and open project.
-      instance.idle = setTimeout(() => { void instance.stop() }, 3000)
+      if (!instance || instance.stopping || !instance.leases.has(leaseId)) {
+        return false
+      }
+      clearTimeout(instance.idle)
+      armLeaseTimer(instance, leaseId)
+      return true
     },
-    async close(workspaceDir: string) { await instances.get(resolve(workspaceDir))?.stop() },
-    async shutdown() {
+    release(workspaceDir: string, leaseId: string): void {
+      if (!workspaceDir?.trim() || !leaseId?.trim()) return
+      const instance = instances.get(resolve(workspaceDir))
+      const timer = instance?.leases.get(leaseId)
+      if (!instance || !timer) return
+      clearTimeout(timer)
+      instance.leases.delete(leaseId)
+      scheduleIdleIfUnleased(instance)
+    },
+    async close(workspaceDir: string): Promise<void> {
+      if (!workspaceDir?.trim()) return
+      await instances.get(resolve(workspaceDir))?.stop()
+    },
+    async shutdown(): Promise<void> {
       disposed = true
-      await Promise.all(Array.from(instances.values(), instance => instance.stop()))
+      await Promise.all(Array.from(instances.values(), (instance) => instance.stop()))
     },
   }
 }
