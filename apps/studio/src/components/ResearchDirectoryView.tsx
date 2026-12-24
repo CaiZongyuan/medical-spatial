@@ -267,6 +267,8 @@ export interface CaseProjectChooserDialogProps {
   readonly casePkg: CasePackageSummary | null
   readonly matchingProjects: readonly ProjectSummary[]
   readonly projectDetails: Readonly<Record<string, StudioProjectDetail>>
+  readonly readOnly?: boolean
+  readonly starting?: boolean
   readonly onOpenChange: (open: boolean) => void
   readonly onContinueProject: (project: ProjectSummary) => void
   readonly onCreateNewResearch: (casePkg: CasePackageSummary) => void
@@ -277,11 +279,18 @@ export function CaseProjectChooserDialog({
   casePkg,
   matchingProjects,
   projectDetails,
+  readOnly = false,
+  starting = false,
   onOpenChange,
   onContinueProject,
   onCreateNewResearch,
 }: CaseProjectChooserDialogProps) {
   if (!open || !casePkg) return null
+
+  const cacheUnavailable =
+    !casePkg.isSynthetic &&
+    (casePkg.cacheStatus === "failed" || casePkg.cacheStatus === "corrupt")
+  const disableCreateNew = readOnly || starting || cacheUnavailable
 
   return (
     <StudioDialog
@@ -363,6 +372,11 @@ export function CaseProjectChooserDialog({
             </tbody>
           </table>
         </div>
+        {cacheUnavailable ? (
+          <p className="text-xs text-destructive" data-testid="case-chooser-cache-warning">
+            原始案例缓存异常或未就绪，请先在详情栏重试下载，或直接继续上述已有研究。
+          </p>
+        ) : null}
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
@@ -377,6 +391,7 @@ export function CaseProjectChooserDialog({
         <Button
           type="button"
           size="sm"
+          disabled={disableCreateNew}
           data-testid="case-chooser-create-new"
           onClick={() => {
             onOpenChange(false)
@@ -388,6 +403,52 @@ export function CaseProjectChooserDialog({
         </Button>
       </div>
     </StudioDialog>
+  )
+}
+
+function DirectoryTableRow({
+  rowRef,
+  selected,
+  testId,
+  onSelect,
+  onArrowMove,
+  children,
+}: {
+  readonly rowRef: React.Ref<HTMLTableRowElement>
+  readonly selected: boolean
+  readonly testId: string
+  readonly onSelect: () => void
+  readonly onArrowMove: (direction: "up" | "down") => void
+  readonly children: React.ReactNode
+}) {
+  return (
+    <tr
+      ref={rowRef}
+      tabIndex={0}
+      aria-current={selected ? "true" : undefined}
+      data-selected={selected ? "true" : "false"}
+      data-testid={testId}
+      onClick={onSelect}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
+        if (event.key === "ArrowDown") {
+          event.preventDefault()
+          onArrowMove("down")
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault()
+          onArrowMove("up")
+        } else if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
+      className={cn(
+        "cursor-pointer border-t border-border transition-colors first:border-t-0 outline-none focus-visible:bg-selected-clay/70",
+        selected ? "bg-selected-clay/80 text-foreground" : "hover:bg-muted/45",
+      )}
+    >
+      {children}
+    </tr>
   )
 }
 
@@ -444,6 +505,9 @@ export function ResearchDirectoryView({
 }: ResearchDirectoryViewProps) {
   const fetchFn = fetchImpl ?? globalThis.fetch
   const baseUrl = connection.baseUrl.replace(/\/+$/, "")
+  const projectsHeadingId = React.useId()
+  const casesHeadingId = React.useId()
+  const scriptsHeadingId = React.useId()
 
   const [query, setQuery] = React.useState("")
   const [userSelection, setUserSelection] =
@@ -459,9 +523,9 @@ export function ResearchDirectoryView({
   const [drawerCaseId, setDrawerCaseId] = React.useState<string | null>(null)
   const [chooserCaseId, setChooserCaseId] = React.useState<string | null>(null)
 
-  const [busyCaseAction, setBusyCaseAction] = React.useState<string | null>(
-    null,
-  )
+  const [busyActionByCaseId, setBusyActionByCaseId] = React.useState<
+    Readonly<Record<string, string>>
+  >({})
   const [startingCaseId, setStartingCaseId] = React.useState<string | null>(
     null,
   )
@@ -479,6 +543,21 @@ export function ResearchDirectoryView({
   )
   const [previewLoading, setPreviewLoading] = React.useState(false)
   const rowRefs = React.useRef<Map<string, HTMLTableRowElement>>(new Map())
+  const casePollGenRef = React.useRef(0)
+  const startingCaseRef = React.useRef<string | null>(null)
+  const activeCaseActionsRef = React.useRef<Set<string>>(new Set())
+  const actionAbortRef = React.useRef<AbortController | null>(null)
+
+  React.useEffect(() => {
+    const controller = new AbortController()
+    actionAbortRef.current = controller
+    const activeActions = activeCaseActionsRef.current
+    return () => {
+      controller.abort()
+      activeActions.clear()
+      startingCaseRef.current = null
+    }
+  }, [client])
 
   const registerRowRef = React.useCallback(
     (key: string) => (el: HTMLTableRowElement | null) => {
@@ -491,24 +570,54 @@ export function ResearchDirectoryView({
     [],
   )
 
+  const clearVerifyIssues = React.useCallback((caseIds: readonly string[]) => {
+    if (caseIds.length === 0) return
+    setVerifyIssuesByCase((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const id of caseIds) {
+        if (id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [])
+
   const loadCasePackages = React.useCallback(
-    async (signal?: AbortSignal) => {
+    async (
+      signal?: AbortSignal,
+      options?: { readonly isBackgroundPoll?: boolean },
+    ) => {
+      const gen = ++casePollGenRef.current
       try {
         const res = await client.casePackages.list({ signal })
-        if (!signal?.aborted) {
-          setCasePackages(res.items)
-        }
+        if (signal?.aborted || gen !== casePollGenRef.current) return
+        setCasePackages(res.items)
+        const readyIds = res.items
+          .filter((item) => item.cacheStatus === "ready")
+          .map((item) => item.caseId)
+        clearVerifyIssues(readyIds)
       } catch (err) {
-        if (!signal?.aborted && !isAbortError(err)) {
-          setCasePackages([])
+        if (
+          signal?.aborted ||
+          isAbortError(err) ||
+          gen !== casePollGenRef.current
+        ) {
+          return
+        }
+        // Preserve already-loaded catalog during transient poll failures instead of wiping the list
+        if (!options?.isBackgroundPoll) {
+          setCasePackages((prev) => (prev.length > 0 ? prev : []))
         }
       } finally {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && gen === casePollGenRef.current) {
           setLoadingCases(false)
         }
       }
     },
-    [client],
+    [clearVerifyIssues, client],
   )
 
   const loadAiScripts = React.useCallback(
@@ -521,17 +630,23 @@ export function ResearchDirectoryView({
           headers: buildStudioAuthHeaders(connection),
           signal,
         })
-        if (!res.ok || signal?.aborted) return
+        if (signal?.aborted) return
+        if (!res.ok) {
+          setAiScriptCases([])
+          return
+        }
         const body = (await res.json()) as {
           ok?: boolean
           data?: { enabled?: boolean; cases?: AiScriptCaseItem[] }
         }
+        if (signal?.aborted) return
         if (body.ok && body.data?.enabled && Array.isArray(body.data.cases)) {
           setAiScriptCases(body.data.cases)
         } else {
           setAiScriptCases([])
         }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted || isAbortError(err)) return
         // Optional script directory; never block the home view
       }
     },
@@ -541,7 +656,7 @@ export function ResearchDirectoryView({
   React.useEffect(() => {
     const controller = new AbortController()
     setLoadingCases(true)
-    void loadCasePackages(controller.signal)
+    void loadCasePackages(controller.signal, { isBackgroundPoll: false })
     void loadAiScripts(controller.signal)
     return () => controller.abort()
   }, [loadCasePackages, loadAiScripts])
@@ -555,15 +670,27 @@ export function ResearchDirectoryView({
     [casePackages],
   )
 
+  // Serialized background poll (next tick schedules only after previous fetch settles)
   React.useEffect(() => {
     if (!hasActiveCaseTransfer) return
     const controller = new AbortController()
-    const timer = window.setInterval(() => {
-      void loadCasePackages(controller.signal)
-    }, 1200)
+    let timerId: number | null = null
+
+    const scheduleNext = () => {
+      if (controller.signal.aborted) return
+      timerId = window.setTimeout(() => {
+        void loadCasePackages(controller.signal, {
+          isBackgroundPoll: true,
+        }).finally(() => {
+          scheduleNext()
+        })
+      }, 1200)
+    }
+
+    scheduleNext()
     return () => {
       controller.abort()
-      window.clearInterval(timer)
+      if (timerId !== null) window.clearTimeout(timerId)
     }
   }, [hasActiveCaseTransfer, loadCasePackages])
 
@@ -813,21 +940,37 @@ export function ResearchDirectoryView({
       pkg: CasePackageSummary,
       action: "prepare" | "pause" | "retry" | "verify",
     ) => {
-      const actionKey = `${pkg.caseId}:${action}`
-      setBusyCaseAction(actionKey)
+      if (activeCaseActionsRef.current.has(pkg.caseId)) return
+      const signal = actionAbortRef.current?.signal
+      activeCaseActionsRef.current.add(pkg.caseId)
+      setBusyActionByCaseId((prev) => ({ ...prev, [pkg.caseId]: action }))
       setCaseActionMessage(null)
+      if (action === "prepare" || action === "retry") {
+        clearVerifyIssues([pkg.caseId])
+      }
       try {
         const out =
           action === "prepare"
-            ? await client.casePackages.prepare(pkg.caseId, pkg.caseVersion)
+            ? await client.casePackages.prepare(pkg.caseId, pkg.caseVersion, {
+                signal,
+              })
             : action === "pause"
-              ? await client.casePackages.pause(pkg.caseId, pkg.caseVersion)
+              ? await client.casePackages.pause(pkg.caseId, pkg.caseVersion, {
+                  signal,
+                })
               : action === "retry"
                 ? await client.casePackages.retry(pkg.caseId, pkg.caseVersion, {
                     ...(pkg.cacheStatus === "corrupt" ? { clean: true } : {}),
+                    signal,
                   })
-                : await client.casePackages.verify(pkg.caseId, pkg.caseVersion)
+                : await client.casePackages.verify(
+                    pkg.caseId,
+                    pkg.caseVersion,
+                    { signal },
+                  )
 
+        if (signal?.aborted) return
+        casePollGenRef.current += 1
         setCasePackages((prev) =>
           prev.map((item) =>
             item.caseId === out.casePackage.caseId &&
@@ -850,8 +993,11 @@ export function ResearchDirectoryView({
                 : `校验发现 ${issues.length} 项异常，请重试下载。`,
             tone: issues.length === 0 ? "info" : "error",
           })
+        } else if (out.casePackage.cacheStatus === "ready") {
+          clearVerifyIssues([pkg.caseId])
         }
       } catch (err) {
+        if (signal?.aborted || isAbortError(err)) return
         setCaseActionMessage({
           caseId: pkg.caseId,
           text: sanitizePublicMessage(
@@ -861,10 +1007,48 @@ export function ResearchDirectoryView({
           tone: "error",
         })
       } finally {
-        setBusyCaseAction(null)
+        activeCaseActionsRef.current.delete(pkg.caseId)
+        if (!signal?.aborted) {
+          setBusyActionByCaseId((prev) => {
+            if (!(pkg.caseId in prev)) return prev
+            const next = { ...prev }
+            delete next[pkg.caseId]
+            return next
+          })
+        }
       }
     },
-    [client],
+    [clearVerifyIssues, client],
+  )
+
+  const runStartCaseProject = React.useCallback(
+    async (pkg: CasePackageSummary, mode: CaseStartMode) => {
+      if (startingCaseRef.current !== null) return
+      const signal = actionAbortRef.current?.signal
+      startingCaseRef.current = pkg.caseId
+      setStartingCaseId(pkg.caseId)
+      setCaseActionMessage(null)
+      try {
+        await onStartCaseProject(pkg, mode)
+      } catch (err) {
+        if (!signal?.aborted && !isAbortError(err)) {
+          setCaseActionMessage({
+            caseId: pkg.caseId,
+            text: sanitizePublicMessage(
+              err instanceof Error ? err.message : String(err),
+              "创建研究项目失败，请稍后重试。",
+            ),
+            tone: "error",
+          })
+        }
+      } finally {
+        startingCaseRef.current = null
+        if (!signal?.aborted) {
+          setStartingCaseId(null)
+        }
+      }
+    },
+    [onStartCaseProject],
   )
 
   const handleSelectCaseCta = React.useCallback(
@@ -874,34 +1058,27 @@ export function ResearchDirectoryView({
         setChooserCaseId(pkg.caseId)
         return
       }
-      setStartingCaseId(pkg.caseId)
-      try {
-        await onStartCaseProject(pkg, "create-new")
-      } finally {
-        setStartingCaseId(null)
-      }
+      await runStartCaseProject(pkg, "create-new")
     },
-    [matchingProjectsByCaseId, onStartCaseProject],
+    [matchingProjectsByCaseId, runStartCaseProject],
   )
 
-  const handleTableKeyDown = (
-    event: React.KeyboardEvent,
-    current: DirectorySelection,
-  ) => {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
-    const idx = visibleRowKeys.findIndex(
-      (r) => r.kind === current.kind && r.id === current.id,
-    )
-    if (idx < 0) return
-    event.preventDefault()
-    const nextIdx =
-      event.key === "ArrowDown"
-        ? Math.min(visibleRowKeys.length - 1, idx + 1)
-        : Math.max(0, idx - 1)
-    const next = visibleRowKeys[nextIdx]
-    setUserSelection(next)
-    rowRefs.current.get(`${next.kind}:${next.id}`)?.focus()
-  }
+  const moveRowSelection = React.useCallback(
+    (current: DirectorySelection, direction: "up" | "down") => {
+      const idx = visibleRowKeys.findIndex(
+        (r) => r.kind === current.kind && r.id === current.id,
+      )
+      if (idx < 0) return
+      const nextIdx =
+        direction === "down"
+          ? Math.min(visibleRowKeys.length - 1, idx + 1)
+          : Math.max(0, idx - 1)
+      const next = visibleRowKeys[nextIdx]
+      setUserSelection(next)
+      rowRefs.current.get(`${next.kind}:${next.id}`)?.focus()
+    },
+    [visibleRowKeys],
+  )
 
   const chooserCase = chooserCaseId
     ? (casePackages.find((c) => c.caseId === chooserCaseId) ?? null)
@@ -1082,12 +1259,12 @@ export function ResearchDirectoryView({
           {showProjectsSection && !noSearchMatches ? (
             <section
               className="flex flex-col gap-2.5"
-              aria-labelledby="dir-projects-heading"
+              aria-labelledby={projectsHeadingId}
               data-testid="directory-projects-section"
             >
               <div className="flex items-center justify-between">
                 <h2
-                  id="dir-projects-heading"
+                  id={projectsHeadingId}
                   className="text-xs font-semibold tracking-wide text-muted-foreground uppercase"
                 >
                   我的研究项目 / 继续研究
@@ -1172,38 +1349,23 @@ export function ResearchDirectoryView({
                         const primaryStudy = detail?.studies[0] ?? null
                         const selected = isSelected("project", proj.projectId)
                         return (
-                          <tr
+                          <DirectoryTableRow
                             key={proj.projectId}
-                            ref={registerRowRef(`project:${proj.projectId}`)}
-                            tabIndex={0}
-                            aria-selected={selected}
-                            data-selected={selected ? "true" : "false"}
-                            data-testid={`directory-project-row-${proj.projectId}`}
-                            onClick={() =>
+                            rowRef={registerRowRef(`project:${proj.projectId}`)}
+                            selected={selected}
+                            testId={`directory-project-row-${proj.projectId}`}
+                            onSelect={() =>
                               setUserSelection({
                                 kind: "project",
                                 id: proj.projectId,
                               })
                             }
-                            onKeyDown={(e) => {
-                              handleTableKeyDown(e, {
-                                kind: "project",
-                                id: proj.projectId,
-                              })
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault()
-                                setUserSelection({
-                                  kind: "project",
-                                  id: proj.projectId,
-                                })
-                              }
-                            }}
-                            className={cn(
-                              "cursor-pointer border-t border-border transition-colors first:border-t-0 outline-none focus-visible:bg-selected-clay/70",
-                              selected
-                                ? "bg-selected-clay/80 text-foreground"
-                                : "hover:bg-muted/45",
-                            )}
+                            onArrowMove={(dir) =>
+                              moveRowSelection(
+                                { kind: "project", id: proj.projectId },
+                                dir,
+                              )
+                            }
                           >
                             <td className="max-w-[240px] px-4 py-3">
                               <div className="flex items-center gap-2.5">
@@ -1282,7 +1444,7 @@ export function ResearchDirectoryView({
                                 继续
                               </Button>
                             </td>
-                          </tr>
+                          </DirectoryTableRow>
                         )
                       })}
                     </tbody>
@@ -1296,12 +1458,12 @@ export function ResearchDirectoryView({
           {showCasesSection && !noSearchMatches ? (
             <section
               className="flex flex-col gap-2.5"
-              aria-labelledby="dir-cases-heading"
+              aria-labelledby={casesHeadingId}
               data-testid="directory-cases-section"
             >
               <div className="flex items-center justify-between">
                 <h2
-                  id="dir-cases-heading"
+                  id={casesHeadingId}
                   className="text-xs font-semibold tracking-wide text-muted-foreground uppercase"
                 >
                   版本化标准案例包
@@ -1342,35 +1504,20 @@ export function ResearchDirectoryView({
                         const matchedCount =
                           matchingProjectsByCaseId.get(pkg.caseId)?.length ?? 0
                         return (
-                          <tr
+                          <DirectoryTableRow
                             key={`${pkg.caseId}@${pkg.caseVersion}`}
-                            ref={registerRowRef(`case:${pkg.caseId}`)}
-                            tabIndex={0}
-                            aria-selected={selected}
-                            data-selected={selected ? "true" : "false"}
-                            data-testid={`directory-case-row-${pkg.caseId}`}
-                            onClick={() =>
+                            rowRef={registerRowRef(`case:${pkg.caseId}`)}
+                            selected={selected}
+                            testId={`directory-case-row-${pkg.caseId}`}
+                            onSelect={() =>
                               setUserSelection({ kind: "case", id: pkg.caseId })
                             }
-                            onKeyDown={(e) => {
-                              handleTableKeyDown(e, {
-                                kind: "case",
-                                id: pkg.caseId,
-                              })
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault()
-                                setUserSelection({
-                                  kind: "case",
-                                  id: pkg.caseId,
-                                })
-                              }
-                            }}
-                            className={cn(
-                              "cursor-pointer border-t border-border transition-colors first:border-t-0 outline-none focus-visible:bg-selected-clay/70",
-                              selected
-                                ? "bg-selected-clay/80 text-foreground"
-                                : "hover:bg-muted/45",
-                            )}
+                            onArrowMove={(dir) =>
+                              moveRowSelection(
+                                { kind: "case", id: pkg.caseId },
+                                dir,
+                              )
+                            }
                           >
                             <td className="max-w-[260px] px-4 py-3">
                               <div className="flex items-center gap-2.5">
@@ -1422,7 +1569,7 @@ export function ResearchDirectoryView({
                                 {badge.label}
                               </Badge>
                             </td>
-                          </tr>
+                          </DirectoryTableRow>
                         )
                       })}
                     </tbody>
@@ -1440,36 +1587,35 @@ export function ResearchDirectoryView({
           {showScriptsSection && !noSearchMatches ? (
             <section
               className="flex flex-col gap-2.5"
-              aria-labelledby="dir-scripts-heading"
+              aria-labelledby={scriptsHeadingId}
               data-testid="directory-scripts-section"
             >
               {activeFilter === "all" ? (
-                <button
-                  type="button"
-                  aria-expanded={scriptsOpen}
-                  data-testid="directory-scripts-collapse-toggle"
-                  onClick={() => setScriptsExpandedInAll((prev) => !prev)}
-                  className="flex items-center justify-between rounded-lg px-1 py-1 text-left transition-colors hover:text-foreground"
-                >
-                  <span
-                    id="dir-scripts-heading"
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+                <h2 id={scriptsHeadingId} className="m-0">
+                  <button
+                    type="button"
+                    aria-expanded={scriptsOpen}
+                    data-testid="directory-scripts-collapse-toggle"
+                    onClick={() => setScriptsExpandedInAll((prev) => !prev)}
+                    className="flex w-full items-center justify-between rounded-lg px-1 py-1 text-left transition-colors hover:text-foreground"
                   >
-                    {scriptsOpen ? (
-                      <ChevronDownIcon className="size-3.5" />
-                    ) : (
-                      <ChevronRightIcon className="size-3.5" />
-                    )}
-                    AI 脚本案例（按需运行）
-                  </span>
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {filteredScripts.length} 项
-                  </span>
-                </button>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                      {scriptsOpen ? (
+                        <ChevronDownIcon className="size-3.5" />
+                      ) : (
+                        <ChevronRightIcon className="size-3.5" />
+                      )}
+                      AI 脚本案例（按需运行）
+                    </span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {filteredScripts.length} 项
+                    </span>
+                  </button>
+                </h2>
               ) : (
                 <div className="flex items-center justify-between">
                   <h2
-                    id="dir-scripts-heading"
+                    id={scriptsHeadingId}
                     className="text-xs font-semibold tracking-wide text-muted-foreground uppercase"
                   >
                     AI 脚本案例
@@ -1504,35 +1650,20 @@ export function ResearchDirectoryView({
                         {filteredScripts.map((item) => {
                           const selected = isSelected("script", item.id)
                           return (
-                            <tr
+                            <DirectoryTableRow
                               key={item.id}
-                              ref={registerRowRef(`script:${item.id}`)}
-                              tabIndex={0}
-                              aria-selected={selected}
-                              data-selected={selected ? "true" : "false"}
-                              data-testid={`directory-script-row-${item.id}`}
-                              onClick={() =>
+                              rowRef={registerRowRef(`script:${item.id}`)}
+                              selected={selected}
+                              testId={`directory-script-row-${item.id}`}
+                              onSelect={() =>
                                 setUserSelection({ kind: "script", id: item.id })
                               }
-                              onKeyDown={(e) => {
-                                handleTableKeyDown(e, {
-                                  kind: "script",
-                                  id: item.id,
-                                })
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault()
-                                  setUserSelection({
-                                    kind: "script",
-                                    id: item.id,
-                                  })
-                                }
-                              }}
-                              className={cn(
-                                "cursor-pointer border-t border-border transition-colors first:border-t-0 outline-none focus-visible:bg-selected-clay/70",
-                                selected
-                                  ? "bg-selected-clay/80 text-foreground"
-                                  : "hover:bg-muted/45",
-                              )}
+                              onArrowMove={(dir) =>
+                                moveRowSelection(
+                                  { kind: "script", id: item.id },
+                                  dir,
+                                )
+                              }
                             >
                               <td className="max-w-[260px] px-4 py-3">
                                 <div className="flex items-center gap-2.5">
@@ -1589,7 +1720,7 @@ export function ResearchDirectoryView({
                                   运行 / 查看
                                 </Button>
                               </td>
-                            </tr>
+                            </DirectoryTableRow>
                           )
                         })}
                       </tbody>
@@ -1620,7 +1751,7 @@ export function ResearchDirectoryView({
                 matchingProjectsByCaseId.get(selectedCase.caseId)?.length ?? 0
               }
               syntheticCase={syntheticCase}
-              busyAction={busyCaseAction}
+              isBusy={Boolean(busyActionByCaseId[selectedCase.caseId])}
               starting={startingCaseId === selectedCase.caseId}
               readOnly={readOnly}
               actionMessage={
@@ -1676,15 +1807,14 @@ export function ResearchDirectoryView({
         casePkg={chooserCase}
         matchingProjects={chooserMatchingProjects}
         projectDetails={projectDetails}
+        readOnly={readOnly}
+        starting={chooserCase !== null && startingCaseId === chooserCase.caseId}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) setChooserCaseId(null)
         }}
         onContinueProject={(proj) => onResumeProject(proj)}
         onCreateNewResearch={(pkg) => {
-          setStartingCaseId(pkg.caseId)
-          void Promise.resolve(onStartCaseProject(pkg, "create-new")).finally(
-            () => setStartingCaseId(null),
-          )
+          void runStartCaseProject(pkg, "create-new")
         }}
       />
 
@@ -1700,6 +1830,7 @@ export function ResearchDirectoryView({
         onOpenAiModelsSettings={onOpenAiModelsSettings}
         onOpenCaseStudy={onOpenCaseStudy}
         onWorkspaceMutated={onWorkspaceMutated}
+        onScriptCompleted={() => loadAiScripts()}
       />
     </div>
   )
@@ -1711,7 +1842,7 @@ function CaseDetailContent({
   previewLoading,
   matchingProjectCount,
   syntheticCase,
-  busyAction,
+  isBusy,
   starting,
   readOnly,
   actionMessage,
@@ -1725,7 +1856,7 @@ function CaseDetailContent({
   readonly previewLoading: boolean
   readonly matchingProjectCount: number
   readonly syntheticCase: CasePackageSummary | null
-  readonly busyAction: string | null
+  readonly isBusy: boolean
   readonly starting: boolean
   readonly readOnly: boolean
   readonly actionMessage: {
@@ -1742,7 +1873,6 @@ function CaseDetailContent({
 }) {
   const badge = caseStatusBadge(pkg)
   const doiHref = safeHttpsUrl(pkg.doiUrl)
-  const isBusy = busyAction !== null && busyAction.startsWith(`${pkg.caseId}:`)
   const isErrorState: boolean =
     pkg.cacheStatus === "failed" || pkg.cacheStatus === "corrupt"
   const canStartCase =
@@ -1844,6 +1974,16 @@ function CaseDetailContent({
               <ExternalLinkIcon className="size-3" />
             </a>
           ) : null}
+        </div>
+
+        <div
+          className="flex flex-col gap-0.5 pt-1 text-xs"
+          data-testid="case-available-tools"
+        >
+          <span className="font-medium text-muted-foreground">可用工具</span>
+          <span className="text-foreground">
+            联动阅片 · 三维重建预览 · 两点测距 · 分割统计
+          </span>
         </div>
       </div>
 

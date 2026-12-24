@@ -79,6 +79,7 @@ function safeStorageRemove(storage: Storage | undefined, key: string): void {
 
 export function syncUrlRouteHint(next: {
   readonly view: StudioView
+  readonly filter?: "all" | "projects" | "cases" | "scripts" | null
   readonly projectId?: string | null
   readonly volumeId?: string | null
   readonly sliceIndex?: number | null
@@ -88,6 +89,11 @@ export function syncUrlRouteHint(next: {
     const url = new URL(window.location.href)
     const params = url.searchParams
     params.set("view", next.view)
+    if (next.filter && next.filter !== "all") {
+      params.set("filter", next.filter)
+    } else {
+      params.delete("filter")
+    }
     if (next.projectId) {
       params.set("projectId", next.projectId)
     } else {
@@ -232,6 +238,7 @@ export function resolveAndScrubBootstrap(props: {
 
     if (
       (rawView && VALID_VIEWS.has(rawView)) ||
+      Boolean(directoryFilter) ||
       rawProjectId ||
       rawVolumeId ||
       urlVolumeRef ||

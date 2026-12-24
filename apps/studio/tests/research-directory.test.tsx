@@ -290,7 +290,27 @@ function createDirectoryMockFetch(options: {
     caseId: string,
     version: string,
     body: Record<string, unknown>,
-  ) => CasePackageActionData
+  ) => CasePackageActionData | Promise<CasePackageActionData>
+  onListCasePackages?: (callIndex: number) => Response | null | undefined
+  onScriptDirectory?: (callIndex: number) => Response | null | undefined
+  onScriptSource?: (
+    caseId: string,
+    scriptId: string,
+    callIndex: number,
+  ) => Response | null | undefined
+  onScriptRun?: (
+    caseId: string,
+    scriptId: string,
+    callIndex: number,
+  ) => Response | Promise<Response> | null | undefined
+  onScriptJobPoll?: (
+    jobId: string,
+    callIndex: number,
+  ) => Response | null | undefined
+  onProjectCreate?: (
+    input: Record<string, unknown>,
+    callIndex: number,
+  ) => Response | Promise<Response> | null | undefined
 }) {
   const workspaceId = options.workspaceId ?? "ws-b1-test"
   const projects = structuredClone(options.projects ?? [])
@@ -298,9 +318,20 @@ function createDirectoryMockFetch(options: {
     options.casePackages ?? [makeCrlmCasePackage(), makeSyntheticCasePackage()],
   )
   const aiScripts = structuredClone(options.aiScripts ?? [])
-  const calls: Array<{ method: string; path: string; body?: unknown }> = []
+  const calls: Array<{
+    method: string
+    path: string
+    body?: unknown
+    authorization: string | null
+    sessionToken: string | null
+  }> = []
   let createProjectCount = 0
   let previewRequestCount = 0
+  let listCasePackagesCount = 0
+  let scriptDirectoryCount = 0
+  let scriptSourceCount = 0
+  let scriptRunCount = 0
+  let scriptJobPollCount = 0
 
   const json = (data: unknown, status = 200) =>
     new Response(JSON.stringify(data), {
@@ -312,11 +343,18 @@ function createDirectoryMockFetch(options: {
     const rawUrl = typeof input === "string" ? input : input.toString()
     const url = new URL(rawUrl, "http://127.0.0.1:43221")
     const method = (init?.method ?? "GET").toUpperCase()
+    const headers = new Headers(init?.headers)
     const parsedBody =
       typeof init?.body === "string" && init.body.trim().startsWith("{")
         ? JSON.parse(init.body)
         : undefined
-    calls.push({ method, path: url.pathname, body: parsedBody })
+    calls.push({
+      method,
+      path: url.pathname,
+      body: parsedBody,
+      authorization: headers.get("authorization"),
+      sessionToken: headers.get("x-ms-session"),
+    })
 
     if (method === "GET" && url.pathname === "/v1/health") {
       return json({
@@ -353,6 +391,9 @@ function createDirectoryMockFetch(options: {
     }
 
     if (method === "GET" && url.pathname === "/v1/case-packages") {
+      listCasePackagesCount += 1
+      const custom = options.onListCasePackages?.(listCasePackagesCount)
+      if (custom) return custom
       return json({
         ok: true,
         operationId: "casePackages.list",
@@ -397,7 +438,7 @@ function createDirectoryMockFetch(options: {
         )
       }
       const actionData = options.onCaseAction
-        ? options.onCaseAction(
+        ? await options.onCaseAction(
             action,
             caseId,
             version,
@@ -418,6 +459,9 @@ function createDirectoryMockFetch(options: {
     }
 
     if (method === "GET" && url.pathname === "/v1/cases/directory") {
+      scriptDirectoryCount += 1
+      const custom = options.onScriptDirectory?.(scriptDirectoryCount)
+      if (custom) return custom
       return json({
         ok: true,
         data: {
@@ -432,6 +476,13 @@ function createDirectoryMockFetch(options: {
         url.pathname,
       )
     if (method === "GET" && scriptSourceMatch) {
+      scriptSourceCount += 1
+      const custom = options.onScriptSource?.(
+        decodeURIComponent(scriptSourceMatch[1]),
+        decodeURIComponent(scriptSourceMatch[2]),
+        scriptSourceCount,
+      )
+      if (custom) return custom
       return json({
         ok: true,
         data: {
@@ -445,6 +496,13 @@ function createDirectoryMockFetch(options: {
         url.pathname,
       )
     if (method === "POST" && scriptRunMatch) {
+      scriptRunCount += 1
+      const custom = await options.onScriptRun?.(
+        decodeURIComponent(scriptRunMatch[1]),
+        decodeURIComponent(scriptRunMatch[2]),
+        scriptRunCount,
+      )
+      if (custom) return custom
       return json({
         ok: true,
         data: {
@@ -457,6 +515,32 @@ function createDirectoryMockFetch(options: {
           phase: "completed",
           message: "Completed",
           logs: ["[uv] running script...", "[uv] done"],
+          result: null,
+          error: null,
+        },
+      })
+    }
+
+    const scriptJobMatch = /^\/v1\/cases\/jobs\/([^/]+)$/.exec(url.pathname)
+    if (method === "GET" && scriptJobMatch) {
+      scriptJobPollCount += 1
+      const custom = options.onScriptJobPoll?.(
+        decodeURIComponent(scriptJobMatch[1]),
+        scriptJobPollCount,
+      )
+      if (custom) return custom
+      return json({
+        ok: true,
+        data: {
+          jobId: decodeURIComponent(scriptJobMatch[1]),
+          kind: "case-script",
+          caseId: aiScripts[0]?.id ?? "case-a",
+          scriptId: aiScripts[0]?.scripts[0]?.id ?? "script-1",
+          status: "running",
+          progress: 50,
+          phase: "running",
+          message: "Running",
+          logs: ["[uv] step 1"],
           result: null,
           error: null,
         },
@@ -649,6 +733,8 @@ function createDirectoryMockFetch(options: {
       if (opId === "project.create") {
         createProjectCount += 1
         const input = (body.input ?? {}) as { name?: string; projectId?: string }
+        const custom = await options.onProjectCreate?.(input, createProjectCount)
+        if (custom) return custom
         const projectId = input.projectId ?? `proj-created-${createProjectCount}`
         projects.push({
           projectId,
@@ -782,6 +868,10 @@ function createDirectoryMockFetch(options: {
     calls,
     getCreateProjectCount: () => createProjectCount,
     getPreviewRequestCount: () => previewRequestCount,
+    getScriptDirectoryCount: () => scriptDirectoryCount,
+    getScriptRunCount: () => scriptRunCount,
+    getScriptJobPollCount: () => scriptJobPollCount,
+    getListCasePackagesCount: () => listCasePackagesCount,
   }
 }
 
@@ -854,25 +944,45 @@ describe("B1 Unified Research Directory Home (Prototype C) & Launcher Alignment"
     ).not.toBeNull()
     expect(mock.getCreateProjectCount()).toBe(0)
 
-    // Default selection is CRLM-CT-1005 waiting for explicit click
+    // Default selection is CRLM-CT-1005 waiting for explicit click, showing all 5 reference metrics & available tools
     const detailPanel = container.querySelector('[data-testid="directory-detail-panel"]')
     expect(detailPanel?.textContent).toContain("CRLM-CT-1005")
     expect(detailPanel?.textContent).toContain("CC-BY-4.0")
-    expect(detailPanel?.textContent).toContain("Liver")
-    expect(detailPanel?.textContent).toContain("1261.79")
+    expect(detailPanel?.textContent).toContain("可用工具")
+    const metricsText =
+      container.querySelector('[data-testid="case-reference-metrics"]')?.textContent ?? ""
+    for (const expected of [
+      "Liver",
+      "1261.79",
+      "Liver Remnant",
+      "931.98",
+      "Hepatic",
+      "33.12",
+      "Portal",
+      "36.45",
+      "Tumor_1",
+      "46.59",
+    ]) {
+      expect(metricsText).toContain(expected)
+    }
     expect(
       container.querySelector('[data-testid="directory-primary-cta"]')?.textContent,
     ).toContain("选择案例")
 
-    // Authenticated PNG preview loaded via SDK
+    // Authenticated PNG preview & casePackages.list requests carry auth header
+    const listCall = mock.calls.find((c) => c.path === "/v1/case-packages")
+    const previewCall = mock.calls.find((c) => c.path.endsWith("/preview"))
+    expect(listCall?.authorization).toBe("Bearer tok-b1")
+    expect(previewCall?.authorization).toBe("Bearer tok-b1")
     expect(mock.getPreviewRequestCount()).toBeGreaterThanOrEqual(1)
     expect(createObjUrlSpy).toHaveBeenCalled()
     expect(
       container.querySelector('[data-testid="case-preview-image"]')?.getAttribute("src"),
     ).toBe("blob:mock-preview-1")
 
-    // Zero permanent developer terminal boxes on home
-    expect(container.querySelector('[data-testid="case-script-terminal"]')).toBeNull()
+    // Zero permanent developer terminal boxes / drawers on home
+    expect(container.querySelector('[data-testid="ai-script-drawer"]')).toBeNull()
+    expect(container.querySelector('[data-testid="ai-script-drawer-logs"]')).toBeNull()
 
     // Unmount cleans up object URL
     await act(async () => {
@@ -1754,10 +1864,751 @@ describe("B1 Unified Research Directory Home (Prototype C) & Launcher Alignment"
     ).toBeNull()
   })
 
-  it("ensures start-studio launcher opens unified Research Directory home without forcing ?view=cases", () => {
+  it("renders paused cache controls (继续下载 + 重试), clears stale verify issues after retry, disables modal create-new on corrupt/failed cache, and sanitizes real local filesystem paths", async () => {
+    const actions: string[] = []
+    const pausedCrlm = makeCrlmCasePackage({
+      cacheStatus: "paused",
+      progress: {
+        ...makeCrlmCasePackage().progress,
+        verifiedFiles: 70,
+        percent: 50,
+      },
+    })
+
+    const mock = createDirectoryMockFetch({
+      projects: [
+        {
+          projectId: "proj-existing-crlm",
+          name: "已有 CRLM 研究",
+          updatedAt: MOCK_TIME_NEW,
+          caseOrigin: {
+            caseId: "default-case-crlm-ct-1005",
+            caseVersion: "1.0.0",
+          },
+          studies: [{ volumeId: "vol-1", volumeName: "CRLM CT", nz: 141 }],
+        },
+      ],
+      casePackages: [pausedCrlm, makeSyntheticCasePackage()],
+      onCaseAction: (action) => {
+        actions.push(action)
+        if (action === "prepare") {
+          return {
+            schemaVersion: 1,
+            action,
+            accepted: true,
+            casePackage: toDetail(makeCrlmCasePackage({ cacheStatus: "ready" })),
+          }
+        }
+        if (action === "verify") {
+          return {
+            schemaVersion: 1,
+            action,
+            accepted: true,
+            casePackage: toDetail(
+              makeCrlmCasePackage({
+                cacheStatus: "corrupt",
+                lastError: {
+                  code: "CORRUPT_ARCHIVE",
+                  message: "Digest mismatch detected in SEG archive.",
+                  canRetry: true,
+                },
+              }),
+            ),
+            verificationIssues: [
+              {
+                code: "SHA256_MISMATCH",
+                message: "SEG file digest mismatch.",
+                canRetry: true,
+              },
+            ],
+          }
+        }
+        return {
+          schemaVersion: 1,
+          action,
+          accepted: true,
+          casePackage: toDetail(makeCrlmCasePackage({ cacheStatus: "ready" })),
+        }
+      },
+    })
+
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:43221"
+          initialWorkspaceId="ws-b1-test"
+          initialSessionToken="ms_browser_test_session"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushUi()
+
+    // Session token header used on authenticated case package requests
+    const listCall = mock.calls.find((c) => c.path === "/v1/case-packages")
+    expect(listCall?.sessionToken).toBe("ms_browser_test_session")
+
+    // Select CRLM-CT-1005 in paused state -> both 继续下载 & 重试 render
+    await act(async () => {
+      container
+        .querySelector<HTMLTableRowElement>(
+          '[data-testid="directory-case-row-default-case-crlm-ct-1005"]',
+        )
+        ?.click()
+    })
+    await flushUi(2)
+    const resumeDownloadBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="case-action-prepare"]',
+    )
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="case-action-retry"]',
+    )
+    expect(resumeDownloadBtn?.textContent).toContain("继续下载")
+    expect(retryBtn?.textContent).toContain("重试")
+
+    // Click 继续下载 -> transitions to ready
+    await act(async () => {
+      resumeDownloadBtn?.click()
+    })
+    await flushUi(3)
+    expect(actions).toEqual(["prepare"])
+
+    // Click 校验 -> returns verificationIssues and transitions to corrupt
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="case-action-verify"]')
+        ?.click()
+    })
+    await flushUi(3)
+    expect(
+      container.querySelector('[data-testid="case-verify-issues"]')?.textContent,
+    ).toContain("SEG file digest mismatch")
+
+    // Re-Select Case modal disables "从原始案例创建新研究" while corrupt, yet allows "继续" on existing project
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="directory-primary-cta"]')
+        ?.click()
+    })
+    await flushUi(2)
+    const createNewBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="case-chooser-create-new"]',
+    )
+    const continueExistingBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="case-chooser-continue-proj-existing-crlm"]',
+    )
+    expect(createNewBtn?.disabled).toBe(true)
+    expect(continueExistingBtn?.disabled).toBe(false)
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    })
+    await flushUi(2)
+
+    // Retry from corrupt -> ready MUST clear stale verify issues
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="case-error-retry-btn"]')
+        ?.click()
+    })
+    await flushUi(3)
+    expect(container.querySelector('[data-testid="case-verify-issues"]')).toBeNull()
+
+    // Real local path sanitization check: failure message containing Windows & POSIX paths is stripped
+    await act(async () => {
+      root.unmount()
+    })
+    const leakMock = createDirectoryMockFetch({
+      projects: [],
+      casePackages: [makeCrlmCasePackage({ cacheStatus: "ready" }), makeSyntheticCasePackage()],
+    })
+    root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:43221"
+          initialWorkspaceId="ws-b1-test"
+          initialToken="tok-b1"
+          fetchImpl={leakMock.fetchImpl}
+          onStartCaseProject={async () => {
+            throw new Error(
+              "Failed opening C:\\Users\\alice\\secret\\case.zip and /Users/alice/case.zip",
+            )
+          }}
+        />,
+      )
+    })
+    await flushUi()
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="directory-primary-cta"]')
+        ?.click()
+    })
+    await flushUi(3)
+
+    const feedback = container.querySelector('[data-testid="case-action-feedback"]')
+    expect(feedback).not.toBeNull()
+    expect(feedback?.textContent).not.toContain("C:\\Users\\alice")
+    expect(feedback?.textContent).not.toContain("/Users/alice")
+  })
+
+  it("handles URL route reload after navigating from project to workbench/cases, standalone ?filter= params, unauthorized deep link fallback, and nested row button keyboard activation", async () => {
+    const mock = createDirectoryMockFetch({
+      projects: [
+        {
+          projectId: "proj-a",
+          name: "肝脏研究 A",
+          updatedAt: MOCK_TIME_NEW,
+          studies: [{ volumeId: "vol-a", volumeName: "CT-A", nz: 40 }],
+        },
+      ],
+    })
+
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:43221"
+          initialWorkspaceId="ws-b1-test"
+          initialToken="tok-b1"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushUi()
+
+    // Keyboard Enter/Space on focused nested row <Button> must NOT be swallowed by <tr>
+    const continueBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="directory-project-continue-proj-a"]',
+    )
+    expect(continueBtn).not.toBeNull()
+    continueBtn!.focus()
+    const enterEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    })
+    await act(async () => {
+      continueBtn!.dispatchEvent(enterEvent)
+    })
+    expect(enterEvent.defaultPrevented).toBe(false)
+
+    // Navigate into project detail, then click nav-workbench ("研究目录") -> URL must NOT retain stale projectId
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="rail-project-proj-a"]')
+        ?.click()
+    })
+    await flushUi()
+    expect(
+      container.querySelector('[data-testid="project-detail-view"]'),
+    ).not.toBeNull()
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="nav-workbench"]')
+        ?.click()
+    })
+    await flushUi(3)
+    expect(window.location.search).not.toContain("projectId=")
+
+    // Simulate reload with current URL (and also test stale ?view=cases&projectId=proj-a reload)
+    await act(async () => {
+      root.unmount()
+    })
+    window.history.replaceState(null, "", "/?view=cases&projectId=proj-a")
+    root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:43221"
+          initialWorkspaceId="ws-b1-test"
+          initialToken="tok-b1"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushUi()
+    expect(
+      container.querySelector('[data-testid="research-directory-view"]'),
+    ).not.toBeNull()
+    expect(
+      container
+        .querySelector('[data-testid="directory-filter-cases"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true")
+
+    // Standalone /?filter=scripts opens Research Directory with AI 脚本 filter active
+    await act(async () => {
+      root.unmount()
+    })
+    window.history.replaceState(null, "", "/?filter=scripts")
+    root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:43221"
+          initialWorkspaceId="ws-b1-test"
+          initialToken="tok-b1"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushUi()
+    expect(
+      container
+        .querySelector('[data-testid="directory-filter-scripts"]')
+        ?.getAttribute("aria-pressed"),
+    ).toBe("true")
+
+    // Unauthorized deep link (?projectId=unauth&volumeId=vol-x) falls back safely to Research Directory
+    await act(async () => {
+      root.unmount()
+    })
+    window.history.replaceState(null, "", "/?projectId=unauth&volumeId=vol-x")
+    root = createRoot(container)
+    await act(async () => {
+      root.render(
+        <App
+          apiBaseUrl="http://127.0.0.1:43221"
+          initialWorkspaceId="ws-b1-test"
+          initialToken="tok-b1"
+          fetchImpl={mock.fetchImpl}
+        />,
+      )
+    })
+    await flushUi()
+    expect(
+      container.querySelector('[data-testid="research-directory-view"]'),
+    ).not.toBeNull()
+    expect(
+      container.querySelector('[data-testid="study-workspace-view"]'),
+    ).toBeNull()
+  })
+
+  it("preserves case list across transient background poll failures and deduplicates double-clicks on 选择案例", async () => {
+    vi.useFakeTimers()
+    let releaseCreate!: () => void
+    const createDeferred = new Promise<void>((resolve) => {
+      releaseCreate = resolve
+    })
+    const downloadingCrlm = makeCrlmCasePackage({
+      cacheStatus: "downloading",
+      progress: {
+        ...makeCrlmCasePackage().progress,
+        verifiedFiles: 50,
+        percent: 35,
+      },
+    })
+    const mock = createDirectoryMockFetch({
+      projects: [],
+      casePackages: [downloadingCrlm, makeSyntheticCasePackage()],
+      onListCasePackages: (callIdx) => {
+        if (callIdx >= 2) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: { code: "SERVICE_UNREACHABLE", message: "Transient poll failure", retryable: true },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          )
+        }
+        return null
+      },
+      onProjectCreate: async () => {
+        await createDeferred
+        return null
+      },
+    })
+
+    try {
+      await act(async () => {
+        root.render(
+          <App
+            apiBaseUrl="http://127.0.0.1:43221"
+            initialWorkspaceId="ws-b1-test"
+            initialToken="tok-b1"
+            fetchImpl={mock.fetchImpl}
+          />,
+        )
+      })
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          await Promise.resolve()
+        })
+      }
+
+      expect(
+        container.querySelector(
+          '[data-testid="directory-case-row-default-case-crlm-ct-1005"]',
+        ),
+      ).not.toBeNull()
+
+      // Advance past background poll timer -> transient 503 MUST preserve existing catalog
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500)
+      })
+      expect(mock.getListCasePackagesCount()).toBeGreaterThanOrEqual(2)
+      expect(
+        container.querySelector(
+          '[data-testid="directory-case-row-default-case-crlm-ct-1005"]',
+        ),
+      ).not.toBeNull()
+      expect(
+        container.querySelector(
+          '[data-testid="directory-case-row-synthetic-liver-phantom"]',
+        ),
+      ).not.toBeNull()
+
+      // Rapid double-click on 选择案例 MUST fire only 1 project.create call
+      const cta = container.querySelector<HTMLButtonElement>(
+        '[data-testid="directory-primary-cta"]',
+      )
+      await act(async () => {
+        cta?.click()
+        cta?.click()
+      })
+      expect(mock.getCreateProjectCount()).toBe(1)
+
+      releaseCreate()
+      for (let i = 0; i < 8; i += 1) {
+        await act(async () => {
+          await Promise.resolve()
+        })
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("hardens AiScriptDrawer: stops polling on close, isolates cases, deduplicates double-click run, retries failed source, manages focus, and refreshes AI scripts on completion", async () => {
+    vi.useFakeTimers()
+    let scriptBCompleted = false
+    let releaseRunA!: () => void
+    const runADeferred = new Promise<void>((resolve) => {
+      releaseRunA = resolve
+    })
+
+    const mock = createDirectoryMockFetch({
+      projects: [],
+      aiScripts: [
+        {
+          id: "case-a",
+          title: "脚本案例 A",
+          organ: "肝脏",
+          modality: "CT",
+          source: "examples/case-a",
+          summary: "案例 A 脚本",
+          uvEnv: "env-a",
+          studyReady: false,
+          studioProjectId: null,
+          studioVolumeId: null,
+          meshCount: 0,
+          scripts: [
+            {
+              id: "run-a",
+              stage: "predict",
+              label: "运行 A",
+              description: "执行脚本 A",
+              scriptFile: "a.py",
+              cliPreview: "uv run a.py",
+            },
+          ],
+        },
+        {
+          id: "case-b",
+          title: "脚本案例 B",
+          organ: "肺部",
+          modality: "CT",
+          source: "examples/case-b",
+          summary: "案例 B 脚本",
+          uvEnv: "env-b",
+          studyReady: false,
+          studioProjectId: null,
+          studioVolumeId: null,
+          meshCount: 0,
+          scripts: [
+            {
+              id: "run-b",
+              stage: "predict",
+              label: "运行 B",
+              description: "执行脚本 B",
+              scriptFile: "b.py",
+              cliPreview: "uv run b.py",
+            },
+          ],
+        },
+      ],
+      onScriptDirectory: () => {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              enabled: true,
+              cases: [
+                {
+                  id: "case-a",
+                  title: "脚本案例 A",
+                  organ: "肝脏",
+                  modality: "CT",
+                  source: "examples/case-a",
+                  summary: "案例 A 脚本",
+                  uvEnv: "env-a",
+                  studyReady: false,
+                  studioProjectId: null,
+                  studioVolumeId: null,
+                  meshCount: 0,
+                  scripts: [
+                    {
+                      id: "run-a",
+                      stage: "predict",
+                      label: "运行 A",
+                      description: "执行脚本 A",
+                      scriptFile: "a.py",
+                      cliPreview: "uv run a.py",
+                    },
+                  ],
+                },
+                {
+                  id: "case-b",
+                  title: "脚本案例 B",
+                  organ: "肺部",
+                  modality: "CT",
+                  source: "examples/case-b",
+                  summary: "案例 B 脚本",
+                  uvEnv: "env-b",
+                  studyReady: scriptBCompleted,
+                  studioProjectId: scriptBCompleted ? "proj-b-ready" : null,
+                  studioVolumeId: scriptBCompleted ? "vol-b-ready" : null,
+                  meshCount: 0,
+                  scripts: [
+                    {
+                      id: "run-b",
+                      stage: "predict",
+                      label: "运行 B",
+                      description: "执行脚本 B",
+                      scriptFile: "b.py",
+                      cliPreview: "uv run b.py",
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      },
+      onScriptSource: (_caseId, _scriptId, idx) => {
+        if (idx === 1) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: { message: "Temporary source read error at C:\\Users\\alice\\a.py" },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          )
+        }
+        return new Response(
+          JSON.stringify({ ok: true, data: { source: "print('retry succeeded')" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      },
+      onScriptRun: async (caseId, scriptId) => {
+        if (caseId === "case-a") {
+          await runADeferred
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                jobId: "job-a-running",
+                kind: "case-script",
+                caseId,
+                scriptId,
+                status: "running",
+                progress: 30,
+                phase: "predict",
+                message: "Running A",
+                logs: ["[case-a] running"],
+                result: null,
+                error: null,
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )
+        }
+        scriptBCompleted = true
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              jobId: "job-b-done",
+              kind: "case-script",
+              caseId,
+              scriptId,
+              status: "succeeded",
+              progress: 100,
+              phase: "done",
+              message: "Done B",
+              logs: ["[case-b] completed"],
+              result: { projectId: "proj-b-ready", volumeId: "vol-b-ready" },
+              error: null,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )
+      },
+    })
+
+    const pump = async (rounds = 6) => {
+      for (let i = 0; i < rounds; i += 1) {
+        await act(async () => {
+          await Promise.resolve()
+        })
+      }
+    }
+
+    try {
+      window.history.replaceState(null, "", "/?filter=scripts")
+      await act(async () => {
+        root.render(
+          <App
+            apiBaseUrl="http://127.0.0.1:43221"
+            initialWorkspaceId="ws-b1-test"
+            initialToken="tok-b1"
+            fetchImpl={mock.fetchImpl}
+          />,
+        )
+      })
+      await pump(10)
+
+      // Focus opener button for Case A, open drawer -> focus moves into drawer
+      const openBtnA = container.querySelector<HTMLButtonElement>(
+        '[data-testid="directory-script-open-drawer-case-a"]',
+      )
+      expect(openBtnA).not.toBeNull()
+      openBtnA!.focus()
+      await act(async () => {
+        openBtnA!.click()
+      })
+      await pump()
+
+      const drawer = container.querySelector<HTMLElement>(
+        '[data-testid="ai-script-drawer"]',
+      )
+      expect(drawer).not.toBeNull()
+      expect(drawer!.contains(document.activeElement)).toBe(true)
+
+      // Source fetch transient failure sanitizes path & allows clean retry
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="ai-script-source-toggle-run-a"]',
+          )
+          ?.click()
+      })
+      await pump()
+      const srcErr = container.querySelector(
+        '[data-testid="ai-script-source-error-run-a"]',
+      )
+      expect(srcErr).not.toBeNull()
+      expect(srcErr?.textContent).not.toContain("C:\\Users\\alice")
+
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="ai-script-source-retry-run-a"]',
+          )
+          ?.click()
+      })
+      await pump()
+      expect(
+        container.querySelector('[data-testid="ai-script-source-run-a"]')
+          ?.textContent,
+      ).toContain("retry succeeded")
+
+      // Double-clicking run fires only 1 POST /run
+      const runBtnA = container.querySelector<HTMLButtonElement>(
+        '[data-testid="ai-script-run-run-a"]',
+      )
+      await act(async () => {
+        runBtnA?.click()
+        runBtnA?.click()
+      })
+      expect(mock.getScriptRunCount()).toBe(1)
+
+      releaseRunA()
+      await pump()
+      expect(
+        container.querySelector('[data-testid="ai-script-drawer-logs"]')
+          ?.textContent,
+      ).toContain("[case-a] running")
+
+      // Advance timer -> polls once while open, then close drawer -> stops polling & restores focus
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700)
+      })
+      const pollsBeforeClose = mock.getScriptJobPollCount()
+      expect(pollsBeforeClose).toBeGreaterThanOrEqual(1)
+
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('[data-testid="ai-script-drawer-close"]')
+          ?.click()
+      })
+      await pump()
+      expect(document.activeElement).toBe(openBtnA)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500)
+      })
+      expect(mock.getScriptJobPollCount()).toBe(pollsBeforeClose)
+
+      // Open Case B drawer -> MUST NOT bleed Case A's logs/job
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="directory-script-open-drawer-case-b"]',
+          )
+          ?.click()
+      })
+      await pump()
+      expect(
+        container.querySelector('[data-testid="ai-script-drawer-logs"]')
+          ?.textContent,
+      ).not.toContain("[case-a] running")
+
+      // Running Case B to completion refreshes loadAiScripts() so studyReady updates immediately
+      const dirCountBefore = mock.getScriptDirectoryCount()
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('[data-testid="ai-script-run-run-b"]')
+          ?.click()
+      })
+      await pump(10)
+      expect(mock.getScriptDirectoryCount()).toBeGreaterThan(dirCountBefore)
+      expect(
+        container.querySelector('[data-testid="directory-script-row-case-b"]')
+          ?.textContent,
+      ).toContain("已就绪")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("ensures start-studio launcher opens unified Research Directory home without forcing ?view=cases and enables autoPrepareDefaultCase by default", () => {
     const launcherPath = resolve(process.cwd(), "..", "..", "scripts", "start-studio.mjs")
     const launcherSource = readFileSync(launcherPath, "utf8")
     expect(launcherSource).not.toContain('url.search = "view=cases"')
     expect(launcherSource).toContain('url.hash = "sessionToken=" + token')
+    expect(launcherSource).toContain("autoPrepareDefaultCase:")
+    expect(launcherSource).toContain('MS_AUTO_PREPARE_DEFAULT_CASE !== "0"')
+    expect(launcherSource).toContain('MS_AUTO_PREPARE_DEFAULT_CASE?.toLowerCase() !== "false"')
+
+    const evalAutoPrepare = (val: string | undefined) =>
+      val !== "0" && val?.toLowerCase() !== "false"
+    expect(evalAutoPrepare(undefined)).toBe(true)
+    expect(evalAutoPrepare("1")).toBe(true)
+    expect(evalAutoPrepare("0")).toBe(false)
+    expect(evalAutoPrepare("false")).toBe(false)
+    expect(evalAutoPrepare("FALSE")).toBe(false)
   })
 })

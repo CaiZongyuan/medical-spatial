@@ -9,6 +9,7 @@ import {
   XIcon,
 } from "lucide-react"
 import { sanitizePublicMessage } from "@medical-spatial/contracts"
+import { isAbortError } from "@/lib/studio-core"
 import type { StudioConnectionConfig } from "@/lib/studio-types"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -82,7 +83,11 @@ export interface AiScriptDrawerProps {
     volumeId?: string | null,
   ) => Promise<void>
   readonly onWorkspaceMutated: () => Promise<void>
+  readonly onScriptCompleted?: () => Promise<void> | void
 }
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 export function buildStudioAuthHeaders(
   connection: StudioConnectionConfig,
@@ -109,10 +114,14 @@ export function AiScriptDrawer({
   onOpenAiModelsSettings,
   onOpenCaseStudy,
   onWorkspaceMutated,
+  onScriptCompleted,
 }: AiScriptDrawerProps) {
   const titleId = React.useId()
   const fetchFn = fetchImpl ?? globalThis.fetch
   const baseUrl = connection.baseUrl.replace(/\/+$/, "")
+
+  const workspaceScopeKey = `${workspaceId}::${baseUrl}::${connection.sessionToken ?? connection.token ?? ""}`
+  const caseScopeKey = caseItem ? `${workspaceScopeKey}::${caseItem.id}` : ""
 
   const [paramValues, setParamValues] = React.useState<
     Record<string, Record<string, string>>
@@ -120,100 +129,214 @@ export function AiScriptDrawer({
   const [sourceByKey, setSourceByKey] = React.useState<Record<string, string>>(
     {},
   )
+  const [sourceErrorByKey, setSourceErrorByKey] = React.useState<
+    Record<string, string>
+  >({})
   const [openSourceKey, setOpenSourceKey] = React.useState<string | null>(null)
   const [activeJob, setActiveJob] = React.useState<AiScriptJobRecord | null>(
     null,
   )
+  const [isStartingScript, setIsStartingScript] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
+
   const logsRef = React.useRef<HTMLDivElement | null>(null)
+  const drawerRef = React.useRef<HTMLDivElement | null>(null)
+  const closeBtnRef = React.useRef<HTMLButtonElement | null>(null)
+  const previousFocusRef = React.useRef<HTMLElement | null>(null)
+  const requestAbortRef = React.useRef<AbortController | null>(null)
+  const activeScopeRef = React.useRef<string>(caseScopeKey)
+  const startingScriptRef = React.useRef(false)
 
   const buildHeaders = React.useCallback(
     (json = false) => buildStudioAuthHeaders(connection, json),
     [connection],
   )
 
+  // Clear source cache and params when workspace or auth scope changes
   React.useEffect(() => {
-    if (!open) return
+    setSourceByKey({})
+    setSourceErrorByKey({})
+    setParamValues({})
+  }, [workspaceScopeKey])
+
+  // Isolate job/error/source-panel state per case and abort in-flight requests on case switch or unmount
+  React.useEffect(() => {
+    activeScopeRef.current = caseScopeKey
+    requestAbortRef.current?.abort()
+    requestAbortRef.current = new AbortController()
+    startingScriptRef.current = false
+    setIsStartingScript(false)
+    setActiveJob(null)
+    setError(null)
+    setOpenSourceKey(null)
+    setSourceErrorByKey({})
+
+    return () => {
+      requestAbortRef.current?.abort()
+    }
+  }, [caseScopeKey])
+
+  // Save opener focus, move focus into drawer, trap Tab/Shift+Tab, handle Escape, and restore focus on close
+  React.useEffect(() => {
+    if (!open || !caseItem) return
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
+
+    const focusTarget = closeBtnRef.current ?? drawerRef.current
+    focusTarget?.focus({ preventScroll: true })
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault()
         onClose()
+        return
+      }
+      if (event.key !== "Tab") return
+      const container = drawerRef.current
+      if (!container) return
+      const focusables = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      )
+      if (focusables.length === 0) {
+        event.preventDefault()
+        container.focus()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const current = document.activeElement as HTMLElement | null
+      if (!current || !container.contains(current)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first).focus()
+      } else if (event.shiftKey && current === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && current === last) {
+        event.preventDefault()
+        first.focus()
       }
     }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [open, onClose])
 
+    window.addEventListener("keydown", onKeyDown)
+    return () => {
+      window.removeEventListener("keydown", onKeyDown)
+      const prev = previousFocusRef.current
+      previousFocusRef.current = null
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true })
+      }
+    }
+  }, [open, caseItem?.id, onClose])
+
+  const notifyJobSucceeded = React.useCallback(async () => {
+    await onWorkspaceMutated()
+    await onScriptCompleted?.()
+  }, [onScriptCompleted, onWorkspaceMutated])
+
+  const jobForCurrentCase =
+    caseItem && activeJob && activeJob.caseId === caseItem.id ? activeJob : null
+
+  // Serialized polling strictly gated on drawer open + active case match; aborts immediately on close
   React.useEffect(() => {
     if (
-      !activeJob ||
-      (activeJob.status !== "queued" && activeJob.status !== "running")
+      !open ||
+      !caseItem ||
+      !jobForCurrentCase ||
+      (jobForCurrentCase.status !== "queued" &&
+        jobForCurrentCase.status !== "running")
     ) {
       return
     }
-    let cancelled = false
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const res = await fetchFn(
-            `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}`,
-            { headers: buildHeaders() },
-          )
-          if (!res.ok || cancelled) return
-          const body = (await res.json()) as {
-            ok?: boolean
-            data?: AiScriptJobRecord
-          }
-          if (!body.ok || !body.data || cancelled) return
-          setActiveJob(body.data)
-          if (
-            body.data.status === "succeeded" ||
-            body.data.status === "failed" ||
-            body.data.status === "cancelled"
-          ) {
-            window.clearInterval(timer)
-            if (body.data.status === "succeeded") {
-              await onWorkspaceMutated()
-            }
-          }
-        } catch {
-          // Transient poll failure; retry next tick
+    const controller = new AbortController()
+    const capturedScope = caseScopeKey
+    const jobId = jobForCurrentCase.jobId
+    let timerId: number | null = null
+
+    const pollOnce = async () => {
+      try {
+        const res = await fetchFn(
+          `${baseUrl}/v1/cases/jobs/${encodeURIComponent(jobId)}`,
+          { headers: buildHeaders(), signal: controller.signal },
+        )
+        if (!res.ok || controller.signal.aborted) return
+        const body = (await res.json()) as {
+          ok?: boolean
+          data?: AiScriptJobRecord
         }
-      })()
+        if (
+          !body.ok ||
+          !body.data ||
+          controller.signal.aborted ||
+          activeScopeRef.current !== capturedScope
+        ) {
+          return
+        }
+        setActiveJob(body.data)
+        if (body.data.status === "succeeded") {
+          await notifyJobSucceeded()
+          return
+        }
+        if (
+          body.data.status === "failed" ||
+          body.data.status === "cancelled"
+        ) {
+          return
+        }
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) return
+      }
+      if (
+        !controller.signal.aborted &&
+        activeScopeRef.current === capturedScope
+      ) {
+        timerId = window.setTimeout(() => {
+          void pollOnce()
+        }, 650)
+      }
+    }
+
+    timerId = window.setTimeout(() => {
+      void pollOnce()
     }, 650)
 
     return () => {
-      cancelled = true
-      window.clearInterval(timer)
+      controller.abort()
+      if (timerId !== null) window.clearTimeout(timerId)
     }
   }, [
-    activeJob?.jobId,
-    activeJob?.status,
+    open,
+    caseItem?.id,
+    caseScopeKey,
+    jobForCurrentCase?.jobId,
+    jobForCurrentCase?.status,
     baseUrl,
     buildHeaders,
     fetchFn,
-    onWorkspaceMutated,
+    notifyJobSucceeded,
   ])
 
   React.useEffect(() => {
     if (logsRef.current) {
       logsRef.current.scrollTop = logsRef.current.scrollHeight
     }
-  }, [activeJob?.logs.length])
+  }, [jobForCurrentCase?.logs.length])
 
   if (!open || !caseItem) return null
 
   const jobRunning =
-    activeJob?.status === "queued" || activeJob?.status === "running"
+    jobForCurrentCase?.status === "queued" ||
+    jobForCurrentCase?.status === "running"
   const completedProjectId =
-    activeJob?.status === "succeeded" &&
-    typeof activeJob.result?.projectId === "string"
-      ? activeJob.result.projectId
+    jobForCurrentCase?.status === "succeeded" &&
+    typeof jobForCurrentCase.result?.projectId === "string"
+      ? jobForCurrentCase.result.projectId
       : null
   const completedVolumeId =
-    activeJob?.status === "succeeded" &&
-    typeof activeJob.result?.volumeId === "string"
-      ? activeJob.result.volumeId
+    jobForCurrentCase?.status === "succeeded" &&
+    typeof jobForCurrentCase.result?.volumeId === "string"
+      ? jobForCurrentCase.result.volumeId
       : null
 
   const getParamValue = (
@@ -238,35 +361,47 @@ export function AiScriptDrawer({
     }))
   }
 
-  const handleToggleSource = async (scriptId: string) => {
+  const fetchScriptSource = async (scriptId: string) => {
     const key = `${caseItem.id}:${scriptId}`
-    if (openSourceKey === key) {
-      setOpenSourceKey(null)
-      return
-    }
-    setOpenSourceKey(key)
-    if (sourceByKey[key]) return
+    const capturedScope = caseScopeKey
+    const signal = requestAbortRef.current?.signal
+    setSourceErrorByKey((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
     try {
       const res = await fetchFn(
         `${baseUrl}/v1/cases/directory/${encodeURIComponent(caseItem.id)}/scripts/${encodeURIComponent(scriptId)}/source`,
-        { headers: buildHeaders() },
+        { headers: buildHeaders(), signal },
       )
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return
       const body = (await res.json()) as {
         ok?: boolean
         data?: { source: string }
         error?: { message?: string }
       }
-      setSourceByKey((prev) => ({
-        ...prev,
-        [key]:
-          body.data?.source ??
-          sanitizePublicMessage(
-            body.error?.message ?? "",
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return
+      if (!res.ok || !body.ok || typeof body.data?.source !== "string") {
+        setSourceErrorByKey((prev) => ({
+          ...prev,
+          [key]: sanitizePublicMessage(
+            body.error?.message ?? `HTTP ${res.status}`,
             "无法读取脚本源码。",
           ),
+        }))
+        return
+      }
+      setSourceByKey((prev) => ({
+        ...prev,
+        [key]: body.data!.source,
       }))
     } catch (err) {
-      setSourceByKey((prev) => ({
+      if (signal?.aborted || isAbortError(err) || activeScopeRef.current !== capturedScope) {
+        return
+      }
+      setSourceErrorByKey((prev) => ({
         ...prev,
         [key]: sanitizePublicMessage(
           err instanceof Error ? err.message : String(err),
@@ -276,8 +411,24 @@ export function AiScriptDrawer({
     }
   }
 
+  const handleToggleSource = async (scriptId: string) => {
+    const key = `${caseItem.id}:${scriptId}`
+    if (openSourceKey === key) {
+      setOpenSourceKey(null)
+      return
+    }
+    setOpenSourceKey(key)
+    if (sourceByKey[key]) return
+    await fetchScriptSource(scriptId)
+  }
+
   const handleRunScript = async (script: AiScriptItem) => {
+    if (readOnly || jobRunning || startingScriptRef.current) return
+    startingScriptRef.current = true
+    setIsStartingScript(true)
     setError(null)
+    const capturedScope = caseScopeKey
+    const signal = requestAbortRef.current?.signal
     const params: Record<string, string> = {}
     for (const spec of script.params ?? []) {
       params[spec.name] = getParamValue(caseItem.id, script.id, spec)
@@ -289,13 +440,16 @@ export function AiScriptDrawer({
           method: "POST",
           headers: buildHeaders(true),
           body: JSON.stringify({ workspaceId, params }),
+          signal,
         },
       )
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return
       const body = (await res.json()) as {
         ok?: boolean
         data?: AiScriptJobRecord
         error?: { message?: string }
       }
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return
       if (!res.ok || !body.ok || !body.data) {
         throw new Error(
           body.error?.message || `启动脚本失败 (HTTP ${res.status})`,
@@ -303,34 +457,63 @@ export function AiScriptDrawer({
       }
       setActiveJob(body.data)
       if (body.data.status === "succeeded") {
-        await onWorkspaceMutated()
+        await notifyJobSucceeded()
       }
     } catch (err) {
+      if (signal?.aborted || isAbortError(err) || activeScopeRef.current !== capturedScope) {
+        return
+      }
       setError(
         sanitizePublicMessage(
           err instanceof Error ? err.message : String(err),
           "启动 uv 脚本失败。",
         ),
       )
+    } finally {
+      if (activeScopeRef.current === capturedScope) {
+        startingScriptRef.current = false
+        setIsStartingScript(false)
+      }
     }
   }
 
   const handleCancelJob = async () => {
-    if (!activeJob) return
+    if (!jobForCurrentCase) return
+    const capturedScope = caseScopeKey
+    const signal = requestAbortRef.current?.signal
+    setError(null)
     try {
       const res = await fetchFn(
-        `${baseUrl}/v1/cases/jobs/${encodeURIComponent(activeJob.jobId)}/cancel`,
-        { method: "POST", headers: buildHeaders() },
+        `${baseUrl}/v1/cases/jobs/${encodeURIComponent(jobForCurrentCase.jobId)}/cancel`,
+        { method: "POST", headers: buildHeaders(), signal },
       )
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return
       const body = (await res.json()) as {
         ok?: boolean
         data?: AiScriptJobRecord
+        error?: { message?: string }
       }
-      if (body.ok && body.data) {
-        setActiveJob(body.data)
+      if (signal?.aborted || activeScopeRef.current !== capturedScope) return
+      if (!res.ok || !body.ok || !body.data) {
+        setError(
+          sanitizePublicMessage(
+            body.error?.message ?? `HTTP ${res.status}`,
+            "停止脚本失败，请重试。",
+          ),
+        )
+        return
       }
-    } catch {
-      // Ignore transient cancel failure
+      setActiveJob(body.data)
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err) || activeScopeRef.current !== capturedScope) {
+        return
+      }
+      setError(
+        sanitizePublicMessage(
+          err instanceof Error ? err.message : String(err),
+          "停止脚本失败，请重试。",
+        ),
+      )
     }
   }
 
@@ -345,11 +528,13 @@ export function AiScriptDrawer({
       data-slot="ai-script-drawer-backdrop"
     >
       <div
+        ref={drawerRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid="ai-script-drawer"
-        className="flex h-full w-full max-w-2xl flex-col overflow-hidden overscroll-contain border-l border-border bg-background text-foreground shadow-2xl"
+        className="flex h-full w-full max-w-2xl flex-col overflow-hidden overscroll-contain border-l border-border bg-background text-foreground shadow-2xl outline-none"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="flex min-w-0 flex-col gap-1">
@@ -399,6 +584,7 @@ export function AiScriptDrawer({
               </Button>
             ) : null}
             <Button
+              ref={closeBtnRef}
               type="button"
               variant="ghost"
               size="icon-sm"
@@ -417,8 +603,8 @@ export function AiScriptDrawer({
           </p>
 
           {error ? (
-            <Alert variant="destructive">
-              <AlertTitle>脚本执行失败</AlertTitle>
+            <Alert variant="destructive" data-testid="ai-script-drawer-error">
+              <AlertTitle>脚本执行异常</AlertTitle>
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           ) : null}
@@ -427,6 +613,7 @@ export function AiScriptDrawer({
             {caseItem.scripts.map((script) => {
               const srcKey = `${caseItem.id}:${script.id}`
               const isSrcOpen = openSourceKey === srcKey
+              const srcError = sourceErrorByKey[srcKey]
               return (
                 <div
                   key={script.id}
@@ -501,12 +688,12 @@ export function AiScriptDrawer({
                     <Button
                       type="button"
                       size="sm"
-                      disabled={readOnly || jobRunning}
+                      disabled={readOnly || jobRunning || isStartingScript}
                       data-testid={`ai-script-run-${script.id}`}
                       onClick={() => void handleRunScript(script)}
                     >
                       <PlayIcon data-icon="inline-start" />
-                      运行 uv 脚本
+                      {isStartingScript ? "正在启动…" : "运行 uv 脚本"}
                     </Button>
                     <Button
                       type="button"
@@ -521,12 +708,30 @@ export function AiScriptDrawer({
                   </div>
 
                   {isSrcOpen ? (
-                    <pre
-                      data-testid={`ai-script-source-${script.id}`}
-                      className="max-h-60 overflow-auto rounded-lg border border-medical-canvas-border bg-medical-canvas p-3 font-mono text-[11px] leading-relaxed text-medical-canvas-fg"
-                    >
-                      {sourceByKey[srcKey] ?? "正在读取脚本源码…"}
-                    </pre>
+                    srcError ? (
+                      <div
+                        data-testid={`ai-script-source-error-${script.id}`}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+                      >
+                        <span>{srcError}</span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          data-testid={`ai-script-source-retry-${script.id}`}
+                          onClick={() => void fetchScriptSource(script.id)}
+                        >
+                          重试读取
+                        </Button>
+                      </div>
+                    ) : (
+                      <pre
+                        data-testid={`ai-script-source-${script.id}`}
+                        className="max-h-60 overflow-auto rounded-lg border border-medical-canvas-border bg-medical-canvas p-3 font-mono text-[11px] leading-relaxed text-medical-canvas-fg"
+                      >
+                        {sourceByKey[srcKey] ?? "正在读取脚本源码…"}
+                      </pre>
+                    )
                   ) : null}
                 </div>
               )
@@ -538,18 +743,18 @@ export function AiScriptDrawer({
               <div className="flex items-center gap-2">
                 <TerminalIcon className="size-4 text-muted-foreground" />
                 <span className="text-xs font-semibold">执行日志</span>
-                {activeJob ? (
+                {jobForCurrentCase ? (
                   <Badge
                     variant={
-                      activeJob.status === "succeeded"
+                      jobForCurrentCase.status === "succeeded"
                         ? "default"
-                        : activeJob.status === "failed"
+                        : jobForCurrentCase.status === "failed"
                           ? "destructive"
                           : "secondary"
                     }
                     className="text-[11px]"
                   >
-                    {activeJob.status} · {activeJob.progress}%
+                    {jobForCurrentCase.status} · {jobForCurrentCase.progress}%
                   </Badge>
                 ) : (
                   <Badge variant="outline" className="text-[11px]">
@@ -563,6 +768,7 @@ export function AiScriptDrawer({
                     type="button"
                     size="xs"
                     variant="destructive"
+                    data-testid="ai-script-cancel-btn"
                     onClick={() => void handleCancelJob()}
                   >
                     <SquareIcon data-icon="inline-start" />
@@ -588,13 +794,16 @@ export function AiScriptDrawer({
               data-testid="ai-script-drawer-logs"
               className="h-44 overflow-y-auto rounded-lg border border-medical-canvas-border bg-medical-canvas p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-medical-canvas-fg"
             >
-              {activeJob
-                ? activeJob.logs.length > 0
-                  ? activeJob.logs.join("\n") +
-                    (activeJob.error
-                      ? `\n\nERROR: ${sanitizePublicMessage(activeJob.error, "执行出错")}`
+              {jobForCurrentCase
+                ? jobForCurrentCase.logs.length > 0
+                  ? jobForCurrentCase.logs.join("\n") +
+                    (jobForCurrentCase.error
+                      ? `\n\nERROR: ${sanitizePublicMessage(jobForCurrentCase.error, "执行出错")}`
                       : "")
-                  : sanitizePublicMessage(activeJob.message, "正在执行…")
+                  : sanitizePublicMessage(
+                      jobForCurrentCase.message,
+                      "正在执行…",
+                    )
                 : "点击上方任意脚本的「运行 uv 脚本」后，执行进度与日志将在此按需显示。"}
             </div>
           </section>

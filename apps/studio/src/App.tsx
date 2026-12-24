@@ -560,6 +560,15 @@ function StudioWorkbenchShell({
                 sliceIndex: defaultSlice,
                 ...(hint.commentId ? { initialCommentId: hint.commentId } : {}),
               }
+            } else if (hint.view === "workbench" || hint.view === "cases") {
+              nextView = "workbench"
+              nextProjId = null
+              setDirectoryFilter(
+                hint.directoryFilter ?? (hint.view === "cases" ? "cases" : "all"),
+              )
+            } else if (hint.view === "settings") {
+              nextView = "settings"
+              nextProjId = null
             } else {
               nextView =
                 hint.view === "library" ||
@@ -590,7 +599,7 @@ function StudioWorkbenchShell({
             }
           } else {
             nextView = "workbench"
-            setDirectoryFilter("all")
+            setDirectoryFilter(hint?.directoryFilter ?? "all")
           }
 
           activeStudyTargetRef.current = nextStudy
@@ -966,8 +975,12 @@ function StudioWorkbenchShell({
           })
         }
         syncUrlRouteHint({
-          view,
-          projectId: scopedProj,
+          view: targetView,
+          filter: view === "cases" ? "cases" : null,
+          projectId:
+            targetView === "reviews" || targetView === "history"
+              ? scopedProj
+              : null,
           volumeId: null,
           sliceIndex: null,
         })
@@ -1184,24 +1197,19 @@ function StudioWorkbenchShell({
       const refreshed = await refreshWorkspace(undefined, {
         preserveCurrentRoute: true,
       })
-      const projSummary: ProjectSummary =
-        refreshed?.projects.find((p) => p.projectId === projectId) ??
-        snapshot?.projects.find((p) => p.projectId === projectId) ?? {
-          schemaVersion: 1,
-          workspaceId: resolvedWorkspaceId,
-          projectId,
-          name: projectId,
-          artifactCount: 0,
-          entrySceneRef: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }
+      if (!refreshed) return
+      const postRefreshGen = workspaceGenRef.current
+      const projSummary = refreshed.projects.find(
+        (p) => p.projectId === projectId,
+      )
+      if (!projSummary) return
       try {
         const detail = await loadProjectDetail(
           client,
-          resolvedWorkspaceId,
+          refreshed.workspaceId || resolvedWorkspaceId,
           projSummary,
         )
+        if (workspaceGenRef.current !== postRefreshGen) return
         const study =
           (volumeId
             ? detail.studies.find((s) => s.volumeRef.id === volumeId)
@@ -1211,9 +1219,9 @@ function StudioWorkbenchShell({
           return
         }
       } catch {
-        // Fallback to project view
+        if (workspaceGenRef.current !== postRefreshGen) return
       }
-      navigateToProject(projectId)
+      navigateToProject(projectId, projSummary)
     },
     [
       client,
@@ -1221,7 +1229,6 @@ function StudioWorkbenchShell({
       openStudy,
       refreshWorkspace,
       resolvedWorkspaceId,
-      snapshot?.projects,
     ],
   )
 
@@ -1244,14 +1251,22 @@ function StudioWorkbenchShell({
           return
         }
       }
-      if (!resolvedWorkspaceId) return
+      if (!resolvedWorkspaceId) {
+        throw new Error("尚未连接到 Core 工作空间，请先检查连接。")
+      }
+      const startWsGen = workspaceGenRef.current
       if (
         !casePkg.isSynthetic &&
         (casePkg.cacheStatus === "not_cached" || casePkg.cacheStatus === "paused")
       ) {
         void client.casePackages
           .prepare(casePkg.caseId, casePkg.caseVersion)
-          .catch(() => {})
+          .catch((err) => {
+            console.warn(
+              "Background case package prepare could not start:",
+              err instanceof Error ? err.message : String(err),
+            )
+          })
       }
       const existingMatches = findMatchingCaseProjects(
         casePkg,
@@ -1265,12 +1280,15 @@ function StudioWorkbenchShell({
         name: projectName,
         idempotencyKey: generateClientKey(`case-project-${casePkg.caseId}`),
       })
+      if (workspaceGenRef.current !== startWsGen) return
       const refreshed = await refreshWorkspace(undefined, {
         preserveCurrentRoute: true,
       })
-      const summary = refreshed?.projects.find(
+      if (!refreshed) return
+      const summary = refreshed.projects.find(
         (p) => p.projectId === created.projectId,
       )
+      if (!summary) return
       navigateToProject(created.projectId, summary)
     },
     [
@@ -2953,7 +2971,7 @@ function StudioWorkbenchShell({
                       variant="outline"
                       onClick={() => navigateToTopView("workbench")}
                     >
-                      返回工作台
+                      返回研究目录
                     </Button>
                   </CardContent>
                 </Card>
@@ -3041,7 +3059,7 @@ function StudioWorkbenchShell({
                       variant="outline"
                       onClick={() => navigateToTopView("workbench")}
                     >
-                      返回工作台
+                      返回研究目录
                     </Button>
                   </div>
                 </Alert>
