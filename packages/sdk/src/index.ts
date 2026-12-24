@@ -152,6 +152,8 @@ import {
   type RegionGrowCombineMode,
   type RegionGrowMethod,
   type RegistrationPayload,
+  type RegistrationHandedness,
+  type RegistrationSourceMethod,
   type RegistrationTransformType,
   type SegmentationFilterIslandsOutput,
   SegmentationFilterIslandsOutputSchema,
@@ -161,6 +163,8 @@ import {
   SegmentationMorphologyOutputSchema,
   type SegmentationRegionGrowOutput,
   SegmentationRegionGrowOutputSchema,
+  type SpatialImportFlirtRegistrationOutput,
+  SpatialImportFlirtRegistrationOutputSchema,
   type SpatialRegisterOutput,
   SpatialRegisterOutputSchema,
   type VascularCenterlineResult,
@@ -198,6 +202,9 @@ import {
   ExportNiftiOutputSchema,
   type ExportSegOutput,
   ExportSegOutputSchema,
+  type ExportVolumeNiftiOutput,
+  ExportVolumeNiftiOutputSchema,
+  type VolumeNiftiExportManifest,
   type FormalSurfaceExportManifest,
   type FormalSurfaceSimplificationMetrics,
   type HealthResponse,
@@ -220,11 +227,13 @@ import {
   type JobStatus,
   JobRecordSchema,
   type LocalBinaryPatchSpec,
+  type NiftiDisplayWindow,
   type NiftiImportMaskOutput,
   NiftiImportMaskOutputSchema,
   type NiftiImportSource,
   type NiftiImportVolumeOutput,
   NiftiImportVolumeOutputSchema,
+  type NiftiIntensityCalibration,
   type NiftiExportCompression,
   type NiftiExportVersion,
   type NiftiLabelManifest,
@@ -648,11 +657,14 @@ export {
   type RegionGrowCombineMode,
   type RegionGrowMethod,
   type RegistrationPayload,
+  type RegistrationHandedness,
+  type RegistrationSourceMethod,
   type RegistrationTransformType,
   type SegmentationFilterIslandsOutput,
   type SegmentationInterpolateOutput,
   type SegmentationMorphologyOutput,
   type SegmentationRegionGrowOutput,
+  type SpatialImportFlirtRegistrationOutput,
   type SpatialRegisterOutput,
   type VascularCenterlineResult,
   type VascularTerritoryMeasurementPayload,
@@ -722,6 +734,10 @@ export {
   type NiftiExportVersion,
   type NiftiLabelManifest,
   type ExportNiftiOutput,
+  type ExportVolumeNiftiOutput,
+  type VolumeNiftiExportManifest,
+  type NiftiDisplayWindow,
+  type NiftiIntensityCalibration,
   type DicomSegExportManifest,
   type ExportSegOutput,
   type FormalSurfaceSimplificationMetrics,
@@ -1430,6 +1446,7 @@ export interface NiftiImportVolumeOptions {
   readonly source: NiftiImportSource
   readonly name?: string
   readonly volumeArtifactId?: string
+  readonly modality?: string
   readonly intensityUnit?: string
   readonly idempotencyKey: string
   readonly expectedLatestRevision?: number
@@ -1672,6 +1689,25 @@ export interface SpatialRegisterOptions {
   readonly idempotencyKey?: string
   readonly expectedLatestRevision?: number
   readonly signal?: AbortSignal
+}
+
+export interface SpatialImportFlirtRegistrationOptions {
+  readonly fixedVolume: ArtifactRef
+  readonly movingVolume: ArtifactRef
+  readonly flirtMatrix?: readonly number[]
+  readonly flirtMatrixText?: string
+  readonly transformType?: RegistrationTransformType
+  readonly name?: string
+  readonly registrationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialImportFlirtRegistrationResult
+  extends SpatialImportFlirtRegistrationOutput {
+  readonly receipt: OperationReceipt
+  readonly replayed: boolean
 }
 
 export interface VascularTerritoryOptions {
@@ -3241,6 +3277,35 @@ export interface ExportNiftiJobHandle {
   waitForResult: (options?: ExportWaitOptions) => Promise<ExportNiftiResult>
 }
 
+export interface ExportVolumeNiftiOptions {
+  volume: ArtifactRef
+  compression?: NiftiExportCompression
+  niftiVersion?: NiftiExportVersion
+  exportId?: string
+  idempotencyKey?: string
+  signal?: AbortSignal
+}
+
+export interface ExportVolumeNiftiResult {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  job: JobRecord
+  receipt: OperationReceipt | null
+  output: ExportVolumeNiftiOutput
+}
+
+export interface ExportVolumeNiftiJobHandle {
+  jobId: string
+  status: JobRecord["status"]
+  replayed: boolean
+  getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  waitForResult: (
+    options?: ExportWaitOptions,
+  ) => Promise<ExportVolumeNiftiResult>
+}
+
 export interface ExportSegOptions {
   segmentation: ArtifactRef
   segmentIds?: string[]
@@ -3620,6 +3685,9 @@ export class ProjectClient {
     register: (
       options: SpatialRegisterOptions,
     ) => Promise<P1JobHandle<SpatialRegisterOutput>>
+    importFlirtRegistration: (
+      options: SpatialImportFlirtRegistrationOptions,
+    ) => Promise<SpatialImportFlirtRegistrationResult>
   }
 
   readonly vascular: {
@@ -3643,6 +3711,9 @@ export class ProjectClient {
 
   readonly exports: {
     nifti: (options: ExportNiftiOptions) => Promise<ExportNiftiJobHandle>
+    volumeNifti: (
+      options: ExportVolumeNiftiOptions,
+    ) => Promise<ExportVolumeNiftiJobHandle>
     seg: (options: ExportSegOptions) => Promise<ExportSegJobHandle>
     mesh: (options: ExportMeshOptions) => Promise<ExportMeshJobHandle>
     inspect: (
@@ -4033,6 +4104,9 @@ export class ProjectClient {
       ) => this.inspectDistance(measurement, options),
       register: (options: SpatialRegisterOptions) =>
         this.submitSpatialRegister(options),
+      importFlirtRegistration: (
+        options: SpatialImportFlirtRegistrationOptions,
+      ) => this.importFlirtRegistration(options),
     })
 
     this.vascular = Object.freeze({
@@ -4053,6 +4127,8 @@ export class ProjectClient {
 
     this.exports = Object.freeze({
       nifti: (options: ExportNiftiOptions) => this.submitExportNifti(options),
+      volumeNifti: (options: ExportVolumeNiftiOptions) =>
+        this.submitExportVolumeNifti(options),
       seg: (options: ExportSegOptions) => this.submitExportSeg(options),
       mesh: (options: ExportMeshOptions) => this.submitExportMesh(options),
       inspect: (exportId: string, options?: { signal?: AbortSignal }) =>
@@ -4258,6 +4334,86 @@ export class ProjectClient {
         }
         const output = ExportNiftiOutputSchema.parse(job.result)
         return { jobId: job.jobId, status: job.status, replayed, job, receipt: job.receipt, output }
+      },
+    }
+  }
+
+  async submitExportVolumeNifti(
+    options: ExportVolumeNiftiOptions,
+  ): Promise<ExportVolumeNiftiJobHandle> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-export-vol-nifti-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const payload: Record<string, unknown> = {
+      schemaVersion: 1,
+      volume: options.volume,
+      ...(options.compression ? { compression: options.compression } : {}),
+      ...(options.niftiVersion ? { niftiVersion: options.niftiVersion } : {}),
+      ...(options.exportId ? { exportId: options.exportId } : {}),
+    }
+    const res = await this.executeOperation("export.volumeNifti", payload, {
+      idempotencyKey,
+      signal: options.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message:
+          "Expected asynchronous job response from export.volumeNifti.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "export.volumeNifti",
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      waitForResult: async (waitOpts?: ExportWaitOptions) => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedErrCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedErrCode.success ? parsedErrCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `export.volumeNifti job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: "export.volumeNifti",
+          })
+        }
+        const output = ExportVolumeNiftiOutputSchema.parse(job.result)
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          receipt: job.receipt,
+          output,
+        }
       },
     }
   }
@@ -5488,6 +5644,59 @@ export class ProjectClient {
       signal,
       defaultTimeoutMs: 300_000,
     })
+  }
+
+  async importFlirtRegistration(
+    options: SpatialImportFlirtRegistrationOptions,
+  ): Promise<SpatialImportFlirtRegistrationResult> {
+    const idempotencyKey =
+      options.idempotencyKey?.trim() ||
+      `sdk-spatial-flirt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const res = await this.executeOperation<SpatialImportFlirtRegistrationOutput>(
+      "spatial.importFlirtRegistration",
+      {
+        schemaVersion: 1,
+        fixedVolume: options.fixedVolume,
+        movingVolume: options.movingVolume,
+        ...(options.flirtMatrix !== undefined
+          ? { flirtMatrix: options.flirtMatrix }
+          : {}),
+        ...(options.flirtMatrixText !== undefined
+          ? { flirtMatrixText: options.flirtMatrixText }
+          : {}),
+        ...(options.transformType !== undefined
+          ? { transformType: options.transformType }
+          : {}),
+        ...(options.name !== undefined ? { name: options.name } : {}),
+        ...(options.registrationArtifactId !== undefined
+          ? { registrationArtifactId: options.registrationArtifactId }
+          : {}),
+      },
+      {
+        idempotencyKey,
+        expectedLatestRevision: options.expectedLatestRevision,
+        signal: options.signal,
+      },
+    )
+    const syncRes = assertSyncOperationResponse(
+      res,
+      "spatial.importFlirtRegistration",
+    )
+    const data = SpatialImportFlirtRegistrationOutputSchema.parse(syncRes.data)
+    if (!syncRes.receipt) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: "Missing receipt in spatial.importFlirtRegistration response.",
+        httpStatus: 200,
+        retryable: false,
+        operationId: "spatial.importFlirtRegistration",
+      })
+    }
+    return {
+      ...data,
+      receipt: OperationReceiptSchema.parse(syncRes.receipt),
+      replayed: Boolean(syncRes.replayed),
+    }
   }
 
   async submitVascularTerritory(
@@ -7450,6 +7659,9 @@ export class ProjectClient {
         ...(options.name !== undefined ? { name: options.name } : {}),
         ...(options.volumeArtifactId !== undefined
           ? { volumeArtifactId: options.volumeArtifactId }
+          : {}),
+        ...(options.modality !== undefined
+          ? { modality: options.modality }
           : {}),
         ...(options.intensityUnit !== undefined
           ? { intensityUnit: options.intensityUnit }

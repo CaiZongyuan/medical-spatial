@@ -115,7 +115,9 @@ import {
   MorphologyOperationKindSchema,
   RegionGrowCombineModeSchema,
   RegionGrowMethodSchema,
+  RegistrationHandednessSchema,
   RegistrationPayloadSchema,
+  RegistrationSourceMethodSchema,
   RegistrationTransformTypeSchema,
   SegmentationFilterIslandsInputSchema,
   SegmentationFilterIslandsOutputSchema,
@@ -125,6 +127,8 @@ import {
   SegmentationMorphologyOutputSchema,
   SegmentationRegionGrowInputSchema,
   SegmentationRegionGrowOutputSchema,
+  SpatialImportFlirtRegistrationInputSchema,
+  SpatialImportFlirtRegistrationOutputSchema,
   SpatialRegisterInputSchema,
   SpatialRegisterOutputSchema,
   VascularCenterlineResultSchema,
@@ -564,9 +568,12 @@ import {
   ExportNiftiOutputSchema,
   ExportSegInputSchema,
   ExportSegOutputSchema,
+  ExportVolumeNiftiInputSchema,
+  ExportVolumeNiftiOutputSchema,
   FormalSurfaceExportManifestSchema,
   FormalSurfaceSimplificationMetricsSchema,
   NiftiLabelManifestSchema,
+  VolumeNiftiExportManifestSchema,
   WorkerExportMeshDataSchema,
   WorkerExportMeshPayloadSchema,
   WorkerExportMeshRequestSchema,
@@ -579,6 +586,10 @@ import {
   WorkerExportSegPayloadSchema,
   WorkerExportSegRequestSchema,
   WorkerExportSegResponseSchema,
+  WorkerExportVolumeNiftiDataSchema,
+  WorkerExportVolumeNiftiPayloadSchema,
+  WorkerExportVolumeNiftiRequestSchema,
+  WorkerExportVolumeNiftiResponseSchema,
 } from "./export.js"
 import {
   SceneCamera3DSchema,
@@ -1633,6 +1644,17 @@ export interface ContractJsonSchemas {
     RegistrationPayload: Record<string, unknown>
     SpatialRegisterInput: Record<string, unknown>
     SpatialRegisterOutput: Record<string, unknown>
+    RegistrationHandedness: Record<string, unknown>
+    RegistrationSourceMethod: Record<string, unknown>
+    SpatialImportFlirtRegistrationInput: Record<string, unknown>
+    SpatialImportFlirtRegistrationOutput: Record<string, unknown>
+    ExportVolumeNiftiInput: Record<string, unknown>
+    ExportVolumeNiftiOutput: Record<string, unknown>
+    VolumeNiftiExportManifest: Record<string, unknown>
+    WorkerExportVolumeNiftiPayload: Record<string, unknown>
+    WorkerExportVolumeNiftiData: Record<string, unknown>
+    WorkerExportVolumeNiftiRequest: Record<string, unknown>
+    WorkerExportVolumeNiftiResponse: Record<string, unknown>
     VascularTerritorySegmentMetric: Record<string, unknown>
     VascularCenterlineResult: Record<string, unknown>
     VascularTerritoryMeasurementPayload: Record<string, unknown>
@@ -3848,6 +3870,39 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       SpatialRegisterOutput: z.toJSONSchema(
         SpatialRegisterOutputSchema,
+      ) as Record<string, unknown>,
+      RegistrationHandedness: z.toJSONSchema(
+        RegistrationHandednessSchema,
+      ) as Record<string, unknown>,
+      RegistrationSourceMethod: z.toJSONSchema(
+        RegistrationSourceMethodSchema,
+      ) as Record<string, unknown>,
+      SpatialImportFlirtRegistrationInput: z.toJSONSchema(
+        SpatialImportFlirtRegistrationInputSchema,
+      ) as Record<string, unknown>,
+      SpatialImportFlirtRegistrationOutput: z.toJSONSchema(
+        SpatialImportFlirtRegistrationOutputSchema,
+      ) as Record<string, unknown>,
+      ExportVolumeNiftiInput: z.toJSONSchema(
+        ExportVolumeNiftiInputSchema,
+      ) as Record<string, unknown>,
+      ExportVolumeNiftiOutput: z.toJSONSchema(
+        ExportVolumeNiftiOutputSchema,
+      ) as Record<string, unknown>,
+      VolumeNiftiExportManifest: z.toJSONSchema(
+        VolumeNiftiExportManifestSchema,
+      ) as Record<string, unknown>,
+      WorkerExportVolumeNiftiPayload: z.toJSONSchema(
+        WorkerExportVolumeNiftiPayloadSchema,
+      ) as Record<string, unknown>,
+      WorkerExportVolumeNiftiData: z.toJSONSchema(
+        WorkerExportVolumeNiftiDataSchema,
+      ) as Record<string, unknown>,
+      WorkerExportVolumeNiftiRequest: z.toJSONSchema(
+        WorkerExportVolumeNiftiRequestSchema,
+      ) as Record<string, unknown>,
+      WorkerExportVolumeNiftiResponse: z.toJSONSchema(
+        WorkerExportVolumeNiftiResponseSchema,
       ) as Record<string, unknown>,
       VascularTerritorySegmentMetric: z.toJSONSchema(
         VascularTerritorySegmentMetricSchema,

@@ -20,7 +20,7 @@ import {
   VolumeArrayDescriptorSchema,
   VoxelDtypeSchema,
 } from "./spatial.js"
-import { SafeIdSchema } from "./store.js"
+import { SafeIdSchema, SafePublicTextSchema } from "./store.js"
 
 // --- NIfTI Import Source Schemas ---
 
@@ -94,6 +94,32 @@ export const NiftiSelectionRuleSchema = z.enum([
 ])
 export type NiftiSelectionRule = z.infer<typeof NiftiSelectionRuleSchema>
 
+export const NiftiIntensityCalibrationSourceSchema = z.enum([
+  "cal_minmax",
+  "robust_center50_p2_p98",
+  "minmax",
+])
+export type NiftiIntensityCalibrationSource = z.infer<
+  typeof NiftiIntensityCalibrationSourceSchema
+>
+
+export const NiftiIntensityCalibrationSchema = z.looseObject({
+  calMin: z.number().finite().nullable(),
+  calMax: z.number().finite().nullable(),
+  robustMin: z.number().finite(),
+  robustMax: z.number().finite(),
+  recommendedWindowWidth: z.number().finite().positive(),
+  recommendedWindowLevel: z.number().finite(),
+  source: NiftiIntensityCalibrationSourceSchema,
+})
+
+export type NiftiIntensityCalibration = z.infer<
+  typeof NiftiIntensityCalibrationSchema
+>
+
+export const NiftiDisplayWindowSchema = NiftiIntensityCalibrationSchema
+export type NiftiDisplayWindow = NiftiIntensityCalibration
+
 export const NiftiHeaderCalibrationSchema = z.looseObject({
   schemaVersion: z.literal(SCHEMA_VERSION),
   formatVersion: NiftiFormatVersionSchema,
@@ -115,6 +141,12 @@ export const NiftiHeaderCalibrationSchema = z.looseObject({
   headerSclSlope: z.number().finite(),
   headerSclIntercept: z.number().finite(),
   scalingApplied: z.boolean(),
+  calMin: z.number().finite().nullable().optional(),
+  calMax: z.number().finite().nullable().optional(),
+  obliqueAngleDeg: z.number().finite().nonnegative().optional(),
+  hasObliqueOrientation: z.boolean().optional(),
+  maxShearCosine: z.number().finite().nonnegative().optional(),
+  isSheared: z.boolean().optional(),
   qformCode: z.number().int().nonnegative(),
   sformCode: z.number().int().nonnegative(),
   selectedTransform: NiftiSelectedTransformSchema,
@@ -185,7 +217,10 @@ export const NiftiVolumePayloadSchema = z.looseObject({
   rawBinarySha256: Sha256HexSchema,
   rescaleSlope: z.number().finite(),
   rescaleIntercept: z.number().finite(),
+  modality: SafePublicTextSchema.max(32).optional(),
   intensityUnit: z.string().min(1).optional(),
+  displayWindow: NiftiDisplayWindowSchema.optional(),
+  intensityCalibration: NiftiIntensityCalibrationSchema.optional(),
   rawValueRange: NiftiValueRangeSchema,
   scaledValueRange: NiftiValueRangeSchema,
   fovBoundsLPS: FovBoundsLPSSchema,
@@ -208,12 +243,15 @@ export const NiftiImportVolumeInputSchema = z.looseObject({
   volumeArtifactId: SafeIdSchema.optional().describe(
     "Optional explicit artifact ID for the imported NIfTI volume.",
   ),
+  modality: SafePublicTextSchema.max(32)
+    .optional()
+    .describe("Optional explicit imaging modality label (e.g. 'MR', 'CT', 'OT')."),
   intensityUnit: z
     .string()
     .min(1)
     .max(64)
     .optional()
-    .describe("Optional explicit physical intensity unit label (e.g. 'HU'); never inferred without source evidence."),
+    .describe("Optional explicit physical intensity unit label (e.g. 'HU', 'arbitrary', 'signal', 'a.u.'); never inferred without source evidence."),
 })
 
 export type NiftiImportVolumeInput = z.infer<typeof NiftiImportVolumeInputSchema>
@@ -237,6 +275,10 @@ export const NiftiImportVolumeOutputSchema = z.looseObject({
   rawDatatype: z.string().min(1),
   sclSlope: z.number().finite(),
   sclIntercept: z.number().finite(),
+  modality: SafePublicTextSchema.max(32).optional(),
+  intensityUnit: z.string().min(1).nullable().optional(),
+  displayWindow: NiftiDisplayWindowSchema.optional(),
+  intensityCalibration: NiftiIntensityCalibrationSchema.optional(),
   voxelToWorld: AffineMatrix4x4Schema,
   dimensionsXYZ: DimensionsXYZSchema,
   rawValueRange: NiftiValueRangeSchema,
@@ -434,6 +476,8 @@ export const WorkerNiftiDecodeVolumeDataSchema = z.looseObject({
   rawBinaryByteLength: z.number().int().positive(),
   rawValueRange: NiftiValueRangeSchema,
   scaledValueRange: NiftiValueRangeSchema,
+  displayWindow: NiftiDisplayWindowSchema.optional(),
+  intensityCalibration: NiftiIntensityCalibrationSchema.optional(),
   fovBoundsLPS: FovBoundsLPSSchema,
   maxRoundtripErrorMm: z.number().finite().nonnegative(),
 })

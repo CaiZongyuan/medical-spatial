@@ -410,8 +410,19 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
       const checks =
         uvAvail?.datasetChecksByModelId?.[spec.id] ??
         spec.requiredDatasets.map((d) => ({ ...d, ready: false, sha256: null }))
-      // Composite weight check: ALL required datasets MUST be ready!
-      const weightsReady = checks.length > 0 && checks.every((c) => c.ready)
+      const providerAvail = availById.get(spec.providerId)
+      const isExternalCli = spec.providerId === "external-cli"
+      const externalToolReady = Boolean(
+        providerAvail?.configuredToolIds?.includes(spec.id),
+      )
+      // Composite weight check: ALL required datasets MUST be ready for uv-python;
+      // external-cli tools have no bundled weights and rely on explicit operator configuration.
+      const weightsReady = isExternalCli
+        ? externalToolReady
+        : checks.length > 0 && checks.every((c) => c.ready)
+      const runtimeReady = isExternalCli
+        ? externalToolReady
+        : runtime.totalsegmentatorInstalled
       return {
         id: spec.id,
         category: spec.category,
@@ -435,7 +446,7 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
         estimatedSecondsCpu: spec.estimatedSecondsCpu,
         vramRequiredMb: spec.vramRequiredMb,
         weightsReady,
-        runtimeReady: runtime.totalsegmentatorInstalled,
+        runtimeReady,
         providerId: spec.providerId,
       }
     }).filter((m) => includeDisabled || m.enabled)
@@ -484,7 +495,13 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
     const { workspaceId, projectId, config, input, store, principal, signal } =
       request
     const { spec, displayName } = this.resolveModelSpec(input.modelId, config)
-    const backend: AiProviderBackendId = input.backend ?? config.backend
+    const defaultBackendForModel: AiProviderBackendId =
+      spec.providerId === "external-cli"
+        ? "external-cli"
+        : spec.providerId === "interactive-prompt"
+          ? "interactive-prompt"
+          : config.backend
+    const backend: AiProviderBackendId = input.backend ?? defaultBackendForModel
     const device = input.device ?? config.device
     const autoReconstruct3d =
       input.autoReconstruct3d ?? config.autoReconstruct3d
@@ -493,6 +510,24 @@ export class AiRuntimeCoordinator implements AiPlatformRuntimeAdapter {
       throw new CoreStoreError(
         "UNSUPPORTED_OPERATION",
         `No AI provider adapter is registered for backend "${backend}".`,
+      )
+    }
+    if (
+      (spec.providerId === "external-cli" ||
+        spec.providerId === "interactive-prompt") &&
+      provider.id !== spec.providerId
+    ) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `Model "${spec.id}" requires provider "${spec.providerId}" and cannot run on backend "${backend}" (provider "${provider.id}").`,
+        {
+          details: {
+            modelId: spec.id,
+            expectedProviderId: spec.providerId,
+            requestedBackend: backend,
+            resolvedProviderId: provider.id,
+          },
+        },
       )
     }
 

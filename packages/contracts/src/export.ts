@@ -23,6 +23,7 @@ import {
   RegularGridSchema,
   SCHEMA_VERSION,
   Vec3Schema,
+  VoxelDtypeSchema,
 } from "./spatial.js"
 import {
   ProvenanceSchema,
@@ -44,6 +45,7 @@ export const EXPORT_NON_CLINICAL_NOTICE =
   "Research use only. Exported segmentations and reconstructed surfaces are not cleared for clinical diagnosis, treatment planning, or autonomous surgical decisions." as const
 
 export const EXPORT_NIFTI_FORMAT_ID = "nifti-per-object-v1" as const
+export const EXPORT_VOLUME_NIFTI_FORMAT_ID = "nifti-volume-v1" as const
 export const EXPORT_SEG_FORMAT_ID = "dicom-binary-seg-v1" as const
 export const EXPORT_MESH_FORMAT_ID = "vtk-formal-surface-v1" as const
 
@@ -54,6 +56,7 @@ export const EXPORT_MANIFEST_JSON_MEDIA_TYPE = "application/json" as const
 
 export const ExportFormatSchema = z.enum([
   EXPORT_NIFTI_FORMAT_ID,
+  EXPORT_VOLUME_NIFTI_FORMAT_ID,
   EXPORT_SEG_FORMAT_ID,
   EXPORT_MESH_FORMAT_ID,
 ])
@@ -89,6 +92,8 @@ export type ExportApprovalStatus = z.infer<typeof ExportApprovalStatusSchema>
 export const ExportFileRoleSchema = z.enum([
   "nifti-segment-mask",
   "nifti-label-manifest",
+  "nifti-volume",
+  "nifti-volume-manifest",
   "dicom-binary-seg",
   "dicom-seg-manifest",
   "formal-surface-vtp",
@@ -543,8 +548,8 @@ export const ExportBundleRecordSchema = z.looseObject({
   format: ExportFormatSchema,
   actorId: SafeIdSchema,
   sourceArtifact: ArtifactRefSchema,
-  sourceSegmentation: ArtifactRefSchema,
-  segmentIds: z.array(SafeIdSchema).min(1),
+  sourceSegmentation: ArtifactRefSchema.nullable(),
+  segmentIds: z.array(SafeIdSchema),
   manifestFileName: SafeRelativePathSchema,
   manifestAsset: AssetRefSchema,
   files: z.array(ExportFileEntrySchema).min(2),
@@ -795,4 +800,166 @@ export const WorkerExportMeshResponseSchema = z.looseObject({
   ok: z.literal(true),
   operation: z.literal("export.mesh"),
   result: WorkerExportMeshDataSchema,
+})
+
+// --- 6. Lossless Volume NIfTI Export Contracts (`export.volumeNifti`) ---
+
+export const ExportVolumeNiftiInputSchema = z
+  .looseObject({
+    schemaVersion: z
+      .literal(SCHEMA_VERSION)
+      .optional()
+      .default(SCHEMA_VERSION)
+      .describe("Contract schema version (1)."),
+    volume: ArtifactRefSchema.describe(
+      "Pinned volume artifact reference ({ id, revision }) to export as lossless NIfTI.",
+    ),
+    compression: NiftiExportCompressionSchema.optional().describe(
+      'NIfTI compression mode: "gzip" (.nii.gz, default) or "none" (.nii).',
+    ),
+    gzip: z
+      .boolean()
+      .optional()
+      .describe("Convenience boolean for gzip compression (default true when compression is omitted)."),
+    niftiVersion: NiftiExportVersionSchema.optional()
+      .default("nifti-1")
+      .describe('NIfTI header version: "nifti-1" (default) or "nifti-2".'),
+    exportId: SafeIdSchema.optional().describe(
+      "Optional explicit export bundle identifier.",
+    ),
+  })
+  .superRefine((input, ctx) => {
+    if (
+      (input.compression === "none" && input.gzip === true) ||
+      (input.compression === "gzip" && input.gzip === false)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["compression"],
+        message:
+          'Conflicting "compression" and "gzip" flags: do not combine compression="none" with gzip=true or compression="gzip" with gzip=false.',
+      })
+    }
+  })
+export type ExportVolumeNiftiInput = z.infer<typeof ExportVolumeNiftiInputSchema>
+
+export const VolumeNiftiExportManifestSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  format: z.literal(EXPORT_VOLUME_NIFTI_FORMAT_ID),
+  exportId: SafeIdSchema,
+  nonClinicalNotice: SafePublicTextSchema,
+  sourceVolume: ExportSourceVolumeSummarySchema,
+  approvalStatus: ExportApprovalStatusSchema,
+  spatial: NiftiExportSpatialSummarySchema,
+  dtype: VoxelDtypeSchema,
+  sclSlope: z.number().finite(),
+  sclIntercept: z.number().finite(),
+  calMin: z.number().finite().nullable(),
+  calMax: z.number().finite().nullable(),
+  modality: SafePublicTextSchema.max(32).nullable(),
+  intensityUnit: SafePublicTextSchema.max(64).nullable(),
+  niftiFile: z.looseObject({
+    fileName: SafeRelativePathSchema,
+    assetId: SafeIdSchema.optional(),
+    sha256: Sha256HexSchema,
+    byteLength: z.number().int().positive(),
+    mediaType: z.string().min(1),
+    compression: NiftiExportCompressionSchema,
+    niftiVersion: NiftiExportVersionSchema,
+    verifiedCornerMaxDeltaMm: z.number().finite().nonnegative(),
+    verifiedExactVoxelParity: z.literal(true),
+  }),
+  provenance: ExportProvenanceBlockSchema,
+})
+export type VolumeNiftiExportManifest = z.infer<
+  typeof VolumeNiftiExportManifestSchema
+>
+
+export const ExportVolumeNiftiOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  exportId: SafeIdSchema,
+  format: z.literal(EXPORT_VOLUME_NIFTI_FORMAT_ID),
+  nonClinicalNotice: SafePublicTextSchema,
+  sourceVolume: ArtifactRefSchema,
+  approvalStatus: ExportApprovalStatusSchema,
+  spatial: NiftiExportSpatialSummarySchema,
+  niftiAsset: AssetRefSchema,
+  manifestAsset: AssetRefSchema,
+  files: z.array(ExportFileEntrySchema).min(2),
+  manifest: VolumeNiftiExportManifestSchema,
+  exportedAt: z.iso.datetime(),
+})
+export type ExportVolumeNiftiOutput = z.infer<
+  typeof ExportVolumeNiftiOutputSchema
+>
+
+export const WorkerExportVolumeNiftiPayloadSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  exportId: SafeIdSchema,
+  volumeBinaryPath: z.string().min(1),
+  grid: RegularGridSchema,
+  compression: NiftiExportCompressionSchema,
+  niftiVersion: NiftiExportVersionSchema,
+  rescaleSlope: z.number().finite().optional(),
+  rescaleIntercept: z.number().finite().optional(),
+  sliceRescale: z
+    .array(
+      z.looseObject({
+        zIndex: z.number().int().nonnegative(),
+        slope: z.number().finite(),
+        intercept: z.number().finite(),
+      }),
+    )
+    .optional(),
+  calMin: z.number().finite().nullable().optional(),
+  calMax: z.number().finite().nullable().optional(),
+  modality: SafePublicTextSchema.max(32).nullable().optional(),
+  intensityUnit: SafePublicTextSchema.max(64).nullable().optional(),
+  sourceVolume: ExportSourceVolumeSummarySchema,
+  approvalStatus: ExportApprovalStatusSchema,
+  nonClinicalNotice: SafePublicTextSchema,
+  provenance: ExportProvenanceBlockSchema,
+  outputDir: z.string().min(1),
+  allowedInputRoot: z.string().min(1).optional(),
+  allowedOutputRoot: z.string().min(1).optional(),
+  limits: WorkerResourceLimitsSchema.optional(),
+})
+export type WorkerExportVolumeNiftiPayload = z.infer<
+  typeof WorkerExportVolumeNiftiPayloadSchema
+>
+
+export const WorkerExportVolumeNiftiDataSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  status: z.literal("ok"),
+  exportId: SafeIdSchema,
+  spatial: NiftiExportSpatialSummarySchema,
+  niftiFileName: SafeRelativePathSchema,
+  niftiSha256: Sha256HexSchema,
+  niftiByteLength: z.number().int().positive(),
+  manifestFileName: SafeRelativePathSchema,
+  manifestSha256: Sha256HexSchema,
+  manifestByteLength: z.number().int().positive(),
+  manifest: VolumeNiftiExportManifestSchema,
+  stagedFiles: z.array(WorkerExportStagedFileSchema).min(2),
+})
+export type WorkerExportVolumeNiftiData = z.infer<
+  typeof WorkerExportVolumeNiftiDataSchema
+>
+
+export const WorkerExportVolumeNiftiRequestSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  type: z.literal("operation"),
+  operation: z.literal("export.volumeNifti"),
+  payload: WorkerExportVolumeNiftiPayloadSchema,
+})
+
+export const WorkerExportVolumeNiftiResponseSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  ok: z.literal(true),
+  operation: z.literal("export.volumeNifti"),
+  result: WorkerExportVolumeNiftiDataSchema,
 })

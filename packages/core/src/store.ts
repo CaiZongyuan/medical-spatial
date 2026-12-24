@@ -560,7 +560,7 @@ export interface CompleteJobWithStagedExportInput {
   readonly exportId: string
   readonly format: ExportFormat
   readonly sourceArtifact: ArtifactRef
-  readonly sourceSegmentation: ArtifactRef
+  readonly sourceSegmentation: ArtifactRef | null
   readonly segmentIds: readonly string[]
   readonly manifestFileName: string
   readonly approvalStatus: ExportApprovalStatus

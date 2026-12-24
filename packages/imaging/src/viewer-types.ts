@@ -118,9 +118,22 @@ export interface ViewerTwoDDescriptor {
   readonly missingGeometryFields?: readonly string[]
 }
 
+export interface ViewerDisplayWindowDescriptor {
+  readonly calMin?: number | null
+  readonly calMax?: number | null
+  readonly robustMin?: number
+  readonly robustMax?: number
+  readonly recommendedWindowWidth: number
+  readonly recommendedWindowLevel: number
+  readonly source?: string
+}
+
 export interface ViewerVolumeDescriptor {
   readonly volumeRef: ArtifactRef
   readonly name?: string
+  readonly modality?: string
+  readonly intensityUnit?: string | null
+  readonly displayWindow?: ViewerDisplayWindowDescriptor | null
   readonly grid?: RegularGrid | null
   readonly geometryCapability?: GeometryCapability
   readonly twoDDescriptor?: ViewerTwoDDescriptor
@@ -438,6 +451,8 @@ export interface ViewerCrosshairState {
   readonly voxelXYZ: readonly [number, number, number]
   readonly worldLPS: Vec3 | null
   readonly rawValue: number | null
+  readonly calibratedValue: number | null
+  readonly intensityUnit: string | null
   readonly hu: number | null
   readonly rescaleSlope: number
   readonly rescaleIntercept: number
@@ -520,6 +535,8 @@ export interface ViewerState {
   readonly capabilities: ViewerCapabilities
   readonly volumeRef: ArtifactRef | null
   readonly volumeName: string | null
+  readonly modality: string | null
+  readonly intensityUnit: string | null
   readonly segmentationRef: ArtifactRef | null
   readonly segmentationApprovedHead: ArtifactRef | null
   readonly segmentationReferenceLabel: string | null
@@ -548,6 +565,8 @@ export interface PlaneLandmarkProbe {
   readonly voxelXYZ: readonly [number, number, number] | null
   readonly worldLPS: Vec3 | null
   readonly rawValue: number | null
+  readonly calibratedValue: number | null
+  readonly intensityUnit: string | null
   readonly hu: number | null
   readonly hitSegmentIds: readonly string[]
   readonly orientationLabels: PlaneOrientationLabels

@@ -97,7 +97,7 @@ function StripTile({
     const img = ctx.createImageData(w, h)
     const rgba = img.data
     const low = windowLevel - windowWidth / 2
-    const invW = 255 / Math.max(1, windowWidth)
+    const invW = 255 / Math.max(1e-6, windowWidth)
 
     for (let i = 0; i < hu.length; i += 1) {
       const raw = (hu[i] - low) * invW

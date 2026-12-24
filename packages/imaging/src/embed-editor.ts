@@ -1991,7 +1991,7 @@ export class EmbedAnnotationEditor {
     ) {
       const baseRgba = this.baseWindowedRgba!
       const low = this.windowLevel - this.windowWidth / 2
-      const invW = 255 / Math.max(1, this.windowWidth)
+      const invW = 255 / Math.max(1e-6, this.windowWidth)
       for (let i = 0; i < pixelCount; i += 1) {
         const hu = rawValues[i] * rescaleSlope + rescaleIntercept
         let g = Math.round((hu - low) * invW)

@@ -2360,7 +2360,12 @@ export function registerBuiltinObservationBundleOperation(
               projectId,
               volume: input.volume,
               frameId: workerRes.result.frameId,
+              ...(workerRes.result.modality !== undefined
+                ? { modality: workerRes.result.modality }
+                : {}),
               unit: workerRes.result.unit,
+              intensityUnit:
+                workerRes.result.intensityUnit ?? workerRes.result.unit,
               displayWindowLevelApplied: false,
               samples: workerRes.result.samples,
               ...(workerRes.result.roiStats

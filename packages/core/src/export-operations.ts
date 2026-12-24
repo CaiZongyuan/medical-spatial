@@ -18,6 +18,7 @@ import {
   EXPORT_NIFTI_FORMAT_ID,
   EXPORT_NON_CLINICAL_NOTICE,
   EXPORT_SEG_FORMAT_ID,
+  EXPORT_VOLUME_NIFTI_FORMAT_ID,
   type ExportMeshInput,
   ExportMeshInputSchema,
   type ExportMeshOutput,
@@ -30,6 +31,10 @@ import {
   ExportSegInputSchema,
   type ExportSegOutput,
   ExportSegOutputSchema,
+  type ExportVolumeNiftiInput,
+  ExportVolumeNiftiInputSchema,
+  type ExportVolumeNiftiOutput,
+  ExportVolumeNiftiOutputSchema,
   type ExportSourceSegmentationSummary,
   type ExportSourceVolumeSummary,
   type MeshPayload,
@@ -48,6 +53,8 @@ import {
   type WorkerExportSegData,
   type WorkerExportSegPayload,
   type WorkerExportSegmentInput,
+  type WorkerExportVolumeNiftiData,
+  type WorkerExportVolumeNiftiPayload,
   type WorkerProgressMessage,
   type WorkerResourceLimits,
 } from "@medical-spatial/contracts"
@@ -86,6 +93,10 @@ export type ExportMeshWorkerResult =
   | { readonly ok: true; readonly result: WorkerExportMeshData }
   | { readonly ok: false; readonly error: ApiError }
 
+export type ExportVolumeNiftiWorkerResult =
+  | { readonly ok: true; readonly result: WorkerExportVolumeNiftiData }
+  | { readonly ok: false; readonly error: ApiError }
+
 export interface ExportWorkerAdapter {
   executeExportNifti(
     request: WorkerExportNiftiPayload,
@@ -108,6 +119,13 @@ export interface ExportWorkerAdapter {
       signal?: AbortSignal
     },
   ): Promise<ExportMeshWorkerResult>
+  executeExportVolumeNifti?(
+    request: WorkerExportVolumeNiftiPayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ExportVolumeNiftiWorkerResult>
 }
 
 export interface ExportOperationsOptions {
@@ -682,6 +700,157 @@ function loadFormalMeshForExport(
     )
   }
   return { revision: rev, meshPayload, vtpDiskPath: vtpDisk.diskPath }
+}
+
+function loadPinnedVolumeForNiftiExport(
+  store: WorkspaceStore,
+  projectId: string,
+  volumeRef: ArtifactRef,
+): {
+  readonly revision: RevisionRecord
+  readonly grid: RegularGrid
+  readonly volumeDiskPath: string
+  readonly summary: ExportSourceVolumeSummary
+  readonly rescaleSlope?: number
+  readonly rescaleIntercept?: number
+  readonly sliceRescale?: Array<{ zIndex: number; slope: number; intercept: number }>
+  readonly calMin: number | null
+  readonly calMax: number | null
+  readonly modality: string | null
+  readonly intensityUnit: string | null
+} {
+  const rev = store.getRevision(volumeRef)
+  if (!rev) {
+    throw new CoreStoreError(
+      "RESOURCE_NOT_FOUND",
+      `Volume revision ${volumeRef.id}@${volumeRef.revision} does not exist.`,
+      { details: { artifactId: volumeRef.id, revision: volumeRef.revision } },
+    )
+  }
+  if (rev.projectId !== projectId) {
+    throw new CoreStoreError(
+      "PERMISSION_DENIED",
+      `Volume ${volumeRef.id}@${volumeRef.revision} does not belong to project "${projectId}".`,
+      { details: { projectId, artifactId: volumeRef.id, revision: volumeRef.revision } },
+    )
+  }
+  if (rev.kind !== "volume") {
+    throw new CoreStoreError(
+      "INVALID_ARGUMENT",
+      `Artifact ${volumeRef.id}@${volumeRef.revision} has kind "${rev.kind}", expected "volume".`,
+      { details: { artifactId: volumeRef.id, revision: volumeRef.revision, actualKind: rev.kind } },
+    )
+  }
+
+  let grid: RegularGrid
+  let computeAssetId: string | undefined
+  let rescaleSlope: number | undefined
+  let rescaleIntercept: number | undefined
+  let sliceRescale: Array<{ zIndex: number; slope: number; intercept: number }> | undefined
+  let calMin: number | null = null
+  let calMax: number | null = null
+  let modality: string | null = null
+  let intensityUnit: string | null = null
+  let summary: ExportSourceVolumeSummary
+
+  const ctParsed = CtVolumePayloadSchema.safeParse(rev.payload)
+  if (ctParsed.success) {
+    grid = ctParsed.data.regularGrid
+    computeAssetId = ctParsed.data.computeAssetId
+    rescaleSlope = ctParsed.data.rescaleSlope
+    rescaleIntercept = ctParsed.data.rescaleIntercept
+    sliceRescale = ctParsed.data.sliceRescale.map((s) => ({
+      zIndex: s.zIndex,
+      slope: s.slope,
+      intercept: s.intercept,
+    }))
+    modality = ctParsed.data.modality
+    intensityUnit = ctParsed.data.intensityUnit
+    summary = {
+      ref: volumeRef,
+      sourceFormat: "dicom-ct",
+      studyInstanceUid: ctParsed.data.studyInstanceUid,
+      seriesInstanceUid: ctParsed.data.seriesInstanceUid,
+      frameOfReferenceUid: ctParsed.data.frameOfReferenceUid,
+      intensityUnit: ctParsed.data.intensityUnit,
+    }
+  } else {
+    const niftiParsed = NiftiVolumePayloadSchema.safeParse(rev.payload)
+    if (niftiParsed.success) {
+      grid = niftiParsed.data.regularGrid
+      computeAssetId = niftiParsed.data.computeAssetId
+      rescaleSlope = niftiParsed.data.rescaleSlope
+      rescaleIntercept = niftiParsed.data.rescaleIntercept
+      calMin = niftiParsed.data.calibration.calMin ?? niftiParsed.data.displayWindow?.calMin ?? null
+      calMax = niftiParsed.data.calibration.calMax ?? niftiParsed.data.displayWindow?.calMax ?? null
+      modality = niftiParsed.data.modality ?? null
+      intensityUnit = niftiParsed.data.intensityUnit ?? null
+      summary = {
+        ref: volumeRef,
+        sourceFormat: "nifti",
+        intensityUnit,
+      }
+    } else {
+      const volParsed = VolumePayloadSchema.safeParse(rev.payload)
+      if (!volParsed.success) {
+        throw new CoreStoreError(
+          "CORRUPT_ASSET",
+          `Volume ${volumeRef.id}@${volumeRef.revision} payload failed schema validation.`,
+          { details: { artifactId: volumeRef.id, revision: volumeRef.revision } },
+        )
+      }
+      grid = volParsed.data.grid
+      const dataBinding =
+        rev.assetBindings.find((b) => b.role === "volume-data") ??
+        rev.assetBindings[0]
+      computeAssetId = dataBinding?.asset.assetId ?? rev.assets[0]?.assetId
+      rescaleSlope = volParsed.data.rescaleSlope
+      rescaleIntercept = volParsed.data.rescaleIntercept
+      intensityUnit = volParsed.data.intensityUnit ?? null
+      summary = {
+        ref: volumeRef,
+        sourceFormat: "generic-volume",
+        intensityUnit,
+      }
+    }
+  }
+
+  if (!computeAssetId) {
+    throw new CoreStoreError(
+      "CORRUPT_ASSET",
+      `Volume ${volumeRef.id}@${volumeRef.revision} has no compute binary asset.`,
+      { details: { artifactId: volumeRef.id, revision: volumeRef.revision } },
+    )
+  }
+  const disk = store.getAssetDiskPath(computeAssetId)
+  if (!disk || !existsSync(disk.diskPath)) {
+    throw new CoreStoreError(
+      "CORRUPT_ASSET",
+      `Volume ${volumeRef.id}@${volumeRef.revision} binary asset "${computeAssetId}" is missing from immutable storage.`,
+      { details: { artifactId: volumeRef.id, revision: volumeRef.revision, assetId: computeAssetId } },
+    )
+  }
+
+  return {
+    revision: rev,
+    grid,
+    volumeDiskPath: disk.diskPath,
+    summary,
+    rescaleSlope,
+    rescaleIntercept,
+    sliceRescale,
+    calMin,
+    calMax,
+    modality,
+    intensityUnit,
+  }
+}
+
+export function estimateExportVolumeNiftiBytes(grid: RegularGrid): number {
+  const [nx, ny, nz] = grid.dimensionsXYZ
+  const bpp = grid.dtype === "uint8" ? 1 : grid.dtype === "float32" ? 4 : 2
+  const rawBytes = Math.max(1, nx * ny * nz) * bpp
+  return Math.max(262_144, rawBytes * 3 + 262_144)
 }
 
 function makeExportId(prefix: string, explicitId?: string): string {
@@ -1418,7 +1587,197 @@ export function registerBuiltinExportOperations(
     },
   })
 
-  // 4. export.inspect
+  // 4. export.volumeNifti
+  registry.register<ExportVolumeNiftiInput, ExportVolumeNiftiOutput>({
+    id: "export.volumeNifti",
+    version: "1.0.0",
+    description:
+      "Exports a pinned 3D volume revision (CT, MRI, or NIfTI) as a lossless NIfTI-1/NIfTI-2 file (.nii.gz or .nii) converting canonical LPS voxelToWorld to RAS+ with exact sform/qform, cal_min/cal_max, scl_slope/scl_inter, and verified voxel parity.",
+    inputSchema: ExportVolumeNiftiInputSchema,
+    outputSchema: ExportVolumeNiftiOutputSchema,
+    mode: "job",
+    effect: "export",
+    permissions: [
+      SERVICE_PERMISSIONS.ARTIFACT_READ,
+      SERVICE_PERMISSIONS.ARTIFACT_EXPORT,
+    ],
+    idempotencyRequired: true,
+    projectScoped: true,
+    assertAuthorized: ({ workspaceId, projectId, rawInput, resolveStore }) => {
+      if (!projectId || !rawInput || typeof rawInput !== "object") return
+      const store = resolveStore(workspaceId)
+      const raw = rawInput as { volume?: unknown }
+      assertRawArtifactRefOwnedByProject(store, projectId, raw.volume, "Volume")
+    },
+    validateBeforeEnqueue: (input, ctx) => {
+      const loaded = loadPinnedVolumeForNiftiExport(
+        ctx.store,
+        ctx.projectId,
+        input.volume,
+      )
+      const budget = resolveCoreResourceBudget(options?.resourceBudget)
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: estimateExportVolumeNiftiBytes(loaded.grid),
+        budget,
+        contextLabel: `export.volumeNifti (${input.volume.id}@${input.volume.revision})`,
+        suggestions: [
+          "Increase MS_WORKER_MAX_MEMORY_BYTES or export a smaller cropped volume.",
+        ],
+        details: {
+          artifactId: input.volume.id,
+          revision: input.volume.revision,
+        },
+      })
+    },
+    async execute(input, ctx): Promise<StagedExportCommitSpec<ExportVolumeNiftiOutput>> {
+      if (!adapter?.executeExportVolumeNifti) {
+        throw new CoreStoreError(
+          "WORKER_UNAVAILABLE",
+          "Spatial worker volume NIfTI export adapter is not configured.",
+          { retryable: true },
+        )
+      }
+      const projectId = ctx.projectId!
+      const loaded = loadPinnedVolumeForNiftiExport(
+        ctx.store,
+        projectId,
+        input.volume,
+      )
+      const budget = resolveCoreResourceBudget(options?.resourceBudget)
+      evaluateHeavyMemoryBudget({
+        estimatedBytes: estimateExportVolumeNiftiBytes(loaded.grid),
+        budget,
+        contextLabel: `export.volumeNifti (${input.volume.id}@${input.volume.revision})`,
+        suggestions: [
+          "Increase MS_WORKER_MAX_MEMORY_BYTES or export a smaller cropped volume.",
+        ],
+      })
+
+      const approvalStatus = computeExportApprovalStatus(
+        ctx.store,
+        projectId,
+        input.volume,
+      )
+      const compression =
+        input.compression ?? (input.gzip === false ? "none" : "gzip")
+      const exportId = makeExportId("exp-vol-nii", input.exportId)
+      const limits: WorkerResourceLimits = {
+        maxMemoryBytes: budget.maxWorkerBytes,
+        reservedInteractiveBytes: budget.reservedInteractiveBytes,
+        cancelSignalPath: resolve(ctx.stagingDir!, ".ms-cancel"),
+      }
+
+      const workerResult = await adapter.executeExportVolumeNifti(
+        {
+          schemaVersion: SCHEMA_VERSION,
+          exportId,
+          volumeBinaryPath: loaded.volumeDiskPath,
+          grid: loaded.grid,
+          compression,
+          niftiVersion: input.niftiVersion,
+          ...(loaded.rescaleSlope !== undefined
+            ? { rescaleSlope: loaded.rescaleSlope }
+            : {}),
+          ...(loaded.rescaleIntercept !== undefined
+            ? { rescaleIntercept: loaded.rescaleIntercept }
+            : {}),
+          ...(loaded.sliceRescale !== undefined
+            ? { sliceRescale: loaded.sliceRescale }
+            : {}),
+          calMin: loaded.calMin,
+          calMax: loaded.calMax,
+          modality: loaded.modality,
+          intensityUnit: loaded.intensityUnit,
+          sourceVolume: loaded.summary,
+          approvalStatus,
+          nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+          provenance: {
+            operationId: "export.volumeNifti",
+            operationVersion: "1.0.0",
+            engineVersion: CORE_ENGINE_VERSION,
+            parametersHash: ctx.inputHash,
+            actorId: ctx.principal.actorId,
+            exportedAt: nowFn(),
+            sourceProvenance: loaded.revision.provenance,
+          },
+          outputDir: ctx.stagingDir!,
+          allowedInputRoot: ctx.store.paths.rootDir,
+          allowedOutputRoot: ctx.stagingDir!,
+          limits,
+        },
+        {
+          onProgress: (p) =>
+            ctx.reportProgress({
+              percent: p.progress,
+              phase: p.phase,
+              message: p.message,
+            }),
+          signal: ctx.signal,
+        },
+      )
+
+      if (!workerResult.ok) {
+        throw new CoreStoreError(
+          workerResult.error.code,
+          workerResult.error.message,
+          {
+            retryable: workerResult.error.retryable,
+            details: workerResult.error.details,
+            suggestions: workerResult.error.suggestions,
+          },
+        )
+      }
+
+      const data = workerResult.result
+      return {
+        kind: "staged-export",
+        exportId: data.exportId,
+        format: EXPORT_VOLUME_NIFTI_FORMAT_ID,
+        sourceArtifact: input.volume,
+        sourceSegmentation: null,
+        segmentIds: [],
+        manifestFileName: data.manifestFileName,
+        approvalStatus,
+        nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+        manifest: data.manifest as Record<string, unknown>,
+        files: data.stagedFiles.map((f) => ({
+          fileName: f.fileName,
+          role: f.role,
+          expectedSha256: f.sha256,
+          expectedByteLength: f.byteLength,
+          mediaType: f.mediaType,
+        })),
+        faults: options?.getFaultHooks?.(),
+        buildOutput: ({ files, manifestAsset, exportedAt }) => {
+          const niftiEntry = files.find((f) => f.role === "nifti-volume")
+          if (!niftiEntry) {
+            throw new CoreStoreError(
+              "CORRUPT_ASSET",
+              "Published volume NIfTI export is missing the nifti-volume asset entry.",
+            )
+          }
+          return ExportVolumeNiftiOutputSchema.parse({
+            schemaVersion: SCHEMA_VERSION,
+            workspaceId: ctx.workspaceId,
+            projectId,
+            exportId: data.exportId,
+            format: EXPORT_VOLUME_NIFTI_FORMAT_ID,
+            nonClinicalNotice: EXPORT_NON_CLINICAL_NOTICE,
+            sourceVolume: input.volume,
+            approvalStatus,
+            spatial: data.spatial,
+            niftiAsset: niftiEntry.asset,
+            manifestAsset,
+            files: [...files],
+            manifest: data.manifest,
+            exportedAt,
+          })
+        },
+      }
+    },
+  })
+
+  // 5. export.inspect
   registry.register<ExportInspectInput, ExportInspectOutput>({
     id: "export.inspect",
     version: "1.0.0",

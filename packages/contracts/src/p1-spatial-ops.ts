@@ -751,6 +751,22 @@ export type RegistrationTransformType = z.infer<
   typeof RegistrationTransformTypeSchema
 >
 
+export const RegistrationHandednessSchema = z.enum([
+  "radiological",
+  "neurological",
+])
+export type RegistrationHandedness = z.infer<
+  typeof RegistrationHandednessSchema
+>
+
+export const RegistrationSourceMethodSchema = z.enum([
+  "sitk-mattes-mi",
+  "fsl-flirt",
+])
+export type RegistrationSourceMethod = z.infer<
+  typeof RegistrationSourceMethodSchema
+>
+
 export const RegistrationPayloadSchema = z
   .looseObject({
     schemaVersion: z.literal(SCHEMA_VERSION),
@@ -764,16 +780,23 @@ export const RegistrationPayloadSchema = z
     unit: z.literal("mm"),
     movingToFixedLPS: AffineMatrix4x4Schema,
     fixedToMovingLPS: AffineMatrix4x4Schema,
-    metric: z.literal("mattes-mutual-information"),
-    initialMetricValue: z.number().finite(),
-    finalMetricValue: z.number().finite(),
-    optimizerStopCondition: SafePublicStringSchema,
-    iterations: z.number().int().nonnegative(),
+    metric: z.enum(["mattes-mutual-information", "external-flirt"]),
+    sourceMethod: RegistrationSourceMethodSchema.optional(),
+    initialMetricValue: z.number().finite().optional(),
+    finalMetricValue: z.number().finite().optional(),
+    optimizerStopCondition: SafePublicStringSchema.optional(),
+    iterations: z.number().int().nonnegative().optional(),
     inverseRoundTripMaxErrorMm: z.number().finite().nonnegative(),
     matrixInverseMaxError: z.number().finite().nonnegative().optional(),
     pyramidShrinkFactors: z.array(z.number().int().min(1)).optional(),
     pyramidSmoothingSigmasMm: z.array(z.number().finite().nonnegative()).optional(),
     histogramBins: z.number().int().min(16).max(256).optional(),
+    flirtMatrix: AffineMatrix4x4Schema.optional(),
+    movingHandedness: RegistrationHandednessSchema.optional(),
+    fixedHandedness: RegistrationHandednessSchema.optional(),
+    xAxisFlipAppliedMoving: z.boolean().optional(),
+    xAxisFlipAppliedFixed: z.boolean().optional(),
+    determinantMovingToFixed: z.number().finite().optional(),
     computedAt: z.iso.datetime(),
   })
   .refine((val) => !containsNestedLocalFilesystemPath(val), {
@@ -1085,4 +1108,130 @@ export const WorkerVascularTerritoryResponseSchema = z.looseObject({
   ok: z.literal(true),
   operation: z.literal("vascular.territory"),
   result: WorkerVascularTerritoryDataSchema,
+})
+
+// =============================================================================
+// 7. FSL FLIRT -> LPS Registration Importer (spatial.importFlirtRegistration)
+// =============================================================================
+
+export const SpatialImportFlirtRegistrationInputSchema = z
+  .looseObject({
+    fixedVolume: ArtifactRefSchema.describe(
+      "Pinned fixed reference volume ({ id, revision }) used as FLIRT -ref.",
+    ),
+    movingVolume: ArtifactRefSchema.describe(
+      "Pinned moving volume ({ id, revision }) used as FLIRT -in.",
+    ),
+    flirtMatrix: AffineMatrix4x4Schema.optional().describe(
+      "Row-major 16-number FSL FLIRT 4x4 matrix mapping moving FSL scaled-voxel coords to fixed FSL scaled-voxel coords.",
+    ),
+    flirtMatrixText: SafePublicStringSchema.max(4096)
+      .optional()
+      .describe(
+        "Standard 4-line whitespace-delimited FSL FLIRT .mat text contents (never a local file path).",
+      ),
+    transformType: RegistrationTransformTypeSchema.optional()
+      .default("affine")
+      .describe("Linear registration transform type ('rigid' or 'affine')."),
+    name: SafePublicStringSchema.optional(),
+    registrationArtifactId: SafeIdSchema.optional(),
+  })
+  .superRefine((input, ctx) => {
+    const hasArr = input.flirtMatrix !== undefined
+    const hasTxt = input.flirtMatrixText !== undefined
+    if (hasArr === hasTxt) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["flirtMatrix"],
+        message:
+          'Specify exactly one of "flirtMatrix" (16-number array) or "flirtMatrixText" (4-line .mat text).',
+      })
+    }
+  })
+
+export type SpatialImportFlirtRegistrationInput = z.infer<
+  typeof SpatialImportFlirtRegistrationInputSchema
+>
+
+export const SpatialImportFlirtRegistrationOutputSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  workspaceId: SafeIdSchema,
+  projectId: SafeIdSchema,
+  registration: ArtifactRefSchema,
+  fixedVolumeRef: ArtifactRefSchema,
+  movingVolumeRef: ArtifactRefSchema,
+  fixedFrameId: SafePublicStringSchema,
+  movingFrameId: SafePublicStringSchema,
+  transformType: RegistrationTransformTypeSchema,
+  sourceMethod: z.literal("fsl-flirt"),
+  metric: z.literal("external-flirt"),
+  flirtMatrix: AffineMatrix4x4Schema,
+  movingToFixedLPS: AffineMatrix4x4Schema,
+  fixedToMovingLPS: AffineMatrix4x4Schema,
+  movingHandedness: RegistrationHandednessSchema,
+  fixedHandedness: RegistrationHandednessSchema,
+  xAxisFlipAppliedMoving: z.boolean(),
+  xAxisFlipAppliedFixed: z.boolean(),
+  determinantMovingToFixed: z.number().finite(),
+  matrixInverseMaxError: z.number().finite().nonnegative(),
+  inverseRoundTripMaxErrorMm: z.number().finite().nonnegative(),
+  computedAt: z.iso.datetime(),
+})
+
+export type SpatialImportFlirtRegistrationOutput = z.infer<
+  typeof SpatialImportFlirtRegistrationOutputSchema
+>
+
+export const WorkerSpatialImportFlirtPayloadSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  fixedGrid: RegularGridSchema,
+  movingGrid: RegularGridSchema,
+  flirtMatrix: AffineMatrix4x4Schema.optional(),
+  flirtMatrixText: z.string().min(1).max(4096).optional(),
+  transformType: RegistrationTransformTypeSchema.default("affine"),
+})
+
+export type WorkerSpatialImportFlirtPayload = z.infer<
+  typeof WorkerSpatialImportFlirtPayloadSchema
+>
+
+export const WorkerSpatialImportFlirtDataSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  status: z.literal("ok"),
+  fixedFrameId: SafePublicStringSchema,
+  movingFrameId: SafePublicStringSchema,
+  transformType: RegistrationTransformTypeSchema,
+  sourceMethod: z.literal("fsl-flirt"),
+  metric: z.literal("external-flirt"),
+  flirtMatrix: AffineMatrix4x4Schema,
+  movingToFixedLPS: AffineMatrix4x4Schema,
+  fixedToMovingLPS: AffineMatrix4x4Schema,
+  movingHandedness: RegistrationHandednessSchema,
+  fixedHandedness: RegistrationHandednessSchema,
+  xAxisFlipAppliedMoving: z.boolean(),
+  xAxisFlipAppliedFixed: z.boolean(),
+  determinantMovingToFixed: z.number().finite(),
+  matrixInverseMaxError: z.number().finite().nonnegative(),
+  inverseRoundTripMaxErrorMm: z.number().finite().nonnegative(),
+  computedAt: z.iso.datetime(),
+})
+
+export type WorkerSpatialImportFlirtData = z.infer<
+  typeof WorkerSpatialImportFlirtDataSchema
+>
+
+export const WorkerSpatialImportFlirtRequestSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  type: z.literal("operation"),
+  operation: z.literal("spatial.importFlirtRegistration"),
+  payload: WorkerSpatialImportFlirtPayloadSchema,
+})
+
+export const WorkerSpatialImportFlirtResponseSchema = z.looseObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  id: z.string().min(1),
+  ok: z.literal(true),
+  operation: z.literal("spatial.importFlirtRegistration"),
+  result: WorkerSpatialImportFlirtDataSchema,
 })

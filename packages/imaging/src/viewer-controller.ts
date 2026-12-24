@@ -24,6 +24,7 @@ import { CornerstoneDistanceToolManager } from "./distance-tool.js"
 import { SliceFetchScheduler, isAbortLikeError } from "./slice-scheduler.js"
 import {
   DEFAULT_WINDOW_LEVEL_PRESETS,
+  resolveModalityAndIntensityUnit,
   type MprPlane,
   type PlaneOrientationLabels,
   type SliceRescaleEntry,
@@ -565,6 +566,11 @@ export class ViewerController {
 
   private volumeRef: ArtifactRef | null = null
   private volumeName: string | null = null
+  private volumeModality: string | null = null
+  private volumeIntensityUnit: string | null = null
+  private readonly hasExplicitInitialWindow: boolean
+  private readonly defaultWindowWidth: number
+  private readonly defaultWindowLevel: number
   private segmentationRef: ArtifactRef | null = null
   private segmentationApprovedHead: ArtifactRef | null = null
   private segmentationReferenceLabel: string | null = null
@@ -649,8 +655,12 @@ export class ViewerController {
     this.activeVolumeBackingMode = this.defaultVolumeBackingMode
     this.activeAxialSliceCacheBudgetBytes = this.defaultAxialSliceCacheBudgetBytes
     this.prefetchRadius = Math.max(0, options.prefetchRadius ?? 2)
-    this.windowWidth = options.windowWidth ?? 400
-    this.windowLevel = options.windowLevel ?? 40
+    this.hasExplicitInitialWindow =
+      options.windowWidth !== undefined || options.windowLevel !== undefined
+    this.defaultWindowWidth = options.windowWidth ?? 400
+    this.defaultWindowLevel = options.windowLevel ?? 40
+    this.windowWidth = this.defaultWindowWidth
+    this.windowLevel = this.defaultWindowLevel
     this.onFirstFrameCb = options.onFirstFrame
     this.onMprReadyCb = options.onMprReady
     this.onProgressCb = options.onProgress
@@ -1041,10 +1051,14 @@ export class ViewerController {
         if (dragMode === "pan") {
           this.setPan(startPan[0] + dx, startPan[1] + dy, binding.plane)
         } else if (dragMode === "wl") {
-          this.setWindowLevel(
-            Math.max(1, Math.round(startWidth + dx * 2)),
-            Math.round(startLevel + dy),
-          )
+          const scale = startWidth < 10 ? Math.max(1e-4, startWidth / 200) : 1
+          const nextWidth =
+            scale === 1
+              ? Math.max(1, Math.round(startWidth + dx * 2))
+              : Math.max(1e-6, startWidth + dx * 2 * scale)
+          const nextLevel =
+            scale === 1 ? Math.round(startLevel + dy) : startLevel + dy * scale
+          this.setWindowLevel(nextWidth, nextLevel)
         }
       },
       opts,
@@ -2070,6 +2084,8 @@ export class ViewerController {
     this.contextLost = false
     this.volumeRef = { id: volume.id, revision: volume.revision }
     this.volumeName = null
+    this.volumeModality = null
+    this.volumeIntensityUnit = null
     this.segmentationRef = options.segmentation
       ? { id: options.segmentation.id, revision: options.segmentation.revision }
       : null
@@ -2267,6 +2283,29 @@ export class ViewerController {
       this.dimensionsXYZ = [nx, ny, nz]
       this.volumeDtype = dtype
       this.volumeName = volDesc.name ?? `${volume.id}@${volume.revision}`
+      const { modality: resolvedModality, intensityUnit: resolvedIntensityUnit } =
+        resolveModalityAndIntensityUnit(volDesc.modality, volDesc.intensityUnit)
+      this.volumeModality = resolvedModality
+      this.volumeIntensityUnit = resolvedIntensityUnit
+      if (!this.hasExplicitInitialWindow) {
+        if (
+          volDesc.displayWindow &&
+          Number.isFinite(volDesc.displayWindow.recommendedWindowWidth) &&
+          volDesc.displayWindow.recommendedWindowWidth > 0 &&
+          Number.isFinite(volDesc.displayWindow.recommendedWindowLevel)
+        ) {
+          this.windowWidth = volDesc.displayWindow.recommendedWindowWidth
+          this.windowLevel = volDesc.displayWindow.recommendedWindowLevel
+          this.windowPresetId =
+            volDesc.displayWindow.source === "cal_minmax"
+              ? "nifti-cal"
+              : "robust-auto"
+        } else {
+          this.windowWidth = this.defaultWindowWidth
+          this.windowLevel = this.defaultWindowLevel
+          this.windowPresetId = "soft-tissue"
+        }
+      }
       this.sliceRescale = rescaleList
       if (useBoundedStage1) {
         // Stage 1 (axial-bounded): defer full-volume allocation; scheduler owns bounded LRU slice cache
@@ -3215,7 +3254,7 @@ export class ViewerController {
         ...dtypeMeta,
         SamplesPerPixel: 1,
         PhotometricInterpretation: "MONOCHROME2",
-        Modality: "CT",
+        Modality: this.volumeModality ?? "CT",
         SeriesInstanceUID: volumeId,
         ImageOrientationPatient: [
           rowCos[0],
@@ -3785,10 +3824,12 @@ export class ViewerController {
       rescaleSlope: 1,
       rescaleIntercept: 0,
     }
-    const lowerHu = this.windowLevel - this.windowWidth / 2
-    const upperHu = this.windowLevel + this.windowWidth / 2
-    const lowerRaw = (lowerHu - rescale.rescaleIntercept) / rescale.rescaleSlope
-    const upperRaw = (upperHu - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerCal = this.windowLevel - this.windowWidth / 2
+    const upperCal = this.windowLevel + this.windowWidth / 2
+    const rawA = (lowerCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const rawB = (upperCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerRaw = Math.min(rawA, rawB)
+    const upperRaw = Math.max(rawA, rawB)
 
     const viewportIds: string[] = []
     for (const plane of MPR_PLANES) {
@@ -4025,7 +4066,7 @@ export class ViewerController {
     }
 
     const lowHu = this.windowLevel - this.windowWidth / 2
-    const invSpan = 1 / Math.max(1, this.windowWidth)
+    const invSpan = 1 / Math.max(1e-6, this.windowWidth)
 
     if (plane === "axial" && axialBuf) {
       const rescale = this.sliceRescale[vz] ?? {
@@ -4612,8 +4653,9 @@ export class ViewerController {
     } else if (strategy === "local-fullres-reslice") {
       ctx.textAlign = "left"
       ctx.fillStyle = "#ffd166"
+      const unitLabel = this.volumeIntensityUnit ?? "intensity"
       ctx.fillText(
-        `DEGRADED L${this.budgetManager.getDegradationLevel()}: local-fullres-reslice (exact LPS/HU)`,
+        `DEGRADED L${this.budgetManager.getDegradationLevel()}: local-fullres-reslice (exact LPS/${unitLabel})`,
         10,
         badgeY,
       )
@@ -4665,6 +4707,8 @@ export class ViewerController {
       voxelXYZ: null,
       worldLPS: null,
       rawValue: null,
+      calibratedValue: null,
+      intensityUnit: this.volumeIntensityUnit,
       hu: null,
       hitSegmentIds: [],
       orientationLabels: { ...this.orientationLabels[plane] },
@@ -4693,10 +4737,11 @@ export class ViewerController {
       rescaleSlope: 1,
       rescaleIntercept: 0,
     }
-    const hu =
+    const calibratedValue =
       rawValue !== null
         ? normalizeZero(rawValue * rescale.rescaleSlope + rescale.rescaleIntercept)
         : null
+    const hu = this.volumeIntensityUnit === "HU" ? calibratedValue : null
 
     const hitSegmentIds = this.segments
       .filter((s) => sampleSegmentAtVoxel(s, nx, vx, vy, vz))
@@ -4768,6 +4813,8 @@ export class ViewerController {
         voxelXYZ: [vx, vy, vz],
         worldLPS: worldLPS ? [...worldLPS] : null,
         rawValue,
+        calibratedValue,
+        intensityUnit: this.volumeIntensityUnit,
         hu,
         hitSegmentIds: [...hitSegmentIds],
         orientationLabels: { ...this.orientationLabels[plane] },
@@ -4917,12 +4964,13 @@ export class ViewerController {
         rescaleSlope: 1,
         rescaleIntercept: 0,
       }
-      const hu =
+      const calibratedValue =
         rawValue !== null
           ? normalizeZero(
               rawValue * rescale.rescaleSlope + rescale.rescaleIntercept,
             )
           : null
+      const hu = this.volumeIntensityUnit === "HU" ? calibratedValue : null
 
       const hitSegments = this.segments
         .filter((seg) => sampleSegmentAtVoxel(seg, nx, vx, vy, vz))
@@ -4936,6 +4984,8 @@ export class ViewerController {
         voxelXYZ: [vx, vy, vz],
         worldLPS,
         rawValue,
+        calibratedValue,
+        intensityUnit: this.volumeIntensityUnit,
         hu,
         rescaleSlope: rescale.rescaleSlope,
         rescaleIntercept: rescale.rescaleIntercept,
@@ -5012,6 +5062,8 @@ export class ViewerController {
       capabilities: this.computeCapabilities(),
       volumeRef: this.volumeRef ? { ...this.volumeRef } : null,
       volumeName: this.volumeName,
+      modality: this.volumeModality,
+      intensityUnit: this.volumeIntensityUnit,
       segmentationRef: this.segmentationRef ? { ...this.segmentationRef } : null,
       segmentationApprovedHead: this.segmentationApprovedHead
         ? { ...this.segmentationApprovedHead }
@@ -5180,6 +5232,8 @@ export class ViewerController {
     this.activeSession = null
     this.volumeRef = null
     this.volumeName = null
+    this.volumeModality = null
+    this.volumeIntensityUnit = null
     this.segmentationRef = null
     this.segmentationApprovedHead = null
     this.segmentationReferenceLabel = null

@@ -224,6 +224,7 @@ Commands:
   spatial distance                      Measure Euclidean point-to-point or continuous triangle-mesh minimum surface distance (mm)
   spatial inspect-distance              Inspect a pinned spatial.distance measurement artifact and live staleness diagnostics
   spatial register                      Rigid/Affine 3D registration (Mattes MI) persisting an immutable 'registration' artifact
+  spatial import-flirt                  Convert a 4x4 FSL FLIRT matrix to patient-LPS mm and persist an immutable 'registration' artifact
   vascular territory                    Physical-mm Voronoi vascular territory partitioning & optional ridge centerline
   annotation create-point               Save a named patient-LPS 3D point landmark annotation for reproducible measurements
   algorithm read-roi                    Read an authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests
@@ -240,6 +241,7 @@ Commands:
   nifti import-volume                   Import a NIfTI (.nii/.nii.gz) volume via nifti.importVolume
   nifti import-mask                     Import NIfTI reference label mask(s) bound to a pinned reference volume
   export nifti                          Export a pinned segmentation revision as per-object NIfTI masks + label manifest
+  export volume-nifti                   Export a pinned scalar volume as a lossless NIfTI (.nii / .nii.gz) with exact RAS+ affine
   export seg                            Export a pinned segmentation revision as a verified multi-frame DICOM BINARY SEG
   export mesh                           Export a pinned formal 3D VTP surface with spatial, algorithm & simplification error metadata
   export inspect                        Inspect a committed export bundle, manifest, approval status & downloadable asset refs
@@ -486,13 +488,14 @@ Subcommands:
   history diff --from <seg@rev> --to <seg@rev>       Per-segment voxel and volume diff between pinned revisions
   history restore                                    Restore older revision into open draft (forbidden under comment grants)
 `,
-  spatial: `Usage: medical spatial <volume|reconstruct|inspect-mesh|compare-grids|transform-point|resample|split-by-plane|distance|inspect-distance|register> [options]
+  spatial: `Usage: medical spatial <volume|reconstruct|inspect-mesh|compare-grids|transform-point|resample|split-by-plane|distance|inspect-distance|register|import-flirt> [options]
 
 Key Subcommands:
   spatial volume --segmentation <seg@rev> [--segment <id>] [--wait]
   spatial distance --definition point-to-point|surface-min ...
   spatial compare-grids --source <a@rev> --target <b@rev>
   spatial register --fixed <vol@rev> --moving <vol@rev> [--transform-type rigid|affine]
+  spatial import-flirt --fixed <vol@rev> --moving <vol@rev> --matrix <path|json> [--transform-type rigid|affine]
   spatial transform-point --points "x,y,z" [--registration <reg@rev> | --matrix <16 floats>]
   spatial resample --source <art@rev> --target-grid <tgt@rev> [--registration <reg@rev> | --matrix <16 floats>]
 `,
@@ -1353,7 +1356,10 @@ export async function runMedicalCli(
         "file-name": { type: "string" },
         file: { type: "string" },
         "reference-volume": { type: "string" },
+        modality: { type: "string" },
         "intensity-unit": { type: "string" },
+        gzip: { type: "boolean" },
+        "no-gzip": { type: "boolean" },
         volume: { type: "string" },
         scene: { type: "string" },
         segmentation: { type: "string" },
@@ -4456,6 +4462,7 @@ export async function runMedicalCli(
           values["idempotency-key"]?.trim() ||
           `cli-nifti-vol-${randomUUID().replaceAll("-", "").slice(0, 16)}`
         const name = values.name?.trim() || undefined
+        const modality = values.modality?.trim() || undefined
         const intensityUnit = values["intensity-unit"]?.trim() || undefined
 
         const submitRes = await client.executeOperation(
@@ -4463,6 +4470,7 @@ export async function runMedicalCli(
           {
             source,
             ...(name ? { name } : {}),
+            ...(modality ? { modality } : {}),
             ...(intensityUnit ? { intensityUnit } : {}),
           },
           {
@@ -6035,9 +6043,146 @@ export async function runMedicalCli(
         })
       }
 
+      if (sub === "import-flirt") {
+        const fixedArg = values.fixed?.trim()
+        const movingArg = values.moving?.trim()
+        const matrixArg = values.matrix?.[0]?.trim()
+        if (!fixedArg || !movingArg || !matrixArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--fixed <vol@rev>", "--moving <vol@rev>", and "--matrix <path|json>" are required for "medical spatial import-flirt".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "spatial.importFlirtRegistration",
+          })
+        }
+        const fixedVolume = parsePinnedArtifactRef(fixedArg)
+        const movingVolume = parsePinnedArtifactRef(movingArg)
+
+        let flirtMatrix: number[] | undefined
+        let flirtMatrixText: string | undefined
+        if (matrixArg.startsWith("[")) {
+          let parsedJson: unknown
+          try {
+            parsedJson = JSON.parse(matrixArg)
+          } catch {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--matrix" JSON value could not be parsed as a 16-number 4x4 array.',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "spatial.importFlirtRegistration",
+            })
+          }
+          if (
+            !Array.isArray(parsedJson) ||
+            parsedJson.length !== 16 ||
+            !parsedJson.every(
+              (v) => typeof v === "number" && Number.isFinite(v),
+            )
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--matrix" JSON array must contain exactly 16 finite numbers.',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "spatial.importFlirtRegistration",
+            })
+          }
+          flirtMatrix = parsedJson
+        } else {
+          const commaTokens = matrixArg
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+          if (
+            commaTokens.length === 16 &&
+            commaTokens.every((t) => Number.isFinite(Number(t)))
+          ) {
+            flirtMatrix = commaTokens.map(Number)
+          } else if (existsSync(matrixArg)) {
+            flirtMatrixText = readFileSync(matrixArg, "utf8")
+          } else {
+            const wsTokens = matrixArg.trim().split(/\s+/)
+            if (
+              wsTokens.length === 16 &&
+              wsTokens.every((t) => Number.isFinite(Number(t)))
+            ) {
+              flirtMatrix = wsTokens.map(Number)
+            } else {
+              throw new MedicalSpatialApiError({
+                code: "INVALID_ARGUMENT",
+                message:
+                  'Flag "--matrix" must be an existing FLIRT .mat file path, a 16-number JSON array, or 16 whitespace/comma-separated numbers.',
+                httpStatus: 400,
+                retryable: false,
+                operationId: "spatial.importFlirtRegistration",
+              })
+            }
+          }
+        }
+
+        const transformTypeRaw = values["transform-type"]?.trim()
+        let transformType: "rigid" | "affine" | undefined
+        if (transformTypeRaw) {
+          if (transformTypeRaw !== "rigid" && transformTypeRaw !== "affine") {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--transform-type" must be "rigid" or "affine".',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "spatial.importFlirtRegistration",
+            })
+          }
+          transformType = transformTypeRaw
+        }
+
+        const projectClient = client.projects.open(projId, {
+          workspaceId: wsId,
+        })
+        const result = await projectClient.spatial.importFlirtRegistration({
+          fixedVolume,
+          movingVolume,
+          ...(flirtMatrix ? { flirtMatrix } : {}),
+          ...(flirtMatrixText !== undefined ? { flirtMatrixText } : {}),
+          ...(transformType ? { transformType } : {}),
+          ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          ...(values["artifact-id"]?.trim()
+            ? { registrationArtifactId: values["artifact-id"].trim() }
+            : {}),
+          ...(values["idempotency-key"]?.trim()
+            ? { idempotencyKey: values["idempotency-key"].trim() }
+            : {}),
+        })
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "spatial.importFlirtRegistration",
+                replayed: result.replayed,
+                receipt: result.receipt,
+                data: result,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(
+            `FLIRT registration imported: ${result.registration.id}@${result.registration.revision} (moving=${result.movingHandedness} -> fixed=${result.fixedHandedness}, inverseErr=${result.matrixInverseMaxError.toExponential(2)})\n`,
+          )
+        }
+        return 0
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "split-by-plane", "distance", "inspect-distance", or "register".`,
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "split-by-plane", "distance", "inspect-distance", "register", or "import-flirt".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -10626,6 +10771,198 @@ export async function runMedicalCli(
         return written
       }
 
+      if (sub === "volume-nifti") {
+        const volRaw = values.volume?.trim()
+        if (!volRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flag "--volume <volId>@<rev>" is required for "medical export volume-nifti".',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.volumeNifti",
+          })
+        }
+        const volume = parsePinnedArtifactRef(volRaw)
+        const outPathRaw = values.out?.trim()
+        if (values.gzip && values["no-gzip"]) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Conflicting flags "--gzip" and "--no-gzip" cannot be specified together.',
+            httpStatus: 400,
+            retryable: false,
+            operationId: "export.volumeNifti",
+          })
+        }
+        let compression: NiftiExportCompression | undefined
+        if (values.compression?.trim()) {
+          const parsedComp = NiftiExportCompressionSchema.safeParse(
+            values.compression.trim(),
+          )
+          if (!parsedComp.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--compression" must be "gzip" or "none".',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "export.volumeNifti",
+            })
+          }
+          if (
+            (parsedComp.data === "none" && values.gzip) ||
+            (parsedComp.data === "gzip" && values["no-gzip"])
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Conflicting "--compression" and "--gzip"/"--no-gzip" flags.',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "export.volumeNifti",
+            })
+          }
+          compression = parsedComp.data
+        } else if (values.gzip) {
+          compression = "gzip"
+        } else if (values["no-gzip"]) {
+          compression = "none"
+        } else if (outPathRaw && outPathRaw.toLowerCase().endsWith(".nii")) {
+          compression = "none"
+        }
+
+        let niftiVersion: NiftiExportVersion | undefined
+        if (values["nifti-version"]?.trim()) {
+          const parsedVer = NiftiExportVersionSchema.safeParse(
+            values["nifti-version"].trim(),
+          )
+          if (!parsedVer.success) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message: 'Flag "--nifti-version" must be "nifti-1" or "nifti-2".',
+              httpStatus: 400,
+              retryable: false,
+              operationId: "export.volumeNifti",
+            })
+          }
+          niftiVersion = parsedVer.data
+        }
+
+        const idempotencyKey =
+          values["idempotency-key"]?.trim() ||
+          `cli-export-vol-nifti-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        const handle = await projectClient.exports.volumeNifti({
+          volume,
+          ...(compression ? { compression } : {}),
+          ...(niftiVersion ? { niftiVersion } : {}),
+          ...(values["export-id"]?.trim()
+            ? { exportId: values["export-id"].trim() }
+            : {}),
+          idempotencyKey,
+        })
+        if (values["no-wait"]) {
+          if (jsonMode) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  operationId: "export.volumeNifti",
+                  jobId: handle.jobId,
+                  status: handle.status,
+                  replayed: handle.replayed,
+                },
+                null,
+                2,
+              )}\n`,
+            )
+          } else {
+            io.stdout(
+              `Export volume NIfTI job ${handle.jobId} submitted (status=${handle.status})\n`,
+            )
+          }
+          return 0
+        }
+
+        const result = await handle.waitForResult()
+        let downloadedFiles: Array<{
+          fileName: string
+          sha256: string
+          byteLength: number
+        }> = []
+        if (outPathRaw) {
+          const primaryFile = result.output.files.find(
+            (f) => f.role === "nifti-volume",
+          )
+          if (!primaryFile) {
+            throw new MedicalSpatialApiError({
+              code: "INTERNAL_ERROR",
+              message:
+                "export.volumeNifti succeeded without a primary nifti-volume file entry.",
+              httpStatus: 500,
+              retryable: false,
+              operationId: "export.volumeNifti",
+            })
+          }
+          const readRes = await projectClient.assets.read(
+            primaryFile.asset.assetId,
+          )
+          const actualSha = createHash("sha256")
+            .update(readRes.bytes)
+            .digest("hex")
+          if (
+            actualSha !== primaryFile.asset.sha256 ||
+            readRes.bytes.byteLength !== primaryFile.asset.byteLength
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "CORRUPT_ASSET",
+              message: `Downloaded volume NIfTI file "${primaryFile.fileName}" failed SHA-256 verification.`,
+              httpStatus: 422,
+              retryable: false,
+              operationId: "export.volumeNifti",
+            })
+          }
+          const destPath = resolve(outPathRaw)
+          mkdirSync(dirname(destPath), { recursive: true })
+          writeFileSync(destPath, readRes.bytes)
+          downloadedFiles = [
+            {
+              fileName: primaryFile.fileName,
+              sha256: actualSha,
+              byteLength: readRes.bytes.byteLength,
+            },
+          ]
+        } else if (values["out-dir"]?.trim()) {
+          downloadedFiles = await materializeExportFiles(
+            result.output.files,
+            values["out-dir"].trim(),
+          )
+        }
+
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                operationId: "export.volumeNifti",
+                jobId: result.jobId,
+                replayed: result.replayed,
+                receipt: result.receipt,
+                data: result.output,
+                ...(downloadedFiles.length > 0 ? { downloadedFiles } : {}),
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          const niftiMeta = result.output.manifest.niftiFile
+          io.stdout(
+            `Exported volume NIfTI ${result.output.exportId} (${niftiMeta.niftiVersion}, compression=${niftiMeta.compression}, files=${result.output.files.length})\n`,
+          )
+        }
+        return 0
+      }
+
       if (sub === "nifti") {
         const segRaw = values.segmentation?.trim()
         if (!segRaw) {
@@ -10916,7 +11253,7 @@ export async function runMedicalCli(
 
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown export subcommand "${sub ?? ""}". Expected "nifti", "seg", "mesh", or "inspect".`,
+        message: `Unknown export subcommand "${sub ?? ""}". Expected "nifti", "volume-nifti", "seg", "mesh", or "inspect".`,
         httpStatus: 400,
         retryable: false,
       })

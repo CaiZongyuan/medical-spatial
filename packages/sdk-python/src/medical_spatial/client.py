@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -601,6 +603,92 @@ class AlgorithmSubmitJobHandle(JobHandle):
         return _format_algorithm_submit_result(job, replayed=self.replayed)
 
 
+def _extract_volume_nifti_metadata(
+    output: Mapping[str, Any],
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Extract `(nifti_version, compression, regular_grid)` from Core's `ExportVolumeNiftiOutput`."""
+    manifest = output.get("manifest") if isinstance(output.get("manifest"), Mapping) else {}
+    nifti_file = (
+        manifest.get("niftiFile") if isinstance(manifest.get("niftiFile"), Mapping) else {}
+    )
+    nifti_version = nifti_file.get("niftiVersion") or output.get("niftiVersion")
+    compression = nifti_file.get("compression") or output.get("compression")
+
+    regular_grid: dict[str, Any] | None = None
+    spatial = output.get("spatial") if isinstance(output.get("spatial"), Mapping) else None
+    if (
+        spatial is not None
+        and isinstance(spatial.get("dimensionsXYZ"), list)
+        and isinstance(spatial.get("voxelToWorld"), list)
+        and isinstance(spatial.get("frameId"), str)
+        and isinstance(manifest.get("dtype"), str)
+    ):
+        spatial_ref: dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "kind": "patient",
+            "frameId": spatial["frameId"],
+            "coordinateSystem": str(spatial.get("coordinateSystem") or "LPS"),
+            "unit": str(spatial.get("unit") or "mm"),
+        }
+        if isinstance(spatial.get("dicomFrameOfReferenceUID"), str):
+            spatial_ref["dicomFrameOfReferenceUID"] = spatial["dicomFrameOfReferenceUID"]
+        regular_grid = {
+            "schemaVersion": SCHEMA_VERSION,
+            "spatial": spatial_ref,
+            "dimensionsXYZ": [int(v) for v in spatial["dimensionsXYZ"]],
+            "voxelToWorld": [float(v) for v in spatial["voxelToWorld"]],
+            "voxelConvention": "zero-based-voxel-center",
+            "storageOrder": "x-fastest",
+            "dtype": manifest["dtype"],
+        }
+    elif isinstance(output.get("regularGrid"), Mapping):
+        regular_grid = dict(output["regularGrid"])
+
+    return (
+        str(nifti_version) if isinstance(nifti_version, str) else None,
+        str(compression) if isinstance(compression, str) else None,
+        regular_grid,
+    )
+
+
+class ExportVolumeNiftiJobHandle(JobHandle):
+    """Typed handle for an asynchronous `export.volumeNifti` job."""
+
+    def result(
+        self,
+        *,
+        poll_interval_s: float = 0.05,
+        timeout_s: float = 180.0,
+        request_timeout_s: float | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        job = self.wait(
+            poll_interval_s=poll_interval_s,
+            timeout_s=timeout_s,
+            request_timeout_s=request_timeout_s,
+            on_progress=on_progress,
+            raise_on_failure=False,
+        )
+        if job.get("status") != "succeeded" or not isinstance(job.get("result"), Mapping):
+            raise _job_failure_to_error(job, fallback_operation_id="export.volumeNifti")
+        output = dict(job["result"])
+        nifti_version, compression, regular_grid = _extract_volume_nifti_metadata(output)
+        return {
+            "jobId": job["jobId"],
+            "status": job["status"],
+            "replayed": self.replayed,
+            "job": dict(job),
+            "receipt": job.get("receipt"),
+            "output": output,
+            "exportId": output.get("exportId"),
+            "files": output.get("files", []),
+            "niftiVersion": nifti_version,
+            "compression": compression,
+            "sourceVolume": output.get("sourceVolume"),
+            "regularGrid": regular_grid,
+        }
+
+
 class _ScopedNamespace:
     def __init__(
         self,
@@ -622,6 +710,287 @@ class _ScopedNamespace:
         if self._bound_project_id is not None:
             return self._bound_project_id
         return _UNSET
+
+
+class ExportsAPI(_ScopedNamespace):
+    """Lossless export operations (`export.*`) and streaming SHA-256-verified NIfTI download."""
+
+    def submit_volume_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        *,
+        compression: str = "gzip",
+        nifti_version: str = "nifti-1",
+        export_id: str | None = None,
+        idempotency_key: str | None = None,
+        workspace_id: str | None = None,
+        project_id: Any = _UNSET,
+        timeout_s: float | None = None,
+    ) -> ExportVolumeNiftiJobHandle:
+        ref = ArtifactRef.parse(volume)
+        key = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else f"py-export-vol-nifti-{uuid.uuid4().hex[:12]}"
+        )
+        payload: dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "volume": ref.to_dict(),
+            "compression": compression,
+            "niftiVersion": nifti_version,
+        }
+        if export_id is not None:
+            payload["exportId"] = export_id
+
+        resolved_ws = self._client._resolve_required_workspace_id(
+            self._ws(workspace_id),
+            operation_id="export.volumeNifti",
+        )
+        res = self._client.execute_operation(
+            "export.volumeNifti",
+            payload,
+            workspace_id=resolved_ws,
+            project_id=self._proj(project_id),
+            idempotency_key=key,
+            timeout_s=timeout_s,
+        )
+        if not isinstance(res.get("jobId"), str):
+            raise MedicalSpatialError(
+                "Expected asynchronous job response from export.volumeNifti.",
+                code="INTERNAL_ERROR",
+                http_status=200,
+                operation_id="export.volumeNifti",
+            )
+        return ExportVolumeNiftiJobHandle(
+            self._client,
+            job_id=res["jobId"],
+            workspace_id=resolved_ws,
+            operation_id="export.volumeNifti",
+            status=str(res.get("status", "queued")),
+            replayed=bool(res.get("replayed", False)),
+        )
+
+    def volume_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        *,
+        compression: str = "gzip",
+        nifti_version: str = "nifti-1",
+        export_id: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        poll_interval_s: float = 0.05,
+        wait_timeout_s: float = 180.0,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        workspace_id: str | None = None,
+        project_id: Any = _UNSET,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any] | ExportVolumeNiftiJobHandle:
+        handle = self.submit_volume_nifti(
+            volume,
+            compression=compression,
+            nifti_version=nifti_version,
+            export_id=export_id,
+            idempotency_key=idempotency_key,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            timeout_s=timeout_s,
+        )
+        if not wait:
+            return handle
+        return handle.result(
+            poll_interval_s=poll_interval_s,
+            timeout_s=wait_timeout_s,
+            request_timeout_s=timeout_s,
+            on_progress=on_progress,
+        )
+
+    def inspect(
+        self,
+        export_id: str,
+        *,
+        workspace_id: str | None = None,
+        project_id: Any = _UNSET,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        res = self._client.execute_operation(
+            "export.inspect",
+            {"schemaVersion": SCHEMA_VERSION, "exportId": export_id},
+            workspace_id=self._ws(workspace_id),
+            project_id=self._proj(project_id),
+            timeout_s=timeout_s,
+        )
+        return self._client._require_sync_data(res, "export.inspect")
+
+    def download_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        dest_path: str | os.PathLike[str],
+        *,
+        compression: str | None = None,
+        nifti_version: str = "nifti-1",
+        export_id: str | None = None,
+        idempotency_key: str | None = None,
+        poll_interval_s: float = 0.05,
+        wait_timeout_s: float = 180.0,
+        chunk_size: int = 262_144,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        workspace_id: str | None = None,
+        project_id: Any = _UNSET,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        Export a pinned scalar volume via `export.volumeNifti` and stream the resulting
+        lossless NIfTI asset directly to `dest_path` while verifying exact SHA-256 & byte length.
+        Zero numpy / SimpleITK / VTK imports required.
+        """
+        dest = Path(dest_path)
+        resolved_compression = compression
+        if resolved_compression is None:
+            resolved_compression = (
+                "none" if dest.name.lower().endswith(".nii") else "gzip"
+            )
+
+        export_res = self.volume_nifti(
+            volume,
+            compression=resolved_compression,
+            nifti_version=nifti_version,
+            export_id=export_id,
+            idempotency_key=idempotency_key,
+            wait=True,
+            poll_interval_s=poll_interval_s,
+            wait_timeout_s=wait_timeout_s,
+            on_progress=on_progress,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            timeout_s=timeout_s,
+        )
+        assert isinstance(export_res, dict)
+        output = export_res["output"]
+        files = output.get("files") if isinstance(output.get("files"), list) else []
+        primary = next(
+            (
+                f
+                for f in files
+                if isinstance(f, Mapping) and f.get("role") == "nifti-volume"
+            ),
+            None,
+        )
+        if primary is None or not isinstance(primary.get("asset"), Mapping):
+            raise MedicalSpatialError(
+                "export.volumeNifti succeeded without a primary nifti-volume file entry.",
+                code="INTERNAL_ERROR",
+                http_status=500,
+                operation_id="export.volumeNifti",
+            )
+
+        asset = primary["asset"]
+        asset_id = str(asset["assetId"])
+        expected_sha256 = str(asset["sha256"]).lower()
+        expected_byte_length = int(asset["byteLength"])
+
+        resolved_ws = self._client._resolve_required_workspace_id(
+            self._ws(workspace_id),
+            operation_id="asset.read",
+        )
+        resolved_proj = self._client._resolve_project_id(self._proj(project_id))
+        params: dict[str, str] = {"workspaceId": resolved_ws}
+        if resolved_proj:
+            params["projectId"] = resolved_proj
+        url_path = f"/v1/assets/{quote(asset_id, safe='')}?{urlencode(params)}"
+        effective_timeout = self._client.timeout_s if timeout_s is None else float(timeout_s)
+        req_headers = self._client._build_headers()
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".ms-nifti-",
+            suffix=".part",
+            dir=str(dest.parent),
+        )
+        tmp_path = Path(tmp_name)
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        try:
+            with os.fdopen(tmp_fd, "wb") as out_fh:
+                try:
+                    with self._client._http.stream(
+                        "GET",
+                        url_path,
+                        headers=req_headers,
+                        timeout=httpx.Timeout(effective_timeout),
+                    ) as response:
+                        if response.status_code >= 400:
+                            response.read()
+                            try:
+                                err_payload = response.json()
+                            except ValueError:
+                                err_payload = None
+                            raise error_from_api_payload(
+                                response.status_code,
+                                err_payload,
+                                fallback_operation_id="asset.read",
+                            )
+                        for chunk in response.iter_bytes(chunk_size=max(1024, int(chunk_size))):
+                            if not chunk:
+                                continue
+                            out_fh.write(chunk)
+                            hasher.update(chunk)
+                            total_bytes += len(chunk)
+                except httpx.TimeoutException as exc:
+                    raise NetworkTimeoutError(
+                        f"Streaming download timed out after {effective_timeout}s.",
+                        code="NETWORK_TIMEOUT",
+                        retryable=True,
+                        operation_id="export.volumeNifti",
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise ServiceUnreachableError(
+                        f"Failed to stream exported NIfTI asset ({type(exc).__name__}).",
+                        code="SERVICE_UNREACHABLE",
+                        retryable=True,
+                        operation_id="export.volumeNifti",
+                    ) from exc
+
+            computed_sha256 = hasher.hexdigest().lower()
+            if computed_sha256 != expected_sha256 or total_bytes != expected_byte_length:
+                raise ValidationError(
+                    f'SHA-256 verification failed for downloaded NIfTI asset "{asset_id}".',
+                    code="CORRUPT_ASSET",
+                    http_status=422,
+                    retryable=False,
+                    details={
+                        "assetId": asset_id,
+                        "expectedSha256": expected_sha256,
+                        "computedSha256": computed_sha256,
+                        "expectedByteLength": expected_byte_length,
+                        "receivedByteLength": total_bytes,
+                    },
+                    operation_id="export.volumeNifti",
+                )
+            os.replace(tmp_path, dest)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        nifti_version_out, compression_out, regular_grid_out = (
+            _extract_volume_nifti_metadata(output)
+        )
+        return {
+            "exportId": output["exportId"],
+            "fileName": primary["fileName"],
+            "assetId": asset_id,
+            "sha256": computed_sha256,
+            "byteLength": total_bytes,
+            "sha256Verified": True,
+            "compression": compression_out,
+            "niftiVersion": nifti_version_out,
+            "sourceVolume": output.get("sourceVolume"),
+            "regularGrid": regular_grid_out,
+            "output": output,
+        }
 
 
 class ProjectsAPI(_ScopedNamespace):
@@ -2248,6 +2617,128 @@ class SpatialAPI(_ScopedNamespace):
         )
         return self._client._require_sync_data(res, "spatial.compareGrids")
 
+    def import_flirt_registration(
+        self,
+        fixed_volume: ArtifactRef | Mapping[str, Any] | str,
+        moving_volume: ArtifactRef | Mapping[str, Any] | str,
+        *,
+        flirt_matrix: Sequence[float] | None = None,
+        flirt_matrix_text: str | None = None,
+        matrix_path: str | os.PathLike[str] | None = None,
+        transform_type: str = "affine",
+        name: str | None = None,
+        registration_artifact_id: str | None = None,
+        idempotency_key: str | None = None,
+        expected_latest_revision: int | None = None,
+        workspace_id: str | None = None,
+        project_id: Any = _UNSET,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        Convert an FSL FLIRT 4x4 matrix to patient-LPS mm (handling individual volume
+        radiological/neurological handedness) and persist an immutable `'registration'` artifact.
+        Reads `matrix_path` locally and sends only the matrix text — never local filesystem paths.
+        """
+        if matrix_path is not None:
+            if flirt_matrix is not None or flirt_matrix_text is not None:
+                raise ValidationError(
+                    'Specify only one of "flirt_matrix", "flirt_matrix_text", or "matrix_path".',
+                    code="INVALID_ARGUMENT",
+                    http_status=400,
+                    operation_id="spatial.importFlirtRegistration",
+                )
+            flirt_matrix_text = Path(matrix_path).read_text(encoding="utf-8")
+
+        if flirt_matrix is None and flirt_matrix_text is None:
+            raise ValidationError(
+                'Provide one of "flirt_matrix", "flirt_matrix_text", or "matrix_path".',
+                code="INVALID_ARGUMENT",
+                http_status=400,
+                operation_id="spatial.importFlirtRegistration",
+            )
+
+        fixed_ref = ArtifactRef.parse(fixed_volume)
+        moving_ref = ArtifactRef.parse(moving_volume)
+        key = (
+            idempotency_key.strip()
+            if isinstance(idempotency_key, str) and idempotency_key.strip()
+            else f"py-spatial-flirt-{uuid.uuid4().hex[:12]}"
+        )
+        payload: dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "fixedVolume": fixed_ref.to_dict(),
+            "movingVolume": moving_ref.to_dict(),
+            "transformType": transform_type,
+        }
+        if flirt_matrix is not None:
+            payload["flirtMatrix"] = [float(v) for v in flirt_matrix]
+        if flirt_matrix_text is not None:
+            payload["flirtMatrixText"] = flirt_matrix_text
+        if name is not None:
+            payload["name"] = name
+        if registration_artifact_id is not None:
+            payload["registrationArtifactId"] = registration_artifact_id
+
+        res = self._client.execute_operation(
+            "spatial.importFlirtRegistration",
+            payload,
+            workspace_id=self._ws(workspace_id),
+            project_id=self._proj(project_id),
+            idempotency_key=key,
+            expected_latest_revision=expected_latest_revision,
+            timeout_s=timeout_s,
+        )
+        data = self._client._require_sync_data(res, "spatial.importFlirtRegistration")
+        return {
+            **data,
+            "receipt": res.get("receipt"),
+            "replayed": bool(res.get("replayed", False)),
+        }
+
+    def transform_point(
+        self,
+        points_lps: Sequence[Sequence[float]],
+        *,
+        registration: ArtifactRef | Mapping[str, Any] | str | None = None,
+        source_artifact: ArtifactRef | Mapping[str, Any] | str | None = None,
+        target_artifact: ArtifactRef | Mapping[str, Any] | str | None = None,
+        source_frame_id: str | None = None,
+        target_frame_id: str | None = None,
+        direction: str = "source-to-target",
+        transforms: Sequence[Mapping[str, Any]] | None = None,
+        verify_inverse: bool = True,
+        workspace_id: str | None = None,
+        project_id: Any = _UNSET,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "points": [[float(c) for c in pt] for pt in points_lps],
+            "direction": direction,
+            "verifyInverse": bool(verify_inverse),
+        }
+        if registration is not None:
+            payload["registration"] = ArtifactRef.parse(registration).to_dict()
+        if source_artifact is not None:
+            payload["sourceArtifact"] = ArtifactRef.parse(source_artifact).to_dict()
+        if target_artifact is not None:
+            payload["targetArtifact"] = ArtifactRef.parse(target_artifact).to_dict()
+        if source_frame_id is not None:
+            payload["sourceFrameId"] = source_frame_id
+        if target_frame_id is not None:
+            payload["targetFrameId"] = target_frame_id
+        if transforms is not None:
+            payload["transforms"] = [dict(t) for t in transforms]
+
+        res = self._client.execute_operation(
+            "spatial.transformPoint",
+            payload,
+            workspace_id=self._ws(workspace_id),
+            project_id=self._proj(project_id),
+            timeout_s=timeout_s,
+        )
+        return self._client._require_sync_data(res, "spatial.transformPoint")
+
 
 class JobsAPI(_ScopedNamespace):
     """Persistent job status querying, waiting, cancellation, and cross-process recovery."""
@@ -2738,6 +3229,7 @@ class ProjectClient:
         self.algorithm = AlgorithmAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.observations = ObservationsAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.spatial = SpatialAPI(client, workspace_id=workspace_id, project_id=project_id)
+        self.exports = ExportsAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.jobs = JobsAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.comments = CommentsAPI(client, workspace_id=workspace_id, project_id=project_id)
         self.assets = AssetsAPI(client, workspace_id=workspace_id, project_id=project_id)
@@ -2778,6 +3270,33 @@ class ProjectClient:
             idempotency_key=idempotency_key,
             expected_latest_revision=expected_latest_revision,
             timeout_s=timeout_s,
+        )
+
+    def export_volume_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        **kwargs: Any,
+    ) -> dict[str, Any] | ExportVolumeNiftiJobHandle:
+        return self.exports.volume_nifti(volume, **kwargs)
+
+    def download_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        dest_path: str | os.PathLike[str],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.exports.download_nifti(volume, dest_path, **kwargs)
+
+    def import_flirt_registration(
+        self,
+        fixed_volume: ArtifactRef | Mapping[str, Any] | str,
+        moving_volume: ArtifactRef | Mapping[str, Any] | str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.spatial.import_flirt_registration(
+            fixed_volume,
+            moving_volume,
+            **kwargs,
         )
 
 
@@ -2839,6 +3358,7 @@ class MedicalSpatialClient:
         self.algorithm = AlgorithmAPI(self)
         self.observations = ObservationsAPI(self)
         self.spatial = SpatialAPI(self)
+        self.exports = ExportsAPI(self)
         self.jobs = JobsAPI(self)
         self.comments = CommentsAPI(self)
         self.assets = AssetsAPI(self)
@@ -3164,6 +3684,33 @@ class MedicalSpatialClient:
             timeout_s=timeout_s,
         )
         return self._require_sync_data(res, "workspace.inspect")
+
+    def export_volume_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        **kwargs: Any,
+    ) -> dict[str, Any] | ExportVolumeNiftiJobHandle:
+        return self.exports.volume_nifti(volume, **kwargs)
+
+    def download_nifti(
+        self,
+        volume: ArtifactRef | Mapping[str, Any] | str,
+        dest_path: str | os.PathLike[str],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.exports.download_nifti(volume, dest_path, **kwargs)
+
+    def import_flirt_registration(
+        self,
+        fixed_volume: ArtifactRef | Mapping[str, Any] | str,
+        moving_volume: ArtifactRef | Mapping[str, Any] | str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.spatial.import_flirt_registration(
+            fixed_volume,
+            moving_volume,
+            **kwargs,
+        )
 
     def execute_operation(
         self,

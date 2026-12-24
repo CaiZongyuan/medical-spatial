@@ -20,6 +20,7 @@ import {
 import { Surface3DViewport } from "./surface-viewport.js"
 import {
   DEFAULT_WINDOW_LEVEL_PRESETS,
+  resolveModalityAndIntensityUnit,
   type CrosshairReadout,
   type M0ViewerState,
   type M0ViewportElements,
@@ -34,6 +35,7 @@ import {
   type SurfaceLayerStatus,
   type SurfaceMeshInput,
   type ViewerDatasetInput,
+  type ViewerScalarArray,
   type WebGL2DriverLimits,
 } from "./types.js"
 import {
@@ -125,8 +127,10 @@ export class M0ViewerController {
 
   private disposed = false
   private caseId: string | null = null
+  private modality: string | null = null
+  private intensityUnit: string | null = null
   private grid: RegularGrid | null = null
-  private ctRawData: Int16Array | null = null
+  private ctRawData: ViewerScalarArray | null = null
   private sliceRescale: readonly SliceRescaleEntry[] = []
   private segments: InternalSegmentState[] = []
   private surfaces: InternalSurfaceState[] = []
@@ -265,10 +269,29 @@ export class M0ViewerController {
     // Verify voxel volume calculation matches RegularGrid
     computeGridVoxelVolumeMm3(validatedGrid)
 
+    const { modality: resolvedModality, intensityUnit: resolvedIntensityUnit } =
+      resolveModalityAndIntensityUnit(dataset.modality, dataset.intensityUnit)
+
     this.caseId = dataset.caseId
+    this.modality = resolvedModality
+    this.intensityUnit = resolvedIntensityUnit
     this.grid = validatedGrid
     this.ctRawData = dataset.ctRawData
     this.sliceRescale = dataset.sliceRescale
+    if (
+      dataset.displayWindow &&
+      Number.isFinite(dataset.displayWindow.width) &&
+      dataset.displayWindow.width > 0 &&
+      Number.isFinite(dataset.displayWindow.level)
+    ) {
+      this.windowWidth = dataset.displayWindow.width
+      this.windowLevel = dataset.displayWindow.level
+      this.windowPresetId = dataset.displayWindow.presetId ?? "auto"
+    } else {
+      this.windowPresetId = DEFAULT_WINDOW_LEVEL_PRESETS[0].id
+      this.windowWidth = DEFAULT_WINDOW_LEVEL_PRESETS[0].width
+      this.windowLevel = DEFAULT_WINDOW_LEVEL_PRESETS[0].level
+    }
     this.segments = dataset.segments.map((seg) => ({
       input: seg,
       visible: seg.visible ?? true,
@@ -343,6 +366,8 @@ export class M0ViewerController {
     missingInputs: string[],
   ): void {
     this.caseId = null
+    this.modality = null
+    this.intensityUnit = null
     this.grid = null
     this.ctRawData = null
     this.sliceRescale = []
@@ -364,7 +389,7 @@ export class M0ViewerController {
 
   private async setupCornerstoneSharedVolume(
     grid: RegularGrid,
-    ctRawData: Int16Array,
+    ctRawData: ViewerScalarArray,
   ): Promise<void> {
     if (!isCornerstoneInitialized()) {
       await initCornerstone()
@@ -386,6 +411,14 @@ export class M0ViewerController {
       geom.direction[4],
       geom.direction[5],
     ]
+    const dtypeMeta =
+      grid.dtype === "uint8"
+        ? { BitsAllocated: 8, BitsStored: 8, HighBit: 7, PixelRepresentation: 0 }
+        : grid.dtype === "uint16"
+          ? { BitsAllocated: 16, BitsStored: 16, HighBit: 15, PixelRepresentation: 0 }
+          : grid.dtype === "float32"
+            ? { BitsAllocated: 32, BitsStored: 32, HighBit: 31, PixelRepresentation: 1 }
+            : { BitsAllocated: 16, BitsStored: 16, HighBit: 15, PixelRepresentation: 1 }
     const localVolume = volumeLoader.createLocalVolume(volumeId, {
       dimensions: geom.dimensions,
       spacing: geom.spacing,
@@ -393,13 +426,10 @@ export class M0ViewerController {
       direction: geom.direction,
       scalarData: ctRawData,
       metadata: {
-        BitsAllocated: 16,
-        BitsStored: 16,
+        ...dtypeMeta,
         SamplesPerPixel: 1,
-        HighBit: 15,
         PhotometricInterpretation: "MONOCHROME2",
-        PixelRepresentation: 1,
-        Modality: "CT",
+        Modality: this.modality ?? "CT",
         SeriesInstanceUID: volumeId,
         ImageOrientationPatient: [
           rowCos[0],
@@ -678,7 +708,9 @@ export class M0ViewerController {
       const offset = flatOffsetZYX(this.grid, [x, y, z])
       const rawValue = this.ctRawData[offset]
       const rescale = this.sliceRescale[z]
-      const hu = rawValue * rescale.rescaleSlope + rescale.rescaleIntercept
+      const calibratedValue =
+        rawValue * rescale.rescaleSlope + rescale.rescaleIntercept
+      const hu = this.intensityUnit === "HU" ? calibratedValue : null
 
       // Segment membership is evaluated on the authoritative independent masks,
       // completely unaffected by segment visibility toggles or W/L settings.
@@ -696,6 +728,8 @@ export class M0ViewerController {
         voxelXYZ: [x, y, z],
         worldLPS,
         rawValue,
+        calibratedValue,
+        intensityUnit: this.intensityUnit,
         hu,
         hitSegments,
       }
@@ -729,6 +763,8 @@ export class M0ViewerController {
       mounted: !this.disposed,
       disposed: this.disposed,
       caseId: this.caseId,
+      modality: this.modality,
+      intensityUnit: this.intensityUnit,
       renderMode: this.renderMode,
       windowLevel: {
         presetId: this.windowPresetId,
@@ -758,10 +794,12 @@ export class M0ViewerController {
       rescaleSlope: 1.0,
       rescaleIntercept: 0.0,
     }
-    const lowerHu = this.windowLevel - this.windowWidth / 2
-    const upperHu = this.windowLevel + this.windowWidth / 2
-    const lowerRaw = (lowerHu - rescale.rescaleIntercept) / rescale.rescaleSlope
-    const upperRaw = (upperHu - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerCal = this.windowLevel - this.windowWidth / 2
+    const upperCal = this.windowLevel + this.windowWidth / 2
+    const rawA = (lowerCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const rawB = (upperCal - rescale.rescaleIntercept) / rescale.rescaleSlope
+    const lowerRaw = Math.min(rawA, rawB)
+    const upperRaw = Math.max(rawA, rawB)
 
     const viewportIds: string[] = []
     for (const plane of MPR_PLANES) {
@@ -1167,6 +1205,8 @@ export class M0ViewerController {
     this.surfaceViewport.dispose()
 
     this.grid = null
+    this.modality = null
+    this.intensityUnit = null
     this.ctRawData = null
     this.sliceRescale = []
     this.segments = []

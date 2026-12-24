@@ -154,6 +154,9 @@ export function createCoreViewerDataSource(
     let computeAssetId: string | undefined
     let defaultSlope = 1
     let defaultIntercept = 0
+    let modality: string | undefined
+    let intensityUnit: string | null | undefined
+    let displayWindow: ViewerVolumeDescriptor["displayWindow"] = undefined
     const sliceRescaleList: Array<{
       readonly zIndex: number
       readonly slope: number
@@ -171,6 +174,9 @@ export function createCoreViewerDataSource(
       computeAssetId = ctParsed.data.computeAssetId
       defaultSlope = ctParsed.data.rescaleSlope ?? 1
       defaultIntercept = ctParsed.data.rescaleIntercept ?? 0
+      modality = ctParsed.data.modality
+      intensityUnit =
+        ctParsed.data.modality.toUpperCase() === "CT" ? "HU" : "arbitrary"
       for (const s of ctParsed.data.sliceRescale) {
         sliceRescaleList.push({
           zIndex: s.zIndex,
@@ -192,12 +198,30 @@ export function createCoreViewerDataSource(
         computeAssetId = niftiParsed.data.computeAssetId
         defaultSlope = niftiParsed.data.rescaleSlope
         defaultIntercept = niftiParsed.data.rescaleIntercept
+        modality = niftiParsed.data.modality ?? "MR"
+        intensityUnit =
+          niftiParsed.data.intensityUnit ??
+          (modality.toUpperCase() === "CT" ? "HU" : "arbitrary")
+        displayWindow =
+          niftiParsed.data.displayWindow ??
+          niftiParsed.data.intensityCalibration ??
+          undefined
       } else {
         const volParsed = VolumePayloadSchema.parse(detail.revision.payload)
         grid = volParsed.grid
         arrayDescriptor = volParsed.arrayDescriptor
         defaultSlope = volParsed.rescaleSlope ?? 1
         defaultIntercept = volParsed.rescaleIntercept ?? 0
+        const metaMod =
+          typeof volParsed.metadata?.modality === "string"
+            ? volParsed.metadata.modality.trim()
+            : undefined
+        intensityUnit = volParsed.intensityUnit
+        modality =
+          metaMod ??
+          (intensityUnit && intensityUnit.toUpperCase() !== "HU"
+            ? "OT"
+            : undefined)
       }
     }
 
@@ -213,6 +237,9 @@ export function createCoreViewerDataSource(
     const descriptor: ViewerVolumeDescriptor = {
       volumeRef: { id: volume.id, revision: volume.revision },
       name: detail.artifact.name,
+      ...(modality !== undefined ? { modality } : {}),
+      ...(intensityUnit !== undefined ? { intensityUnit } : {}),
+      ...(displayWindow !== undefined ? { displayWindow } : {}),
       grid,
       sliceRescale: sliceRescaleList,
       defaultRescaleSlope: defaultSlope,

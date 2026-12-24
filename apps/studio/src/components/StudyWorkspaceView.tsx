@@ -149,6 +149,9 @@ import {
   type MprPlane,
   type PickedPlanePointLPS,
   STUDIO_WINDOW_PRESETS,
+  formatIntensityReadout,
+  getWindowPresetsForStudy,
+  isHuIntensityStudy,
   type StudioToolId,
   type StudioViewMode,
   clampVoxel,
@@ -591,11 +594,16 @@ export function StudyWorkspaceView({
   const [pan, setPan] = React.useState<[number, number]>(() =>
     resumedViewport?.pan ? [resumedViewport.pan[0], resumedViewport.pan[1]] : [0, 0],
   )
+  const studyWindowPresets = React.useMemo(
+    () => getWindowPresetsForStudy(study),
+    [study],
+  )
+  const defaultWindowPreset = studyWindowPresets[0] ?? STUDIO_WINDOW_PRESETS[0]
   const [windowWidth, setWindowWidth] = React.useState<number>(
-    () => resumedViewport?.windowWidth ?? STUDIO_WINDOW_PRESETS[0].width,
+    () => resumedViewport?.windowWidth ?? defaultWindowPreset.width,
   )
   const [windowLevel, setWindowLevel] = React.useState<number>(
-    () => resumedViewport?.windowLevel ?? STUDIO_WINDOW_PRESETS[0].level,
+    () => resumedViewport?.windowLevel ?? defaultWindowPreset.level,
   )
   const [brushRadiusMm, setBrushRadiusMm] = React.useState<number>(6)
   const [showOverlay, setShowOverlay] = React.useState<boolean>(
@@ -1777,8 +1785,8 @@ export function StudyWorkspaceView({
         plane: "axial",
         sliceIndex: initialClampedZ,
         worldCrosshairLPS: initWorldLPS,
-        windowWidth: STUDIO_WINDOW_PRESETS[0].width,
-        windowLevel: STUDIO_WINDOW_PRESETS[0].level,
+        windowWidth: defaultWindowPreset.width,
+        windowLevel: defaultWindowPreset.level,
         zoom: 1,
         panPx: [0, 0],
         viewportRevision: 1,
@@ -3719,7 +3727,7 @@ export function StudyWorkspaceView({
   ])
 
   const activePresetId =
-    STUDIO_WINDOW_PRESETS.find((p) => p.width === windowWidth && p.level === windowLevel)?.id ??
+    studyWindowPresets.find((p) => p.width === windowWidth && p.level === windowLevel)?.id ??
     "custom"
 
   const captureCurrentViewSnapshot =
@@ -4423,7 +4431,7 @@ export function StudyWorkspaceView({
   React.useLayoutEffect(() => {
     if (!operationRef) return
     operationRef.current = async (action): Promise<Record<string, number> | null> => {
-      const preset = STUDIO_WINDOW_PRESETS.find(item => item.id === action)
+      const preset = studyWindowPresets.find(item => item.id === action)
       if (preset) {
         handleViewportWindowLevelChange(preset.width, preset.level)
         return { width: preset.width, level: preset.level }
@@ -4631,7 +4639,7 @@ export function StudyWorkspaceView({
         const img = ctx.createImageData(desc.width, desc.height)
         const rgba = img.data
         const low = params.windowLevel - params.windowWidth / 2
-        const invW = 255 / Math.max(1, params.windowWidth)
+        const invW = 255 / Math.max(1e-6, params.windowWidth)
         for (let i = 0; i < hu.length; i += 1) {
           const raw = (hu[i] - low) * invW
           const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
@@ -5225,8 +5233,8 @@ export function StudyWorkspaceView({
               mode: "navigate",
               zoom: 1,
               panPx: [0, 0],
-              windowWidth: STUDIO_WINDOW_PRESETS[0].width,
-              windowLevel: STUDIO_WINDOW_PRESETS[0].level,
+              windowWidth: defaultWindowPreset.width,
+              windowLevel: defaultWindowPreset.level,
             })
             if (routed.rejectedReason && !routed.deferred) {
               return {
@@ -5704,6 +5712,8 @@ export function StudyWorkspaceView({
       pan={pan}
       windowWidth={windowWidth}
       windowLevel={windowLevel}
+      modality={study.modality}
+      intensityUnit={study.intensityUnit}
       brushRadiusMm={brushRadiusMm}
       segmentationRef={displayedSegRef}
       selectedSegmentId={selectedSegmentId}
@@ -7388,7 +7398,7 @@ export function StudyWorkspaceView({
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
-              {STUDIO_WINDOW_PRESETS.map((preset) => (
+              {studyWindowPresets.map((preset) => (
                 <button
                   key={preset.id}
                   type="button"
@@ -7540,6 +7550,8 @@ export function StudyWorkspaceView({
                   pan={pan}
                   windowWidth={windowWidth}
                   windowLevel={windowLevel}
+                  modality={study.modality}
+                  intensityUnit={study.intensityUnit}
                   brushRadiusMm={brushRadiusMm}
                   segmentationRef={displayedSegRef}
                   selectedSegmentId={selectedSegmentId}
@@ -7579,6 +7591,8 @@ export function StudyWorkspaceView({
                   pan={pan}
                   windowWidth={windowWidth}
                   windowLevel={windowLevel}
+                  modality={study.modality}
+                  intensityUnit={study.intensityUnit}
                   brushRadiusMm={brushRadiusMm}
                   segmentationRef={displayedSegRef}
                   selectedSegmentId={selectedSegmentId}
@@ -7627,6 +7641,8 @@ export function StudyWorkspaceView({
                   pan={pan}
                   windowWidth={windowWidth}
                   windowLevel={windowLevel}
+                  modality={study.modality}
+                  intensityUnit={study.intensityUnit}
                   brushRadiusMm={brushRadiusMm}
                   segmentationRef={displayedSegRef}
                   selectedSegmentId={selectedSegmentId}
@@ -7663,6 +7679,8 @@ export function StudyWorkspaceView({
                   pan={pan}
                   windowWidth={windowWidth}
                   windowLevel={windowLevel}
+                  modality={study.modality}
+                  intensityUnit={study.intensityUnit}
                   brushRadiusMm={brushRadiusMm}
                   segmentationRef={pinnedComparisonSegs[0]!.ref}
                   selectedSegmentId={pinnedComparisonSegs[0]!.segments[0]?.segmentId ?? null}
@@ -9533,9 +9551,19 @@ export function StudyWorkspaceView({
               </dd>
             </div>
             <div>
-              <dt className="text-muted-foreground">强度 HU</dt>
+              <dt className="text-muted-foreground">
+                {isHuIntensityStudy(study.intensityUnit, study.modality)
+                  ? "强度 HU"
+                  : "信号强度"}
+              </dt>
               <dd className="font-mono font-medium" data-testid="inspector-crosshair-hu">
-                {crosshairHu !== null ? `${Math.round(crosshairHu)} HU` : "—"}
+                {crosshairHu !== null
+                  ? formatIntensityReadout(
+                      crosshairHu,
+                      study.intensityUnit,
+                      study.modality,
+                    )
+                  : "—"}
               </dd>
             </div>
             <div className="col-span-2">

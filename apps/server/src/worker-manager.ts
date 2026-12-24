@@ -30,6 +30,9 @@ import {
   type WorkerExportSegPayload,
   WorkerExportSegRequestSchema,
   WorkerExportSegResponseSchema,
+  type WorkerExportVolumeNiftiPayload,
+  WorkerExportVolumeNiftiRequestSchema,
+  WorkerExportVolumeNiftiResponseSchema,
   WorkerErrorResponseSchema,
   WorkerGeometryProbeResponseSchema,
   WorkerHistoryApplyPatchRequestSchema,
@@ -102,6 +105,10 @@ import {
   type WorkerSpatialDistanceSurfacePayload,
   WorkerSpatialDistanceSurfaceRequestSchema,
   WorkerSpatialDistanceSurfaceResponseSchema,
+  type WorkerSpatialImportFlirtData,
+  type WorkerSpatialImportFlirtPayload,
+  WorkerSpatialImportFlirtRequestSchema,
+  WorkerSpatialImportFlirtResponseSchema,
   WorkerSpatialReconstructRequestSchema,
   WorkerSpatialReconstructResponseSchema,
   type WorkerSpatialRegisterData,
@@ -142,6 +149,7 @@ import type {
   ExportMeshWorkerResult,
   ExportNiftiWorkerResult,
   ExportSegWorkerResult,
+  ExportVolumeNiftiWorkerResult,
   ExportWorkerAdapter,
   HistoryApplyPatchWorkerRequest,
   HistoryApplyPatchWorkerResult,
@@ -2489,6 +2497,57 @@ export class WorkerManager
       request,
       responseSchema: WorkerSpatialRegisterResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 300_000),
+      options,
+    })
+  }
+
+  async executeSpatialImportFlirt(
+    payload: Omit<WorkerSpatialImportFlirtPayload, "schemaVersion">,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<WorkerP1Result<WorkerSpatialImportFlirtData>> {
+    const request = WorkerSpatialImportFlirtRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `flirt-import-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.importFlirtRegistration",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.importFlirtRegistration",
+      pool: "interactive",
+      request,
+      responseSchema: WorkerSpatialImportFlirtResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 30_000),
+      options,
+    })
+  }
+
+  async executeExportVolumeNifti(
+    payload: WorkerExportVolumeNiftiPayload,
+    options?: {
+      onProgress?: (progress: WorkerProgressMessage) => void
+      signal?: AbortSignal
+    },
+  ): Promise<ExportVolumeNiftiWorkerResult> {
+    const request = WorkerExportVolumeNiftiRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `exp-vol-nii-${++this.sequence}`,
+      type: "operation",
+      operation: "export.volumeNifti",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "export.volumeNifti",
+      pool: "background",
+      request,
+      responseSchema: WorkerExportVolumeNiftiResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })
   }

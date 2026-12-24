@@ -57,12 +57,24 @@ export interface StudioSegmentationSummary {
   readonly updatedAt: string
 }
 
+export interface StudioDisplayWindow {
+  readonly calMin?: number | null
+  readonly calMax?: number | null
+  readonly robustMin?: number
+  readonly robustMax?: number
+  readonly recommendedWindowWidth: number
+  readonly recommendedWindowLevel: number
+  readonly source?: string
+}
+
 export interface StudioStudyItem {
   readonly key: string
   readonly projectId: string
   readonly projectName: string
   readonly name: string
   readonly modality: string
+  readonly intensityUnit?: string | null
+  readonly displayWindow?: StudioDisplayWindow | null
   readonly studyRef: ArtifactRef | null
   readonly volumeRef: ArtifactRef
   readonly dimensionsXYZ: readonly [number, number, number]
