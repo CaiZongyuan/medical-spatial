@@ -560,6 +560,57 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(detail.data.initialDisplayScene.crosshairVoxel).toEqual([
       124, 167, 87,
     ])
+    expect(detail.data.initialDisplayScene.targetSegmentNumber).toBe(5)
+    expect(detail.data.initialDisplayScene.targetSegmentLabel).toBe("Tumor_1")
+    expect(detail.data.initialDisplayScene.reconstructionOrder).toEqual([
+      1, 5, 3, 4, 2,
+    ])
+    const bySegNum = new Map(
+      detail.data.initialDisplayScene.segmentAppearance.map((s) => [
+        s.segmentNumber,
+        s,
+      ]),
+    )
+    expect(bySegNum.get(1)).toMatchObject({
+      segmentLabel: "Liver",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.34,
+      color: "#C96D53",
+      reconstructionOrder: 1,
+    })
+    expect(bySegNum.get(5)).toMatchObject({
+      segmentLabel: "Tumor_1",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.95,
+      color: "#EAB308",
+      reconstructionOrder: 2,
+    })
+    expect(bySegNum.get(3)).toMatchObject({
+      segmentLabel: "Hepatic",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.85,
+      color: "#3B82F6",
+      reconstructionOrder: 3,
+    })
+    expect(bySegNum.get(4)).toMatchObject({
+      segmentLabel: "Portal",
+      visible: true,
+      visible3D: true,
+      opacity3D: 0.85,
+      color: "#9333EA",
+      reconstructionOrder: 4,
+    })
+    expect(bySegNum.get(2)).toMatchObject({
+      segmentLabel: "Liver Remnant",
+      visible: true,
+      visible3D: false,
+      opacity3D: 0.55,
+      color: "#14B8A6",
+      reconstructionOrder: 5,
+    })
     expect(detail.data.licenseNoticeText).toContain("CC BY 4.0")
 
     // Preview PNG endpoints return valid PNG buffers with zero local paths
@@ -2126,5 +2177,101 @@ describe("Versioned Case Package Manager & API (B2)", () => {
     expect(finalPrep.data.casePackage.cacheStatus).toBe("ready")
     expect(finalPrep.data.casePackage.publishedAvailable).toBe(true)
     expect(finalPrep.data.casePackage.sourceKind).toBe("remote-tcia-nbia")
+  })
+
+  it("verifies legacy 1.0.0 bundled packs omitting optional B4 3D/color fields cleanly while still rejecting tampered scenes", async () => {
+    const cacheDir = makeTempDir("ms-b4-legacy-cache-")
+    const bundledDir = makeTempDir("ms-b4-legacy-bundled-")
+    const fixture = createFixtureCaseOverride("1.0.0")
+    // Write a legacy 1.0.0 bundled pack (without optional color/visible3D/opacity3D/reconstructionOrder)
+    const packDir = writeValidBundledPack(bundledDir, fixture)
+
+    // Register an enriched definition carrying optional color/visible3D/opacity3D/reconstructionOrder
+    const enrichedOverride: CasePackageManifestOverride = {
+      ...fixture.override,
+      initialDisplayScene: {
+        ...VALID_TEST_INITIAL_SCENE,
+        reconstructionOrder: [1, 5],
+        segmentAppearance: [
+          {
+            segmentNumber: 1,
+            segmentLabel: "Liver",
+            visible: true,
+            opacity: 0.35,
+            color: "#C96D53",
+            visible3D: true,
+            opacity3D: 0.34,
+            reconstructionOrder: 1,
+          },
+          {
+            segmentNumber: 5,
+            segmentLabel: "Tumor_1",
+            visible: true,
+            opacity: 0.65,
+            color: "#EAB308",
+            visible3D: true,
+            opacity3D: 0.95,
+            reconstructionOrder: 2,
+          },
+        ],
+      },
+    }
+
+    const runtime = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: cacheDir,
+      bundledCasePacksDir: bundledDir,
+      casePackageManifestOverrides: [enrichedOverride],
+    })
+    cleanups.push(() => runtime.close())
+    const headers = issueHeaders(runtime)
+
+    const detail = CasePackageDetailResponseSchema.parse(
+      await (
+        await runtime.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers },
+        )
+      ).json(),
+    ).data
+    expect(detail.cacheStatus).toBe("ready")
+    expect(detail.publishedAvailable).toBe(true)
+    expect(detail.initialDisplayScene.segmentAppearance[0]?.opacity3D).toBe(0.34)
+
+    // Tampering windowWidth in the legacy pack MUST still fail verification
+    const scenePath = join(packDir, "initial-display-scene.json")
+    const tamperedScene = { ...VALID_TEST_INITIAL_SCENE, windowWidth: 400 }
+    const tamperedBuf = Buffer.from(
+      `${JSON.stringify(tamperedScene, null, 2)}\n`,
+      "utf8",
+    )
+    writeFileSync(scenePath, tamperedBuf)
+    const manifestPath = join(packDir, "pack-manifest.json")
+    const manifestObj = JSON.parse(readFileSync(manifestPath, "utf8"))
+    manifestObj.files.initialDisplayScene = {
+      relativePath: "initial-display-scene.json",
+      byteLength: tamperedBuf.byteLength,
+      sha256: sha256(tamperedBuf),
+    }
+    writeFileSync(manifestPath, `${JSON.stringify(manifestObj, null, 2)}\n`)
+
+    const rt2 = createServerRuntime({
+      persistentWorker: false,
+      caseRoots: [],
+      caseCacheDir: makeTempDir("ms-b4-tamper-cache-"),
+      bundledCasePacksDir: bundledDir,
+      casePackageManifestOverrides: [enrichedOverride],
+    })
+    cleanups.push(() => rt2.close())
+    const detail2 = CasePackageDetailResponseSchema.parse(
+      await (
+        await rt2.app.request(
+          "/v1/case-packages/default-case-crlm-ct-1005/1.0.0",
+          { method: "GET", headers: issueHeaders(rt2) },
+        )
+      ).json(),
+    ).data
+    expect(detail2.cacheStatus).toBe("corrupt")
   })
 })

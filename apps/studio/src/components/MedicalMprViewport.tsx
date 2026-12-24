@@ -50,6 +50,9 @@ export interface ViewportSegmentLayer {
   readonly visible: boolean
   readonly opacity: number
   readonly colorRgb: readonly [number, number, number]
+  readonly color?: string
+  readonly visible3D?: boolean
+  readonly opacity3D?: number
 }
 
 export interface StrokeCommitPayload {

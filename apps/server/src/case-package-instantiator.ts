@@ -16,6 +16,7 @@ import {
   ProjectCreateOutputSchema,
   SCHEMA_VERSION,
   SceneSaveOutputSchema,
+  type SceneSegmentAppearance,
   SegmentationImportOutputSchema,
   StudyImportOutputSchema,
   isProjectAllowedForPrincipal,
@@ -1145,23 +1146,24 @@ export class CasePackageInstantiator {
 
           const preset = detail.initialDisplayScene
           const mappedAppearance = preset.segmentAppearance
-            .map((item) => {
+            .map((item): SceneSegmentAppearance | null => {
               const mappedId = segmentNumberMap[String(item.segmentNumber)]
               if (!mappedId) return null
               return {
                 segmentId: mappedId,
                 visible: item.visible,
                 opacity: item.opacity,
+                ...(item.color !== undefined ? { color: item.color } : {}),
+                ...(item.visible3D !== undefined
+                  ? { visible3D: item.visible3D }
+                  : {}),
+                ...(item.opacity3D !== undefined
+                  ? { opacity3D: item.opacity3D }
+                  : {}),
               }
             })
             .filter(
-              (
-                entry,
-              ): entry is {
-                segmentId: string
-                visible: boolean
-                opacity: number
-              } => entry !== null,
+              (entry): entry is SceneSegmentAppearance => entry !== null,
             )
 
           const selectedSegmentId =

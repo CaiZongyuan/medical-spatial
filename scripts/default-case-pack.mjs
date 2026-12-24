@@ -258,11 +258,61 @@ export function validateInitialDisplayScene(scene, expectedDimensionsXYZ = null)
       message: "initialDisplayScene.camera3D must contain finite azimuthRad, elevationRad, and positive zoomFactor.",
     })
   }
+  if (scene.reconstructionOrder !== undefined) {
+    if (
+      !Array.isArray(scene.reconstructionOrder) ||
+      !scene.reconstructionOrder.every((n) => Number.isInteger(n) && n >= 1)
+    ) {
+      issues.push({
+        code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+        message: "initialDisplayScene.reconstructionOrder must be an array of positive integers.",
+      })
+    }
+  }
   if (!Array.isArray(scene.segmentAppearance) || scene.segmentAppearance.length === 0) {
     issues.push({
       code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
       message: "initialDisplayScene.segmentAppearance must be a non-empty array.",
     })
+  } else {
+    for (const entry of scene.segmentAppearance) {
+      if (
+        entry?.color !== undefined &&
+        (typeof entry.color !== "string" || !/^#[0-9A-Fa-f]{6}$/.test(entry.color))
+      ) {
+        issues.push({
+          code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+          message: "initialDisplayScene.segmentAppearance[].color must be a #RRGGBB hex string.",
+        })
+      }
+      if (entry?.visible3D !== undefined && typeof entry.visible3D !== "boolean") {
+        issues.push({
+          code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+          message: "initialDisplayScene.segmentAppearance[].visible3D must be a boolean.",
+        })
+      }
+      if (
+        entry?.opacity3D !== undefined &&
+        (typeof entry.opacity3D !== "number" ||
+          !Number.isFinite(entry.opacity3D) ||
+          entry.opacity3D < 0 ||
+          entry.opacity3D > 1)
+      ) {
+        issues.push({
+          code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+          message: "initialDisplayScene.segmentAppearance[].opacity3D must be finite in [0, 1].",
+        })
+      }
+      if (
+        entry?.reconstructionOrder !== undefined &&
+        (!Number.isInteger(entry.reconstructionOrder) || entry.reconstructionOrder < 1)
+      ) {
+        issues.push({
+          code: PACK_ERROR_CODES.INVALID_INITIAL_SCENE,
+          message: "initialDisplayScene.segmentAppearance[].reconstructionOrder must be a positive integer.",
+        })
+      }
+    }
   }
   if (containsLocalPathLeak(scene)) {
     issues.push({

@@ -52,6 +52,7 @@ import type {
   HistoryDiffOutput,
   ProjectImportProvenanceRecord,
   SceneCamera3D,
+  SceneSegmentAppearance,
   Vec2,
   WorkspaceResumeRecord,
 } from "@medical-spatial/contracts"
@@ -146,16 +147,22 @@ import {
   getSliceIndexForPlane,
   isContourTool,
   isEditingTool,
+  parseHexColorRgb,
   planePixelToWorldLPS,
   validateSliceRoiPolygonPixels,
   voxelToPlanePixel,
   withSliceIndexForPlane,
 } from "@/lib/studio-mpr-geometry"
 import {
+  type StudioFormalMeshRecord,
   StudioSpatialController,
   type StudioSpatialControllerState,
   isArtifactRefHistorical,
 } from "@/lib/studio-spatial-controller"
+import {
+  StudioSurfaceReconstructionQueue,
+  type SurfaceQueueReconstructParams,
+} from "@/lib/studio-surface-queue"
 import {
   StudioGeometryController,
   type StudioGeometryControllerState,
@@ -284,11 +291,56 @@ export interface StudyWorkspaceViewProps {
   readonly initialResumeRecord?: WorkspaceResumeRecord | null
   readonly initialEntrySceneRef?: ArtifactRef | null
   readonly onResumeSnapshotChange?: (snapshot: StudioResumeSnapshot) => void
+  readonly surfaceQueueParams?: Partial<SurfaceQueueReconstructParams>
+  readonly surfaceReconstructionOrder?: readonly number[]
 }
 
 interface SegmentLayerPref {
   readonly visible: boolean
   readonly opacity: number
+  readonly visible3D?: boolean
+  readonly opacity3D?: number
+  readonly colorHex?: string
+}
+
+function buildInitialLayerPrefs(
+  seg: StudioStudyItem["segmentations"][number] | null,
+  appearance?: readonly SceneSegmentAppearance[],
+): Record<string, SegmentLayerPref> {
+  const initial: Record<string, SegmentLayerPref> = {}
+  if (seg) {
+    for (const item of seg.segments) {
+      initial[item.segmentId] = {
+        visible: true,
+        opacity: item.segmentNumber === 1 ? 0.36 : 0.72,
+      }
+    }
+  }
+  if (appearance) {
+    for (const item of appearance) {
+      initial[item.segmentId] = {
+        visible: item.visible,
+        opacity: item.opacity,
+        ...(item.color !== undefined ? { colorHex: item.color } : {}),
+        ...(item.visible3D !== undefined ? { visible3D: item.visible3D } : {}),
+        ...(item.opacity3D !== undefined ? { opacity3D: item.opacity3D } : {}),
+      }
+    }
+  }
+  return initial
+}
+
+function serializeSegmentAppearance(
+  layers: readonly ViewportSegmentLayer[],
+): SceneSegmentAppearance[] {
+  return layers.map((l) => ({
+    segmentId: l.segmentId,
+    visible: l.visible,
+    opacity: l.opacity,
+    ...(l.color !== undefined ? { color: l.color } : {}),
+    ...(l.visible3D !== undefined ? { visible3D: l.visible3D } : {}),
+    ...(l.opacity3D !== undefined ? { opacity3D: l.opacity3D } : {}),
+  }))
 }
 
 function commitLifecycleLabel(
@@ -397,6 +449,8 @@ export function StudyWorkspaceView({
   initialResumeRecord = null,
   initialEntrySceneRef = null,
   onResumeSnapshotChange,
+  surfaceQueueParams,
+  surfaceReconstructionOrder,
 }: StudyWorkspaceViewProps) {
   // Latch the authoritative resume record for this mounted study session so subsequent
   // background resume-record PUT saves never clear the initial draft notice, stale banner,
@@ -780,26 +834,12 @@ export function StudyWorkspaceView({
       : (activeSeg.segments[0]?.segmentId ?? null)
     : null
 
-  const [layerPrefs, setLayerPrefs] = React.useState<Record<string, SegmentLayerPref>>(() => {
-    const initial: Record<string, SegmentLayerPref> = {}
-    if (activeSeg) {
-      for (const seg of activeSeg.segments) {
-        initial[seg.segmentId] = {
-          visible: true,
-          opacity: seg.segmentNumber === 1 ? 0.36 : 0.72,
-        }
-      }
-    }
-    if (resumedViewport?.segmentAppearance) {
-      for (const item of resumedViewport.segmentAppearance) {
-        initial[item.segmentId] = {
-          visible: item.visible,
-          opacity: item.opacity,
-        }
-      }
-    }
-    return initial
-  })
+  const userEditedCamera3DRef = React.useRef(false)
+  const userEditedSegmentIdsRef = React.useRef<Set<string>>(new Set())
+
+  const [layerPrefs, setLayerPrefs] = React.useState<Record<string, SegmentLayerPref>>(() =>
+    buildInitialLayerPrefs(activeSeg, resumedViewport?.segmentAppearance),
+  )
 
   // Auto-populate layerPrefs & switch CT-only view into 2x2 MPR + 3D whenever a brand-new AI segmentation arrives!
   const prevActiveSegIdRef = React.useRef<string | null>(activeSeg?.ref.id ?? null)
@@ -1092,6 +1132,32 @@ export function StudyWorkspaceView({
     if (nextMod === "analysis" || nextMod === "review" || nextMod === "drafts") {
       setInspectorCollapsed(false)
     }
+    const nextSeg =
+      (nextPinned?.id
+        ? study.segmentations.find((s) => s.ref.id === nextPinned.id)
+        : null) ??
+      study.segmentations[0] ??
+      null
+    userEditedCamera3DRef.current = false
+    userEditedSegmentIdsRef.current.clear()
+    setLayerPrefs(
+      buildInitialLayerPrefs(
+        nextSeg,
+        nextMatched?.viewportState?.segmentAppearance,
+      ),
+    )
+    setShow3DPanel(
+      nextMatched?.viewportState?.show3DPanel ?? Boolean(nextSeg),
+    )
+    setCamera3D(
+      nextMatched?.viewportState?.camera3D
+        ? {
+            azimuthRad: nextMatched.viewportState.camera3D.azimuthRad,
+            elevationRad: nextMatched.viewportState.camera3D.elevationRad,
+            zoomFactor: nextMatched.viewportState.camera3D.zoomFactor,
+          }
+        : { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1.0 },
+    )
     appliedEntrySceneRef.current = null
     appliedEntrySceneDoneRef.current = null
     setEntryScenePending(Boolean(!nextMatched && initialEntrySceneRef))
@@ -1149,10 +1215,13 @@ export function StudyWorkspaceView({
   )
 
   React.useEffect(() => {
-    void spatialController.hydrateFromCore()
+    if (!effectiveSegRef) {
+      void spatialController.hydrateFromCore()
+    }
     return () => {
       spatialController.dispose()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [spatialController])
 
   React.useEffect(() => {
@@ -1161,6 +1230,105 @@ export function StudyWorkspaceView({
       void spatialController.hydrateFromCore()
     }
   }, [spatialController, effectiveSegRef?.id, effectiveSegRef?.revision])
+
+  // B4: Ordered concurrency=1 background 3D reconstruction queue with strict mesh reuse & lifecycle isolation
+  const surfaceQueue = React.useMemo(
+    () =>
+      new StudioSurfaceReconstructionQueue<StudioFormalMeshRecord>({
+        findMatchingMesh: (criteria) => spatialController.findReusableMesh(criteria),
+        ensureGeometryLoaded: (record, signal) =>
+          spatialController.prepareReusedMeshForDisplay(record, signal),
+        reconstruct: (req) =>
+          spatialController.reconstructSurfaceForQueue({
+            segmentationRef: req.sourceSegmentation,
+            segmentId: req.segmentId,
+            segmentLabel: req.segmentLabel,
+            smoothingIterations: req.smoothingIterations,
+            smoothingPassBand: req.smoothingPassBand,
+            decimationTargetReduction: req.decimationTargetRatio,
+            attempt: req.attempt,
+            signal: req.signal,
+          }),
+      }),
+    [spatialController],
+  )
+
+  const surfaceQueueState = React.useSyncExternalStore(
+    React.useCallback((onChange) => surfaceQueue.subscribe(onChange), [surfaceQueue]),
+    React.useCallback(() => surfaceQueue.getState(), [surfaceQueue]),
+  )
+
+  React.useEffect(() => {
+    return () => {
+      surfaceQueue.dispose()
+    }
+  }, [surfaceQueue])
+
+  const canAutoReconstruct3D =
+    !isReadOnly &&
+    (!availableOperationIds ||
+      availableOperationIds.length === 0 ||
+      availableOperationIds.includes("spatial.reconstruct"))
+
+  const activeSegSegmentsKey = activeSeg
+    ? activeSeg.segments
+        .map((s) => `${s.segmentNumber}:${s.segmentId}:${s.label}`)
+        .join("|")
+    : ""
+  const effectiveSegKey = effectiveSegRef
+    ? `${effectiveSegRef.id}@${effectiveSegRef.revision}`
+    : null
+
+  React.useEffect(() => {
+    if (
+      !show3DPanel ||
+      !activeSeg ||
+      !effectiveSegRef ||
+      entryScenePending ||
+      unreadableResumedRevision
+    ) {
+      surfaceQueue.cancel()
+      return
+    }
+    if (spatialState.hydratedSourceKey !== effectiveSegKey) {
+      // Cancel any in-flight older revision queue immediately while the new revision hydrates
+      surfaceQueue.cancel()
+      return
+    }
+    surfaceQueue.startBatch({
+      projectId: study.projectId,
+      sourceSegmentation: effectiveSegRef,
+      segments: activeSeg.segments.map((s) => ({
+        segmentId: s.segmentId,
+        segmentNumber: s.segmentNumber,
+        label: s.label,
+      })),
+      params: surfaceQueueParams,
+      reconstructionOrder: surfaceReconstructionOrder,
+      readOnly: !canAutoReconstruct3D,
+    })
+  }, [
+    show3DPanel,
+    activeSeg,
+    activeSegSegmentsKey,
+    effectiveSegRef?.id,
+    effectiveSegRef?.revision,
+    effectiveSegKey,
+    entryScenePending,
+    unreadableResumedRevision,
+    spatialState.hydratedSourceKey,
+    study.projectId,
+    canAutoReconstruct3D,
+    surfaceQueue,
+    surfaceQueueParams,
+    surfaceReconstructionOrder,
+  ])
+
+  React.useEffect(() => {
+    for (const mesh of spatialState.meshes) {
+      surfaceQueue.syncExternalMesh(mesh)
+    }
+  }, [spatialState.meshes, surfaceQueue])
 
   // MS-62 (WEB-01.a) Per-Study Geometry Workbench Controller (disposed on study switch for late-result isolation)
   const geometryController = React.useMemo(
@@ -1210,16 +1378,75 @@ export function StudyWorkspaceView({
     if (!activeSeg) return []
     return activeSeg.segments.map((seg, idx) => {
       const pref = layerPrefs[seg.segmentId]
+      const parsedHex = parseHexColorRgb(pref?.colorHex)
       return {
         segmentId: seg.segmentId,
         segmentNumber: seg.segmentNumber,
         label: seg.label,
         visible: pref?.visible ?? true,
         opacity: pref?.opacity ?? (seg.segmentNumber === 1 ? 0.36 : 0.72),
-        colorRgb: getSegmentColorRgb(seg.segmentNumber, idx),
+        colorRgb: parsedHex ?? getSegmentColorRgb(seg.segmentNumber, idx),
+        ...(pref?.colorHex !== undefined ? { color: pref.colorHex } : {}),
+        ...(pref?.visible3D !== undefined ? { visible3D: pref.visible3D } : {}),
+        ...(pref?.opacity3D !== undefined ? { opacity3D: pref.opacity3D } : {}),
       }
     })
   }, [activeSeg, layerPrefs])
+
+  const handleUserCamera3DChange = React.useCallback((next: SceneCamera3D) => {
+    userEditedCamera3DRef.current = true
+    setCamera3D(next)
+  }, [])
+
+  const updateLayerPref = React.useCallback(
+    (
+      layer: ViewportSegmentLayer,
+      patch: (existing: SegmentLayerPref | undefined) => Partial<SegmentLayerPref>,
+    ) => {
+      userEditedSegmentIdsRef.current.add(layer.segmentId)
+      setLayerPrefs((prev) => {
+        const existing = prev[layer.segmentId]
+        return {
+          ...prev,
+          [layer.segmentId]: {
+            ...existing,
+            visible: existing?.visible ?? layer.visible,
+            opacity: existing?.opacity ?? layer.opacity,
+            ...patch(existing),
+          },
+        }
+      })
+    },
+    [],
+  )
+
+  const handleToggleSegment2D = React.useCallback(
+    (layer: ViewportSegmentLayer) =>
+      updateLayerPref(layer, (existing) => ({
+        visible: !(existing?.visible ?? layer.visible),
+      })),
+    [updateLayerPref],
+  )
+
+  const handleChangeSegmentOpacity2D = React.useCallback(
+    (layer: ViewportSegmentLayer, nextOpacity: number) =>
+      updateLayerPref(layer, () => ({ opacity: nextOpacity })),
+    [updateLayerPref],
+  )
+
+  const handleToggleSegment3D = React.useCallback(
+    (layer: ViewportSegmentLayer) =>
+      updateLayerPref(layer, (existing) => ({
+        visible3D: !(existing?.visible3D ?? existing?.visible ?? layer.visible),
+      })),
+    [updateLayerPref],
+  )
+
+  const handleChangeSegmentOpacity3D = React.useCallback(
+    (layer: ViewportSegmentLayer, nextOpacity3D: number) =>
+      updateLayerPref(layer, () => ({ opacity3D: nextOpacity3D })),
+    [updateLayerPref],
+  )
 
   // Load 3D masks for visible segments so Coronal & Sagittal viewports display real overlays
   React.useEffect(() => {
@@ -2792,11 +3019,7 @@ export function StudyWorkspaceView({
         showOverlay,
         selectedSegmentId,
         camera3D: { ...camera3D },
-        segmentAppearance: segmentLayers.map((l) => ({
-          segmentId: l.segmentId,
-          visible: l.visible,
-          opacity: l.opacity,
-        })),
+        segmentAppearance: serializeSegmentAppearance(segmentLayers),
       },
     })
     if (saved) {
@@ -2850,9 +3073,17 @@ export function StudyWorkspaceView({
   ])
 
   const handleReopenScene = React.useCallback(
-    async (sceneRef: ArtifactRef) => {
+    async (
+      sceneRef: ArtifactRef,
+      options?: { readonly respectManualEdits?: boolean },
+    ) => {
       const inspected = await spatialController.reopenScene(sceneRef)
       if (!inspected) return
+      const respectManualEdits = options?.respectManualEdits === true
+      if (!respectManualEdits) {
+        userEditedCamera3DRef.current = false
+        userEditedSegmentIdsRef.current.clear()
+      }
       const vp = inspected.viewport
       setViewMode(vp.layout)
       setShow3DPanel(vp.show3DPanel)
@@ -2866,7 +3097,7 @@ export function StudyWorkspaceView({
       if (vp.selectedSegmentId) {
         setSelectedSegmentPref(vp.selectedSegmentId)
       }
-      if (vp.camera3D) {
+      if (vp.camera3D && (!respectManualEdits || !userEditedCamera3DRef.current)) {
         setCamera3D({
           azimuthRad: vp.camera3D.azimuthRad,
           elevationRad: vp.camera3D.elevationRad,
@@ -2877,9 +3108,22 @@ export function StudyWorkspaceView({
         setLayerPrefs((prev) => {
           const next = { ...prev }
           for (const item of vp.segmentAppearance) {
+            if (
+              respectManualEdits &&
+              userEditedSegmentIdsRef.current.has(item.segmentId)
+            ) {
+              continue
+            }
             next[item.segmentId] = {
               visible: item.visible,
               opacity: item.opacity,
+              ...(item.color !== undefined ? { colorHex: item.color } : {}),
+              ...(item.visible3D !== undefined
+                ? { visible3D: item.visible3D }
+                : {}),
+              ...(item.opacity3D !== undefined
+                ? { opacity3D: item.opacity3D }
+                : {}),
             }
           }
           return next
@@ -2923,12 +3167,14 @@ export function StudyWorkspaceView({
     }
     appliedEntrySceneRef.current = key
     setEntryScenePending(true)
-    void handleReopenSceneRef.current(initialEntrySceneRef).finally(() => {
-      appliedEntrySceneDoneRef.current = key
-      if (mountedRef.current) {
-        setEntryScenePending(false)
-      }
-    })
+    void handleReopenSceneRef
+      .current(initialEntrySceneRef, { respectManualEdits: true })
+      .finally(() => {
+        appliedEntrySceneDoneRef.current = key
+        if (mountedRef.current) {
+          setEntryScenePending(false)
+        }
+      })
   }, [
     initialEntrySceneRef?.id,
     initialEntrySceneRef?.revision,
@@ -2987,11 +3233,7 @@ export function StudyWorkspaceView({
         showOverlay,
         selectedSegmentId,
         camera3D: { ...camera3D },
-        segmentAppearance: segmentLayers.map((l) => ({
-          segmentId: l.segmentId,
-          visible: l.visible,
-          opacity: l.opacity,
-        })),
+        segmentAppearance: serializeSegmentAppearance(segmentLayers),
       },
       linkedMeshRefs: mergedMeshRefs,
       linkedMeasurementRefs: mergedMeasRefs,
@@ -4706,9 +4948,11 @@ export function StudyWorkspaceView({
             }
           }
           case "set-segment-visibility": {
+            userEditedSegmentIdsRef.current.add(cmd.segmentId)
             setLayerPrefs((prev) => ({
               ...prev,
               [cmd.segmentId]: {
+                ...prev[cmd.segmentId],
                 visible: cmd.visible,
                 opacity: prev[cmd.segmentId]?.opacity ?? 0.65,
               },
@@ -4722,9 +4966,11 @@ export function StudyWorkspaceView({
           }
           case "set-segment-opacity": {
             const clamped = Math.max(0.05, Math.min(1, cmd.opacity))
+            userEditedSegmentIdsRef.current.add(cmd.segmentId)
             setLayerPrefs((prev) => ({
               ...prev,
               [cmd.segmentId]: {
+                ...prev[cmd.segmentId],
                 visible: prev[cmd.segmentId]?.visible ?? true,
                 opacity: clamped,
               },
@@ -5009,15 +5255,19 @@ export function StudyWorkspaceView({
       crosshairWorldLPS={crosshairWorldLPS}
       cameraOrbit={camera3D}
       isInspectedHistorical={Boolean(spatialState.inspectedMeshKey)}
-      isReconstructing={isReconstructingAny}
-      canReconstruct={Boolean(effectiveSegRef && selectedSegmentId)}
-      onCameraOrbitChange={setCamera3D}
+      isReconstructing={
+        isReconstructingAny || surfaceQueueState.inFlightSegmentId !== null
+      }
+      canReconstruct={Boolean(effectiveSegRef && selectedSegmentId && !isReadOnly)}
+      onCameraOrbitChange={handleUserCamera3DChange}
       onTriggerReconstruct={handleReconstructFormal}
       onReturnToCurrentMesh={() => void spatialController.inspectMeshRecord(null)}
       surfaceStyle={surfaceStyle}
       onSurfaceStyleChange={setSurfaceStyle}
       shellOpacityPct={surfaceShellOpacityPct}
       onShellOpacityPctChange={setSurfaceShellOpacityPct}
+      queueItems={surfaceQueueState.items}
+      onRetryQueueSegment={(segId) => surfaceQueue.retrySegment(segId)}
     />
   )
 
@@ -7126,6 +7376,10 @@ export function StudyWorkspaceView({
                     activeSeg.segments.find((s) => s.segmentId === layer.segmentId)?.volumeMl ??
                     0
                   const swatch = `rgb(${layer.colorRgb[0]}, ${layer.colorRgb[1]}, ${layer.colorRgb[2]})`
+                  const effectiveVisible3D = layer.visible3D ?? layer.visible
+                  const effectiveOpacity3D = layer.opacity3D ?? layer.opacity
+                  const queueItem =
+                    surfaceQueueState.itemsBySegmentId[layer.segmentId] ?? null
 
                   return (
                     <div
@@ -7133,6 +7387,8 @@ export function StudyWorkspaceView({
                       data-testid={`segment-row-${layer.segmentId}`}
                       data-selected={isTarget ? "true" : "false"}
                       data-visible={layer.visible ? "true" : "false"}
+                      data-visible-3d={effectiveVisible3D ? "true" : "false"}
+                      data-opacity-3d={effectiveOpacity3D.toFixed(2)}
                       className={`flex flex-col gap-1.5 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
                         isTarget
                           ? "border-ring bg-accent/60"
@@ -7190,16 +7446,9 @@ export function StudyWorkspaceView({
                           type="button"
                           aria-label={`${layer.visible ? "隐藏" : "显示"} ${layer.label}`}
                           aria-pressed={layer.visible}
+                          title={`2D 叠加：${layer.visible ? "开" : "关"}`}
                           data-testid={`segment-vis-${layer.segmentId}`}
-                          onClick={() => {
-                            setLayerPrefs((prev) => ({
-                              ...prev,
-                              [layer.segmentId]: {
-                                visible: !(prev[layer.segmentId]?.visible ?? true),
-                                opacity: prev[layer.segmentId]?.opacity ?? layer.opacity,
-                              },
-                            }))
-                          }}
+                          onClick={() => handleToggleSegment2D(layer)}
                           className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
                           {layer.visible ? (
@@ -7208,6 +7457,23 @@ export function StudyWorkspaceView({
                             <EyeOffIcon className="size-3.5 opacity-60" />
                           )}
                         </button>
+
+                        <button
+                          type="button"
+                          aria-label={`${effectiveVisible3D ? "隐藏 3D" : "显示 3D"} ${layer.label}`}
+                          aria-pressed={effectiveVisible3D}
+                          title={`3D 表面：${effectiveVisible3D ? "开" : "关"}`}
+                          data-testid={`segment-3d-toggle-${layer.segmentId}`}
+                          onClick={() => handleToggleSegment3D(layer)}
+                          className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                            effectiveVisible3D
+                              ? "bg-sky-500/15 text-sky-700 hover:bg-sky-500/25 dark:text-sky-300"
+                              : "border border-dashed border-border text-muted-foreground/75 hover:bg-muted hover:text-foreground"
+                          }`}
+                        >
+                          <BoxIcon className="size-2.5" aria-hidden="true" />
+                          3D
+                        </button>
                       </div>
 
                       <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
@@ -7215,6 +7481,7 @@ export function StudyWorkspaceView({
                           {liveVoxels.toLocaleString()} 体素 · {liveVolMl.toFixed(2)} mL
                         </span>
                         <div className="flex items-center gap-1">
+                          <span className="font-mono text-[9.5px] opacity-75">2D</span>
                           <input
                             type="range"
                             min={10}
@@ -7224,19 +7491,84 @@ export function StudyWorkspaceView({
                             aria-label={`${layer.label} 图层不透明度`}
                             data-testid={`segment-opacity-${layer.segmentId}`}
                             onChange={(e) => {
-                              const nextOpacity = Number(e.target.value) / 100
-                              setLayerPrefs((prev) => ({
-                                ...prev,
-                                [layer.segmentId]: {
-                                  visible: prev[layer.segmentId]?.visible ?? true,
-                                  opacity: nextOpacity,
-                                },
-                              }))
+                              handleChangeSegmentOpacity2D(
+                                layer,
+                                Number(e.target.value) / 100,
+                              )
                             }}
                             className="h-1 w-14 cursor-pointer accent-brand-clay"
                           />
                           <span className="w-7 text-right font-mono text-[10px]">
                             {Math.round(layer.opacity * 100)}%
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground">
+                        <div className="flex min-w-0 items-center gap-1">
+                          {queueItem ? (
+                            <>
+                              <span
+                                data-testid={`layer-3d-queue-status-${layer.segmentId}`}
+                                data-queue-status={queueItem.status}
+                                className={`rounded px-1 py-0 text-[9.5px] font-medium ${
+                                  queueItem.status === "failed"
+                                    ? "bg-destructive/15 text-destructive"
+                                    : queueItem.status === "running"
+                                      ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                      : queueItem.status === "ready"
+                                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-muted text-muted-foreground"
+                                }`}
+                              >
+                                {queueItem.status === "running"
+                                  ? "3D 重建中"
+                                  : queueItem.status === "queued"
+                                    ? "3D 排队"
+                                    : queueItem.status === "ready"
+                                      ? queueItem.reused
+                                        ? "3D 复用"
+                                        : "3D 就绪"
+                                      : "3D 失败"}
+                              </span>
+                              {queueItem.status === "failed" && !isReadOnly ? (
+                                <button
+                                  type="button"
+                                  data-testid={`layer-queue-retry-${layer.segmentId}`}
+                                  onClick={() => surfaceQueue.retrySegment(layer.segmentId)}
+                                  className="inline-flex items-center gap-0.5 rounded border border-destructive/40 px-1 py-0 text-[9.5px] text-destructive hover:bg-destructive/10"
+                                >
+                                  <RefreshCwIcon className="size-2.5" aria-hidden="true" />
+                                  重试
+                                </button>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span className="text-[9.5px] opacity-70">
+                              {effectiveVisible3D ? "3D 可见" : "3D 隐藏"}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <span className="font-mono text-[9.5px] opacity-75">3D</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={Math.round(effectiveOpacity3D * 100)}
+                            aria-label={`${layer.label} 3D 表面不透明度`}
+                            data-testid={`segment-opacity-3d-${layer.segmentId}`}
+                            onChange={(e) => {
+                              handleChangeSegmentOpacity3D(
+                                layer,
+                                Number(e.target.value) / 100,
+                              )
+                            }}
+                            className="h-1 w-14 cursor-pointer accent-sky-500"
+                          />
+                          <span className="w-7 text-right font-mono text-[10px]">
+                            {Math.round(effectiveOpacity3D * 100)}%
                           </span>
                         </div>
                       </div>

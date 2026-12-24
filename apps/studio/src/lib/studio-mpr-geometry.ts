@@ -616,6 +616,21 @@ export function rasterizeStrokeSegmentPreviewMm(
   }
 }
 
+const HEX_COLOR_RE = /^#([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})$/
+
+export function parseHexColorRgb(
+  hex: string | undefined | null,
+): readonly [number, number, number] | null {
+  if (!hex) return null
+  const match = HEX_COLOR_RE.exec(hex.trim())
+  if (!match) return null
+  return [
+    Number.parseInt(match[1], 16),
+    Number.parseInt(match[2], 16),
+    Number.parseInt(match[3], 16),
+  ]
+}
+
 export function getSegmentColorRgb(
   segmentNumber: number,
   indexFallback = 0,

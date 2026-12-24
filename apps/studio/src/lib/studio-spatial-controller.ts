@@ -29,6 +29,10 @@ import {
   type ProjectClient,
 } from "@medical-spatial/sdk"
 import { isAbortError } from "./studio-core"
+import {
+  type SurfaceReconstructionCriteria,
+  matchesReusableMeshRecord,
+} from "./studio-surface-queue"
 
 export interface StudioVolumeMeasurementRecord {
   readonly key: string
@@ -74,6 +78,7 @@ export interface StudioVolumeDeltaComparison {
 
 export interface StudioFormalMeshRecord {
   readonly key: string
+  readonly projectId: string
   readonly meshRef: ArtifactRef
   readonly meshRole: MeshRole
   readonly sourceSegmentation: ArtifactRef
@@ -139,6 +144,7 @@ export interface StudioSpatialNotice {
 
 export interface StudioSpatialControllerState {
   readonly activeSourceRef: ArtifactRef | null
+  readonly hydratedSourceKey: string | null
   readonly activeSegmentationLogicalDigestSha256: string | null
   readonly activeSegmentLogicalMaskSha256ById: Readonly<Record<string, string>>
   readonly measurements: readonly StudioVolumeMeasurementRecord[]
@@ -222,6 +228,7 @@ function buildMeshRecordFromOutput(
 ): StudioFormalMeshRecord {
   return {
     key: meshKey(out.mesh),
+    projectId: out.projectId,
     meshRef: { ...out.mesh },
     meshRole: out.meshRole,
     sourceSegmentation: { ...out.sourceSegmentation },
@@ -276,6 +283,8 @@ export class StudioSpatialController {
   private cachedState: StudioSpatialControllerState | null = null
 
   private activeSourceRef: ArtifactRef | null
+  private hydratedSourceKey: string | null = null
+  private hydrateGeneration = 0
   private activeSegmentationLogicalDigestSha256: string | null = null
   private activeSegmentLogicalMaskSha256ById: Record<string, string> = {}
   private digestFetchGeneration = 0
@@ -295,7 +304,10 @@ export class StudioSpatialController {
   private readonly activeMeshKeyBySegment = new Map<string, string>()
   private inspectedMeshKey: string | null = null
   private readonly meshGeometryByKey = new Map<string, ParsedMsbgSurface>()
-  private readonly geometryLoadingKeys = new Set<string>()
+  private readonly geometryLoadingPromises = new Map<
+    string,
+    Promise<ParsedMsbgSurface | null>
+  >()
 
   private readonly jobsById = new Map<string, StudioSpatialJobState>()
   private readonly cancelHandlersByJobId = new Map<
@@ -351,6 +363,7 @@ export class StudioSpatialController {
       return
     }
     this.activeSourceRef = nextRef ? { ...nextRef } : null
+    this.hydratedSourceKey = null
     // Recompute delta cards for segments with baseline measurements if revision advanced
     if (nextRef && prev && nextRef.id === prev.id && nextRef.revision > prev.revision) {
       this.recomputeAllDeltas(nextRef)
@@ -536,7 +549,9 @@ export class StudioSpatialController {
 
   private async loadPersistedArtifacts(): Promise<void> {
     if (this.disposed || !this.activeSourceRef) return
-    const segId = this.activeSourceRef.id
+    const targetRef: ArtifactRef = { ...this.activeSourceRef }
+    const segId = targetRef.id
+    const gen = ++this.hydrateGeneration
     try {
       const [meshList, measList] = await Promise.all([
         this.projectClient.artifacts
@@ -551,7 +566,7 @@ export class StudioSpatialController {
           .catch(() => null),
       ])
 
-      if (this.disposed) return
+      if (this.disposed || gen !== this.hydrateGeneration) return
 
       if (meshList) {
         for (const art of meshList.items) {
@@ -562,7 +577,7 @@ export class StudioSpatialController {
             const inspected = await this.projectClient.spatial.inspectMesh(ref, {
               signal: this.lifecycleAbort.signal,
             })
-            if (this.disposed) return
+            if (this.disposed || gen !== this.hydrateGeneration) return
             if (inspected.sourceSegmentation.id !== segId) continue
             const record = buildMeshRecordFromOutput(inspected)
             this.ingestMeshRecord(record, false)
@@ -587,7 +602,7 @@ export class StudioSpatialController {
               art.latestRevision,
               { signal: this.lifecycleAbort.signal },
             )
-            if (this.disposed) return
+            if (this.disposed || gen !== this.hydrateGeneration) return
             const parsed = MeasurementPayloadSchema.safeParse(rev.payload)
             if (!parsed.success) continue
             const payload = parsed.data
@@ -619,12 +634,170 @@ export class StudioSpatialController {
         }
       }
 
-      if (this.activeSourceRef) {
+      if (
+        !this.disposed &&
+        gen === this.hydrateGeneration &&
+        this.activeSourceRef?.id === targetRef.id &&
+        this.activeSourceRef?.revision === targetRef.revision
+      ) {
+        this.hydratedSourceKey = `${targetRef.id}@${targetRef.revision}`
         this.recomputeAllDeltas(this.activeSourceRef)
+        this.emit()
       }
-      this.emit()
     } catch (err) {
       if (isAbortError(err) || this.disposed) return
+    }
+  }
+
+  /**
+   * Strict mesh reuse lookup across all loaded meshes in this project.
+   * Returns a mesh record ONLY when project, sourceSegmentation id/revision,
+   * segmentId, algorithm, smoothingIterations, smoothingPassBand, and decimationTargetRatio all match.
+   */
+  findReusableMesh(
+    criteria: SurfaceReconstructionCriteria,
+  ): StudioFormalMeshRecord | null {
+    let best: StudioFormalMeshRecord | null = null
+    for (const rec of this.meshesByKey.values()) {
+      if (!matchesReusableMeshRecord(rec, criteria)) continue
+      if (!best || rec.computedAt > best.computedAt) {
+        best = rec
+      }
+    }
+    return best
+  }
+
+  /**
+   * Ensures a reused matching mesh is active for its segment and has its MSBG geometry cached.
+   */
+  async prepareReusedMeshForDisplay(
+    record: StudioFormalMeshRecord,
+    externalSignal?: AbortSignal,
+  ): Promise<void> {
+    if (this.disposed || externalSignal?.aborted) return
+    if (
+      this.activeSourceRef &&
+      record.sourceSegmentation.id === this.activeSourceRef.id &&
+      record.sourceSegmentation.revision === this.activeSourceRef.revision &&
+      this.activeMeshKeyBySegment.get(record.segmentId) !== record.key
+    ) {
+      this.activeMeshKeyBySegment.set(record.segmentId, record.key)
+      this.emit()
+    }
+    if (record.binaryGeometryAssetRef && !record.isEmpty) {
+      await this.ensureMeshGeometryLoaded(record)
+    }
+  }
+
+  /**
+   * Executes a single formal 3D surface reconstruction on behalf of the background ordered queue.
+   * Respects both controller lifecycle and per-batch AbortSignals, and throws sanitized errors
+   * without clobbering the global manual spatial notice banner.
+   */
+  async reconstructSurfaceForQueue(params: {
+    readonly segmentationRef: ArtifactRef
+    readonly segmentId: string
+    readonly segmentLabel: string
+    readonly smoothingIterations: number
+    readonly smoothingPassBand: number
+    readonly decimationTargetReduction: number
+    readonly attempt: number
+    readonly signal: AbortSignal
+  }): Promise<StudioFormalMeshRecord> {
+    if (this.disposed || params.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError")
+    }
+    const targetRef: ArtifactRef = { ...params.segmentationRef }
+    const combined = new AbortController()
+    const onAbort = () => combined.abort()
+    if (this.lifecycleAbort.signal.aborted || params.signal.aborted) {
+      combined.abort()
+    } else {
+      this.lifecycleAbort.signal.addEventListener("abort", onAbort, { once: true })
+      params.signal.addEventListener("abort", onAbort, { once: true })
+    }
+
+    const cleanPart = (raw: string, maxLen: number) =>
+      raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, maxLen)
+    const idempotencyKey = [
+      "b4q",
+      cleanPart(this.projectId, 20),
+      cleanPart(targetRef.id, 20),
+      `r${targetRef.revision}`,
+      cleanPart(params.segmentId, 24),
+      `s${params.smoothingIterations}`,
+      `d${Math.round(params.decimationTargetReduction * 100)}`,
+      `a${params.attempt}`,
+    ].join("-")
+
+    let submittedJobId: string | null = null
+    try {
+      const handle = await this.projectClient.spatial.reconstruct({
+        segmentation: targetRef,
+        segmentId: params.segmentId,
+        meshRole: "formal",
+        smoothingIterations: params.smoothingIterations,
+        smoothingPassBand: params.smoothingPassBand,
+        decimationTargetReduction: params.decimationTargetReduction,
+        includeVtp: true,
+        includeBrowserBinary: true,
+        idempotencyKey,
+        signal: combined.signal,
+      })
+      submittedJobId = handle.jobId
+
+      const startedAtMs = Date.now()
+      this.registerActiveJob(
+        {
+          jobId: handle.jobId,
+          operationId: "spatial.reconstruct",
+          segmentId: params.segmentId,
+          segmentLabel: params.segmentLabel,
+          targetSourceRef: targetRef,
+          status: "queued",
+          percent: 0,
+          phase: "queued",
+          message: `正在后台顺序重建 ${params.segmentLabel} (${targetRef.id}@${targetRef.revision}) 3D 表面…`,
+          startedAtMs,
+          elapsedMs: 0,
+          cancelRequested: false,
+        },
+        () => handle.cancel({ signal: this.lifecycleAbort.signal }),
+      )
+
+      const result = await handle.waitForResult({
+        pollIntervalMs: 60,
+        timeoutMs: 180_000,
+        signal: combined.signal,
+        onProgress: (job) => {
+          this.updateJobFromRecord(handle.jobId, job)
+        },
+      })
+
+      this.finishActiveJob(handle.jobId)
+      if (this.disposed || combined.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError")
+      }
+
+      const record = buildMeshRecordFromOutput(result.output)
+      this.ingestMeshRecord(record, true)
+      if (record.binaryGeometryAssetRef && !record.isEmpty) {
+        await this.ensureMeshGeometryLoaded(record)
+      }
+      if (this.disposed || combined.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError")
+      }
+      this.emit()
+      return record
+    } catch (err) {
+      if (submittedJobId) {
+        this.finishActiveJob(submittedJobId)
+        this.emit()
+      }
+      throw err
+    } finally {
+      this.lifecycleAbort.signal.removeEventListener("abort", onAbort)
+      params.signal.removeEventListener("abort", onAbort)
     }
   }
 
@@ -928,34 +1101,39 @@ export class StudioSpatialController {
     }
     const existing = this.meshGeometryByKey.get(record.key)
     if (existing) return existing
-    if (this.geometryLoadingKeys.has(record.key)) return null
+    const inFlight = this.geometryLoadingPromises.get(record.key)
+    if (inFlight) return inFlight
 
-    this.geometryLoadingKeys.add(record.key)
-    try {
-      const assetRes = await this.projectClient.assets.read(
-        record.binaryGeometryAssetRef.assetId,
-        { signal: this.lifecycleAbort.signal },
-      )
-      if (this.disposed) return null
-      const parsed = parseMsbgBinarySurface(assetRes.bytes)
-      this.meshGeometryByKey.set(record.key, parsed)
-      this.emit()
-      return parsed
-    } catch (err) {
-      if (!isAbortError(err) && !this.disposed) {
-        this.setNotice(
-          "error",
-          sanitizePublicMessage(
-            err instanceof Error ? err.message : String(err),
-            "读取正式网格二进制资产失败。",
-          ),
+    const loadPromise = (async (): Promise<ParsedMsbgSurface | null> => {
+      try {
+        const assetRes = await this.projectClient.assets.read(
+          record.binaryGeometryAssetRef!.assetId,
+          { signal: this.lifecycleAbort.signal },
         )
+        if (this.disposed) return null
+        const parsed = parseMsbgBinarySurface(assetRes.bytes)
+        this.meshGeometryByKey.set(record.key, parsed)
         this.emit()
+        return parsed
+      } catch (err) {
+        if (!isAbortError(err) && !this.disposed) {
+          this.setNotice(
+            "error",
+            sanitizePublicMessage(
+              err instanceof Error ? err.message : String(err),
+              "读取正式网格二进制资产失败。",
+            ),
+          )
+          this.emit()
+        }
+        return null
+      } finally {
+        this.geometryLoadingPromises.delete(record.key)
       }
-      return null
-    } finally {
-      this.geometryLoadingKeys.delete(record.key)
-    }
+    })()
+
+    this.geometryLoadingPromises.set(record.key, loadPromise)
+    return loadPromise
   }
 
   /**
@@ -1316,6 +1494,7 @@ export class StudioSpatialController {
 
     this.cachedState = {
       activeSourceRef: this.activeSourceRef ? { ...this.activeSourceRef } : null,
+      hydratedSourceKey: this.hydratedSourceKey,
       activeSegmentationLogicalDigestSha256:
         this.activeSegmentationLogicalDigestSha256,
       activeSegmentLogicalMaskSha256ById: {

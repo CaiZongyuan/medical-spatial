@@ -328,17 +328,58 @@ print(json.dumps({
     targetSegmentNumber: 5,
     targetSegmentLabel: "Tumor_1",
     camera3D: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1 },
+    reconstructionOrder: [1, 5, 3, 4, 2],
     segmentAppearance: [
-      { segmentNumber: 1, segmentLabel: "Liver", visible: true, opacity: 0.35 },
+      {
+        segmentNumber: 1,
+        segmentLabel: "Liver",
+        visible: true,
+        opacity: 0.35,
+        color: "#C96D53",
+        visible3D: true,
+        opacity3D: 0.34,
+        reconstructionOrder: 1,
+      },
       {
         segmentNumber: 2,
         segmentLabel: "Liver Remnant",
         visible: true,
         opacity: 0.45,
+        color: "#14B8A6",
+        visible3D: false,
+        opacity3D: 0.55,
+        reconstructionOrder: 5,
       },
-      { segmentNumber: 3, segmentLabel: "Hepatic", visible: true, opacity: 0.45 },
-      { segmentNumber: 4, segmentLabel: "Portal", visible: true, opacity: 0.45 },
-      { segmentNumber: 5, segmentLabel: "Tumor_1", visible: true, opacity: 0.65 },
+      {
+        segmentNumber: 3,
+        segmentLabel: "Hepatic",
+        visible: true,
+        opacity: 0.45,
+        color: "#3B82F6",
+        visible3D: true,
+        opacity3D: 0.85,
+        reconstructionOrder: 3,
+      },
+      {
+        segmentNumber: 4,
+        segmentLabel: "Portal",
+        visible: true,
+        opacity: 0.45,
+        color: "#9333EA",
+        visible3D: true,
+        opacity3D: 0.85,
+        reconstructionOrder: 4,
+      },
+      {
+        segmentNumber: 5,
+        segmentLabel: "Tumor_1",
+        visible: true,
+        opacity: 0.65,
+        color: "#EAB308",
+        visible3D: true,
+        opacity3D: 0.95,
+        reconstructionOrder: 2,
+      },
     ],
   }
 
@@ -882,7 +923,7 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
       "5",
     ])
 
-    // Initial scene mapped Tumor_1 (#5) & preserved W150/L30
+    // Initial scene mapped Tumor_1 (#5), preserved W150/L30, and resolved all 5 2D/3D/color presets via segmentNumberMap
     const projClient = client.projects.open(resumed.projectId)
     const sceneOut = await projClient.scenes.inspect(resumed.sceneRef!)
     expect(sceneOut.viewport.windowWidth).toBe(150)
@@ -891,6 +932,44 @@ describe("B3: Resumable Case Package Instantiation & Cross-Port Resume API (Real
     expect(sceneOut.viewport.selectedSegmentId).toBe(
       resumed.caseOrigin.segmentNumberMap["5"],
     )
+    const bySegId = new Map(
+      sceneOut.viewport.segmentAppearance.map((item) => [item.segmentId, item]),
+    )
+    expect(bySegId.get(resumed.caseOrigin.segmentNumberMap["1"]!)).toMatchObject({
+      visible: true,
+      opacity: 0.35,
+      color: "#C96D53",
+      visible3D: true,
+      opacity3D: 0.34,
+    })
+    expect(bySegId.get(resumed.caseOrigin.segmentNumberMap["2"]!)).toMatchObject({
+      visible: true,
+      opacity: 0.45,
+      color: "#14B8A6",
+      visible3D: false,
+      opacity3D: 0.55,
+    })
+    expect(bySegId.get(resumed.caseOrigin.segmentNumberMap["3"]!)).toMatchObject({
+      visible: true,
+      opacity: 0.45,
+      color: "#3B82F6",
+      visible3D: true,
+      opacity3D: 0.85,
+    })
+    expect(bySegId.get(resumed.caseOrigin.segmentNumberMap["4"]!)).toMatchObject({
+      visible: true,
+      opacity: 0.45,
+      color: "#9333EA",
+      visible3D: true,
+      opacity3D: 0.85,
+    })
+    expect(bySegId.get(resumed.caseOrigin.segmentNumberMap["5"]!)).toMatchObject({
+      visible: true,
+      opacity: 0.65,
+      color: "#EAB308",
+      visible3D: true,
+      opacity3D: 0.95,
+    })
 
     // 4. Delete the case package cache/bundled directory -> instantiated project remains 100% readable!
     rmSync(packDir, { recursive: true, force: true })

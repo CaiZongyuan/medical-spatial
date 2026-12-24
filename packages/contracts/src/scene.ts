@@ -19,10 +19,33 @@ export const SceneCamera3DSchema = z.looseObject({
 })
 export type SceneCamera3D = z.infer<typeof SceneCamera3DSchema>
 
+export const HexColorSchema = z
+  .string()
+  .regex(/^#[0-9A-Fa-f]{6}$/, "Color must be a 6-digit hex string (#RRGGBB).")
+export type HexColor = z.infer<typeof HexColorSchema>
+
 export const SceneSegmentAppearanceSchema = z.looseObject({
   segmentId: SafeIdSchema,
   visible: z.boolean(),
   opacity: z.number().finite().min(0).max(1),
+  color: HexColorSchema.optional().describe(
+    "Optional #RRGGBB color override for 2D/3D segment rendering.",
+  ),
+  visible3D: z
+    .boolean()
+    .optional()
+    .describe(
+      "Optional independent 3D surface visibility override (inherits 2D visible when omitted).",
+    ),
+  opacity3D: z
+    .number()
+    .finite()
+    .min(0)
+    .max(1)
+    .optional()
+    .describe(
+      "Optional independent 3D surface opacity override in [0, 1] (inherits 2D opacity when omitted).",
+    ),
 })
 export type SceneSegmentAppearance = z.infer<
   typeof SceneSegmentAppearanceSchema

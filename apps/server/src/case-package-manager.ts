@@ -156,6 +156,7 @@ interface ResolvedCasePackageDefinition {
   readonly referenceMetrics: readonly CasePackageReferenceMetric[]
   readonly initialDisplayScene: CasePackageInitialDisplayScene
   readonly initialDisplaySceneCanonicalJson: string
+  readonly legacyInitialDisplaySceneCanonicalJson: string | null
   readonly regularGridDimensionsXYZ: readonly [number, number, number] | null
   readonly licenseNoticeText: string
   readonly licenseNoticeByteLength: number
@@ -272,6 +273,36 @@ function canonicalJson(value: unknown): string {
     .filter((k) => obj[k] !== undefined)
     .sort()
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`
+}
+
+function stripOptionalB4SceneFieldsCanonical(
+  scene: CasePackageInitialDisplayScene,
+): string | null {
+  const { reconstructionOrder: _topOrder, segmentAppearance, ...rest } = scene
+  let strippedAny = _topOrder !== undefined
+  const strippedAppearance = segmentAppearance.map((entry) => {
+    const {
+      color: _c,
+      visible3D: _v3,
+      opacity3D: _o3,
+      reconstructionOrder: _r,
+      ...legacyEntry
+    } = entry
+    if (
+      _c !== undefined ||
+      _v3 !== undefined ||
+      _o3 !== undefined ||
+      _r !== undefined
+    ) {
+      strippedAny = true
+    }
+    return legacyEntry
+  })
+  if (!strippedAny) return null
+  return canonicalJson({
+    ...rest,
+    segmentAppearance: strippedAppearance,
+  })
 }
 
 function compareSemver(a: string, b: string): number {
@@ -837,6 +868,8 @@ function loadDefaultClinicalDefinition(): ResolvedCasePackageDefinition {
     })),
     initialDisplayScene,
     initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
+    legacyInitialDisplaySceneCanonicalJson:
+      stripOptionalB4SceneFieldsCanonical(initialDisplayScene),
     regularGridDimensionsXYZ: extractDimensionsXYZ(parsed.regularGrid),
     licenseNoticeText,
     licenseNoticeByteLength:
@@ -974,6 +1007,8 @@ function buildSyntheticFallbackDefinition(): ResolvedCasePackageDefinition {
     referenceMetrics,
     initialDisplayScene,
     initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
+    legacyInitialDisplaySceneCanonicalJson:
+      stripOptionalB4SceneFieldsCanonical(initialDisplayScene),
     regularGridDimensionsXYZ: [64, 64, 32],
     licenseNoticeText,
     licenseNoticeByteLength: licenseBuf.byteLength,
@@ -1063,6 +1098,8 @@ function applyManifestOverride(
     referenceMetrics,
     initialDisplayScene,
     initialDisplaySceneCanonicalJson: canonicalJson(initialDisplayScene),
+    legacyInitialDisplaySceneCanonicalJson:
+      stripOptionalB4SceneFieldsCanonical(initialDisplayScene),
     licenseNoticeText,
     licenseNoticeByteLength: licenseBuf.byteLength,
     licenseNoticeSha256: sha256Buffer(licenseBuf),
@@ -2052,10 +2089,14 @@ export class CasePackageManager {
             }
           }
           // Verify exact parity with locked definition initialDisplayScene
-          if (
-            canonicalJson(sceneValid.data) !==
-            def.initialDisplaySceneCanonicalJson
-          ) {
+          // (also accepting pre-B4 1.0.0 packs omitting optional color/3D/order fields)
+          const actualSceneCanonical = canonicalJson(sceneValid.data)
+          const matchesLockedScene =
+            actualSceneCanonical === def.initialDisplaySceneCanonicalJson ||
+            (def.legacyInitialDisplaySceneCanonicalJson !== null &&
+              actualSceneCanonical ===
+                def.legacyInitialDisplaySceneCanonicalJson)
+          if (!matchesLockedScene) {
             issues.push({
               code: "FILE_DIGEST_MISMATCH",
               message:
