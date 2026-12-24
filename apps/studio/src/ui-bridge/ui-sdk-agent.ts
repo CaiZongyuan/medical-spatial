@@ -131,9 +131,13 @@ export function isElementHiddenFromAgent(el: HTMLElement): boolean {
     details = details.parentElement?.closest("details") ?? null
   }
   if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-    const style = window.getComputedStyle(el)
-    if (style.display === "none" || style.visibility === "hidden") {
-      return true
+    let cur: HTMLElement | null = el
+    while (cur) {
+      const style = window.getComputedStyle(cur)
+      if (style.display === "none" || style.visibility === "hidden") {
+        return true
+      }
+      cur = cur.parentElement
     }
   }
   return false
@@ -304,7 +308,7 @@ export interface StudioUiSdkAgentController {
   getRecentHumanDeltas(): readonly StudioHumanUiDelta[]
   peekHumanDeltaContext(): StudioHumanDeltaContext
   consumeHumanDeltaContext(): StudioHumanDeltaContext
-  clearHumanDeltas(): void
+  clearHumanDeltas(count?: number): void
   dispose(): void
 }
 
@@ -628,7 +632,13 @@ export function createStudioUiSdkAgent(
       }
     },
 
-    clearHumanDeltas() {
+    clearHumanDeltas(count?: number) {
+      if (typeof count === "number") {
+        if (count > 0) {
+          humanDeltas.splice(0, Math.min(count, humanDeltas.length))
+        }
+        return
+      }
       humanDeltas.length = 0
     },
 

@@ -1656,9 +1656,16 @@ export function StudioClinMeshAgentSidebar({
   }, [updateActiveSession, agentSettings.modelId, viewContext])
 
   const handleResetContext = React.useCallback(() => {
+    stopGeneration()
     runtimeStorageBySessionRef.current.delete(activeSession.id)
     runtimeSessionIdByUiSessionRef.current.delete(activeSession.id)
     setActiveRuntimeSessionId(null)
+    try {
+      window.localStorage?.removeItem(
+        `ms-studio-agent-runtime:v1:${encodeURIComponent(`${scopeKey}:${activeSession.id}`)}`,
+      )
+    } catch {
+    }
     updateActiveSession((sess) => {
       const removedCount = sess.turns.length
       const reclaimedTokens = sess.turns.reduce((acc, t) => acc + estimateTextTokens(t.text), 0)
@@ -1678,7 +1685,7 @@ export function StudioClinMeshAgentSidebar({
         contextEvents: [ev, ...sess.contextEvents],
       }
     })
-  }, [updateActiveSession])
+  }, [updateActiveSession, stopGeneration, scopeKey, activeSession.id])
 
   const cancelLocalAiJob = React.useCallback(
     async (jobId: string) => {
@@ -2050,6 +2057,11 @@ export function StudioClinMeshAgentSidebar({
         parsedArgs: Record<string, unknown>,
         toolCallId: string,
       ): Promise<{ readonly output: unknown; readonly observationSummary: string }> => {
+        if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+          const abortErr = new Error("Aborted")
+          abortErr.name = "AbortError"
+          throw abortErr
+        }
         const tCall = performance.now()
         if (runTokenRef.current === turnToken) {
           setWaitingPhase("tools")
@@ -2137,7 +2149,9 @@ export function StudioClinMeshAgentSidebar({
             },
             { signal: ctrl.signal },
           )
-          flashHighlight(clickRes, `正在执行 ${fnName}`, fnName)
+          if (runTokenRef.current === turnToken) {
+            flashHighlight(clickRes, `正在执行 ${fnName}`, fnName)
+          }
           executedSteps.push({
             id: `st-uiclick-${toolCallId}`,
             tool: fnName,
@@ -2382,6 +2396,9 @@ export function StudioClinMeshAgentSidebar({
               observationSummary: summary,
             }
           } catch (err) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              throw err
+            }
             const msg = safeSidebarErrorMessage(err, "查询本地 AI 模型失败")
             executedSteps.push({
               id: `st-mod-${toolCallId}`,
@@ -2476,6 +2493,9 @@ export function StudioClinMeshAgentSidebar({
               observationSummary: summary,
             }
           } catch (err) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              throw err
+            }
             const msg = safeSidebarErrorMessage(err, "权重下载失败")
             liveJob = {
               kind: "download-model",
@@ -2651,6 +2671,9 @@ export function StudioClinMeshAgentSidebar({
               observationSummary: summary,
             }
           } catch (err) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              throw err
+            }
             const msg = safeSidebarErrorMessage(err, "AI 分割执行失败")
             liveJob = {
               kind: "segment",
@@ -2680,9 +2703,16 @@ export function StudioClinMeshAgentSidebar({
         if (translated.cmds.length > 0) {
           const results: StudioUiCommandExecutionResult[] = []
           for (const cmd of translated.cmds) {
+            if (ctrl.signal.aborted || runTokenRef.current !== turnToken) {
+              const abortErr = new Error("Aborted")
+              abortErr.name = "AbortError"
+              throw abortErr
+            }
             const res = onDispatchCommand(cmd)
             results.push(res)
-            flashHighlight(res, `正在执行 ${fnName}`, fnName)
+            if (runTokenRef.current === turnToken) {
+              flashHighlight(res, `正在执行 ${fnName}`, fnName)
+            }
           }
           const allOk = results.every((r) => r.ok)
           const combinedSummary = results.map((r) => r.summary).join("；")
@@ -2964,7 +2994,9 @@ export function StudioClinMeshAgentSidebar({
             item.cmd.type === "click-ui-control"
               ? await activeUiSdkAgent.clickControlStructured(item.cmd)
               : onDispatchCommand(item.cmd)
-          flashHighlight(res, res.summary, item.tool)
+          if (runTokenRef.current === turnToken) {
+            flashHighlight(res, res.summary, item.tool)
+          }
           executedSteps.push({
             id: `st-loc-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
             tool: item.tool,
@@ -2996,7 +3028,9 @@ export function StudioClinMeshAgentSidebar({
           agentSettings.approvals.createDraft === "auto"
         if (approveCmd && (autoRunReconstruct || autoRunDraft)) {
           const res = onDispatchCommand(approveCmd)
-          flashHighlight(res, res.summary, "auto-approved")
+          if (runTokenRef.current === turnToken) {
+            flashHighlight(res, res.summary, "auto-approved")
+          }
           executedSteps.push({
             id: `st-auto-${Date.now()}`,
             tool: approveCmd.type,
@@ -3057,7 +3091,7 @@ export function StudioClinMeshAgentSidebar({
     }
 
     if (!abortedMidStream && !llmErrorMessage && humanDeltaCtx.count > 0) {
-      activeUiSdkAgent.clearHumanDeltas()
+      activeUiSdkAgent.clearHumanDeltas(humanDeltaCtx.count)
     }
 
     const callId = `call-${Date.now()}`

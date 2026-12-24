@@ -3203,9 +3203,25 @@ export function StudyWorkspaceView({
       loadedMeshCount: spatialState.meshes.length,
       pendingReviewCount: commentReviewState.pendingReviewCount,
       spacingMm: study.spacingMm,
-      modelPixelAccessAuthorized:
-        allowModelPixelAccess ||
-        collabState.activeShareGrant?.modelPixelAccessAuthorized === true,
+      modelPixelAccessAuthorized: (() => {
+        if (allowModelPixelAccess) return true
+        const activeGrant = collabState.activeShareGrant
+        if (
+          !activeGrant ||
+          activeGrant.modelPixelAccessAuthorized !== true ||
+          activeGrant.revoked ||
+          activeGrant.consumed
+        ) {
+          return false
+        }
+        if (activeGrant.expiresAt) {
+          const expiresMs = Date.parse(activeGrant.expiresAt)
+          if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+            return false
+          }
+        }
+        return true
+      })(),
     })
   }, [
     onPublishPlatformStudyContext,
@@ -3239,7 +3255,7 @@ export function StudyWorkspaceView({
     spatialState.meshes.length,
     commentReviewState.pendingReviewCount,
     allowModelPixelAccess,
-    collabState.activeShareGrant?.modelPixelAccessAuthorized,
+    collabState.activeShareGrant,
   ])
 
   const agentObservationSeqRef = React.useRef(0)

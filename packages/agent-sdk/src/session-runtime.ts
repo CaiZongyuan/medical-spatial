@@ -952,6 +952,15 @@ export class AgentSessionRuntime {
         }
         let lastNonEmptyText = redactSecrets(currentResponse.assistantText)
 
+        const throwIfAborted = () => {
+          if (!input.signal?.aborted) return
+          const reason = input.signal.reason
+          if (reason instanceof Error) throw reason
+          const err = new Error("Turn aborted by signal.")
+          err.name = "AbortError"
+          throw err
+        }
+
         const executeToolCallsForRound = async (
           roundCalls: readonly ModelToolCallProposal[],
           roundAssistantText: string,
@@ -961,6 +970,7 @@ export class AgentSessionRuntime {
         > => {
           const roundReceipts: ToolExecutionReceipt[] = []
           for (const call of roundCalls) {
+            throwIfAborted()
             const argumentsJson = canonicalJson(call.arguments)
             const argumentsDigest = digestCanonicalJson(call.arguments)
             const idempotencyKey =
@@ -1080,6 +1090,7 @@ export class AgentSessionRuntime {
               idempotencyKey,
               scope: { ...session.scope },
             })
+            throwIfAborted()
             const receiptId = this.#nextId("rcpt")
             const receipt: ToolExecutionReceipt = {
               receiptId,
@@ -1167,6 +1178,9 @@ export class AgentSessionRuntime {
           if (roundCalls.length === 0) {
             break
           }
+          if (multiRoundEnabled && round >= maxToolRounds) {
+            break
+          }
 
           const execOutcome = await executeToolCallsForRound(
             roundCalls,
@@ -1184,7 +1198,7 @@ export class AgentSessionRuntime {
 
           // Preserve single-shot legacy behavior when maxToolRounds is omitted and assistant already returned text.
           const shouldFollowUp = multiRoundEnabled
-            ? round < maxToolRounds && execOutcome.roundReceipts.length > 0
+            ? execOutcome.roundReceipts.length > 0
             : round === 0 &&
               roundText.length === 0 &&
               execOutcome.roundReceipts.length > 0
@@ -1192,6 +1206,8 @@ export class AgentSessionRuntime {
           if (!shouldFollowUp) {
             break
           }
+
+          throwIfAborted()
 
           const followUpCall = await callDriverTurn({
             sessionId,

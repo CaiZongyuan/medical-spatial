@@ -766,4 +766,95 @@ describe("AgentSessionRuntime edge cases, auto-compaction, adapter facade & secu
     expect(secondToolExecuted).toBe(false)
     expect(driver.callCount).toBe(callsBeforeApproval + 1)
   })
+
+  it("A3 R2: caps tool execution rounds strictly at maxToolRounds and aborts multi-tool batch immediately when signal aborts during Tool 1", async () => {
+    const harness = createStudioMedicalHostFixture().createHarness()
+    const catalog = new ModelCatalogService({
+      ...harness.catalogInputs,
+      allowExplicitMock: true,
+    })
+    const driver = new MockModelDriver()
+    const runtime = new AgentSessionRuntime({
+      identity: harness.identity,
+      storage: harness.storage,
+      tools: harness.tools,
+      modelCatalog: catalog,
+      driver,
+      egressPolicy: harness.egressPolicy,
+    })
+    const session = await runtime.createSession({
+      ...harness.createInitialSessionRequest(),
+      model: harness.models.highVisionToolModel,
+    })
+
+    // Strict maxToolRounds=2: even if the 3rd LLM response still proposes tools, MUST execute at most 2 tool rounds + 1 synthesis call (3 total LLM calls).
+    for (let i = 1; i <= 3; i += 1) {
+      driver.enqueueResponse({
+        assistantText: `Round ${i} text`,
+        toolCalls: [
+          {
+            callId: `cap-${i}`,
+            name: harness.readToolCall.name,
+            arguments: { roiIjk: [i, 0, 0, i + 2, 2, 2] },
+            idempotencyKey: `k-cap-${i}`,
+          },
+        ],
+      })
+    }
+    const callsBeforeCap = driver.callCount
+    const capReceipt = await runtime.submitTurn(session.sessionId, {
+      message: "Run capped rounds",
+      maxToolRounds: 2,
+    })
+    expect(capReceipt.status).toBe("completed")
+    expect(capReceipt.toolReceiptIds).toHaveLength(2)
+    expect(driver.callCount).toBe(callsBeforeCap + 3)
+
+    // Aborting signal during Tool 1 of a 2-tool batch MUST halt BEFORE Tool 2 executes!
+    const ac = new AbortController()
+    let executedCalls: string[] = []
+    const origGetTool = harness.tools.getTool.bind(harness.tools)
+    harness.tools.getTool = async (name, scope) => {
+      const tool = await origGetTool(name, scope)
+      if (!tool) return null
+      return {
+        ...tool,
+        execute: async (args, ctx) => {
+          executedCalls.push(ctx.toolCallId)
+          if (ctx.toolCallId === "abort-t1") {
+            ac.abort(new Error("User cancelled"))
+          }
+          return tool.execute(args, ctx)
+        },
+      }
+    }
+
+    driver.enqueueResponse({
+      assistantText: "",
+      toolCalls: [
+        {
+          callId: "abort-t1",
+          name: harness.readToolCall.name,
+          arguments: { roiIjk: [0, 0, 0, 1, 1, 1] },
+          idempotencyKey: "k-abort-1",
+        },
+        {
+          callId: "abort-t2",
+          name: harness.readToolCall.name,
+          arguments: { roiIjk: [1, 1, 1, 2, 2, 2] },
+          idempotencyKey: "k-abort-2",
+        },
+      ],
+    })
+    const callsBeforeAbort = driver.callCount
+    await expect(
+      runtime.submitTurn(session.sessionId, {
+        message: "Abort mid-batch",
+        maxToolRounds: 4,
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow(/User cancelled|aborted/i)
+    expect(executedCalls).toEqual(["abort-t1"])
+    expect(driver.callCount).toBe(callsBeforeAbort + 1)
+  })
 })

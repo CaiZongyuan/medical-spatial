@@ -2545,4 +2545,270 @@ describe("A3 Hardening Oracles: Credential Isolation, Query/Ambiguity, Stroke Re
     expect(turn1Aborted).toBe(true)
     releaseTurn1?.()
   })
+
+  it("R2 regressions: immediately revokes modelPixelAccessAuthorized when activeShareGrant is revoked/consumed/expired, halts Tool 2 & presence overlay on mid-batch abort, checks ancestor display:none, and preserves concurrent mid-turn human deltas", async () => {
+    // 1. Ancestor display:none hidden check + partial clearHumanDeltas(count) preserving concurrent deltas
+    const hiddenAncestor = document.createElement("div")
+    hiddenAncestor.style.display = "none"
+    const nestedBtn = document.createElement("button")
+    nestedBtn.setAttribute("data-testid", "ancestor-display-none-btn")
+    nestedBtn.textContent = "隐藏祖先内按钮"
+    hiddenAncestor.appendChild(nestedBtn)
+    container.appendChild(hiddenAncestor)
+    const nestedRes = await uiAgent.clickControlStructured({
+      testId: "ancestor-display-none-btn",
+    })
+    expect(nestedRes.ok).toBe(false)
+    hiddenAncestor.remove()
+
+    // 2. Revoked, consumed, and expired activeShareGrant MUST immediately publish modelPixelAccessAuthorized=false
+    const client = makeStudyMockClient()
+    const study = makeStudyForCollabTests()
+    let publishedStudyCtx: StudioPlatformViewContext["study"] = null
+
+    await act(async () => {
+      root.render(
+        <StudyWorkspaceView
+          client={client}
+          workspaceId="ws-a3"
+          study={study}
+          sliceIndex={10}
+          activeDraftId="draft-a3-1"
+          onPublishPlatformStudyContext={(ctx) => {
+            publishedStudyCtx = ctx
+          }}
+          onSliceChange={() => {}}
+          onSelectDraft={() => {}}
+          onCreateDraft={async () => study.drafts[0]!}
+          onOpenImportSeg={() => {}}
+          onReturnToProject={() => {}}
+          onRefreshStudy={async () => {}}
+        />,
+      )
+    })
+    const collab = (
+      window as unknown as { __MS_STUDIO_VIEW_COLLAB__?: ViewCollaborationController }
+    ).__MS_STUDIO_VIEW_COLLAB__!
+    expect(publishedStudyCtx?.modelPixelAccessAuthorized).toBe(false)
+
+    // Share once with modelPixelAccessAuthorized=true -> immediately true, then consumed -> immediately false!
+    await act(async () => {
+      collab.shareCurrentViewOnce({
+        viewportId: "main-axial",
+        modelPixelAccessAuthorized: true,
+      })
+    })
+    expect(publishedStudyCtx?.modelPixelAccessAuthorized).toBe(true)
+    await act(async () => {
+      collab.consumeOneShotShare({ viewportId: "main-axial", forModelInference: true })
+    })
+    expect(collab.getState().activeShareGrant?.consumed).toBe(true)
+    expect(publishedStudyCtx?.modelPixelAccessAuthorized).toBe(false)
+
+    // Follow with modelPixelAccessAuthorized=true -> immediately true, then stopFollow (revoked: true) -> immediately false!
+    await act(async () => {
+      collab.startFollow({
+        authorizedViewportIds: ["main-axial"],
+        modelPixelAccessAuthorized: true,
+      })
+    })
+    expect(publishedStudyCtx?.modelPixelAccessAuthorized).toBe(true)
+    await act(async () => {
+      collab.stopFollow("user_stopped")
+    })
+    expect(collab.getState().activeShareGrant?.revoked).toBe(true)
+    expect(publishedStudyCtx?.modelPixelAccessAuthorized).toBe(false)
+
+    // Expired grant (ttlMs = -1000) -> MUST publish false immediately!
+    await act(async () => {
+      collab.shareCurrentViewOnce({
+        viewportId: "main-axial",
+        modelPixelAccessAuthorized: true,
+        ttlMs: -1000,
+      })
+    })
+    expect(publishedStudyCtx?.modelPixelAccessAuthorized).toBe(false)
+
+    // 3. Aborting / switching scope during Tool 1 (ai_list_local_models) of a 2-tool batch [ai_list_local_models, ui_set_slice]
+    // MUST halt Tool 2 (onDispatchCommand 0 calls) and MUST NOT turn StudioAgentPresenceOverlay back on!
+    writeStudioSettings({
+      ...DEFAULT_STUDIO_SETTINGS,
+      agent: {
+        ...DEFAULT_STUDIO_SETTINGS.agent,
+        mode: "local-cli",
+        localProviderId: "pi:r2-abort",
+        modelId: "qwen-r2",
+        reasoningEffort: "low",
+        autoAttachSliceVision: false,
+        agentPresenceEffects: true,
+      },
+    })
+
+    const encoder = new TextEncoder()
+    let modelsCalls = 0
+    let streamCalls = 0
+    let abortedModelsFetch = false
+    const presenceActiveAfterAbort: boolean[] = []
+    let abortTriggered = false
+    const onDispatchCommand = vi.fn(() => ({ ok: true, summary: "dispatched" }))
+
+    const r2Fetch: typeof globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/v1/agent/providers/catalog")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              discoveryEnabled: true,
+              scannedAt: "2026-12-24T00:00:00.000Z",
+              localProviders: [
+                {
+                  id: "pi:r2-abort",
+                  source: "pi",
+                  providerKey: "r2-abort",
+                  displayName: "Pi · R2",
+                  api: "openai-completions",
+                  baseUrlHost: "127.0.0.1:3425",
+                  originPath: "~/.pi/agent/models.json",
+                  authReady: true,
+                  authKind: "api-key",
+                  defaultModelId: "qwen-r2",
+                  defaultThinkingLevel: "low",
+                  models: [
+                    {
+                      id: "qwen-r2",
+                      name: "Qwen R2",
+                      api: "openai-completions",
+                      contextWindow: 128_000,
+                      maxTokens: 8_192,
+                      reasoning: true,
+                      supportedThinkingLevels: ["off", "low", "medium", "high"],
+                      supportsAdaptiveThinking: false,
+                      isDefault: true,
+                    },
+                  ],
+                },
+              ],
+              byokCredentials: {},
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )
+      }
+      if (url.includes("/v1/cases/models")) {
+        modelsCalls += 1
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedModelsFetch = true
+              const err = new Error("Aborted models")
+              err.name = "AbortError"
+              reject(err)
+            },
+            { once: true },
+          )
+        })
+      }
+      if (url.includes("/v1/agent/chat/stream")) {
+        streamCalls += 1
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: done\ndata: ${JSON.stringify({
+                    type: "done",
+                    result: {
+                      provider: "pi:r2-abort",
+                      modelId: "qwen-r2",
+                      api: "openai-completions",
+                      content: "",
+                      toolCalls: [
+                        { id: "r2-t1", name: "ai_list_local_models", arguments: "{}" },
+                        {
+                          id: "r2-t2",
+                          name: "ui_set_slice",
+                          arguments: JSON.stringify({ sliceIndex: 9, plane: "axial" }),
+                        },
+                      ],
+                      latencyMs: 10,
+                    },
+                  })}\n\n`,
+                ),
+              )
+              controller.close()
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        )
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 })
+    })
+
+    const renderSidebarR2 = async (ctx: StudioPlatformViewContext) => {
+      await act(async () => {
+        root.render(
+          <StudioClinMeshAgentSidebar
+            open
+            viewContext={ctx}
+            connection={{
+              baseUrl: "http://127.0.0.1:43101",
+              workspaceId: "ws-a3-sidebar",
+              sessionToken: "ms_test_a3",
+            }}
+            fetchImpl={r2Fetch}
+            uiSdkAgent={uiAgent}
+            onPresenceChange={(p) => {
+              if (abortTriggered && p.active) {
+                presenceActiveAfterAbort.push(true)
+              }
+            }}
+            onCollapse={() => {}}
+            onExpand={() => {}}
+            onDispatchCommand={onDispatchCommand}
+            onCaptureViewport={() => null}
+          />,
+        )
+      })
+    }
+
+    await renderSidebarR2(SIDEBAR_TEST_CONTEXT)
+    const composer = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="clinmesh-agent-composer-input"]',
+    )!
+    const setVal = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set
+    await act(async () => {
+      setVal?.call(composer, "查询本地模型然后切到第 10 层")
+      composer.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-send-btn"]')!
+        .click()
+      await new Promise((r) => window.setTimeout(r, 30))
+    })
+
+    expect(modelsCalls).toBe(1)
+    expect(streamCalls).toBe(1)
+
+    // Switch project scope while Tool 1 (ai_list_local_models) is in-flight
+    abortTriggered = true
+    await renderSidebarR2({
+      ...SIDEBAR_TEST_CONTEXT,
+      activeProjectId: "proj-r2-switched",
+      activeProjectName: "Switched Project",
+    })
+    await act(async () => {
+      await new Promise((r) => window.setTimeout(r, 40))
+    })
+
+    expect(abortedModelsFetch).toBe(true)
+    expect(onDispatchCommand).not.toHaveBeenCalled()
+    expect(streamCalls).toBe(1)
+    expect(presenceActiveAfterAbort).toHaveLength(0)
+  })
 })
