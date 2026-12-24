@@ -78,8 +78,21 @@ const FORBIDDEN_RULES = {
     /^node:/,
     /^better-sqlite3$/,
   ],
+  studyModules: [
+    /^@medical-spatial\/(?!(?:contracts|spatial|sdk)$)/,
+    /^hono(\/|$)/,
+    /^@hono\//,
+    /^react(\/|$)/,
+    /^react-dom(\/|$)/,
+    /^@cornerstonejs\//,
+    /^@earendil-works\//,
+    /^@ui-sdk\//,
+    /^shadcn(\/|$)/,
+    /^node:/,
+    /^better-sqlite3$/,
+  ],
   cli: [
-    /^@medical-spatial\/(?!(?:contracts|sdk)$)/,
+    /^@medical-spatial\/(?!(?:contracts|sdk|study-modules(?:\/manifests)?)$)/,
     /^hono(\/|$)/,
     /^@hono\//,
     /^react(\/|$)/,
@@ -170,6 +183,7 @@ function getForbiddenPatterns(pkgName) {
   if (pkgName === "@medical-spatial/imaging") return FORBIDDEN_RULES.imaging
   if (pkgName === "@medical-spatial/core") return FORBIDDEN_RULES.core
   if (pkgName === "@medical-spatial/sdk") return FORBIDDEN_RULES.sdk
+  if (pkgName === "@medical-spatial/study-modules") return FORBIDDEN_RULES.studyModules
   if (pkgName === "@medical-spatial/cli") return FORBIDDEN_RULES.cli
   if (pkgName === "@medical-spatial/agent-sdk") return FORBIDDEN_RULES.agentSdk
   if (pkgName === "@medical-spatial/agent-sdk-ui") return FORBIDDEN_RULES.agentSdkUi
@@ -277,6 +291,8 @@ export function checkWorkspaceDependencies(rootDir) {
       const relFromSrc = relative(srcDir, file).replaceAll("\\", "/")
       const isHostBrowserEntry =
         pkg.name === "@medical-spatial/host" && relFromSrc !== "runtime.ts"
+      const forbidBareNodeBuiltins =
+        isHostBrowserEntry || pkg.name === "@medical-spatial/study-modules"
       const fileForbidden = isHostBrowserEntry
         ? [...forbidden, /^node:/]
         : forbidden
@@ -307,12 +323,12 @@ export function checkWorkspaceDependencies(rootDir) {
           continue
         }
 
-        if (isHostBrowserEntry && BARE_NODE_BUILTINS.has(spec.split("/")[0])) {
+        if (forbidBareNodeBuiltins && BARE_NODE_BUILTINS.has(spec.split("/")[0])) {
           violations.push({
             package: pkg.name,
             location: relFile,
             specifier: spec,
-            reason: `Forbidden Node built-in import "${spec}" in browser entry ${relFile}`,
+            reason: `Forbidden bare Node built-in import "${spec}" in ${pkg.name} (${relFile})`,
           })
           continue
         }

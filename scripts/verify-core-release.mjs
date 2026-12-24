@@ -152,6 +152,7 @@ function writeCleanServerProject(cleanServerDir, tarballs) {
     "@medical-spatial/spatial",
     "@medical-spatial/core",
     "@medical-spatial/sdk",
+    "@medical-spatial/study-modules",
     "@medical-spatial/cli",
     "@medical-spatial/server",
   ]
@@ -1549,6 +1550,7 @@ async function main() {
     "@medical-spatial/spatial": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-spatial-") && f.endsWith(".tgz"), "spatial tgz"),
     "@medical-spatial/core": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-core-") && f.endsWith(".tgz"), "core tgz"),
     "@medical-spatial/sdk": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-sdk-") && f.endsWith(".tgz"), "sdk tgz"),
+    "@medical-spatial/study-modules": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-study-modules-") && f.endsWith(".tgz"), "study-modules tgz"),
     "@medical-spatial/cli": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-cli-") && f.endsWith(".tgz"), "cli tgz"),
     "@medical-spatial/server": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-server-") && f.endsWith(".tgz"), "server tgz"),
     "@medical-spatial/imaging": findSingleFile(npmDir, (f) => f.startsWith("medical-spatial-imaging-") && f.endsWith(".tgz"), "imaging tgz"),

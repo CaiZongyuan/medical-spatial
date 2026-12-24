@@ -85,6 +85,7 @@ export const WEB_CONSUMED_CORE_CLIENT_PACKAGES = Object.freeze([
   { name: "@medical-spatial/contracts", relDir: "packages/contracts" },
   { name: "@medical-spatial/spatial", relDir: "packages/spatial" },
   { name: "@medical-spatial/sdk", relDir: "packages/sdk" },
+  { name: "@medical-spatial/study-modules", relDir: "packages/study-modules" },
   { name: "@medical-spatial/imaging", relDir: "packages/imaging" },
 ])
 
@@ -111,6 +112,7 @@ const WORKSPACE_PACKAGE_TO_RELDIR = Object.freeze({
   "@medical-spatial/contracts": "packages/contracts",
   "@medical-spatial/spatial": "packages/spatial",
   "@medical-spatial/sdk": "packages/sdk",
+  "@medical-spatial/study-modules": "packages/study-modules",
   "@medical-spatial/imaging": "packages/imaging",
 })
 

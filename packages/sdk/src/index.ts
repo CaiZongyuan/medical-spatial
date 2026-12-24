@@ -3342,6 +3342,20 @@ export class ProjectClient {
     ) => Promise<ReadAssetResponse>
   }
 
+  readonly uploads: {
+    createSession: (
+      options?: Omit<CreateUploadSessionOptions, "workspaceId" | "projectId">,
+    ) => Promise<UploadSession>
+    uploadFile: (
+      uploadSessionId: string,
+      options: Omit<UploadSessionFileOptions, "workspaceId" | "projectId">,
+    ) => Promise<UploadFileStageData>
+    getSession: (
+      uploadSessionId: string,
+      options?: Omit<GetUploadSessionOptions, "workspaceId" | "projectId">,
+    ) => Promise<UploadSession>
+  }
+
   readonly studies: {
     importFromDirectory: (
       options: StudyImportFromDirectoryOptions,
@@ -3701,6 +3715,35 @@ export class ProjectClient {
         options?: Omit<ReadAssetOptions, "workspaceId" | "projectId">,
       ) =>
         this.client.assets.read(assetId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+    })
+
+    this.uploads = Object.freeze({
+      createSession: (
+        options?: Omit<CreateUploadSessionOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.uploads.createSession({
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      uploadFile: (
+        uploadSessionId: string,
+        options: Omit<UploadSessionFileOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.uploads.uploadFile(uploadSessionId, {
+          ...options,
+          workspaceId: this.workspaceId,
+          projectId: this.projectId,
+        }),
+      getSession: (
+        uploadSessionId: string,
+        options?: Omit<GetUploadSessionOptions, "workspaceId" | "projectId">,
+      ) =>
+        this.client.uploads.getSession(uploadSessionId, {
           ...options,
           workspaceId: this.workspaceId,
           projectId: this.projectId,

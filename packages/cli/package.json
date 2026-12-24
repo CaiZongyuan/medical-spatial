@@ -26,6 +26,7 @@
   },
   "dependencies": {
     "@medical-spatial/contracts": "workspace:*",
-    "@medical-spatial/sdk": "workspace:*"
+    "@medical-spatial/sdk": "workspace:*",
+    "@medical-spatial/study-modules": "workspace:*"
   }
 }

@@ -266,6 +266,7 @@ function writeCleanCoreProject(cleanCoreDir, tarballs) {
     "@medical-spatial/spatial",
     "@medical-spatial/core",
     "@medical-spatial/sdk",
+    "@medical-spatial/study-modules",
     "@medical-spatial/cli",
     "@medical-spatial/server",
   ]
@@ -839,6 +840,11 @@ async function main() {
         coreNpmDir,
         (f) => f.startsWith("medical-spatial-sdk-") && f.endsWith(".tgz"),
         "sdk tgz",
+      ),
+      "@medical-spatial/study-modules": findSingleFile(
+        coreNpmDir,
+        (f) => f.startsWith("medical-spatial-study-modules-") && f.endsWith(".tgz"),
+        "study-modules tgz",
       ),
       "@medical-spatial/cli": findSingleFile(
         coreNpmDir,

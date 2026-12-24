@@ -40,6 +40,13 @@ export const CORE_NODE_PACKAGES = Object.freeze([
       "First-party TypeScript client SDK for Medical Spatial Core HTTP/SSE operations.",
   },
   {
+    name: "@medical-spatial/study-modules",
+    relDir: "packages/study-modules",
+    scope: "core-server-node",
+    description:
+      "Pure headless on-demand specialty study modules SDK (StudyModuleManifest, staleness tracking, flagship liver.remnant-ab workflow) composed strictly over public Core SDK operations.",
+  },
+  {
     name: "@medical-spatial/cli",
     relDir: "packages/cli",
     scope: "core-server-node",
