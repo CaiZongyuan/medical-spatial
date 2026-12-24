@@ -5125,6 +5125,16 @@ export class ViewerController {
     binding.stageScratchRgba = null
   }
 
+  private clearCanvasSurface(canvas: HTMLCanvasElement): void {
+    if (canvas.width <= 0 || canvas.height <= 0) return
+    try {
+      const ctx = canvas.getContext("2d")
+      ctx?.clearRect(0, 0, canvas.width, canvas.height)
+    } catch {
+      // Ignore in headless environments without a 2D canvas context
+    }
+  }
+
   private releaseActiveVolumeResources(): void {
     this.releaseCornerstoneResources()
     this.grid = null
@@ -5148,7 +5158,57 @@ export class ViewerController {
     this.lastRenderedStageRgba.sagittal = null
     for (const binding of this.planeBindings.values()) {
       this.releasePlanePool(binding)
+      this.clearCanvasSurface(binding.stageCanvas)
+      this.clearCanvasSurface(binding.overlayCanvas)
     }
+  }
+
+  /**
+   * Immediately closes the active study, aborts in-flight slice fetches/hydration,
+   * clears slice caches & Cornerstone resources, and blanks viewport canvases while
+   * keeping the controller mounted for a subsequent `open(...)`.
+   */
+  close(reason = "Viewer closed."): void {
+    if (this.disposed) return
+    this.openGeneration += 1
+    this.clearPendingContextRestoreListeners()
+    this.cancelInFlightOpen(reason)
+    this.scheduler.reset({ clearCache: true })
+    this.releaseActiveVolumeResources()
+    this.budgetManager.resetForRelease()
+    this.distanceTool.resetInteractionModeToCrosshair()
+    this.activeSession = null
+    this.volumeRef = null
+    this.volumeName = null
+    this.segmentationRef = null
+    this.segmentationApprovedHead = null
+    this.segmentationReferenceLabel = null
+    this.geometryCapability = null
+    this.missingGeometryFields = []
+    this.frameQuality = "verified-lossless"
+    this.frameQualityReason = null
+    this.loadedSourceFrameQuality = "verified-lossless"
+    this.loadedSourceFrameQualityReason = null
+    this.sourceFrameQuality = "verified-lossless"
+    this.sourceFrameQualityReason = null
+    this.spatialMappingStale = false
+    this.spatialMappingStaleReason = null
+    this.missingSliceIndices.clear()
+    this.interactive = false
+    this.contextLost = false
+    this.stage = "idle"
+    this.firstFrameEmittedForOpen = false
+    this.firstFrameCount = 0
+    this.firstFrameMs = null
+    this.mprReadyMs = null
+    this.lastError = null
+    this.pinnedRecoveryTarget = null
+    this.orientationLabels = {
+      axial: { top: "", bottom: "", left: "", right: "" },
+      coronal: { top: "", bottom: "", left: "", right: "" },
+      sagittal: { top: "", bottom: "", left: "", right: "" },
+    }
+    this.emit()
   }
 
   destroy(): void {
