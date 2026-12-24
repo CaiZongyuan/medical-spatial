@@ -39,6 +39,7 @@ export interface BootstrapResolution {
   readonly embed: StudioEmbedBootConfig
   readonly initialRouteHint: {
     readonly view?: StudioView
+    readonly directoryFilter?: "all" | "projects" | "cases" | "scripts"
     readonly projectId?: string
     readonly volumeId?: string
     readonly volumeRef?: ArtifactRef
@@ -203,6 +204,16 @@ export function resolveAndScrubBootstrap(props: {
     urlReadOnly = rawReadOnly === "1" || rawReadOnly === "true"
 
     const rawView = params.get("view")?.trim() as StudioView | undefined
+    const rawFilter = params.get("filter")?.trim()
+    const directoryFilter =
+      rawFilter === "all" ||
+      rawFilter === "projects" ||
+      rawFilter === "cases" ||
+      rawFilter === "scripts"
+        ? rawFilter
+        : rawView === "cases"
+          ? "cases"
+          : undefined
     const rawProjectId = params.get("projectId")?.trim() || undefined
     urlProjectId = rawProjectId
     const parsedVolumeRef = parseEmbedArtifactRef(params.get("volumeRef"))
@@ -230,6 +241,7 @@ export function resolveAndScrubBootstrap(props: {
     ) {
       initialRouteHint = {
         ...(rawView && VALID_VIEWS.has(rawView) ? { view: rawView } : {}),
+        ...(directoryFilter ? { directoryFilter } : {}),
         ...(rawProjectId ? { projectId: rawProjectId } : {}),
         ...(rawVolumeId ? { volumeId: rawVolumeId } : {}),
         ...(urlVolumeRef ? { volumeRef: urlVolumeRef } : {}),

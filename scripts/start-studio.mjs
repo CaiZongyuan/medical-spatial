@@ -87,9 +87,6 @@ async function launchStudio() {
     // Fragments stay in the browser. Studio clears this one during bootstrap.
     try {
       const url = new URL(studioOrigin)
-      if (caseRoots.length > 0) {
-        url.search = "view=cases"
-      }
       url.hash = "sessionToken=" + token
       await open(url.href)
     } catch {
