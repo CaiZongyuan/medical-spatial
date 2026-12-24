@@ -77,7 +77,6 @@ const DESTINATION_RANK: Record<InferenceDestinationClass, number> = {
 
 const DEFAULT_OLLAMA_LOOPBACK_URL = "http://127.0.0.1:11434/v1"
 const DATA_IMAGE_URI_PATTERN = /data:image\/[a-z0-9.+-]+;base64,/i
-const INLINE_IMAGE_MARKER_PATTERN = /\[image:[^\]]+\]/i
 
 function maxDestinationClass(
   left: InferenceDestinationClass,
@@ -248,10 +247,7 @@ function mapToolDescriptors(
 function containsImageDataInValue(value: unknown, depth = 0): boolean {
   if (depth > 8 || value === null || value === undefined) return false
   if (typeof value === "string") {
-    return (
-      DATA_IMAGE_URI_PATTERN.test(value) ||
-      INLINE_IMAGE_MARKER_PATTERN.test(value)
-    )
+    return DATA_IMAGE_URI_PATTERN.test(value)
   }
   if (Array.isArray(value)) {
     return value.some((item) => containsImageDataInValue(item, depth + 1))

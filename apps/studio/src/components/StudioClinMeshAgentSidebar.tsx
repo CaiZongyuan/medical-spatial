@@ -2136,9 +2136,7 @@ export function StudioClinMeshAgentSidebar({
       turnOriginViewContext.study?.volumeId ?? (originVolIdRaw || undefined)
     const turnOriginVolumeRevision =
       turnOriginViewContext.study?.volumeRevision ?? (Number(originVolRevRaw) || 1)
-    const turnOriginPixelAccess =
-      modelPixelAccessAuthorized ??
-      turnOriginViewContext.study?.modelPixelAccessAuthorized
+    const turnOriginPixelAccess = modelPixelAccessAuthorized
     const priorUiTurns = activeSession.turns
     const priorCompactedSummary = activeSession.compactedSummary
     const humanDeltaCtx = activeUiSdkAgent.peekHumanDeltaContext()

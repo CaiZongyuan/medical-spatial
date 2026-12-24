@@ -32,7 +32,7 @@ import type { StudioPlatformViewContext } from "./studio-agent-orchestration"
 export const DEFAULT_STUDIO_SIDEBAR_EGRESS_POLICY: EgressAuthorizationPolicy = {
   allowedDestinations: ["local_loopback", "private_lan", "external_cloud"],
   allowCloudText: true,
-  allowCloudImages: false,
+  allowCloudImages: true,
   requireExplicitMockOptIn: true,
 }
 
@@ -273,8 +273,7 @@ function buildSidebarRuntimeBundle(input: {
       | null
     const volumeRevisionLabel = study?.volumeRefLabel || study?.volumeRef
     const segRevisionLabel = study?.segmentationRefLabel || study?.segmentationRef
-    const pixelAccess =
-      input.modelPixelAccessAuthorized ?? study?.modelPixelAccessAuthorized
+    const pixelAccess = input.modelPixelAccessAuthorized
     return {
       workspaceId: input.viewContext.workspaceId || "default",
       principalId: "studio-sidebar-operator",

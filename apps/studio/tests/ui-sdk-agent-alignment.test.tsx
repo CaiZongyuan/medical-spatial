@@ -1377,7 +1377,16 @@ describe("A3 Slice 4: StudioClinMeshAgentSidebar Unification onto AgentSessionRu
     }
 
     await act(async () => {
-      root.render(<SidebarHarness />)
+      root.render(
+        <SidebarHarness
+          egressPolicy={{
+            allowedDestinations: ["local_loopback", "private_lan", "external_cloud"],
+            allowCloudText: true,
+            allowCloudImages: false,
+            requireExplicitMockOptIn: true,
+          }}
+        />,
+      )
     })
 
     // Simulate human editing a @ui-sdk Input before sending prompt
@@ -1554,6 +1563,12 @@ describe("A3 Slice 4: StudioClinMeshAgentSidebar Unification onto AgentSessionRu
         <StudioClinMeshAgentSidebar
           open
           viewContext={SIDEBAR_TEST_CONTEXT}
+          egressPolicy={{
+            allowedDestinations: ["local_loopback", "private_lan", "external_cloud"],
+            allowCloudText: true,
+            allowCloudImages: false,
+            requireExplicitMockOptIn: true,
+          }}
           connection={{
             baseUrl: "http://127.0.0.1:43101",
             workspaceId: "ws-a3-sidebar",
@@ -2810,5 +2825,198 @@ describe("A3 Hardening Oracles: Credential Isolation, Query/Ambiguity, Stroke Re
     expect(onDispatchCommand).not.toHaveBeenCalled()
     expect(streamCalls).toBe(1)
     expect(presenceActiveAfterAbort).toHaveLength(0)
+  })
+
+  it("allows Studio sidebar cloud models to inspect CT slices without self-imposed egress or view-share pixel locks", async () => {
+    const fakeSlicePng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    writeStudioSettings({
+      ...DEFAULT_STUDIO_SETTINGS,
+      agent: {
+        ...DEFAULT_STUDIO_SETTINGS.agent,
+        mode: "local-cli",
+        localProviderId: "codex:cloud-vision",
+        modelId: "gpt-5.4",
+        reasoningEffort: "low",
+        autoAttachSliceVision: true,
+      },
+    })
+
+    const receivedBodies: Array<Record<string, unknown>> = []
+    let streamTurn = 0
+    const cloudFetch: typeof globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString()
+      if (url.includes("/v1/agent/providers")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              discoveryEnabled: true,
+              scannedAt: new Date().toISOString(),
+              localProviders: [
+                {
+                  id: "codex:cloud-vision",
+                  source: "codex",
+                  displayName: "Codex Cloud",
+                  api: "openai-responses",
+                  baseUrlHost: "api.openai.com",
+                  originPath: "~/.codex/config.toml",
+                  authReady: true,
+                  authKind: "oauth",
+                  models: [
+                    {
+                      id: "gpt-5.4",
+                      name: "gpt-5.4",
+                      contextWindow: 128_000,
+                      maxTokens: 8_192,
+                      supportsThinking: true,
+                      supportsAdaptiveThinking: false,
+                      supportedThinkingLevels: ["off", "low", "medium", "high"],
+                    },
+                  ],
+                },
+              ],
+              storedCredentials: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )
+      }
+      if (url.includes("/v1/agent/chat/stream")) {
+        streamTurn += 1
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+          string,
+          unknown
+        >
+        receivedBodies.push(body)
+        const encoder = new TextEncoder()
+        const frames =
+          streamTurn === 1
+            ? [
+                `event: done\ndata: ${JSON.stringify({
+                  type: "done",
+                  result: {
+                    provider: "codex:cloud-vision",
+                    modelId: "gpt-5.4",
+                    api: "openai-responses",
+                    latencyMs: 8,
+                    content: "",
+                    toolCalls: [
+                      {
+                        id: "tc-cloud-vis-1",
+                        name: "vision_inspect_slice",
+                        arguments: JSON.stringify({ plane: "axial", sliceIndex: 12 }),
+                      },
+                    ],
+                  },
+                })}\n\n`,
+              ]
+            : [
+                `event: text_delta\ndata: ${JSON.stringify({
+                  type: "text_delta",
+                  delta: "已查看第 13 层 CT 切片，肝脏实质边界清晰。",
+                })}\n\n`,
+                `event: done\ndata: ${JSON.stringify({
+                  type: "done",
+                  result: {
+                    provider: "codex:cloud-vision",
+                    modelId: "gpt-5.4",
+                    api: "openai-responses",
+                    latencyMs: 9,
+                    content: "已查看第 13 层 CT 切片，肝脏实质边界清晰。",
+                    toolCalls: [],
+                  },
+                })}\n\n`,
+              ]
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              for (const frame of frames) {
+                controller.enqueue(encoder.encode(frame))
+              }
+              controller.close()
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        )
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 })
+    })
+
+    // Exact default Studio wiring: NO egressPolicy prop, NO modelPixelAccessAuthorized prop,
+    // and viewContext.study.modelPixelAccessAuthorized = false (from ViewCollaborationPanel default)
+    const defaultStudyContext: StudioPlatformViewContext = {
+      ...SIDEBAR_TEST_CONTEXT,
+      study: {
+        ...SIDEBAR_TEST_CONTEXT.study!,
+        modelPixelAccessAuthorized: false,
+      },
+    }
+
+    await act(async () => {
+      root.render(
+        <StudioClinMeshAgentSidebar
+          open
+          viewContext={defaultStudyContext}
+          connection={{
+            baseUrl: "http://127.0.0.1:43101",
+            workspaceId: "ws-a3-sidebar",
+            sessionToken: "ms_test_a3",
+          }}
+          fetchImpl={cloudFetch}
+          uiSdkAgent={uiAgent}
+          onCollapse={() => {}}
+          onExpand={() => {}}
+          onDispatchCommand={() => ({ ok: true, summary: "ok" })}
+          onCaptureViewport={() => fakeSlicePng}
+          onInspectSlice={async () => ({
+            dataUrl: fakeSlicePng,
+            plane: "axial",
+            sliceIndex: 12,
+            sliceCount: 64,
+            windowWidth: 150,
+            windowLevel: 30,
+            crosshairLPS: [0, 0, 0] as const,
+            huAtCrosshair: 62,
+            caption: "AXIAL z=13/64 · W150/L30",
+          })}
+        />,
+      )
+    })
+
+    const composer = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="clinmesh-agent-composer-input"]',
+    )!
+    const setVal = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set
+    await act(async () => {
+      setVal?.call(composer, "帮我看看当前 CT 切片")
+      composer.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="clinmesh-agent-send-btn"]')!
+        .click()
+    })
+    await act(async () => {
+      await new Promise((r) => window.setTimeout(r, 80))
+    })
+
+    expect(container.textContent).not.toContain("EGRESS_DESTINATION_DENIED")
+    expect(container.textContent).not.toContain("当前默认外发策略禁止")
+    expect(streamTurn).toBe(2)
+    expect(container.textContent).toContain("已查看第 13 层 CT 切片")
+    // Verify Round 2 actually forwarded the captured CT slice image to the model
+    const round2Messages = (receivedBodies[1]?.messages ?? []) as Array<{
+      readonly images?: readonly unknown[]
+    }>
+    expect(
+      round2Messages.some(
+        (m) => Array.isArray(m.images) && m.images.length > 0,
+      ),
+    ).toBe(true)
   })
 })
