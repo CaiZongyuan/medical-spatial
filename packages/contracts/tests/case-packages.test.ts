@@ -4,13 +4,24 @@ import {
   CasePackageCacheStatusSchema,
   CasePackageDetailResponseSchema,
   CasePackageDetailSchema,
+  CasePackageInstantiateRequestSchema,
+  CasePackageInstantiateResponseSchema,
   CasePackageListResponseSchema,
   CasePackageReferenceMetricSchema,
   CasePackageSourceKindSchema,
   CasePackageSummarySchema,
   CaseSeriesProgressSchema,
   CaseSeriesStepStatusSchema,
+  ProjectCaseOriginSchema,
+  ProjectCaseSetupStatusSchema,
+  ProjectRecordSchema,
+  ProjectSummarySchema,
+  ResumeDraftStatusSchema,
   SCHEMA_VERSION,
+  WorkspaceResumeRecordListResponseSchema,
+  WorkspaceResumeRecordPutRequestSchema,
+  WorkspaceResumeRecordPutResponseSchema,
+  WorkspaceResumeRecordSchema,
   exportContractJsonSchemas,
 } from "../src/index.js"
 
@@ -319,5 +330,183 @@ describe("Case Package Contracts (B2)", () => {
     expect(exported.schemas.CasePackageListResponse).toBeDefined()
     expect(exported.schemas.CasePackageDetailResponse).toBeDefined()
     expect(exported.schemas.CasePackageActionResponse).toBeDefined()
+    expect(exported.schemas.ProjectCaseSetupStatus).toBeDefined()
+    expect(exported.schemas.ProjectCaseOrigin).toBeDefined()
+    expect(exported.schemas.CasePackageInstantiateRequest).toBeDefined()
+    expect(exported.schemas.CasePackageInstantiateResponse).toBeDefined()
+    expect(exported.schemas.WorkspaceResumeRecord).toBeDefined()
+    expect(exported.schemas.WorkspaceResumeRecordPutRequest).toBeDefined()
+    expect(exported.schemas.WorkspaceResumeRecordListResponse).toBeDefined()
+    expect(exported.schemas.WorkspaceResumeRecordPutResponse).toBeDefined()
+  })
+
+  it("validates ProjectCaseOrigin, instantiate contracts, and WorkspaceResumeRecord while blocking local paths (B3)", () => {
+    expect(ProjectCaseSetupStatusSchema.options).toEqual([
+      "creating_project",
+      "importing_ct",
+      "importing_seg",
+      "initializing_scene",
+      "ready",
+      "failed",
+    ])
+    expect(ResumeDraftStatusSchema.options).toEqual([
+      "open",
+      "submitted",
+      "closed",
+      "missing",
+    ])
+
+    const origin = ProjectCaseOriginSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: "ws-1",
+      projectId: "proj-1",
+      caseId: "default-case-crlm-ct-1005",
+      caseVersion: "1.0.0",
+      manifestSha256: SAMPLE_SHA256,
+      creationRequestKey: "req-case-1",
+      setupStatus: "ready",
+      ctImportIdempotencyKey: "req-case-1:import-ct",
+      segImportIdempotencyKey: "req-case-1:import-seg",
+      sceneInitIdempotencyKey: "req-case-1:init-scene",
+      studyRef: { id: "study-1", revision: 1 },
+      volumeRef: { id: "vol-1", revision: 1 },
+      segmentationRef: { id: "seg-1", revision: 1 },
+      sceneRef: { id: "scene-1", revision: 1 },
+      segmentNumberMap: { "1": "seg-liver", "5": "seg-tumor-1" },
+      lastError: null,
+      createdAt: "2026-12-24T00:00:00.000Z",
+      updatedAt: "2026-12-24T00:01:00.000Z",
+    })
+    expect(origin.segmentNumberMap["5"]).toBe("seg-tumor-1")
+
+    const projectRecord = ProjectRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: "ws-1",
+      projectId: "proj-1",
+      name: "CRLM Study A",
+      caseOrigin: origin,
+      createdAt: "2026-12-24T00:00:00.000Z",
+      updatedAt: "2026-12-24T00:01:00.000Z",
+    })
+    expect(projectRecord.caseOrigin?.caseId).toBe("default-case-crlm-ct-1005")
+
+    const legacySummary = ProjectSummarySchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: "ws-1",
+      projectId: "proj-legacy",
+      name: "Legacy Project",
+      artifactCount: 2,
+      entrySceneRef: null,
+      caseOrigin: null,
+      createdAt: "2026-12-24T00:00:00.000Z",
+      updatedAt: "2026-12-24T00:01:00.000Z",
+    })
+    expect(legacySummary.caseOrigin).toBeNull()
+
+    const instReq = CasePackageInstantiateRequestSchema.parse({
+      workspaceId: "ws-1",
+      creationRequestKey: "req-case-1",
+      projectName: "Liver Case Run 1",
+    })
+    expect(instReq.creationRequestKey).toBe("req-case-1")
+
+    const instResp = CasePackageInstantiateResponseSchema.parse({
+      ok: true,
+      operationId: "casePackages.instantiate",
+      data: {
+        schemaVersion: SCHEMA_VERSION,
+        workspaceId: "ws-1",
+        projectId: "proj-1",
+        replayed: false,
+        resumed: false,
+        project: projectRecord,
+        caseOrigin: origin,
+        studyRef: { id: "study-1", revision: 1 },
+        volumeRef: { id: "vol-1", revision: 1 },
+        segmentationRef: { id: "seg-1", revision: 1 },
+        sceneRef: { id: "scene-1", revision: 1 },
+      },
+    })
+    expect(instResp.data.caseOrigin.setupStatus).toBe("ready")
+
+    const putReq = WorkspaceResumeRecordPutRequestSchema.parse({
+      volumeRef: { id: "vol-1", revision: 1 },
+      segmentationRef: { id: "seg-1", revision: 2 },
+      draftId: "draft-1",
+      draftHeadRevision: 2,
+      activeModuleId: "analysis",
+      viewportState: {
+        layout: "mpr",
+        show3DPanel: true,
+        activePlane: "axial",
+        crosshairVoxel: [124, 167, 87],
+        zoom: 1.5,
+        pan: [4, -6],
+        windowWidth: 150,
+        windowLevel: 30,
+        showOverlay: true,
+        selectedSegmentId: "seg-tumor-1",
+        camera3D: { azimuthRad: -0.65, elevationRad: 0.25, zoomFactor: 1.1 },
+        segmentAppearance: [
+          { segmentId: "seg-tumor-1", visible: true, opacity: 0.7 },
+        ],
+      },
+      linkedMeshRefs: [{ id: "mesh-1", revision: 1 }],
+      linkedMeasurementRefs: [{ id: "meas-1", revision: 1 }],
+    })
+    expect(putReq.viewportState?.windowWidth).toBe(150)
+
+    const record = WorkspaceResumeRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: "ws-1",
+      actorId: "researcher-1",
+      projectId: "proj-1",
+      ...putReq,
+      draftStatus: "open",
+      latestSegmentationRevision: 3,
+      revisionStale: true,
+      updatedAt: "2026-12-24T00:05:00.000Z",
+    })
+    expect(record.revisionStale).toBe(true)
+
+    expect(
+      WorkspaceResumeRecordPutResponseSchema.parse({
+        ok: true,
+        operationId: "projects.saveResumeRecord",
+        data: record,
+      }).data.latestSegmentationRevision,
+    ).toBe(3)
+
+    expect(
+      WorkspaceResumeRecordListResponseSchema.parse({
+        ok: true,
+        operationId: "workspaces.listResumeRecords",
+        data: {
+          schemaVersion: SCHEMA_VERSION,
+          workspaceId: "ws-1",
+          items: [record],
+          totalCount: 1,
+        },
+      }).data.totalCount,
+    ).toBe(1)
+
+    // Path leak checks
+    expect(() =>
+      ProjectCaseOriginSchema.parse({
+        ...origin,
+        setupStatus: "failed",
+        lastError: {
+          code: "WORKER_FAILED",
+          message: "Failed reading C:\\Users\\alice\\dicom\\seg.dcm",
+        },
+      }),
+    ).toThrow()
+
+    expect(() =>
+      WorkspaceResumeRecordSchema.parse({
+        ...record,
+        extraLeak: "/Users/alice/private/session.json",
+      }),
+    ).toThrow()
   })
 })

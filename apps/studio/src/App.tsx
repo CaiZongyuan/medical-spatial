@@ -30,6 +30,7 @@ import {
   type DraftRecord,
   type ProjectSummary,
   type ReviewRequestRecord,
+  type WorkspaceResumeRecord,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import { ConnectionDialog } from "@/components/ConnectionDialog"
@@ -117,9 +118,13 @@ import {
   StudioEmbedBridge,
 } from "@/lib/studio-embed-bridge"
 import {
+  StudioResumeSyncController,
+  type StudioResumeSnapshot,
+  mergeAuthoritativeResumeRecords,
+} from "@/lib/studio-resume-sync"
+import {
   createEmptyWorkspaceState,
   loadPersistedWorkspaceState,
-  pruneRecentPositionsByAuthorization,
   resolveAndScrubBootstrap,
   savePersistedWorkspaceState,
   saveSessionConnection,
@@ -300,6 +305,12 @@ function StudioWorkbenchShell({
   const [recentStudies, setRecentStudies] = React.useState<
     StudioRecentPosition[]
   >([])
+  const [resumeRecords, setResumeRecords] = React.useState<
+    readonly WorkspaceResumeRecord[]
+  >([])
+  const [resumingSetupProjectId, setResumingSetupProjectId] = React.useState<
+    string | null
+  >(null)
   const [userSidebarCollapsed, setUserSidebarCollapsed] = React.useState(false)
   const [settingsInitialSection, setSettingsInitialSection] =
     React.useState<StudioSettingsSectionId>("agent-models")
@@ -403,10 +414,13 @@ function StudioWorkbenchShell({
   )
 
   const clearAuthenticatedScope = React.useCallback(() => {
+    workspaceGenRef.current += 1
+    workspaceAbortRef.current?.abort()
     projectGenRef.current += 1
     projectAbortRef.current?.abort()
     reviewQueueGenRef.current += 1
     reviewQueueAbortRef.current?.abort()
+    resumeSyncRef.current?.cancelAll()
     activeStudyTargetRef.current = null
     unsavedGuardRef.current = {
       dirty: false,
@@ -421,6 +435,8 @@ function StudioWorkbenchShell({
     setActiveProjectId(null)
     setActiveStudyTarget(null)
     setRecentStudies([])
+    setResumeRecords([])
+    setResumingSetupProjectId(null)
     setProjectDetailError(null)
     setIsLoadingProjectDetail(false)
     setStudyRailOverride(null)
@@ -434,6 +450,49 @@ function StudioWorkbenchShell({
   const client = React.useMemo(
     () => createStudioClient(connection, fetchImpl),
     [connection, fetchImpl],
+  )
+  const clientRef = React.useRef(client)
+  clientRef.current = client
+  const embedReadOnlyRef = React.useRef(embedReadOnly)
+  embedReadOnlyRef.current = embedReadOnly
+
+  const resumeSync = React.useMemo(
+    () =>
+      new StudioResumeSyncController({
+        debounceMs: 350,
+        getClient: () => clientRef.current,
+        isReadOnly: () => embedReadOnlyRef.current,
+        getGeneration: () => workspaceGenRef.current,
+        onPersisted: (saved) => {
+          setResumeRecords((prev) => {
+            const filtered = prev.filter(
+              (r) =>
+                !(
+                  r.projectId === saved.projectId &&
+                  r.volumeRef.id === saved.volumeRef.id
+                ),
+            )
+            return [saved, ...filtered]
+          })
+        },
+      }),
+    [],
+  )
+  const resumeSyncRef = React.useRef<StudioResumeSyncController | null>(null)
+  resumeSyncRef.current = resumeSync
+
+  React.useEffect(() => {
+    return () => {
+      resumeSync.cancelAll()
+    }
+  }, [resumeSync])
+
+  const handleResumeSnapshotChange = React.useCallback(
+    (snap: StudioResumeSnapshot) => {
+      if (embedReadOnlyRef.current) return
+      resumeSync.schedule(snap)
+    },
+    [resumeSync],
   )
 
   const resolvedWorkspaceId =
@@ -508,6 +567,31 @@ function StudioWorkbenchShell({
         )
         const studiesByKey = new Map(nextSnap.allStudies.map((s) => [s.key, s]))
 
+        // Fetch authoritative cross-port resume records from Core (never clobbering stale generations!)
+        const serverResumeRecords = nextSnap.workspaceId
+          ? await effectiveClient.workspaces
+              .listResumeRecords({
+                workspaceId: nextSnap.workspaceId,
+                signal: controller.signal,
+              })
+              .then((res) =>
+                res.items.filter((rec) => authorizedProjectIds.has(rec.projectId)),
+              )
+              .catch((err) => {
+                if (controller.signal.aborted || isAbortError(err)) throw err
+                return [] as WorkspaceResumeRecord[]
+              })
+          : ([] as WorkspaceResumeRecord[])
+
+        if (gen !== workspaceGenRef.current || controller.signal.aborted) {
+          return null
+        }
+
+        setResumeRecords(serverResumeRecords)
+        for (const rec of serverResumeRecords) {
+          resumeSync.seedFromAuthoritativeRecord(rec)
+        }
+
         setSnapshot(nextSnap)
         setIsLoadingWorkspace(false)
 
@@ -517,11 +601,13 @@ function StudioWorkbenchShell({
             ? loadPersistedWorkspaceState(nextSnap.workspaceId)
             : createEmptyWorkspaceState()
 
-          const prunedRecents = pruneRecentPositionsByAuthorization(
-            persisted.recentStudies,
+          const prunedRecents = mergeAuthoritativeResumeRecords({
+            workspaceId: nextSnap.workspaceId,
+            records: serverResumeRecords,
+            localRecents: persisted.recentStudies,
             authorizedProjectIds,
-            studiesByKey,
-          )
+            authorizedStudiesByKey: studiesByKey,
+          })
           setRecentStudies(prunedRecents)
           setUserSidebarCollapsed(persisted.sidebarCollapsed)
 
@@ -619,20 +705,24 @@ function StudioWorkbenchShell({
           }
         } else if (!options?.preserveCurrentRoute) {
           setRecentStudies((prev) =>
-            pruneRecentPositionsByAuthorization(
-              prev,
+            mergeAuthoritativeResumeRecords({
+              workspaceId: nextSnap.workspaceId,
+              records: serverResumeRecords,
+              localRecents: prev,
               authorizedProjectIds,
-              studiesByKey,
-            ),
+              authorizedStudiesByKey: studiesByKey,
+            }),
           )
         } else {
           // Prune recent studies & verify active scope remains authorized.
           setRecentStudies((prev) => {
-            const pruned = pruneRecentPositionsByAuthorization(
-              prev,
+            const pruned = mergeAuthoritativeResumeRecords({
+              workspaceId: nextSnap.workspaceId,
+              records: serverResumeRecords,
+              localRecents: prev,
               authorizedProjectIds,
-              studiesByKey,
-            )
+              authorizedStudiesByKey: studiesByKey,
+            })
             if (nextSnap.workspaceId) {
               persistState(nextSnap.workspaceId, {
                 activeView,
@@ -941,6 +1031,7 @@ function StudioWorkbenchShell({
                   ? "设置"
                   : "研究记录"
       runWithUnsavedGuard(label, () => {
+        void resumeSync.flush()
         projectGenRef.current += 1
         projectAbortRef.current?.abort()
         setIsLoadingProjectDetail(false)
@@ -1007,6 +1098,7 @@ function StudioWorkbenchShell({
         ? `项目「${summaryOverride.name}」`
         : `项目 (${projectId})`
       runWithUnsavedGuard(destLabel, () => {
+        void resumeSync.flush()
         projectGenRef.current += 1
         projectAbortRef.current?.abort()
         activeStudyTargetRef.current = null
@@ -1052,6 +1144,9 @@ function StudioWorkbenchShell({
         (current.projectId !== study.projectId || current.volumeId !== study.volumeRef.id)
 
       const performOpen = () => {
+        if (isSwitchingAway) {
+          void resumeSync.flush()
+        }
         projectGenRef.current += 1
         projectAbortRef.current?.abort()
         setIsLoadingProjectDetail(false)
@@ -1159,8 +1254,103 @@ function StudioWorkbenchShell({
     [navigateToProject, openStudy, snapshot?.allStudies, snapshot?.projects],
   )
 
+  const openInstantiatedCaseProject = React.useCallback(
+    async (
+      result: { readonly projectId: string; readonly volumeRef: ArtifactRef | null },
+      fallbackProject?: ProjectSummary,
+    ) => {
+      const refreshed = await refreshWorkspace(undefined, {
+        preserveCurrentRoute: true,
+      })
+      if (!refreshed) return
+      const readyStudy =
+        (result.volumeRef
+          ? refreshed.allStudies.find(
+              (s) =>
+                s.projectId === result.projectId &&
+                s.volumeRef.id === result.volumeRef!.id,
+            )
+          : null) ??
+        refreshed.projectDetails[result.projectId]?.studies[0] ??
+        null
+      if (readyStudy) {
+        openStudy(readyStudy)
+        return
+      }
+      const summary = refreshed.projects.find(
+        (p) => p.projectId === result.projectId,
+      )
+      if (summary ?? fallbackProject) {
+        navigateToProject(result.projectId, summary ?? fallbackProject)
+      }
+    },
+    [navigateToProject, openStudy, refreshWorkspace],
+  )
+
+  const handleResumeCaseSetup = React.useCallback(
+    async (project: ProjectSummary) => {
+      const origin = project.caseOrigin
+      if (!origin || !resolvedWorkspaceId) {
+        navigateToProject(project.projectId, project)
+        return
+      }
+      const startWsGen = workspaceGenRef.current
+      setResumingSetupProjectId(project.projectId)
+      try {
+        const result = await client.casePackages.instantiate(
+          origin.caseId,
+          origin.caseVersion,
+          {
+            workspaceId: resolvedWorkspaceId,
+            creationRequestKey: origin.creationRequestKey,
+            resumeProjectId: project.projectId,
+          },
+        )
+        if (workspaceGenRef.current !== startWsGen) return
+        await openInstantiatedCaseProject(result, project)
+      } catch (err) {
+        if (workspaceGenRef.current === startWsGen) {
+          void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+        }
+        throw err
+      } finally {
+        setResumingSetupProjectId((cur) =>
+          cur === project.projectId ? null : cur,
+        )
+      }
+    },
+    [
+      client,
+      navigateToProject,
+      openInstantiatedCaseProject,
+      refreshWorkspace,
+      resolvedWorkspaceId,
+    ],
+  )
+
   const handleResumeProject = React.useCallback(
     (project: ProjectSummary) => {
+      if (project.caseOrigin && project.caseOrigin.setupStatus !== "ready") {
+        void handleResumeCaseSetup(project).catch(() => {})
+        return
+      }
+      const authoritativeResume = resumeRecords.find(
+        (r) => r.projectId === project.projectId,
+      )
+      if (authoritativeResume) {
+        const liveResumedStudy = snapshot?.allStudies.find(
+          (s) =>
+            s.projectId === authoritativeResume.projectId &&
+            s.volumeRef.id === authoritativeResume.volumeRef.id,
+        )
+        if (liveResumedStudy) {
+          openStudy(liveResumedStudy, {
+            sliceIndex: authoritativeResume.viewportState?.crosshairVoxel?.[2],
+            draftId: authoritativeResume.draftId,
+          })
+          return
+        }
+      }
       const recent = recentStudies.find((r) => r.projectId === project.projectId)
       if (recent) {
         const liveRecentStudy = snapshot?.allStudies.find(
@@ -1185,9 +1375,11 @@ function StudioWorkbenchShell({
       navigateToProject(project.projectId, project)
     },
     [
+      handleResumeCaseSetup,
       navigateToProject,
       openStudy,
       recentStudies,
+      resumeRecords,
       snapshot?.allStudies,
       snapshot?.projectDetails,
     ],
@@ -1279,27 +1471,31 @@ function StudioWorkbenchShell({
       )
       const suffix = existingMatches.length > 0 ? ` #${existingMatches.length + 1}` : ""
       const projectName = `${casePkg.displayName} (${casePkg.patientId})${suffix}`
-      const created = await client.projects.create({
-        workspaceId: resolvedWorkspaceId,
-        name: projectName,
-        idempotencyKey: generateClientKey(`case-project-${casePkg.caseId}`),
-      })
-      if (workspaceGenRef.current !== startWsGen) return
-      const refreshed = await refreshWorkspace(undefined, {
-        preserveCurrentRoute: true,
-      })
-      if (!refreshed) return
-      const summary = refreshed.projects.find(
-        (p) => p.projectId === created.projectId,
-      )
-      if (!summary) return
-      navigateToProject(created.projectId, summary)
+      const creationRequestKey = generateClientKey(`case-inst-${casePkg.caseId}`)
+      try {
+        const instantiated = await client.casePackages.instantiate(
+          casePkg.caseId,
+          casePkg.caseVersion,
+          {
+            workspaceId: resolvedWorkspaceId,
+            creationRequestKey,
+            projectName,
+          },
+        )
+        if (workspaceGenRef.current !== startWsGen) return
+        await openInstantiatedCaseProject(instantiated)
+      } catch (err) {
+        if (workspaceGenRef.current === startWsGen) {
+          void refreshWorkspace(undefined, { preserveCurrentRoute: true })
+        }
+        throw err
+      }
     },
     [
       client,
       handleResumeProject,
-      navigateToProject,
       onStartCaseProject,
+      openInstantiatedCaseProject,
       refreshWorkspace,
       resolvedWorkspaceId,
       snapshot?.projectDetails,
@@ -2673,6 +2869,8 @@ function StudioWorkbenchShell({
               activeFilter={directoryFilter}
               onFilterChange={setDirectoryFilter}
               onResumeProject={handleResumeProject}
+              onResumeCaseSetup={handleResumeCaseSetup}
+              resumingSetupProjectId={resumingSetupProjectId}
               onInspectProject={(proj) => navigateToProject(proj.projectId, proj)}
               onStartCaseProject={handleStartCaseProject}
               onOpenCreateProject={() => setCreateProjectOpen(true)}
@@ -3524,6 +3722,15 @@ function StudioWorkbenchShell({
               }}
               onPublishPlatformStudyContext={setPlatformStudyContext}
               agentBridgeRef={studyAgentBridgeRef}
+              initialResumeRecord={
+                resumeRecords.find(
+                  (r) =>
+                    r.projectId === activeStudy.projectId &&
+                    r.volumeRef.id === activeStudy.volumeRef.id,
+                ) ?? null
+              }
+              initialEntrySceneRef={activeProjectDetail?.summary.entrySceneRef ?? null}
+              onResumeSnapshotChange={handleResumeSnapshotChange}
             />
           ) : null}
         </main>

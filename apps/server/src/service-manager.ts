@@ -26,6 +26,7 @@ import {
   formatLoopbackBaseUrl,
 } from "@medical-spatial/core"
 import { createServerRuntime, type ServerRuntime } from "./app.js"
+import type { CasePackageInstantiatorFaultHooks } from "./case-package-instantiator.js"
 import type { CasePackageManifestOverride } from "./case-package-manager.js"
 import {
   AuthManager,
@@ -74,6 +75,7 @@ export interface EnsureWorkspaceServiceOptions {
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
   getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
+  getCaseInstantiateFaultHooks?: () => CasePackageInstantiatorFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -150,6 +152,7 @@ export interface StartMultiWorkspaceServiceOptions {
   getProjectImportFaultHooks?: () => ProjectImportFaultHooks | undefined
   getWorkspaceBackupFaultHooks?: () => WorkspaceBackupFaultHooks | undefined
   getWorkspaceRestoreFaultHooks?: () => WorkspaceRestoreFaultHooks | undefined
+  getCaseInstantiateFaultHooks?: () => CasePackageInstantiatorFaultHooks | undefined
   checkpointPolicy?: CheckpointPolicyOptions
   eventRetentionLimit?: number
   runEventRetentionLimit?: number
@@ -359,6 +362,7 @@ export async function ensureWorkspaceService(
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
     getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
     getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
+    getCaseInstantiateFaultHooks: options.getCaseInstantiateFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,
@@ -505,6 +509,7 @@ export async function startMultiWorkspaceService(
     getProjectImportFaultHooks: options.getProjectImportFaultHooks,
     getWorkspaceBackupFaultHooks: options.getWorkspaceBackupFaultHooks,
     getWorkspaceRestoreFaultHooks: options.getWorkspaceRestoreFaultHooks,
+    getCaseInstantiateFaultHooks: options.getCaseInstantiateFaultHooks,
     checkpointPolicy: options.checkpointPolicy,
     eventRetentionLimit: options.eventRetentionLimit,
     runEventRetentionLimit: options.runEventRetentionLimit,

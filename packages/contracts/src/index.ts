@@ -97,8 +97,14 @@ import {
   ProjectListInputSchema,
   ProjectListOutputSchema,
   ProjectSummarySchema,
+  ResumeDraftStatusSchema,
   WorkspaceInspectInputSchema,
   WorkspaceInspectOutputSchema,
+  WorkspaceResumeRecordListDataSchema,
+  WorkspaceResumeRecordListResponseSchema,
+  WorkspaceResumeRecordPutRequestSchema,
+  WorkspaceResumeRecordPutResponseSchema,
+  WorkspaceResumeRecordSchema,
 } from "./projects.js"
 
 import {
@@ -668,6 +674,9 @@ import {
   CasePackageDetailSchema,
   CasePackageErrorSchema,
   CasePackageInitialDisplaySceneSchema,
+  CasePackageInstantiateDataSchema,
+  CasePackageInstantiateRequestSchema,
+  CasePackageInstantiateResponseSchema,
   CasePackageListDataSchema,
   CasePackageListResponseSchema,
   CasePackagePrepareRequestSchema,
@@ -679,6 +688,9 @@ import {
   CaseSeriesKeySchema,
   CaseSeriesProgressSchema,
   CaseSeriesStepStatusSchema,
+  ProjectCaseOriginErrorSchema,
+  ProjectCaseOriginSchema,
+  ProjectCaseSetupStatusSchema,
 } from "./case-packages.js"
 
 export * from "./algorithm-gateway.js"
@@ -1498,6 +1510,18 @@ export interface ContractJsonSchemas {
     CasePackageDetailResponse: Record<string, unknown>
     CasePackageActionData: Record<string, unknown>
     CasePackageActionResponse: Record<string, unknown>
+    ProjectCaseSetupStatus: Record<string, unknown>
+    ProjectCaseOriginError: Record<string, unknown>
+    ProjectCaseOrigin: Record<string, unknown>
+    CasePackageInstantiateRequest: Record<string, unknown>
+    CasePackageInstantiateData: Record<string, unknown>
+    CasePackageInstantiateResponse: Record<string, unknown>
+    ResumeDraftStatus: Record<string, unknown>
+    WorkspaceResumeRecord: Record<string, unknown>
+    WorkspaceResumeRecordPutRequest: Record<string, unknown>
+    WorkspaceResumeRecordListData: Record<string, unknown>
+    WorkspaceResumeRecordListResponse: Record<string, unknown>
+    WorkspaceResumeRecordPutResponse: Record<string, unknown>
   }
 }
 
@@ -3506,6 +3530,42 @@ export function exportContractJsonSchemas(): ContractJsonSchemas {
       ) as Record<string, unknown>,
       CasePackageActionResponse: z.toJSONSchema(
         CasePackageActionResponseSchema,
+      ) as Record<string, unknown>,
+      ProjectCaseSetupStatus: z.toJSONSchema(
+        ProjectCaseSetupStatusSchema,
+      ) as Record<string, unknown>,
+      ProjectCaseOriginError: z.toJSONSchema(
+        ProjectCaseOriginErrorSchema,
+      ) as Record<string, unknown>,
+      ProjectCaseOrigin: z.toJSONSchema(
+        ProjectCaseOriginSchema,
+      ) as Record<string, unknown>,
+      CasePackageInstantiateRequest: z.toJSONSchema(
+        CasePackageInstantiateRequestSchema,
+      ) as Record<string, unknown>,
+      CasePackageInstantiateData: z.toJSONSchema(
+        CasePackageInstantiateDataSchema,
+      ) as Record<string, unknown>,
+      CasePackageInstantiateResponse: z.toJSONSchema(
+        CasePackageInstantiateResponseSchema,
+      ) as Record<string, unknown>,
+      ResumeDraftStatus: z.toJSONSchema(
+        ResumeDraftStatusSchema,
+      ) as Record<string, unknown>,
+      WorkspaceResumeRecord: z.toJSONSchema(
+        WorkspaceResumeRecordSchema,
+      ) as Record<string, unknown>,
+      WorkspaceResumeRecordPutRequest: z.toJSONSchema(
+        WorkspaceResumeRecordPutRequestSchema,
+      ) as Record<string, unknown>,
+      WorkspaceResumeRecordListData: z.toJSONSchema(
+        WorkspaceResumeRecordListDataSchema,
+      ) as Record<string, unknown>,
+      WorkspaceResumeRecordListResponse: z.toJSONSchema(
+        WorkspaceResumeRecordListResponseSchema,
+      ) as Record<string, unknown>,
+      WorkspaceResumeRecordPutResponse: z.toJSONSchema(
+        WorkspaceResumeRecordPutResponseSchema,
       ) as Record<string, unknown>,
     },
   }

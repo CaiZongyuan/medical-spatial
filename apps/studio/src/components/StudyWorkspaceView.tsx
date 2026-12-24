@@ -49,9 +49,11 @@ import type {
   ArtifactRef,
   DraftRecord,
   ExecDecision,
+  HistoryDiffOutput,
   ProjectImportProvenanceRecord,
   SceneCamera3D,
   Vec2,
+  WorkspaceResumeRecord,
 } from "@medical-spatial/contracts"
 import {
   type SurfaceRenderStyle,
@@ -112,6 +114,7 @@ import {
   StudioCommentReviewController,
   type StudioCommentReviewState,
 } from "@/lib/studio-comment-review-controller"
+import type { StudioResumeSnapshot } from "@/lib/studio-resume-sync"
 import {
   formatArtifactRef,
   formatSpacingMm,
@@ -256,6 +259,9 @@ export interface StudyWorkspaceViewProps {
     ctx: StudioPlatformViewContext["study"],
   ) => void
   readonly agentBridgeRef?: React.MutableRefObject<StudioAgentBridgeController | null>
+  readonly initialResumeRecord?: WorkspaceResumeRecord | null
+  readonly initialEntrySceneRef?: ArtifactRef | null
+  readonly onResumeSnapshotChange?: (snapshot: StudioResumeSnapshot) => void
 }
 
 interface SegmentLayerPref {
@@ -365,26 +371,64 @@ export function StudyWorkspaceView({
   onOpenAiModelsSettings,
   onPublishPlatformStudyContext,
   agentBridgeRef,
+  initialResumeRecord = null,
+  initialEntrySceneRef = null,
+  onResumeSnapshotChange,
 }: StudyWorkspaceViewProps) {
-  const [nx, ny, nz] = study.dimensionsXYZ
-  const initialClampedZ = Math.max(0, Math.min(Math.max(0, nz - 1), Math.trunc(sliceIndex)))
+  // Latch the authoritative resume record for this mounted study session so subsequent
+  // background resume-record PUT saves never clear the initial draft notice, stale banner,
+  // or historical @2 linked references before the user explicitly acts on them.
+  const [matchedResumeRecord] = React.useState<WorkspaceResumeRecord | null>(
+    () =>
+      initialResumeRecord &&
+      initialResumeRecord.projectId === study.projectId &&
+      initialResumeRecord.volumeRef.id === study.volumeRef.id
+        ? initialResumeRecord
+        : null,
+  )
+  const resumedViewport = matchedResumeRecord?.viewportState ?? null
 
-  const [viewMode, setViewMode] = React.useState<StudioViewMode>("mpr")
-  const [activePlane, setActivePlane] = React.useState<MprPlane>("axial")
+  const [nx, ny, nz] = study.dimensionsXYZ
+  const initialClampedZ = Math.max(
+    0,
+    Math.min(
+      Math.max(0, nz - 1),
+      Math.trunc(resumedViewport?.crosshairVoxel?.[2] ?? sliceIndex),
+    ),
+  )
+
+  const [viewMode, setViewMode] = React.useState<StudioViewMode>(
+    () => resumedViewport?.layout ?? "mpr",
+  )
+  const [activePlane, setActivePlane] = React.useState<MprPlane>(
+    () => resumedViewport?.activePlane ?? "axial",
+  )
   const [activeTool, setActiveTool] = React.useState<StudioToolId>("crosshair")
-  const [crosshairVoxel, setCrosshairVoxel] = React.useState<[number, number, number]>(() => [
-    Math.floor(nx / 2),
-    Math.floor(ny / 2),
-    initialClampedZ,
-  ])
+  const [crosshairVoxel, setCrosshairVoxel] = React.useState<[number, number, number]>(() =>
+    resumedViewport?.crosshairVoxel
+      ? clampVoxel(study.regularGrid, [
+          resumedViewport.crosshairVoxel[0],
+          resumedViewport.crosshairVoxel[1],
+          resumedViewport.crosshairVoxel[2],
+        ])
+      : [Math.floor(nx / 2), Math.floor(ny / 2), initialClampedZ],
+  )
   const crosshairVoxelRef = React.useRef<[number, number, number]>(crosshairVoxel)
   crosshairVoxelRef.current = crosshairVoxel
-  const [zoom, setZoom] = React.useState<number>(1)
-  const [pan, setPan] = React.useState<[number, number]>([0, 0])
-  const [windowWidth, setWindowWidth] = React.useState<number>(STUDIO_WINDOW_PRESETS[0].width)
-  const [windowLevel, setWindowLevel] = React.useState<number>(STUDIO_WINDOW_PRESETS[0].level)
+  const [zoom, setZoom] = React.useState<number>(() => resumedViewport?.zoom ?? 1)
+  const [pan, setPan] = React.useState<[number, number]>(() =>
+    resumedViewport?.pan ? [resumedViewport.pan[0], resumedViewport.pan[1]] : [0, 0],
+  )
+  const [windowWidth, setWindowWidth] = React.useState<number>(
+    () => resumedViewport?.windowWidth ?? STUDIO_WINDOW_PRESETS[0].width,
+  )
+  const [windowLevel, setWindowLevel] = React.useState<number>(
+    () => resumedViewport?.windowLevel ?? STUDIO_WINDOW_PRESETS[0].level,
+  )
   const [brushRadiusMm, setBrushRadiusMm] = React.useState<number>(6)
-  const [showOverlay, setShowOverlay] = React.useState<boolean>(true)
+  const [showOverlay, setShowOverlay] = React.useState<boolean>(
+    () => resumedViewport?.showOverlay ?? true,
+  )
   const [overlayRenderMode, setOverlayRenderMode] =
     React.useState<MprOverlayRenderMode>(
       () => readStudioSettings().appearance.defaultOverlayMode,
@@ -399,7 +443,29 @@ export function StudyWorkspaceView({
   const hasUnifiedAgentSidebar = Boolean(onToggleAgentSidebar)
   const [inspectorTab, setInspectorTab] = React.useState<
     "layers" | "analysis" | "review" | "drafts"
-  >("layers")
+  >(() => {
+    const mod = matchedResumeRecord?.activeModuleId
+    if (mod === "layers" || mod === "analysis" || mod === "review" || mod === "drafts") {
+      return mod
+    }
+    return "layers"
+  })
+  const [customActiveModuleId, setCustomActiveModuleId] = React.useState<string | null>(
+    () => {
+      const mod = matchedResumeRecord?.activeModuleId ?? null
+      if (
+        mod &&
+        mod !== "layers" &&
+        mod !== "analysis" &&
+        mod !== "review" &&
+        mod !== "drafts"
+      ) {
+        return mod
+      }
+      return null
+    },
+  )
+  const effectiveActiveModuleId = customActiveModuleId ?? inspectorTab
   const [statusPopoverOpen, setStatusPopoverOpen] = React.useState(false)
   const [internalLocalAiSegOpen, setInternalLocalAiSegOpen] = React.useState(false)
   const isLocalAiSegOpen =
@@ -435,7 +501,9 @@ export function StudyWorkspaceView({
   const [isRefreshing, setIsRefreshing] = React.useState(false)
 
   // Support multiple segmentations on the same CT volume (newest-first default, auto-activates newly generated AI segs!)
-  const [selectedSegIdPref, setSelectedSegIdPref] = React.useState<string | null>(null)
+  const [selectedSegIdPref, setSelectedSegIdPref] = React.useState<string | null>(
+    () => matchedResumeRecord?.segmentationRef?.id ?? null,
+  )
   const prevTopSegIdRef = React.useRef<string | null>(study.segmentations[0]?.ref.id ?? null)
   React.useEffect(() => {
     const newestId = study.segmentations[0]?.ref.id ?? null
@@ -466,12 +534,22 @@ export function StudyWorkspaceView({
     }
     return false
   }, [readOnly, availableOperationIds])
-  const [show3DPanel, setShow3DPanel] = React.useState<boolean>(() => Boolean(activeSeg))
-  const [camera3D, setCamera3D] = React.useState<SceneCamera3D>({
-    azimuthRad: -0.65,
-    elevationRad: 0.25,
-    zoomFactor: 1.0,
-  })
+  const [show3DPanel, setShow3DPanel] = React.useState<boolean>(
+    () => resumedViewport?.show3DPanel ?? Boolean(activeSeg),
+  )
+  const [camera3D, setCamera3D] = React.useState<SceneCamera3D>(() =>
+    resumedViewport?.camera3D
+      ? {
+          azimuthRad: resumedViewport.camera3D.azimuthRad,
+          elevationRad: resumedViewport.camera3D.elevationRad,
+          zoomFactor: resumedViewport.camera3D.zoomFactor,
+        }
+      : {
+          azimuthRad: -0.65,
+          elevationRad: 0.25,
+          zoomFactor: 1.0,
+        },
+  )
   const [surfaceStyle, setSurfaceStyle] =
     React.useState<SurfaceRenderStyle>("standard")
   const [surfaceShellOpacityPct, setSurfaceShellOpacityPct] =
@@ -480,6 +558,77 @@ export function StudyWorkspaceView({
   const [sceneNameInput, setSceneNameInput] = React.useState<string>("")
   const [landmarkLabelInput, setLandmarkLabelInput] = React.useState<string>("")
   const [pinnedSceneSegRef, setPinnedSceneSegRef] = React.useState<ArtifactRef | null>(null)
+
+  // Cross-revision resume state (B3): pin @2 first when Core already has @3, never silently jumping revisions!
+  const initialStaleResume = React.useMemo(() => {
+    const pinned = matchedResumeRecord?.segmentationRef ?? null
+    if (!pinned) return null
+    const liveSeg = study.segmentations.find((s) => s.ref.id === pinned.id)
+    const latestRev = Math.max(
+      matchedResumeRecord?.latestSegmentationRevision ?? 0,
+      liveSeg?.ref.revision ?? 0,
+    )
+    if (
+      latestRev > pinned.revision ||
+      (matchedResumeRecord?.revisionStale && latestRev >= pinned.revision)
+    ) {
+      return {
+        pinnedRef: { id: pinned.id, revision: pinned.revision } as ArtifactRef,
+        latestRef: {
+          id: pinned.id,
+          revision: Math.max(latestRev, pinned.revision + 1),
+        } as ArtifactRef,
+      }
+    }
+    return null
+  }, [matchedResumeRecord, study.segmentations])
+
+  const [resumedPinnedSegRef, setResumedPinnedSegRef] =
+    React.useState<ArtifactRef | null>(() =>
+      initialStaleResume
+        ? { ...initialStaleResume.pinnedRef }
+        : matchedResumeRecord?.segmentationRef
+          ? { ...matchedResumeRecord.segmentationRef }
+          : null,
+    )
+  const [switchedLatestSegRef, setSwitchedLatestSegRef] =
+    React.useState<ArtifactRef | null>(null)
+  const [staleBannerDismissed, setStaleBannerDismissed] =
+    React.useState<boolean>(false)
+  const [staleRevisionDiff, setStaleRevisionDiff] = React.useState<{
+    readonly from: ArtifactRef
+    readonly to: ArtifactRef
+    readonly loading: boolean
+    readonly error: string | null
+    readonly result: HistoryDiffOutput | null
+    readonly changedSlices: readonly number[]
+  } | null>(null)
+  const staleDiffAbortRef = React.useRef<AbortController | null>(null)
+
+  React.useEffect(() => {
+    return () => {
+      staleDiffAbortRef.current?.abort()
+    }
+  }, [])
+
+  const resumedLinkedMeshRefs = matchedResumeRecord?.linkedMeshRefs ?? []
+  const resumedLinkedMeasurementRefs =
+    matchedResumeRecord?.linkedMeasurementRefs ?? []
+  const resumedBaselineSegRef = matchedResumeRecord?.segmentationRef ?? null
+
+  const resumedDraftStatusNotice = React.useMemo(() => {
+    const recDraftId = matchedResumeRecord?.draftId
+    if (!recDraftId) return null
+    const liveDraft = study.drafts.find((d) => d.draftId === recDraftId)
+    const status =
+      matchedResumeRecord?.draftStatus ??
+      (liveDraft ? liveDraft.status : "missing")
+    if (status === "open") return null
+    return { draftId: recDraftId, status }
+  }, [matchedResumeRecord, study.drafts])
+  const [resumedDraftNoticeDismissed, setResumedDraftNoticeDismissed] =
+    React.useState(false)
+
   const [allowModelPixelAccess, setAllowModelPixelAccess] = React.useState<boolean>(false)
   const [shareFeedback, setShareFeedback] = React.useState<string | null>(null)
   const [inspectorCollapsed, setInspectorCollapsed] = React.useState<boolean>(
@@ -505,12 +654,19 @@ export function StudyWorkspaceView({
     >
   >({})
   const applyingFromCollabRef = React.useRef(false)
-  const activeDraft = activeDraftId
-    ? (study.drafts.find((d) => d.draftId === activeDraftId) ?? null)
-    : (study.drafts.find((d) => d.status === "open") ?? null)
+  const activeDraft = React.useMemo(() => {
+    if (resumedDraftStatusNotice && activeDraftId === resumedDraftStatusNotice.draftId) {
+      return null
+    }
+    if (activeDraftId) {
+      const found = study.drafts.find((d) => d.draftId === activeDraftId) ?? null
+      return found && found.status === "open" ? found : null
+    }
+    return study.drafts.find((d) => d.status === "open") ?? null
+  }, [activeDraftId, resumedDraftStatusNotice, study.drafts])
 
   const [selectedSegmentPref, setSelectedSegmentPref] = React.useState<string | null>(
-    () => activeSeg?.segments[0]?.segmentId ?? null,
+    () => resumedViewport?.selectedSegmentId ?? activeSeg?.segments[0]?.segmentId ?? null,
   )
   const selectedSegmentId: string | null = activeSeg
     ? selectedSegmentPref && activeSeg.segments.some((s) => s.segmentId === selectedSegmentPref)
@@ -525,6 +681,14 @@ export function StudyWorkspaceView({
         initial[seg.segmentId] = {
           visible: true,
           opacity: seg.segmentNumber === 1 ? 0.36 : 0.72,
+        }
+      }
+    }
+    if (resumedViewport?.segmentAppearance) {
+      for (const item of resumedViewport.segmentAppearance) {
+        initial[item.segmentId] = {
+          visible: item.visible,
+          opacity: item.opacity,
         }
       }
     }
@@ -754,13 +918,26 @@ export function StudyWorkspaceView({
     return () => window.removeEventListener("beforeunload", handleBeforeUnload)
   }, [draftState.hasUnconfirmedChanges])
 
-  // Active segmentation reference reflects latest confirmed draft head (or selected activeSeg when no draft is active)!
-  const effectiveSegRef: ArtifactRef | null = activeDraft
-    ? (draftState.confirmedHead ?? activeDraft.head)
-    : (activeSeg?.ref ?? draftState.confirmedHead ?? null)
+  // Active segmentation reference respects resumed pinned revision (@2 before switching to @3),
+  // explicit switch to latest (@3), latest confirmed draft head, or selected activeSeg!
+  const effectiveSegRef: ArtifactRef | null = resumedPinnedSegRef
+    ? resumedPinnedSegRef
+    : switchedLatestSegRef
+      ? switchedLatestSegRef
+      : activeDraft
+        ? (draftState.confirmedHead ?? activeDraft.head)
+        : (activeSeg?.ref ?? draftState.confirmedHead ?? null)
 
   // Display segmentation reference may show a pinned historical scene revision without mutating the active draft!
   const displayedSegRef: ArtifactRef | null = pinnedSceneSegRef ?? effectiveSegRef
+
+  const resumedLinkedBaselineIsHistorical = Boolean(
+    resumedBaselineSegRef &&
+      effectiveSegRef &&
+      isArtifactRefHistorical(resumedBaselineSegRef, effectiveSegRef) &&
+      (resumedLinkedMeshRefs.length > 0 ||
+        resumedLinkedMeasurementRefs.length > 0),
+  )
 
   // MS-31 Spatial Quantitative Volume, Formal 3D Surface & Saved Scenes Controller
   const spatialController = React.useMemo(
@@ -771,7 +948,8 @@ export function StudyWorkspaceView({
         projectId: study.projectId,
         volumeRef: study.volumeRef,
         grid: study.regularGrid,
-        initialSourceRef: activeDraft?.head ?? activeSeg?.ref ?? null,
+        initialSourceRef:
+        resumedPinnedSegRef ?? activeDraft?.head ?? activeSeg?.ref ?? null,
       }),
     // Recreate ONLY when study / client / workspaceId changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2400,6 +2578,107 @@ export function StudyWorkspaceView({
     [spatialController, updateCrosshair, effectiveSegRef],
   )
 
+  // Auto-apply initial display scene on first open of an instantiated case project (when no resume record exists yet)
+  const appliedEntrySceneRef = React.useRef<string | null>(null)
+  React.useEffect(() => {
+    if (matchedResumeRecord || !initialEntrySceneRef) return
+    const key = `${initialEntrySceneRef.id}@${initialEntrySceneRef.revision}`
+    if (appliedEntrySceneRef.current === key) return
+    appliedEntrySceneRef.current = key
+    void handleReopenScene(initialEntrySceneRef)
+  }, [handleReopenScene, initialEntrySceneRef, matchedResumeRecord])
+
+  // Report authoritative resume snapshot changes to parent (debounced & skipped in readOnly by App.tsx)
+  React.useEffect(() => {
+    if (!onResumeSnapshotChange || isReadOnly) return
+    const mergeUniqueRefs = (
+      primary: readonly ArtifactRef[],
+      secondary: readonly ArtifactRef[],
+    ): ArtifactRef[] => {
+      const merged: ArtifactRef[] = []
+      const seen = new Set<string>()
+      for (const ref of [...primary, ...secondary]) {
+        const key = `${ref.id}@${ref.revision}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          merged.push(ref)
+        }
+      }
+      return merged
+    }
+    const mergedMeshRefs = mergeUniqueRefs(
+      spatialState.meshes.map((m) => m.meshRef),
+      resumedLinkedMeshRefs,
+    )
+    const mergedMeasRefs = mergeUniqueRefs(
+      spatialState.measurements.map((m) => m.measurementRef),
+      resumedLinkedMeasurementRefs,
+    )
+
+    onResumeSnapshotChange({
+      workspaceId,
+      projectId: study.projectId,
+      volumeRef: study.volumeRef,
+      segmentationRef: displayedSegRef,
+      draftId: draftState.draftId ?? activeDraft?.draftId ?? null,
+      draftHeadRevision:
+        draftState.confirmedHead?.revision ?? activeDraft?.head.revision ?? null,
+      activeModuleId: effectiveActiveModuleId,
+      viewportState: {
+        layout: viewMode,
+        show3DPanel,
+        activePlane,
+        crosshairVoxel: [
+          crosshairVoxel[0],
+          crosshairVoxel[1],
+          crosshairVoxel[2],
+        ],
+        zoom,
+        pan: [pan[0], pan[1]],
+        windowWidth,
+        windowLevel,
+        showOverlay,
+        selectedSegmentId,
+        camera3D: { ...camera3D },
+        segmentAppearance: segmentLayers.map((l) => ({
+          segmentId: l.segmentId,
+          visible: l.visible,
+          opacity: l.opacity,
+        })),
+      },
+      linkedMeshRefs: mergedMeshRefs,
+      linkedMeasurementRefs: mergedMeasRefs,
+    })
+  }, [
+    activeDraft?.draftId,
+    activeDraft?.head.revision,
+    activePlane,
+    camera3D,
+    crosshairVoxel,
+    displayedSegRef,
+    draftState.confirmedHead?.revision,
+    draftState.draftId,
+    effectiveActiveModuleId,
+    isReadOnly,
+    onResumeSnapshotChange,
+    pan,
+    resumedLinkedMeasurementRefs,
+    resumedLinkedMeshRefs,
+    segmentLayers,
+    selectedSegmentId,
+    show3DPanel,
+    showOverlay,
+    spatialState.measurements,
+    spatialState.meshes,
+    study.projectId,
+    study.volumeRef,
+    viewMode,
+    windowLevel,
+    windowWidth,
+    workspaceId,
+    zoom,
+  ])
+
   const activePresetId =
     STUDIO_WINDOW_PRESETS.find((p) => p.width === windowWidth && p.level === windowLevel)?.id ??
     "custom"
@@ -2945,22 +3224,127 @@ export function StudyWorkspaceView({
     [commentReviewController],
   )
 
+  const handleOpenStaleRevisionDiff = React.useCallback(async () => {
+    if (!initialStaleResume) return
+    staleDiffAbortRef.current?.abort()
+    const controller = new AbortController()
+    staleDiffAbortRef.current = controller
+    const { pinnedRef, latestRef } = initialStaleResume
+    setStaleRevisionDiff({
+      from: pinnedRef,
+      to: latestRef,
+      loading: true,
+      error: null,
+      result: null,
+      changedSlices: [],
+    })
+    try {
+      const pc = client.projects.open(study.projectId, { workspaceId })
+      const diff = await pc.history.diff({
+        from: pinnedRef,
+        to: latestRef,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || !mountedRef.current) return
+      const changedSlices = Array.from(
+        new Set(diff.segments.flatMap((s) => s.changedSlices)),
+      ).sort((a, b) => a - b)
+      setStaleRevisionDiff({
+        from: pinnedRef,
+        to: latestRef,
+        loading: false,
+        error: null,
+        result: diff,
+        changedSlices,
+      })
+      if (changedSlices.length > 0) {
+        const firstSlice = changedSlices[0]!
+        const nextVoxel = withSliceIndexForPlane(
+          study.regularGrid,
+          crosshairVoxelRef.current,
+          "axial",
+          firstSlice,
+        )
+        setActivePlane("axial")
+        setCrosshairVoxel(nextVoxel)
+        onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+      }
+      setLiveAnnouncement(
+        `已加载修订差异 ${formatArtifactRef(pinnedRef)} → ${formatArtifactRef(latestRef)}`,
+      )
+    } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return
+      setStaleRevisionDiff({
+        from: pinnedRef,
+        to: latestRef,
+        loading: false,
+        error: toStudioDiagnosticError(err, "加载修订差异失败。").message,
+        result: null,
+        changedSlices: [],
+      })
+    }
+  }, [
+    client,
+    initialStaleResume,
+    onSliceChange,
+    study.projectId,
+    study.regularGrid,
+    study.volumeRef.id,
+    workspaceId,
+  ])
+
+  const handleSwitchToLatestRevision = React.useCallback(() => {
+    if (!initialStaleResume) return
+    const { latestRef } = initialStaleResume
+    staleDiffAbortRef.current?.abort()
+    setStaleRevisionDiff(null)
+    setResumedPinnedSegRef(null)
+    setPinnedSceneSegRef(null)
+    setSelectedSegIdPref(latestRef.id)
+    setSwitchedLatestSegRef({ ...latestRef })
+    setStaleBannerDismissed(true)
+    setLiveAnnouncement(`已切换至最新修订 ${formatArtifactRef(latestRef)}`)
+  }, [initialStaleResume])
+
+  const handleKeepPinnedRevision = React.useCallback(() => {
+    setStaleBannerDismissed(true)
+    if (initialStaleResume) {
+      setLiveAnnouncement(
+        `继续查看修订 ${formatArtifactRef(initialStaleResume.pinnedRef)}`,
+      )
+    }
+  }, [initialStaleResume])
+
   const reviewDiffOverlaySpec = React.useMemo<ReviewDiffOverlaySpec | null>(() => {
     const activeDiff = commentReviewState.activeReviewDiff
-    if (!activeDiff) return null
-    const segIds =
-      activeDiff.item.allSegments.length > 0
-        ? activeDiff.item.allSegments.map((s) => s.segmentId)
-        : activeDiff.item.targetSegments.length > 0
-          ? activeDiff.item.targetSegments.map((s) => s.segmentId)
-          : activeSeg?.segments.map((s) => s.segmentId) ?? []
-    return {
-      baselineRef: activeDiff.item.review.comparisonBaseline,
-      candidateRef: activeDiff.item.review.candidate,
-      segmentIds: segIds,
-      mode: activeDiff.spacePeekingBaseline ? "baseline" : activeDiff.overlayMode,
+    if (activeDiff) {
+      const segIds =
+        activeDiff.item.allSegments.length > 0
+          ? activeDiff.item.allSegments.map((s) => s.segmentId)
+          : activeDiff.item.targetSegments.length > 0
+            ? activeDiff.item.targetSegments.map((s) => s.segmentId)
+            : activeSeg?.segments.map((s) => s.segmentId) ?? []
+      return {
+        baselineRef: activeDiff.item.review.comparisonBaseline,
+        candidateRef: activeDiff.item.review.candidate,
+        segmentIds: segIds,
+        mode: activeDiff.spacePeekingBaseline ? "baseline" : activeDiff.overlayMode,
+      }
     }
-  }, [commentReviewState.activeReviewDiff, activeSeg])
+    if (staleRevisionDiff) {
+      const segIds =
+        staleRevisionDiff.result?.segments.map((s) => s.segmentId) ??
+        activeSeg?.segments.map((s) => s.segmentId) ??
+        []
+      return {
+        baselineRef: staleRevisionDiff.from,
+        candidateRef: staleRevisionDiff.to,
+        segmentIds: segIds,
+        mode: "diff",
+      }
+    }
+    return null
+  }, [commentReviewState.activeReviewDiff, staleRevisionDiff, activeSeg])
 
   const sideBySideBaselineOverlaySpec = React.useMemo<ReviewDiffOverlaySpec | null>(() => {
     if (!reviewDiffOverlaySpec) return null
@@ -4613,6 +4997,175 @@ export function StudyWorkspaceView({
           </Alert>
         ) : null}
 
+        {/* Resumed Non-Open Draft Notice (placed cleanly outside canvas) */}
+        {resumedDraftStatusNotice && !resumedDraftNoticeDismissed ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs"
+            data-testid="resume-draft-status-notice"
+            data-draft-status={resumedDraftStatusNotice.status}
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangleIcon className="size-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              <span>
+                上次关联草稿 <strong className="font-mono">{resumedDraftStatusNotice.draftId}</strong>{" "}
+                {resumedDraftStatusNotice.status === "submitted"
+                  ? "已提交审核，当前为只读查看；如需继续编辑请创建新草稿。"
+                  : resumedDraftStatusNotice.status === "closed"
+                    ? "已关闭，当前为只读查看；如需继续编辑请创建新草稿。"
+                    : "已不存在，当前已切换为只读查看基线。"}
+              </span>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => setResumedDraftNoticeDismissed(true)}
+            >
+              知道了
+            </Button>
+          </div>
+        ) : null}
+
+        {/* Cross-Revision Stale Resume Banner (B3: opens @2 first, placed cleanly OUTSIDE canvas!) */}
+        {initialStaleResume && !staleBannerDismissed && resumedPinnedSegRef ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-1.5 text-xs"
+            data-testid="stale-revision-resume-banner"
+          >
+            <div className="flex items-center gap-2">
+              <HistoryIcon className="size-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <span>
+                当前正在查看修订{" "}
+                <strong className="font-mono">@{initialStaleResume.pinnedRef.revision}</strong>
+                ，已有更新修订{" "}
+                <strong className="font-mono">@{initialStaleResume.latestRef.revision}</strong>
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={staleRevisionDiff?.loading === true}
+                onClick={() => void handleOpenStaleRevisionDiff()}
+                data-testid="stale-revision-diff-btn"
+              >
+                {staleRevisionDiff?.loading ? "加载差异中…" : "查看差异"}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                onClick={handleSwitchToLatestRevision}
+                data-testid="stale-revision-switch-latest-btn"
+              >
+                切换到 @{initialStaleResume.latestRef.revision}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={handleKeepPinnedRevision}
+                data-testid="stale-revision-keep-btn"
+              >
+                继续使用 @{initialStaleResume.pinnedRef.revision}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Cross-Revision Diff Comparison Strip (outside canvas) */}
+        {staleRevisionDiff ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs"
+            data-testid="stale-revision-diff-panel"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <GitBranchIcon className="size-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+              <span className="font-medium">
+                修订差异对照：
+                <strong className="font-mono">
+                  {formatArtifactRef(staleRevisionDiff.from)} → {formatArtifactRef(staleRevisionDiff.to)}
+                </strong>
+              </span>
+              {staleRevisionDiff.loading ? (
+                <span className="text-muted-foreground">正在计算差异…</span>
+              ) : staleRevisionDiff.error ? (
+                <span className="text-destructive">{staleRevisionDiff.error}</span>
+              ) : staleRevisionDiff.result ? (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  变更切片 {staleRevisionDiff.changedSlices.length} 层 · 新增 +
+                  {staleRevisionDiff.result.totals.addedVoxels} / 移除 -
+                  {staleRevisionDiff.result.totals.removedVoxels} 体素
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {staleRevisionDiff.changedSlices.slice(0, 4).map((z) => (
+                <Button
+                  key={z}
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="h-5 px-1.5 font-mono text-[10px]"
+                  onClick={() => {
+                    const nextVoxel = withSliceIndexForPlane(
+                      study.regularGrid,
+                      crosshairVoxelRef.current,
+                      "axial",
+                      z,
+                    )
+                    setActivePlane("axial")
+                    setCrosshairVoxel(nextVoxel)
+                    onSliceChange(study.projectId, study.volumeRef.id, nextVoxel[2])
+                  }}
+                >
+                  Z={z + 1}
+                </Button>
+              ))}
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                data-testid="stale-revision-diff-close-btn"
+                onClick={() => {
+                  staleDiffAbortRef.current?.abort()
+                  setStaleRevisionDiff(null)
+                }}
+              >
+                关闭对比
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Historical Linked Baseline Notice when switched to newer revision (@3) with @2-bound measurements/surfaces */}
+        {resumedLinkedBaselineIsHistorical && resumedBaselineSegRef ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-1.5 text-xs"
+            data-testid="resumed-historical-artifacts-strip"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                variant="outline"
+                className="h-4 border-amber-500/60 bg-amber-500/20 px-1.5 text-[10px] text-amber-800 dark:text-amber-300"
+                data-testid="historical-revision-badge"
+              >
+                历史版本
+              </Badge>
+              <span>
+                以下关联成果仍基于旧修订{" "}
+                <strong className="font-mono">{formatArtifactRef(resumedBaselineSegRef)}</strong>：
+                {resumedLinkedMeasurementRefs.length > 0
+                  ? ` 测量 ${resumedLinkedMeasurementRefs.map(formatArtifactRef).join(", ")}`
+                  : ""}
+                {resumedLinkedMeshRefs.length > 0
+                  ? ` 3D 表面 ${resumedLinkedMeshRefs.map(formatArtifactRef).join(", ")}`
+                  : ""}
+              </span>
+            </div>
+          </div>
+        ) : null}
+
         {/* Reopened Historical Scene Banner (if viewing pinned older revision from Scene without mutating live draft) */}
         {pinnedSceneSegRef && spatialState.activeSceneRestoredInfo ? (
           <div
@@ -5197,7 +5750,10 @@ export function StudyWorkspaceView({
                   aria-label={tab.title}
                   title={tab.title}
                   data-testid={`inspector-rail-tab-${tab.id}`}
-                  onClick={() => setInspectorTab(tab.id)}
+                  onClick={() => {
+                    setCustomActiveModuleId(null)
+                    setInspectorTab(tab.id)
+                  }}
                   className={`relative flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
                     active
                       ? "bg-background text-foreground shadow-xs"
@@ -5987,7 +6543,7 @@ export function StudyWorkspaceView({
                             <Badge
                               variant="outline"
                               className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[10px] text-amber-800 dark:text-amber-300"
-                              data-testid="volume-historical-badge"
+                              data-testid="historical-revision-badge"
                             >
                               历史版本
                             </Badge>
@@ -6164,6 +6720,7 @@ export function StudyWorkspaceView({
                               <Badge
                                 variant="outline"
                                 className="h-4 border-amber-500/60 bg-amber-500/20 px-1 text-[9px] text-amber-800 dark:text-amber-300"
+                                data-testid="historical-revision-badge"
                               >
                                 历史版本
                               </Badge>
@@ -6223,6 +6780,7 @@ export function StudyWorkspaceView({
                           </span>
                           <Badge
                             variant={hist ? "outline" : "secondary"}
+                            data-testid={hist ? "historical-revision-badge" : undefined}
                             className={`h-4 px-1 text-[9px] ${
                               hist
                                 ? "border-amber-500/60 bg-amber-500/20 text-amber-800 dark:text-amber-300"

@@ -1038,8 +1038,8 @@ describe("MS-43 Live View-Share Authorization & viewer.snapshot API (Real Core H
       "VIEW_SHARE_EXPIRED_OR_CONSUMED",
     )
 
-    // Verify SQLite schema version stayed strictly at v10 (zero schema bump for ephemeral view-share state!)
+    // Verify SQLite schema version stayed strictly at current version (zero schema bump for ephemeral view-share state!)
     const wsInspect = await adminClient.workspaceInspect()
-    expect(wsInspect.workspace.sqlite.schemaUserVersion).toBe(10)
+    expect(wsInspect.workspace.sqlite.schemaUserVersion).toBe(11)
   }, 60_000)
 })

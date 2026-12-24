@@ -233,6 +233,16 @@ import {
   WorkspaceEventSchema,
   type WorkspaceInfo,
   WorkspaceInfoSchema,
+  type ProjectCaseOrigin,
+  type ProjectCaseOriginError,
+  ProjectCaseOriginSchema,
+  type ProjectCaseSetupStatus,
+  type ResumeDraftStatus,
+  type SceneViewportState,
+  SceneViewportStateSchema,
+  type WorkspaceResumeRecord,
+  WorkspaceResumeRecordSchema,
+  sanitizePublicMessage,
 } from "@medical-spatial/contracts"
 import {
   SpatialValidationError,
@@ -972,6 +982,44 @@ export interface CreateProjectIdempotentResult {
   project: ProjectRecord
   receipt: OperationReceipt
   replayed: boolean
+}
+
+export interface UpsertProjectCaseOriginInput {
+  readonly projectId: string
+  readonly caseId: string
+  readonly caseVersion: string
+  readonly manifestSha256: string
+  readonly creationRequestKey: string
+  readonly setupStatus: ProjectCaseSetupStatus
+  readonly ctImportIdempotencyKey?: string | null
+  readonly segImportIdempotencyKey?: string | null
+  readonly sceneInitIdempotencyKey?: string | null
+  readonly studyRef?: ArtifactRef | null
+  readonly volumeRef?: ArtifactRef | null
+  readonly segmentationRef?: ArtifactRef | null
+  readonly sceneRef?: ArtifactRef | null
+  readonly segmentNumberMap?: Readonly<Record<string, string>>
+  readonly lastError?: ProjectCaseOriginError | null
+}
+
+export interface UpsertWorkspaceResumeRecordInput {
+  readonly actorId: string
+  readonly projectId: string
+  readonly volumeRef: ArtifactRef
+  readonly segmentationRef?: ArtifactRef | null
+  readonly draftId?: string | null
+  readonly draftHeadRevision?: number | null
+  readonly activeModuleId?: string | null
+  readonly viewportState?: SceneViewportState | null
+  readonly linkedMeshRefs?: readonly ArtifactRef[]
+  readonly linkedMeasurementRefs?: readonly ArtifactRef[]
+}
+
+export interface ListWorkspaceResumeRecordsOptions {
+  readonly actorId: string
+  readonly allowedProjectIds?: readonly string[]
+  readonly projectId?: string
+  readonly limit?: number
 }
 
 export interface CreateDraftInput {
@@ -1986,6 +2034,7 @@ export class WorkspaceStore {
       workspaceId: this.workspaceId,
       projectId,
       name,
+      caseOrigin: null,
       createdAt: now,
       updatedAt: now,
     })
@@ -2000,6 +2049,43 @@ export class WorkspaceStore {
       projectId: safeId,
       name: name?.trim() || safeId,
     })
+  }
+
+  renameProject(projectId: string, name: string): ProjectRecord {
+    this.assertOpen()
+    const safeId = assertSafeSegment(projectId, "projectId")
+    const trimmed = name.trim()
+    if (!trimmed) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        "Project name must be a non-empty string.",
+        { details: { field: "name" } },
+      )
+    }
+    const existing = this.getProject(safeId)
+    if (!existing) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Project "${safeId}" does not exist in workspace "${this.workspaceId}".`,
+        { details: { workspaceId: this.workspaceId, projectId: safeId } },
+      )
+    }
+    const now = this.nowFn()
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      this.db
+        .prepare("UPDATE projects SET name = ?, updated_at = ? WHERE project_id = ?")
+        .run(trimmed, now, safeId)
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      throw err
+    }
+    return this.getProject(safeId)!
   }
 
   getProject(projectId: string): ProjectRecord | null {
@@ -2022,6 +2108,7 @@ export class WorkspaceStore {
       workspaceId: this.workspaceId,
       projectId: row.project_id,
       name: row.name,
+      caseOrigin: this.getProjectCaseOrigin(row.project_id),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     })
@@ -2045,6 +2132,7 @@ export class WorkspaceStore {
         workspaceId: this.workspaceId,
         projectId: row.project_id,
         name: row.name,
+        caseOrigin: this.getProjectCaseOrigin(row.project_id),
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       }),
@@ -2141,6 +2229,7 @@ export class WorkspaceStore {
         name: row.name,
         artifactCount: row.artifact_count,
         entrySceneRef: this.getProjectEntrySceneRef(row.project_id),
+        caseOrigin: this.getProjectCaseOrigin(row.project_id),
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       }),
@@ -2269,6 +2358,7 @@ export class WorkspaceStore {
         workspaceId: this.workspaceId,
         projectId,
         name,
+        caseOrigin: null,
         createdAt: now,
         updatedAt: now,
       })
@@ -24776,5 +24866,716 @@ export class WorkspaceStore {
         { cause: err, details: { projectId: localProjectId } },
       )
     }
+  }
+
+  // --- v11: Case Project Origins & Cross-Port Authoritative Resume Records (B3) ---
+
+  private static readonly CASE_ORIGIN_SELECT_COLS = `project_id, workspace_id, case_id, case_version, manifest_sha256,
+                creation_request_key, setup_status,
+                ct_import_idempotency_key, seg_import_idempotency_key, scene_init_idempotency_key,
+                study_artifact_id, study_revision,
+                volume_artifact_id, volume_revision,
+                segmentation_artifact_id, segmentation_revision,
+                scene_artifact_id, scene_revision,
+                segment_number_map_json, last_error_code, last_error_message,
+                created_at, updated_at`
+
+  private static readonly RESUME_RECORD_SELECT_COLS = `workspace_id, actor_id, project_id, volume_artifact_id, volume_revision,
+                segmentation_artifact_id, segmentation_revision,
+                draft_id, draft_head_revision, active_module_id,
+                viewport_state_json, linked_mesh_refs_json, linked_measurement_refs_json,
+                updated_at`
+
+  private hydrateProjectCaseOriginRow(row: {
+    project_id: string
+    workspace_id: string
+    case_id: string
+    case_version: string
+    manifest_sha256: string
+    creation_request_key: string
+    setup_status: string
+    ct_import_idempotency_key: string | null
+    seg_import_idempotency_key: string | null
+    scene_init_idempotency_key: string | null
+    study_artifact_id: string | null
+    study_revision: number | null
+    volume_artifact_id: string | null
+    volume_revision: number | null
+    segmentation_artifact_id: string | null
+    segmentation_revision: number | null
+    scene_artifact_id: string | null
+    scene_revision: number | null
+    segment_number_map_json: string | null
+    last_error_code: string | null
+    last_error_message: string | null
+    created_at: string
+    updated_at: string
+  }): ProjectCaseOrigin {
+    let segmentNumberMap: Record<string, string> = {}
+    if (row.segment_number_map_json) {
+      try {
+        const parsed = JSON.parse(row.segment_number_map_json) as unknown
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          segmentNumberMap = parsed as Record<string, string>
+        }
+      } catch {
+        segmentNumberMap = {}
+      }
+    }
+    const toRef = (
+      id: string | null,
+      revision: number | null,
+    ): ArtifactRef | null =>
+      id && typeof revision === "number" && revision >= 1
+        ? { id, revision }
+        : null
+    const lastError =
+      row.last_error_code && row.last_error_message
+        ? {
+            code: sanitizePublicMessage(row.last_error_code, "INTERNAL_ERROR"),
+            message: sanitizePublicMessage(
+              row.last_error_message,
+              "Case project setup failed.",
+            ),
+          }
+        : null
+
+    return ProjectCaseOriginSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: row.workspace_id,
+      projectId: row.project_id,
+      caseId: row.case_id,
+      caseVersion: row.case_version,
+      manifestSha256: row.manifest_sha256,
+      creationRequestKey: row.creation_request_key,
+      setupStatus: row.setup_status,
+      ctImportIdempotencyKey: row.ct_import_idempotency_key,
+      segImportIdempotencyKey: row.seg_import_idempotency_key,
+      sceneInitIdempotencyKey: row.scene_init_idempotency_key,
+      studyRef: toRef(row.study_artifact_id, row.study_revision),
+      volumeRef: toRef(row.volume_artifact_id, row.volume_revision),
+      segmentationRef: toRef(
+        row.segmentation_artifact_id,
+        row.segmentation_revision,
+      ),
+      sceneRef: toRef(row.scene_artifact_id, row.scene_revision),
+      segmentNumberMap,
+      lastError,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })
+  }
+
+  getProjectCaseOrigin(projectId: string): ProjectCaseOrigin | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) return null
+    const row = this.db
+      .prepare(
+        `SELECT ${WorkspaceStore.CASE_ORIGIN_SELECT_COLS}
+         FROM project_case_origins
+         WHERE workspace_id = ? AND project_id = ?`,
+      )
+      .get(this.workspaceId, projectId) as
+      | Parameters<WorkspaceStore["hydrateProjectCaseOriginRow"]>[0]
+      | undefined
+    return row ? this.hydrateProjectCaseOriginRow(row) : null
+  }
+
+  getProjectCaseOriginByRequestKey(
+    creationRequestKey: string,
+  ): ProjectCaseOrigin | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) return null
+    const key = creationRequestKey.trim()
+    if (!key) return null
+    const row = this.db
+      .prepare(
+        `SELECT ${WorkspaceStore.CASE_ORIGIN_SELECT_COLS}
+         FROM project_case_origins
+         WHERE workspace_id = ? AND creation_request_key = ?`,
+      )
+      .get(this.workspaceId, key) as
+      | Parameters<WorkspaceStore["hydrateProjectCaseOriginRow"]>[0]
+      | undefined
+    return row ? this.hydrateProjectCaseOriginRow(row) : null
+  }
+
+  listProjectCaseOriginsByCase(
+    caseId: string,
+    caseVersion?: string,
+  ): ProjectCaseOrigin[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) return []
+    const sql = caseVersion
+      ? `SELECT ${WorkspaceStore.CASE_ORIGIN_SELECT_COLS}
+         FROM project_case_origins
+         WHERE workspace_id = ? AND case_id = ? AND case_version = ?
+         ORDER BY updated_at DESC, project_id ASC`
+      : `SELECT ${WorkspaceStore.CASE_ORIGIN_SELECT_COLS}
+         FROM project_case_origins
+         WHERE workspace_id = ? AND case_id = ?
+         ORDER BY updated_at DESC, project_id ASC`
+    const rows = (
+      caseVersion
+        ? this.db.prepare(sql).all(this.workspaceId, caseId, caseVersion)
+        : this.db.prepare(sql).all(this.workspaceId, caseId)
+    ) as Array<Parameters<WorkspaceStore["hydrateProjectCaseOriginRow"]>[0]>
+    return rows.map((row) => this.hydrateProjectCaseOriginRow(row))
+  }
+
+  countProjectsByCaseOrigin(
+    caseId: string,
+    caseVersion?: string,
+    allowedProjectIds?: readonly string[],
+  ): number {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) return 0
+    if (allowedProjectIds !== undefined && allowedProjectIds.length === 0) {
+      return 0
+    }
+    const clauses = ["workspace_id = ?", "case_id = ?"]
+    const params: Array<string | number> = [this.workspaceId, caseId]
+    if (caseVersion) {
+      clauses.push("case_version = ?")
+      params.push(caseVersion)
+    }
+    if (allowedProjectIds && allowedProjectIds.length > 0) {
+      const ph = allowedProjectIds.map(() => "?").join(", ")
+      clauses.push(`project_id IN (${ph})`)
+      params.push(...allowedProjectIds)
+    }
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM project_case_origins WHERE ${clauses.join(" AND ")}`,
+      )
+      .get(...params) as { cnt?: number } | undefined
+    return row?.cnt ?? 0
+  }
+
+  upsertProjectCaseOrigin(
+    input: UpsertProjectCaseOriginInput,
+  ): ProjectCaseOrigin {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        "project_case_origins requires workspace schema version >= 11.",
+      )
+    }
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const caseId = assertSafeSegment(input.caseId, "caseId")
+    const caseVersion = assertSafeSegment(input.caseVersion, "caseVersion")
+    const creationRequestKey = assertSafeSegment(
+      input.creationRequestKey,
+      "creationRequestKey",
+    )
+
+    const sanitizedError = input.lastError
+      ? {
+          code: sanitizePublicMessage(input.lastError.code, "INTERNAL_ERROR"),
+          message: sanitizePublicMessage(
+            input.lastError.message,
+            "Case project setup failed.",
+          ),
+        }
+      : null
+
+    const now = this.nowFn()
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      const projRow = this.db
+        .prepare("SELECT project_id FROM projects WHERE project_id = ?")
+        .get(projectId) as { project_id: string } | undefined
+      if (!projRow) {
+        throw new CoreStoreError(
+          "RESOURCE_NOT_FOUND",
+          `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+          { details: { workspaceId: this.workspaceId, projectId } },
+        )
+      }
+
+      const keyConflict = this.db
+        .prepare(
+          `SELECT project_id FROM project_case_origins
+           WHERE workspace_id = ? AND creation_request_key = ?`,
+        )
+        .get(this.workspaceId, creationRequestKey) as
+        | { project_id: string }
+        | undefined
+      if (keyConflict && keyConflict.project_id !== projectId) {
+        throw new CoreStoreError(
+          "IDEMPOTENCY_CONFLICT",
+          `creationRequestKey "${creationRequestKey}" is already bound to project "${keyConflict.project_id}".`,
+          {
+            details: {
+              creationRequestKey,
+              existingProjectId: keyConflict.project_id,
+              requestedProjectId: projectId,
+            },
+          },
+        )
+      }
+
+      const existing = this.db
+        .prepare(
+          "SELECT created_at FROM project_case_origins WHERE workspace_id = ? AND project_id = ?",
+        )
+        .get(this.workspaceId, projectId) as { created_at: string } | undefined
+      const createdAt = existing?.created_at ?? now
+
+      const segMapJson = JSON.stringify(input.segmentNumberMap ?? {})
+
+      this.db
+        .prepare(
+          `INSERT INTO project_case_origins (
+            project_id, workspace_id, case_id, case_version, manifest_sha256,
+            creation_request_key, setup_status,
+            ct_import_idempotency_key, seg_import_idempotency_key, scene_init_idempotency_key,
+            study_artifact_id, study_revision,
+            volume_artifact_id, volume_revision,
+            segmentation_artifact_id, segmentation_revision,
+            scene_artifact_id, scene_revision,
+            segment_number_map_json, last_error_code, last_error_message,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(project_id) DO UPDATE SET
+            case_id = excluded.case_id,
+            case_version = excluded.case_version,
+            manifest_sha256 = excluded.manifest_sha256,
+            creation_request_key = excluded.creation_request_key,
+            setup_status = excluded.setup_status,
+            ct_import_idempotency_key = excluded.ct_import_idempotency_key,
+            seg_import_idempotency_key = excluded.seg_import_idempotency_key,
+            scene_init_idempotency_key = excluded.scene_init_idempotency_key,
+            study_artifact_id = excluded.study_artifact_id,
+            study_revision = excluded.study_revision,
+            volume_artifact_id = excluded.volume_artifact_id,
+            volume_revision = excluded.volume_revision,
+            segmentation_artifact_id = excluded.segmentation_artifact_id,
+            segmentation_revision = excluded.segmentation_revision,
+            scene_artifact_id = excluded.scene_artifact_id,
+            scene_revision = excluded.scene_revision,
+            segment_number_map_json = excluded.segment_number_map_json,
+            last_error_code = excluded.last_error_code,
+            last_error_message = excluded.last_error_message,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          projectId,
+          this.workspaceId,
+          caseId,
+          caseVersion,
+          input.manifestSha256,
+          creationRequestKey,
+          input.setupStatus,
+          input.ctImportIdempotencyKey ?? null,
+          input.segImportIdempotencyKey ?? null,
+          input.sceneInitIdempotencyKey ?? null,
+          input.studyRef?.id ?? null,
+          input.studyRef?.revision ?? null,
+          input.volumeRef?.id ?? null,
+          input.volumeRef?.revision ?? null,
+          input.segmentationRef?.id ?? null,
+          input.segmentationRef?.revision ?? null,
+          input.sceneRef?.id ?? null,
+          input.sceneRef?.revision ?? null,
+          segMapJson,
+          sanitizedError?.code ?? null,
+          sanitizedError?.message ?? null,
+          createdAt,
+          now,
+        )
+
+      this.db
+        .prepare("UPDATE projects SET updated_at = ? WHERE project_id = ?")
+        .run(now, projectId)
+
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist project case origin checkpoint.",
+        { cause: err, details: { projectId } },
+      )
+    }
+
+    return this.getProjectCaseOrigin(projectId)!
+  }
+
+  getJobByIdempotencyKey(params: {
+    readonly projectId: string
+    readonly actorId: string
+    readonly operationName: string
+    readonly idempotencyKey: string
+  }): JobRecord | null {
+    this.assertOpen()
+    if (this.schemaUserVersion < 3) return null
+    const row = this.db
+      .prepare(
+        `SELECT ${this.getJobSelectColumns()}
+         FROM jobs
+         WHERE workspace_id = ?
+           AND project_id = ?
+           AND actor_id = ?
+           AND operation_name = ?
+           AND idempotency_key = ?`,
+      )
+      .get(
+        this.workspaceId,
+        params.projectId,
+        params.actorId,
+        params.operationName,
+        params.idempotencyKey,
+      ) as RawJobRow | undefined
+    return row ? this.hydrateJobRow(row) : null
+  }
+
+  private hydrateWorkspaceResumeRecordRow(row: {
+    workspace_id: string
+    actor_id: string
+    project_id: string
+    volume_artifact_id: string
+    volume_revision: number
+    segmentation_artifact_id: string | null
+    segmentation_revision: number | null
+    draft_id: string | null
+    draft_head_revision: number | null
+    active_module_id: string | null
+    viewport_state_json: string | null
+    linked_mesh_refs_json: string | null
+    linked_measurement_refs_json: string | null
+    updated_at: string
+  }): WorkspaceResumeRecord {
+    const segmentationRef: ArtifactRef | null =
+      row.segmentation_artifact_id &&
+      typeof row.segmentation_revision === "number" &&
+      row.segmentation_revision >= 1
+        ? {
+            id: row.segmentation_artifact_id,
+            revision: row.segmentation_revision,
+          }
+        : null
+
+    let viewportState: SceneViewportState | null = null
+    if (row.viewport_state_json) {
+      try {
+        const parsed = SceneViewportStateSchema.safeParse(
+          JSON.parse(row.viewport_state_json),
+        )
+        viewportState = parsed.success ? parsed.data : null
+      } catch {
+        viewportState = null
+      }
+    }
+
+    const parseRefArray = (raw: string | null): ArtifactRef[] => {
+      if (!raw) return []
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        if (!Array.isArray(parsed)) return []
+        const out: ArtifactRef[] = []
+        for (const item of parsed) {
+          const check = ArtifactRefSchema.safeParse(item)
+          if (check.success) out.push(check.data)
+        }
+        return out
+      } catch {
+        return []
+      }
+    }
+
+    let latestSegmentationRevision: number | null = null
+    if (segmentationRef) {
+      const artRow = this.db
+        .prepare(
+          `SELECT latest_revision FROM artifacts
+           WHERE workspace_id = ? AND project_id = ? AND artifact_id = ?`,
+        )
+        .get(this.workspaceId, row.project_id, segmentationRef.id) as
+        | { latest_revision: number }
+        | undefined
+      latestSegmentationRevision =
+        artRow && artRow.latest_revision >= 1 ? artRow.latest_revision : null
+    }
+    const revisionStale = Boolean(
+      segmentationRef &&
+        latestSegmentationRevision !== null &&
+        latestSegmentationRevision > segmentationRef.revision,
+    )
+
+    let draftStatus: ResumeDraftStatus | null = null
+    if (row.draft_id) {
+      const draftRow = this.db
+        .prepare(
+          `SELECT status FROM drafts
+           WHERE workspace_id = ? AND project_id = ? AND draft_id = ?`,
+        )
+        .get(this.workspaceId, row.project_id, row.draft_id) as
+        | { status: string }
+        | undefined
+      if (
+        draftRow &&
+        (draftRow.status === "open" ||
+          draftRow.status === "submitted" ||
+          draftRow.status === "closed")
+      ) {
+        draftStatus = draftRow.status
+      } else {
+        draftStatus = "missing"
+      }
+    }
+
+    return WorkspaceResumeRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      workspaceId: row.workspace_id,
+      actorId: row.actor_id,
+      projectId: row.project_id,
+      volumeRef: {
+        id: row.volume_artifact_id,
+        revision: row.volume_revision,
+      },
+      segmentationRef,
+      draftId: row.draft_id,
+      draftHeadRevision: row.draft_head_revision,
+      draftStatus,
+      activeModuleId: row.active_module_id,
+      viewportState,
+      linkedMeshRefs: parseRefArray(row.linked_mesh_refs_json),
+      linkedMeasurementRefs: parseRefArray(row.linked_measurement_refs_json),
+      latestSegmentationRevision,
+      revisionStale,
+      updatedAt: row.updated_at,
+    })
+  }
+
+  private assertRevisionBelongsToProject(
+    projectId: string,
+    ref: ArtifactRef,
+    expectedKind: ArtifactKind | readonly ArtifactKind[],
+    label: string,
+  ): void {
+    const rev = this.getRevision(ref)
+    if (!rev) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `${label} "${ref.id}@${ref.revision}" does not exist.`,
+        { details: { projectId, artifactId: ref.id, revision: ref.revision } },
+      )
+    }
+    if (rev.projectId !== projectId) {
+      throw new CoreStoreError(
+        "PERMISSION_DENIED",
+        `${label} "${ref.id}@${ref.revision}" does not belong to project "${projectId}".`,
+        { details: { projectId, artifactId: ref.id, revision: ref.revision } },
+      )
+    }
+    const allowedKinds = Array.isArray(expectedKind)
+      ? expectedKind
+      : [expectedKind]
+    if (!allowedKinds.includes(rev.kind)) {
+      throw new CoreStoreError(
+        "INVALID_ARGUMENT",
+        `${label} "${ref.id}@${ref.revision}" has kind "${rev.kind}", expected ${allowedKinds.join(" or ")}.`,
+        { details: { projectId, artifactId: ref.id, kind: rev.kind } },
+      )
+    }
+  }
+
+  upsertWorkspaceResumeRecord(
+    input: UpsertWorkspaceResumeRecordInput,
+  ): WorkspaceResumeRecord {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) {
+      throw new CoreStoreError(
+        "UNSUPPORTED_OPERATION",
+        "workspace_resume_records requires workspace schema version >= 11.",
+      )
+    }
+    const actorId = assertSafeSegment(input.actorId, "actorId")
+    const projectId = assertSafeSegment(input.projectId, "projectId")
+    const volumeRef = ArtifactRefSchema.parse(input.volumeRef)
+    const segmentationRef = input.segmentationRef
+      ? ArtifactRefSchema.parse(input.segmentationRef)
+      : null
+    const draftId = input.draftId ? assertSafeSegment(input.draftId, "draftId") : null
+    const activeModuleId = input.activeModuleId
+      ? assertSafeSegment(input.activeModuleId, "activeModuleId")
+      : null
+    const viewportState = input.viewportState
+      ? SceneViewportStateSchema.parse(input.viewportState)
+      : null
+    const linkedMeshRefs = (input.linkedMeshRefs ?? []).map((r) =>
+      ArtifactRefSchema.parse(r),
+    )
+    const linkedMeasurementRefs = (input.linkedMeasurementRefs ?? []).map((r) =>
+      ArtifactRefSchema.parse(r),
+    )
+
+    if (!this.getProject(projectId)) {
+      throw new CoreStoreError(
+        "RESOURCE_NOT_FOUND",
+        `Project "${projectId}" does not exist in workspace "${this.workspaceId}".`,
+        { details: { workspaceId: this.workspaceId, projectId } },
+      )
+    }
+
+    this.assertRevisionBelongsToProject(projectId, volumeRef, "volume", "volumeRef")
+    if (segmentationRef) {
+      this.assertRevisionBelongsToProject(
+        projectId,
+        segmentationRef,
+        "segmentation",
+        "segmentationRef",
+      )
+    }
+    for (const meshRef of linkedMeshRefs) {
+      this.assertRevisionBelongsToProject(
+        projectId,
+        meshRef,
+        "mesh",
+        "linkedMeshRef",
+      )
+    }
+    for (const measRef of linkedMeasurementRefs) {
+      this.assertRevisionBelongsToProject(
+        projectId,
+        measRef,
+        ["measurement", "annotation", "geometry"],
+        "linkedMeasurementRef",
+      )
+    }
+    if (draftId) {
+      const draftRow = this.db
+        .prepare(
+          "SELECT project_id FROM drafts WHERE workspace_id = ? AND draft_id = ?",
+        )
+        .get(this.workspaceId, draftId) as { project_id: string } | undefined
+      if (draftRow && draftRow.project_id !== projectId) {
+        throw new CoreStoreError(
+          "PERMISSION_DENIED",
+          `Draft "${draftId}" does not belong to project "${projectId}".`,
+          { details: { projectId, draftId } },
+        )
+      }
+    }
+
+    const now = this.nowFn()
+    this.db.exec("BEGIN IMMEDIATE;")
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO workspace_resume_records (
+            workspace_id, actor_id, project_id, volume_artifact_id, volume_revision,
+            segmentation_artifact_id, segmentation_revision,
+            draft_id, draft_head_revision, active_module_id,
+            viewport_state_json, linked_mesh_refs_json, linked_measurement_refs_json,
+            updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(workspace_id, actor_id, project_id, volume_artifact_id) DO UPDATE SET
+            volume_revision = excluded.volume_revision,
+            segmentation_artifact_id = excluded.segmentation_artifact_id,
+            segmentation_revision = excluded.segmentation_revision,
+            draft_id = excluded.draft_id,
+            draft_head_revision = excluded.draft_head_revision,
+            active_module_id = excluded.active_module_id,
+            viewport_state_json = excluded.viewport_state_json,
+            linked_mesh_refs_json = excluded.linked_mesh_refs_json,
+            linked_measurement_refs_json = excluded.linked_measurement_refs_json,
+            updated_at = excluded.updated_at`,
+        )
+        .run(
+          this.workspaceId,
+          actorId,
+          projectId,
+          volumeRef.id,
+          volumeRef.revision,
+          segmentationRef?.id ?? null,
+          segmentationRef?.revision ?? null,
+          draftId,
+          input.draftHeadRevision ?? null,
+          activeModuleId,
+          viewportState ? JSON.stringify(viewportState) : null,
+          JSON.stringify(linkedMeshRefs),
+          JSON.stringify(linkedMeasurementRefs),
+          now,
+        )
+      this.db.exec("COMMIT;")
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;")
+      } catch {
+        // ignore
+      }
+      if (err instanceof CoreStoreError) {
+        throw err
+      }
+      throw new CoreStoreError(
+        "INTERNAL_ERROR",
+        "Failed to persist workspace resume record.",
+        { cause: err, details: { projectId, volumeId: volumeRef.id } },
+      )
+    }
+
+    const savedRow = this.db
+      .prepare(
+        `SELECT ${WorkspaceStore.RESUME_RECORD_SELECT_COLS}
+         FROM workspace_resume_records
+         WHERE workspace_id = ? AND actor_id = ? AND project_id = ? AND volume_artifact_id = ?`,
+      )
+      .get(this.workspaceId, actorId, projectId, volumeRef.id) as Parameters<
+      WorkspaceStore["hydrateWorkspaceResumeRecordRow"]
+    >[0]
+
+    return this.hydrateWorkspaceResumeRecordRow(savedRow)
+  }
+
+  listWorkspaceResumeRecords(
+    options: ListWorkspaceResumeRecordsOptions,
+  ): WorkspaceResumeRecord[] {
+    this.assertOpen()
+    if (this.schemaUserVersion < 11) return []
+    const actorId = assertSafeSegment(options.actorId, "actorId")
+    if (
+      options.allowedProjectIds !== undefined &&
+      options.allowedProjectIds.length === 0
+    ) {
+      return []
+    }
+    const limit = normalizePageLimit(options.limit ?? 50)
+    const clauses = ["workspace_id = ?", "actor_id = ?"]
+    const params: Array<string | number> = [this.workspaceId, actorId]
+
+    if (options.allowedProjectIds && options.allowedProjectIds.length > 0) {
+      const ph = options.allowedProjectIds.map(() => "?").join(", ")
+      clauses.push(`project_id IN (${ph})`)
+      params.push(...options.allowedProjectIds)
+    }
+    if (options.projectId) {
+      const safeProjectId = assertSafeSegment(options.projectId, "projectId")
+      clauses.push("project_id = ?")
+      params.push(safeProjectId)
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT ${WorkspaceStore.RESUME_RECORD_SELECT_COLS}
+         FROM workspace_resume_records
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY updated_at DESC, project_id ASC, volume_artifact_id ASC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as Array<
+      Parameters<WorkspaceStore["hydrateWorkspaceResumeRecordRow"]>[0]
+    >
+
+    return rows.map((row) => this.hydrateWorkspaceResumeRecordRow(row))
   }
 }
