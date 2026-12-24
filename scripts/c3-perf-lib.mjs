@@ -11,6 +11,7 @@ export const C3_PERF_SCHEMA_VERSION = 1
 
 export const C3_PERF_TARGETS = Object.freeze({
   minIterations: 20,
+  minDiscoveryOperations: 10,
   coldFirstFrameP95Ms: 3000,
   continuousInteractionP95Ms: 33,
   studySwitchSteadyDriftMaxPct: 10,
@@ -85,11 +86,16 @@ export function evaluateC3BenchReport(raw) {
     "ms",
   )
   const discoveryBytes = raw.headlessCore?.progressiveDiscoveryBytes ?? null
+  const discoveryOpCount = raw.headlessCore?.progressiveDiscoveryOperationCount ?? 0
   const discoveryTarget = compareTargetLowerIsBetter(
     discoveryBytes,
     C3_PERF_TARGETS.progressiveDiscoveryMaxBytes,
     "bytes",
   )
+  const discoveryCountOk =
+    typeof discoveryOpCount === "number" &&
+    Number.isInteger(discoveryOpCount) &&
+    discoveryOpCount >= C3_PERF_TARGETS.minDiscoveryOperations
 
   const coldCountOk = (raw.coldRuns ?? []).length >= C3_PERF_TARGETS.minIterations
   const warmCountOk = (raw.warmRuns ?? []).length >= C3_PERF_TARGETS.minIterations
@@ -104,9 +110,16 @@ export function evaluateC3BenchReport(raw) {
   const allSwitchVerified =
     switchCountOk && (raw.studySwitchCycles ?? []).every((c) => c.huVerified === true)
 
+  const surface3dWebgl2Ok =
+    raw.phases?.surface3dWebgl2Active === true &&
+    typeof raw.phases?.surface3dRenderCount === "number" &&
+    raw.phases.surface3dRenderCount >= 2 &&
+    typeof raw.phases?.surface3dTriangleCount === "number" &&
+    raw.phases.surface3dTriangleCount > 0
+
   const driftPassed =
     cpuSwitchDrift.status === "PASS" &&
-    (heapSwitchDrift.status === "PASS" || heapSwitchDrift.status === "INSUFFICIENT_ROUNDS")
+    heapSwitchDrift.status === "PASS"
 
   const ok =
     coldCountOk &&
@@ -119,6 +132,8 @@ export function evaluateC3BenchReport(raw) {
     coldTarget.status === "PASS" &&
     interactionTarget.status === "PASS" &&
     discoveryTarget.status === "PASS" &&
+    discoveryCountOk &&
+    surface3dWebgl2Ok &&
     driftPassed &&
     postDispose.ok
 
@@ -127,8 +142,14 @@ export function evaluateC3BenchReport(raw) {
     ticket: "C3",
     ok,
     scope: raw.scope ?? {},
+    benchmarkWorkload: raw.benchmarkWorkload ?? null,
     phaseBreakdown: {
       serviceStartupMs: roundNum(raw.phases?.serviceStartupMs, 2),
+      downloadPhaseMs:
+        typeof raw.phases?.downloadPhaseMs === "number"
+          ? roundNum(raw.phases.downloadPhaseMs, 2)
+          : null,
+      cachedOffline: raw.phases?.cachedOffline ?? true,
       packVerifyMs: roundNum(raw.phases?.packVerifyMs, 2),
       packKind: raw.phases?.packKind ?? "unknown",
       volumeImportMs: roundNum(raw.phases?.volumeImportMs, 2),
@@ -140,19 +161,29 @@ export function evaluateC3BenchReport(raw) {
       surface3dReadyMs: roundNum(raw.phases?.surface3dReadyMs, 2),
       surface3dReconstructJobMs: roundNum(raw.phases?.surface3dReconstructJobMs, 2),
       surface3dRenderMs: roundNum(raw.phases?.surface3dRenderMs, 2),
+      surface3dWebgl2Active: raw.phases?.surface3dWebgl2Active === true,
+      surface3dRenderCount: raw.phases?.surface3dRenderCount ?? 0,
+      surface3dGpuBytes: raw.phases?.surface3dGpuBytes ?? 0,
       surface3dTriangleCount: raw.phases?.surface3dTriangleCount ?? 0,
       surface3dVertexCount: raw.phases?.surface3dVertexCount ?? 0,
     },
     headlessCore: {
       coldStartMs: roundNum(raw.headlessCore?.coldStartMs, 2),
+      coreProcessRssBytes: raw.headlessCore?.coreProcessRssBytes ?? null,
+      workerProcessRssBytes: raw.headlessCore?.workerProcessRssBytes ?? null,
       idleRssBytes: raw.headlessCore?.idleRssBytes ?? null,
       idleRssMiB:
         typeof raw.headlessCore?.idleRssBytes === "number"
           ? roundNum(raw.headlessCore.idleRssBytes / (1024 * 1024), 2)
           : null,
       progressiveDiscoveryBytes: discoveryBytes,
+      progressiveDiscoveryOperationCount: discoveryOpCount,
       progressiveSummaryBytes: raw.headlessCore?.progressiveSummaryBytes ?? null,
       fullCatalogBytes: raw.headlessCore?.fullCatalogBytes ?? null,
+      observationBundleBytes: raw.headlessCore?.observationBundleBytes ?? null,
+      observationBundleLatencyMs: roundNum(raw.headlessCore?.observationBundleLatencyMs, 2),
+      imageSliceBytes: raw.headlessCore?.imageSliceBytes ?? null,
+      imageSliceLatencyMs: roundNum(raw.headlessCore?.imageSliceLatencyMs, 2),
       discoveryLatencyMs: discoveryLatency,
     },
     continuousInteraction: {
@@ -171,6 +202,18 @@ export function evaluateC3BenchReport(raw) {
       coldFirstFrameP95: coldTarget,
       continuousInteractionP95: interactionTarget,
       progressiveDiscoveryBytes: discoveryTarget,
+      progressiveDiscoveryMinOperations: {
+        actual: discoveryOpCount,
+        target: C3_PERF_TARGETS.minDiscoveryOperations,
+        unit: "ops",
+        status: discoveryCountOk ? "PASS" : "FAIL",
+      },
+      surface3dWebgl2: {
+        actual: raw.phases?.surface3dWebgl2Active === true ? (raw.phases?.surface3dRenderCount ?? 0) : 0,
+        target: 2,
+        unit: "renders",
+        status: surface3dWebgl2Ok ? "PASS" : "FAIL",
+      },
       studySwitchCpuDrift: {
         actual: cpuSwitchDrift.growthPct,
         target: C3_PERF_TARGETS.studySwitchSteadyDriftMaxPct,

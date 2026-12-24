@@ -205,7 +205,7 @@
       "relativePath": "npm/medical-spatial-cli-0.1.0.tgz",
       "mediaType": "application/gzip",
       "byteLength": 114696,
-      "sha256": "d967bdb04e17757a1e7935d2ba5e29f82996b51e55aa3c490128ee2938a77f7a"
+      "sha256": "77ba857f01e12614779ef304660d98c44a7fecd9b300a72545ccf0537584888b"
     },
     {
       "kind": "npm-tarball",
@@ -228,8 +228,8 @@
       "packageName": "@medical-spatial/imaging",
       "relativePath": "npm/medical-spatial-imaging-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 230294,
-      "sha256": "1d4f41940028421b1df351157298a77b31a3c01ec483e10784e9ece5f73120c4"
+      "byteLength": 230130,
+      "sha256": "e4794709fff73fb190da7000c1c1a00539e4620cc06e517496e87aa8744c4230"
     },
     {
       "kind": "npm-tarball",
@@ -244,8 +244,8 @@
       "packageName": "@medical-spatial/server",
       "relativePath": "npm/medical-spatial-server-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 250383,
-      "sha256": "08ebfa176361c9633dcce05ab49eab33a278af4bda0d8f4465ca22bb1370bbf6"
+      "byteLength": 250401,
+      "sha256": "54f80bfe36fdbfa4125904b551de24be3129b4b5694b3c7109b802908f9c453f"
     },
     {
       "kind": "npm-tarball",

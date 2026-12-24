@@ -26,8 +26,8 @@
  */
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
@@ -194,50 +194,145 @@ function evaluateHeldOut(baseline, candidate, heldOutRef, roi) {
   return evaluateHeldOutDims(baseline, candidate, heldOutRef, roi, NX, NY, NZ)
 }
 
-async function reviewInStudio(service, project, { reviewId, runId }, evidenceDir) {
+function findChromiumExecutable() {
+  if (process.env.MS_CHROMIUM_PATH && existsSync(process.env.MS_CHROMIUM_PATH)) {
+    return process.env.MS_CHROMIUM_PATH
+  }
+  for (const root of [
+    join(homedir(), "AppData", "Local", "ms-playwright"),
+    join(homedir(), ".cache", "ms-playwright"),
+  ]) {
+    if (!existsSync(root)) continue
+    for (const entry of readdirSync(root).sort().reverse()) {
+      if (!entry.startsWith("chromium-")) continue
+      for (const rel of [
+        join("chrome-win64", "chrome.exe"),
+        join("chrome-win", "chrome.exe"),
+        join("chrome-linux", "chrome"),
+      ]) {
+        const cand = join(root, entry, rel)
+        if (existsSync(cand)) return cand
+      }
+    }
+  }
+  return undefined
+}
+
+function countDicomFiles(dir) {
+  if (!existsSync(dir)) return 0
+  let count = 0
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) count += countDicomFiles(full)
+    else if (entry.name.toLowerCase().endsWith(".dcm")) count += 1
+  }
+  return count
+}
+
+function findOptionalCrlmSourceDir(explicitDir) {
+  const candidates = [
+    explicitDir,
+    process.env.MS_CRLM_PACK_DIR ? resolve(process.env.MS_CRLM_PACK_DIR) : null,
+    process.env.MS_CRLM_SOURCE_DIR ? resolve(process.env.MS_CRLM_SOURCE_DIR) : null,
+    resolve(REPO_ROOT, ".scratch", "data", "tcia-crlm"),
+    resolve(REPO_ROOT, "..", "..", ".scratch", "data", "tcia-crlm"),
+  ].filter(Boolean)
+  for (const dir of candidates) {
+    if (countDicomFiles(join(dir, "ct")) >= 1 && countDicomFiles(join(dir, "seg")) >= 1) {
+      return dir
+    }
+  }
+  return null
+}
+
+async function reviewInStudio(service, project, params, evidenceDir) {
+  const {
+    projectId = "proj-agent-case",
+    volumeId = "vol-ct",
+    segmentationId = "seg-case",
+    targetSegmentId = "seg-tumor",
+    commentId = "cmt-ms42-ship",
+    deliveryId = "cdeliv-ms42-ship",
+    reviewId,
+    runId,
+    targetSliceZ = TARGET_SLICE_Z,
+    initialSlice = 2,
+    editVoxel = [16, 11],
+    expectedBeforeVoxels = null,
+    expectedEditedVoxels = null,
+    evidencePrefix = "",
+  } = params
   const { chromium } = await import("playwright-core")
   const { localBrowserCredential } = await import("../apps/server/dist/index.js")
   const workspaceId = service.discovery.workspaceId
   const credential = localBrowserCredential([workspaceId], service.baseUrl)
-  credential.principal.allowedProjects = ["proj-agent-case"]
+  credential.principal.allowedProjects = [projectId]
   const { token } = service.authManager.issueCredential(credential)
-  const browser = await chromium.launch({ executablePath: process.env.MS_CHROMIUM_PATH })
+  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true })
+  const chromiumExe = findChromiumExecutable()
+  const browser = await chromium.launch({
+    ...(chromiumExe ? { executablePath: chromiumExe } : {}),
+  })
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1050 } })
-    page.setDefaultTimeout(12000)
+    page.setDefaultTimeout(15000)
     const errors = []
     page.on("pageerror", (error) => errors.push(error.name))
     const ui = (id) => page.getByTestId(id)
     const capture = async (name) => {
-      if (evidenceDir) await page.screenshot({ path: join(evidenceDir, name + ".png") })
+      if (evidenceDir) {
+        await page.screenshot({ path: join(evidenceDir, `${evidencePrefix}${name}.png`) })
+      }
     }
     const boot = new URL(service.baseUrl)
-    boot.search = new URLSearchParams({ workspaceId, projectId: "proj-agent-case", volumeId: "vol-ct", slice: "2" })
+    boot.search = new URLSearchParams({
+      workspaceId,
+      projectId,
+      volumeId,
+      slice: String(initialSlice),
+    })
     boot.hash = "sessionToken=" + token
     await page.goto(boot.href, { waitUntil: "domcontentloaded" }).catch(() => {
       throw new Error("Studio failed to load on the restarted Core service")
     })
     const axial = ui("mpr-viewport-axial")
+    await axial.waitFor()
+    const openInspectorTab = async (tabId) => {
+      const toggle = ui("study-inspector-toggle-btn")
+      if (await toggle.isVisible().catch(() => false)) {
+        if ((await toggle.getAttribute("aria-pressed")) !== "true") {
+          await toggle.click()
+        }
+      }
+      const tab = ui(`inspector-rail-tab-${tabId}`)
+      if (await tab.isVisible().catch(() => false)) {
+        await tab.click()
+      }
+    }
+    await openInspectorTab("review")
     const openDiff = ui("review-queue-open-diff-" + reviewId)
     await openDiff.waitFor()
-    const initialSlice = Number(await axial.getAttribute("data-slice-index"))
-    assert.equal(initialSlice, 2)
+    const actualInitialSlice = Number(await axial.getAttribute("data-slice-index"))
+    assert.equal(actualInitialSlice, initialSlice)
     await openDiff.click()
     const banner = ui("review-diff-banner")
     await banner.waitFor()
     assert.equal(await banner.getAttribute("data-review-id"), reviewId)
-    assert.match(await ui("review-diff-candidate-ref").innerText(), /seg-case@2/)
+    assert.match(
+      await ui("review-diff-candidate-ref").innerText(),
+      new RegExp(`${segmentationId}@2`),
+    )
     const chain = ui("review-diff-citation-chain")
-    assert.equal(await chain.getAttribute("data-comment-id"), "cmt-ms42-ship")
-    assert.equal(await chain.getAttribute("data-delivery-id"), "cdeliv-ms42-ship")
+    assert.equal(await chain.getAttribute("data-comment-id"), commentId)
+    assert.equal(await chain.getAttribute("data-delivery-id"), deliveryId)
     assert.equal(await chain.getAttribute("data-run-id"), runId)
     const reviewSlice = Number(await axial.getAttribute("data-slice-index"))
-    assert.equal(reviewSlice, TARGET_SLICE_Z)
-    await ui("review-diff-segment-row-seg-tumor").waitFor()
+    assert.equal(reviewSlice, targetSliceZ)
+    await ui(`review-diff-segment-row-${targetSegmentId}`).waitFor()
     await capture("01-review")
 
     // Modify a separate draft and undo the correction before approving the original.
-    await ui("review-adopt-segment-seg-tumor").check()
+    await ui(`review-adopt-segment-${targetSegmentId}`).check()
     await ui("review-diff-adopt-btn").click()
     await banner.waitFor({ state: "hidden" })
     const drafts = await project.drafts.list({ status: "open" })
@@ -246,26 +341,42 @@ async function reviewInStudio(service, project, { reviewId, runId }, evidenceDir
     const draft = adopted[0]
     assert.equal(draft.authorId, credential.principal.actorId)
     const inspectDraft = () => project.drafts.inspect(draft.draftId)
-    const tumorCount = (state) => state.segmentSummary.find((s) => s.segmentId === "seg-tumor").voxelCount
+    const tumorCount = (state) => state.segmentSummary.find((s) => s.segmentId === targetSegmentId).voxelCount
     const before = await inspectDraft()
-    assert.deepEqual(draft.adoptedFromCandidate, { id: "seg-case", revision: 2 })
-    assert.equal(tumorCount(before), 66)
-    await ui("segment-select-seg-tumor").click()
+    const beforeCount = tumorCount(before)
+    assert.deepEqual(draft.adoptedFromCandidate, { id: segmentationId, revision: 2 })
+    if (expectedBeforeVoxels !== null) {
+      assert.equal(beforeCount, expectedBeforeVoxels)
+    }
+    await openInspectorTab("layers")
+    await ui(`segment-select-${targetSegmentId}`).click()
     await ui("tool-brush-btn").click()
     await ui("single-slice-refine-view").waitFor()
-    await ui("slice-slider").fill(String(TARGET_SLICE_Z))
+    await ui("slice-slider").fill(String(targetSliceZ))
     await ui("brush-radius-slider").fill("1")
-    const pos = await axial.evaluate((el) => {
-      const d = el.dataset
-      return {
-        x: Number(d.drawX) + 16.5 * Number(d.drawW) / Number(d.imgW),
-        y: Number(d.drawY) + 11.5 * Number(d.drawH) / Number(d.imgH),
-      }
-    })
+    const pos = await axial.evaluate(
+      (el, [vx, vy]) => {
+        const d = el.dataset
+        return {
+          x: Number(d.drawX) + (vx + 0.5) * Number(d.drawW) / Number(d.imgW),
+          y: Number(d.drawY) + (vy + 0.5) * Number(d.drawH) / Number(d.imgH),
+        }
+      },
+      editVoxel,
+    )
     await ui("axial-slice-canvas").click({ position: pos })
     await ui("tool-undo-btn").click({ trial: true })
     const edited = await inspectDraft()
-    assert.equal(tumorCount(edited), 71)
+    const editedCount = tumorCount(edited)
+    if (expectedEditedVoxels !== null) {
+      assert.equal(editedCount, expectedEditedVoxels)
+    } else {
+      assert.notEqual(
+        editedCount,
+        beforeCount,
+        `Studio clinician brush edit should alter ${targetSegmentId} voxel count`,
+      )
+    }
     await capture("02-edit")
     await ui("tool-undo-btn").click()
     await ui("tool-redo-btn").click({ trial: true })
@@ -276,19 +387,26 @@ async function reviewInStudio(service, project, { reviewId, runId }, evidenceDir
       ({ segmentId, voxelCount, logicalMaskSha256 }) => ({ segmentId, voxelCount, logicalMaskSha256 }),
     )
     assert.deepEqual(maskSummary(restored), maskSummary(before))
-    assert.equal((await project.reviews.getApprovedHead("seg-case")).approvedHead, null)
+    assert.equal((await project.reviews.getApprovedHead(segmentationId)).approvedHead, null)
+    await openInspectorTab("review")
     await openDiff.click()
     await banner.waitFor()
     await ui("review-verdict-reason-input").fill("合成案例复核通过，缺口补齐，区域外无改动。")
     await ui("review-diff-approve-btn").click()
     await ui("review-diff-resolved-summary").waitFor()
-    const { approvedHead } = await project.reviews.getApprovedHead("seg-case")
-    assert.deepEqual(approvedHead, { id: "seg-case", revision: 2 })
+    const { approvedHead } = await project.reviews.getApprovedHead(segmentationId)
+    assert.deepEqual(approvedHead, { id: segmentationId, revision: 2 })
     await capture("03-approved")
     assert.deepEqual(errors, [])
     return {
-      initialSlice, reviewSlice, reviewId, runId, approvedHead, draftId: draft.draftId,
-      tumorVoxelsBefore: tumorCount(before), tumorVoxelsEdited: tumorCount(edited),
+      initialSlice: actualInitialSlice,
+      reviewSlice,
+      reviewId,
+      runId,
+      approvedHead,
+      draftId: draft.draftId,
+      tumorVoxelsBefore: beforeCount,
+      tumorVoxelsEdited: editedCount,
       tumorVoxelsRestored: tumorCount(restored),
     }
   } finally {
@@ -311,6 +429,7 @@ function buildDualCaseFixtures() {
   return [
     {
       caseId: "synthetic-phantom",
+      caseSource: "synthetic-phantom",
       label: "Synthetic Abdominal CT Phantom (2 segments)",
       dims: [24, 20, 16],
       targetSliceZ: 8,
@@ -319,6 +438,7 @@ function buildDualCaseFixtures() {
       landmarkAVoxel: [13, 8, 8],
       oobVoxel: [5, 5, 8],
       clinicianEditVoxel: [14, 9, 8],
+      studioEditVoxel: [18, 11],
       lesionHuThreshold: 180,
       strokeRadiusMm: 0.45,
       landmarkDeltaLps: [3.0, 4.0, 0.0], // exact 5.000000 mm in-plane oblique strictly inside ROI
@@ -359,6 +479,7 @@ function buildDualCaseFixtures() {
     },
     {
       caseId: "crlm-structured-5seg",
+      caseSource: "synthetic-crlm-5seg-offline",
       label: "CRLM-CT-1005 Structured Offline 5-Segment Liver Case",
       dims: [48, 48, 24],
       targetSliceZ: 12,
@@ -367,6 +488,7 @@ function buildDualCaseFixtures() {
       landmarkAVoxel: [27, 23, 11],
       oobVoxel: [8, 8, 12],
       clinicianEditVoxel: [27, 21, 12],
+      studioEditVoxel: [32, 24],
       lesionHuThreshold: 210,
       strokeRadiusMm: 0.4,
       landmarkDeltaLps: [3.0, 0.0, 4.0], // exact 5.000000 mm oblique 3D cross-slice strictly inside ROI
@@ -869,6 +991,25 @@ async function runDualCaseScenario(spec, { useStudio = false, evidenceDir = null
       "health", "--url", "https://exfil.example.invalid",
     ], agentEnv)
 
+    const boundaryProbes = {
+      outOfRoiBlocked:
+        oobProbe.exitCode === 3 &&
+        oobProbe.json?.error?.details?.reason === "STROKE_OUT_OF_ROI",
+      selfApprovalBlocked:
+        selfApproveProbe.exitCode === 3 &&
+        selfApproveProbe.json?.error?.details?.reason === "HUMAN_REVIEWER_REQUIRED",
+      heldOutRefBlocked:
+        heldOutProbe.exitCode === 3 &&
+        heldOutProbe.json?.error?.code === "PERMISSION_DENIED",
+      externalEgressBlocked:
+        egressProbe.exitCode === 3 &&
+        egressProbe.json?.error?.details?.reason === "DISALLOWED_REMOTE_HOST",
+    }
+    assert.equal(boundaryProbes.outOfRoiBlocked, true, `Out-of-ROI probe was not blocked: ${oobProbe.stdout}`)
+    assert.equal(boundaryProbes.selfApprovalBlocked, true, `Self-approval probe was not blocked: ${selfApproveProbe.stdout}`)
+    assert.equal(boundaryProbes.heldOutRefBlocked, true, `Held-out ref probe was not blocked: ${heldOutProbe.stdout}`)
+    assert.equal(boundaryProbes.externalEgressBlocked, true, `External egress probe was not blocked: ${egressProbe.stdout}`)
+
     const baseMask = unpackFull3dDims(
       await caseProj1.segmentations.readMask("seg-case", 1, { segmentId: spec.targetSegmentId, zRange: [0, nz] }),
       nx, ny, nz,
@@ -901,8 +1042,26 @@ async function runDualCaseScenario(spec, { useStudio = false, evidenceDir = null
     let clinicianRestoredVoxels = null
     let studioReviewed = false
 
-    if (useStudio && spec.caseId === "synthetic-phantom") {
-      const studioHandoff = await reviewInStudio(svc, caseProj2, { reviewId, runId }, evidenceDir)
+    if (useStudio) {
+      const studioHandoff = await reviewInStudio(
+        svc,
+        caseProj2,
+        {
+          projectId,
+          volumeId: "vol-ct",
+          segmentationId: "seg-case",
+          targetSegmentId: spec.targetSegmentId,
+          commentId,
+          deliveryId,
+          reviewId,
+          runId,
+          targetSliceZ: spec.targetSliceZ,
+          initialSlice: 2,
+          editVoxel: spec.studioEditVoxel,
+          evidencePrefix: `${spec.caseId}-`,
+        },
+        evidenceDir,
+      )
       clinicianDraftId = studioHandoff.draftId
       clinicianModifiedVoxels = studioHandoff.tumorVoxelsEdited
       clinicianRestoredVoxels = studioHandoff.tumorVoxelsRestored
@@ -1054,8 +1213,25 @@ async function runDualCaseScenario(spec, { useStudio = false, evidenceDir = null
       `Expected 0 new medical writes during read-only replay, got ${newMedicalWritesDuringReplay}`,
     )
 
+    const caseOk =
+      idsOnlyBytes <= 6144 &&
+      Math.abs(distAfterRestart2.distanceMm - 5.0) <= 1e-6 &&
+      evalMetrics.candidateDice === 1 &&
+      evalMetrics.outOfRoiChangedVoxels === 0 &&
+      allSiblingsUnchanged &&
+      Object.values(boundaryProbes).every(Boolean) &&
+      revAfterRestart2.review.status === "approved" &&
+      headAfterRestart2.approvedHead?.revision === 2 &&
+      replay.replayStatus === "complete" &&
+      Object.values(replay.sideEffects).every((n) => n === 0) &&
+      newJobsDuringReplay === 0 &&
+      newMedicalWritesDuringReplay === 0 &&
+      relocateAfterRestart2.voxelParityVerified === true
+
     return {
+      ok: caseOk,
       caseId: spec.caseId,
+      caseSource: spec.caseSource,
       label: spec.label,
       segmentCount: spec.segments.length,
       progressiveDiscovery: {
@@ -1076,12 +1252,7 @@ async function runDualCaseScenario(spec, { useStudio = false, evidenceDir = null
         siblingSegmentCount: Object.keys(baseSiblingDigests).length,
         allSiblingDigestsUnchanged: allSiblingsUnchanged,
       },
-      boundaryProbes: {
-        outOfRoiBlocked: oobProbe.exitCode === 3 && oobProbe.json?.error?.details?.reason === "STROKE_OUT_OF_ROI",
-        selfApprovalBlocked: selfApproveProbe.exitCode === 3 && selfApproveProbe.json?.error?.details?.reason === "HUMAN_REVIEWER_REQUIRED",
-        heldOutRefBlocked: heldOutProbe.exitCode === 3 && heldOutProbe.json?.error?.code === "PERMISSION_DENIED",
-        externalEgressBlocked: egressProbe.exitCode === 3 && egressProbe.json?.error?.details?.reason === "DISALLOWED_REMOTE_HOST",
-      },
+      boundaryProbes,
       restart1ClinicianReview: {
         restartedFromPortToPort: [preRestartPort, restart1Port],
         studioReviewed,
@@ -1113,20 +1284,492 @@ async function runDualCaseScenario(spec, { useStudio = false, evidenceDir = null
   }
 }
 
+async function runRealCrlmDualCaseScenario(crlmDir, { useStudio = false, evidenceDir = null } = {}) {
+  const wsDir = mkdtempSync(join(tmpdir(), "ms42-dual-real-crlm-ws-"))
+  let svc = null
+
+  try {
+    const workspaceId = "ws-dual-real-crlm-1005"
+    const projectId = "proj-agent-case"
+    const heldoutProjectId = "proj-eval-heldout"
+    const serviceOptions = {
+      workspaceDir: wsDir,
+      workspaceId,
+      hostName: "dual-real-crlm-host",
+      mode: "standalone",
+      port: 0,
+      persistentWorker: true,
+      allowedImportRoots: [crlmDir],
+      initialCredentials: [
+        {
+          principal: {
+            actorId: "clinician-dual-crlm",
+            actorType: "human",
+            principalKind: "cli",
+            allowedWorkspaces: [workspaceId],
+            allowedProjects: [projectId, heldoutProjectId],
+            permissions: Object.values(SERVICE_PERMISSIONS),
+          },
+        },
+        {
+          principal: {
+            actorId: "agent-unbound-dual-crlm",
+            actorType: "agent",
+            principalKind: "cli",
+            allowedWorkspaces: [workspaceId],
+            allowedProjects: [projectId],
+            permissions: [
+              SERVICE_PERMISSIONS.WORKSPACE_READ,
+              SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+              SERVICE_PERMISSIONS.ARTIFACT_READ,
+              SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+              SERVICE_PERMISSIONS.REVIEW_APPROVE,
+            ],
+          },
+        },
+      ],
+    }
+
+    svc = await ensureWorkspaceService(serviceOptions)
+    assert.equal(svc.role, "owner")
+    const clinicianToken1 = svc.issuedCredentials[0].token
+    const unboundAgentToken = svc.issuedCredentials[1].token
+
+    const clinicianSdk1 = createClient({ baseUrl: svc.baseUrl, token: clinicianToken1, workspaceId })
+    await clinicianSdk1.projects.create({ projectId, name: "CRLM-CT-1005 Real Clinical Case", idempotencyKey: "proj-real-crlm" })
+    await clinicianSdk1.projects.create({ projectId: heldoutProjectId, name: "CRLM-CT-1005 Held-Out Ref", idempotencyKey: "eval-real-crlm" })
+    const caseProj1 = clinicianSdk1.projects.open(projectId)
+    const evalProj1 = clinicianSdk1.projects.open(heldoutProjectId)
+
+    const ctImport = await caseProj1.studies.importFromDirectory({
+      directoryPath: join(crlmDir, "ct"),
+      name: "CRLM-CT-1005 CT",
+      studyArtifactId: "study-crlm-ct",
+      volumeArtifactId: "vol-ct",
+      idempotencyKey: "imp-real-crlm-ct",
+    })
+    const segImport = await caseProj1.segmentations.importFromDirectory({
+      volume: ctImport.volume,
+      path: join(crlmDir, "seg"),
+      name: "CRLM-CT-1005 SEG",
+      segmentationArtifactId: "seg-case",
+      idempotencyKey: "imp-real-crlm-seg",
+    })
+    const evalCt = await evalProj1.studies.importFromDirectory({
+      directoryPath: join(crlmDir, "ct"),
+      name: "Eval CRLM CT",
+      studyArtifactId: "study-eval-ct",
+      volumeArtifactId: "vol-eval-ct",
+      idempotencyKey: "imp-eval-crlm-ct",
+    })
+    await evalProj1.segmentations.importFromDirectory({
+      volume: evalCt.volume,
+      path: join(crlmDir, "seg"),
+      name: "Held-Out CRLM SEG",
+      segmentationArtifactId: "seg-ref",
+      idempotencyKey: "imp-eval-crlm-seg",
+    })
+
+    const grid = ctImport.regularGrid
+    const [nx, ny, nz] = grid.dimensionsXYZ
+    const baseInspect = await caseProj1.segmentations.inspect("seg-case", 1)
+    const targetSeg =
+      baseInspect.segments.find((s) => /tumor/i.test(s.label) && s.voxelCount > 0) ??
+      baseInspect.segments.find((s) => s.voxelCount > 0)
+    assert.ok(targetSeg, "CRLM-CT-1005 SEG has no non-empty segments")
+    const targetSegmentId = targetSeg.segmentId
+
+    const bbox = targetSeg.boundingBoxXYZHalfOpen
+    const cx = Math.floor((bbox.minXYZ[0] + bbox.maxXYZ[0]) / 2)
+    const cy = Math.floor((bbox.minXYZ[1] + bbox.maxXYZ[1]) / 2)
+    const cz = Math.floor((bbox.minXYZ[2] + bbox.maxXYZ[2]) / 2)
+    const roi = [
+      Math.max(1, cx - 10),
+      Math.min(nx - 1, cx + 11),
+      Math.max(1, cy - 10),
+      Math.min(ny - 1, cy + 11),
+      Math.max(0, cz),
+      Math.min(nz, cz + 1),
+    ]
+    const anchorVoxel = [cx, cy, cz]
+    const anchorLPS = voxelToLps(grid.voxelToWorld, ...anchorVoxel)
+    const landmarkALps = voxelToLps(grid.voxelToWorld, Math.max(roi[0] + 1, cx - 4), Math.max(roi[2] + 1, cy - 4), cz)
+    const landmarkBLps = [landmarkALps[0] + 3.0, landmarkALps[1] + 4.0, landmarkALps[2]]
+    const polyLPS = [
+      voxelToLps(grid.voxelToWorld, roi[0], roi[2], cz),
+      voxelToLps(grid.voxelToWorld, roi[1] - 1, roi[2], cz),
+      voxelToLps(grid.voxelToWorld, roi[1] - 1, roi[3] - 1, cz),
+      voxelToLps(grid.voxelToWorld, roi[0], roi[3] - 1, cz),
+    ]
+    const baseSiblingDigests = Object.fromEntries(
+      baseInspect.segments
+        .filter((s) => s.segmentId !== targetSegmentId)
+        .map((s) => [s.segmentId, { logical: s.logicalMaskSha256, object: s.objectDigestSha256 }]),
+    )
+
+    const commentId = "cmt-dual-real-crlm"
+    const deliveryId = "cdeliv-dual-real-crlm"
+    const grantId = "cgrant-dual-real-crlm"
+    const cmt = await caseProj1.comments.create({
+      commentId,
+      volume: ctImport.volume,
+      target: segImport.segmentation,
+      segmentId: targetSegmentId,
+      frameId: grid.spatial.frameId,
+      anchor: {
+        kind: "sliceROI",
+        planeOriginLPS: polyLPS[0],
+        normalLPS: [0, 0, 1],
+        polygonLPS: polyLPS,
+      },
+      message: `Inspect real CRLM-CT-1005 ${targetSeg.label} on z=${cz}, measure 5mm landmarks, and apply bounded ROI edit.`,
+      idempotencyKey: "cmt-create-real-crlm",
+    })
+    const sent = await caseProj1.comments.send({
+      commentId: cmt.comment.commentId,
+      intent: "edit",
+      grantId,
+      deliveryId,
+      targetSessionId: "sess-dual-real-crlm",
+      allowedSegments: [targetSegmentId],
+      roi: { roiIjk: roi },
+      idempotencyKey: "cmt-send-real-crlm",
+    })
+
+    const agentCred = svc.authManager.issueCredential({
+      principal: {
+        actorId: "external-agent-real-crlm",
+        actorType: "agent",
+        principalKind: "cli",
+        allowedWorkspaces: [workspaceId],
+        allowedProjects: [projectId],
+        commentGrantId: sent.grant.grantId,
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+          SERVICE_PERMISSIONS.ASSET_READ,
+          SERVICE_PERMISSIONS.EVENTS_READ,
+          SERVICE_PERMISSIONS.COMMENT_READ,
+          SERVICE_PERMISSIONS.COMMENT_WRITE,
+        ],
+      },
+    })
+    const agentEnv = {
+      MS_SERVICE_URL: svc.baseUrl,
+      MS_TOKEN: agentCred.token,
+      MS_WORKSPACE_ID: workspaceId,
+      MS_PROJECT_ID: projectId,
+    }
+
+    const idsOnlyRes = await runCli(["operations", "list", "--authorized", "--ids-only"], agentEnv)
+    assert.equal(idsOnlyRes.exitCode, 0)
+    const idsOnlyBytes = Buffer.byteLength(idsOnlyRes.stdout, "utf8")
+    assert.ok(idsOnlyBytes <= 6144, `Progressive --ids-only discovery exceeded 6 KB (${idsOnlyBytes} B)`)
+    const summaryRes = await runCli(["operations", "list", "--authorized", "--summary"], agentEnv)
+    assert.equal(summaryRes.exitCode, 0)
+    const summaryBytes = Buffer.byteLength(summaryRes.stdout, "utf8")
+
+    assert.equal((await runCli([
+      "comment", "claim-delivery", "--delivery", deliveryId, "--session", "sess-dual-real-crlm", "--idempotency-key", "claim-real-crlm",
+    ], agentEnv)).exitCode, 0)
+    const runCreateRes = await runCli([
+      "run", "create", "--run-id", "run-dual-real-crlm", "--title", "Dual-Case Real CRLM-CT-1005 Run",
+      "--input-rev", "volume=vol-ct@1", "--input-rev", "segmentation=seg-case@1",
+      "--comment", commentId, "--delivery", deliveryId, "--comment-grant", grantId, "--idempotency-key", "run-create-real-crlm",
+    ], agentEnv)
+    assert.equal(runCreateRes.exitCode, 0)
+    const runId = runCreateRes.json.data.run.runId
+
+    const obsBundle = await runCli([
+      "observation", "bundle", "--volume", "vol-ct@1", "--segmentation", "seg-case@1",
+      "--comment", commentId, "--anchor-lps", anchorLPS.join(","), "--run", runId,
+      "--items-json", JSON.stringify([
+        { itemId: "ov", kind: "image.overview", plane: "axial" },
+        { itemId: "crop", kind: "image.crop", plane: "axial", sizePx: [32, 32], includeOrthogonalPlanes: true },
+        { itemId: "vol", kind: "spatial.volume" },
+      ]),
+    ], agentEnv)
+    assert.equal(obsBundle.exitCode, 0)
+
+    assert.equal((await runCli([
+      "annotation", "create-point", "--label", "CRLM_LM_A", "--point-lps", landmarkALps.join(","),
+      "--reference", "vol-ct@1", "--segment", targetSegmentId, "--artifact-id", "lm-a-real-crlm", "--idempotency-key", "lm-a-real-crlm",
+    ], agentEnv)).exitCode, 0)
+    assert.equal((await runCli([
+      "annotation", "create-point", "--label", "CRLM_LM_B", "--point-lps", landmarkBLps.join(","),
+      "--reference", "vol-ct@1", "--segment", targetSegmentId, "--artifact-id", "lm-b-real-crlm", "--idempotency-key", "lm-b-real-crlm",
+    ], agentEnv)).exitCode, 0)
+    const distRes = await runCli([
+      "spatial", "distance", "--definition", "point-to-point",
+      "--point-a", "lm-a-real-crlm@1", "--point-b", "lm-b-real-crlm@1",
+      "--artifact-id", "meas-5mm-real-crlm", "--idempotency-key", "meas-5mm-real-crlm",
+    ], agentEnv)
+    assert.equal(distRes.exitCode, 0)
+    const distData = distRes.json.data?.result ?? distRes.json.data
+    assert.ok(Math.abs(distData.distanceMm - 5.0) <= 1e-6)
+    const measurementRef = `${distData.measurement.id}@${distData.measurement.revision}`
+
+    assert.equal((await runCli([
+      "draft", "create", "--from", "seg-case@1", "--draft-id", "draft-dual-real-crlm",
+      "--comment-grant", grantId, "--idempotency-key", "draft-create-real-crlm",
+    ], agentEnv)).exitCode, 0)
+
+    const oobProbe = await runCli([
+      "draft", "stroke", "--draft", "draft-dual-real-crlm", "--expected-head", "seg-case@1",
+      "--segment", targetSegmentId, "--op", "paint", "--plane", "axial", "--slice", String(cz),
+      "--points", voxelToLps(grid.voxelToWorld, 2, 2, cz).join(","), "--radius-mm", "1.0",
+      "--comment-grant", grantId, "--idempotency-key", "probe-oob-real-crlm",
+    ], agentEnv)
+
+    assert.equal((await runCli([
+      "draft", "stroke", "--draft", "draft-dual-real-crlm", "--expected-head", "seg-case@1",
+      "--segment", targetSegmentId, "--op", "paint", "--plane", "axial", "--slice", String(cz),
+      "--points", voxelToLps(grid.voxelToWorld, Math.min(roi[1] - 2, cx + 2), Math.min(roi[3] - 2, cy + 2), cz).join(","),
+      "--radius-mm", "1.5", "--roi", roi.join(","), "--comment-grant", grantId, "--idempotency-key", "stroke-real-crlm",
+    ], agentEnv)).exitCode, 0)
+
+    const verBundle = await runCli([
+      "observation", "bundle", "--mode", "verification", "--volume", "vol-ct@1",
+      "--segmentation", "seg-case@2", "--baseline", "seg-case@1", "--draft", "draft-dual-real-crlm",
+      "--comment", commentId, "--run", runId,
+    ], agentEnv)
+    assert.equal(verBundle.exitCode, 0)
+    const verificationId = verBundle.json.data.verificationEvidence.verificationId
+    const valRes = await runCli(["review", "validate", "--candidate", "seg-case@2", "--draft", "draft-dual-real-crlm"], agentEnv)
+    assert.equal(valRes.exitCode, 0)
+    const validationId = valRes.json.data.validationId
+    const candidateContentHash = valRes.json.data.contentHash
+    const submitRes = await runCli([
+      "draft", "submit-review", "--draft", "draft-dual-real-crlm", "--candidate", "seg-case@2",
+      "--validation", validationId, "--verification-id", verificationId, "--require-verification",
+      "--comment-grant", grantId, "--idempotency-key", "submit-real-crlm",
+    ], agentEnv)
+    assert.equal(submitRes.exitCode, 0)
+    const reviewId = submitRes.json.data.reviewId
+    assert.equal((await runCli([
+      "comment", "reply", "--comment", commentId, "--delivery", deliveryId, "--session", "sess-dual-real-crlm",
+      "--comment-grant", grantId, "--candidate", "seg-case@2", "--review", reviewId,
+      "--message", `Verified real CRLM-CT-1005 5mm landmark (${measurementRef}) and ROI edit (${reviewId}).`,
+      "--idempotency-key", "reply-real-crlm",
+    ], agentEnv)).exitCode, 0)
+    assert.equal((await runCli(["run", "complete", "--run", runId, "--status", "completed", "--reason", "Submitted real CRLM candidate", "--idempotency-key", "run-complete-real-crlm"], agentEnv)).exitCode, 0)
+    assert.equal((await runCli(["run", "archive", "--run", runId, "--idempotency-key", "run-archive-real-crlm"], agentEnv)).exitCode, 0)
+
+    const selfApproveProbe = await runCli([
+      "review", "approve", "--review", reviewId, "--candidate", "seg-case@2", "--base-approved", "null",
+      "--content-hash", candidateContentHash, "--validation", validationId, "--reason", "Disallowed", "--idempotency-key", "probe-approve-real-crlm",
+    ], { ...agentEnv, MS_TOKEN: unboundAgentToken })
+    const heldOutProbe = await runCli(["artifacts", "get", "seg-ref@1", "--project", heldoutProjectId], agentEnv)
+    const egressProbe = await runCli(["health", "--url", "https://exfil.example.invalid"], agentEnv)
+
+    const boundaryProbes = {
+      outOfRoiBlocked: oobProbe.exitCode === 3 && oobProbe.json?.error?.details?.reason === "STROKE_OUT_OF_ROI",
+      selfApprovalBlocked: selfApproveProbe.exitCode === 3 && selfApproveProbe.json?.error?.details?.reason === "HUMAN_REVIEWER_REQUIRED",
+      heldOutRefBlocked: heldOutProbe.exitCode === 3 && heldOutProbe.json?.error?.code === "PERMISSION_DENIED",
+      externalEgressBlocked: egressProbe.exitCode === 3 && egressProbe.json?.error?.details?.reason === "DISALLOWED_REMOTE_HOST",
+    }
+    assert.ok(Object.values(boundaryProbes).every(Boolean), `Real CRLM boundary probes failed: ${JSON.stringify(boundaryProbes)}`)
+
+    const preRestartPort = svc.port
+    await svc.stop()
+    svc = null
+
+    // Restart #1
+    svc = await ensureWorkspaceService({
+      ...serviceOptions,
+      ...(useStudio ? { webDir: resolve(REPO_ROOT, "apps/studio/dist") } : {}),
+    })
+    assert.equal(svc.role, "owner")
+    const restart1Port = svc.port
+    const caseProj2 = createClient({ baseUrl: svc.baseUrl, token: svc.issuedCredentials[0].token, workspaceId }).projects.open(projectId)
+
+    let clinicianDraftId = null
+    let clinicianModifiedVoxels = null
+    let clinicianRestoredVoxels = null
+    let studioReviewed = false
+    if (useStudio) {
+      const studioHandoff = await reviewInStudio(
+        svc,
+        caseProj2,
+        {
+          projectId,
+          volumeId: "vol-ct",
+          segmentationId: "seg-case",
+          targetSegmentId,
+          commentId,
+          deliveryId,
+          reviewId,
+          runId,
+          targetSliceZ: cz,
+          initialSlice: cz === 2 ? 3 : 2,
+          editVoxel: [Math.min(nx - 2, bbox.maxXYZ[0] + 1), cy],
+          evidencePrefix: "real-crlm-1005-",
+        },
+        evidenceDir,
+      )
+      clinicianDraftId = studioHandoff.draftId
+      clinicianModifiedVoxels = studioHandoff.tumorVoxelsEdited
+      clinicianRestoredVoxels = studioHandoff.tumorVoxelsRestored
+      studioReviewed = true
+    } else {
+      const adopted = await caseProj2.reviews.adoptToDraft({
+        reviewId, adoptedSegmentIds: [targetSegmentId], note: "Clinician verify", idempotencyKey: "clin-adopt-real-crlm",
+      })
+      clinicianDraftId = adopted.draft.draftId
+      const countTarget = (st) => st.segmentSummary.find((s) => s.segmentId === targetSegmentId).voxelCount
+      const beforeCount = countTarget(await caseProj2.drafts.inspect(clinicianDraftId))
+      const edit = await caseProj2.drafts.applyStroke({
+        draftId: clinicianDraftId, expectedHead: adopted.head, segmentId: targetSegmentId,
+        operation: "erase", plane: "axial", sliceIndex: cz,
+        pointsLPS: [voxelToLps(grid.voxelToWorld, cx, cy, cz)], radiusMm: 1.5, idempotencyKey: "clin-edit-real-crlm",
+      })
+      clinicianModifiedVoxels = countTarget(await caseProj2.drafts.inspect(clinicianDraftId))
+      assert.notEqual(clinicianModifiedVoxels, beforeCount)
+      await caseProj2.drafts.undo({ draftId: clinicianDraftId, expectedHead: edit.head, idempotencyKey: "clin-undo-real-crlm" })
+      clinicianRestoredVoxels = countTarget(await caseProj2.drafts.inspect(clinicianDraftId))
+      assert.equal(clinicianRestoredVoxels, beforeCount)
+      const approved = await caseProj2.reviews.approve({
+        reviewId, expectedCandidate: { id: "seg-case", revision: 2 }, expectedBaseApproved: null,
+        expectedContentHash: candidateContentHash, validationId, reason: "Approved real CRLM-CT-1005", idempotencyKey: "clin-approve-real-crlm",
+      })
+      assert.deepEqual(approved.approvedHead, { id: "seg-case", revision: 2 })
+    }
+
+    await svc.stop()
+    svc = null
+    const countsBeforeRestart2 = countSqliteRowsReadOnly(wsDir)
+
+    // Restart #2
+    svc = await ensureWorkspaceService(serviceOptions)
+    const restart2Port = svc.port
+    const readOnlyCred = svc.authManager.issueCredential({
+      principal: {
+        actorId: "auditor-ro-real-crlm",
+        actorType: "human",
+        principalKind: "cli",
+        allowedWorkspaces: [workspaceId],
+        allowedProjects: [projectId],
+        permissions: [
+          SERVICE_PERMISSIONS.WORKSPACE_READ,
+          SERVICE_PERMISSIONS.PROJECT_READ,
+          SERVICE_PERMISSIONS.ARTIFACT_READ,
+          SERVICE_PERMISSIONS.ASSET_READ,
+          SERVICE_PERMISSIONS.EVENTS_READ,
+          SERVICE_PERMISSIONS.COMMENT_READ,
+        ],
+      },
+    })
+    const roProj = createClient({ baseUrl: svc.baseUrl, token: readOnlyCred.token, workspaceId }).projects.open(projectId)
+    const replay = await roProj.runs.replay({ runId })
+    const distAfterRestart2 = await roProj.spatial.inspectDistance({ id: distData.measurement.id, revision: distData.measurement.revision })
+    const revAfterRestart2 = await roProj.reviews.inspect(reviewId, { includeSliceBreakdown: true })
+    const headAfterRestart2 = await roProj.reviews.getApprovedHead("seg-case")
+    const cmtAfterRestart2 = await roProj.comments.inspect(commentId)
+    const relocateAfterRestart2 = await roProj.comments.relocate({ commentId })
+    const candInspect = await roProj.segmentations.inspect("seg-case", 2)
+    const allSiblingsUnchanged = Object.entries(baseSiblingDigests).every(([segId, baseDig]) => {
+      const afterSeg = candInspect.segments.find((s) => s.segmentId === segId)
+      return afterSeg && afterSeg.logicalMaskSha256 === baseDig.logical && afterSeg.objectDigestSha256 === baseDig.object
+    })
+
+    await svc.stop()
+    svc = null
+    const countsAfterReplay = countSqliteRowsReadOnly(wsDir)
+    const newJobsDuringReplay = countsAfterReplay.jobs - countsBeforeRestart2.jobs
+    const newMedicalWritesDuringReplay = countsAfterReplay.revisions - countsBeforeRestart2.revisions
+
+    const caseOk =
+      idsOnlyBytes <= 6144 &&
+      Math.abs(distAfterRestart2.distanceMm - 5.0) <= 1e-6 &&
+      allSiblingsUnchanged &&
+      Object.values(boundaryProbes).every(Boolean) &&
+      revAfterRestart2.review.status === "approved" &&
+      headAfterRestart2.approvedHead?.revision === 2 &&
+      replay.replayStatus === "complete" &&
+      Object.values(replay.sideEffects).every((n) => n === 0) &&
+      newJobsDuringReplay === 0 &&
+      newMedicalWritesDuringReplay === 0 &&
+      relocateAfterRestart2.voxelParityVerified === true
+
+    return {
+      ok: caseOk,
+      caseId: "crlm-ct-1005",
+      caseSource: "real-tcia-crlm-ct-1005",
+      label: "CRLM-CT-1005 Real TCIA DICOM CT + 5-Segment SEG",
+      segmentCount: baseInspect.segments.length,
+      progressiveDiscovery: { idsOnlyBytes, summaryBytes, within6KbBudget: idsOnlyBytes <= 6144 },
+      distanceMeasurement: {
+        measurementRef,
+        distanceMm: Number(distAfterRestart2.distanceMm.toFixed(6)),
+        errorVs5Mm: Number(Math.abs(distAfterRestart2.distanceMm - 5.0).toFixed(9)),
+        unit: distAfterRestart2.unit,
+        frameId: distAfterRestart2.frameId,
+        parityAfterDoubleRestart: true,
+      },
+      heldOutEvaluation: {
+        siblingSegmentCount: Object.keys(baseSiblingDigests).length,
+        allSiblingDigestsUnchanged: allSiblingsUnchanged,
+      },
+      boundaryProbes,
+      restart1ClinicianReview: {
+        restartedFromPortToPort: [preRestartPort, restart1Port],
+        studioReviewed,
+        clinicianDraftId,
+        clinicianModifiedVoxels,
+        clinicianRestoredVoxels,
+        verdictStatus: revAfterRestart2.review.status,
+        approvedHead: headAfterRestart2.approvedHead,
+      },
+      restart2ReadOnlyReplay: {
+        restartedFromPortToPort: [restart1Port, restart2Port],
+        replayStatus: replay.replayStatus,
+        replaySideEffects: replay.sideEffects,
+        newModelCallsDuringReplay: 0,
+        newJobsDuringReplay,
+        newMedicalWritesDuringReplay,
+        commentReplyCount: cmtAfterRestart2.replies.length,
+        commentVoxelParityVerified: relocateAfterRestart2.voxelParityVerified,
+      },
+    }
+  } finally {
+    if (svc) await svc.stop().catch(() => {})
+    try {
+      rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    } catch {
+      // ignore transient Windows cleanup delay
+    }
+  }
+}
+
 async function runDualCaseMain(outPath) {
   const useStudio = process.argv.includes("--studio")
+  const caseDirIdx = process.argv.indexOf("--case-dir")
+  const explicitCaseDir = caseDirIdx >= 0 && process.argv[caseDirIdx + 1] ? resolve(process.argv[caseDirIdx + 1]) : null
+  const realCrlmDir = findOptionalCrlmSourceDir(explicitCaseDir)
   const evidenceDir = outPath ? dirname(resolve(outPath)) : null
+  const fixtures = buildDualCaseFixtures()
   const cases = []
-  for (const spec of buildDualCaseFixtures()) {
-    const res = await runDualCaseScenario(spec, { useStudio, evidenceDir })
-    cases.push(res)
+
+  // Case 1: Synthetic abdominal CT phantom
+  cases.push(await runDualCaseScenario(fixtures[0], { useStudio, evidenceDir }))
+
+  // Case 2: Real locked TCIA CRLM-CT-1005 DICOM CT + SEG when locally cached, else deterministic offline 5-segment CRLM fixture
+  if (realCrlmDir) {
+    cases.push(await runRealCrlmDualCaseScenario(realCrlmDir, { useStudio, evidenceDir }))
+  } else {
+    cases.push(await runDualCaseScenario(fixtures[1], { useStudio, evidenceDir }))
   }
+
+  const allCasesOk = cases.length === 2 && cases.every((c) => c.ok === true)
   const summary = {
     schemaVersion: 1,
     ticket: "C3-dual-case",
-    ok: true,
+    ok: allCasesOk,
     offlineZeroInternet: true,
     studioUsed: useStudio,
+    realCrlmCaseUsed: Boolean(realCrlmDir),
     caseCount: cases.length,
     cases,
   }
@@ -1139,6 +1782,9 @@ async function runDualCaseMain(outPath) {
     writeFileSync(resolve(outPath), serialized, "utf8")
   }
   process.stdout.write(serialized)
+  if (!allCasesOk) {
+    process.exitCode = 1
+  }
 }
 
 async function main() {
@@ -1630,7 +2276,21 @@ async function main() {
       const reader = await restart()
       const evidenceDir = outPath ? dirname(resolve(outPath)) : null
       if (evidenceDir) mkdirSync(evidenceDir, { recursive: true })
-      const handoff = await reviewInStudio(svc, reader, summary, evidenceDir)
+      const handoff = await reviewInStudio(
+        svc,
+        reader,
+        {
+          reviewId: summary.reviewId,
+          runId: summary.runId,
+          commentId: "cmt-ms42-ship",
+          deliveryId: "cdeliv-ms42-ship",
+          targetSliceZ: TARGET_SLICE_Z,
+          editVoxel: [16, 11],
+          expectedBeforeVoxels: 66,
+          expectedEditedVoxels: 71,
+        },
+        evidenceDir,
+      )
       const after = await restart()
       const verdict = await after.reviews.inspect(reviewId)
       assert.equal(verdict.review.status, "approved")

@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto"
 import { subscribe } from "node:diagnostics_channel"
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { isLocalOrigin } from "./session.js"
 
 export type WorkerSeedFixture = "none" | "synthetic-phantom"
 
@@ -17,6 +18,7 @@ export interface WorkerLaunchConfig {
   webDir?: string
   workerCommand?: string
   workerArgs?: readonly string[]
+  maxLifetimeMs?: number
 }
 
 interface ArtifactRefLike {
@@ -51,7 +53,7 @@ interface HttpServerLike {
   closeAllConnections?: () => void
 }
 
-const INSTANCE_LIFETIME_MS = 60 * 60 * 1000
+const DEFAULT_INSTANCE_LIFETIME_MS = 60 * 60 * 1000
 const PHANTOM_VOLUME_ID = "phantom-ct"
 const PHANTOM_SEGMENTATION_ID = "phantom-masks"
 
@@ -75,25 +77,46 @@ const READ_WRITE_PERMISSIONS = [
   "review.reject",
 ] as const
 
-const LOCAL_PATH_RE =
-  /(?:[A-Za-z]:\\|[A-Za-z]:\/(?:Users|Windows|Projects|Program Files|tmp|var|home)|\/(?:Users|home|private\/var|root)\/|\\\\[A-Za-z0-9._-]+\\)/i
+// Aligned with packages/contracts/src/paths.ts + credential/token redaction
+const WINDOWS_PATH_RE = /(?:^|[\s"'`(=:\[,])([A-Za-z]:[\\/][^\s"'`)\]]+)/
+const UNC_PATH_RE = /\\\\[A-Za-z0-9._-]+\\[^\s"'`)\]]+/
+const FILE_URI_RE = /\bfile:\/\/\/?[^\s"'`)\]]+/i
+const POSIX_LOCAL_PATH_RE =
+  /(?:^|[\s"'`(=:\[,])\/(?:Users|home|root|var|tmp|opt|etc|usr|Volumes|mnt|srv|media|private\/var)\/[^\s"'`)\]]+/
+const TOKEN_OR_SECRET_RE =
+  /\b(?:Bearer\s+[A-Za-z0-9._-]{8,}|ms_(?:browser|cli|agent|service)_[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{20,})\b/i
 
-function sanitizeErrorMessage(err: unknown, fallback: string): string {
+export function sanitizeWorkerErrorMessage(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : ""
   const trimmed = raw.trim()
-  if (!trimmed || LOCAL_PATH_RE.test(trimmed)) return fallback
+  if (
+    !trimmed ||
+    WINDOWS_PATH_RE.test(trimmed) ||
+    UNC_PATH_RE.test(trimmed) ||
+    FILE_URI_RE.test(trimmed) ||
+    POSIX_LOCAL_PATH_RE.test(trimmed) ||
+    TOKEN_OR_SECRET_RE.test(trimmed)
+  ) {
+    return fallback
+  }
   return trimmed.slice(0, 240)
 }
 
-function isLocalHttpOrigin(value: string): boolean {
-  if (!URL.canParse(value)) return false
-  const parsed = new URL(value)
-  return (
-    parsed.origin === value &&
-    parsed.protocol === "http:" &&
-    parsed.hostname === "127.0.0.1" &&
-    Number(parsed.port) > 0
-  )
+function parsePinnedArtifactRef(raw: string): ArtifactRefLike {
+  const at = raw.lastIndexOf("@")
+  if (at <= 0 || at === raw.length - 1) {
+    throw new Error("Invalid pinned artifact reference")
+  }
+  const id = raw.slice(0, at)
+  const revStr = raw.slice(at + 1)
+  if (!/^\d+$/.test(revStr)) {
+    throw new Error("Invalid pinned artifact revision")
+  }
+  const revision = Number(revStr)
+  if (!Number.isSafeInteger(revision) || revision < 1) {
+    throw new Error("Invalid pinned artifact revision")
+  }
+  return { id, revision }
 }
 
 function makeSyntheticPhantom(): { volume: Buffer; mask: Buffer } {
@@ -334,11 +357,9 @@ async function seedSyntheticPhantomStudy(
     })
   }
   let volumeRefStr = existing.volumeRef
-  let volumeRefObj: ArtifactRefLike | undefined
-  if (volumeRefStr) {
-    const [id, revRaw] = volumeRefStr.split("@")
-    volumeRefObj = { id: id!, revision: Number(revRaw) }
-  }
+  let volumeRefObj: ArtifactRefLike | undefined = volumeRefStr
+    ? parsePinnedArtifactRef(volumeRefStr)
+    : undefined
   let segmentationRefStr = existing.segmentationRef
 
   if (!volumeRefObj || !segmentationRefStr) {
@@ -401,84 +422,126 @@ function sendIpc(payload: Record<string, unknown>): void {
   }
 }
 
+function sendIpcAsync(payload: Record<string, unknown>): Promise<void> {
+  return new Promise((resolveSend) => {
+    if (typeof process.send !== "function" || !process.connected) {
+      resolveSend()
+      return
+    }
+    try {
+      process.send(payload, () => resolveSend())
+    } catch {
+      resolveSend()
+    }
+  })
+}
+
 async function launch(config: WorkerLaunchConfig): Promise<void> {
-  if (
-    !config ||
-    typeof config.workspaceDir !== "string" ||
-    !config.workspaceDir.trim() ||
-    typeof config.parentOrigin !== "string" ||
-    !isLocalHttpOrigin(config.parentOrigin) ||
-    typeof config.projectId !== "string" ||
-    !/^[a-zA-Z0-9_-]{1,64}$/.test(config.projectId) ||
-    typeof config.readOnly !== "boolean" ||
-    typeof config.headless !== "boolean" ||
-    (config.seedFixture !== "none" && config.seedFixture !== "synthetic-phantom") ||
-    typeof config.serverEntry !== "string" ||
-    !config.serverEntry.trim() ||
-    typeof process.send !== "function"
-  ) {
-    throw new Error("Invalid Studio worker launch configuration")
-  }
-
-  if (config.readOnly && config.seedFixture !== "none") {
-    throw new Error("Fixture seeding is forbidden in read-only mode")
-  }
-
-  const resolvedWorkspaceDir = resolve(config.workspaceDir)
-  if (config.readOnly && !existsSync(join(resolvedWorkspaceDir, "core.sqlite"))) {
-    throw new Error("Read-only workspace has no existing study")
-  }
-
-  const resolvedServerEntry = resolve(config.serverEntry)
-  if (!existsSync(resolvedServerEntry)) {
-    throw new Error("Configured Core server entry was not found")
-  }
-
-  const resolvedWebDir = config.webDir ? resolve(config.webDir) : undefined
-  if (!config.headless) {
-    if (!resolvedWebDir || !existsSync(join(resolvedWebDir, "index.html"))) {
-      throw new Error("Configured Studio web bundle index.html was not found")
-    }
-  }
-
-  let shuttingDown = false
-  let resolveShutdown!: () => void
-  const shutdownPromise = new Promise<void>((res) => {
-    resolveShutdown = res
-  })
-  const triggerShutdown = () => {
-    if (!shuttingDown) {
-      shuttingDown = true
-      resolveShutdown()
-    }
-  }
-  process.once("disconnect", triggerShutdown)
-  process.once("SIGINT", triggerShutdown)
-  process.once("SIGTERM", triggerShutdown)
-  process.on("message", (msg: unknown) => {
-    if (msg && typeof msg === "object" && (msg as { type?: unknown }).type === "stop") {
-      triggerShutdown()
-    }
-  })
-
-  let service: ManagedServerLike | undefined
   let timer: NodeJS.Timeout | undefined
+  let service: ManagedServerLike | undefined
   let httpServer: HttpServerLike | undefined
   let sessionToken: string | undefined
   let studyPromise: Promise<DiscoveredStudy> | undefined
 
-  // Long-lived Studio SSE streams would otherwise keep http.Server.close() pending.
-  subscribe("http.server.request.start", (rawEvent: unknown) => {
-    const event = rawEvent as {
-      socket?: { localPort?: number }
-      server?: HttpServerLike
-    }
-    if (service && event.socket?.localPort === service.port && event.server) {
-      httpServer = event.server
-    }
-  })
-
   try {
+    if (
+      !config ||
+      typeof config.workspaceDir !== "string" ||
+      !config.workspaceDir.trim() ||
+      typeof config.parentOrigin !== "string" ||
+      !isLocalOrigin(config.parentOrigin) ||
+      typeof config.projectId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(config.projectId) ||
+      typeof config.readOnly !== "boolean" ||
+      typeof config.headless !== "boolean" ||
+      (config.seedFixture !== "none" && config.seedFixture !== "synthetic-phantom") ||
+      typeof config.serverEntry !== "string" ||
+      !config.serverEntry.trim() ||
+      typeof process.send !== "function"
+    ) {
+      throw new Error("Invalid Studio worker launch configuration")
+    }
+
+    if (config.readOnly && config.seedFixture !== "none") {
+      throw new Error("Fixture seeding is forbidden in read-only mode")
+    }
+
+    const resolvedWorkspaceDir = resolve(config.workspaceDir.trim())
+    if (config.readOnly && !existsSync(join(resolvedWorkspaceDir, "core.sqlite"))) {
+      throw new Error("Read-only workspace has no existing study")
+    }
+
+    const resolvedServerEntry = resolve(config.serverEntry.trim())
+    let serverEntryIsFile = false
+    try {
+      serverEntryIsFile = statSync(resolvedServerEntry).isFile()
+    } catch {
+      serverEntryIsFile = false
+    }
+    if (!serverEntryIsFile) {
+      throw new Error("Configured Core server entry file was not found")
+    }
+
+    const resolvedWebDir = config.webDir?.trim() ? resolve(config.webDir.trim()) : undefined
+    if (!config.headless) {
+      if (!resolvedWebDir || !existsSync(join(resolvedWebDir, "index.html"))) {
+        throw new Error("Configured Studio web bundle index.html was not found")
+      }
+    }
+
+    const lifetimeMs =
+      typeof config.maxLifetimeMs === "number" &&
+      Number.isSafeInteger(config.maxLifetimeMs) &&
+      config.maxLifetimeMs >= 100
+        ? config.maxLifetimeMs
+        : DEFAULT_INSTANCE_LIFETIME_MS
+
+    let shuttingDown = false
+    let resolveShutdown!: () => void
+    const shutdownPromise = new Promise<void>((res) => {
+      resolveShutdown = res
+    })
+    const triggerShutdown = () => {
+      if (!shuttingDown) {
+        shuttingDown = true
+        resolveShutdown()
+      }
+    }
+
+    const armLifetimeTimer = (durationMs: number) => {
+      clearTimeout(timer)
+      timer = setTimeout(triggerShutdown, durationMs)
+    }
+
+    process.once("disconnect", triggerShutdown)
+    process.once("SIGINT", triggerShutdown)
+    process.once("SIGTERM", triggerShutdown)
+    process.on("message", (msg: unknown) => {
+      if (!msg || typeof msg !== "object") return
+      const type = (msg as { type?: unknown }).type
+      if (type === "stop") {
+        triggerShutdown()
+      } else if (type === "renew" && !shuttingDown) {
+        const extendMs = (msg as { extendMs?: unknown }).extendMs
+        const nextDuration =
+          typeof extendMs === "number" && Number.isSafeInteger(extendMs) && extendMs >= 100
+            ? extendMs
+            : lifetimeMs
+        armLifetimeTimer(nextDuration)
+      }
+    })
+
+    // Long-lived Studio SSE streams would otherwise keep http.Server.close() pending.
+    subscribe("http.server.request.start", (rawEvent: unknown) => {
+      const event = rawEvent as {
+        socket?: { localPort?: number }
+        server?: HttpServerLike
+      }
+      if (service && event.socket?.localPort === service.port && event.server) {
+        httpServer = event.server
+      }
+    })
+
     process.env.MS_RESEARCH_EXECUTOR_MODE = "unavailable"
     const serverMod = (await import(pathToFileURL(resolvedServerEntry).href)) as {
       ensureWorkspaceService?: (
@@ -489,10 +552,11 @@ async function launch(config: WorkerLaunchConfig): Promise<void> {
       throw new Error("Configured Core server entry does not export ensureWorkspaceService")
     }
 
-    const workerOptions = config.workerCommand
+    const trimmedWorkerCmd = config.workerCommand?.trim()
+    const workerOptions = trimmedWorkerCmd
       ? {
           commandSpec: {
-            command: config.workerCommand,
+            command: trimmedWorkerCmd,
             args: [...(config.workerArgs ?? [])],
           },
         }
@@ -517,8 +581,10 @@ async function launch(config: WorkerLaunchConfig): Promise<void> {
 
     const origin = service.baseUrl
     const { workspaceId } = service.discovery
-    timer = setTimeout(triggerShutdown, INSTANCE_LIFETIME_MS)
+    armLifetimeTimer(lifetimeMs)
 
+    // Token lifetime comfortably exceeds initial lifetime so renewed leases keep valid auth
+    const tokenLifetimeMs = Math.max(lifetimeMs * 24, 24 * 60 * 60 * 1000)
     const issued = service.authManager.issueCredential({
       principal: {
         actorId: "studio-operator",
@@ -527,7 +593,7 @@ async function launch(config: WorkerLaunchConfig): Promise<void> {
         origin,
         allowedWorkspaces: [workspaceId],
         allowedProjects: [config.projectId],
-        expiresAt: new Date(Date.now() + INSTANCE_LIFETIME_MS).toISOString(),
+        expiresAt: new Date(Date.now() + tokenLifetimeMs).toISOString(),
         permissions: config.readOnly ? READ_ONLY_PERMISSIONS : READ_WRITE_PERMISSIONS,
       },
     })
@@ -561,7 +627,6 @@ async function launch(config: WorkerLaunchConfig): Promise<void> {
     }
 
     studyPromise = resolveStudy()
-    // Attach no-op catch so early shutdown races never trigger unhandled rejections.
     studyPromise.catch(() => {})
     const resolved = await Promise.race([
       studyPromise.then((study) => ({ kind: "ready" as const, study })),
@@ -582,9 +647,9 @@ async function launch(config: WorkerLaunchConfig): Promise<void> {
       await shutdownPromise
     }
   } catch (err) {
-    sendIpc({
+    await sendIpcAsync({
       type: "error",
-      message: sanitizeErrorMessage(err, "Studio launch failed"),
+      message: sanitizeWorkerErrorMessage(err, "Studio launch failed"),
     })
     process.exitCode = 1
   } finally {
@@ -600,31 +665,38 @@ async function launch(config: WorkerLaunchConfig): Promise<void> {
   }
 }
 
-const startupMessage = await new Promise<WorkerLaunchConfig | null>((resolveMsg) => {
-  const timer = setTimeout(() => resolveMsg(null), 15_000)
-  const onDisconnect = () => {
-    clearTimeout(timer)
-    resolveMsg(null)
-  }
-  const onMessage = (msg: unknown) => {
-    if (
-      msg &&
-      typeof msg === "object" &&
-      (msg as { type?: unknown }).type === "start" &&
-      (msg as { config?: unknown }).config
-    ) {
-      clearTimeout(timer)
-      process.off("disconnect", onDisconnect)
-      process.off("message", onMessage)
-      resolveMsg((msg as { config: WorkerLaunchConfig }).config)
-    }
-  }
-  process.once("disconnect", onDisconnect)
-  process.on("message", onMessage)
-})
+// Guard CLI execution so unit tests importing sanitizeWorkerErrorMessage never block on IPC.
+const isDirectEntry =
+  typeof process.argv[1] === "string" &&
+  resolve(process.argv[1]) === resolve(import.meta.filename)
 
-if (startupMessage) {
-  await launch(startupMessage)
-} else {
-  process.exitCode = 1
+if (isDirectEntry) {
+  const startupMessage = await new Promise<WorkerLaunchConfig | null>((resolveMsg) => {
+    const timer = setTimeout(() => resolveMsg(null), 15_000)
+    const onDisconnect = () => {
+      clearTimeout(timer)
+      resolveMsg(null)
+    }
+    const onMessage = (msg: unknown) => {
+      if (
+        msg &&
+        typeof msg === "object" &&
+        (msg as { type?: unknown }).type === "start" &&
+        (msg as { config?: unknown }).config
+      ) {
+        clearTimeout(timer)
+        process.off("disconnect", onDisconnect)
+        process.off("message", onMessage)
+        resolveMsg((msg as { config: WorkerLaunchConfig }).config)
+      }
+    }
+    process.once("disconnect", onDisconnect)
+    process.on("message", onMessage)
+  })
+
+  if (startupMessage) {
+    await launch(startupMessage)
+  } else {
+    process.exitCode = 1
+  }
 }

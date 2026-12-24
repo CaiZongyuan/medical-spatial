@@ -35,6 +35,8 @@ export interface RuntimeOptions {
   leaseTtlMs?: number
   /** Idle grace period in milliseconds after last lease releases/expires. Default: 3_000 ms. */
   idleGraceMs?: number
+  /** Maximum unrenewed worker process lifetime in ms. Reset on `renewLease()`. Default: 3_600_000 ms (1 h). */
+  maxLifetimeMs?: number
 }
 
 export interface OpenOptions {
@@ -72,6 +74,7 @@ interface Instance {
   ready: Promise<StudioSession>
   closed: Promise<void>
   stop(): Promise<void>
+  renewWorkerLifetime(): void
   stopping: boolean
   leases: Map<string, NodeJS.Timeout>
   idle?: NodeJS.Timeout
@@ -79,6 +82,7 @@ interface Instance {
 
 const DEFAULT_LEASE_TTL_MS = 5 * 60 * 1000
 const DEFAULT_IDLE_GRACE_MS = 3_000
+const DEFAULT_MAX_LIFETIME_MS = 60 * 60 * 1000
 const MAX_LEASES_PER_WORKSPACE = 32
 const STARTUP_TIMEOUT_MS = 60_000
 
@@ -123,46 +127,49 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
     projectId = "research",
     leaseTtlMs = DEFAULT_LEASE_TTL_MS,
     idleGraceMs = DEFAULT_IDLE_GRACE_MS,
+    maxLifetimeMs = DEFAULT_MAX_LIFETIME_MS,
   } = options ?? {}
 
-  const hasRoot = typeof root === "string" && root.trim().length > 0
-  const hasServerEntry = typeof serverEntry === "string" && serverEntry.trim().length > 0
+  const trimmedRoot = typeof root === "string" ? root.trim() : ""
+  const trimmedServerEntry = typeof serverEntry === "string" ? serverEntry.trim() : ""
+  const trimmedWebDir = typeof webDir === "string" ? webDir.trim() : ""
+  const trimmedWorkerCmd = typeof workerCommand === "string" ? workerCommand.trim() : ""
+
   if (
-    (!hasRoot && !hasServerEntry) ||
+    (!trimmedRoot && !trimmedServerEntry) ||
     !Number.isSafeInteger(maxSessions) ||
     maxSessions < 1 ||
     !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId) ||
     !Number.isSafeInteger(leaseTtlMs) ||
     leaseTtlMs < 50 ||
     !Number.isSafeInteger(idleGraceMs) ||
-    idleGraceMs < 0
+    idleGraceMs < 0 ||
+    !Number.isSafeInteger(maxLifetimeMs) ||
+    maxLifetimeMs < 100
   ) {
     throw new Error("Invalid Studio runtime configuration")
   }
-  if (
-    workerCommand !== undefined &&
-    (typeof workerCommand !== "string" || !workerCommand.trim())
-  ) {
+  if (workerCommand !== undefined && !trimmedWorkerCmd) {
     throw new Error("Invalid Studio runtime workerCommand")
   }
   if (
     workerArgs !== undefined &&
-    (!workerCommand ||
+    (!trimmedWorkerCmd ||
       !Array.isArray(workerArgs) ||
       !workerArgs.every((arg) => typeof arg === "string"))
   ) {
     throw new Error("Invalid Studio runtime workerArgs")
   }
-  if (webDir !== undefined && (typeof webDir !== "string" || !webDir.trim())) {
+  if (webDir !== undefined && !trimmedWebDir) {
     throw new Error("Invalid Studio runtime webDir")
   }
 
-  const resolvedRoot = hasRoot ? resolve(root!) : undefined
-  const resolvedServerEntry = hasServerEntry
-    ? resolve(serverEntry!)
+  const resolvedRoot = trimmedRoot ? resolve(trimmedRoot) : undefined
+  const resolvedServerEntry = trimmedServerEntry
+    ? resolve(trimmedServerEntry)
     : resolveDefaultServerEntryFromRoot(resolvedRoot!)
-  const resolvedWebDir = webDir
-    ? resolve(webDir)
+  const resolvedWebDir = trimmedWebDir
+    ? resolve(trimmedWebDir)
     : resolvedRoot
       ? resolveDefaultWebDirFromRoot(resolvedRoot)
       : undefined
@@ -217,7 +224,7 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
       throw new Error("Studio webDir is required unless headless mode is enabled")
     }
 
-    const key = resolve(workspaceDir)
+    const key = resolve(workspaceDir.trim())
     const existing = instances.get(key)
     if (existing?.stopping) {
       await existing.closed
@@ -236,12 +243,14 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
     }
     if (instances.size >= maxSessions) throw new Error("Studio busy")
 
+    // Case-insensitive env filtering (Windows env keys may have mixed casing)
     const childEnv = Object.fromEntries(
-      Object.entries(process.env).filter(([name]) => ALLOWED_WORKER_ENV_RE.test(name)),
+      Object.entries(process.env).filter(
+        ([name]) =>
+          ALLOWED_WORKER_ENV_RE.test(name) &&
+          (!trimmedWorkerCmd || !/^ms_worker_command$/i.test(name)),
+      ),
     )
-    if (workerCommand) {
-      delete childEnv.MS_WORKER_COMMAND
-    }
 
     const child = fork(workerModulePath, [], {
       cwd: workerCwd,
@@ -256,7 +265,21 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
       finish = res
     })
     let rejectStartup!: (reason: Error) => void
-    let forceStop: NodeJS.Timeout | undefined
+    let startupSettled = false
+    let pendingStartupError: Error | null = null
+    let termTimer: NodeJS.Timeout | undefined
+    let killTimer: NodeJS.Timeout | undefined
+
+    const settleStartupError = (err: Error) => {
+      if (startupSettled) return
+      startupSettled = true
+      rejectStartup(err)
+    }
+
+    const failStartupAfterStop = (err: Error) => {
+      if (!pendingStartupError) pendingStartupError = err
+      void instance.stop().then(() => settleStartupError(pendingStartupError!))
+    }
 
     const instance: Instance = {
       parentOrigin,
@@ -265,11 +288,20 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
       closed,
       stopping: false,
       leases: new Map(),
+      renewWorkerLifetime() {
+        if (!instance.stopping && child.connected) {
+          try {
+            child.send({ type: "renew", extendMs: maxLifetimeMs })
+          } catch {
+            // ignore IPC race
+          }
+        }
+      },
       ready: new Promise((res, rej) => {
         rejectStartup = rej
         child.on("message", (value: unknown) => {
           if (!value || typeof value !== "object") {
-            void instance.stop()
+            failStartupAfterStop(new Error("Invalid Studio worker message"))
             return
           }
           const msg = value as { type?: unknown; session?: unknown; message?: unknown }
@@ -279,8 +311,8 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
               typeof msg.message === "string" && msg.message.trim()
                 ? msg.message.trim()
                 : "Studio unavailable"
-            rejectStartup(new Error(errMsg))
-            void instance.stop()
+            // Await child teardown before rejecting so SQLite locks are released cleanly
+            failStartupAfterStop(new Error(errMsg))
             return
           }
           if (msg.type === "ready") {
@@ -288,12 +320,14 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
             try {
               const session = validateSession(msg.session)
               if (session.projectId !== projectId) throw new Error("Unexpected project")
-              res(session)
+              if (!startupSettled) {
+                startupSettled = true
+                res(session)
+              }
             } catch (err) {
-              rejectStartup(
-                err instanceof Error ? err : new Error("Invalid Studio session"),
-              )
-              void instance.stop()
+              const validationErr =
+                err instanceof Error ? err : new Error("Invalid Studio session")
+              failStartupAfterStop(validationErr)
             }
           }
         })
@@ -301,7 +335,6 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
       stop() {
         if (!instance.stopping) {
           instance.stopping = true
-          rejectStartup(new Error("Studio unavailable"))
           for (const timer of instance.leases.values()) clearTimeout(timer)
           instance.leases.clear()
           clearTimeout(instance.idle)
@@ -313,29 +346,39 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
             }
             child.disconnect()
           }
-          forceStop = setTimeout(() => {
+          termTimer = setTimeout(() => {
             try {
-              child.kill()
+              child.kill("SIGTERM")
             } catch {
               // ignore already exited child
             }
+            killTimer = setTimeout(() => {
+              try {
+                if (child.exitCode === null) child.kill("SIGKILL")
+              } catch {
+                // ignore already exited child
+              }
+            }, 2_000)
           }, 5_000)
         }
         return closed
       },
     }
 
-    const timeout = setTimeout(() => void instance.stop(), STARTUP_TIMEOUT_MS)
+    const timeout = setTimeout(() => {
+      failStartupAfterStop(new Error("Studio startup timed out"))
+    }, STARTUP_TIMEOUT_MS)
     instances.set(key, instance)
 
     const cleanup = () => {
       clearTimeout(timeout)
-      clearTimeout(forceStop)
+      clearTimeout(termTimer)
+      clearTimeout(killTimer)
       clearTimeout(instance.idle)
       for (const timer of instance.leases.values()) clearTimeout(timer)
       instance.leases.clear()
       instances.delete(key)
-      rejectStartup(new Error("Studio closed"))
+      settleStartupError(pendingStartupError ?? new Error("Studio closed"))
       finish()
     }
     child.once("error", () => (child.pid ? void instance.stop() : cleanup()))
@@ -350,8 +393,9 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
       seedFixture,
       serverEntry: resolvedServerEntry,
       ...(resolvedWebDir ? { webDir: resolvedWebDir } : {}),
-      ...(workerCommand ? { workerCommand } : {}),
+      ...(trimmedWorkerCmd ? { workerCommand: trimmedWorkerCmd } : {}),
       ...(workerArgs ? { workerArgs: [...workerArgs] } : {}),
+      maxLifetimeMs,
     }
     if (child.connected) {
       child.send({ type: "start", config: launchConfig })
@@ -370,7 +414,7 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
       const readOnly = openOpts.readOnly ?? false
       const headless = openOpts.headless ?? false
       const { instance, session } = await openInstance(openOpts)
-      const key = resolve(openOpts.workspaceDir)
+      const key = resolve(openOpts.workspaceDir.trim())
       if (
         instances.get(key) !== instance ||
         instance.stopping ||
@@ -392,17 +436,18 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
     },
     renewLease(workspaceDir: string, leaseId: string): boolean {
       if (!workspaceDir?.trim() || !leaseId?.trim()) return false
-      const instance = instances.get(resolve(workspaceDir))
+      const instance = instances.get(resolve(workspaceDir.trim()))
       if (!instance || instance.stopping || !instance.leases.has(leaseId)) {
         return false
       }
       clearTimeout(instance.idle)
       armLeaseTimer(instance, leaseId)
+      instance.renewWorkerLifetime()
       return true
     },
     release(workspaceDir: string, leaseId: string): void {
       if (!workspaceDir?.trim() || !leaseId?.trim()) return
-      const instance = instances.get(resolve(workspaceDir))
+      const instance = instances.get(resolve(workspaceDir.trim()))
       const timer = instance?.leases.get(leaseId)
       if (!instance || !timer) return
       clearTimeout(timer)
@@ -411,7 +456,7 @@ export function createStudioRuntime(options: RuntimeOptions): StudioRuntime {
     },
     async close(workspaceDir: string): Promise<void> {
       if (!workspaceDir?.trim()) return
-      await instances.get(resolve(workspaceDir))?.stop()
+      await instances.get(resolve(workspaceDir.trim()))?.stop()
     },
     async shutdown(): Promise<void> {
       disposed = true

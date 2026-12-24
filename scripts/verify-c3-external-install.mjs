@@ -26,11 +26,14 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+import { createServer } from "node:http"
+import { homedir, tmpdir } from "node:os"
+import { dirname, extname, join, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { chromium } from "playwright-core"
 import { buildCoreRelease } from "./build-core-release.mjs"
 import { buildWebRelease } from "./build-web-release.mjs"
 import {
@@ -292,6 +295,99 @@ function installLockedPythonVenv({ envDir, lockFile, pyprojectFile, wheelPath, o
   return pyExe
 }
 
+function findChromiumExecutable() {
+  if (process.env.MS_CHROMIUM_PATH && existsSync(process.env.MS_CHROMIUM_PATH)) {
+    return process.env.MS_CHROMIUM_PATH
+  }
+  for (const root of [
+    join(homedir(), "AppData", "Local", "ms-playwright"),
+    join(homedir(), ".cache", "ms-playwright"),
+  ]) {
+    if (!existsSync(root)) continue
+    for (const entry of readdirSync(root).sort().reverse()) {
+      if (!entry.startsWith("chromium-")) continue
+      for (const rel of [
+        join("chrome-win64", "chrome.exe"),
+        join("chrome-win", "chrome.exe"),
+        join("chrome-linux", "chrome"),
+      ]) {
+        const cand = join(root, entry, rel)
+        if (existsSync(cand)) return cand
+      }
+    }
+  }
+  throw new Error("Pre-installed Chromium executable not found. Set MS_CHROMIUM_PATH.")
+}
+
+function contentTypeForExt(ext) {
+  switch (ext.toLowerCase()) {
+    case ".html": return "text/html; charset=utf-8"
+    case ".js":
+    case ".mjs": return "application/javascript; charset=utf-8"
+    case ".css": return "text/css; charset=utf-8"
+    case ".json": return "application/json; charset=utf-8"
+    case ".wasm": return "application/wasm"
+    default: return "application/octet-stream"
+  }
+}
+
+function makeSyntheticNiftiBuffer({ dimsXYZ, spacingXYZ, originLps, fillHu }) {
+  const [nx, ny, nz] = dimsXYZ
+  const [sx, sy, sz] = spacingXYZ
+  const [ox, oy, oz] = originLps
+  const voxels = nx * ny * nz
+  const hdr = new ArrayBuffer(352)
+  const dv = new DataView(hdr)
+  dv.setInt32(0, 348, true)
+  dv.setInt16(40, 3, true)
+  dv.setInt16(42, nx, true)
+  dv.setInt16(44, ny, true)
+  dv.setInt16(46, nz, true)
+  dv.setInt16(70, 4, true)
+  dv.setInt16(72, 16, true)
+  dv.setFloat32(76, 1.0, true)
+  dv.setFloat32(80, sx, true)
+  dv.setFloat32(84, sy, true)
+  dv.setFloat32(88, sz, true)
+  dv.setFloat32(108, 352.0, true)
+  dv.setFloat32(112, 1.0, true)
+  dv.setFloat32(116, 0.0, true)
+  dv.setUint8(123, 2)
+  dv.setInt16(252, 0, true)
+  dv.setInt16(254, 1, true)
+  const row0 = [-sx, 0, 0, -ox]
+  const row1 = [0, -sy, 0, -oy]
+  const row2 = [0, 0, sz, oz]
+  for (let i = 0; i < 4; i += 1) {
+    dv.setFloat32(280 + i * 4, row0[i], true)
+    dv.setFloat32(296 + i * 4, row1[i], true)
+    dv.setFloat32(312 + i * 4, row2[i], true)
+  }
+  new Uint8Array(hdr, 344, 4).set(new TextEncoder().encode("n+1\0"))
+  const raw = new Int16Array(voxels)
+  raw.fill(fillHu)
+  const out = Buffer.alloc(352 + raw.byteLength)
+  out.set(new Uint8Array(hdr), 0)
+  out.set(new Uint8Array(raw.buffer), 352)
+  return out
+}
+
+function startLoopbackServer(handler) {
+  return new Promise((resolveStart, rejectStart) => {
+    const server = createServer(handler)
+    server.on("error", rejectStart)
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address()
+      const port = typeof addr === "object" && addr ? addr.port : 0
+      resolveStart({
+        origin: `http://127.0.0.1:${port}`,
+        port,
+        close: () => new Promise((r) => server.close(() => r())),
+      })
+    })
+  })
+}
+
 async function startCleanHeadlessCore({
   cliEntry,
   serverEntry,
@@ -326,6 +422,7 @@ async function startCleanHeadlessCore({
 
   let stdoutBuf = ""
   let stderrBuf = ""
+  let readyBaseUrl = null
   child.stdout.on("data", (d) => {
     stdoutBuf += d.toString("utf8")
   })
@@ -333,50 +430,11 @@ async function startCleanHeadlessCore({
     stderrBuf += d.toString("utf8")
   })
 
-  const readyJson = await new Promise((resolveReady, rejectReady) => {
-    const timer = setTimeout(() => {
-      rejectReady(
-        new Error(
-          `Clean headless medical serve timed out.\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`,
-        ),
-      )
-    }, 35_000)
-
-    const check = () => {
-      for (const line of stdoutBuf.split(/\r?\n/)) {
-        const trimmed = line.trim()
-        if (!trimmed.startsWith("{")) continue
-        try {
-          const parsed = JSON.parse(trimmed)
-          if (parsed && parsed.ok === true && parsed.baseUrl) {
-            clearTimeout(timer)
-            resolveReady(parsed)
-            return
-          }
-        } catch {
-          // continue waiting
-        }
-      }
-    }
-    child.stdout.on("data", check)
-    child.on("exit", (code) => {
-      clearTimeout(timer)
-      rejectReady(
-        new Error(
-          `Clean headless medical serve exited early (${code}).\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`,
-        ),
-      )
-    })
-  })
-
-  assertNoLocalPathOrSecretLeaks(readyJson, "dir1 headless medical serve --json")
-
-  return {
-    readyJson,
-    stop: async () => {
-      if (child.exitCode !== null) return
+  const stop = async () => {
+    if (child.exitCode !== null) return
+    if (readyBaseUrl) {
       try {
-        await fetch(`${readyJson.baseUrl}/v1/admin/shutdown`, {
+        await fetch(`${readyBaseUrl}/v1/admin/shutdown`, {
           method: "POST",
           headers: { Authorization: `Bearer ${cliToken}` },
           signal: AbortSignal.timeout(4_000),
@@ -384,32 +442,76 @@ async function startCleanHeadlessCore({
       } catch {
         // fall through to kill
       }
-      await new Promise((resolveStop) => {
-        if (child.exitCode !== null) {
-          resolveStop()
-          return
+    }
+    await new Promise((resolveStop) => {
+      if (child.exitCode !== null) {
+        resolveStop()
+        return
+      }
+      const t = setTimeout(() => {
+        try {
+          child.kill("SIGTERM")
+        } catch {
+          // ignore
         }
-        const t = setTimeout(() => {
+        setTimeout(() => {
           try {
-            child.kill("SIGTERM")
+            if (child.exitCode === null) child.kill("SIGKILL")
           } catch {
             // ignore
           }
-          setTimeout(() => {
-            try {
-              if (child.exitCode === null) child.kill("SIGKILL")
-            } catch {
-              // ignore
-            }
-            resolveStop()
-          }, 1500)
-        }, 3000)
-        child.once("exit", () => {
-          clearTimeout(t)
           resolveStop()
-        })
+        }, 1500)
+      }, 3000)
+      child.once("exit", () => {
+        clearTimeout(t)
+        resolveStop()
       })
-    },
+    })
+  }
+
+  try {
+    const readyJson = await new Promise((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => {
+        rejectReady(
+          new Error(
+            `Clean headless medical serve timed out.\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`,
+          ),
+        )
+      }, 35_000)
+
+      const check = () => {
+        for (const line of stdoutBuf.split(/\r?\n/)) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith("{")) continue
+          try {
+            const parsed = JSON.parse(trimmed)
+            if (parsed && parsed.ok === true && parsed.baseUrl) {
+              clearTimeout(timer)
+              resolveReady(parsed)
+              return
+            }
+          } catch {
+            // continue waiting
+          }
+        }
+      }
+      child.stdout.on("data", check)
+      child.on("exit", (code) => {
+        clearTimeout(timer)
+        rejectReady(
+          new Error(
+            `Clean headless medical serve exited early (${code}).\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`,
+          ),
+        )
+      })
+    })
+    readyBaseUrl = readyJson.baseUrl
+    assertNoLocalPathOrSecretLeaks(readyJson, "dir1 headless medical serve --json")
+    return { readyJson, stop }
+  } catch (err) {
+    await stop()
+    throw err
   }
 }
 
@@ -436,6 +538,10 @@ export async function runC3ExternalInstallVerification(options = {}) {
   const dir4Root = join(tmpRoot, "dir4-optional-agent-sdk")
 
   let dir1Srv = null
+  let dir2CoreSvc = null
+  let dir2HttpSrv = null
+  let dir3HostSrv = null
+  let browser = null
 
   try {
     // 0. Pack shared Core + Web release batch & verify SHA256SUMS.txt
@@ -461,6 +567,7 @@ export async function runC3ExternalInstallVerification(options = {}) {
     const webNpmDir = join(webReleaseDir, "npm")
     const findTgz = (dir, prefix) =>
       findSingleFile(dir, (f) => f.startsWith(prefix) && f.endsWith(".tgz"), `${prefix}*.tgz`)
+    const findTgzRe = (dir, re, label) => findSingleFile(dir, (f) => re.test(f), label)
 
     const tarballs = {
       contracts: findTgz(coreNpmDir, "medical-spatial-contracts-"),
@@ -471,7 +578,7 @@ export async function runC3ExternalInstallVerification(options = {}) {
       server: findTgz(coreNpmDir, "medical-spatial-server-"),
       imaging: findTgz(coreNpmDir, "medical-spatial-imaging-"),
       host: findTgz(webNpmDir, "medical-spatial-host-"),
-      agentSdk: findTgz(webNpmDir, "medical-spatial-agent-sdk-0."),
+      agentSdk: findTgzRe(webNpmDir, /^medical-spatial-agent-sdk-\d.*\.tgz$/, "medical-spatial-agent-sdk-<ver>.tgz"),
       agentSdkUi: findTgz(webNpmDir, "medical-spatial-agent-sdk-ui-"),
     }
 
@@ -647,9 +754,8 @@ print(json.dumps(out))
     dir1Srv = null
 
     // =========================================================================
-    // DIR 2: Tier 2 — Native DOM Host (@medical-spatial/contracts, spatial, sdk, imaging)
+    // DIR 2: Tier 2 — Native DOM Host in REAL Chromium against Dir 1 Installed Core
     // =========================================================================
-    // Pin single-version locked transitive deps from pnpm-lock.yaml so offline resolution matches lockfile 100%
     const lockedCoreDeps = parsePnpmLockCoreProductionDeps(REPO_ROOT)
     const dir2VersionCounts = new Map()
     for (const p of [...lockedCoreDeps.serverGraph.packages, ...lockedCoreDeps.browserGraph.packages]) {
@@ -680,8 +786,16 @@ print(json.dumps(out))
     const dir2Audit = auditExternalDirectory(dir2Root, FORBIDDEN_TIER2_PATTERNS)
     assert(dir2Audit.ok, `Dir 2 audit failed: ${JSON.stringify(dir2Audit)}`)
 
-    const dir2VerifyScript = `
-import { SCHEMA_VERSION } from "@medical-spatial/contracts"
+    // Build a minimal Tier 2 browser app strictly from Dir 2's installed tarballs
+    const dir2AppDir = join(dir2Root, "app")
+    mkdirSync(dir2AppDir, { recursive: true })
+    writeFileSync(
+      join(dir2AppDir, "index.html"),
+      `<!doctype html><html><head><meta charset="utf-8"><title>C3 Tier 2 External Host</title></head><body style="margin:0;background:#111"><div id="viewer-root" style="width:960px;height:640px"></div><script type="module" src="/main.js"></script></body></html>\n`,
+      "utf8",
+    )
+    const dir2MainSource = `
+import { NiftiVolumePayloadSchema, VolumePayloadSchema } from "@medical-spatial/contracts"
 import { euclideanDistance3D, voxelToWorldLPS } from "@medical-spatial/spatial"
 import { createClient } from "@medical-spatial/sdk"
 import {
@@ -691,189 +805,415 @@ import {
   mountViewer,
 } from "@medical-spatial/imaging"
 
-// Minimal DOM shim for headless Node Tier-2 mount lifecycle check
-class MinimalEl {
-  constructor(tag) {
-    this.tagName = tag.toUpperCase()
-    this.style = {}
-    this.children = []
-    this.attrs = new Map()
-    this.listeners = new Map()
-    this.width = 32; this.height = 32; this.clientWidth = 32; this.clientHeight = 32
-  }
-  setAttribute(k, v) { this.attrs.set(k, String(v)) }
-  getAttribute(k) { return this.attrs.get(k) ?? null }
-  append(...nodes) { this.children.push(...nodes) }
-  replaceChildren(...nodes) { this.children = [...nodes] }
-  querySelectorAll() { return [] }
-  getBoundingClientRect() { return { left: 0, top: 0, width: 32, height: 32 } }
-  addEventListener(type, fn, opts) {
-    const sig = typeof opts === "object" && opts ? opts.signal : undefined
-    if (sig?.aborted) return
-    let s = this.listeners.get(type); if (!s) { s = new Set(); this.listeners.set(type, s) }
-    s.add(fn)
-    if (sig) sig.addEventListener("abort", () => s.delete(fn), { once: true })
-  }
-  removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn) }
-  getContext(kind) {
-    if (this.tagName !== "CANVAS" || kind !== "2d") return null
-    return {
-      imageSmoothingEnabled: true,
-      clearRect() {}, fillRect() {}, strokeRect() {}, save() {}, restore() {}, translate() {}, scale() {},
-      setTransform() {}, setLineDash() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {},
-      stroke() {}, fill() {}, fillText() {}, strokeText() {}, measureText(t) { return { width: String(t).length * 6 } },
-      createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) } },
-      putImageData() {}, drawImage() {},
-    }
-  }
-}
-globalThis.HTMLElement = MinimalEl
-globalThis.HTMLDivElement = MinimalEl
-globalThis.HTMLCanvasElement = MinimalEl
-globalThis.document = {
-  visibilityState: "visible",
-  _listeners: new Map(),
-  createElement(tag) { return new MinimalEl(tag) },
-  addEventListener(type, fn, opts) {
-    const sig = typeof opts === "object" && opts ? opts.signal : undefined
-    if (sig?.aborted) return
-    let s = this._listeners.get(type); if (!s) { s = new Set(); this._listeners.set(type, s) }
-    s.add(fn)
-    if (sig) sig.addEventListener("abort", () => s.delete(fn), { once: true })
-  },
-  removeEventListener(type, fn) { this._listeners.get(type)?.delete(fn) },
-}
-
-// 1. 5.000000 mm physical distance parity (anisotropic grid + Slicer T2 oblique 3-4-5)
-const gridA = {
-  schemaVersion: SCHEMA_VERSION,
-  spatial: { kind: "patient", frameId: "frame-c3-a", dicomFrameOfReferenceUID: "1.2.826.0.1.3680043.c3.1", coordinateSystem: "LPS", unit: "mm" },
-  dimensionsXYZ: [32, 32, 16],
-  voxelToWorld: [0.5, 0, 0, -8, 0, 0.5, 0, -8, 0, 0, 1.0, -16, 0, 0, 0, 1],
-  voxelConvention: "zero-based-voxel-center",
-  storageOrder: "x-fastest",
-  dtype: "int16",
-}
-const pA = voxelToWorldLPS(gridA, [10, 10, 8])
-const pB = voxelToWorldLPS(gridA, [16, 18, 8]) // dx=3.0mm, dy=4.0mm, dz=0mm => 5.000000 mm
-const distMmSpatial = euclideanDistance3D(pA, pB)
-const distMm = computeEuclideanDistanceLPSMm(pA, pB)
-const distErrorMm = Math.max(Math.abs(distMm - 5.0), Math.abs(distMmSpatial - 5.0))
-if (distErrorMm > 1e-6) throw new Error("5mm parity error: " + distErrorMm)
-
-function makeSource(volId, nz, centerHu, grid) {
-  const ref = { id: volId, revision: 1 }
+function makeRealCoreDataSource(project) {
   return {
-    ref,
-    dataSource: {
-      id: "src-" + volId,
-      async getVolumeMetadata() {
-        return {
-          volumeRef: ref,
-          name: volId,
-          grid,
-          geometryCapability: "3d-regular-grid",
-          defaultRescaleSlope: 1,
-          defaultRescaleIntercept: -1024,
-          initialCrosshairVoxel: [16, 16, Math.floor(nz / 2)],
-        }
-      },
-      async readAxialSlice(_v, z) {
-        const raw = new Int16Array(32 * 32).fill(1024 + centerHu)
-        return { sliceIndex: z, width: 32, height: 32, dtype: "int16", rawValues: raw, rescaleSlope: 1, rescaleIntercept: -1024, byteLength: raw.byteLength }
-      },
-      async readAxialSliceBatch(_v, zs) {
-        return zs.map((z) => {
-          const raw = new Int16Array(32 * 32).fill(1024 + centerHu)
-          return { sliceIndex: z, width: 32, height: 32, dtype: "int16", rawValues: raw, rescaleSlope: 1, rescaleIntercept: -1024, byteLength: raw.byteLength }
-        })
-      },
+    id: "ext-tier2-core:" + project.projectId,
+    projectId: project.projectId,
+    workspaceId: project.workspaceId,
+    async getVolumeMetadata(volume, opts) {
+      const detail = await project.artifacts.getRevision(volume.id, volume.revision, { signal: opts?.signal })
+      const nifti = NiftiVolumePayloadSchema.safeParse(detail.revision.payload)
+      const grid = nifti.success ? nifti.data.regularGrid : VolumePayloadSchema.parse(detail.revision.payload).grid
+      const slope = nifti.success ? nifti.data.rescaleSlope : 1
+      const intercept = nifti.success ? nifti.data.rescaleIntercept : 0
+      return {
+        volumeRef: { id: volume.id, revision: volume.revision },
+        name: detail.artifact.name,
+        grid,
+        geometryCapability: "3d-regular-grid",
+        defaultRescaleSlope: slope,
+        defaultRescaleIntercept: intercept,
+        initialCrosshairVoxel: [16, 16, Math.floor(grid.dimensionsXYZ[2] / 2)],
+      }
+    },
+    async readAxialSlice(volume, sliceIndex, opts) {
+      const res = await project.volumes.readAxialSlice(volume.id, volume.revision, sliceIndex, { signal: opts?.signal })
+      return {
+        sliceIndex: res.sliceIndex,
+        width: res.width,
+        height: res.height,
+        dtype: res.dtype,
+        rawValues: res.rawValues,
+        rawInt16: res.rawInt16.length > 0 ? res.rawInt16 : undefined,
+        huFloat32: res.huFloat32,
+        rescaleSlope: res.rescaleSlope,
+        rescaleIntercept: res.rescaleIntercept,
+        byteLength: res.byteLength,
+        httpStatus: res.httpStatus,
+        contentRange: res.contentRange,
+      }
+    },
+    async readAxialSliceBatch(volume, sliceIndices, opts) {
+      return Promise.all(sliceIndices.map((z) => this.readAxialSlice(volume, z, opts)))
     },
   }
 }
 
-const gridB = { ...gridA, spatial: { ...gridA.spatial, frameId: "frame-c3-b" }, dimensionsXYZ: [32, 32, 12] }
-const srcA = makeSource("vol-tier2-a", 16, 77, gridA)
-const srcB = makeSource("vol-tier2-b", 12, 120, gridB)
+window.__RUN_TIER2_E2E__ = async ({ baseUrl, sessionToken, workspaceId, volARef, volBRef }) => {
+  const client = createClient({ baseUrl, sessionToken, workspaceId })
+  const projA = client.projects.open("proj-tier2-a")
+  const projB = client.projects.open("proj-tier2-b")
+  const dsA = makeRealCoreDataSource(projA)
+  const dsB = makeRealCoreDataSource(projB)
 
-const viewer = mountViewer({
-  container: document.createElement("div"),
-  dataSource: srcA.dataSource,
-  layout: "axial",
-  autoHydrateMpr: false,
-  volumeBackingMode: "bounded-lazy-mpr",
-  prefetchRadius: 0,
-})
-const stA = await viewer.open(srcA.ref, { hydrateMpr: false })
-if (stA.firstFrameCount !== 1 || stA.crosshair?.hu !== 77) {
-  throw new Error("Study A first frame/HU mismatch")
-}
-const hydrated = viewer.hydrateCoreDistanceMeasurements([
-  {
-    measurementRef: { id: "meas-5mm", revision: 1 },
-    pointALps: pA,
-    pointBLps: pB,
-    distanceMm: distMm,
-    unit: "mm",
+  const container = document.getElementById("viewer-root")
+  const viewer = mountViewer({
+    container,
+    dataSource: dsA,
+    layout: "mpr-3plane",
+    autoHydrateMpr: true,
+    volumeBackingMode: "bounded-lazy-mpr",
+  })
+
+  const stA = await viewer.open(volARef, { hydrateMpr: true, waitForMpr: true })
+  if (stA.stage !== "mpr-ready" || stA.firstFrameCount < 1 || stA.crosshair?.hu !== 77) {
+    throw new Error("Study A failed real Core load: " + JSON.stringify({ stage: stA.stage, firstFrameCount: stA.firstFrameCount, hu: stA.crosshair?.hu }))
+  }
+
+  // Real Core 5.000000 mm distance measurement via installed @medical-spatial/sdk (annotation.createPoint x2 + spatial.distance)
+  const gridA = stA.grid
+  const pA = voxelToWorldLPS(gridA, [10, 10, 8])
+  const pB = voxelToWorldLPS(gridA, [16, 18, 8]) // dx=3.0mm, dy=4.0mm, dz=0mm => 5.000000 mm
+  const lmA = await projA.annotations.createPoint({
+    label: "T2_LM_A",
+    pointLPS: pA,
     frameId: gridA.spatial.frameId,
-    labelA: "P1",
-    labelB: "P2",
-  },
-])
-if (hydrated.length !== 1 || Math.abs(hydrated[0].distanceMm - 5.0) > 1e-6) {
-  throw new Error("Hydrated 5mm measurement mismatch")
-}
-const stB = await viewer.open(srcB.ref, { dataSource: srcB.dataSource, hydrateMpr: false })
-if (stB.volumeRef?.id !== "vol-tier2-b" || stB.crosshair?.hu !== 120) {
-  throw new Error("Study B switch mismatch")
-}
-viewer.dispose()
-const post = viewer.snapshot().telemetry
-const globalToolGroups = getGlobalCornerstoneToolGroupCount()
-const globalAnnotations = getGlobalCornerstoneAnnotationCount()
-if (
-  post.activeListenerCount !== 0 ||
-  post.cachedVolumeCount !== 0 ||
-  post.cornerstoneCachedVolumeCount !== 0 ||
-  post.activeToolGroupCount !== 0 ||
-  post.activeToolAnnotationCount !== 0 ||
-  post.sharedVolumeBytes !== 0 ||
-  post.imageCacheBytes !== 0 ||
-  post.totalCpuBufferBytes !== 0 ||
-  globalToolGroups !== 0 ||
-  globalAnnotations !== 0
-) {
-  throw new Error("Tier 2 post-dispose leak: " + JSON.stringify({ post, globalToolGroups, globalAnnotations }))
-}
-console.log(JSON.stringify({
-  ok: true,
-  sdkClientFactoryPresent: typeof createClient === "function",
-  distanceMm: Number(distMm.toFixed(6)),
-  distanceErrorMm: distErrorMm,
-  studyAHu: stA.crosshair?.hu,
-  studyBHu: stB.crosshair?.hu,
-  postDispose: {
-    activeListenerCount: post.activeListenerCount,
-    cachedVolumeCount: post.cachedVolumeCount,
-    cornerstoneCachedVolumeCount: post.cornerstoneCachedVolumeCount,
-    activeToolGroupCount: post.activeToolGroupCount,
-    activeToolAnnotationCount: post.activeToolAnnotationCount,
+    referenceArtifact: volARef,
+    idempotencyKey: "ext-t2-lm-a",
+  })
+  const lmB = await projA.annotations.createPoint({
+    label: "T2_LM_B",
+    pointLPS: pB,
+    frameId: gridA.spatial.frameId,
+    referenceArtifact: volARef,
+    idempotencyKey: "ext-t2-lm-b",
+  })
+  const distHandle = await projA.spatial.distance({
+    definition: "point-to-point",
+    pointA: { kind: "landmark", annotation: lmA.annotation },
+    pointB: { kind: "landmark", annotation: lmB.annotation },
+    idempotencyKey: "ext-t2-dist-5mm",
+  })
+  const coreDist = await distHandle.waitForResult({ pollIntervalMs: 30, timeoutMs: 30_000 })
+  const spatialDistMm = euclideanDistance3D(pA, pB)
+  const imagingDistMm = computeEuclideanDistanceLPSMm(pA, pB)
+  const coreDistErrorMm = Math.max(
+    Math.abs(coreDist.distanceMm - 5.0),
+    Math.abs(spatialDistMm - 5.0),
+    Math.abs(imagingDistMm - 5.0),
+  )
+  if (coreDistErrorMm > 1e-6) {
+    throw new Error("Core 5mm distance parity error: " + coreDistErrorMm)
+  }
+
+  // Activate @cornerstonejs/tools LengthTool & hydrate Core measurement so pre-dispose telemetry is genuinely > 0
+  viewer.setInteractionMode("length")
+  const hydrated = viewer.hydrateCoreDistanceMeasurements([
+    {
+      measurementRef: coreDist.measurement,
+      pointALps: coreDist.pointA,
+      pointBLps: coreDist.pointB,
+      distanceMm: coreDist.distanceMm,
+      unit: coreDist.output.unit,
+      frameId: coreDist.output.frameId,
+      labelA: "T2_LM_A",
+      labelB: "T2_LM_B",
+    },
+  ])
+  if (hydrated.length !== 1) throw new Error("Expected 1 hydrated Core distance measurement")
+
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+  const preTel = viewer.snapshot().telemetry
+  const preDispose = {
+    activeListenerCount: preTel.activeListenerCount,
+    cachedVolumeCount: preTel.cachedVolumeCount,
+    activeToolGroupCount: preTel.activeToolGroupCount,
+    activeToolAnnotationCount: preTel.activeToolAnnotationCount,
+    globalToolGroups: getGlobalCornerstoneToolGroupCount(),
+    globalAnnotations: getGlobalCornerstoneAnnotationCount(),
+    renderMode: viewer.snapshot().renderMode,
+  }
+  if (
+    preDispose.activeListenerCount < 1 ||
+    preDispose.cachedVolumeCount < 1 ||
+    preDispose.activeToolGroupCount < 1 ||
+    preDispose.activeToolAnnotationCount < 1 ||
+    preDispose.globalToolGroups < 1 ||
+    preDispose.globalAnnotations < 1
+  ) {
+    throw new Error("Non-vacuous pre-dispose active resource check failed: " + JSON.stringify(preDispose))
+  }
+
+  // Switch Study A -> Study B against real Dir 1 Core
+  const stB = await viewer.open(volBRef, { dataSource: dsB, hydrateMpr: true, waitForMpr: true })
+  if (stB.stage !== "mpr-ready" || stB.volumeRef?.id !== "vol-tier2-b" || stB.crosshair?.hu !== 120) {
+    throw new Error("Study B switch failed: " + JSON.stringify({ stage: stB.stage, vol: stB.volumeRef, hu: stB.crosshair?.hu }))
+  }
+
+  // Dispose and assert EVERY telemetry counter drops strictly to 0
+  viewer.dispose()
+  const postTel = viewer.snapshot().telemetry
+  const globalToolGroups = getGlobalCornerstoneToolGroupCount()
+  const globalAnnotations = getGlobalCornerstoneAnnotationCount()
+  const postDispose = {
+    activeListenerCount: postTel.activeListenerCount,
+    cachedVolumeCount: postTel.cachedVolumeCount,
+    cornerstoneCachedVolumeCount: postTel.cornerstoneCachedVolumeCount,
+    activeToolGroupCount: postTel.activeToolGroupCount,
+    activeToolAnnotationCount: postTel.activeToolAnnotationCount,
     globalToolGroups,
     globalAnnotations,
-    totalCpuBufferBytes: post.totalCpuBufferBytes,
-  },
-}))
+    sharedVolumeBytes: postTel.sharedVolumeBytes,
+    imageCacheBytes: postTel.imageCacheBytes,
+    totalCpuBufferBytes: postTel.totalCpuBufferBytes,
+  }
+  for (const [k, v] of Object.entries(postDispose)) {
+    if (v !== 0) throw new Error("Tier 2 post-dispose leak (" + k + "=" + v + "): " + JSON.stringify(postDispose))
+  }
+
+  return {
+    ok: true,
+    executedInRealChromium: true,
+    coreDistanceMm: Number(coreDist.distanceMm.toFixed(6)),
+    coreDistanceErrorMm: coreDistErrorMm,
+    coreMeasurementRef: coreDist.measurement.id + "@" + coreDist.measurement.revision,
+    studyAHu: stA.crosshair?.hu,
+    studyBHu: stB.crosshair?.hu,
+    preDispose,
+    postDispose,
+  }
+}
 `
-    writeFileSync(join(dir2Root, "verify-tier2.mjs"), dir2VerifyScript, "utf8")
-    const dir2Result = JSON.parse(
-      runCmd(process.execPath, [join(dir2Root, "verify-tier2.mjs")], {
-        cwd: dir2Root,
-      }).stdout.trim(),
+    writeFileSync(join(dir2AppDir, "main.js"), dir2MainSource, "utf8")
+
+    // Bundle Dir 2's app using Vite ONLY as build tool, strictly verifying ZERO monorepo packages resolve
+    const viteEntry = join(REPO_ROOT, "integrations", "host-example", "node_modules", "vite", "dist", "node", "index.js")
+    const { build: viteBuild } = await import(pathToFileURL(viteEntry).href)
+    const normalizedDir2Root = resolve(dir2Root).replaceAll("\\", "/").toLowerCase()
+    const normalizedRepoRoot = resolve(REPO_ROOT).replaceAll("\\", "/").toLowerCase()
+    const resolvedMedicalSpatialModules = new Set()
+    const dir2EventsShim = join(
+      dir2Root,
+      "node_modules",
+      "@medical-spatial",
+      "imaging",
+      "dist",
+      "shims",
+      "events.js",
     )
-    assert(dir2Result.ok === true, `Dir 2 verification failed: ${JSON.stringify(dir2Result)}`)
+    assert(existsSync(dir2EventsShim), "Installed @medical-spatial/imaging tarball missing dist/shims/events.js")
+    await viteBuild({
+      root: dir2AppDir,
+      configFile: false,
+      logLevel: "silent",
+      resolve: {
+        alias: {
+          events: dir2EventsShim,
+        },
+      },
+      build: {
+        outDir: "dist",
+        emptyOutDir: true,
+        target: "es2022",
+      },
+      plugins: [
+        {
+          name: "enforce-dir2-external-resolution",
+          load(id) {
+            const cleanId = id.split("?")[0].replaceAll("\\", "/").toLowerCase()
+            if (cleanId.includes("@medical-spatial") || cleanId.startsWith(`${normalizedRepoRoot}/packages/`)) {
+              if (!cleanId.startsWith(normalizedDir2Root)) {
+                throw new Error(`Dir 2 Vite bundle unexpectedly resolved monorepo module: ${id}`)
+              }
+              resolvedMedicalSpatialModules.add(cleanId.slice(normalizedDir2Root.length + 1))
+            }
+            return null
+          },
+        },
+      ],
+    })
+    assert(
+      resolvedMedicalSpatialModules.size >= 4,
+      `Expected >= 4 resolved @medical-spatial modules in Dir 2 bundle, got ${resolvedMedicalSpatialModules.size}`,
+    )
+
+    // Serve Dir 2's built Tier-2 bundle on its own loopback origin
+    const dir2DistDir = join(dir2AppDir, "dist")
+    dir2HttpSrv = await startLoopbackServer((req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0]
+      if (urlPath === "/favicon.ico") {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+      const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "")
+      const full = resolve(dir2DistDir, rel)
+      if (!full.startsWith(dir2DistDir) || !existsSync(full) || !statSync(full).isFile()) {
+        res.writeHead(404)
+        res.end("Not Found")
+        return
+      }
+      const data = readFileSync(full)
+      res.writeHead(200, { "Content-Type": contentTypeForExt(extname(full)), "Content-Length": String(data.byteLength) })
+      res.end(data)
+    })
+
+    // Launch Dir 1's installed Core with a real browser-bound session credential for dir2HttpSrv.origin
+    const dir1ContractsMod = await import(
+      pathToFileURL(join(dir1Root, "node_modules", "@medical-spatial", "contracts", "dist", "index.js")).href
+    )
+    const dir1ServerMgrMod = await import(pathToFileURL(dir1ServerManagerEntry).href)
+    const dir1SdkMod = await import(
+      pathToFileURL(join(dir1Root, "node_modules", "@medical-spatial", "sdk", "dist", "index.js")).href
+    )
+    dir2CoreSvc = await dir1ServerMgrMod.ensureWorkspaceService({
+      workspaceDir: dir1Ws,
+      workspaceId: dir1WsId,
+      hostName: "c3-dir2-tier2-host",
+      mode: "standalone",
+      port: 0,
+      persistentWorker: true,
+      workerOptions: {
+        commandSpec: { command: dir1WorkerPython, args: ["-m", "medical_spatial_engine.worker"] },
+      },
+      allowedEmbedOrigins: [dir2HttpSrv.origin],
+      initialCredentials: [
+        {
+          principal: {
+            actorId: "dir2-seed-cli",
+            actorType: "human",
+            principalKind: "cli",
+            allowedWorkspaces: [dir1WsId],
+            allowedProjects: ["*"],
+            permissions: Object.values(dir1ContractsMod.SERVICE_PERMISSIONS),
+          },
+        },
+        {
+          principal: {
+            actorId: "dir2-tier2-browser",
+            actorType: "human",
+            principalKind: "browser",
+            origin: dir2HttpSrv.origin,
+            allowedWorkspaces: [dir1WsId],
+            allowedProjects: ["proj-tier2-a", "proj-tier2-b"],
+            permissions: [
+              dir1ContractsMod.SERVICE_PERMISSIONS.WORKSPACE_READ,
+              dir1ContractsMod.SERVICE_PERMISSIONS.WORKSPACE_WRITE,
+              dir1ContractsMod.SERVICE_PERMISSIONS.PROJECT_READ,
+              dir1ContractsMod.SERVICE_PERMISSIONS.ARTIFACT_READ,
+              dir1ContractsMod.SERVICE_PERMISSIONS.ARTIFACT_WRITE,
+              dir1ContractsMod.SERVICE_PERMISSIONS.ASSET_READ,
+              dir1ContractsMod.SERVICE_PERMISSIONS.EVENTS_READ,
+              dir1ContractsMod.SERVICE_PERMISSIONS.COMMENT_READ,
+            ],
+          },
+        },
+      ],
+    })
+    assert(dir2CoreSvc.role === "owner", "Expected owned Dir 1 Core service for Dir 2")
+    const dir2SeedCliToken = dir2CoreSvc.issuedCredentials[0].token
+    const dir2BrowserSessionToken = dir2CoreSvc.issuedCredentials[1].token
+
+    // Seed two real NIfTI volumes (Study A: 77 HU, Study B: 120 HU) via Dir 1 installed SDK
+    const dir1SdkClient = dir1SdkMod.createClient({
+      baseUrl: dir2CoreSvc.baseUrl,
+      token: dir2SeedCliToken,
+      workspaceId: dir1WsId,
+    })
+    await dir1SdkClient.projects.create({
+      projectId: "proj-tier2-a",
+      name: "Tier 2 Study A",
+      idempotencyKey: "c3-t2-proj-a",
+    })
+    await dir1SdkClient.projects.create({
+      projectId: "proj-tier2-b",
+      name: "Tier 2 Study B",
+      idempotencyKey: "c3-t2-proj-b",
+    })
+    const uploadNifti = async (projectId, fileName, buf) => {
+      const { uploadSessionId } = await dir1SdkClient.uploads.createSession({ projectId })
+      await dir1SdkClient.uploads.uploadFile(uploadSessionId, {
+        projectId,
+        fileName,
+        data: buf,
+        mediaType: "application/octet-stream",
+      })
+      return { kind: "upload", uploadId: uploadSessionId, fileName }
+    }
+    const volABuf = makeSyntheticNiftiBuffer({
+      dimsXYZ: [32, 32, 16],
+      spacingXYZ: [0.5, 0.5, 1.0],
+      originLps: [-8, -8, -16],
+      fillHu: 77,
+    })
+    const volBBuf = makeSyntheticNiftiBuffer({
+      dimsXYZ: [32, 32, 12],
+      spacingXYZ: [0.5, 0.5, 1.0],
+      originLps: [-8, -8, -12],
+      fillHu: 120,
+    })
+    const tier2VolA = await dir1SdkClient.projects.open("proj-tier2-a").nifti.importVolume({
+      source: await uploadNifti("proj-tier2-a", "tier2_study_a.nii", volABuf),
+      volumeArtifactId: "vol-tier2-a",
+      name: "Tier 2 Study A CT",
+      intensityUnit: "HU",
+      idempotencyKey: "c3-t2-vol-a",
+    })
+    const tier2VolB = await dir1SdkClient.projects.open("proj-tier2-b").nifti.importVolume({
+      source: await uploadNifti("proj-tier2-b", "tier2_study_b.nii", volBBuf),
+      volumeArtifactId: "vol-tier2-b",
+      name: "Tier 2 Study B CT",
+      intensityUnit: "HU",
+      idempotencyKey: "c3-t2-vol-b",
+    })
+
+    const chromiumExe = findChromiumExecutable()
+    browser = await chromium.launch({
+      executablePath: chromiumExe,
+      headless: true,
+      args: [
+        "--no-sandbox",
+        "--use-gl=angle",
+        "--enable-webgl",
+        "--ignore-gpu-blocklist",
+      ],
+    })
+
+    const dir2Ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const dir2Page = await dir2Ctx.newPage()
+    const dir2PageErrors = []
+    const dir2ConsoleErrors = []
+    dir2Page.on("pageerror", (e) => dir2PageErrors.push(e.message))
+    dir2Page.on("console", (msg) => {
+      if (msg.type() === "error") dir2ConsoleErrors.push(msg.text())
+    })
+    await dir2Page.goto(`${dir2HttpSrv.origin}/`, { waitUntil: "load" })
+    const hasRunner = await dir2Page.evaluate(() => typeof window.__RUN_TIER2_E2E__ === "function")
+    assert(
+      hasRunner,
+      `Dir 2 browser entry failed to register __RUN_TIER2_E2E__. Errors: ${[...dir2PageErrors, ...dir2ConsoleErrors].join(" | ")}`,
+    )
+    const dir2Result = await dir2Page.evaluate(
+      (cfg) => window.__RUN_TIER2_E2E__(cfg),
+      {
+        baseUrl: dir2CoreSvc.baseUrl,
+        sessionToken: dir2BrowserSessionToken,
+        workspaceId: dir1WsId,
+        volARef: tier2VolA.volume,
+        volBRef: tier2VolB.volume,
+      },
+    )
+    await dir2Ctx.close()
+    assert(dir2PageErrors.length === 0, `Dir 2 Chromium page errors: ${dir2PageErrors.join("; ")}`)
+    assert(dir2Result.ok === true, `Dir 2 Chromium verification failed: ${JSON.stringify(dir2Result)}`)
+
+    await dir2HttpSrv.close()
+    dir2HttpSrv = null
+    await dir2CoreSvc.stop()
+    dir2CoreSvc = null
 
     // =========================================================================
-    // DIR 3: Tier 3 — Studio Web Bundle + @medical-spatial/host (Zero Monorepo Paths)
+    // DIR 3: Tier 3 — Studio Web Bundle + @medical-spatial/host in REAL Chromium iframe
     // =========================================================================
     writeStandalonePnpmProject(dir3Root, "c3-dir3-studio-host-tier3", {
       "@medical-spatial/host": toFileSpec(tarballs.host),
@@ -890,140 +1230,263 @@ console.log(JSON.stringify({
     const dir3BundleAudit = auditStudioOfflineBundle(dir3StudioWebDir)
     assert(dir3BundleAudit.ok, `Dir 3 Studio offline audit failed: ${dir3BundleAudit.issues.join("; ")}`)
 
+    // Serve second-origin host page importing @medical-spatial/host/viewer strictly from Dir 3 node_modules
+    const dir3HostDistDir = join(dir3Root, "node_modules", "@medical-spatial", "host", "dist")
+    dir3HostSrv = await startLoopbackServer((req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0]
+      if (urlPath === "/favicon.ico") {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+      if (urlPath === "/") {
+        const html = `<!doctype html><html><head><meta charset="utf-8"><title>C3 Tier 3 Second-Origin Host</title></head><body style="margin:0"><div id="studio-root" style="width:1280px;height:800px"></div><script type="module">
+import { mountStudio, StudioEmbedError } from "/host-dist/viewer.js";
+window.__TIER3_HOST__ = { mountStudio, StudioEmbedError };
+window.__TIER3_HOST_READY__ = true;
+</script></body></html>`
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+        res.end(html)
+        return
+      }
+      if (urlPath.startsWith("/host-dist/")) {
+        const rel = urlPath.slice("/host-dist/".length)
+        const full = resolve(dir3HostDistDir, rel)
+        if (full.startsWith(dir3HostDistDir) && existsSync(full) && statSync(full).isFile()) {
+          const data = readFileSync(full)
+          res.writeHead(200, { "Content-Type": contentTypeForExt(extname(full)) })
+          res.end(data)
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end("Not Found")
+    })
+
     mkdirSync(dir3Ws, { recursive: true })
-    const dir3VerifyScript = `
-import { createStudioRuntime } from "@medical-spatial/host/runtime"
-import { createMedicalTools } from "@medical-spatial/host/agent"
-import { mountStudio, StudioEmbedError } from "@medical-spatial/host/viewer"
+    const dir3RuntimeMod = await import(pathToFileURL(join(dir3HostDistDir, "runtime.js")).href)
+    const dir3AgentMod = await import(pathToFileURL(join(dir3HostDistDir, "agent.js")).href)
+    const dir3Runtime = dir3RuntimeMod.createStudioRuntime({
+      serverEntry: dir1ServerManagerEntry,
+      webDir: dir3StudioWebDir,
+      workerCommand: dir1WorkerPython,
+      workerArgs: ["-m", "medical_spatial_engine.worker"],
+      projectId: "ext-tier3-study",
+      leaseTtlMs: 30_000,
+      idleGraceMs: 100,
+    })
 
-const [serverEntry, webDir, workerPython, wsDir] = process.argv.slice(2)
-const parentOrigin = "http://127.0.0.1:43888"
+    let dir3Result
+    try {
+      const parentOrigin = dir3HostSrv.origin
 
-const runtime = createStudioRuntime({
-  serverEntry,
-  webDir,
-  workerCommand: workerPython,
-  workerArgs: ["-m", "medical_spatial_engine.worker"],
-  projectId: "ext-tier3-study",
-  leaseTtlMs: 30_000,
-  idleGraceMs: 100,
-})
+      // 3a. Empty workspace boots cleanly in real Studio Chromium iframe with 0 projects!
+      const emptySession = await dir3Runtime.open({
+        workspaceDir: dir3Ws,
+        parentOrigin,
+        readOnly: false,
+        headless: false,
+      })
+      assert(emptySession.volumeRef === undefined && emptySession.segmentationRef === undefined, "Unexpected silent phantom on empty workspace")
+      const indexResp = await fetch(`${emptySession.origin}/`)
+      const indexHtml = await indexResp.text()
+      assert(indexResp.status === 200 && indexHtml.includes("<!doctype html>"), "Studio index.html not served offline")
+      const listResp = await fetch(`${emptySession.origin}/v1/operations/project.list`, {
+        method: "POST",
+        headers: { Origin: emptySession.origin, "X-MS-Session": emptySession.sessionToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceId: emptySession.workspaceId, input: { limit: 10 } }),
+      })
+      const listJson = await listResp.json()
+      assert(listJson.data?.totalCount === 0, `Expected 0 projects on empty workspace, got ${listJson.data?.totalCount}`)
 
-try {
-  // 1. Default empty launch: zero silent phantom data, Studio index.html served offline
-  const emptySession = await runtime.open({
-    workspaceDir: wsDir,
-    parentOrigin,
-    readOnly: false,
-    headless: false,
-  })
-  if (emptySession.volumeRef !== undefined || emptySession.segmentationRef !== undefined) {
-    throw new Error("Unexpected silent phantom creation on empty workspace")
-  }
-  const indexResp = await fetch(emptySession.origin + "/")
-  const indexHtml = await indexResp.text()
-  if (indexResp.status !== 200 || !indexHtml.includes("<!doctype html>")) {
-    throw new Error("Studio index.html not served cleanly from unpacked bundle")
-  }
-  const listResp = await fetch(emptySession.origin + "/v1/operations/project.list", {
-    method: "POST",
-    headers: { Origin: emptySession.origin, "X-MS-Session": emptySession.sessionToken, "Content-Type": "application/json" },
-    body: JSON.stringify({ workspaceId: emptySession.workspaceId, input: { limit: 10 } }),
-  })
-  const listJson = await listResp.json()
-  if (listJson.data?.totalCount !== 0) {
-    throw new Error("Expected 0 projects on empty workspace, got " + listJson.data?.totalCount)
-  }
-  await runtime.close(wsDir)
+      const emptyCtx = await browser.newContext({ viewport: { width: 1366, height: 900 } })
+      const emptyPage = await emptyCtx.newPage()
+      await emptyPage.goto(`${parentOrigin}/`, { waitUntil: "load" })
+      await emptyPage.waitForFunction(() => window.__TIER3_HOST_READY__ === true)
+      const emptyIframeRes = await emptyPage.evaluate(async (session) => {
+        const root = document.getElementById("studio-root")
+        const statuses = []
+        const errors = []
+        return await new Promise((resolveDone, rejectDone) => {
+          const timer = setTimeout(() => rejectDone(new Error("Empty-workspace iframe ready timed out: " + JSON.stringify({ statuses, errors }))), 25_000)
+          const handle = window.__TIER3_HOST__.mountStudio(root, {
+            connect: async () => session,
+            onStatus(s) {
+              statuses.push(s)
+              if (s === "ready") {
+                clearTimeout(timer)
+                handle.dispose()
+                resolveDone({ ok: true, statuses, errorCount: errors.length })
+              } else if (s === "error") {
+                clearTimeout(timer)
+                handle.dispose()
+                rejectDone(new Error("Empty-workspace iframe errored: " + JSON.stringify(errors)))
+              }
+            },
+            onError(e) {
+              errors.push({ code: e.code, message: e.message })
+            },
+          })
+        })
+      }, emptySession)
+      await emptyCtx.close()
+      await dir3Runtime.close(dir3Ws)
 
-  // 2. Explicit opt-in seedFixture creates phantom study
-  const rwSession = await runtime.open({
-    workspaceDir: wsDir,
-    parentOrigin,
-    readOnly: false,
-    headless: false,
-    seedFixture: "synthetic-phantom",
-  })
-  if (rwSession.volumeRef !== "phantom-ct@1" || rwSession.segmentationRef !== "phantom-masks@1") {
-    throw new Error("Expected seeded phantom study refs")
-  }
-  const healthResp = await fetch(rwSession.origin + "/v1/health")
-  const healthJson = await healthResp.json()
-  if (healthResp.status !== 200 || healthJson.data?.worker?.status !== "ok") {
-    throw new Error("Expected healthy worker in Tier 3 Core launch")
-  }
-  await runtime.close(wsDir)
+      // 3b. Populated study boots in real Studio Chromium iframe & completes ready -> open -> frameShown -> view() -> closeCheck()
+      const rwSession = await dir3Runtime.open({
+        workspaceDir: dir3Ws,
+        parentOrigin,
+        readOnly: false,
+        headless: false,
+        seedFixture: "synthetic-phantom",
+      })
+      assert(rwSession.volumeRef === "phantom-ct@1" && rwSession.segmentationRef === "phantom-masks@1", "Expected seeded phantom refs")
+      const healthResp = await fetch(`${rwSession.origin}/v1/health`)
+      const healthJson = await healthResp.json()
+      assert(healthResp.status === 200 && healthJson.data?.worker?.status === "ok", "Expected healthy worker in Tier 3 Core launch")
 
-  // 3. Reopen readOnly: true -> read succeeds (200), direct Core writes return HTTP 403 PERMISSION_DENIED
-  const roLease = await runtime.acquire({
-    workspaceDir: wsDir,
-    parentOrigin,
-    readOnly: true,
-    headless: false,
-  })
-  const renewed = runtime.renewLease(wsDir, roLease.leaseId)
-  if (!renewed) throw new Error("renewLease returned false for active lease")
+      const rwCtx = await browser.newContext({ viewport: { width: 1366, height: 900 } })
+      const rwPage = await rwCtx.newPage()
+      await rwPage.goto(`${parentOrigin}/`, { waitUntil: "load" })
+      await rwPage.waitForFunction(() => window.__TIER3_HOST_READY__ === true)
+      const rwIframeRes = await rwPage.evaluate(async (session) => {
+        const root = document.getElementById("studio-root")
+        const statuses = []
+        const errors = []
+        let handle
+        await new Promise((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error("Populated iframe ready timed out: " + JSON.stringify({ statuses, errors }))), 30_000)
+          handle = window.__TIER3_HOST__.mountStudio(root, {
+            connect: async () => session,
+            permissions: ["read", "navigate", "compute"],
+            onStatus(s) {
+              statuses.push(s)
+              if (s === "ready") {
+                clearTimeout(timer)
+                resolveReady()
+              } else if (s === "error") {
+                clearTimeout(timer)
+                rejectReady(new Error("Populated iframe errored: " + JSON.stringify(errors)))
+              }
+            },
+            onError(e) {
+              errors.push({ code: e.code, message: e.message })
+            },
+          })
+        })
+        const viewRes = await handle.view(2)
+        const closeRes = await handle.closeCheck({ teardown: false })
+        handle.dispose()
+        return {
+          ok: viewRes.sliceIndex === 2 && closeRes.canCloseImmediately === true,
+          statuses,
+          viewSliceIndex: viewRes.sliceIndex,
+          viewSliceCount: viewRes.sliceCount,
+          canCloseImmediately: closeRes.canCloseImmediately,
+          errorCount: errors.length,
+        }
+      }, rwSession)
+      await rwCtx.close()
+      assert(rwIframeRes.ok === true, `Populated Tier 3 iframe handshake failed: ${JSON.stringify(rwIframeRes)}`)
+      await dir3Runtime.close(dir3Ws)
 
-  const [segId, segRev] = roLease.segmentationRef.split("@")
-  const roDraftResp = await fetch(roLease.origin + "/v1/operations/draft.create", {
-    method: "POST",
-    headers: { Origin: roLease.origin, "X-MS-Session": roLease.sessionToken, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      workspaceId: roLease.workspaceId,
-      projectId: roLease.projectId,
-      idempotencyKey: "ext-tier3-ro-draft",
-      input: { base: { id: segId, revision: Number(segRev) } },
-    }),
-  })
-  const roDraftJson = await roDraftResp.json()
-  if (roDraftResp.status !== 403 || roDraftJson.error?.code !== "PERMISSION_DENIED") {
-    throw new Error("Expected HTTP 403 PERMISSION_DENIED on readOnly draft.create, got " + roDraftResp.status)
-  }
+      // 3c. Read-only mode: iframe boots read-only, rejects readOnly downgrade, AND Core rejects direct writes with HTTP 403
+      const roLease = await dir3Runtime.acquire({
+        workspaceDir: dir3Ws,
+        parentOrigin,
+        readOnly: true,
+        headless: false,
+      })
+      const renewed = dir3Runtime.renewLease(dir3Ws, roLease.leaseId)
+      assert(renewed === true, "renewLease returned false for active lease")
 
-  const roUploadResp = await fetch(roLease.origin + "/v1/uploads", {
-    method: "POST",
-    headers: { Origin: roLease.origin, "X-MS-Session": roLease.sessionToken, "Content-Type": "application/json" },
-    body: JSON.stringify({ workspaceId: roLease.workspaceId, projectId: roLease.projectId }),
-  })
-  if (roUploadResp.status !== 403) {
-    throw new Error("Expected HTTP 403 on readOnly upload session, got " + roUploadResp.status)
-  }
+      const roCtx = await browser.newContext({ viewport: { width: 1366, height: 900 } })
+      const roPage = await roCtx.newPage()
+      await roPage.goto(`${parentOrigin}/`, { waitUntil: "load" })
+      await roPage.waitForFunction(() => window.__TIER3_HOST_READY__ === true)
+      const roIframeRes = await roPage.evaluate(async (session) => {
+        const root = document.getElementById("studio-root")
+        const statuses = []
+        let handle
+        await new Promise((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error("ReadOnly iframe timed out")), 30_000)
+          handle = window.__TIER3_HOST__.mountStudio(root, {
+            connect: async () => session,
+            readOnly: true,
+            onStatus(s) {
+              statuses.push(s)
+              if (s === "ready") {
+                clearTimeout(timer)
+                resolveReady()
+              } else if (s === "error") {
+                clearTimeout(timer)
+                rejectReady(new Error("ReadOnly iframe errored"))
+              }
+            },
+          })
+        })
+        let downgradeErrorCode = null
+        try {
+          await handle.open({ readOnly: false })
+        } catch (err) {
+          downgradeErrorCode = err?.code ?? "UNKNOWN"
+        }
+        handle.dispose()
+        return { ok: downgradeErrorCode === "PERMISSION_DENIED", statuses, downgradeErrorCode }
+      }, roLease)
+      await roCtx.close()
+      assert(roIframeRes.ok === true, `ReadOnly iframe check failed: ${JSON.stringify(roIframeRes)}`)
 
-  runtime.release(wsDir, roLease.leaseId)
+      const [segId, segRev] = roLease.segmentationRef.split("@")
+      const roDraftResp = await fetch(`${roLease.origin}/v1/operations/draft.create`, {
+        method: "POST",
+        headers: { Origin: roLease.origin, "X-MS-Session": roLease.sessionToken, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: roLease.workspaceId,
+          projectId: roLease.projectId,
+          idempotencyKey: "ext-tier3-ro-draft",
+          input: { base: { id: segId, revision: Number(segRev) } },
+        }),
+      })
+      const roDraftJson = await roDraftResp.json()
+      assert(
+        roDraftResp.status === 403 && roDraftJson.error?.code === "PERMISSION_DENIED",
+        `Expected HTTP 403 PERMISSION_DENIED on readOnly draft.create, got ${roDraftResp.status}`,
+      )
 
-  console.log(JSON.stringify({
-    ok: true,
-    exportsVerified: {
-      createStudioRuntime: typeof createStudioRuntime === "function",
-      createMedicalTools: typeof createMedicalTools === "function",
-      mountStudio: typeof mountStudio === "function",
-      StudioEmbedError: typeof StudioEmbedError === "function",
-    },
-    emptyWorkspaceProjectCount: listJson.data.totalCount,
-    studioIndexServedOffline: true,
-    workerStatus: healthJson.data.worker.status,
-    readOnlyDraftHttpStatus: roDraftResp.status,
-    readOnlyUploadHttpStatus: roUploadResp.status,
-    leaseRenewed: renewed,
-  }))
-} finally {
-  await runtime.shutdown()
-}
-`
-    writeFileSync(join(dir3Root, "verify-tier3.mjs"), dir3VerifyScript, "utf8")
-    const dir3Result = JSON.parse(
-      runCmd(
-        process.execPath,
-        [
-          join(dir3Root, "verify-tier3.mjs"),
-          dir1ServerManagerEntry,
-          dir3StudioWebDir,
-          dir1WorkerPython,
-          dir3Ws,
-        ],
-        { cwd: dir3Root },
-      ).stdout.trim(),
-    )
+      const roUploadResp = await fetch(`${roLease.origin}/v1/uploads`, {
+        method: "POST",
+        headers: { Origin: roLease.origin, "X-MS-Session": roLease.sessionToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceId: roLease.workspaceId, projectId: roLease.projectId }),
+      })
+      assert(roUploadResp.status === 403, `Expected HTTP 403 on readOnly upload session, got ${roUploadResp.status}`)
+
+      dir3Runtime.release(dir3Ws, roLease.leaseId)
+
+      dir3Result = {
+        ok: true,
+        executedInRealChromium: true,
+        exportsVerified: {
+          createStudioRuntime: typeof dir3RuntimeMod.createStudioRuntime === "function",
+          createMedicalTools: typeof dir3AgentMod.createMedicalTools === "function",
+        },
+        emptyWorkspaceProjectCount: listJson.data.totalCount,
+        emptyWorkspaceIframeBoot: emptyIframeRes,
+        populatedIframeHandshake: rwIframeRes,
+        readOnlyIframeCheck: roIframeRes,
+        studioIndexServedOffline: true,
+        workerStatus: healthJson.data.worker.status,
+        readOnlyDraftHttpStatus: roDraftResp.status,
+        readOnlyUploadHttpStatus: roUploadResp.status,
+        leaseRenewed: renewed,
+      }
+    } finally {
+      await dir3Runtime.shutdown().catch(() => {})
+      if (dir3HostSrv) {
+        await dir3HostSrv.close().catch(() => {})
+        dir3HostSrv = null
+      }
+    }
     assert(dir3Result.ok === true, `Dir 3 verification failed: ${JSON.stringify(dir3Result)}`)
 
     // =========================================================================
@@ -1119,6 +1582,18 @@ console.log(JSON.stringify({
     }
     return report
   } finally {
+    if (browser) {
+      await browser.close().catch(() => {})
+    }
+    if (dir3HostSrv) {
+      await dir3HostSrv.close().catch(() => {})
+    }
+    if (dir2HttpSrv) {
+      await dir2HttpSrv.close().catch(() => {})
+    }
+    if (dir2CoreSvc) {
+      await dir2CoreSvc.stop().catch(() => {})
+    }
     if (dir1Srv) {
       await dir1Srv.stop().catch(() => {})
     }

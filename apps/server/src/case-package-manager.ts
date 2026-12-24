@@ -1010,7 +1010,8 @@ function applyManifestOverride(
 ): ResolvedCasePackageDefinition {
   const base =
     baseByCaseId.get(override.caseId) ??
-    baseByCaseId.get(DEFAULT_CLINICAL_CASE_ID)!
+    baseByCaseId.get(DEFAULT_CLINICAL_CASE_ID) ??
+    baseByCaseId.get(SYNTHETIC_FALLBACK_CASE_ID)!
   const ctFiles = override.ctFiles
   const segFiles = override.segFiles
   const ctBytes = ctFiles.reduce((acc, f) => acc + f.byteLength, 0)

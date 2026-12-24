@@ -2013,6 +2013,30 @@ function StudioWorkbenchShell({
 
       const detail = effectiveSnap.projectDetails[payload.projectId]
       if (!detail) {
+        // Empty authorized workspace (0 projects, no explicit volume/seg/comment pin):
+        // boot cleanly into the Studio workspace shell instead of failing closed.
+        const isEmptyWorkspaceShellOpen =
+          effectiveSnap.projects.length === 0 &&
+          !payload.volumeRef &&
+          !payload.segmentationRef &&
+          !payload.commentId
+        if (isEmptyWorkspaceShellOpen) {
+          activeStudyTargetRef.current = null
+          setActiveProjectId(null)
+          setActiveStudyTarget(null)
+          setActiveView("cases")
+          embedBridgeRef.current?.emitFrameShown({
+            mode: "workspace-shell",
+            projectId: payload.projectId,
+            volumeRef: null,
+            segmentationRef: null,
+            plane: "axial",
+            sliceIndex: 0,
+            widthPx: typeof window !== "undefined" ? window.innerWidth : 0,
+            heightPx: typeof window !== "undefined" ? window.innerHeight : 0,
+          })
+          return
+        }
         embedBridgeRef.current?.emitError(
           {
             code: "PERMISSION_DENIED",
@@ -2056,9 +2080,20 @@ function StudioWorkbenchShell({
           )
           return
         }
+        activeStudyTargetRef.current = null
         setActiveProjectId(payload.projectId)
         setActiveStudyTarget(null)
         setActiveView("project")
+        embedBridgeRef.current?.emitFrameShown({
+          mode: "workspace-shell",
+          projectId: payload.projectId,
+          volumeRef: null,
+          segmentationRef: null,
+          plane: "axial",
+          sliceIndex: 0,
+          widthPx: typeof window !== "undefined" ? window.innerWidth : 0,
+          heightPx: typeof window !== "undefined" ? window.innerHeight : 0,
+        })
         return
       }
 

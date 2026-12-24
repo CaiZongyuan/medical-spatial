@@ -313,9 +313,13 @@ describe("host viewer embed command surface & error propagation", () => {
       sliceIndex: 10,
     })
 
-    // 5. Structured error propagation (must preserve code, message, retryable, commandType!)
+    // 5. Structured error propagation + activeProject updated to proj-beta after open()
     const errPromise = handle.focusComment("cmt-missing")
     const errReq = env.posted.at(-1)!
+    expect(errReq.data.payload).toEqual({
+      projectId: "proj-beta",
+      commentId: "cmt-missing",
+    })
     env.dispatchFromStudio({
       protocol: PROTOCOL,
       protocolVersion: PROTOCOL_VERSION,
@@ -324,7 +328,7 @@ describe("host viewer embed command surface & error propagation", () => {
       type: "error",
       payload: {
         code: "RESOURCE_NOT_FOUND",
-        message: 'Comment "cmt-missing" does not exist in project "proj-alpha".',
+        message: 'Comment "cmt-missing" does not exist in project "proj-beta".',
         retryable: false,
         commandType: "focusComment",
       },
@@ -426,6 +430,130 @@ describe("host viewer embed command surface & error propagation", () => {
     await expect(handle.closeCheck()).rejects.toSatisfy(
       (e: unknown) => e instanceof StudioEmbedError && e.code === "UNSUPPORTED_COMMAND" && e.commandType === "closeCheck",
     )
+  })
+
+  it("supports empty-workspace shell boot, blocks readOnly downgrade, supersedes overlapping open(), and ignores outgoing-study frames", async () => {
+    const env = createMockBrowserEnv()
+    cleanups.push(() => env.restore())
+
+    const statuses: string[] = []
+    const handle = mountStudio(env.container, {
+      connect: async () => ({
+        origin: STUDIO_ORIGIN,
+        workspaceId: "ws-empty",
+        projectId: "research",
+        sessionToken: "tok-ro",
+      }),
+      readOnly: true,
+      onStatus: (s) => statuses.push(s),
+    })
+    cleanups.push(() => handle.dispose())
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const sid = "embed-sess-ro"
+    env.dispatchFromStudio({
+      protocol: PROTOCOL,
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: sid,
+      type: "ready",
+      payload: {
+        capabilities: { open: true, view: true, operate: true, focusComment: true, closeCheck: true, readOnly: true },
+      },
+    })
+
+    // Initial open on empty workspace has no volumeRef and readOnly: true
+    const initOpen = env.posted.at(-1)!
+    expect(initOpen.data.type).toBe("open")
+    expect(initOpen.data.payload.readOnly).toBe(true)
+    expect(initOpen.data.payload.volumeRef).toBeUndefined()
+
+    // Studio emits workspace-shell frameShown with volumeRef: null -> transitions cleanly to ready
+    env.dispatchFromStudio({
+      protocol: PROTOCOL,
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: sid,
+      requestId: initOpen.data.requestId,
+      type: "frameShown",
+      payload: {
+        mode: "workspace-shell",
+        projectId: "research",
+        volumeRef: null,
+        segmentationRef: null,
+      },
+    })
+    expect(statuses).toEqual(["loading", "ready"])
+
+    // Attempting to downgrade readOnly: true -> false MUST fail closed with PERMISSION_DENIED
+    await expect(
+      handle.open({ projectId: "proj-a", volumeRef: "vol-a@1", readOnly: false }),
+    ).rejects.toSatisfy(
+      (e: unknown) => e instanceof StudioEmbedError && e.code === "PERMISSION_DENIED" && e.commandType === "open",
+    )
+
+    // Overlapping open(): second call supersedes first call deterministically with SUPERSEDED
+    const openFirst = handle.open({ projectId: "proj-a", volumeRef: "vol-a@1" })
+    const openSecond = handle.open({ projectId: "proj-b", volumeRef: "vol-b@1" })
+    await expect(openFirst).rejects.toSatisfy(
+      (e: unknown) => e instanceof StudioEmbedError && e.code === "SUPERSEDED" && e.commandType === "open",
+    )
+
+    // Outgoing-study frame from proj-a (no matching requestId / wrong projectId) MUST NOT resolve openSecond
+    let secondResolved = false
+    void openSecond.then(() => {
+      secondResolved = true
+    })
+    env.dispatchFromStudio({
+      protocol: PROTOCOL,
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: sid,
+      type: "frameShown",
+      payload: {
+        mode: "study",
+        projectId: "proj-a",
+        volumeRef: { id: "vol-a", revision: 1 },
+        sliceIndex: 3,
+      },
+    })
+    await Promise.resolve()
+    expect(secondResolved).toBe(false)
+
+    // Matching frame for proj-b resolves openSecond and forces readOnly: true on payload
+    const openSecondReq = env.posted.at(-1)!
+    expect(openSecondReq.data.payload.readOnly).toBe(true)
+    env.dispatchFromStudio({
+      protocol: PROTOCOL,
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: sid,
+      requestId: openSecondReq.data.requestId,
+      type: "frameShown",
+      payload: {
+        mode: "study",
+        projectId: "proj-b",
+        volumeRef: { id: "vol-b", revision: 1 },
+        sliceIndex: 7,
+      },
+    })
+    await expect(openSecond).resolves.toMatchObject({
+      mode: "study",
+      projectId: "proj-b",
+      volumeRef: { id: "vol-b", revision: 1 },
+      sliceIndex: 7,
+    })
+
+    // Subsequent focusComment targets updated activeProject ("proj-b")
+    const fcPromise = handle.focusComment("cmt-b")
+    const fcReq = env.posted.at(-1)!
+    expect(fcReq.data.payload).toEqual({ projectId: "proj-b", commentId: "cmt-b" })
+    env.dispatchFromStudio({
+      protocol: PROTOCOL,
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: sid,
+      requestId: fcReq.data.requestId,
+      type: "commentFocused",
+      payload: { projectId: "proj-b", commentId: "cmt-b" },
+    })
+    await expect(fcPromise).resolves.toMatchObject({ projectId: "proj-b", commentId: "cmt-b" })
   })
 })
 

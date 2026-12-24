@@ -29,7 +29,7 @@
     "example": "node example.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "tsc -p tsconfig.json && vitest run"
   },
   "peerDependencies": {
     "react": ">=18"

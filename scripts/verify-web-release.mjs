@@ -45,6 +45,7 @@ import { chromium } from "playwright-core"
 import { buildCoreRelease } from "./build-core-release.mjs"
 import { buildWebRelease } from "./build-web-release.mjs"
 import {
+  CORE_SQLITE_SCHEMA_VERSION,
   FORBIDDEN_CORE_SERVER_PATTERNS,
   assertNoLocalPathOrSecretLeaks,
   auditInstalledNodeModulesTree,
@@ -985,6 +986,37 @@ async function main() {
       "@medical-spatial/host tgz",
     )
     assert(existsSync(hostSdkTgz), "Missing @medical-spatial/host tarball in Web release")
+    const hostUnpackDir = join(cleanWebRoot, "host-sdk-check")
+    const hostEntries = extractTarGzSafe(hostSdkTgz, hostUnpackDir)
+    const hostPkgJson = JSON.parse(
+      readFileSync(join(hostUnpackDir, "package", "package.json"), "utf8"),
+    )
+    assert(hostPkgJson.name === "@medical-spatial/host", "Unexpected @medical-spatial/host tarball name")
+    for (const field of ["dependencies", "peerDependencies", "optionalDependencies"]) {
+      for (const [dep, ver] of Object.entries(hostPkgJson[field] ?? {})) {
+        assert(
+          !(typeof ver === "string" && ver.startsWith("workspace:")),
+          `@medical-spatial/host tarball contains unresolved workspace specifier: ${dep}@${ver}`,
+        )
+      }
+    }
+    for (const reqFile of [
+      "package/dist/runtime.js",
+      "package/dist/runtime-worker.js",
+      "package/dist/viewer.js",
+      "package/dist/react.js",
+      "package/dist/agent.js",
+    ]) {
+      assert(hostEntries.includes(reqFile), `@medical-spatial/host tarball missing ${reqFile}`)
+    }
+    const hostRuntimeJs = readFileSync(
+      join(hostUnpackDir, "package", "dist", "runtime.js"),
+      "utf8",
+    )
+    assert(
+      !hostRuntimeJs.includes("studio-worker.mjs"),
+      "@medical-spatial/host dist/runtime.js must not reference monorepo scripts/studio-worker.mjs",
+    )
     const unpackedStudioEntries = extractTarGzSafe(studioBundleTgz, cleanStudioUnpack)
     const unpackedEmbedEntries = extractTarGzSafe(embedHostTgz, cleanEmbedUnpack)
     const cleanStudioWebDir = join(cleanStudioUnpack, "studio-web-v1.0")
@@ -1041,8 +1073,8 @@ async function main() {
     )
     const wsInspect = await cliClient.workspaceInspect({ workspaceId: WORKSPACE_ID })
     assert(
-      wsInspect.workspace.sqlite.schemaUserVersion === 10,
-      `Expected SQLite v10, got ${wsInspect.workspace.sqlite.schemaUserVersion}`,
+      wsInspect.workspace.sqlite.schemaUserVersion === CORE_SQLITE_SCHEMA_VERSION,
+      `Expected SQLite v${CORE_SQLITE_SCHEMA_VERSION}, got ${wsInspect.workspace.sqlite.schemaUserVersion}`,
     )
 
     // =========================================================================
@@ -2271,7 +2303,7 @@ console.log(JSON.stringify({
       ticket: "MS-70",
       issueNumber: 72,
       planTask: "REL-01.b",
-      sqliteSchemaVersion: 10,
+      sqliteSchemaVersion: CORE_SQLITE_SCHEMA_VERSION,
       step1CoreInstall: {
         coreReleaseVersion: "0.1.0",
         coreArtifactCount: coreBuild.artifactCount,

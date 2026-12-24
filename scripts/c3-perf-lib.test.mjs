@@ -38,24 +38,43 @@ function makePassingRaw() {
 
   return {
     scope: { engine: "chromium-host-example", workload: "unit-test" },
+    benchmarkWorkload: {
+      source: "synthetic-256x256x64-crlm-5seg",
+      studyADimsXYZ: [256, 256, 64],
+      studyBDimsXYZ: [256, 256, 48],
+      voxelCountA: 256 * 256 * 64,
+      voxelCountB: 256 * 256 * 48,
+    },
     phases: {
       serviceStartupMs: 450,
+      downloadPhaseMs: null,
+      cachedOffline: true,
       packVerifyMs: 120,
-      packKind: "synthetic-crlm-5seg",
+      packKind: "synthetic-crlm-5seg-offline",
       volumeImportMs: 300,
       segImportMs: 220,
       surface3dReadyMs: 900,
       surface3dReconstructJobMs: 820,
       surface3dRenderMs: 80,
+      surface3dWebgl2Active: true,
+      surface3dRenderCount: 2,
+      surface3dGpuBytes: 49152,
       surface3dTriangleCount: 1024,
       surface3dVertexCount: 514,
     },
     headlessCore: {
       coldStartMs: 450,
+      coreProcessRssBytes: 64 * 1024 * 1024,
+      workerProcessRssBytes: 32 * 1024 * 1024,
       idleRssBytes: 96 * 1024 * 1024,
       progressiveDiscoveryBytes: 2400,
+      progressiveDiscoveryOperationCount: 42,
       progressiveSummaryBytes: 4100,
       fullCatalogBytes: 1_140_000,
+      observationBundleBytes: 18500,
+      observationBundleLatencyMs: 95,
+      imageSliceBytes: 131072,
+      imageSliceLatencyMs: 18,
     },
     coldRuns,
     warmRuns,
@@ -127,7 +146,26 @@ test("evaluateC3BenchReport fails closed on <20 iterations, slow p95, >10% memor
   assert.equal(bigDiscRep.ok, false)
   assert.equal(bigDiscRep.thresholds.progressiveDiscoveryBytes.status, "EXCEEDS_TARGET")
 
-  // 6. Post-dispose active toolGroup / listener / annotation leak
+  // 6. Missing JS heap samples (INSUFFICIENT_ROUNDS) MUST fail closed
+  const missingHeap = makePassingRaw()
+  missingHeap.studySwitchCycles = missingHeap.studySwitchCycles.map((c) => ({
+    ...c,
+    jsHeapUsedBytes: null,
+  }))
+  const missingHeapRep = evaluateC3BenchReport(missingHeap)
+  assert.equal(missingHeapRep.ok, false)
+  assert.equal(missingHeapRep.thresholds.studySwitchHeapDrift.status, "INSUFFICIENT_ROUNDS")
+
+  // 7. Missing WebGL2 3D render or too few operations in discovery MUST fail closed
+  const noWebgl = makePassingRaw()
+  noWebgl.phases.surface3dWebgl2Active = false
+  assert.equal(evaluateC3BenchReport(noWebgl).ok, false)
+
+  const emptyDisc = makePassingRaw()
+  emptyDisc.headlessCore.progressiveDiscoveryOperationCount = 0
+  assert.equal(evaluateC3BenchReport(emptyDisc).ok, false)
+
+  // 8. Post-dispose active toolGroup / listener / annotation leak
   const leaked = evaluatePostDisposeResources({
     activeListenerCount: 0,
     cachedVolumeCount: 0,

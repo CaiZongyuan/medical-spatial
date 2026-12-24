@@ -25,8 +25,9 @@ export interface OpenCommandOptions {
 }
 
 export interface FrameShownEvent {
+  mode?: "study" | "workspace-shell"
   projectId: string
-  volumeRef: ArtifactRefSpec
+  volumeRef: ArtifactRefSpec | null
   segmentationRef: ArtifactRefSpec | null
   plane: string
   sliceIndex: number
@@ -93,10 +94,35 @@ export interface StudioHandle {
   readonly dirty: boolean
 }
 
+interface PendingOpenTarget {
+  readonly requestId: string
+  readonly projectId: string
+  readonly workspaceId: string
+  readonly sessionToken: string
+  readonly volumeId: string | null
+  readonly volumeRefStr?: string
+  readonly segmentationRefStr?: string
+}
+
 interface PendingEntry {
   readonly commandType: string
   resolve(value: unknown): void
   reject(error: StudioEmbedError): void
+}
+
+function extractRefId(ref: string | ArtifactRefSpec | undefined): string | null {
+  if (!ref) return null
+  if (typeof ref === "string") {
+    const at = ref.lastIndexOf("@")
+    return at > 0 ? ref.slice(0, at) : ref
+  }
+  return ref.id || null
+}
+
+function formatRefSpec(ref: string | ArtifactRefSpec | undefined): string | undefined {
+  if (!ref) return undefined
+  if (typeof ref === "string") return ref
+  return `${ref.id}@${ref.revision}`
 }
 
 function toEmbedError(
@@ -136,7 +162,7 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
   let origin = ""
   let sessionId = ""
   let activeProject: Omit<StudioSession, "origin"> | null = null
-  let activeOpenRequestId: string | null = null
+  let activeOpen: PendingOpenTarget | null = null
   let supportsOpen = false
   let supportsView = false
   let supportsOperations = false
@@ -147,7 +173,7 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
   function rejectAllPending(code: string, message: string) {
     const entries = [...pending.values()]
     pending.clear()
-    activeOpenRequestId = null
+    activeOpen = null
     for (const entry of entries) {
       entry.reject(
         new StudioEmbedError({
@@ -193,10 +219,10 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
     payload: unknown,
     timeoutMs: number,
     supported: boolean,
-    requireReady = true,
+    onAssignId?: (id: string) => void,
   ): Promise<T> {
     return new Promise<T>((resolvePromise, rejectPromise) => {
-      if (disposed || !sessionId || (requireReady && !ready)) {
+      if (disposed || !sessionId || !ready) {
         rejectPromise(
           new StudioEmbedError({
             code: "STUDIO_UNAVAILABLE",
@@ -223,7 +249,7 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
         const entry = pending.get(id)
         if (!entry) return
         pending.delete(id)
-        if (activeOpenRequestId === id) activeOpenRequestId = null
+        if (activeOpen?.requestId === id) activeOpen = null
         entry.reject(
           new StudioEmbedError({
             code: "TIMEOUT",
@@ -238,25 +264,33 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
         commandType: type,
         resolve(value) {
           pending.delete(id)
-          if (activeOpenRequestId === id) activeOpenRequestId = null
+          if (activeOpen?.requestId === id) activeOpen = null
           window.clearTimeout(timer)
           resolvePromise(value as T)
         },
         reject(error) {
           pending.delete(id)
-          if (activeOpenRequestId === id) activeOpenRequestId = null
+          if (activeOpen?.requestId === id) activeOpen = null
           window.clearTimeout(timer)
           rejectPromise(error)
         },
       })
-      if (type === "open") {
-        activeOpenRequestId = id
-      }
+      onAssignId?.(id)
       post(type, payload, id)
     })
   }
 
   function open(openOptions: OpenCommandOptions): Promise<FrameShownEvent> {
+    if (options.readOnly && openOptions.readOnly === false) {
+      return Promise.reject(
+        new StudioEmbedError({
+          code: "PERMISSION_DENIED",
+          message: "Cannot downgrade a read-only Studio mount to writable.",
+          retryable: false,
+          commandType: "open",
+        }),
+      )
+    }
     const projectId = openOptions.projectId ?? activeProject?.projectId
     if (!projectId) {
       return Promise.reject(
@@ -268,22 +302,46 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
         }),
       )
     }
+
+    // Deterministically reject any superseded in-flight open() before issuing the new open
+    if (activeOpen) {
+      const superseded = pending.get(activeOpen.requestId)
+      activeOpen = null
+      superseded?.reject(
+        new StudioEmbedError({
+          code: "SUPERSEDED",
+          message: 'Superseded by a newer "open" command.',
+          retryable: false,
+          commandType: "open",
+        }),
+      )
+    }
+
+    const effectiveReadOnly = Boolean(options.readOnly || openOptions.readOnly)
+    const workspaceId = openOptions.workspaceId ?? activeProject?.workspaceId ?? ""
+    const sessionToken = openOptions.sessionToken ?? activeProject?.sessionToken ?? ""
     const payload = {
-      ...(activeProject
-        ? {
-            workspaceId: activeProject.workspaceId,
-            sessionToken: activeProject.sessionToken,
-          }
-        : {}),
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(sessionToken ? { sessionToken } : {}),
       ...openOptions,
       projectId,
-      readOnly: openOptions.readOnly ?? Boolean(options.readOnly),
+      readOnly: effectiveReadOnly,
     }
-    return request<FrameShownEvent>("open", payload, 60_000, supportsOpen, true)
+    return request<FrameShownEvent>("open", payload, 60_000, supportsOpen, (id) => {
+      activeOpen = {
+        requestId: id,
+        projectId,
+        workspaceId,
+        sessionToken,
+        volumeId: extractRefId(openOptions.volumeRef),
+        volumeRefStr: formatRefSpec(openOptions.volumeRef),
+        segmentationRefStr: formatRefSpec(openOptions.segmentationRef),
+      }
+    })
   }
 
   function view(sliceIndex?: number): Promise<ViewState> {
-    return request<ViewState>("view", { sliceIndex }, 4_000, supportsView, true)
+    return request<ViewState>("view", { sliceIndex }, 4_000, supportsView)
   }
 
   function operate(action: string): Promise<Record<string, number>> {
@@ -292,7 +350,6 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
       { action },
       60_000,
       supportsOperations,
-      true,
     )
   }
 
@@ -319,7 +376,6 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
       { projectId, commentId },
       15_000,
       supportsFocusComment,
-      true,
     )
   }
 
@@ -331,7 +387,6 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
       { teardown: Boolean(closeOptions?.teardown) },
       10_000,
       supportsCloseCheck,
-      true,
     )
   }
 
@@ -392,10 +447,45 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
               )
             }
           }
-          const matchedOpen =
-            (typeof data.requestId === "string" ? pending.get(data.requestId) : undefined) ??
-            (activeOpenRequestId ? pending.get(activeOpenRequestId) : undefined)
-          if (matchedOpen?.commandType === "open") {
+
+          let matchedOpen: PendingEntry | undefined
+          let matchedTarget: PendingOpenTarget | null = null
+          if (typeof data.requestId === "string") {
+            const candidate = pending.get(data.requestId)
+            if (candidate?.commandType === "open") {
+              matchedOpen = candidate
+              matchedTarget = activeOpen?.requestId === data.requestId ? activeOpen : null
+            }
+          } else if (activeOpen) {
+            // Fallback for older Studio builds without requestId echo: match target project & volume
+            const payloadProject = data.payload?.projectId
+            const payloadVolId = data.payload?.volumeRef?.id ?? null
+            if (
+              payloadProject === activeOpen.projectId &&
+              (activeOpen.volumeId === null || payloadVolId === activeOpen.volumeId)
+            ) {
+              matchedOpen = pending.get(activeOpen.requestId)
+              matchedTarget = activeOpen
+            }
+          }
+
+          if (matchedOpen) {
+            if (matchedTarget) {
+              activeProject = {
+                workspaceId: matchedTarget.workspaceId || activeProject?.workspaceId || "",
+                projectId: matchedTarget.projectId,
+                sessionToken: matchedTarget.sessionToken || activeProject?.sessionToken || "",
+                ...(matchedTarget.volumeRefStr ? { volumeRef: matchedTarget.volumeRefStr } : {}),
+                ...(matchedTarget.segmentationRefStr
+                  ? { segmentationRef: matchedTarget.segmentationRefStr }
+                  : {}),
+              }
+            } else if (typeof data.payload?.projectId === "string" && activeProject) {
+              activeProject = {
+                ...activeProject,
+                projectId: data.payload.projectId,
+              }
+            }
             matchedOpen.resolve(data.payload)
           }
         } else if (data.type === "dirtyChanged") {
@@ -413,8 +503,8 @@ export function mountStudio(container: HTMLElement, options: ViewerOptions): Stu
         } else if (data.type === "error") {
           const matched =
             (typeof data.requestId === "string" ? pending.get(data.requestId) : undefined) ??
-            (data.payload?.commandType === "open" && activeOpenRequestId
-              ? pending.get(activeOpenRequestId)
+            (data.payload?.commandType === "open" && !data.requestId && activeOpen
+              ? pending.get(activeOpen.requestId)
               : undefined)
           const embedError = toEmbedError(data.payload, matched?.commandType)
           options.onError?.(embedError)

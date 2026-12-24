@@ -19,7 +19,7 @@
       "compatibilityMatrix": "docs/release/core-v1/compatibility-matrix.json",
       "apiAndPermissions": "docs/release/core-v1/api-and-permissions.md"
     },
-    "coreCompatibilityMatrixSha256": "046df6d302574a6d5fba6d8ac74f1567dcbab0cf681fed0a2740e3d44d5405ee",
+    "coreCompatibilityMatrixSha256": "3894aeeb7b58ffc21b51eb6360cfd1e9903a34b04d303bf327cb2f69e8f6b6ca",
     "coreSbomComponentCount": 125,
     "coreReleaseArtifactCount": 18,
     "lockfiles": {
@@ -172,16 +172,16 @@
       "packageName": "@medical-spatial/host",
       "relativePath": "npm/medical-spatial-host-0.1.0.tgz",
       "mediaType": "application/gzip",
-      "byteLength": 29649,
-      "sha256": "b494697125d44094899149aa3958db3fdde8c85001e04c8a6cd32ebd13bcd22a"
+      "byteLength": 32824,
+      "sha256": "75b08bfa45bd63532811b5d33b99e63672bced7d96157ee595188121256b92db"
     },
     {
       "kind": "studio-web-bundle",
       "packageName": "@medical-spatial/studio",
       "relativePath": "web/studio-web-bundle-v1.0.tar.gz",
       "mediaType": "application/gzip",
-      "byteLength": 693864,
-      "sha256": "bfa50151275105df383e98d29c9e05f27d21c905201eb5257f58309677d0ea6c"
+      "byteLength": 694196,
+      "sha256": "69dd726caa6272939727a3924fcc6604f5ab5d93ae91b420a1961fac049da773"
     }
   ],
   "linkedEvidenceReports": {

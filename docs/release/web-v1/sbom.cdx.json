@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:08ab52ec-8971-5040-9f1c-24512fd5b0e6",
+  "serialNumber": "urn:uuid:0d23c0eb-5b52-5ea7-8878-4ea133db2427",
   "version": 1,
   "metadata": {
     "component": {
@@ -67,7 +67,7 @@
       },
       {
         "name": "ms:coreSbomSha256",
-        "value": "7c2d5db7390e9998805fd5aaa4afa4c8ac5021a951c38eb16389e5c14c34af91"
+        "value": "0621b9452d37ca163e14e2e5f12fe925753056c81d854a183381934831696160"
       },
       {
         "name": "ms:lockSha256:pnpm-lock.yaml",
@@ -1657,7 +1657,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "b494697125d44094899149aa3958db3fdde8c85001e04c8a6cd32ebd13bcd22a"
+          "content": "75b08bfa45bd63532811b5d33b99e63672bced7d96157ee595188121256b92db"
         }
       ],
       "properties": [
@@ -1779,7 +1779,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "bfa50151275105df383e98d29c9e05f27d21c905201eb5257f58309677d0ea6c"
+          "content": "69dd726caa6272939727a3924fcc6604f5ab5d93ae91b420a1961fac049da773"
         }
       ],
       "properties": [

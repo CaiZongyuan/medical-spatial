@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { createMedicalTools } from "../src/agent.js"
 import { createStudioRuntime } from "../src/runtime.js"
+import { sanitizeWorkerErrorMessage } from "../src/runtime-worker.js"
 import { validateSession } from "../src/session.js"
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
@@ -136,7 +137,7 @@ describe("host adapter", () => {
     ).toThrow()
   })
 
-  it("validates runtime configuration options strictly", () => {
+  it("validates runtime configuration options strictly and sanitizes worker errors against path and token leaks", () => {
     expect(() => createStudioRuntime({})).toThrow(/Invalid Studio runtime configuration/i)
     expect(() =>
       createStudioRuntime({ serverEntry: SERVER_ENTRY, workerArgs: ["-m", "x"] }),
@@ -144,6 +145,28 @@ describe("host adapter", () => {
     expect(() =>
       createStudioRuntime({ serverEntry: SERVER_ENTRY, leaseTtlMs: 10 }),
     ).toThrow(/Invalid Studio runtime configuration/i)
+    expect(() =>
+      createStudioRuntime({ serverEntry: SERVER_ENTRY, maxLifetimeMs: 10 }),
+    ).toThrow(/Invalid Studio runtime configuration/i)
+
+    // Path & token redaction parity with packages/contracts/src/paths.ts
+    const leakedSamples = [
+      "ENOENT: no such file C:\\Users\\alice\\ws\\core.sqlite",
+      "Failed reading \\\\fileserver\\share\\study.dcm",
+      "Import failed at file:///D:/Projects/secret/app.js",
+      "Permission denied: /tmp/ms-ws/core.sqlite",
+      "Permission denied: /var/lib/medical/db",
+      "Permission denied: /Users/bob/Documents/scan.nii",
+      "Permission denied: /home/bob/data/scan.nii",
+      "Auth failed for Bearer eyJhbGciOiJIUzI1NiJ9.secret",
+      "Token rejected: ms_browser_abc123456789",
+    ]
+    for (const sample of leakedSamples) {
+      expect(sanitizeWorkerErrorMessage(new Error(sample), "Safe fallback")).toBe("Safe fallback")
+    }
+    expect(sanitizeWorkerErrorMessage(new Error("Studio web bundle not found"), "Safe fallback")).toBe(
+      "Studio web bundle not found",
+    )
   })
 
   const cleanups: Array<() => Promise<void> | void> = []
@@ -239,6 +262,61 @@ describe("host adapter", () => {
       const stopped = await waitUntilServerStops(lease.origin, 6_000)
       expect(stopped).toBe(true)
       expect(runtime.renewLease(emptyWsDir, lease.leaseId)).toBe(false)
+    },
+    60_000,
+  )
+
+  it(
+    "rejects directory serverEntry cleanly and extends worker maxLifetimeMs when renewLease is called",
+    async () => {
+      const parentOrigin = "http://127.0.0.1:43212"
+      const tmpDir = mkdtempSync(join(tmpdir(), "ms-host-lifetime-"))
+      cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }))
+
+      // 1. Passing a directory instead of a file as serverEntry must fail closed without leaking paths
+      const badRuntime = createStudioRuntime({ serverEntry: tmpDir })
+      cleanups.push(() => badRuntime.shutdown())
+      await expect(
+        badRuntime.open({ workspaceDir: tmpDir, parentOrigin, headless: true }),
+      ).rejects.toThrow(/Core server entry file was not found/i)
+
+      // 2. renewLease extends worker maxLifetimeMs past initial maxLifetimeMs
+      const runtime = createStudioRuntime({
+        serverEntry: SERVER_ENTRY,
+        ...(existsSync(ENGINE_PYTHON)
+          ? { workerCommand: ENGINE_PYTHON, workerArgs: ["-m", "medical_spatial_engine.worker"] }
+          : {}),
+        leaseTtlMs: 2_000,
+        maxLifetimeMs: 2_200,
+        idleGraceMs: 80,
+      })
+      cleanups.push(() => runtime.shutdown())
+
+      const lease = await runtime.acquire({
+        workspaceDir: tmpDir,
+        parentOrigin,
+        headless: true,
+      })
+
+      // Renew at 1.2s -> resets maxLifetimeMs deadline to ~3.4s from start
+      await new Promise((r) => setTimeout(r, 1_200))
+      expect(runtime.renewLease(tmpDir, lease.leaseId)).toBe(true)
+
+      // At ~2.5s from start (> initial 2.2s maxLifetimeMs), worker MUST still be alive!
+      await new Promise((r) => setTimeout(r, 1_300))
+      const resp = await fetch(`${lease.origin}/v1/operations/project.list`, {
+        method: "POST",
+        headers: {
+          Origin: lease.origin,
+          "X-MS-Session": lease.sessionToken,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ workspaceId: lease.workspaceId, input: { limit: 1 } }),
+      })
+      expect(resp.status).toBe(200)
+
+      // Stop renewing -> expires cleanly
+      expect(await waitUntilServerStops(lease.origin, 6_000)).toBe(true)
     },
     60_000,
   )
