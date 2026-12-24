@@ -75,9 +75,25 @@ import {
   WorkerSegmentationBooleanResponseSchema,
   WorkerSegmentationComponentsRequestSchema,
   WorkerSegmentationComponentsResponseSchema,
+  type WorkerSegmentationFilterIslandsData,
+  type WorkerSegmentationFilterIslandsPayload,
+  WorkerSegmentationFilterIslandsRequestSchema,
+  WorkerSegmentationFilterIslandsResponseSchema,
+  type WorkerSegmentationInterpolateData,
+  type WorkerSegmentationInterpolatePayload,
+  WorkerSegmentationInterpolateRequestSchema,
+  WorkerSegmentationInterpolateResponseSchema,
+  type WorkerSegmentationMorphologyData,
+  type WorkerSegmentationMorphologyPayload,
+  WorkerSegmentationMorphologyRequestSchema,
+  WorkerSegmentationMorphologyResponseSchema,
   type WorkerSegmentationOverlayPayload,
   WorkerSegmentationOverlayRequestSchema,
   WorkerSegmentationOverlayResponseSchema,
+  type WorkerSegmentationRegionGrowData,
+  type WorkerSegmentationRegionGrowPayload,
+  WorkerSegmentationRegionGrowRequestSchema,
+  WorkerSegmentationRegionGrowResponseSchema,
   type WorkerSpatialDistancePointPayload,
   WorkerSpatialDistancePointRequestSchema,
   WorkerSpatialDistancePointResponseSchema,
@@ -86,6 +102,10 @@ import {
   WorkerSpatialDistanceSurfaceResponseSchema,
   WorkerSpatialReconstructRequestSchema,
   WorkerSpatialReconstructResponseSchema,
+  type WorkerSpatialRegisterData,
+  type WorkerSpatialRegisterPayload,
+  WorkerSpatialRegisterRequestSchema,
+  WorkerSpatialRegisterResponseSchema,
   type WorkerSpatialResamplePayload,
   WorkerSpatialResampleRequestSchema,
   WorkerSpatialResampleResponseSchema,
@@ -96,6 +116,10 @@ import {
   WorkerSpatialTransformPointResponseSchema,
   WorkerSpatialVolumeRequestSchema,
   WorkerSpatialVolumeResponseSchema,
+  type WorkerVascularTerritoryData,
+  type WorkerVascularTerritoryPayload,
+  WorkerVascularTerritoryRequestSchema,
+  WorkerVascularTerritoryResponseSchema,
   type HealthData,
   sanitizePublicMessage,
 } from "@medical-spatial/contracts"
@@ -135,6 +159,7 @@ import type {
   ObservationRenderWorkerResult,
   ObservationSampleWorkerResult,
   ObservationWorkerAdapter,
+  P1SpatialWorkerAdapter,
   ProbeComputeWorkerAdapter,
   ProbeComputeWorkerRequest,
   ProbeComputeWorkerResult,
@@ -169,6 +194,8 @@ import type {
   SpatialVolumeWorkerAdapter,
   SpatialVolumeWorkerRequest,
   SpatialVolumeWorkerResult,
+  WorkerP1CallOptions,
+  WorkerP1Result,
 } from "@medical-spatial/core"
 import {
   type WorkerPoolTelemetrySnapshot,
@@ -378,6 +405,7 @@ export class WorkerManager
     SpatialSplitWorkerAdapter,
     SpatialDistanceWorkerAdapter,
     SpatialTransformWorkerAdapter,
+    P1SpatialWorkerAdapter,
     AlgorithmGatewayWorkerAdapter,
     ExportWorkerAdapter
 {
@@ -2309,6 +2337,150 @@ export class WorkerManager
       pool: "background",
       request,
       responseSchema: WorkerExportMeshResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSegmentationMorphology(
+    payload: Omit<WorkerSegmentationMorphologyPayload, "schemaVersion">,
+    options?: WorkerP1CallOptions,
+  ): Promise<WorkerP1Result<WorkerSegmentationMorphologyData>> {
+    const request = WorkerSegmentationMorphologyRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `p1-morph-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.morphology",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.morphology",
+      pool: "background",
+      request,
+      responseSchema: WorkerSegmentationMorphologyResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSegmentationFilterIslands(
+    payload: Omit<WorkerSegmentationFilterIslandsPayload, "schemaVersion">,
+    options?: WorkerP1CallOptions,
+  ): Promise<WorkerP1Result<WorkerSegmentationFilterIslandsData>> {
+    const request = WorkerSegmentationFilterIslandsRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `p1-islands-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.filterIslands",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.filterIslands",
+      pool: "background",
+      request,
+      responseSchema: WorkerSegmentationFilterIslandsResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSegmentationInterpolate(
+    payload: Omit<WorkerSegmentationInterpolatePayload, "schemaVersion">,
+    options?: WorkerP1CallOptions,
+  ): Promise<WorkerP1Result<WorkerSegmentationInterpolateData>> {
+    const request = WorkerSegmentationInterpolateRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `p1-interp-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.interpolate",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.interpolate",
+      pool: "background",
+      request,
+      responseSchema: WorkerSegmentationInterpolateResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSegmentationRegionGrow(
+    payload: Omit<WorkerSegmentationRegionGrowPayload, "schemaVersion">,
+    options?: WorkerP1CallOptions,
+  ): Promise<WorkerP1Result<WorkerSegmentationRegionGrowData>> {
+    const request = WorkerSegmentationRegionGrowRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `p1-rgrow-${++this.sequence}`,
+      type: "operation",
+      operation: "segmentation.regionGrow",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "segmentation.regionGrow",
+      pool: "background",
+      request,
+      responseSchema: WorkerSegmentationRegionGrowResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
+      options,
+    })
+  }
+
+  async executeSpatialRegister(
+    payload: Omit<WorkerSpatialRegisterPayload, "schemaVersion">,
+    options?: WorkerP1CallOptions,
+  ): Promise<WorkerP1Result<WorkerSpatialRegisterData>> {
+    const request = WorkerSpatialRegisterRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `p1-reg-${++this.sequence}`,
+      type: "operation",
+      operation: "spatial.register",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "spatial.register",
+      pool: "background",
+      request,
+      responseSchema: WorkerSpatialRegisterResponseSchema,
+      timeoutMs: Math.max(this.probeTimeoutMs, 300_000),
+      options,
+    })
+  }
+
+  async executeVascularTerritory(
+    payload: Omit<WorkerVascularTerritoryPayload, "schemaVersion">,
+    options?: WorkerP1CallOptions,
+  ): Promise<WorkerP1Result<WorkerVascularTerritoryData>> {
+    const request = WorkerVascularTerritoryRequestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      id: `p1-vasc-${++this.sequence}`,
+      type: "operation",
+      operation: "vascular.territory",
+      payload: {
+        ...payload,
+        schemaVersion: SCHEMA_VERSION,
+      },
+    })
+    return this.runStructuredWorkerOperation({
+      operation: "vascular.territory",
+      pool: "background",
+      request,
+      responseSchema: WorkerVascularTerritoryResponseSchema,
       timeoutMs: Math.max(this.probeTimeoutMs, 180_000),
       options,
     })

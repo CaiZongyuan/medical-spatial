@@ -155,13 +155,18 @@ Commands:
   project provenance [projectId]        Inspect durable import provenance lineage and local vs source approval status
   project verify-bundle <bundlePath>    Verify a .msproj.tar bundle 100% offline (zero server required)
   study import                          Import a single-frame CT DICOM directory via study.import
-  segmentation import                   Import a multi-frame DICOM BINARY SEG bound to a pinned CT volume
+  segmentation import                   Import a multi-frame DICOM SEG (BINARY, LABELMAP, or FRACTIONAL with --fractional-threshold)
+  seg import                            Alias for 'segmentation import'
   segmentation inspect                  Inspect a pinned segmentation revision (segments, overlaps, approvedHead)
   segmentation read-mask                Read a local bitmap slice or ROI from a segment's D05 checkpoint
   segmentation union                    Compute binary set union (left U right) on two same-grid segments
   segmentation intersect                Compute binary set intersection (left n right) on two same-grid segments
   segmentation subtract                 Compute ordered binary set difference (left \\ right) on two same-grid segments
   segmentation components               Label 3D connected components (6-face/18-edge/26-corner) & optionally create draft
+  segmentation morphology               Apply physical-mm SDF morphology (dilate/erode/open/close/fillHoles) with ROI clipping
+  segmentation filter-islands           Filter 3D connected components (keep-largest/keep-top-k/min-volume-mm3)
+  segmentation interpolate              Interpolate sparse key slices via centroid-aligned 2D SDF preserving drawn key slices
+  segmentation region-grow              Bounded 3D region growing with mandatory --max-radius-mm & --max-growth-voxels leak fuse
   draft create                          Open an independent draft from a pinned segmentation revision
   draft inspect                         Inspect a draft's base, head, approvedHead, edits, added/removed voxels & receipts
   draft list                            List drafts in a project (optionally filtered by artifact or status)
@@ -206,6 +211,8 @@ Commands:
   spatial split-by-plane                Split a pinned binary mask along an LPS plane into complementary halves and recompute volumes
   spatial distance                      Measure Euclidean point-to-point or continuous triangle-mesh minimum surface distance (mm)
   spatial inspect-distance              Inspect a pinned spatial.distance measurement artifact and live staleness diagnostics
+  spatial register                      Rigid/Affine 3D registration (Mattes MI) persisting an immutable 'registration' artifact
+  vascular territory                    Physical-mm Voronoi vascular territory partitioning & optional ridge centerline
   annotation create-point               Save a named patient-LPS 3D point landmark annotation for reproducible measurements
   algorithm read-roi                    Read an authorized ROI subvolume + optional mask with offset, affine, and SHA-256 digests
   algorithm submit-result               Validate and atomically publish an externally computed uploaded mask or JSON measurement
@@ -678,6 +685,46 @@ function parseFloatTupleArg(
     })
   }
   return parts
+}
+
+function parseRoiIjkFlag(
+  raw: string,
+  flagName: string,
+): [number, number, number, number, number, number] {
+  const parts = raw.split(",").map((p) => Number(p.trim()))
+  if (
+    parts.length !== 6 ||
+    parts.some((n) => !Number.isInteger(n) || n < 0)
+  ) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Flag "--${flagName}" must contain 6 comma-separated non-negative integers (x0,x1,y0,y1,z0,z1).`,
+      httpStatus: 400,
+      retryable: false,
+      details: { flag: flagName },
+    })
+  }
+  return [parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]]
+}
+
+function parseLpsPointsFlag(raw: string, flagName: string): Vec3[] {
+  const tokens = raw
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (tokens.length === 0) {
+    throw new MedicalSpatialApiError({
+      code: "INVALID_ARGUMENT",
+      message: `Flag "--${flagName}" must contain at least one "x,y,z" LPS mm coordinate.`,
+      httpStatus: 400,
+      retryable: false,
+      details: { flag: flagName },
+    })
+  }
+  return tokens.map((tok) => {
+    const t = parseFloatTupleArg(tok, 3, flagName)
+    return [t[0], t[1], t[2]] as Vec3
+  })
 }
 
 function parseCliObservationCommonFlags(values: {
@@ -1188,6 +1235,10 @@ const NEGATIVE_NUMERIC_VALUE_FLAGS = new Set([
   "--scale",
   "--outside-value",
   "--matrix",
+  "--seeds",
+  "--centerline-endpoints",
+  "--lower",
+  "--upper",
 ])
 
 function normalizeNegativeOptionValues(argv: readonly string[]): string[] {
@@ -1531,6 +1582,36 @@ export async function runMedicalCli(
         "browser-origin": { type: "string" },
         "no-persistent-worker": { type: "boolean" },
         "server-entry": { type: "string" },
+        "fractional-threshold": { type: "string" },
+        "fill-holes-mode": { type: "string" },
+        "top-k": { type: "string" },
+        "min-volume-mm3": { type: "string" },
+        axis: { type: "string" },
+        "key-slices": { type: "string" },
+        seeds: { type: "string" },
+        method: { type: "string" },
+        lower: { type: "string" },
+        upper: { type: "string" },
+        multiplier: { type: "string" },
+        iterations: { type: "string" },
+        "init-radius": { type: "string" },
+        "combine-mode": { type: "string" },
+        "max-radius-mm": { type: "string" },
+        "max-growth-voxels": { type: "string" },
+        "expected-revision": { type: "string" },
+        "allowed-segments": { type: "string" },
+        fixed: { type: "string" },
+        moving: { type: "string" },
+        "transform-type": { type: "string" },
+        "histogram-bins": { type: "string" },
+        "max-iterations": { type: "string" },
+        "sampling-percentage": { type: "string" },
+        "sampling-seed": { type: "string" },
+        organ: { type: "string" },
+        vessels: { type: "string" },
+        "compute-centerline": { type: "boolean" },
+        "centerline-segment": { type: "string" },
+        "centerline-endpoints": { type: "string" },
       },
     })
 
@@ -1906,6 +1987,60 @@ export async function runMedicalCli(
       ...(protocolVersion !== undefined ? { protocolVersion } : {}),
       fetch: io.fetch,
     })
+
+    const runCliAsyncP1Operation = async (
+      operationId: string,
+      payload: Record<string, unknown>,
+      opts: {
+        readonly wsId: string
+        readonly projId: string
+        readonly keyPrefix: string
+        readonly timeoutMs?: number
+      },
+    ): Promise<number> => {
+      const idempotencyKey =
+        values["idempotency-key"]?.trim() ||
+        `cli-${opts.keyPrefix}-${randomUUID().replaceAll("-", "").slice(0, 16)}`
+      const submitRes = await client.executeOperation(operationId, payload, {
+        workspaceId: opts.wsId,
+        projectId: opts.projId,
+        idempotencyKey,
+      })
+      if (isAsyncOperationResponse(submitRes) && !values["no-wait"]) {
+        const finalJob = await client.waitForJob(submitRes.jobId, {
+          workspaceId: opts.wsId,
+          timeoutMs: opts.timeoutMs ?? 180_000,
+        })
+        if (jsonMode) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: finalJob.status === "succeeded",
+                operationId: finalJob.operationId,
+                jobId: finalJob.jobId,
+                replayed: submitRes.replayed ?? false,
+                data: finalJob,
+              },
+              null,
+              2,
+            )}\n`,
+          )
+        } else {
+          io.stdout(formatJobSummary(finalJob))
+        }
+        if (finalJob.status === "succeeded") return 0
+        return exitCodeForErrorCode(
+          finalJob.error?.code ??
+            (finalJob.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"),
+        )
+      }
+      if (jsonMode) {
+        io.stdout(`${JSON.stringify(submitRes, null, 2)}\n`)
+      } else if (isAsyncOperationResponse(submitRes)) {
+        io.stdout(`Accepted ${operationId} job ${submitRes.jobId}\n`)
+      }
+      return 0
+    }
 
     if (cmd === "health") {
       const health = await client.health({
@@ -2673,7 +2808,7 @@ export async function runMedicalCli(
       return 0
     }
 
-    if (cmd === "segmentation") {
+    if (cmd === "segmentation" || cmd === "seg") {
       const sub = positionals[1]
       const wsId = requireWorkspaceId(workspaceId)
       const projId = requireProjectId(projectId)
@@ -2712,6 +2847,14 @@ export async function runMedicalCli(
                 : {}),
             }
 
+        const fractionalThreshold =
+          values["fractional-threshold"] !== undefined
+            ? parseFiniteNumArg(
+                values["fractional-threshold"],
+                "fractional-threshold",
+              )
+            : undefined
+
         const idempotencyKey =
           values["idempotency-key"]?.trim() ||
           `cli-seg-import-${randomUUID().replaceAll("-", "").slice(0, 16)}`
@@ -2722,6 +2865,9 @@ export async function runMedicalCli(
           {
             volume: volumeRef,
             source,
+            ...(fractionalThreshold !== undefined
+              ? { fractionalThreshold }
+              : {}),
             ...(name ? { name } : {}),
           },
           {
@@ -3355,9 +3501,201 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (
+        sub === "morphology" ||
+        sub === "filter-islands" ||
+        sub === "interpolate" ||
+        sub === "region-grow"
+      ) {
+        const opId =
+          sub === "morphology"
+            ? "segmentation.morphology"
+            : sub === "filter-islands"
+              ? "segmentation.filterIslands"
+              : sub === "interpolate"
+                ? "segmentation.interpolate"
+                : "segmentation.regionGrow"
+        const segmentId = values.segment?.[0]?.trim()
+        if (!segmentId) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message: `Flag "--segment <segmentId>" is required for "medical segmentation ${sub}".`,
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const draftId = values.draft?.trim() || undefined
+        const segRef = values.segmentation?.trim()
+          ? parsePinnedArtifactRef(values.segmentation.trim())
+          : undefined
+        const expectedHead = values["expected-head"]?.trim()
+          ? parsePinnedArtifactRef(values["expected-head"].trim())
+          : undefined
+        const expectedRevision =
+          values["expected-revision"] !== undefined
+            ? parseIntArg(values["expected-revision"], "expected-revision")
+            : undefined
+        const roiIjk = values.roi?.trim()
+          ? parseRoiIjkFlag(values.roi.trim(), "roi")
+          : undefined
+        const allowedSegmentIds = values["allowed-segments"]?.trim()
+          ? values["allowed-segments"]
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined
+        const commentGrantId =
+          values["comment-grant"]?.trim() ||
+          values["grant-id"]?.trim() ||
+          undefined
+
+        const payload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentId,
+          ...(segRef ? { segmentation: segRef } : {}),
+          ...(draftId ? { draftId } : {}),
+          ...(expectedHead ? { expectedHead } : {}),
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          ...(roiIjk ? { roiIjk } : {}),
+          ...(allowedSegmentIds && allowedSegmentIds.length > 0
+            ? { allowedSegmentIds }
+            : {}),
+          ...(commentGrantId ? { commentGrantId } : {}),
+          ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          ...(values["artifact-id"]?.trim()
+            ? { segmentationArtifactId: values["artifact-id"].trim() }
+            : {}),
+        }
+
+        if (sub === "morphology") {
+          const morphOp = (values.op ?? values.action)?.trim()
+          if (!morphOp) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--op <dilate|erode|open|close|fillHoles>" is required for "medical segmentation morphology".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          payload.operation = morphOp
+          if (values["radius-mm"] !== undefined) {
+            payload.radiusMm = parseFiniteNumArg(
+              values["radius-mm"],
+              "radius-mm",
+            )
+          }
+          if (values["fill-holes-mode"]?.trim()) {
+            payload.fillHolesMode = values["fill-holes-mode"].trim()
+          }
+        } else if (sub === "filter-islands") {
+          const mode = values.mode?.trim()
+          if (!mode) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--mode <keep-largest|keep-top-k|min-volume-mm3>" is required for "medical segmentation filter-islands".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          payload.mode = mode
+          if (values["top-k"] !== undefined) {
+            payload.topK = parseIntArg(values["top-k"], "top-k")
+          }
+          if (values["min-volume-mm3"] !== undefined) {
+            payload.minVolumeMm3 = parseFiniteNumArg(
+              values["min-volume-mm3"],
+              "min-volume-mm3",
+            )
+          }
+          if (values.connectivity !== undefined) {
+            payload.connectivity = parseIntArg(
+              values.connectivity,
+              "connectivity",
+            )
+          }
+        } else if (sub === "interpolate") {
+          if (values.axis?.trim()) {
+            payload.axis = values.axis.trim()
+          }
+          if (values["key-slices"]?.trim()) {
+            payload.keySlices = values["key-slices"]
+              .split(",")
+              .map((s) => parseIntArg(s.trim(), "key-slices"))
+          }
+        } else {
+          const volArg = values.volume?.trim()
+          const seedsRaw = values.seeds?.trim()
+          const method = values.method?.trim()
+          if (!volArg || !seedsRaw || !method) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flags "--volume <v@r>", "--seeds <x,y,z;...>", and "--method <connected-threshold|confidence-connected>" are required for "medical segmentation region-grow".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          if (
+            values["max-radius-mm"] === undefined ||
+            values["max-growth-voxels"] === undefined
+          ) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Mandatory leak-guard flags "--max-radius-mm <mm>" and "--max-growth-voxels <n>" are required for "medical segmentation region-grow".',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          payload.volume = parsePinnedArtifactRef(volArg)
+          payload.seedsLPS = parseLpsPointsFlag(seedsRaw, "seeds")
+          payload.method = method
+          payload.maxRadiusMm = parseFiniteNumArg(
+            values["max-radius-mm"],
+            "max-radius-mm",
+          )
+          payload.maxGrowthVoxels = parseIntArg(
+            values["max-growth-voxels"],
+            "max-growth-voxels",
+          )
+          if (values.lower !== undefined) {
+            payload.lowerIntensity = parseFiniteNumArg(values.lower, "lower")
+          }
+          if (values.upper !== undefined) {
+            payload.upperIntensity = parseFiniteNumArg(values.upper, "upper")
+          }
+          if (values.multiplier !== undefined) {
+            payload.multiplier = parseFiniteNumArg(
+              values.multiplier,
+              "multiplier",
+            )
+          }
+          if (values.iterations !== undefined) {
+            payload.iterations = parseIntArg(values.iterations, "iterations")
+          }
+          if (values["init-radius"] !== undefined) {
+            payload.initialNeighborhoodRadius = parseIntArg(
+              values["init-radius"],
+              "init-radius",
+            )
+          }
+          if (values["combine-mode"]?.trim()) {
+            payload.combineMode = values["combine-mode"].trim()
+          }
+        }
+
+        return runCliAsyncP1Operation(opId, payload, {
+          wsId,
+          projId,
+          keyPrefix: sub,
+        })
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", "read-mask", "overlay", "union", "intersect", "subtract", or "components".`,
+        message: `Unknown segmentation subcommand "${sub ?? ""}". Expected "import", "inspect", "read-mask", "overlay", "union", "intersect", "subtract", "components", "morphology", "filter-islands", "interpolate", or "region-grow".`,
         httpStatus: 400,
         retryable: false,
       })
@@ -5539,9 +5877,147 @@ export async function runMedicalCli(
         return 0
       }
 
+      if (sub === "register") {
+        const fixedArg = values.fixed?.trim()
+        const movingArg = values.moving?.trim()
+        if (!fixedArg || !movingArg) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--fixed <vol@rev>" and "--moving <vol@rev>" are required for "medical spatial register".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const payload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          fixedVolume: parsePinnedArtifactRef(fixedArg),
+          movingVolume: parsePinnedArtifactRef(movingArg),
+          ...(values["transform-type"]?.trim()
+            ? { transformType: values["transform-type"].trim() }
+            : {}),
+          ...(values["histogram-bins"] !== undefined
+            ? {
+                histogramBins: parseIntArg(
+                  values["histogram-bins"],
+                  "histogram-bins",
+                ),
+              }
+            : {}),
+          ...(values["max-iterations"] !== undefined
+            ? {
+                maxIterations: parseIntArg(
+                  values["max-iterations"],
+                  "max-iterations",
+                ),
+              }
+            : {}),
+          ...(values["sampling-percentage"] !== undefined
+            ? {
+                samplingPercentage: parseFiniteNumArg(
+                  values["sampling-percentage"],
+                  "sampling-percentage",
+                ),
+              }
+            : {}),
+          ...(values["sampling-seed"] !== undefined
+            ? {
+                samplingSeed: parseIntArg(
+                  values["sampling-seed"],
+                  "sampling-seed",
+                ),
+              }
+            : {}),
+          ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          ...(values["artifact-id"]?.trim()
+            ? { registrationArtifactId: values["artifact-id"].trim() }
+            : {}),
+        }
+        return runCliAsyncP1Operation("spatial.register", payload, {
+          wsId,
+          projId,
+          keyPrefix: "spatial-register",
+          timeoutMs: 300_000,
+        })
+      }
+
       throw new MedicalSpatialApiError({
         code: "INVALID_ARGUMENT",
-        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "split-by-plane", "distance", or "inspect-distance".`,
+        message: `Unknown spatial subcommand "${sub ?? ""}". Expected "volume", "reconstruct", "inspect-mesh", "compare-grids", "transform-point", "resample", "split-by-plane", "distance", "inspect-distance", or "register".`,
+        httpStatus: 400,
+        retryable: false,
+      })
+    }
+
+    if (cmd === "vascular") {
+      const sub = positionals[1]
+      const wsId = requireWorkspaceId(workspaceId)
+      const projId = requireProjectId(projectId)
+
+      if (sub === "territory") {
+        const segArg = values.segmentation?.trim()
+        const organSegmentId = values.organ?.trim()
+        const vesselsRaw = values.vessels?.trim()
+        if (!segArg || !organSegmentId || !vesselsRaw) {
+          throw new MedicalSpatialApiError({
+            code: "INVALID_ARGUMENT",
+            message:
+              'Flags "--segmentation <s@r>", "--organ <segId>", and "--vessels <id1,id2,...>" are required for "medical vascular territory".',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        const vesselSegmentIds = vesselsRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const computeCenterline = Boolean(values["compute-centerline"])
+        let centerlineEndpointsLPS: [Vec3, Vec3] | undefined
+        if (values["centerline-endpoints"]?.trim()) {
+          const pts = parseLpsPointsFlag(
+            values["centerline-endpoints"].trim(),
+            "centerline-endpoints",
+          )
+          if (pts.length !== 2) {
+            throw new MedicalSpatialApiError({
+              code: "INVALID_ARGUMENT",
+              message:
+                'Flag "--centerline-endpoints" must specify exactly 2 semicolon-separated LPS points ("x1,y1,z1;x2,y2,z2").',
+              httpStatus: 400,
+              retryable: false,
+            })
+          }
+          centerlineEndpointsLPS = [pts[0], pts[1]]
+        }
+
+        const payload: Record<string, unknown> = {
+          schemaVersion: SCHEMA_VERSION,
+          segmentation: parsePinnedArtifactRef(segArg),
+          organSegmentId,
+          vesselSegmentIds,
+          computeCenterline,
+          ...(values["centerline-segment"]?.trim()
+            ? { centerlineSegmentId: values["centerline-segment"].trim() }
+            : {}),
+          ...(centerlineEndpointsLPS ? { centerlineEndpointsLPS } : {}),
+          ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+          ...(values["artifact-id"]?.trim()
+            ? { segmentationArtifactId: values["artifact-id"].trim() }
+            : {}),
+          ...(values["measurement-id"]?.trim()
+            ? { measurementArtifactId: values["measurement-id"].trim() }
+            : {}),
+        }
+        return runCliAsyncP1Operation("vascular.territory", payload, {
+          wsId,
+          projId,
+          keyPrefix: "vascular-territory",
+        })
+      }
+
+      throw new MedicalSpatialApiError({
+        code: "INVALID_ARGUMENT",
+        message: `Unknown vascular subcommand "${sub ?? ""}". Expected "territory".`,
         httpStatus: 400,
         retryable: false,
       })

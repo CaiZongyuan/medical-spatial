@@ -342,11 +342,12 @@ def import_binary_seg_for_ct(
     allowed_root: str | pathlib.Path | None = None,
     allowed_input_root: str | pathlib.Path | None = None,
     allowed_output_root: str | pathlib.Path | None = None,
+    fractional_threshold: float | None = None,
     max_allocation_bytes: int = DEFAULT_MAX_ALLOCATION_BYTES * 2,
     emit_progress: Callable[[int, str, str], None] | None = None,
     emit_stderr: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Decode & validate a multi-frame BINARY SEG bound to a pinned CT, and encode D05 checkpoints."""
+    """Decode & validate a multi-frame BINARY, LABELMAP, or explicit-threshold FRACTIONAL SEG bound to a pinned CT."""
     input_extra: list[tuple[str, str | pathlib.Path]] = []
     if allowed_input_root is not None:
         input_extra.append(("allowedInputRoot", allowed_input_root))
@@ -432,33 +433,99 @@ def import_binary_seg_for_ct(
             },
         )
 
+    if fractional_threshold is not None:
+        if (
+            isinstance(fractional_threshold, bool)
+            or not isinstance(fractional_threshold, (int, float))
+            or not math.isfinite(float(fractional_threshold))
+            or float(fractional_threshold) <= 0.0
+            or float(fractional_threshold) > 1.0
+        ):
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                "fractionalThreshold must be a finite number strictly in (0, 1].",
+                details={"field": "fractionalThreshold", "reason": "INVALID_FRACTIONAL_THRESHOLD"},
+            )
+        fractional_threshold = float(fractional_threshold)
+
     seg_type = str(getattr(seg_ds, "SegmentationType", "") or "").strip()
-    if seg_type != "BINARY":
+    if seg_type not in ("BINARY", "LABELMAP", "FRACTIONAL"):
         raise DicomDecodeError(
             "UNSUPPORTED_FORMAT",
-            f"Unsupported DICOM SegmentationType '{seg_type or '<missing>'}'; only BINARY is supported in P0.",
+            f"Unsupported DICOM SegmentationType '{seg_type or '<missing>'}'; expected BINARY, LABELMAP, or FRACTIONAL.",
             details={
                 "reason": "UNSUPPORTED_SEGMENTATION_TYPE",
-                "expectedSegmentationType": "BINARY",
+                "supportedSegmentationTypes": ["BINARY", "LABELMAP", "FRACTIONAL"],
                 "actualSegmentationType": seg_type or None,
             },
-            suggestions=["Convert FRACTIONAL or LABELMAP segmentations explicitly before import."],
+            suggestions=["Provide a DICOM BINARY, LABELMAP, or explicitly thresholded FRACTIONAL SEG file."],
         )
+
+    max_fractional_value: int | None = None
+    if seg_type == "FRACTIONAL":
+        if fractional_threshold is None:
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                "DICOM FRACTIONAL SEG import requires an explicit fractionalThreshold in (0, 1].",
+                details={
+                    "reason": "MISSING_FRACTIONAL_THRESHOLD",
+                    "field": "fractionalThreshold",
+                    "actualSegmentationType": "FRACTIONAL",
+                },
+                suggestions=[
+                    "Supply an explicit fractionalThreshold (e.g. 0.5) applied against MaximumFractionalValue."
+                ],
+            )
+        raw_max_frac = getattr(seg_ds, "MaximumFractionalValue", 255)
+        try:
+            max_fractional_value = int(raw_max_frac)
+        except (TypeError, ValueError) as exc:
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                "FRACTIONAL SEG has an invalid MaximumFractionalValue.",
+                details={"reason": "INVALID_MAXIMUM_FRACTIONAL_VALUE"},
+            ) from exc
+        if max_fractional_value < 1:
+            raise DicomDecodeError(
+                "INVALID_ARGUMENT",
+                f"FRACTIONAL SEG MaximumFractionalValue must be >= 1 (got {max_fractional_value}).",
+                details={"reason": "INVALID_MAXIMUM_FRACTIONAL_VALUE", "maximumFractionalValue": max_fractional_value},
+            )
 
     bits_allocated = int(getattr(seg_ds, "BitsAllocated", 0))
     bits_stored = int(getattr(seg_ds, "BitsStored", 0))
     high_bit = int(getattr(seg_ds, "HighBit", -1))
-    if not (bits_allocated == 1 and bits_stored == 1 and high_bit == 0):
-        raise DicomDecodeError(
-            "UNSUPPORTED_FORMAT",
-            f"Unsupported BINARY SEG bit layout (BitsAllocated={bits_allocated}, BitsStored={bits_stored}, HighBit={high_bit}).",
-            details={
-                "reason": "UNSUPPORTED_SEG_BIT_LAYOUT",
-                "bitsAllocated": bits_allocated,
-                "bitsStored": bits_stored,
-                "highBit": high_bit,
-            },
-        )
+    pixel_rep = int(getattr(seg_ds, "PixelRepresentation", 0))
+    if seg_type == "BINARY":
+        if not (bits_allocated == 1 and bits_stored == 1 and high_bit == 0):
+            raise DicomDecodeError(
+                "UNSUPPORTED_FORMAT",
+                f"Unsupported BINARY SEG bit layout (BitsAllocated={bits_allocated}, BitsStored={bits_stored}, HighBit={high_bit}).",
+                details={
+                    "reason": "UNSUPPORTED_SEG_BIT_LAYOUT",
+                    "bitsAllocated": bits_allocated,
+                    "bitsStored": bits_stored,
+                    "highBit": high_bit,
+                },
+            )
+    else:
+        if not (
+            bits_allocated in (8, 16)
+            and 1 <= bits_stored <= bits_allocated
+            and high_bit == bits_stored - 1
+            and pixel_rep == 0
+        ):
+            raise DicomDecodeError(
+                "UNSUPPORTED_FORMAT",
+                f"Unsupported {seg_type} SEG bit layout (BitsAllocated={bits_allocated}, BitsStored={bits_stored}, HighBit={high_bit}, PixelRepresentation={pixel_rep}).",
+                details={
+                    "reason": "UNSUPPORTED_SEG_BIT_LAYOUT",
+                    "segmentationType": seg_type,
+                    "bitsAllocated": bits_allocated,
+                    "bitsStored": bits_stored,
+                    "highBit": high_bit,
+                },
+            )
 
     seg_study_uid = _require_non_empty_uid(seg_ds, "StudyInstanceUID", "segFile")
     seg_series_uid = _require_non_empty_uid(seg_ds, "SeriesInstanceUID", "segFile")
@@ -665,27 +732,37 @@ def import_binary_seg_for_ct(
     referenced_frame_counts: dict[int, int] = {sn: 0 for sn in sorted_seg_nums}
     frame_refs_by_seg: dict[int, list[dict[str, Any]]] = {sn: [] for sn in sorted_seg_nums}
     seen_seg_slice: dict[tuple[int, int], int] = {}
+    seen_labelmap_slice: dict[int, int] = {}
+    fractional_cutoff = (
+        float(fractional_threshold) * float(max_fractional_value) - 1e-12
+        if seg_type == "FRACTIONAL"
+        and fractional_threshold is not None
+        and max_fractional_value is not None
+        else 0.0
+    )
 
     for fi, fg in enumerate(per_frame_seq):
-        seg_id_seq = getattr(fg, "SegmentIdentificationSequence", None)
-        if not seg_id_seq or len(seg_id_seq) == 0:
-            raise DicomDecodeError(
-                "INVALID_ARGUMENT",
-                f"SEG frame {fi} is missing SegmentIdentificationSequence.",
-                details={"frameIndex": fi},
-            )
-        seg_num = int(getattr(seg_id_seq[0], "ReferencedSegmentNumber", -1))
-        if seg_num not in masks:
-            raise DicomDecodeError(
-                "INVALID_ARGUMENT",
-                f"SEG frame {fi} references undefined SegmentNumber {seg_num}.",
-                details={
-                    "reason": "UNDEFINED_SEGMENT_NUMBER",
-                    "frameIndex": fi,
-                    "segmentNumber": seg_num,
-                    "definedSegments": sorted_seg_nums,
-                },
-            )
+        seg_num: int | None = None
+        if seg_type != "LABELMAP":
+            seg_id_seq = getattr(fg, "SegmentIdentificationSequence", None)
+            if not seg_id_seq or len(seg_id_seq) == 0:
+                raise DicomDecodeError(
+                    "INVALID_ARGUMENT",
+                    f"SEG frame {fi} is missing SegmentIdentificationSequence.",
+                    details={"frameIndex": fi},
+                )
+            seg_num = int(getattr(seg_id_seq[0], "ReferencedSegmentNumber", -1))
+            if seg_num not in masks:
+                raise DicomDecodeError(
+                    "INVALID_ARGUMENT",
+                    f"SEG frame {fi} references undefined SegmentNumber {seg_num}.",
+                    details={
+                        "reason": "UNDEFINED_SEGMENT_NUMBER",
+                        "frameIndex": fi,
+                        "segmentNumber": seg_num,
+                        "definedSegments": sorted_seg_nums,
+                    },
+                )
 
         frame_iop_checked = shared_iop_checked
         fg_orient_seq = getattr(fg, "PlaneOrientationSequence", None)
@@ -703,7 +780,7 @@ def import_binary_seg_for_ct(
                     details={
                         "reason": "SEG_IOP_MISMATCH",
                         "frameIndex": fi,
-                        "segmentNumber": seg_num,
+                        **({"segmentNumber": seg_num} if seg_num is not None else {}),
                         "ctIOP": _round_list(ct_iop.tolist(), 6),
                         "segIOP": _round_list(f_iop.tolist(), 6),
                     },
@@ -729,7 +806,7 @@ def import_binary_seg_for_ct(
                     details={
                         "reason": "SEG_PIXEL_SPACING_MISMATCH",
                         "frameIndex": fi,
-                        "segmentNumber": seg_num,
+                        **({"segmentNumber": seg_num} if seg_num is not None else {}),
                         "ctPixelSpacing": list(ct_pixel_spacing_yx),
                         "segPixelSpacing": f_ps.tolist(),
                     },
@@ -766,11 +843,11 @@ def import_binary_seg_for_ct(
         if len(ref_sops) > 1:
             raise DicomDecodeError(
                 "SPATIAL_MISMATCH",
-                f"SEG frame {fi} (segment #{seg_num}) ambiguously references {len(ref_sops)} distinct CT SOPInstanceUIDs.",
+                f"SEG frame {fi} ambiguously references {len(ref_sops)} distinct CT SOPInstanceUIDs.",
                 details={
                     "reason": "AMBIGUOUS_SOURCE_SOP_REFERENCE",
                     "frameIndex": fi,
-                    "segmentNumber": seg_num,
+                    **({"segmentNumber": seg_num} if seg_num is not None else {}),
                     "referencedSopInstanceUids": sorted(ref_sops),
                 },
             )
@@ -779,11 +856,11 @@ def import_binary_seg_for_ct(
         if not ref_sop or ref_sop not in sop_to_z:
             raise DicomDecodeError(
                 "SPATIAL_MISMATCH",
-                f"SEG frame {fi} (segment #{seg_num}) references unknown or mismatched CT SOPInstanceUID '{ref_sop or '<missing>'}'.",
+                f"SEG frame {fi} references unknown or mismatched CT SOPInstanceUID '{ref_sop or '<missing>'}'.",
                 details={
                     "reason": "DANGLING_SOURCE_SOP_REFERENCE",
                     "frameIndex": fi,
-                    "segmentNumber": seg_num,
+                    **({"segmentNumber": seg_num} if seg_num is not None else {}),
                     "referencedSopInstanceUid": ref_sop or None,
                     "targetCtStudyInstanceUid": ct_study_uid,
                 },
@@ -791,31 +868,16 @@ def import_binary_seg_for_ct(
             )
 
         ct_z = sop_to_z[ref_sop]
-        key = (seg_num, ct_z)
-        frame_bin = (seg_arr[fi] > 0).astype(np.uint8, copy=False)
-        if key in seen_seg_slice:
-            prior_fi = seen_seg_slice[key]
-            conflicting = not bool(np.array_equal(masks[seg_num][ct_z], frame_bin))
-            raise DicomDecodeError(
-                "SPATIAL_MISMATCH",
-                f"Duplicate/conflicting SEG frame {fi} for segment #{seg_num} at CT slice z={ct_z} (already mapped by frame {prior_fi}).",
-                details={
-                    "reason": "DUPLICATE_SEG_FRAME",
-                    "conflicting": conflicting,
-                    "frameIndex": fi,
-                    "priorFrameIndex": prior_fi,
-                    "segmentNumber": seg_num,
-                    "ctSliceIndex": ct_z,
-                    "referencedSopInstanceUid": ref_sop,
-                },
-            )
-
         plane_pos_seq = getattr(fg, "PlanePositionSequence", None)
         if not plane_pos_seq or len(plane_pos_seq) == 0:
             raise DicomDecodeError(
                 "SPATIAL_MISMATCH",
                 f"SEG frame {fi} is missing PlanePositionSequence.",
-                details={"reason": "MISSING_SEG_FRAME_IPP", "frameIndex": fi, "segmentNumber": seg_num},
+                details={
+                    "reason": "MISSING_SEG_FRAME_IPP",
+                    "frameIndex": fi,
+                    **({"segmentNumber": seg_num} if seg_num is not None else {}),
+                },
             )
         frame_ipp = _parse_finite_vector(
             getattr(plane_pos_seq[0], "ImagePositionPatient", None),
@@ -831,11 +893,83 @@ def import_binary_seg_for_ct(
                 details={
                     "reason": "SEG_FRAME_POSITION_MISMATCH",
                     "frameIndex": fi,
-                    "segmentNumber": seg_num,
+                    **({"segmentNumber": seg_num} if seg_num is not None else {}),
                     "ctSliceIndex": ct_z,
                     "referencedSopInstanceUid": ref_sop,
                     "positionErrorMm": pos_err,
                     "toleranceMm": DEFAULT_TOLERANCE_SEG_IPP_MM,
+                },
+            )
+
+        if seg_type == "LABELMAP":
+            if ct_z in seen_labelmap_slice:
+                prior_fi = seen_labelmap_slice[ct_z]
+                raise DicomDecodeError(
+                    "SPATIAL_MISMATCH",
+                    f"Duplicate LABELMAP SEG frame {fi} at CT slice z={ct_z} (already mapped by frame {prior_fi}).",
+                    details={
+                        "reason": "DUPLICATE_SEG_FRAME",
+                        "conflicting": True,
+                        "frameIndex": fi,
+                        "priorFrameIndex": prior_fi,
+                        "ctSliceIndex": ct_z,
+                        "referencedSopInstanceUid": ref_sop,
+                    },
+                )
+            label_plane = seg_arr[fi]
+            unique_vals = [int(v) for v in np.unique(label_plane) if int(v) > 0]
+            for label_val in unique_vals:
+                if label_val not in masks:
+                    raise DicomDecodeError(
+                        "INVALID_ARGUMENT",
+                        f"LABELMAP SEG frame {fi} contains pixel label {label_val} undefined in SegmentSequence.",
+                        details={
+                            "reason": "UNDEFINED_SEGMENT_NUMBER",
+                            "frameIndex": fi,
+                            "segmentNumber": label_val,
+                            "definedSegments": sorted_seg_nums,
+                        },
+                    )
+            seen_labelmap_slice[ct_z] = fi
+            for sn in sorted_seg_nums:
+                bin_plane = (label_plane == sn).astype(np.uint8, copy=False)
+                masks[sn][ct_z] = bin_plane
+                referenced_frame_counts[sn] += 1
+                frame_refs_by_seg[sn].append(
+                    {
+                        "frameIndex": fi,
+                        "ctSliceIndex": ct_z,
+                        "referencedSopInstanceUid": ref_sop,
+                        "imagePositionPatient": _round_list(frame_ipp.tolist(), 6),
+                        "positionErrorMm": _norm_zero(round(pos_err, 8)),
+                        "nonZeroVoxelCount": int(np.count_nonzero(bin_plane)),
+                    }
+                )
+            continue
+
+        assert seg_num is not None
+        key = (seg_num, ct_z)
+        if seg_type == "FRACTIONAL":
+            frame_bin = (
+                seg_arr[fi].astype(np.float64, copy=False) >= fractional_cutoff
+            ).astype(np.uint8, copy=False)
+        else:
+            frame_bin = (seg_arr[fi] > 0).astype(np.uint8, copy=False)
+
+        if key in seen_seg_slice:
+            prior_fi = seen_seg_slice[key]
+            conflicting = not bool(np.array_equal(masks[seg_num][ct_z], frame_bin))
+            raise DicomDecodeError(
+                "SPATIAL_MISMATCH",
+                f"Duplicate/conflicting SEG frame {fi} for segment #{seg_num} at CT slice z={ct_z} (already mapped by frame {prior_fi}).",
+                details={
+                    "reason": "DUPLICATE_SEG_FRAME",
+                    "conflicting": conflicting,
+                    "frameIndex": fi,
+                    "priorFrameIndex": prior_fi,
+                    "segmentNumber": seg_num,
+                    "ctSliceIndex": ct_z,
+                    "referencedSopInstanceUid": ref_sop,
                 },
             )
 
@@ -1024,21 +1158,27 @@ def import_binary_seg_for_ct(
     if emit_progress is not None:
         emit_progress(90, "staged", "SEG D05 checkpoints staged for Core verification.")
 
+    source_seg_out: dict[str, Any] = {
+        "sopInstanceUid": seg_sop_uid,
+        "seriesInstanceUid": seg_series_uid,
+        "studyInstanceUid": seg_study_uid,
+        "frameOfReferenceUid": seg_for_uid,
+        "transferSyntaxUid": seg_ts,
+        "segmentationType": "BINARY",
+        "sourceSegmentationType": seg_type,
+        "frameCount": frame_count,
+        "sourceFileName": resolved_seg_file.name,
+        "sourceSha256": seg_source_sha256,
+        "sourceByteLength": seg_source_byte_length,
+    }
+    if seg_type == "FRACTIONAL" and fractional_threshold is not None and max_fractional_value is not None:
+        source_seg_out["fractionalThreshold"] = fractional_threshold
+        source_seg_out["maximumFractionalValue"] = max_fractional_value
+
     return {
         "schemaVersion": SCHEMA_VERSION,
         "status": "ok",
-        "sourceSeg": {
-            "sopInstanceUid": seg_sop_uid,
-            "seriesInstanceUid": seg_series_uid,
-            "studyInstanceUid": seg_study_uid,
-            "frameOfReferenceUid": seg_for_uid,
-            "transferSyntaxUid": seg_ts,
-            "segmentationType": "BINARY",
-            "frameCount": frame_count,
-            "sourceFileName": resolved_seg_file.name,
-            "sourceSha256": seg_source_sha256,
-            "sourceByteLength": seg_source_byte_length,
-        },
+        "sourceSeg": source_seg_out,
         "regularGrid": regular_grid,
         "segmentCount": len(segments_out),
         "segments": segments_out,
@@ -1400,6 +1540,7 @@ def run_seg_import_operation(
     allowed_input_root = payload.get("allowedInputRoot")
     allowed_output_root = payload.get("allowedOutputRoot")
     target_ct = payload.get("targetCt")
+    fractional_threshold = payload.get("fractionalThreshold")
 
     if not isinstance(seg_file, str) or not seg_file.strip():
         raise DicomDecodeError("INVALID_ARGUMENT", "segFile must be a non-empty string.")
@@ -1419,6 +1560,7 @@ def run_seg_import_operation(
         allowed_root=allowed_root,
         allowed_input_root=allowed_input_root,
         allowed_output_root=allowed_output_root,
+        fractional_threshold=fractional_threshold,
         emit_progress=emit_progress,
         emit_stderr=emit_stderr,
     )

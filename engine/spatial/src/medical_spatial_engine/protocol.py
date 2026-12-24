@@ -1785,6 +1785,88 @@ def handle_message(
                 False,
             )
 
+        if operation in (
+            "segmentation.morphology",
+            "segmentation.filterIslands",
+            "segmentation.interpolate",
+            "segmentation.regionGrow",
+            "spatial.register",
+            "vascular.territory",
+        ):
+            from .p1_operators import (
+                P1OperatorError,
+                run_segmentation_filter_islands_operation,
+                run_segmentation_interpolate_operation,
+                run_segmentation_morphology_operation,
+                run_segmentation_region_grow_operation,
+                run_spatial_register_operation,
+                run_vascular_territory_operation,
+            )
+
+            def _emit_p1_progress(pct: int, phase: str, msg: str) -> None:
+                if emit_progress is not None:
+                    emit_progress(
+                        {
+                            "schemaVersion": SCHEMA_VERSION,
+                            "id": msg_id,
+                            "type": "progress",
+                            "progress": max(0, min(100, int(pct))),
+                            "phase": phase,
+                            "message": msg,
+                        }
+                    )
+
+            p1_handlers = {
+                "segmentation.morphology": run_segmentation_morphology_operation,
+                "segmentation.filterIslands": run_segmentation_filter_islands_operation,
+                "segmentation.interpolate": run_segmentation_interpolate_operation,
+                "segmentation.regionGrow": run_segmentation_region_grow_operation,
+                "spatial.register": run_spatial_register_operation,
+                "vascular.territory": run_vascular_territory_operation,
+            }
+            try:
+                result = p1_handlers[operation](
+                    payload.get("payload"),
+                    emit_progress=_emit_p1_progress,
+                    emit_stderr=emit_stderr,
+                    is_cancelled=_make_cancel_checker(payload.get("payload")),
+                )
+            except P1OperatorError as exc:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": exc.to_error_dict(),
+                    },
+                    False,
+                )
+            except Exception:
+                return (
+                    {
+                        "schemaVersion": SCHEMA_VERSION,
+                        "id": msg_id,
+                        "ok": False,
+                        "error": {
+                            "code": "WORKER_FAILED",
+                            "message": f"Spatial worker failed while executing {operation}.",
+                            "retryable": False,
+                        },
+                    },
+                    False,
+                )
+
+            return (
+                {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "id": msg_id,
+                    "ok": True,
+                    "operation": operation,
+                    "result": result,
+                },
+                False,
+            )
+
         return (
             {
                 "schemaVersion": SCHEMA_VERSION,

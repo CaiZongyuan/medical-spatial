@@ -47,6 +47,16 @@ export type SegmentationFrameReference = z.infer<
   typeof SegmentationFrameReferenceSchema
 >
 
+export const DicomSourceSegmentationTypeSchema = z.enum([
+  "BINARY",
+  "LABELMAP",
+  "FRACTIONAL",
+])
+
+export type DicomSourceSegmentationType = z.infer<
+  typeof DicomSourceSegmentationTypeSchema
+>
+
 export const SegmentationSourceMetadataSchema = z.looseObject({
   sopInstanceUid: z.string().min(1),
   seriesInstanceUid: z.string().min(1),
@@ -54,6 +64,9 @@ export const SegmentationSourceMetadataSchema = z.looseObject({
   frameOfReferenceUid: z.string().min(1),
   transferSyntaxUid: z.string().min(1),
   segmentationType: z.literal("BINARY"),
+  sourceSegmentationType: DicomSourceSegmentationTypeSchema.optional(),
+  fractionalThreshold: z.number().finite().gt(0).lte(1).optional(),
+  maximumFractionalValue: z.number().int().positive().optional(),
   frameCount: z.number().int().nonnegative(),
   sourceFileName: SafeUploadFileNameSchema,
   sourceSha256: Sha256HexSchema,
@@ -223,6 +236,15 @@ export const SegmentationImportInputSchema = z.looseObject({
   source: SegmentationImportSourceSchema.describe(
     "SEG input source: an authorized local file/directory or an active upload session.",
   ),
+  fractionalThreshold: z
+    .number()
+    .finite()
+    .gt(0)
+    .lte(1)
+    .optional()
+    .describe(
+      "Explicit normalized threshold in (0, 1] required when importing a DICOM FRACTIONAL SEG (applied against MaximumFractionalValue).",
+    ),
   name: z
     .string()
     .min(1)
@@ -488,6 +510,7 @@ export const WorkerSegImportPayloadSchema = z.looseObject({
   allowedRoot: z.string().min(1).optional(),
   allowedInputRoot: z.string().min(1).optional(),
   allowedOutputRoot: z.string().min(1).optional(),
+  fractionalThreshold: z.number().finite().gt(0).lte(1).optional(),
   targetCt: WorkerTargetCtReferenceSchema,
 })
 
@@ -537,6 +560,9 @@ export const WorkerSegImportDataSchema = z.looseObject({
     frameOfReferenceUid: z.string().min(1),
     transferSyntaxUid: z.string().min(1),
     segmentationType: z.literal("BINARY"),
+    sourceSegmentationType: DicomSourceSegmentationTypeSchema.optional(),
+    fractionalThreshold: z.number().finite().gt(0).lte(1).optional(),
+    maximumFractionalValue: z.number().int().positive().optional(),
     frameCount: z.number().int().nonnegative(),
     sourceFileName: SafeUploadFileNameSchema,
     sourceSha256: Sha256HexSchema,

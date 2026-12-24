@@ -163,6 +163,10 @@ import {
   type SpatialTransformWorkerAdapter,
   registerBuiltinTransformOperations,
 } from "./transform-operations.js"
+import {
+  type P1SpatialWorkerAdapter,
+  registerBuiltinP1SpatialOperations,
+} from "./p1-spatial-operations.js"
 import type {
   StagedCasFileInput,
   StagedDraftAdvanceSpec,
@@ -451,6 +455,7 @@ export interface CoreOperationsWorkerAdapter
     Partial<SpatialSplitWorkerAdapter>,
     Partial<SpatialDistanceWorkerAdapter>,
     Partial<SpatialTransformWorkerAdapter>,
+    Partial<P1SpatialWorkerAdapter>,
     Partial<AlgorithmGatewayWorkerAdapter>,
     Partial<ExportWorkerAdapter> {}
 
@@ -2814,6 +2819,19 @@ export function registerDefaultCoreOperations(
         : undefined,
     getFaultHooks: options?.getFaultHooks,
     resourceBudget: options?.resourceBudget,
+  })
+  registerBuiltinP1SpatialOperations(registry, {
+    p1SpatialWorkerAdapter:
+      options?.workerAdapter &&
+      typeof options.workerAdapter.executeSegmentationMorphology === "function" &&
+      typeof options.workerAdapter.executeSegmentationFilterIslands === "function" &&
+      typeof options.workerAdapter.executeSegmentationInterpolate === "function" &&
+      typeof options.workerAdapter.executeSegmentationRegionGrow === "function" &&
+      typeof options.workerAdapter.executeSpatialRegister === "function" &&
+      typeof options.workerAdapter.executeVascularTerritory === "function"
+        ? (options.workerAdapter as P1SpatialWorkerAdapter)
+        : undefined,
+    getFaultHooks: options?.getFaultHooks,
   })
   registerBuiltinDistanceOperations(registry, {
     spatialDistanceWorkerAdapter:

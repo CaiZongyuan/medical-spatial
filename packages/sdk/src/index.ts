@@ -125,7 +125,32 @@ import {
   ExecRunOutputSchema,
   type ExecWriteIntent,
   type DicomCodedEntry,
+  type DicomSourceSegmentationType,
   type DisplayLayerState,
+  type FillHolesMode,
+  type FilterIslandsConnectivity,
+  type FilterIslandsMode,
+  type InterpolateAxis,
+  type MorphologyOperationKind,
+  type RegionGrowCombineMode,
+  type RegionGrowMethod,
+  type RegistrationPayload,
+  type RegistrationTransformType,
+  type SegmentationFilterIslandsOutput,
+  SegmentationFilterIslandsOutputSchema,
+  type SegmentationInterpolateOutput,
+  SegmentationInterpolateOutputSchema,
+  type SegmentationMorphologyOutput,
+  SegmentationMorphologyOutputSchema,
+  type SegmentationRegionGrowOutput,
+  SegmentationRegionGrowOutputSchema,
+  type SpatialRegisterOutput,
+  SpatialRegisterOutputSchema,
+  type VascularCenterlineResult,
+  type VascularTerritoryMeasurementPayload,
+  type VascularTerritoryOutput,
+  VascularTerritoryOutputSchema,
+  type VascularTerritorySegmentMetric,
   type DraftCreateOutput,
   DraftCreateOutputSchema,
   type DraftInspectOutput,
@@ -597,6 +622,25 @@ export {
   type SpatialInspectMeshOutput,
   type SpatialReconstructOutput,
   type SpatialSplitByPlaneOutput,
+  type DicomSourceSegmentationType,
+  type FillHolesMode,
+  type FilterIslandsConnectivity,
+  type FilterIslandsMode,
+  type InterpolateAxis,
+  type MorphologyOperationKind,
+  type RegionGrowCombineMode,
+  type RegionGrowMethod,
+  type RegistrationPayload,
+  type RegistrationTransformType,
+  type SegmentationFilterIslandsOutput,
+  type SegmentationInterpolateOutput,
+  type SegmentationMorphologyOutput,
+  type SegmentationRegionGrowOutput,
+  type SpatialRegisterOutput,
+  type VascularCenterlineResult,
+  type VascularTerritoryMeasurementPayload,
+  type VascularTerritoryOutput,
+  type VascularTerritorySegmentMetric,
   type PlaneOnPlaneSide,
   type PlaneSplitSemantics,
   type SplitByPlaneOutputMode,
@@ -1464,6 +1508,7 @@ export interface AxialSliceReadResult {
 export interface SegmentationImportFromDirectoryOptions {
   readonly volume: ArtifactRef
   readonly path: string
+  readonly fractionalThreshold?: number
   readonly name?: string
   readonly segmentationArtifactId?: string
   readonly idempotencyKey: string
@@ -1478,6 +1523,7 @@ export interface SegmentationImportFromUploadOptions {
   readonly volume: ArtifactRef
   readonly uploadSessionId: string
   readonly fileName?: string
+  readonly fractionalThreshold?: number
   readonly name?: string
   readonly segmentationArtifactId?: string
   readonly idempotencyKey: string
@@ -1485,6 +1531,144 @@ export interface SegmentationImportFromUploadOptions {
   readonly pollIntervalMs?: number
   readonly timeoutMs?: number
   readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface P1JobWaitOptions {
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+  readonly onProgress?: (job: JobRecord) => void
+  readonly signal?: AbortSignal
+}
+
+export interface P1JobResult<TOutput> {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly job: JobRecord
+  readonly output: TOutput
+}
+
+export interface P1JobHandle<TOutput> {
+  readonly jobId: string
+  readonly status: JobRecord["status"]
+  readonly replayed: boolean
+  readonly getJob: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly cancel: (options?: { signal?: AbortSignal }) => Promise<JobRecord>
+  readonly wait: (options?: P1JobWaitOptions) => Promise<P1JobResult<TOutput>>
+}
+
+export interface SegmentationMorphologyOptions {
+  readonly segmentation?: ArtifactRef
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly expectedRevision?: number
+  readonly segmentId: string
+  readonly operation: MorphologyOperationKind
+  readonly radiusMm?: number
+  readonly fillHolesMode?: FillHolesMode
+  readonly roiIjk?: MaskBboxXYZHalfOpen
+  readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationFilterIslandsOptions {
+  readonly segmentation?: ArtifactRef
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly expectedRevision?: number
+  readonly segmentId: string
+  readonly mode: FilterIslandsMode
+  readonly topK?: number
+  readonly minVolumeMm3?: number
+  readonly connectivity?: FilterIslandsConnectivity
+  readonly roiIjk?: MaskBboxXYZHalfOpen
+  readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationInterpolateOptions {
+  readonly segmentation?: ArtifactRef
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly expectedRevision?: number
+  readonly segmentId: string
+  readonly axis?: InterpolateAxis
+  readonly keySlices?: readonly number[]
+  readonly roiIjk?: MaskBboxXYZHalfOpen
+  readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SegmentationRegionGrowOptions {
+  readonly volume: ArtifactRef
+  readonly segmentation?: ArtifactRef
+  readonly draftId?: string
+  readonly expectedHead?: ArtifactRef
+  readonly expectedRevision?: number
+  readonly segmentId: string
+  readonly seedsLPS: readonly Vec3[]
+  readonly method: RegionGrowMethod
+  readonly lowerIntensity?: number
+  readonly upperIntensity?: number
+  readonly multiplier?: number
+  readonly iterations?: number
+  readonly initialNeighborhoodRadius?: number
+  readonly combineMode?: RegionGrowCombineMode
+  readonly maxRadiusMm: number
+  readonly maxGrowthVoxels: number
+  readonly roiIjk?: MaskBboxXYZHalfOpen
+  readonly allowedSegmentIds?: readonly string[]
+  readonly commentGrantId?: string
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface SpatialRegisterOptions {
+  readonly fixedVolume: ArtifactRef
+  readonly movingVolume: ArtifactRef
+  readonly transformType?: RegistrationTransformType
+  readonly histogramBins?: number
+  readonly maxIterations?: number
+  readonly samplingPercentage?: number
+  readonly samplingSeed?: number
+  readonly name?: string
+  readonly registrationArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
+  readonly signal?: AbortSignal
+}
+
+export interface VascularTerritoryOptions {
+  readonly segmentation: ArtifactRef
+  readonly organSegmentId: string
+  readonly vesselSegmentIds: readonly string[]
+  readonly computeCenterline?: boolean
+  readonly centerlineSegmentId?: string
+  readonly centerlineEndpointsLPS?: readonly [Vec3, Vec3]
+  readonly name?: string
+  readonly segmentationArtifactId?: string
+  readonly measurementArtifactId?: string
+  readonly idempotencyKey?: string
+  readonly expectedLatestRevision?: number
   readonly signal?: AbortSignal
 }
 
@@ -3186,6 +3370,18 @@ export class ProjectClient {
     components: (
       options: SegmentationComponentsOptions,
     ) => Promise<SegmentationComponentsJobHandle>
+    morphology: (
+      options: SegmentationMorphologyOptions,
+    ) => Promise<P1JobHandle<SegmentationMorphologyOutput>>
+    filterIslands: (
+      options: SegmentationFilterIslandsOptions,
+    ) => Promise<P1JobHandle<SegmentationFilterIslandsOutput>>
+    interpolate: (
+      options: SegmentationInterpolateOptions,
+    ) => Promise<P1JobHandle<SegmentationInterpolateOutput>>
+    regionGrow: (
+      options: SegmentationRegionGrowOptions,
+    ) => Promise<P1JobHandle<SegmentationRegionGrowOutput>>
   }
 
   readonly nifti: {
@@ -3388,6 +3584,15 @@ export class ProjectClient {
       measurement: ArtifactRef,
       options?: { signal?: AbortSignal },
     ) => Promise<SpatialInspectDistanceOutput>
+    register: (
+      options: SpatialRegisterOptions,
+    ) => Promise<P1JobHandle<SpatialRegisterOutput>>
+  }
+
+  readonly vascular: {
+    territory: (
+      options: VascularTerritoryOptions,
+    ) => Promise<P1JobHandle<VascularTerritoryOutput>>
   }
 
   readonly algorithm: {
@@ -3566,6 +3771,14 @@ export class ProjectClient {
         this.submitSegmentationBoolean("subtract", options),
       components: (options: SegmentationComponentsOptions) =>
         this.submitSegmentationComponents(options),
+      morphology: (options: SegmentationMorphologyOptions) =>
+        this.submitSegmentationMorphology(options),
+      filterIslands: (options: SegmentationFilterIslandsOptions) =>
+        this.submitSegmentationFilterIslands(options),
+      interpolate: (options: SegmentationInterpolateOptions) =>
+        this.submitSegmentationInterpolate(options),
+      regionGrow: (options: SegmentationRegionGrowOptions) =>
+        this.submitSegmentationRegionGrow(options),
     })
 
     this.nifti = Object.freeze({
@@ -3756,6 +3969,13 @@ export class ProjectClient {
         measurement: ArtifactRef,
         options?: { signal?: AbortSignal },
       ) => this.inspectDistance(measurement, options),
+      register: (options: SpatialRegisterOptions) =>
+        this.submitSpatialRegister(options),
+    })
+
+    this.vascular = Object.freeze({
+      territory: (options: VascularTerritoryOptions) =>
+        this.submitVascularTerritory(options),
     })
 
     this.algorithm = Object.freeze({
@@ -5051,6 +5271,168 @@ export class ProjectClient {
       timeoutMs: options.timeoutMs,
       onProgress: options.onProgress,
       signal: options.signal,
+    })
+  }
+
+  private async submitP1Job<TOutput>(params: {
+    readonly operationId: string
+    readonly payload: Record<string, unknown>
+    readonly parseOutput: (raw: unknown) => TOutput
+    readonly idempotencyKey?: string
+    readonly expectedLatestRevision?: number
+    readonly signal?: AbortSignal
+    readonly defaultTimeoutMs?: number
+  }): Promise<P1JobHandle<TOutput>> {
+    const idempotencyKey =
+      params.idempotencyKey?.trim() ||
+      `sdk-${params.operationId.replaceAll(".", "-")}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const res = await this.executeOperation(params.operationId, params.payload, {
+      idempotencyKey,
+      expectedLatestRevision: params.expectedLatestRevision,
+      signal: params.signal,
+    })
+    if (!isAsyncOperationResponse(res)) {
+      throw new MedicalSpatialApiError({
+        code: "INTERNAL_ERROR",
+        message: `Expected asynchronous job response from ${params.operationId}.`,
+        httpStatus: 200,
+        retryable: false,
+        operationId: params.operationId,
+      })
+    }
+    const jobId = res.jobId
+    const replayed = Boolean(res.replayed)
+    return {
+      jobId,
+      status: res.status,
+      replayed,
+      getJob: (opts?: { signal?: AbortSignal }) =>
+        this.client.getJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      cancel: (opts?: { signal?: AbortSignal }) =>
+        this.client.cancelJob(jobId, {
+          workspaceId: this.workspaceId,
+          signal: opts?.signal,
+        }),
+      wait: async (waitOpts?: P1JobWaitOptions): Promise<P1JobResult<TOutput>> => {
+        const job = await this.client.waitForJob(jobId, {
+          workspaceId: this.workspaceId,
+          pollIntervalMs: waitOpts?.pollIntervalMs ?? 50,
+          timeoutMs: waitOpts?.timeoutMs ?? params.defaultTimeoutMs ?? 180_000,
+          onProgress: waitOpts?.onProgress,
+          signal: waitOpts?.signal,
+        })
+        if (job.status !== "succeeded" || !job.result) {
+          const parsedCode = ErrorCodeSchema.safeParse(job.error?.code)
+          const fallbackCode: ErrorCode =
+            job.status === "cancelled" ? "CANCELLED" : "WORKER_FAILED"
+          throw new MedicalSpatialApiError({
+            code: parsedCode.success ? parsedCode.data : fallbackCode,
+            message:
+              job.error?.message ??
+              `${params.operationId} job "${job.jobId}" ended with status "${job.status}".`,
+            httpStatus: 422,
+            retryable: job.error?.retryable ?? false,
+            details: job.error?.details,
+            suggestions: job.error?.suggestions,
+            operationId: params.operationId,
+          })
+        }
+        return {
+          jobId: job.jobId,
+          status: job.status,
+          replayed,
+          job,
+          output: params.parseOutput(job.result),
+        }
+      },
+    }
+  }
+
+  async submitSegmentationMorphology(
+    options: SegmentationMorphologyOptions,
+  ): Promise<P1JobHandle<SegmentationMorphologyOutput>> {
+    const { idempotencyKey, expectedLatestRevision, signal, ...payload } = options
+    return this.submitP1Job({
+      operationId: "segmentation.morphology",
+      payload: { schemaVersion: 1, ...payload },
+      parseOutput: (raw) => SegmentationMorphologyOutputSchema.parse(raw),
+      idempotencyKey,
+      expectedLatestRevision,
+      signal,
+    })
+  }
+
+  async submitSegmentationFilterIslands(
+    options: SegmentationFilterIslandsOptions,
+  ): Promise<P1JobHandle<SegmentationFilterIslandsOutput>> {
+    const { idempotencyKey, expectedLatestRevision, signal, ...payload } = options
+    return this.submitP1Job({
+      operationId: "segmentation.filterIslands",
+      payload: { schemaVersion: 1, ...payload },
+      parseOutput: (raw) => SegmentationFilterIslandsOutputSchema.parse(raw),
+      idempotencyKey,
+      expectedLatestRevision,
+      signal,
+    })
+  }
+
+  async submitSegmentationInterpolate(
+    options: SegmentationInterpolateOptions,
+  ): Promise<P1JobHandle<SegmentationInterpolateOutput>> {
+    const { idempotencyKey, expectedLatestRevision, signal, ...payload } = options
+    return this.submitP1Job({
+      operationId: "segmentation.interpolate",
+      payload: { schemaVersion: 1, ...payload },
+      parseOutput: (raw) => SegmentationInterpolateOutputSchema.parse(raw),
+      idempotencyKey,
+      expectedLatestRevision,
+      signal,
+    })
+  }
+
+  async submitSegmentationRegionGrow(
+    options: SegmentationRegionGrowOptions,
+  ): Promise<P1JobHandle<SegmentationRegionGrowOutput>> {
+    const { idempotencyKey, expectedLatestRevision, signal, ...payload } = options
+    return this.submitP1Job({
+      operationId: "segmentation.regionGrow",
+      payload: { schemaVersion: 1, ...payload },
+      parseOutput: (raw) => SegmentationRegionGrowOutputSchema.parse(raw),
+      idempotencyKey,
+      expectedLatestRevision,
+      signal,
+    })
+  }
+
+  async submitSpatialRegister(
+    options: SpatialRegisterOptions,
+  ): Promise<P1JobHandle<SpatialRegisterOutput>> {
+    const { idempotencyKey, expectedLatestRevision, signal, ...payload } = options
+    return this.submitP1Job({
+      operationId: "spatial.register",
+      payload: { schemaVersion: 1, ...payload },
+      parseOutput: (raw) => SpatialRegisterOutputSchema.parse(raw),
+      idempotencyKey,
+      expectedLatestRevision,
+      signal,
+      defaultTimeoutMs: 300_000,
+    })
+  }
+
+  async submitVascularTerritory(
+    options: VascularTerritoryOptions,
+  ): Promise<P1JobHandle<VascularTerritoryOutput>> {
+    const { idempotencyKey, expectedLatestRevision, signal, ...payload } = options
+    return this.submitP1Job({
+      operationId: "vascular.territory",
+      payload: { schemaVersion: 1, ...payload },
+      parseOutput: (raw) => VascularTerritoryOutputSchema.parse(raw),
+      idempotencyKey,
+      expectedLatestRevision,
+      signal,
     })
   }
 
@@ -7481,6 +7863,9 @@ export class ProjectClient {
     const input = {
       volume: options.volume,
       source,
+      ...(options.fractionalThreshold !== undefined
+        ? { fractionalThreshold: options.fractionalThreshold }
+        : {}),
       ...(options.name !== undefined ? { name: options.name } : {}),
       ...(options.segmentationArtifactId !== undefined
         ? { segmentationArtifactId: options.segmentationArtifactId }
