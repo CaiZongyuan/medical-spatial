@@ -7,6 +7,56 @@ import type {
 
 export type ViewerLayout = "axial" | "mpr-3plane"
 
+export type ViewerInteractionMode = "crosshair" | "length"
+
+export interface ViewerDistanceMeasurementRecord {
+  readonly uid: string
+  readonly status: "preview" | "committed"
+  readonly pointALps: Vec3
+  readonly pointBLps: Vec3
+  readonly distanceMm: number
+  readonly unit: "mm"
+  readonly frameId: string
+  readonly measurementRef?: ArtifactRef | null
+  readonly labelA?: string
+  readonly labelB?: string
+}
+
+export interface CoreDistanceMeasurementInput {
+  readonly measurementRef: ArtifactRef
+  readonly pointALps: Vec3
+  readonly pointBLps: Vec3
+  readonly distanceMm: number
+  readonly unit?: "mm"
+  readonly frameId: string
+  readonly labelA?: string
+  readonly labelB?: string
+}
+
+export interface DistanceCommitRequest {
+  readonly previewUid: string
+  readonly pointALps: Vec3
+  readonly pointBLps: Vec3
+  readonly previewDistanceMm: number
+  readonly frameId: string
+  readonly volumeRef: ArtifactRef
+}
+
+export interface DistanceCommitResult {
+  readonly measurementRef: ArtifactRef
+  readonly distanceMm: number
+  readonly pointALps: Vec3
+  readonly pointBLps: Vec3
+  readonly frameId: string
+  readonly unit?: "mm"
+  readonly labelA?: string
+  readonly labelB?: string
+}
+
+export type DistanceToolCommitHook = (
+  request: DistanceCommitRequest,
+) => Promise<DistanceCommitResult | null> | DistanceCommitResult | null
+
 export type VolumeBackingMode = "eager-shared" | "bounded-lazy-mpr"
 
 export type VolumeBackingStage = "unloaded" | "axial-bounded" | "shared-volume"
@@ -312,6 +362,7 @@ export interface MountViewerOptions {
   readonly onStateChange?: (state: ViewerState) => void
   readonly onError?: (error: ViewerErrorEvent) => void
   readonly onIsolatedLateEvent?: (event: IsolatedLateEvent) => void
+  readonly onCommitDistance?: DistanceToolCommitHook
 }
 
 export type ViewerControllerOptions = MountViewerOptions
@@ -430,6 +481,8 @@ export interface ViewerTelemetry {
   readonly gpuUtilizationRatio: number
   readonly activeViewportCount: number
   readonly activeListenerCount: number
+  readonly activeToolAnnotationCount: number
+  readonly activeToolGroupCount: number
   readonly contextLossCount: number
   readonly contextRecoveryCount: number
   readonly hydratedSliceCount: number
@@ -445,6 +498,8 @@ export type ViewerResourceTelemetry = ViewerTelemetry
 export interface ViewerState {
   readonly stage: ViewerLifecycleStage
   readonly layout: ViewerLayout
+  readonly interactionMode: ViewerInteractionMode
+  readonly distanceMeasurements: readonly ViewerDistanceMeasurementRecord[]
   readonly interactive: boolean
   readonly mounted: boolean
   readonly disposed: boolean

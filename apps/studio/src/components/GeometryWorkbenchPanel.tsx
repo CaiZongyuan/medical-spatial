@@ -929,6 +929,63 @@ export function GeometryWorkbenchPanel({
               </div>
             </div>
           ) : null}
+
+          {state.distanceHistory.length > 0 ? (
+            <div
+              className="flex flex-col gap-1"
+              data-testid="geometry-distance-history"
+            >
+              <div className="text-[10px] font-medium text-muted-foreground">
+                已持久化距离测量 ({state.distanceHistory.length})
+              </div>
+              <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                {state.distanceHistory.map((rec) => {
+                  const refLabel = formatArtifactRef(rec.measurementRef)
+                  return (
+                    <button
+                      key={rec.key}
+                      type="button"
+                      data-testid={`distance-history-item-${rec.measurementRef.id}`}
+                      data-measurement-ref={refLabel}
+                      data-distance-mm={rec.output.distanceMm.toFixed(6)}
+                      data-point-a-lps={rec.output.pointA.join(",")}
+                      data-point-b-lps={rec.output.pointB.join(",")}
+                      onClick={() => {
+                        controller.setPreviewOverlay({
+                          kind: "distance",
+                          badgeKind: "formal",
+                          label: `Core [${refLabel}] · ${rec.output.distanceMm.toFixed(2)} mm`,
+                          distance: {
+                            pointALps: rec.output.pointA,
+                            pointBLps: rec.output.pointB,
+                            labelA: rec.output.endpointA.label,
+                            labelB: rec.output.endpointB.label,
+                            distanceMm: rec.output.distanceMm,
+                            isFormal: true,
+                            measurementRef: rec.measurementRef,
+                          },
+                        })
+                        onFocusPointLPS?.(rec.output.midpointLPS)
+                      }}
+                      className="flex flex-col gap-0.5 rounded border border-emerald-500/30 bg-background/80 px-2 py-1 text-left text-[10px] transition-colors hover:bg-emerald-500/10"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono font-semibold text-foreground">
+                          {rec.output.distanceMm.toFixed(2)} {rec.output.unit}
+                        </span>
+                        <span className="truncate font-mono text-muted-foreground">
+                          Core [{refLabel}]
+                        </span>
+                      </div>
+                      <div className="truncate font-mono text-[9.5px] text-muted-foreground">
+                        {formatVec3Mm(rec.output.pointA)} → {formatVec3Mm(rec.output.pointB)}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

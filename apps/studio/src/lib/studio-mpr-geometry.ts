@@ -7,7 +7,7 @@ import type {
   Vec2,
   Vec3,
 } from "@medical-spatial/contracts"
-import { voxelToWorldLPS } from "@medical-spatial/spatial"
+import { voxelToWorldLPS, worldLPSToVoxel } from "@medical-spatial/spatial"
 
 export type MprPlane = AnnotationPlane
 
@@ -18,6 +18,7 @@ export type StudioToolId =
   | "pan"
   | "zoom"
   | "window-level"
+  | "measure-distance"
   | "brush"
   | "erase"
   | "contour-fill"
@@ -117,6 +118,115 @@ export function isContourTool(tool: StudioToolId): boolean {
 
 export function isCommentAnchorTool(tool: StudioToolId): boolean {
   return tool === "comment-point" || tool === "comment-roi"
+}
+
+export function isDistanceTool(tool: StudioToolId): boolean {
+  return tool === "measure-distance"
+}
+
+export interface PickedPlanePointLPS {
+  readonly plane: MprPlane
+  readonly sliceIndex: number
+  readonly pixel: Vec2
+  readonly voxelIjk: [number, number, number]
+  readonly pointLPS: Vec3
+}
+
+export interface ProjectedDistanceSegment {
+  readonly plane: MprPlane
+  readonly sliceIndex: number
+  readonly voxelA: Vec3
+  readonly voxelB: Vec3
+  readonly pixelA: Vec2
+  readonly pixelB: Vec2
+  readonly sliceA: number
+  readonly sliceB: number
+  readonly endpointAOnCurrentSlice: boolean
+  readonly endpointBOnCurrentSlice: boolean
+  readonly intersectsCurrentSlice: boolean
+  readonly isOblique3D: boolean
+  readonly distanceMm: number
+}
+
+export function computeDistance3DLPSMm(pointA: Vec3, pointB: Vec3): number {
+  return Math.hypot(
+    pointB[0] - pointA[0],
+    pointB[1] - pointA[1],
+    pointB[2] - pointA[2],
+  )
+}
+
+export function pickPointLPSOnPlane(
+  grid: RegularGrid,
+  plane: MprPlane,
+  sliceIndex: number,
+  pixel: Vec2,
+): PickedPlanePointLPS {
+  const desc = describePlaneGeometry(grid, plane)
+  const clampedSlice = Math.max(
+    0,
+    Math.min(desc.sliceCount - 1, Math.round(sliceIndex)),
+  )
+  const clampedU = Math.max(0, Math.min(desc.width - 1, pixel[0]))
+  const clampedV = Math.max(0, Math.min(desc.height - 1, pixel[1]))
+  const rawVoxel = planePixelToVoxel(grid, plane, clampedSlice, clampedU, clampedV)
+  const voxelIjk = clampVoxel(grid, rawVoxel)
+  const pointLPS = planePixelToWorldLPS(grid, plane, clampedSlice, clampedU, clampedV)
+  return {
+    plane,
+    sliceIndex: clampedSlice,
+    pixel: [roundCoord(clampedU), roundCoord(clampedV)],
+    voxelIjk,
+    pointLPS,
+  }
+}
+
+export function projectDistanceSegmentToPlane(
+  grid: RegularGrid,
+  plane: MprPlane,
+  sliceIndex: number,
+  pointALps: Vec3,
+  pointBLps: Vec3,
+): ProjectedDistanceSegment {
+  const voxelA = worldLPSToVoxel(grid, pointALps)
+  const voxelB = worldLPSToVoxel(grid, pointBLps)
+  const pixelA = voxelToPlanePixel(grid, plane, voxelA)
+  const pixelB = voxelToPlanePixel(grid, plane, voxelB)
+  const sliceA = getSliceIndexForPlane(voxelA, plane)
+  const sliceB = getSliceIndexForPlane(voxelB, plane)
+  const endpointAOnCurrentSlice = Math.abs(sliceA - sliceIndex) <= 0.5
+  const endpointBOnCurrentSlice = Math.abs(sliceB - sliceIndex) <= 0.5
+  const minSlice = Math.min(sliceA, sliceB)
+  const maxSlice = Math.max(sliceA, sliceB)
+  const intersectsCurrentSlice =
+    sliceIndex >= minSlice - 0.5 && sliceIndex <= maxSlice + 0.5
+  const isOblique3D = Math.abs(sliceA - sliceB) > 0.5
+  return {
+    plane,
+    sliceIndex,
+    voxelA,
+    voxelB,
+    pixelA,
+    pixelB,
+    sliceA,
+    sliceB,
+    endpointAOnCurrentSlice,
+    endpointBOnCurrentSlice,
+    intersectsCurrentSlice,
+    isOblique3D,
+    distanceMm: computeDistance3DLPSMm(pointALps, pointBLps),
+  }
+}
+
+export function createDistanceIdempotencyKey(
+  projectId: string,
+  volumeRef: ArtifactRef,
+  pointA: Vec3,
+  pointB: Vec3,
+  sequence = 1,
+): string {
+  const fmt = (v: Vec3) => v.map((n) => roundCoord(n).toFixed(6)).join("_")
+  return `studio-dist:${projectId}:${volumeRef.id}@${volumeRef.revision}:${fmt(pointA)}:${fmt(pointB)}:s${sequence}`
 }
 
 export function computePolygonArea2D(points: readonly Vec2[]): number {
