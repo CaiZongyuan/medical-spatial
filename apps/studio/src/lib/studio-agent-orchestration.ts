@@ -192,6 +192,7 @@ export interface DiscoveredUiControl {
   readonly testId?: string
   readonly disabled: boolean
   readonly pressed?: boolean
+  readonly confirm?: string
 }
 
 export function discoverInteractiveUiControls(maxItems = 48): readonly DiscoveredUiControl[] {
@@ -204,8 +205,15 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
   let idx = 0
   for (const el of nodes) {
     if (out.length >= maxItems) break
-    if (el.closest("[data-agent-hidden]")) continue
-    if (el.closest(".hidden")) continue
+    if (
+      el.closest("[data-agent-hidden]") ||
+      el.closest("[data-agent-secret]") ||
+      el.closest('[aria-hidden="true"]') ||
+      el.closest("[inert]") ||
+      el.closest(".hidden")
+    ) {
+      continue
+    }
     const style = window.getComputedStyle(el)
     if (style.display === "none" || style.visibility === "hidden") continue
     const label = (
@@ -221,6 +229,8 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
     idx += 1
     const testId = el.getAttribute("data-testid") ?? undefined
     const pressedAttr = el.getAttribute("aria-pressed") ?? el.getAttribute("aria-selected")
+    const confirmHost = el.closest<HTMLElement>("[data-agent-confirm]")
+    const confirmText = confirmHost?.getAttribute("data-agent-confirm")?.trim() || undefined
     out.push({
       id: testId ?? `ui-${idx}`,
       tag: el.tagName.toLowerCase(),
@@ -231,28 +241,69 @@ export function discoverInteractiveUiControls(maxItems = 48): readonly Discovere
       ...(pressedAttr === "true" || pressedAttr === "false"
         ? { pressed: pressedAttr === "true" }
         : {}),
+      ...(confirmText ? { confirm: confirmText } : {}),
     })
   }
   return out
 }
 
-export function clickDiscoveredUiControl(query: {
-  readonly testId?: string
-  readonly labelQuery?: string
-}): StudioUiCommandExecutionResult {
+export function clickDiscoveredUiControl(
+  query: {
+    readonly testId?: string
+    readonly labelQuery?: string
+  },
+  options?: {
+    readonly allowConfirmed?: (confirmMessage: string) => boolean
+  },
+): StudioUiCommandExecutionResult {
   if (typeof document === "undefined") {
     return { ok: false, summary: "DOM 不可用" }
   }
-  if (query.testId) {
-    const el = document.querySelector<HTMLElement>(`[data-testid="${CSS.escape(query.testId)}"]`)
-    if (el && !el.closest("[data-agent-hidden]")) {
-      el.click()
+  const tryClickSafe = (
+    el: HTMLElement,
+    fallbackLabel: string,
+    summaryPrefix: string,
+  ): StudioUiCommandExecutionResult => {
+    if (
+      el.closest("[data-agent-hidden]") ||
+      el.closest("[data-agent-secret]") ||
+      el.closest('[aria-hidden="true"]') ||
+      el.closest("[inert]")
+    ) {
       return {
-        ok: true,
-        summary: `已点击控件 [${query.testId}]`,
-        highlightTarget: el,
-        highlightLabel: el.getAttribute("aria-label") || el.textContent?.trim() || query.testId,
+        ok: false,
+        summary: `该控件受人工权限保护（data-agent-hidden），禁止通过 DOM 触发`,
       }
+    }
+    const confirmHost = el.closest<HTMLElement>("[data-agent-confirm]")
+    if (confirmHost) {
+      const confirmMsg =
+        confirmHost.getAttribute("data-agent-confirm")?.trim() || fallbackLabel
+      if (!options?.allowConfirmed || !options.allowConfirmed(confirmMsg)) {
+        return {
+          ok: false,
+          summary: `需要人工确认：「${confirmMsg}」`,
+        }
+      }
+    }
+    el.click()
+    const lbl = (el.getAttribute("aria-label") || el.textContent || fallbackLabel)
+      .trim()
+      .slice(0, 32)
+    return {
+      ok: true,
+      summary: summaryPrefix,
+      highlightTarget: el,
+      highlightLabel: lbl,
+    }
+  }
+
+  if (query.testId) {
+    const el = document.querySelector<HTMLElement>(
+      `[data-testid="${CSS.escape(query.testId)}"]`,
+    )
+    if (el) {
+      return tryClickSafe(el, query.testId, `已点击控件 [${query.testId}]`)
     }
   }
   if (query.labelQuery) {
@@ -260,19 +311,21 @@ export function clickDiscoveredUiControl(query: {
     const main = document.querySelector("main") ?? document.body
     const nodes = main.querySelectorAll<HTMLElement>('button, [role="tab"], [role="button"]')
     for (const el of nodes) {
-      if (el.closest("[data-agent-hidden]") || el.closest(".hidden")) continue
+      if (
+        el.closest("[data-agent-hidden]") ||
+        el.closest("[data-agent-secret]") ||
+        el.closest(".hidden")
+      ) {
+        continue
+      }
       const text = `${el.getAttribute("aria-label") ?? ""} ${el.getAttribute("title") ?? ""} ${el.textContent ?? ""}`
         .toLowerCase()
         .trim()
       if (text.includes(q)) {
-        el.click()
-        const lbl = (el.getAttribute("aria-label") || el.textContent || query.labelQuery).trim().slice(0, 32)
-        return {
-          ok: true,
-          summary: `已操作界面控件「${lbl}」`,
-          highlightTarget: el,
-          highlightLabel: lbl,
-        }
+        const lbl = (el.getAttribute("aria-label") || el.textContent || query.labelQuery)
+          .trim()
+          .slice(0, 32)
+        return tryClickSafe(el, lbl, `已操作界面控件「${lbl}」`)
       }
     }
   }

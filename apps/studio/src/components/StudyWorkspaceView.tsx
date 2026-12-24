@@ -255,6 +255,12 @@ export interface StudyWorkspaceViewProps {
   readonly onPublishPlatformStudyContext?: (
     ctx: StudioPlatformViewContext["study"],
   ) => void
+  readonly onCollaborationOverlayChange?: (info: {
+    readonly canReturnToPreviousView: boolean
+    readonly savedReturnSliceIndex: number | null
+    readonly authorizationBadge: ViewCollaborationState["authorizationBadge"]
+    readonly onReturnToPreviousView: () => void
+  } | null) => void
   readonly agentBridgeRef?: React.MutableRefObject<StudioAgentBridgeController | null>
 }
 
@@ -364,6 +370,7 @@ export function StudyWorkspaceView({
   onNavigateCases,
   onOpenAiModelsSettings,
   onPublishPlatformStudyContext,
+  onCollaborationOverlayChange,
   agentBridgeRef,
 }: StudyWorkspaceViewProps) {
   const [nx, ny, nz] = study.dimensionsXYZ
@@ -925,6 +932,7 @@ export function StudyWorkspaceView({
       onApplyViewport: (_viewportId, nextView, reason) => {
         applyingFromCollabRef.current = true
         try {
+          activePlaneRef.current = nextView.plane
           setActivePlane(nextView.plane)
           const projected = worldLPSToVoxel(
             study.regularGrid,
@@ -941,6 +949,11 @@ export function StudyWorkspaceView({
             nextView.plane,
             nextView.sliceIndex,
           )
+          crosshairVoxelRef.current = nextVoxel
+          windowWidthRef.current = nextView.windowWidth
+          windowLevelRef.current = nextView.windowLevel
+          zoomRef.current = nextView.zoom
+          panRef.current = [nextView.panPx[0], nextView.panPx[1]]
           setCrosshairVoxel(nextVoxel)
           setWindowWidth(nextView.windowWidth)
           setWindowLevel(nextView.windowLevel)
@@ -1692,6 +1705,27 @@ export function StudyWorkspaceView({
   const handleReturnToPreviousView = React.useCallback(() => {
     collabController.returnToPreviousView()
   }, [collabController])
+
+  React.useEffect(() => {
+    if (!onCollaborationOverlayChange) return
+    onCollaborationOverlayChange({
+      canReturnToPreviousView: Boolean(collabState.savedReturnView),
+      savedReturnSliceIndex: collabState.savedReturnView?.view.sliceIndex ?? null,
+      authorizationBadge: collabState.authorizationBadge,
+      onReturnToPreviousView: handleReturnToPreviousView,
+    })
+  }, [
+    onCollaborationOverlayChange,
+    collabState.savedReturnView,
+    collabState.authorizationBadge,
+    handleReturnToPreviousView,
+  ])
+
+  React.useEffect(() => {
+    return () => {
+      onCollaborationOverlayChange?.(null)
+    }
+  }, [onCollaborationOverlayChange])
 
   const handleRevokeViewAuthorization = React.useCallback(() => {
     const wasFollowing = collabController.getState().mode === "following"
@@ -3172,6 +3206,227 @@ export function StudyWorkspaceView({
   windowWidthRef.current = windowWidth
   const windowLevelRef = React.useRef<number>(windowLevel)
   windowLevelRef.current = windowLevel
+  const zoomRef = React.useRef<number>(zoom)
+  zoomRef.current = zoom
+  const panRef = React.useRef<[number, number]>(pan)
+  panRef.current = pan
+  const agentObservationSeqRef = React.useRef(0)
+
+  const viewportIdForPlane = (plane: MprPlane): string =>
+    plane === "coronal" ? "coronal" : plane === "sagittal" ? "sagittal" : "main-axial"
+
+  const nextAgentObservationSeq = React.useCallback((): number => {
+    const cur = collabController.getState()
+    const floor = Math.max(
+      agentObservationSeqRef.current,
+      cur.agentIndependentObservation.sequence,
+      cur.lastAppliedFollowSequence,
+    )
+    agentObservationSeqRef.current = floor + 1
+    return agentObservationSeqRef.current
+  }, [collabController])
+
+  const renderOffscreenSlicePng = React.useCallback(
+    async (params: {
+      readonly plane: MprPlane
+      readonly sliceIndex: number
+      readonly windowWidth: number
+      readonly windowLevel: number
+      readonly showOverlay?: boolean
+    }): Promise<string | null> => {
+      if (params.plane === "axial") {
+        await volumeStore.ensureAxialSlice(params.sliceIndex).catch(() => {})
+      }
+      const hu = volumeStore.extractPlaneHu(params.plane, params.sliceIndex)
+      if (!hu || typeof document === "undefined") {
+        return null
+      }
+      const desc = describePlaneGeometry(study.regularGrid, params.plane)
+      const off = document.createElement("canvas")
+      off.width = desc.width
+      off.height = desc.height
+      const ctx = off.getContext("2d")
+      if (!ctx) return null
+      try {
+        const img = ctx.createImageData(desc.width, desc.height)
+        const rgba = img.data
+        const low = params.windowLevel - params.windowWidth / 2
+        const invW = 255 / Math.max(1, params.windowWidth)
+        for (let i = 0; i < hu.length; i += 1) {
+          const raw = (hu[i] - low) * invW
+          const v = raw <= 0 ? 0 : raw >= 255 ? 255 : raw | 0
+          const p = i * 4
+          rgba[p] = v
+          rgba[p + 1] = v
+          rgba[p + 2] = v
+          rgba[p + 3] = 255
+        }
+        const drawOverlay = params.showOverlay ?? showOverlay
+        if (drawOverlay && displayedSegRef) {
+          for (const layer of segmentLayers) {
+            if (!layer.visible || layer.opacity <= 0) continue
+            const mask = volumeStore.extractPlaneMask(
+              displayedSegRef,
+              layer.segmentId,
+              params.plane,
+              params.sliceIndex,
+            )
+            if (!mask) continue
+            const [r, g, b] = layer.colorRgb
+            const alpha = Math.max(0.15, Math.min(0.6, layer.opacity * 0.6))
+            const invA = 1 - alpha
+            const len = Math.min(mask.length, hu.length)
+            for (let i = 0; i < len; i += 1) {
+              if (!mask[i]) continue
+              const p = i * 4
+              rgba[p] = Math.round(rgba[p] * invA + r * alpha)
+              rgba[p + 1] = Math.round(rgba[p + 1] * invA + g * alpha)
+              rgba[p + 2] = Math.round(rgba[p + 2] * invA + b * alpha)
+            }
+          }
+        }
+        ctx.putImageData(img, 0, 0)
+        const dataUrl = off.toDataURL("image/png")
+        return dataUrl.startsWith("data:image/") ? dataUrl : null
+      } catch {
+        return null
+      }
+    },
+    [volumeStore, study.regularGrid, showOverlay, displayedSegRef, segmentLayers],
+  )
+
+  const routeAgentViewportNavigation = React.useCallback(
+    (params: {
+      readonly anchorId: string
+      readonly label: string
+      readonly mode: "observe" | "navigate"
+      readonly plane?: MprPlane
+      readonly sliceIndex?: number
+      readonly coveredSliceIndices?: readonly number[]
+      readonly worldLPS?: [number, number, number]
+      readonly windowWidth?: number
+      readonly windowLevel?: number
+      readonly zoom?: number
+      readonly panPx?: readonly [number, number]
+    }) => {
+      const targetPlane = params.plane ?? activePlaneRef.current
+      const desc = describePlaneGeometry(study.regularGrid, targetPlane)
+      const currentIdx = getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+      const targetIdx =
+        typeof params.sliceIndex === "number"
+          ? Math.max(0, Math.min(desc.sliceCount - 1, Math.round(params.sliceIndex)))
+          : currentIdx
+      const targetVoxel = withSliceIndexForPlane(
+        study.regularGrid,
+        crosshairVoxelRef.current,
+        targetPlane,
+        targetIdx,
+      )
+      const targetWorldLPS: [number, number, number] = params.worldLPS ?? [
+        ...planePixelToWorldLPS(
+          study.regularGrid,
+          "axial",
+          targetVoxel[2],
+          targetVoxel[0],
+          targetVoxel[1],
+        ),
+      ]
+      const targetWW = params.windowWidth ?? windowWidthRef.current
+      const targetWL = params.windowLevel ?? windowLevelRef.current
+      const targetZoom = params.zoom ?? zoomRef.current
+      const targetPan: readonly [number, number] = params.panPx ?? [
+        panRef.current[0],
+        panRef.current[1],
+      ]
+      const targetViewportId = viewportIdForPlane(targetPlane)
+      const seq = nextAgentObservationSeq()
+
+      const obsResult = collabController.receiveAgentObservation({
+        observationId: params.anchorId,
+        workspaceId,
+        projectId: study.projectId,
+        studyId: study.volumeRef.id,
+        sessionId: viewSessionId,
+        viewportId: targetViewportId,
+        sequence: seq,
+        status: "completed",
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        coveredSliceIndices: params.coveredSliceIndices ?? [targetIdx],
+        label: params.label,
+        worldAnchorLPS: targetWorldLPS,
+        windowWidth: targetWW,
+        windowLevel: targetWL,
+        zoom: targetZoom,
+        panPx: targetPan,
+        volume: study.volumeRef,
+        segmentation: displayedSegRef,
+      })
+
+      if (params.mode === "observe") {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: obsResult.applied,
+          deferred: !obsResult.applied && obsResult.reason === "ACTIVE_STROKE_PROTECTED",
+        }
+      }
+
+      if (obsResult.applied) {
+        return {
+          plane: targetPlane,
+          sliceIndex: targetIdx,
+          sliceCount: desc.sliceCount,
+          worldLPS: targetWorldLPS,
+          windowWidth: targetWW,
+          windowLevel: targetWL,
+          appliedToViewport: true,
+          deferred: false,
+        }
+      }
+
+      const focusRes = collabController.focusObservationAnchor({
+        anchorId: params.anchorId,
+        observationId: params.anchorId,
+        label: params.label,
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        worldLPS: targetWorldLPS,
+        windowWidth: targetWW,
+        windowLevel: targetWL,
+        zoom: targetZoom,
+        panPx: targetPan,
+        pinnedVolume: study.volumeRef,
+        pinnedSegmentation: displayedSegRef,
+        targetViewportId,
+      })
+
+      return {
+        plane: targetPlane,
+        sliceIndex: targetIdx,
+        sliceCount: desc.sliceCount,
+        worldLPS: targetWorldLPS,
+        windowWidth: targetWW,
+        windowLevel: targetWL,
+        appliedToViewport: focusRes.status === "focused",
+        deferred: focusRes.status === "deferred_during_stroke",
+      }
+    },
+    [
+      collabController,
+      displayedSegRef,
+      nextAgentObservationSeq,
+      study.projectId,
+      study.regularGrid,
+      study.volumeRef,
+      viewSessionId,
+      workspaceId,
+    ],
+  )
 
   const captureRenderedViewportPng = React.useCallback(
     (override?: {
@@ -3299,62 +3554,56 @@ export function StudyWorkspaceView({
         params.windowLevel,
       )
 
-      let needsWait = false
-      if (targetPlane !== activePlaneRef.current) {
-        setActivePlane(targetPlane)
-        activePlaneRef.current = targetPlane
-        needsWait = true
-      }
-      if (targetIdx !== currentIdx) {
-        const nextVox = withSliceIndexForPlane(
-          study.regularGrid,
-          crosshairVoxelRef.current,
-          targetPlane,
-          targetIdx,
-        )
-        crosshairVoxelRef.current = nextVox
-        updateCrosshair(nextVox)
-        needsWait = true
-      }
-      if (wl.width !== windowWidthRef.current || wl.level !== windowLevelRef.current) {
-        handleViewportWindowLevelChange(wl.width, wl.level)
-        windowWidthRef.current = wl.width
-        windowLevelRef.current = wl.level
-        needsWait = true
-      }
-      if (typeof params.showOverlay === "boolean") {
-        setShowOverlay(params.showOverlay)
-        needsWait = true
-      }
-
-      if (needsWait) {
-        await waitForCanvasRender()
-      }
-
-      const dataUrl = captureRenderedViewportPng({
+      const routed = routeAgentViewportNavigation({
+        anchorId: `agent-vision-${targetPlane}-${targetIdx}-${Date.now()}`,
+        label: `vision_inspect_slice ${targetPlane} z=${targetIdx}`,
+        mode: "observe",
         plane: targetPlane,
         sliceIndex: targetIdx,
-        sliceCount: desc.sliceCount,
         windowWidth: wl.width,
         windowLevel: wl.level,
       })
+
+      if (routed.appliedToViewport) {
+        if (typeof params.showOverlay === "boolean") {
+          setShowOverlay(params.showOverlay)
+        }
+        await waitForCanvasRender()
+      }
+
+      const offscreenDataUrl = await renderOffscreenSlicePng({
+        plane: routed.plane,
+        sliceIndex: routed.sliceIndex,
+        windowWidth: wl.width,
+        windowLevel: wl.level,
+        showOverlay: params.showOverlay,
+      })
+      const dataUrl =
+        offscreenDataUrl ??
+        captureRenderedViewportPng({
+          plane: routed.plane,
+          sliceIndex: routed.sliceIndex,
+          sliceCount: desc.sliceCount,
+          windowWidth: wl.width,
+          windowLevel: wl.level,
+        })
       if (!dataUrl) return null
 
       const planeZh =
-        targetPlane === "axial"
+        routed.plane === "axial"
           ? "轴位"
-          : targetPlane === "coronal"
+          : routed.plane === "coronal"
             ? "冠状位"
             : "矢状位"
-      const caption = `${planeZh}第 ${targetIdx + 1}/${desc.sliceCount} 层 · W/L ${Math.round(wl.width)}/${Math.round(wl.level)}`
+      const caption = `${planeZh}第 ${routed.sliceIndex + 1}/${desc.sliceCount} 层 · W/L ${Math.round(wl.width)}/${Math.round(wl.level)}`
       return {
         dataUrl,
-        plane: targetPlane,
-        sliceIndex: targetIdx,
+        plane: routed.plane,
+        sliceIndex: routed.sliceIndex,
         sliceCount: desc.sliceCount,
         windowWidth: wl.width,
         windowLevel: wl.level,
-        crosshairLPS: crosshairWorldLPS,
+        crosshairLPS: routed.worldLPS,
         huAtCrosshair: crosshairHu !== null ? Math.round(crosshairHu) : null,
         caption,
       }
@@ -3362,11 +3611,10 @@ export function StudyWorkspaceView({
     [
       study.regularGrid,
       resolvePresetWL,
-      updateCrosshair,
-      handleViewportWindowLevelChange,
+      routeAgentViewportNavigation,
       waitForCanvasRender,
+      renderOffscreenSlicePng,
       captureRenderedViewportPng,
-      crosshairWorldLPS,
       crosshairHu,
     ],
   )
@@ -3401,21 +3649,27 @@ export function StudyWorkspaceView({
         })
         if (frame) results.push(frame)
       }
-      // Leave viewer resting on the middle inspected slice so user sees the focal frame
       if (uniqueClamped.length >= 2) {
         const midIdx = uniqueClamped[Math.floor(uniqueClamped.length / 2)]!
-        const nextVox = withSliceIndexForPlane(
-          study.regularGrid,
-          crosshairVoxelRef.current,
-          targetPlane,
-          midIdx,
+        const wl = resolvePresetWL(
+          params.windowPreset,
+          params.windowWidth,
+          params.windowLevel,
         )
-        crosshairVoxelRef.current = nextVox
-        updateCrosshair(nextVox)
+        routeAgentViewportNavigation({
+          anchorId: `agent-multislice-${targetPlane}-${midIdx}-${Date.now()}`,
+          label: `vision_inspect_multislice ${targetPlane} z=${Math.min(...uniqueClamped)}–${Math.max(...uniqueClamped)}`,
+          mode: "observe",
+          plane: targetPlane,
+          sliceIndex: midIdx,
+          coveredSliceIndices: uniqueClamped,
+          windowWidth: wl.width,
+          windowLevel: wl.level,
+        })
       }
       return results
     },
-    [study.regularGrid, inspectSliceAutonomous, updateCrosshair],
+    [study.regularGrid, inspectSliceAutonomous, resolvePresetWL, routeAgentViewportNavigation],
   )
 
   // Wire StudioAgentBridgeController so the top-level ClinMesh Agent Sidebar can orchestrate ALL Study UI & Core functions
@@ -3439,10 +3693,17 @@ export function StudyWorkspaceView({
             }
           }
           case "set-active-plane": {
-            setActivePlane(cmd.plane)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-plane-${cmd.plane}-${Date.now()}`,
+              label: `切换 ${cmd.plane} 切面`,
+              mode: "navigate",
+              plane: cmd.plane,
+            })
             return {
               ok: true,
-              summary: `已激活 ${cmd.plane} 切面`,
+              summary: routed.deferred
+                ? `检测到正在绘制，已延后切换至 ${cmd.plane} 切面`
+                : `已激活 ${cmd.plane} 切面`,
               highlightTarget: queryEl(`mpr-viewport-${cmd.plane}`),
               highlightLabel: cmd.plane.toUpperCase(),
             }
@@ -3468,57 +3729,90 @@ export function StudyWorkspaceView({
           }
           case "set-zoom": {
             const clamped = Math.max(0.25, Math.min(8, Math.round(cmd.zoom * 100) / 100))
-            setZoom(clamped)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-zoom-${clamped}-${Date.now()}`,
+              label: `缩放 ${Math.round(clamped * 100)}%`,
+              mode: "navigate",
+              zoom: clamped,
+            })
             return {
               ok: true,
-              summary: `已调整缩放比例为 ${Math.round(clamped * 100)}%`,
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后缩放调整"
+                : `已调整缩放比例为 ${Math.round(clamped * 100)}%`,
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: `缩放 ${Math.round(clamped * 100)}%`,
             }
           }
           case "reset-view": {
-            setZoom(1)
-            setPan([0, 0])
-            setWindowWidth(STUDIO_WINDOW_PRESETS[0].width)
-            setWindowLevel(STUDIO_WINDOW_PRESETS[0].level)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-reset-${Date.now()}`,
+              label: "重置视口参数",
+              mode: "navigate",
+              zoom: 1,
+              panPx: [0, 0],
+              windowWidth: STUDIO_WINDOW_PRESETS[0].width,
+              windowLevel: STUDIO_WINDOW_PRESETS[0].level,
+            })
             return {
               ok: true,
-              summary: "已重置缩放、平移与默认窗宽窗位",
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后重置视图"
+                : "已重置缩放、平移与默认窗宽窗位",
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: "重置视图",
             }
           }
           case "set-slice": {
-            const targetPlane = cmd.plane ?? activePlane
-            const nextVox = withSliceIndexForPlane(
-              study.regularGrid,
-              crosshairVoxelRef.current,
-              targetPlane,
-              cmd.sliceIndex,
-            )
-            updateCrosshair(nextVox)
+            const targetPlane = cmd.plane ?? activePlaneRef.current
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-slice-${targetPlane}-${cmd.sliceIndex}-${Date.now()}`,
+              label: `${targetPlane} 第 ${cmd.sliceIndex + 1} 层`,
+              mode: "navigate",
+              plane: targetPlane,
+              sliceIndex: cmd.sliceIndex,
+            })
             return {
               ok: true,
-              summary: `已跳转至 ${targetPlane} 第 ${cmd.sliceIndex + 1} 层`,
+              summary: routed.deferred
+                ? `检测到正在绘制，已延后跳转至 ${targetPlane} 第 ${routed.sliceIndex + 1} 层`
+                : `已跳转至 ${targetPlane} 第 ${routed.sliceIndex + 1} 层`,
               highlightTarget: queryEl(`mpr-viewport-${targetPlane}`) ?? queryEl("medical-canvas"),
-              highlightLabel: `层 ${cmd.sliceIndex + 1}`,
+              highlightLabel: `层 ${routed.sliceIndex + 1}`,
             }
           }
           case "step-slice": {
-            const targetPlane = cmd.plane ?? activePlane
-            stepPlaneSlice(targetPlane, cmd.delta)
+            const targetPlane = cmd.plane ?? activePlaneRef.current
+            const currentIdx = getSliceIndexForPlane(crosshairVoxelRef.current, targetPlane)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-step-${targetPlane}-${currentIdx + cmd.delta}-${Date.now()}`,
+              label: `步进切层 ${cmd.delta > 0 ? "+" : ""}${cmd.delta}`,
+              mode: "navigate",
+              plane: targetPlane,
+              sliceIndex: currentIdx + cmd.delta,
+            })
             return {
               ok: true,
-              summary: `已${cmd.delta > 0 ? "向前" : "向后"}步进 ${Math.abs(cmd.delta)} 层 (${targetPlane})`,
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后步进切层"
+                : `已${cmd.delta > 0 ? "向前" : "向后"}步进 ${Math.abs(cmd.delta)} 层 (${targetPlane})`,
               highlightTarget: queryEl(`mpr-viewport-${targetPlane}`),
               highlightLabel: `翻层 ${cmd.delta > 0 ? "+" : ""}${cmd.delta}`,
             }
           }
           case "set-window-level": {
-            handleViewportWindowLevelChange(cmd.width, cmd.level)
+            const routed = routeAgentViewportNavigation({
+              anchorId: `agent-wl-${cmd.width}-${cmd.level}-${Date.now()}`,
+              label: `W/L ${cmd.width}/${cmd.level}`,
+              mode: "navigate",
+              windowWidth: cmd.width,
+              windowLevel: cmd.level,
+            })
             return {
               ok: true,
-              summary: `已设置窗宽窗位 W/L ${cmd.width}/${cmd.level}`,
+              summary: routed.deferred
+                ? "检测到正在绘制，已延后窗宽窗位调整"
+                : `已设置窗宽窗位 W/L ${cmd.width}/${cmd.level}`,
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: `W/L ${cmd.width}/${cmd.level}`,
             }
@@ -3558,12 +3852,42 @@ export function StudyWorkspaceView({
             }
           }
           case "focus-segment": {
-            focusSegmentInWorkspace(cmd.segmentId, Boolean(cmd.enterFocus))
+            setSelectedSegmentPref(cmd.segmentId)
             const segLabel =
               segmentLayers.find((s) => s.segmentId === cmd.segmentId)?.label ?? cmd.segmentId
+            const matchingMesh = spatialState.meshes.find(
+              (m) => m.segmentId === cmd.segmentId && m.boundsLPS !== null,
+            )
+            let deferred = false
+            if (matchingMesh?.boundsLPS) {
+              const { minLPS, maxLPS } = matchingMesh.boundsLPS
+              const centerLPS: [number, number, number] = [
+                (minLPS[0] + maxLPS[0]) * 0.5,
+                (minLPS[1] + maxLPS[1]) * 0.5,
+                (minLPS[2] + maxLPS[2]) * 0.5,
+              ]
+              const vox = clampVoxel(
+                study.regularGrid,
+                worldLPSToVoxel(study.regularGrid, centerLPS),
+              )
+              const routed = routeAgentViewportNavigation({
+                anchorId: `agent-seg-${cmd.segmentId}-${Date.now()}`,
+                label: `定位结构 ${segLabel}`,
+                mode: "navigate",
+                plane: "axial",
+                sliceIndex: vox[2],
+                worldLPS: centerLPS,
+              })
+              deferred = routed.deferred
+            }
+            if (cmd.enterFocus && !deferred) {
+              applyHangingLayout("focus")
+            }
             return {
               ok: true,
-              summary: `已定位结构「${segLabel}」${cmd.enterFocus ? "并切入 2×2 病灶放大精查" : ""}`,
+              summary: deferred
+                ? `检测到正在绘制，已延后定位结构「${segLabel}」`
+                : `已定位结构「${segLabel}」${cmd.enterFocus ? "并切入 2×2 病灶放大精查" : ""}`,
               highlightTarget: queryEl("medical-canvas"),
               highlightLabel: `聚焦 ${segLabel}`,
             }
@@ -3760,12 +4084,10 @@ export function StudyWorkspaceView({
     agentBridgeRef,
     applyHangingLayout,
     selectTool,
-    focusSegmentInWorkspace,
+    routeAgentViewportNavigation,
+    spatialState.meshes,
     study.regularGrid,
     study.segmentations,
-    updateCrosshair,
-    stepPlaneSlice,
-    handleViewportWindowLevelChange,
     handleComputeVolume,
     handleReconstructFormal,
     handleSaveScene,
@@ -3774,7 +4096,6 @@ export function StudyWorkspaceView({
     draftController,
     segmentLayers,
     show3DPanel,
-    activePlane,
     captureRenderedViewportPng,
     inspectSliceAutonomous,
     inspectMultiSliceAutonomous,
@@ -3819,6 +4140,9 @@ export function StudyWorkspaceView({
       onZoomChange={handleViewportZoomChange}
       onPanChange={handleViewportPanChange}
       onWindowLevelChange={handleViewportWindowLevelChange}
+      onManualInteractionStart={(reason) => {
+        collabController.handleManualUserInteraction(reason)
+      }}
       onActiveStrokeChange={(active) => {
         draftController.setActiveStrokeLocal(active)
         collabController.setActivelyDrawing(active)
@@ -3927,6 +4251,7 @@ export function StudyWorkspaceView({
       data-show-3d-panel={show3DPanel ? "true" : "false"}
       data-active-plane={activePlane}
       data-active-tool={activeTool}
+      data-actively-drawing={collabState.isActivelyDrawing ? "true" : "false"}
       data-active-segment={selectedSegmentId ?? ""}
       data-draft-id={draftState.draftId ?? ""}
       data-confirmed-head={effectiveSegRef ? formatArtifactRef(effectiveSegRef) : ""}
@@ -3951,6 +4276,10 @@ export function StudyWorkspaceView({
           presenceState.pendingMedicalReviewCount > 0) ? (
           <CollapsedAgentStatusBar
             state={presenceState}
+            canReturnToPreviousView={Boolean(collabState.savedReturnView)}
+            savedReturnSliceIndex={collabState.savedReturnView?.view.sliceIndex ?? null}
+            authorizationBadge={collabState.authorizationBadge}
+            onReturnToPreviousView={handleReturnToPreviousView}
             onExpandPanel={() => {
               setInspectorCollapsed(false)
               onOpenInspector?.()
@@ -4604,6 +4933,7 @@ export function StudyWorkspaceView({
                   variant="outline"
                   size="xs"
                   onClick={() => draftController.discardPending()}
+                  data-agent-confirm="放弃当前未确认的本地草稿编辑预览"
                   data-testid="commit-discard-btn"
                 >
                   放弃待提交
@@ -4980,6 +5310,9 @@ export function StudyWorkspaceView({
                   onZoomChange={handleViewportZoomChange}
                   onPanChange={handleViewportPanChange}
                   onWindowLevelChange={handleViewportWindowLevelChange}
+                  onManualInteractionStart={(reason) => {
+                    collabController.handleManualUserInteraction(reason)
+                  }}
                   onRegisterRenderLayerCapture={handleRegisterRenderLayerCapture}
                 />
               </div>
@@ -5016,6 +5349,9 @@ export function StudyWorkspaceView({
                   onZoomChange={handleViewportZoomChange}
                   onPanChange={handleViewportPanChange}
                   onWindowLevelChange={handleViewportWindowLevelChange}
+                  onManualInteractionStart={(reason) => {
+                    collabController.handleManualUserInteraction(reason)
+                  }}
                 />
               </div>
             </div>
@@ -5262,7 +5598,7 @@ export function StudyWorkspaceView({
                 projectId: study.projectId,
                 authorizationEpoch: piAuthorizationEpochRef.current,
                 activeViewportId: "axial",
-                isUserDrawing: activeTool === "brush" || activeTool === "erase",
+                isUserDrawing: collabController.getState().isActivelyDrawing,
               }),
               getViewState: () => ({
                 sessionId: viewSessionId,
@@ -6279,6 +6615,7 @@ export function StudyWorkspaceView({
               size="xs"
               disabled={isReadOnly || spatialState.sceneSaving}
               onClick={() => void handleSaveScene()}
+              data-agent-confirm="保存当前视口状态为独立场景"
               data-testid="scene-save-btn"
               className="shrink-0"
             >
@@ -6389,6 +6726,7 @@ export function StudyWorkspaceView({
                 size="xs"
                 disabled={isCreatingDraft || isReadOnly}
                 onClick={() => void handleCreateDraft()}
+                data-agent-confirm="基于当前分割新建独立编辑草稿分支"
                 data-testid="study-create-draft-btn"
               >
                 {isCreatingDraft ? (

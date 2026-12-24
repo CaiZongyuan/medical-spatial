@@ -58,6 +58,11 @@ export interface ServerProxyModelDriverOptions {
   ) =>
     | readonly AgentChatImageAttachment[]
     | Promise<readonly AgentChatImageAttachment[]>
+  readonly resolveToolResultImages?: (
+    request: ModelTurnRequest,
+  ) =>
+    | readonly AgentChatImageAttachment[]
+    | Promise<readonly AgentChatImageAttachment[]>
   readonly buildSystemPrompt?: (request: ModelTurnRequest) => string | null
   readonly explicitMockEnabled?: boolean
   readonly fetchImpl?: typeof globalThis.fetch
@@ -273,6 +278,7 @@ function buildChatMessages(
   request: ModelTurnRequest,
   systemPrompt: string | null,
   imageAttachments: readonly AgentChatImageAttachment[],
+  toolResultImages: readonly AgentChatImageAttachment[] = [],
 ): AgentChatMessage[] {
   const messages: AgentChatMessage[] = []
 
@@ -388,6 +394,13 @@ function buildChatMessages(
             : JSON.stringify(receipt.output ?? {}),
       })
     }
+    if (toolResultImages.length > 0) {
+      messages.push({
+        role: "user",
+        content: `以上 ${toolResultImages.length} 张为你刚刚通过视觉工具自主查看的实时 CT 切片画面，请直接基于真实像素表现继续完成分析与回复。`,
+        images: [...toolResultImages],
+      })
+    }
   }
 
   return messages
@@ -452,12 +465,20 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
         ? this.#options.egressPolicy()
         : this.#options.egressPolicy
 
+    const isFollowUpWithToolResults =
+      Array.isArray(request.toolResults) && request.toolResults.length > 0
+
     const resolvedImages = this.#options.resolveImageAttachments
       ? await this.#options.resolveImageAttachments(request)
       : []
+    const resolvedToolImages =
+      isFollowUpWithToolResults && this.#options.resolveToolResultImages
+        ? await this.#options.resolveToolResultImages(request)
+        : []
 
     const hasImagePayload =
       resolvedImages.length > 0 ||
+      resolvedToolImages.length > 0 ||
       request.parts.some((part) => part.type === "image") ||
       request.history.some((msg) => containsImageDataInValue(msg.contentText)) ||
       (request.toolResults?.some((receipt) =>
@@ -502,7 +523,12 @@ export class ServerProxyModelDriver implements ModelInferenceDriverPort {
     const systemPrompt = this.#options.buildSystemPrompt
       ? this.#options.buildSystemPrompt(request)
       : null
-    const messages = buildChatMessages(request, systemPrompt, resolvedImages)
+    const messages = buildChatMessages(
+      request,
+      systemPrompt,
+      resolvedImages,
+      resolvedToolImages,
+    )
     const tools =
       request.model.supportsTools && request.tools.length > 0
         ? mapToolDescriptors(request.tools)

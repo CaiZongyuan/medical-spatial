@@ -1,3 +1,4 @@
+import * as React from "react"
 import {
   AlertTriangleIcon,
   CameraIcon,
@@ -13,6 +14,7 @@ import {
 } from "lucide-react"
 import type { ViewShareAuthorizationBadge } from "@medical-spatial/contracts"
 import type { ViewCollaborationState } from "@medical-spatial/imaging"
+import { usePersistentLayer } from "@/components/agent/use-persistent-layer"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
@@ -85,6 +87,8 @@ export function ViewCollaborationPanel({
   onDismissStaleRevisionPrompt,
   onRevokeAuthorization,
 }: ViewCollaborationPanelProps) {
+  const actionControlsRef = React.useRef<HTMLDivElement | null>(null)
+  usePersistentLayer(actionControlsRef, { active: true })
   const isFollowing = state.mode === "following"
   const canFocusAgent = Boolean(state.agentIndependentObservation.worldAnchorLPS)
   const canReturnPrevious = Boolean(state.savedReturnView)
@@ -182,7 +186,11 @@ export function ViewCollaborationPanel({
       </label>
 
       {/* Primary Action Buttons */}
-      <div className="grid grid-cols-2 gap-1.5">
+      <div
+        ref={actionControlsRef}
+        data-persistent-layer="true"
+        className="grid grid-cols-2 gap-1.5"
+      >
         <Button
           type="button"
           size="xs"

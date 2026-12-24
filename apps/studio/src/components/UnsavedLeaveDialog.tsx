@@ -56,6 +56,7 @@ export function UnsavedLeaveDialog({
           variant="destructive"
           size="sm"
           onClick={onDiscardAndLeave}
+          data-agent-confirm="放弃未确认的本地编辑并离开当前检查"
           data-testid="unsaved-leave-discard-btn"
         >
           放弃未确认编辑并离开

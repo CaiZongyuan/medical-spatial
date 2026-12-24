@@ -331,7 +331,39 @@ describe("Studio Agent UX: GFM Markdown, ClinMesh Effort Slider, and Multimodal 
         return new Response(
           JSON.stringify({
             ok: true,
-            data: { discoveryEnabled: true, scannedAt: "2026-12-23T06:00:00.000Z", localProviders: [], byokCredentials: {} },
+            data: {
+              discoveryEnabled: true,
+              scannedAt: "2026-12-23T06:00:00.000Z",
+              localProviders: [
+                {
+                  id: "pi:magpie",
+                  source: "pi",
+                  providerKey: "magpie",
+                  displayName: "Pi · magpie",
+                  api: "openai-completions",
+                  baseUrlHost: "127.0.0.1:3425",
+                  originPath: "~/.pi/agent/models.json",
+                  authReady: true,
+                  authKind: "api-key",
+                  defaultModelId: "zhipu/glm-5.3-flash",
+                  defaultThinkingLevel: "low",
+                  models: [
+                    {
+                      id: "zhipu/glm-5.3-flash",
+                      name: "GLM 5.3 Flash",
+                      api: "openai-completions",
+                      contextWindow: 128_000,
+                      maxTokens: 8_192,
+                      reasoning: true,
+                      supportedThinkingLevels: ["off", "low", "medium", "high"],
+                      supportsAdaptiveThinking: false,
+                      isDefault: true,
+                    },
+                  ],
+                },
+              ],
+              byokCredentials: {},
+            },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         )

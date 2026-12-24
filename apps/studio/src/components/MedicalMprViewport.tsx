@@ -2,6 +2,7 @@ import * as React from "react"
 import type {
   ArtifactRef,
   ContourAction,
+  ManualTakeoverReason,
   StrokeObservationMapping,
   StrokeOperation,
   Vec2,
@@ -121,6 +122,7 @@ export interface MedicalMprViewportProps {
   readonly onZoomChange: (nextZoom: number) => void
   readonly onPanChange: (nextPan: [number, number]) => void
   readonly onWindowLevelChange: (width: number, level: number) => void
+  readonly onManualInteractionStart?: (reason: ManualTakeoverReason) => void
   readonly onActiveStrokeChange?: (active: boolean) => void
   readonly onCommitStroke?: (payload: StrokeCommitPayload) => void
   readonly onAddContourPoint?: (plane: MprPlane, pointPixel: Vec2) => void
@@ -218,6 +220,7 @@ export function MedicalMprViewport({
   onZoomChange,
   onPanChange,
   onWindowLevelChange,
+  onManualInteractionStart,
   onActiveStrokeChange,
   onCommitStroke,
   onAddContourPoint,
@@ -244,6 +247,24 @@ export function MedicalMprViewport({
 
   const activeStrokeRef = React.useRef<ActiveStrokeState | null>(null)
   const dragRef = React.useRef<DragState | null>(null)
+  const onActiveStrokeChangeRef = React.useRef(onActiveStrokeChange)
+  onActiveStrokeChangeRef.current = onActiveStrokeChange
+
+  React.useEffect(() => {
+    if (activeStrokeRef.current && activeTool !== "brush" && activeTool !== "erase") {
+      activeStrokeRef.current = null
+      onActiveStrokeChangeRef.current?.(false)
+    }
+  }, [activeTool])
+
+  React.useEffect(() => {
+    return () => {
+      if (activeStrokeRef.current) {
+        activeStrokeRef.current = null
+        onActiveStrokeChangeRef.current?.(false)
+      }
+    }
+  }, [])
 
   const planeDesc = React.useMemo(
     () => describePlaneGeometry(store.grid, plane),
@@ -1168,6 +1189,7 @@ export function MedicalMprViewport({
     // Middle click -> pan, Right click -> native radiology Window/Level drag (PulmoSpec/PACS standard)
     if (event.button === 1) {
       event.preventDefault()
+      onManualInteractionStart?.("manual_pan")
       dragRef.current = {
         pointerId: event.pointerId,
         mode: "pan",
@@ -1184,6 +1206,7 @@ export function MedicalMprViewport({
 
     if (event.button === 2) {
       event.preventDefault()
+      onManualInteractionStart?.("manual_wl")
       dragRef.current = {
         pointerId: event.pointerId,
         mode: "window-level",
@@ -1201,6 +1224,13 @@ export function MedicalMprViewport({
     if (event.button !== 0) return
 
     if (activeTool === "pan" || activeTool === "zoom" || activeTool === "window-level") {
+      onManualInteractionStart?.(
+        activeTool === "pan"
+          ? "manual_pan"
+          : activeTool === "zoom"
+            ? "manual_zoom"
+            : "manual_wl",
+      )
       dragRef.current = {
         pointerId: event.pointerId,
         mode: activeTool,

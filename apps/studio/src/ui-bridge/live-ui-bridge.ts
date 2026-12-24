@@ -8,6 +8,12 @@ import {
   type StudioLiveUiViewState,
   type StudioTaskAuthorizationScope,
 } from "./contracts"
+import type { AgentComponent, AgentStep } from "@ui-sdk/react/agent"
+import {
+  getStudioUiSdkAgent,
+  type StudioStructuredClickResult,
+  type StudioUiSdkAgentController,
+} from "./ui-sdk-agent"
 
 export interface StudioLiveUiBridgeVerification {
   readonly ok: boolean
@@ -27,9 +33,22 @@ export interface StudioLiveUiBridgeVerification {
  */
 export class StudioLiveUiBridge {
   private adapter: StudioLiveUiSessionAdapter | null
+  private uiSdkAgent: StudioUiSdkAgentController | null
 
-  constructor(adapter: StudioLiveUiSessionAdapter | null = null) {
+  constructor(
+    adapter: StudioLiveUiSessionAdapter | null = null,
+    uiSdkAgent: StudioUiSdkAgentController | null = null,
+  ) {
     this.adapter = adapter
+    this.uiSdkAgent = uiSdkAgent
+  }
+
+  attachUiSdkAgent(agent: StudioUiSdkAgentController | null): void {
+    this.uiSdkAgent = agent
+  }
+
+  private resolveUiSdkAgent(): StudioUiSdkAgentController {
+    return this.uiSdkAgent ?? getStudioUiSdkAgent()
   }
 
   attachAdapter(adapter: StudioLiveUiSessionAdapter | null): void {
@@ -170,5 +189,46 @@ export class StudioLiveUiBridge {
       }
     }
     return await adapter.focusAnchor(request)
+  }
+
+  uiSnapshot(scope: StudioTaskAuthorizationScope): AgentComponent[] {
+    this.assertAuthorizedAdapter(scope)
+    return this.resolveUiSdkAgent().snapshot({ includeOffPage: false })
+  }
+
+  async uiQuery(
+    scope: StudioTaskAuthorizationScope,
+    input: {
+      readonly text?: string
+      readonly within?: string
+      readonly kind?: string
+      readonly closed?: boolean
+      readonly from?: number
+    },
+  ): Promise<AgentComponent[] | { readonly error: string }> {
+    this.assertAuthorizedAdapter(scope)
+    return await this.resolveUiSdkAgent().query(input)
+  }
+
+  async uiAct(
+    scope: StudioTaskAuthorizationScope,
+    input: { readonly steps: AgentStep[] },
+    options?: { readonly signal?: AbortSignal },
+  ) {
+    this.assertAuthorizedAdapter(scope)
+    return await this.resolveUiSdkAgent().act(input, options)
+  }
+
+  async clickControl(
+    scope: StudioTaskAuthorizationScope,
+    query: {
+      readonly ref?: string
+      readonly testId?: string
+      readonly labelQuery?: string
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<StudioStructuredClickResult> {
+    this.assertAuthorizedAdapter(scope)
+    return await this.resolveUiSdkAgent().clickControlStructured(query, options)
   }
 }

@@ -1528,7 +1528,10 @@ export function StudioSettingsView({
                       }
                       description={row.desc}
                     >
-                      <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
+                      <div
+                        data-agent-hidden=""
+                        className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
+                      >
                         {(
                           [
                             ["per-item", "逐条审批"],
@@ -1647,6 +1650,7 @@ export function StudioSettingsView({
                   type="button"
                   size="sm"
                   variant="outline"
+                  data-agent-confirm="将外观与阅片偏好恢复为默认设置"
                   data-testid="settings-reset-appearance-btn"
                   onClick={() => {
                     resetStudioAppearanceSettings()

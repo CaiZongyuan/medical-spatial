@@ -322,6 +322,12 @@ function StudioWorkbenchShell({
   const agentStopRef = React.useRef<(() => void) | null>(null)
   const [platformStudyContext, setPlatformStudyContext] =
     React.useState<StudioPlatformViewContext["study"]>(null)
+  const [collabOverlay, setCollabOverlay] = React.useState<{
+    readonly canReturnToPreviousView: boolean
+    readonly savedReturnSliceIndex: number | null
+    readonly authorizationBadge: import("@medical-spatial/contracts").ViewShareAuthorizationBadge
+    readonly onReturnToPreviousView: () => void
+  } | null>(null)
   const studyAgentBridgeRef =
     React.useRef<StudioAgentBridgeController | null>(null)
 
@@ -3523,6 +3529,7 @@ function StudioWorkbenchShell({
                 navigateToTopView("settings")
               }}
               onPublishPlatformStudyContext={setPlatformStudyContext}
+              onCollaborationOverlayChange={setCollabOverlay}
               agentBridgeRef={studyAgentBridgeRef}
             />
           ) : null}
@@ -3534,6 +3541,10 @@ function StudioWorkbenchShell({
         <>
           <StudioAgentPresenceOverlay
             presence={agentPresence}
+            canReturnToPreviousView={collabOverlay?.canReturnToPreviousView ?? false}
+            savedReturnSliceIndex={collabOverlay?.savedReturnSliceIndex ?? null}
+            authorizationBadge={collabOverlay?.authorizationBadge}
+            onReturnToPreviousView={collabOverlay?.onReturnToPreviousView}
             onStop={() => agentStopRef.current?.()}
           />
           <StudioClinMeshAgentSidebar
