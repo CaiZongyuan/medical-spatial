@@ -19203,6 +19203,7 @@ export class WorkspaceStore {
     readonly commentId: string | null
     readonly deliveryId: string | null
     readonly commentGrantId: string | null
+    readonly rejectTerminalDelivery?: boolean
     readonly budget: ResearchRunBudget
     readonly derivedFromRunId?: string | null
     readonly sourceManifestRef?: ArtifactRef | null
@@ -19294,6 +19295,56 @@ export class WorkspaceStore {
           `Research run "${runId}" already exists.`,
           { details: { reason: "RUN_ALREADY_EXISTS", runId } },
         )
+      }
+
+      // Authoritative transactional guard inside BEGIN IMMEDIATE (prevents TOCTOU race
+      // against concurrent cancelDelivery/reply commits while preserving idempotent replay above).
+      if (
+        input.rejectTerminalDelivery &&
+        (input.deliveryId !== null || input.commentGrantId !== null) &&
+        this.schemaUserVersion >= 5
+      ) {
+        const grantRow = input.deliveryId
+          ? this.selectCommentGrantRowByDeliveryId(input.deliveryId)
+          : input.commentGrantId
+            ? this.selectCommentGrantRow(input.commentGrantId)
+            : undefined
+        if (grantRow) {
+          if (
+            grantRow.delivery_status === "cancelled" ||
+            grantRow.status === "revoked"
+          ) {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Comment delivery "${grantRow.delivery_id}" has been cancelled and cannot bind a new research run.`,
+              {
+                details: {
+                  reason: "DELIVERY_CANCELLED",
+                  deliveryId: grantRow.delivery_id,
+                  grantId: grantRow.grant_id,
+                  deliveryStatus: grantRow.delivery_status,
+                  cancelledAt: grantRow.cancelled_at ?? null,
+                },
+              },
+            )
+          }
+          if (grantRow.delivery_status === "replied") {
+            throw new CoreStoreError(
+              "REVISION_CONFLICT",
+              `Comment delivery "${grantRow.delivery_id}" has already been replied to and cannot bind a new research run.`,
+              {
+                details: {
+                  reason: "DELIVERY_ALREADY_REPLIED",
+                  deliveryId: grantRow.delivery_id,
+                  grantId: grantRow.grant_id,
+                  deliveryStatus: grantRow.delivery_status,
+                  replyId: grantRow.reply_id ?? null,
+                  repliedAt: grantRow.replied_at ?? null,
+                },
+              },
+            )
+          }
+        }
       }
 
       const primaryArtifact: ArtifactRef | null =

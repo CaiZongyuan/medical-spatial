@@ -49,6 +49,10 @@ function createStatefulCoreMock() {
     execRequestCalls: 0,
     execRunCalls: 0,
     runCancelCalls: 0,
+    inspectDeliveryCalls: 0,
+    claimDeliveryCalls: 0,
+    runsCreateCalls: 0,
+    runsListCalls: 0,
   }
 
   let approvedHead: ArtifactRef | null = null
@@ -174,11 +178,25 @@ function createStatefulCoreMock() {
       }),
     },
     comments: {
-      claimDelivery: async (opts: { deliveryId: string }) => ({
-        delivery: { deliveryId: opts.deliveryId, status: "claimed" },
-        receipt: makeReceipt(`claim-${opts.deliveryId}`),
-        replayed: false,
-      }),
+      claimDelivery: async (opts: {
+        deliveryId: string
+        sessionId: string
+        idempotencyKey: string
+      }) => {
+        counts.claimDeliveryCalls += 1
+        return {
+          delivery: {
+            deliveryId: opts.deliveryId,
+            grantStatus: "active",
+            deliveryStatus: "claimed",
+            targetSessionId: opts.sessionId,
+            claimedBySessionId: opts.sessionId,
+            replyId: null,
+          },
+          receipt: makeReceipt(`claim-${opts.deliveryId}-${opts.sessionId}`),
+          replayed: false,
+        }
+      },
       inspect: async (commentId: string) => ({
         comment: { commentId, message: "Inspect tumor gap on z=14" },
         replies: replies.get(commentId) ?? [],
@@ -213,6 +231,7 @@ function createStatefulCoreMock() {
         title: string
         deliveryId?: string
       }) => {
+        counts.runsCreateCalls += 1
         const runId = opts.runId ?? `run-${runs.size + 1}`
         const existing = runs.get(runId)
         if (existing) {
@@ -282,6 +301,7 @@ function createStatefulCoreMock() {
         }
       },
       list: async (opts?: { deliveryId?: string }) => {
+        counts.runsListCalls += 1
         const all = Array.from(runs.values())
         const filtered = opts?.deliveryId
           ? all.filter(
@@ -1628,5 +1648,744 @@ describe("MS-68 (PI-01) Studio Pi Tool Registry, Live UI Bridge, Crash-Restart R
     expect((await stopOrch.readState()).session.status).toBe("stopped")
     // applyPatch was NEVER executed after mid-run stop!
     expect(core.counts.applyPatchCalls).toBe(1)
+  })
+
+  it("A1 fail-closed delivery claim gate: covers Scenarios 1-5 (409 conflict, claimed by other, already replied, transient 503 outage + recovery, cancelled/revoked) and listRecoverableDeliveries()", async () => {
+    const makeOrch = async (core: ReturnType<typeof createStatefulCoreMock>) =>
+      StudioPiAgentOrchestrator.create({
+        client: core.client,
+        workspaceId: "ws-pi-test",
+        projectId: "proj-pi-a",
+        studyName: "CRLM-CT-1005",
+        pinnedVolumeRef: { id: "vol-1", revision: 1 },
+        pinnedSegmentationRef: { id: "seg-tumor", revision: 1 },
+        authorizationEpoch: "epoch-1",
+        taskIntent: "ask",
+      })
+
+    const makeMockDelivery = (overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: 1,
+      deliveryId: "del-a1-1",
+      grantId: "grant-a1-1",
+      commentId: "cmt-a1-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      intent: "ask" as const,
+      grantStatus: "active" as const,
+      deliveryStatus: "pending" as const,
+      targetSessionId: null as string | null,
+      claimedBySessionId: null as string | null,
+      claimedByActorId: null as string | null,
+      claimedAt: null as string | null,
+      claimOperationId: null as string | null,
+      repliedAt: null as string | null,
+      replyId: null as string | null,
+      linkedCandidate: null,
+      linkedReviewId: null,
+      linkedEvidenceRefs: [],
+      noChangeConclusion: false,
+      reassignedCount: 0,
+      reassignedAt: null,
+      reassignedBy: null,
+      previousSessionIds: [],
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReason: null,
+      dispatchedBy: "clinician-1",
+      createdAt: "2026-12-24T00:00:00.000Z",
+      updatedAt: "2026-12-24T00:00:00.000Z",
+      ...overrides,
+    })
+
+    // --- Scenario 1: Pending -> 409 claim conflicts (DELIVERY_ALREADY_CLAIMED, DELIVERY_SESSION_MISMATCH, IDEMPOTENCY_CONFLICT) -> 0 runs.create ---
+    {
+      const core = createStatefulCoreMock()
+      const orch = await makeOrch(core)
+      const comments = core.projectClient.comments as Record<string, unknown>
+
+      let inspectCalls = 0
+      comments.inspectDelivery = async (deliveryId: string) => {
+        core.counts.inspectDeliveryCalls += 1
+        inspectCalls += 1
+        // First inspect sees pending; post-409 re-inspect sees claimed by sess-winner
+        const delivery =
+          inspectCalls === 1
+            ? makeMockDelivery({ deliveryId, deliveryStatus: "pending" })
+            : makeMockDelivery({
+                deliveryId,
+                deliveryStatus: "claimed",
+                claimedBySessionId: "sess-winner",
+                targetSessionId: "sess-winner",
+              })
+        return { delivery, grant: { status: delivery.grantStatus } }
+      }
+      comments.claimDelivery = async () => {
+        core.counts.claimDeliveryCalls += 1
+        const err = new Error("Already claimed") as Error & {
+          httpStatus: number
+          code: string
+          details: Record<string, unknown>
+        }
+        err.httpStatus = 409
+        err.code = "REVISION_CONFLICT"
+        err.details = {
+          reason: "DELIVERY_ALREADY_CLAIMED",
+          claimedBySessionId: "sess-winner",
+        }
+        throw err
+      }
+
+      const outClaimed = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-1",
+        deliveryId: "del-s1-claimed",
+        intent: "ask",
+        observeSliceIndices: [12, 13],
+      })
+      expect(outClaimed.status).toBe("claimed_by_other_session")
+      expect(outClaimed.claimedBySessionId).toBe("sess-winner")
+      expect(outClaimed.observedSlices).toEqual([])
+      expect(inspectCalls).toBe(2)
+      expect(core.counts.claimDeliveryCalls).toBe(1)
+      expect(core.counts.runsCreateCalls).toBe(0)
+      expect(core.counts.replyCalls).toBe(0)
+
+      // 409 DELIVERY_SESSION_MISMATCH -> reassigned_to_other_session, 0 runs.create
+      inspectCalls = 0
+      comments.inspectDelivery = async (deliveryId: string) => {
+        core.counts.inspectDeliveryCalls += 1
+        inspectCalls += 1
+        const delivery =
+          inspectCalls === 1
+            ? makeMockDelivery({
+                deliveryId,
+                deliveryStatus: "pending",
+                targetSessionId: orch.sessionId,
+              })
+            : makeMockDelivery({
+                deliveryId,
+                deliveryStatus: "pending",
+                targetSessionId: "sess-reassigned",
+              })
+        return { delivery, grant: { status: "active" } }
+      }
+      comments.claimDelivery = async () => {
+        core.counts.claimDeliveryCalls += 1
+        const err = new Error("Session mismatch") as Error & {
+          httpStatus: number
+          code: string
+          details: Record<string, unknown>
+        }
+        err.httpStatus = 409
+        err.code = "REVISION_CONFLICT"
+        err.details = {
+          reason: "DELIVERY_SESSION_MISMATCH",
+          expectedSessionId: "sess-reassigned",
+        }
+        throw err
+      }
+      const outMismatch = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-1",
+        deliveryId: "del-s1-mismatch",
+        intent: "ask",
+        observeSliceIndices: [12, 13],
+      })
+      expect(outMismatch.status).toBe("reassigned_to_other_session")
+      expect(outMismatch.targetSessionId).toBe("sess-reassigned")
+      expect(outMismatch.observedSlices).toEqual([])
+      expect(inspectCalls).toBe(2)
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // 409 IDEMPOTENCY_CONFLICT -> fail closed throwing DELIVERY_CLAIM_CONFLICT, 0 runs.create
+      comments.inspectDelivery = async (deliveryId: string) => ({
+        delivery: makeMockDelivery({ deliveryId, deliveryStatus: "pending" }),
+        grant: { status: "active" },
+      })
+      comments.claimDelivery = async () => {
+        core.counts.claimDeliveryCalls += 1
+        const err = new Error("Idempotency mismatch") as Error & {
+          httpStatus: number
+          code: string
+        }
+        err.httpStatus = 409
+        err.code = "IDEMPOTENCY_CONFLICT"
+        throw err
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-1",
+          deliveryId: "del-s1-idem",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_CONFLICT",
+        retryable: false,
+      })
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // Malformed 200 claim returning mismatched claimedBySessionId -> fail closed with DELIVERY_CLAIM_CONFLICT
+      comments.claimDelivery = async (opts: { deliveryId: string }) => {
+        core.counts.claimDeliveryCalls += 1
+        return {
+          delivery: makeMockDelivery({
+            deliveryId: opts.deliveryId,
+            deliveryStatus: "claimed",
+            claimedBySessionId: "sess-wrong-owner",
+          }),
+          receipt: { operationId: "op-malformed" },
+          replayed: false,
+        }
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-1",
+          deliveryId: "del-s1-malformed-200",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_CONFLICT",
+        retryable: false,
+      })
+      expect(core.counts.runsCreateCalls).toBe(0)
+    }
+
+    // --- Scenario 2: Claimed by another session (sess-other) & Pending reassigned to sess-other -> 0 claimDelivery, 0 runs.create ---
+    {
+      const core = createStatefulCoreMock()
+      const orch = await makeOrch(core)
+      const comments = core.projectClient.comments as Record<string, unknown>
+
+      comments.inspectDelivery = async (deliveryId: string) => {
+        core.counts.inspectDeliveryCalls += 1
+        return {
+          delivery: makeMockDelivery({
+            deliveryId,
+            deliveryStatus: "claimed",
+            claimedBySessionId: "sess-other",
+            targetSessionId: "sess-other",
+          }),
+          grant: { status: "active" },
+        }
+      }
+
+      const outOtherClaimed = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-2",
+        deliveryId: "del-s2-claimed-other",
+        intent: "ask",
+      })
+      expect(outOtherClaimed.status).toBe("claimed_by_other_session")
+      expect(outOtherClaimed.claimedBySessionId).toBe("sess-other")
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      comments.inspectDelivery = async (deliveryId: string) => {
+        core.counts.inspectDeliveryCalls += 1
+        return {
+          delivery: makeMockDelivery({
+            deliveryId,
+            deliveryStatus: "pending",
+            targetSessionId: "sess-other",
+          }),
+          grant: { status: "active" },
+        }
+      }
+      const outOtherTarget = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-2",
+        deliveryId: "del-s2-target-other",
+        intent: "ask",
+      })
+      expect(outOtherTarget.status).toBe("reassigned_to_other_session")
+      expect(outOtherTarget.targetSessionId).toBe("sess-other")
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+    }
+
+    // --- Scenario 3: Already replied -> 0 claimDelivery, 0 runs.create, status="already_replied" + persists summary ---
+    {
+      const core = createStatefulCoreMock()
+      const orch = await makeOrch(core)
+      const comments = core.projectClient.comments as Record<string, unknown>
+
+      comments.inspectDelivery = async (deliveryId: string) => {
+        core.counts.inspectDeliveryCalls += 1
+        return {
+          delivery: makeMockDelivery({
+            deliveryId,
+            deliveryStatus: "replied",
+            claimedBySessionId: "sess-earlier",
+            replyId: "reply-existing-42",
+            repliedAt: "2026-12-24T00:05:00.000Z",
+          }),
+          grant: { status: "active" },
+        }
+      }
+
+      const outReplied = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-3",
+        deliveryId: "del-s3-replied",
+        intent: "ask",
+      })
+      expect(outReplied.status).toBe("already_replied")
+      expect(outReplied.existingReplyId).toBe("reply-existing-42")
+      expect(outReplied.replyId).toBe("reply-existing-42")
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+      expect(orch.storage.getHandledDelivery("del-s3-replied")?.replyId).toBe(
+        "reply-existing-42",
+      )
+
+      // Duplicate wake now short-circuits locally at Step 0
+      const outDup = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-3",
+        deliveryId: "del-s3-replied",
+        intent: "ask",
+      })
+      expect(outDup.status).toBe("deduplicated")
+      expect(core.counts.inspectDeliveryCalls).toBe(1)
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+    }
+
+    // --- Scenario 4: Transient 503 outage on inspectDelivery, claimDelivery, and runs.list -> 0 runs.create, retryable; clears -> succeeds once ---
+    {
+      const core = createStatefulCoreMock()
+      const orch = await makeOrch(core)
+      const comments = core.projectClient.comments as Record<string, unknown>
+      const origClaim = core.projectClient.comments.claimDelivery
+      const origRunsList = core.projectClient.runs.list
+
+      let failStage: "inspect" | "claim" | "runs.list" | "none" = "inspect"
+      let claimedBy: string | null = null
+      let capturedClaimKey: string | null = null
+
+      const make503 = (stage: string) => {
+        const err = new Error(`503 outage at ${stage}`) as Error & {
+          httpStatus: number
+          code: string
+          retryable: boolean
+        }
+        err.httpStatus = 503
+        err.code = "SERVICE_UNAVAILABLE"
+        err.retryable = true
+        return err
+      }
+
+      comments.inspectDelivery = async (deliveryId: string) => {
+        core.counts.inspectDeliveryCalls += 1
+        if (failStage === "inspect") throw make503("inspectDelivery")
+        return {
+          delivery: makeMockDelivery({
+            deliveryId,
+            deliveryStatus: claimedBy ? "claimed" : "pending",
+            claimedBySessionId: claimedBy,
+            targetSessionId: claimedBy ?? orch.sessionId,
+          }),
+          grant: { status: "active" },
+        }
+      }
+      core.projectClient.comments.claimDelivery = async (opts) => {
+        capturedClaimKey = opts.idempotencyKey
+        if (failStage === "claim") {
+          core.counts.claimDeliveryCalls += 1
+          throw make503("claimDelivery")
+        }
+        const res = await origClaim(opts)
+        claimedBy = opts.sessionId
+        return res
+      }
+      core.projectClient.runs.list = async (opts) => {
+        if (failStage === "runs.list") {
+          core.counts.runsListCalls += 1
+          throw make503("runs.list")
+        }
+        return origRunsList(opts)
+      }
+
+      const task = {
+        commentId: "cmt-a1-4",
+        deliveryId: "del-s4-503",
+        intent: "ask" as const,
+      }
+
+      // 4a. 503 on inspectDelivery
+      await expect(orch.executeSpatialCommentTask(task)).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // 4b. 503 on claimDelivery
+      failStage = "claim"
+      await expect(orch.executeSpatialCommentTask(task)).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+      expect(capturedClaimKey).toBe(`pi-claim-${task.deliveryId}-${orch.sessionId}`)
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // 4c. 503 on runs.list
+      failStage = "runs.list"
+      await expect(orch.executeSpatialCommentTask(task)).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // 4d. Outage clears -> succeeds strictly once
+      failStage = "none"
+      const recovered = await orch.executeSpatialCommentTask(task)
+      expect(recovered.status).toBe("completed")
+      expect(core.counts.runsCreateCalls).toBe(1)
+      expect(core.counts.replyCalls).toBe(1)
+
+      // 4e. Non-transient 403/404 on inspectDelivery MUST rethrow fail-closed (never swallowed!)
+      comments.inspectDelivery = async () => {
+        const err = new Error("Forbidden") as Error & {
+          httpStatus: number
+          code: string
+        }
+        err.httpStatus = 403
+        err.code = "PERMISSION_DENIED"
+        throw err
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-forbid",
+          deliveryId: "del-s4-403",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({ httpStatus: 403, code: "PERMISSION_DENIED" })
+      expect(core.counts.runsCreateCalls).toBe(1)
+
+      // 4f. Non-HTTP fetch/transport failures & SERVICE_UNREACHABLE -> retryable DELIVERY_CLAIM_UNAVAILABLE
+      comments.inspectDelivery = async () => {
+        throw new TypeError("fetch failed")
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-fetch",
+          deliveryId: "del-s4-fetch",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+
+      comments.inspectDelivery = async () => {
+        const err = new TypeError("fetch failed") as Error & { cause?: unknown }
+        err.cause = Object.assign(new Error("connect ECONNREFUSED"), {
+          code: "ECONNREFUSED",
+        })
+        throw err
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-cause",
+          deliveryId: "del-s4-cause",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+
+      comments.inspectDelivery = async () => {
+        throw Object.assign(new Error("Core unreachable"), {
+          code: "SERVICE_UNREACHABLE",
+        })
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-unreachable",
+          deliveryId: "del-s4-unreachable",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({
+        code: "DELIVERY_CLAIM_UNAVAILABLE",
+        retryable: true,
+      })
+
+      // 4g. Programming TypeError & non-transient domain errors (even with "network" in message) MUST NOT be wrapped as retryable!
+      comments.inspectDelivery = async () => {
+        throw new TypeError("Cannot read properties of undefined (reading 'delivery')")
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-prog-bug",
+          deliveryId: "del-s4-prog-bug",
+          intent: "ask",
+        }),
+      ).rejects.toThrow(TypeError)
+
+      comments.inspectDelivery = async () => {
+        throw Object.assign(new Error("network policy denied for principal"), {
+          code: "PERMISSION_DENIED",
+        })
+      }
+      await expect(
+        orch.executeSpatialCommentTask({
+          commentId: "cmt-a1-4-domain-msg",
+          deliveryId: "del-s4-domain-msg",
+          intent: "ask",
+        }),
+      ).rejects.toMatchObject({ code: "PERMISSION_DENIED" })
+      expect(core.counts.runsCreateCalls).toBe(1)
+    }
+
+    // --- Scenario 5: Cancelled / revoked delivery -> 0 claimDelivery, 0 runs.create, status="delivery_cancelled" ---
+    {
+      const core = createStatefulCoreMock()
+      const orch = await makeOrch(core)
+      const comments = core.projectClient.comments as Record<string, unknown>
+
+      comments.inspectDelivery = async (deliveryId: string) => ({
+        delivery: makeMockDelivery({
+          deliveryId,
+          deliveryStatus: "cancelled",
+          grantStatus: "revoked",
+        }),
+        grant: { status: "revoked" },
+      })
+      const outCancelled = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-5",
+        deliveryId: "del-s5-cancelled",
+        intent: "ask",
+      })
+      expect(outCancelled.status).toBe("delivery_cancelled")
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+
+      // Revoked grant even if deliveryStatus still reported pending
+      comments.inspectDelivery = async (deliveryId: string) => ({
+        delivery: makeMockDelivery({
+          deliveryId,
+          deliveryStatus: "pending",
+          grantStatus: "revoked",
+        }),
+        grant: { status: "revoked" },
+      })
+      const outRevoked = await orch.executeSpatialCommentTask({
+        commentId: "cmt-a1-5",
+        deliveryId: "del-s5-revoked",
+        intent: "ask",
+      })
+      expect(outRevoked.status).toBe("delivery_cancelled")
+      expect(core.counts.claimDeliveryCalls).toBe(0)
+      expect(core.counts.runsCreateCalls).toBe(0)
+    }
+
+    // --- Reconnect recovery helper: listRecoverableDeliveries() merges pending + claimed & deduplicates ---
+    {
+      const core = createStatefulCoreMock()
+      const orch = await makeOrch(core)
+      const comments = core.projectClient.comments as Record<string, unknown>
+      const queriedFilters: Array<Record<string, unknown>> = []
+
+      comments.listDeliveries = async (opts: Record<string, unknown>) => {
+        queriedFilters.push(opts)
+        if (opts.deliveryStatus === "pending") {
+          return {
+            items: [
+              {
+                delivery: makeMockDelivery({
+                  deliveryId: "del-rec-pending",
+                  deliveryStatus: "pending",
+                  targetSessionId: orch.sessionId,
+                }),
+                grant: { status: "active" },
+              },
+              {
+                delivery: makeMockDelivery({
+                  deliveryId: "del-rec-transitioned",
+                  deliveryStatus: "pending",
+                  targetSessionId: orch.sessionId,
+                }),
+                grant: { status: "active" },
+              },
+              {
+                delivery: makeMockDelivery({
+                  deliveryId: "del-rec-revoked",
+                  deliveryStatus: "pending",
+                  grantStatus: "revoked",
+                  targetSessionId: orch.sessionId,
+                }),
+                grant: { status: "revoked" },
+              },
+            ],
+          }
+        }
+        return {
+          items: [
+            {
+              delivery: makeMockDelivery({
+                deliveryId: "del-rec-claimed",
+                deliveryStatus: "claimed",
+                claimedBySessionId: orch.sessionId,
+                targetSessionId: orch.sessionId,
+              }),
+              grant: { status: "active" },
+            },
+            {
+              delivery: makeMockDelivery({
+                deliveryId: "del-rec-transitioned",
+                deliveryStatus: "claimed",
+                claimedBySessionId: orch.sessionId,
+                targetSessionId: orch.sessionId,
+              }),
+              grant: { status: "active" },
+            },
+          ],
+        }
+      }
+
+      const recoverable = await orch.listRecoverableDeliveries()
+      expect(queriedFilters).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            targetSessionId: orch.sessionId,
+            deliveryStatus: "pending",
+          }),
+          expect.objectContaining({
+            claimedBySessionId: orch.sessionId,
+            deliveryStatus: "claimed",
+          }),
+        ]),
+      )
+      const ids = recoverable.map((item) => item.delivery.deliveryId).sort()
+      expect(ids).toEqual([
+        "del-rec-claimed",
+        "del-rec-pending",
+        "del-rec-transitioned",
+      ])
+      const transitioned = recoverable.find(
+        (item) => item.delivery.deliveryId === "del-rec-transitioned",
+      )
+      expect(transitioned?.delivery.deliveryStatus).toBe("claimed")
+      expect(
+        recoverable.some((item) => item.delivery.deliveryId === "del-rec-revoked"),
+      ).toBe(false)
+
+      // Caller AbortSignal abort rethrows original AbortError untouched (NOT DELIVERY_CLAIM_UNAVAILABLE)
+      const ac = new AbortController()
+      const abortErr = Object.assign(new Error("The operation was aborted"), {
+        name: "AbortError",
+      })
+      comments.listDeliveries = async () => {
+        ac.abort()
+        throw abortErr
+      }
+      await expect(
+        orch.listRecoverableDeliveries({ signal: ac.signal }),
+      ).rejects.toBe(abortErr)
+    }
+  })
+
+  it("A1 UI: StudioAssistantHostPanel renders truthful non-executing status copy and omits empty run=/观察层=", async () => {
+    const core = createStatefulCoreMock()
+    const comments = core.projectClient.comments as Record<string, unknown>
+    comments.inspectDelivery = async (deliveryId: string) => ({
+      delivery: {
+        schemaVersion: 1,
+        deliveryId,
+        grantId: "grant-ui-1",
+        commentId: "cmt-ui-1",
+        workspaceId: "ws-pi-test",
+        projectId: "proj-pi-a",
+        intent: "ask",
+        grantStatus: "active",
+        deliveryStatus: "claimed",
+        targetSessionId: "sess-remote-owner",
+        claimedBySessionId: "sess-remote-owner",
+        claimedByActorId: "agent-other",
+        claimedAt: "2026-12-24T00:00:00.000Z",
+        claimOperationId: "op-claim-other",
+        repliedAt: null,
+        replyId: null,
+        linkedCandidate: null,
+        linkedReviewId: null,
+        linkedEvidenceRefs: [],
+        noChangeConclusion: false,
+        reassignedCount: 0,
+        reassignedAt: null,
+        reassignedBy: null,
+        previousSessionIds: [],
+        cancelledAt: null,
+        cancelledBy: null,
+        cancelReason: null,
+        dispatchedBy: "clinician-1",
+        createdAt: "2026-12-24T00:00:00.000Z",
+        updatedAt: "2026-12-24T00:00:00.000Z",
+      },
+      grant: { status: "active" },
+    })
+
+    const liveUi = createMutableLiveUiAdapter({
+      connected: true,
+      sessionId: "view-ui-a1-1",
+      workspaceId: "ws-pi-test",
+      projectId: "proj-pi-a",
+      authorizationEpoch: "studio-pi-epoch-1",
+      sliceIndex: 14,
+    })
+
+    await act(async () => {
+      root.render(
+        <StudioAssistantHostPanel
+          workspaceId="ws-pi-test"
+          projectId="proj-pi-a"
+          studyName="CRLM-CT-1005"
+          volumeRefLabel="vol-1@1"
+          segmentationRefLabel="seg-tumor@1"
+          approvedHeadLabel={null}
+          activeSliceIndex={14}
+          client={core.client}
+          volumeRef={{ id: "vol-1", revision: 1 }}
+          segmentationRef={{ id: "seg-tumor", revision: 1 }}
+          viewSessionId="view-ui-a1-1"
+          liveUiAdapter={liveUi.adapter}
+          onDisableAssistant={() => {}}
+        />,
+      )
+      await new Promise((r) => setTimeout(r, 40))
+    })
+
+    const piBridge = (
+      window as unknown as {
+        __MS_STUDIO_PI_BRIDGE__?: {
+          executeCommentTask: (input: {
+            commentId: string
+            deliveryId: string
+            intent: "ask" | "edit"
+            observeSliceIndices?: readonly number[]
+          }) => Promise<{ status: string }>
+        }
+      }
+    ).__MS_STUDIO_PI_BRIDGE__
+    expect(piBridge).toBeDefined()
+
+    await act(async () => {
+      const out = await piBridge!.executeCommentTask({
+        commentId: "cmt-ui-1",
+        deliveryId: "del-ui-other",
+        intent: "ask",
+        observeSliceIndices: [12, 13, 14],
+      })
+      expect(out.status).toBe("claimed_by_other_session")
+    })
+
+    const noteEl = container.querySelector('[data-testid="studio-pi-status-note"]')
+    const outcomeEl = container.querySelector(
+      '[data-testid="studio-pi-last-outcome"]',
+    )
+    expect(noteEl?.textContent).toContain("sess-remote-owner")
+    expect(noteEl?.textContent).toContain("未执行")
+    expect(outcomeEl?.getAttribute("data-outcome-status")).toBe(
+      "claimed_by_other_session",
+    )
+    expect(outcomeEl?.textContent).toContain("状态=claimed_by_other_session")
+    expect(outcomeEl?.textContent).toContain("认领会话=sess-remote-owner")
+    expect(outcomeEl?.textContent).not.toContain("run=")
+    expect(outcomeEl?.textContent).not.toContain("观察层=")
   })
 })

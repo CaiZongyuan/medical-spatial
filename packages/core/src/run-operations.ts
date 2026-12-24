@@ -547,6 +547,7 @@ function resolveCommentBindingForCreate(params: {
   readonly rawDeliveryId?: unknown
   readonly rawCommentGrantId?: unknown
   readonly requireExists: boolean
+  readonly rejectTerminalDelivery: boolean
 }): {
   readonly commentId: string | null
   readonly deliveryId: string | null
@@ -554,7 +555,8 @@ function resolveCommentBindingForCreate(params: {
   readonly grant: CommentGrantRecord | null
   readonly effectivePrincipal: AuthPrincipal
 } {
-  const { principal, store, projectId, requireExists } = params
+  const { principal, store, projectId, requireExists, rejectTerminalDelivery } =
+    params
 
   const parsedCommentId =
     typeof params.rawCommentId === "string" && params.rawCommentId.trim()
@@ -715,6 +717,40 @@ function resolveCommentBindingForCreate(params: {
         },
       )
     }
+    if (
+      rejectTerminalDelivery &&
+      (grant.deliveryStatus === "cancelled" || grant.status === "revoked")
+    ) {
+      throw new CoreStoreError(
+        "REVISION_CONFLICT",
+        `Comment delivery "${grant.deliveryId}" has been cancelled and cannot bind a new research run.`,
+        {
+          details: {
+            reason: "DELIVERY_CANCELLED",
+            deliveryId: grant.deliveryId,
+            grantId: grant.grantId,
+            deliveryStatus: grant.deliveryStatus,
+            cancelledAt: grant.cancelledAt ?? null,
+          },
+        },
+      )
+    }
+    if (rejectTerminalDelivery && grant.deliveryStatus === "replied") {
+      throw new CoreStoreError(
+        "REVISION_CONFLICT",
+        `Comment delivery "${grant.deliveryId}" has already been replied to and cannot bind a new research run.`,
+        {
+          details: {
+            reason: "DELIVERY_ALREADY_REPLIED",
+            deliveryId: grant.deliveryId,
+            grantId: grant.grantId,
+            deliveryStatus: grant.deliveryStatus,
+            replyId: grant.replyId ?? null,
+            repliedAt: grant.repliedAt ?? null,
+          },
+        },
+      )
+    }
     deliveryId = grant.deliveryId
     commentId = grant.commentId
   }
@@ -853,6 +889,7 @@ export function registerBuiltinRunOperations(
         rawDeliveryId: raw.deliveryId,
         rawCommentGrantId: raw.commentGrantId,
         requireExists: false,
+        rejectTerminalDelivery: false,
       })
 
       if (
@@ -937,6 +974,7 @@ export function registerBuiltinRunOperations(
         rawDeliveryId: input.deliveryId,
         rawCommentGrantId: input.commentGrantId,
         requireExists: true,
+        rejectTerminalDelivery: true,
       })
 
       const effectivePrincipal = commentBinding.effectivePrincipal
@@ -989,6 +1027,7 @@ export function registerBuiltinRunOperations(
         commentId: commentBinding.commentId,
         deliveryId: commentBinding.deliveryId,
         commentGrantId: commentBinding.commentGrantId,
+        rejectTerminalDelivery: true,
         budget,
         idempotencyKey: ctx.idempotencyKey,
         inputHash: ctx.inputHash,
@@ -2856,6 +2895,7 @@ export function registerBuiltinRunOperations(
         commentId: manifest.sourceCommentId,
         deliveryId: manifest.deliveryId,
         commentGrantId: principalGrantId,
+        rejectTerminalDelivery: false,
         budget: ResearchRunBudgetSchema.parse({}),
         derivedFromRunId: manifest.runId,
         sourceManifestRef: manifestRef,

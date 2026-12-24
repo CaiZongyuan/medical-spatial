@@ -13,9 +13,12 @@ export type StudioUiBridgeErrorCode =
   | "EXEC_AUTHORIZATION_REQUIRED"
   | "LIVE_UI_DRAWING_DEFERRED"
   | "RECEIPT_PRECHECK_UNAVAILABLE"
+  | "DELIVERY_CLAIM_UNAVAILABLE"
+  | "DELIVERY_CLAIM_CONFLICT"
 
 export class StudioUiBridgeError extends Error {
   readonly code: StudioUiBridgeErrorCode
+  readonly retryable: boolean
   readonly details: Record<string, unknown>
 
   constructor(
@@ -26,6 +29,7 @@ export class StudioUiBridgeError extends Error {
     super(message)
     this.name = "StudioUiBridgeError"
     this.code = code
+    this.retryable = Boolean(details.retryable)
     this.details = details
   }
 }
