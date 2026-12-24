@@ -339,6 +339,7 @@ export class Surface3DViewport {
   private zoomFactor = 1.0
   private surfaceStyle: SurfaceRenderStyle = "standard"
   private shellOpacityScale = 1.0
+  private showMeshLegend = false
   private crosshairLPS: Vec3 | null = null
   private dragging = false
   private lastPointerX = 0
@@ -705,43 +706,62 @@ export class Surface3DViewport {
     this.drawHud(width, height)
   }
 
+  setShowMeshLegend(show: boolean): void {
+    if (this.disposed) return
+    this.showMeshLegend = show
+    this.render()
+  }
+
   private drawHud(width: number, height: number): void {
     const ctx = this.hudCanvas.getContext("2d")
     if (!ctx) return
     ctx.clearRect(0, 0, width, height)
 
-    ctx.fillStyle = "rgba(218, 232, 245, 0.9)"
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace"
-    ctx.fillText(this.localPreview ? "Medical Spatial · CT preview" : "3D LPS SURFACE (VTK Flying Edges)", 10, 18)
-
-    let y = 34
+    const totalCount = this.meshes.size
+    let visibleCount = 0
     for (const mesh of this.meshes.values()) {
-      const stateText = mesh.visible
-        ? `ON α=${mesh.opacity.toFixed(2)}`
-        : "HIDDEN"
-      const displayLabel =
-        width < 360 ? mesh.label.replace(/\s*\(mes-[^)]+\)\s*$/, "") : mesh.label
-      ctx.fillStyle = `rgb(${mesh.colorRgb[0]}, ${mesh.colorRgb[1]}, ${mesh.colorRgb[2]})`
-      ctx.fillText(
-        `■ #${mesh.segmentNumber} ${displayLabel}: ${mesh.triangleCount.toLocaleString()} tris [${stateText}]`,
-        10,
-        y,
-      )
-      y += 15
+      if (mesh.visible) visibleCount += 1
+    }
+
+    ctx.fillStyle = "rgba(218, 232, 245, 0.62)"
+    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace"
+    const headerText = this.localPreview
+      ? "Medical Spatial · CT preview"
+      : totalCount > 0
+        ? `3D LPS · ${visibleCount}/${totalCount}`
+        : "3D LPS"
+    ctx.fillText(headerText, 10, 16)
+
+    if (this.showMeshLegend) {
+      let y = 32
+      for (const mesh of this.meshes.values()) {
+        const stateText = mesh.visible
+          ? `ON α=${mesh.opacity.toFixed(2)}`
+          : "HIDDEN"
+        const displayLabel =
+          width < 360 ? mesh.label.replace(/\s*\(mes-[^)]+\)\s*$/, "") : mesh.label
+        ctx.fillStyle = `rgb(${mesh.colorRgb[0]}, ${mesh.colorRgb[1]}, ${mesh.colorRgb[2]})`
+        ctx.fillText(
+          `■ #${mesh.segmentNumber} ${displayLabel}: ${mesh.triangleCount.toLocaleString()} tris [${stateText}]`,
+          10,
+          y,
+        )
+        y += 15
+      }
     }
 
     if (this.crosshairLPS) {
-      ctx.fillStyle = "#59fabc"
+      ctx.fillStyle = "rgba(89, 250, 188, 0.85)"
       const landmarkText =
         width >= 380
-          ? `Landmark LPS: (${this.crosshairLPS[0].toFixed(1)}, ${this.crosshairLPS[1].toFixed(1)}, ${this.crosshairLPS[2].toFixed(1)}) mm`
+          ? `LPS: (${this.crosshairLPS[0].toFixed(1)}, ${this.crosshairLPS[1].toFixed(1)}, ${this.crosshairLPS[2].toFixed(1)}) mm`
           : `LPS: (${this.crosshairLPS[0].toFixed(0)}, ${this.crosshairLPS[1].toFixed(0)}, ${this.crosshairLPS[2].toFixed(0)})`
-      ctx.fillText(landmarkText, 10, height - 12)
+      ctx.fillText(landmarkText, 10, height - 10)
     }
 
     if (width >= 440 && !this.localPreview) {
-      ctx.fillStyle = "rgba(180, 198, 218, 0.85)"
-      ctx.fillText("L/P/S · Drag orbit · Wheel zoom", width - 205, height - 12)
+      ctx.fillStyle = "rgba(180, 198, 218, 0.58)"
+      ctx.fillText("L/P/S · Drag orbit · Wheel zoom", width - 200, height - 10)
     }
   }
 
