@@ -28,38 +28,41 @@ import {
   type SliceRescaleEntry,
   type WebGL2DriverLimits,
 } from "./types.js"
-import type {
-  CapabilityBlockReasonCode,
-  FirstFrameEvent,
-  FrameQuality,
-  GeometryCapability,
-  IsolatedLateEvent,
-  IsolatedLateEventKind,
-  MountViewerOptions,
-  MprReadyEvent,
-  OpenVolumeOptions,
-  PlaneLandmarkProbe,
-  PlaneSliceStatus,
-  QuantitativeActionKind,
-  QuantitativeActionResult,
-  ResourceBudgetLimits,
-  ResourceBudgetSnapshot,
-  StudyEventAttribution,
-  ViewerAxialSliceData,
-  ViewerCapabilities,
-  ViewerCrosshairState,
-  ViewerDataSource,
-  ViewerErrorEvent,
-  ViewerLayout,
-  ViewerLifecycleStage,
-  ViewerMaskVolumeData,
-  ViewerProgressEvent,
-  ViewerSegmentDescriptor,
-  ViewerSegmentState,
-  ViewerState,
-  ViewerTelemetry,
-  ViewerViewportAttachConfig,
-  VolumeDataIntegritySummary,
+import {
+  DEFAULT_AXIAL_SLICE_CACHE_BUDGET_BYTES,
+  type CapabilityBlockReasonCode,
+  type FirstFrameEvent,
+  type FrameQuality,
+  type GeometryCapability,
+  type IsolatedLateEvent,
+  type IsolatedLateEventKind,
+  type MountViewerOptions,
+  type MprReadyEvent,
+  type OpenVolumeOptions,
+  type PlaneLandmarkProbe,
+  type PlaneSliceStatus,
+  type QuantitativeActionKind,
+  type QuantitativeActionResult,
+  type ResourceBudgetLimits,
+  type ResourceBudgetSnapshot,
+  type StudyEventAttribution,
+  type ViewerAxialSliceData,
+  type ViewerCapabilities,
+  type ViewerCrosshairState,
+  type ViewerDataSource,
+  type ViewerErrorEvent,
+  type ViewerLayout,
+  type ViewerLifecycleStage,
+  type ViewerMaskVolumeData,
+  type ViewerProgressEvent,
+  type ViewerSegmentDescriptor,
+  type ViewerSegmentState,
+  type ViewerState,
+  type ViewerTelemetry,
+  type ViewerViewportAttachConfig,
+  type VolumeBackingMode,
+  type VolumeBackingStage,
+  type VolumeDataIntegritySummary,
 } from "./viewer-types.js"
 import {
   decomposeGridForCornerstone,
@@ -130,6 +133,8 @@ interface PinnedRecoverySnapshot {
   readonly layout: ViewerLayout
   readonly geometryCapability: GeometryCapability
   readonly wasMprReady: boolean
+  readonly volumeBackingMode: VolumeBackingMode
+  readonly axialSliceCacheBudgetBytes: number
   readonly segmentOverrides: ReadonlyArray<{
     readonly segmentId: string
     readonly visible: boolean
@@ -176,6 +181,7 @@ interface PlaneBinding {
   stageOffCanvas: HTMLCanvasElement | null
   stageOffCtx: CanvasRenderingContext2D | null
   stageImgData: ImageData | null
+  stageScratchRgba: Uint8ClampedArray | null
 }
 
 let nextViewerInstanceId = 1
@@ -201,6 +207,15 @@ function clampInt(value: number, min: number, max: number): number {
 
 function clampFloat(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
+}
+
+function normalizePositiveBudgetBytes(
+  value: number | undefined,
+  fallback: number,
+): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : fallback
 }
 
 function bytesPerVoxelForDtype(dtype: RegularGrid["dtype"]): number {
@@ -483,6 +498,8 @@ export class ViewerController {
   private defaultDataSource: ViewerDataSource | null
   private readonly hostSignal?: AbortSignal
   private readonly autoHydrateMpr: boolean
+  private readonly defaultVolumeBackingMode: VolumeBackingMode
+  private readonly defaultAxialSliceCacheBudgetBytes: number
   private readonly prefetchRadius: number
   private readonly onFirstFrameCb?: (event: FirstFrameEvent) => void
   private readonly onMprReadyCb?: (event: MprReadyEvent) => void
@@ -553,6 +570,11 @@ export class ViewerController {
   private hydratedSlices: Uint8Array | null = null
   private hydratedSliceCount = 0
   private reusedSliceCount = 0
+  private activeVolumeBackingMode: VolumeBackingMode
+  private activeAxialSliceCacheBudgetBytes: number
+  private volumeBackingStage: VolumeBackingStage = "unloaded"
+  private promotedFromBoundedCount = 0
+  private reusedCachedSlicesOnPromotion = 0
   private sliceRescale: SliceRescaleEntry[] = []
 
   private segments: InternalSegment[] = []
@@ -609,6 +631,13 @@ export class ViewerController {
     this.hostSignal = options.signal
     this.layout = options.layout ?? "mpr-3plane"
     this.autoHydrateMpr = options.autoHydrateMpr ?? true
+    this.defaultVolumeBackingMode = options.volumeBackingMode ?? "eager-shared"
+    this.defaultAxialSliceCacheBudgetBytes = normalizePositiveBudgetBytes(
+      options.axialSliceCacheBudgetBytes,
+      DEFAULT_AXIAL_SLICE_CACHE_BUDGET_BYTES,
+    )
+    this.activeVolumeBackingMode = this.defaultVolumeBackingMode
+    this.activeAxialSliceCacheBudgetBytes = this.defaultAxialSliceCacheBudgetBytes
     this.prefetchRadius = Math.max(0, options.prefetchRadius ?? 2)
     this.windowWidth = options.windowWidth ?? 400
     this.windowLevel = options.windowLevel ?? 40
@@ -881,6 +910,7 @@ export class ViewerController {
       stageOffCanvas: null,
       stageOffCtx: null,
       stageImgData: null,
+      stageScratchRgba: null,
     }
     this.bindPlanePointerEvents(binding)
     stageCanvas.addEventListener(
@@ -1129,6 +1159,19 @@ export class ViewerController {
     this.resize()
     this.capturePinnedRecoverySnapshot()
     this.emit()
+
+    if (
+      layout === "mpr-3plane" &&
+      this.volumeBackingStage === "axial-bounded" &&
+      this.geometryCapability === "3d-regular-grid" &&
+      this.stage === "first-frame-ready" &&
+      this.activeSession &&
+      this.activeOpenAbort
+    ) {
+      void this.hydrateMpr().catch(() => {
+        // Hydration errors are routed through emitError / onErrorCb
+      })
+    }
   }
 
   subscribe(listener: (state: ViewerState) => void): () => void {
@@ -1470,7 +1513,11 @@ export class ViewerController {
         : 0
 
     const gpu2DSliceTextureBytes =
-      dims && this.interactive ? nx * ny * bpv + overlay2DBytes : 0
+      this.volumeBackingStage === "axial-bounded"
+        ? 0
+        : dims && this.interactive
+          ? nx * ny * bpv + overlay2DBytes
+          : 0
 
     const exceedsMax3DTextureDim =
       Boolean(this.grid) &&
@@ -1567,9 +1614,9 @@ export class ViewerController {
   ): Promise<ResourceBudgetSnapshot> {
     if (this.disposed) return this.budgetManager.snapshot()
     const prevStrategy = this.budgetManager.getRenderStrategy()
-    const limits = this.budgetManager.setLimits(overrides)
+    this.budgetManager.setLimits(overrides)
     const snap = this.evaluateResourceBudget()
-    this.scheduler.setByteBudget(limits.imageCacheBudgetBytes)
+    this.scheduler.setByteBudget(this.getEffectiveSchedulerByteBudget())
 
     // If budget was relaxed back to shared-volume-mpr while MPR is ready and WebGL2 is available,
     // restore the Cornerstone3D shared volume cleanly.
@@ -1639,6 +1686,8 @@ export class ViewerController {
       layout: this.layout,
       geometryCapability: this.geometryCapability,
       wasMprReady: this.stage === "mpr-ready",
+      volumeBackingMode: this.activeVolumeBackingMode,
+      axialSliceCacheBudgetBytes: this.activeAxialSliceCacheBudgetBytes,
       segmentOverrides: this.segments.map((s) => ({
         segmentId: s.segmentId,
         visible: s.visible,
@@ -1856,6 +1905,8 @@ export class ViewerController {
       initialCrosshairVoxel: pinned.crosshairVoxel ?? undefined,
       hydrateMpr: pinned.wasMprReady,
       waitForMpr: pinned.wasMprReady,
+      volumeBackingMode: pinned.volumeBackingMode,
+      axialSliceCacheBudgetBytes: pinned.axialSliceCacheBudgetBytes,
     })
 
     if (this.disposed) {
@@ -1967,9 +2018,20 @@ export class ViewerController {
     this.firstFrameMs = null
     this.mprReadyMs = null
     this.lastError = null
+    const backingMode: VolumeBackingMode =
+      options.volumeBackingMode ?? this.defaultVolumeBackingMode
+    const axialBudgetBytes = normalizePositiveBudgetBytes(
+      options.axialSliceCacheBudgetBytes,
+      this.defaultAxialSliceCacheBudgetBytes,
+    )
+    this.activeVolumeBackingMode = backingMode
+    this.activeAxialSliceCacheBudgetBytes = axialBudgetBytes
+    this.volumeBackingStage = "unloaded"
+    this.reusedCachedSlicesOnPromotion = 0
     this.hydratedSliceCount = 0
     this.reusedSliceCount = 0
     this.scheduler.reset({ clearCache: true })
+    this.scheduler.setCacheEnabled(true)
     this.scheduler.setByteBudget(
       this.budgetManager.getLimits().imageCacheBudgetBytes,
     )
@@ -2080,16 +2142,43 @@ export class ViewerController {
         nz - 1,
       )
 
-      // Stage 1b: Fetch ONLY the requested initial axial slice
-      const firstSliceRaw = await this.scheduler.requestTargetSlice(
+      const useBoundedStage1 =
+        is2DOnly || backingMode === "bounded-lazy-mpr"
+      const shouldHydrate = is2DOnly
+        ? false
+        : backingMode === "bounded-lazy-mpr"
+          ? options.waitForMpr === true ||
+            options.hydrateMpr === true ||
+            (options.hydrateMpr !== false &&
+              this.layout !== "axial" &&
+              this.autoHydrateMpr)
+          : (options.hydrateMpr ?? this.autoHydrateMpr)
+
+      if (useBoundedStage1) {
+        this.scheduler.setCacheEnabled(true)
+        this.scheduler.setByteBudget(
+          Math.min(
+            axialBudgetBytes,
+            this.budgetManager.getLimits().imageCacheBudgetBytes,
+          ),
+        )
+      } else {
+        this.scheduler.setCacheEnabled(false)
+        this.scheduler.clearCache()
+      }
+
+      // Stage 1b: Fetch ONLY the requested initial axial slice (validate before caching)
+      const firstSlice = await this.scheduler.requestTargetSlice(
         initZ,
-        (sig) =>
-          this.trackSessionCall(
+        async (sig) => {
+          const raw = await this.trackSessionCall(
             session,
             "first-frame",
             `firstFrame z=${initZ} (${session.volumeRefKey})`,
             () => dataSource.readAxialSlice(volume, initZ, { signal: sig }),
-          ),
+          )
+          return validateAxialSlice(raw, initZ, nx, ny, dtype)
+        },
         openAbort.signal,
       )
 
@@ -2098,21 +2187,24 @@ export class ViewerController {
         throw createAbortError("open() aborted while loading first slice.")
       }
 
-      const firstSlice = validateAxialSlice(firstSliceRaw, initZ, nx, ny, dtype)
-
-      // Allocate ONE single shared volume TypedArray buffer (zero duplicate copies)
-      const sharedBuf = allocateVolumeBuffer(dtype, nx * ny * nz)
-      const hydrated = new Uint8Array(nz)
-
       this.geometryCapability = is2DOnly ? "2d-only" : "3d-regular-grid"
       this.missingGeometryFields = missingGeom
       this.grid = validGrid
       this.dimensionsXYZ = [nx, ny, nz]
       this.volumeDtype = dtype
       this.volumeName = volDesc.name ?? `${volume.id}@${volume.revision}`
-      this.sharedVolumeData = sharedBuf
-      this.hydratedSlices = hydrated
       this.sliceRescale = rescaleList
+      if (useBoundedStage1) {
+        // Stage 1 (axial-bounded): defer full-volume allocation; scheduler owns bounded LRU slice cache
+        this.sharedVolumeData = null
+        this.hydratedSlices = null
+        this.volumeBackingStage = "axial-bounded"
+      } else {
+        // Eager shared-volume mode: allocate ONE single shared volume TypedArray (zero scheduler duplication)
+        this.sharedVolumeData = allocateVolumeBuffer(dtype, nx * ny * nz)
+        this.hydratedSlices = new Uint8Array(nz)
+        this.volumeBackingStage = "shared-volume"
+      }
       this.orientationLabels = validGrid
         ? computeOrientationLabelsFromGrid(validGrid)
         : {
@@ -2154,7 +2246,8 @@ export class ViewerController {
       this.applySliceQuality(firstSlice)
       this.syncEffectiveFrameQuality()
 
-      this.commitAxialSliceIntoSharedVolume(firstSlice)
+      this.recordAxialSlice(firstSlice)
+      this.scheduler.markDisplayed(initZ)
 
       // Stage 1c: Paint real validated pixels on the axial viewport BEFORE firing onFirstFrame
       const paintedOk = this.paintStagePlane("axial")
@@ -2174,7 +2267,6 @@ export class ViewerController {
 
       // Stage 1d: Mark interactive and emit onFirstFrame STRICTLY ONCE
       const elapsedFirstFrameMs = roundMs(nowMs() - this.openStartTimestamp)
-      this.scheduler.markDisplayed(initZ)
       this.interactive = true
       this.stage = "first-frame-ready"
       this.firstFrameMs = elapsedFirstFrameMs
@@ -2205,13 +2297,11 @@ export class ViewerController {
         this.onFirstFrameCb?.(event)
       }
 
-      this.emitProgress(session, this.hydratedSliceCount, nz)
+      this.emitProgress(session, this.getLoadedSliceCount(), nz)
       this.emit()
 
       // Kick off Stage 2 hydration ONLY when 3D geometry is verified
       const segRef = options.segmentation ?? null
-      const shouldHydrate =
-        !is2DOnly && (options.hydrateMpr ?? this.autoHydrateMpr)
       if (is2DOnly) {
         cleanupSignals()
         if (options.waitForMpr) {
@@ -2340,6 +2430,114 @@ export class ViewerController {
     return this.whenMprReady()
   }
 
+  private getEffectiveSchedulerByteBudget(): number {
+    const budgetLimit = this.budgetManager.getLimits().imageCacheBudgetBytes
+    if (this.volumeBackingStage === "axial-bounded") {
+      return Math.min(this.activeAxialSliceCacheBudgetBytes, budgetLimit)
+    }
+    return budgetLimit
+  }
+
+  private getLoadedSliceCount(): number {
+    if (this.disposed) return 0
+    if (this.hydratedSlices) return this.hydratedSliceCount
+    return this.scheduler.getMetrics().cachedSliceCount
+  }
+
+  private isAxialSliceAvailable(z: number): boolean {
+    if (!this.dimensionsXYZ) return false
+    const [, , nz] = this.dimensionsXYZ
+    if (z < 0 || z >= nz) return false
+    if (this.sharedVolumeData && this.hydratedSlices) {
+      return this.hydratedSlices[z] === 1
+    }
+    return this.scheduler.hasCachedSlice(z)
+  }
+
+  private getAxialSliceBuffer(z: number): {
+    readonly data: TypedVolumeArray
+    readonly baseOffset: number
+  } | null {
+    if (!this.dimensionsXYZ) return null
+    const [nx, ny, nz] = this.dimensionsXYZ
+    if (z < 0 || z >= nz) return null
+    if (this.sharedVolumeData && this.hydratedSlices) {
+      if (this.hydratedSlices[z] !== 1) return null
+      return { data: this.sharedVolumeData, baseOffset: z * nx * ny }
+    }
+    const cached = this.scheduler.getCachedSlice(z)
+    if (!cached) return null
+    return { data: cached.rawValues, baseOffset: 0 }
+  }
+
+  private readRawVoxelValue(vx: number, vy: number, vz: number): number | null {
+    if (!this.dimensionsXYZ) return null
+    const [nx, ny, nz] = this.dimensionsXYZ
+    if (vx < 0 || vx >= nx || vy < 0 || vy >= ny || vz < 0 || vz >= nz) {
+      return null
+    }
+    if (this.sharedVolumeData && this.hydratedSlices) {
+      if (this.hydratedSlices[vz] !== 1) return null
+      const offset = this.grid
+        ? flatOffsetZYX(this.grid, [vx, vy, vz])
+        : vx + nx * (vy + ny * vz)
+      return this.sharedVolumeData[offset] ?? null
+    }
+    const cached = this.scheduler.peekCachedSlice(vz)
+    if (!cached) return null
+    return cached.rawValues[vx + nx * vy] ?? null
+  }
+
+  private recordAxialSlice(slice: ViewerAxialSliceData): void {
+    this.sliceRescale[slice.sliceIndex] = {
+      rescaleSlope: slice.rescaleSlope,
+      rescaleIntercept: slice.rescaleIntercept,
+    }
+    if (this.sharedVolumeData && this.hydratedSlices) {
+      this.commitAxialSliceIntoSharedVolume(slice)
+    }
+  }
+
+  /**
+   * Promote from Stage 1 (`axial-bounded`) to Stage 2 (`shared-volume`):
+   * allocates ONE shared volume buffer, seeds all currently cached axial slices
+   * from `this.scheduler`, and immediately clears + disables scheduler slice caching
+   * so zero 2x CPU memory duplication can occur.
+   */
+  private promoteBoundedToSharedVolume(): number {
+    if (!this.grid || !this.dimensionsXYZ) return 0
+    if (this.sharedVolumeData && this.hydratedSlices) {
+      this.scheduler.setCacheEnabled(false)
+      this.scheduler.clearCache()
+      return 0
+    }
+
+    const [nx, ny, nz] = this.dimensionsXYZ
+    this.sharedVolumeData = allocateVolumeBuffer(this.grid.dtype, nx * ny * nz)
+    this.hydratedSlices = new Uint8Array(nz)
+    this.hydratedSliceCount = 0
+    this.volumeBackingStage = "shared-volume"
+
+    let promotedReused = 0
+    for (const [, slice] of this.scheduler.getCachedEntries()) {
+      if (slice.sliceIndex >= 0 && slice.sliceIndex < nz) {
+        this.commitAxialSliceIntoSharedVolume(slice)
+        promotedReused += 1
+      }
+    }
+
+    const activeZ = this.crosshairVoxel?.[2] ?? null
+    this.scheduler.reset({ clearCache: true })
+    this.scheduler.setCacheEnabled(false)
+    if (activeZ !== null) {
+      this.scheduler.markDisplayed(activeZ)
+    }
+
+    this.promotedFromBoundedCount += 1
+    this.reusedCachedSlicesOnPromotion = promotedReused
+    return promotedReused
+  }
+
   private async runStage2Hydration(
     session: StudySessionContext,
     signal: AbortSignal,
@@ -2351,9 +2549,19 @@ export class ViewerController {
       this.isStaleOrAborted(gen, signal) ||
       !this.volumeRef ||
       !this.grid ||
-      !this.sharedVolumeData ||
-      !this.hydratedSlices
+      !this.dimensionsXYZ
     ) {
+      return
+    }
+
+    if (!this.sharedVolumeData || !this.hydratedSlices) {
+      this.promoteBoundedToSharedVolume()
+    } else {
+      // Unconditional guarantee: sharedVolumeData owns slices, never duplicate inside scheduler
+      this.scheduler.setCacheEnabled(false)
+      this.scheduler.clearCache()
+    }
+    if (!this.sharedVolumeData || !this.hydratedSlices) {
       return
     }
 
@@ -2432,7 +2640,6 @@ export class ViewerController {
               grid.dtype,
             )
             this.applySliceQuality(slice)
-            this.scheduler.seedCachedSlice(expectedZ, slice)
             this.commitAxialSliceIntoSharedVolume(slice)
           }
           this.emitProgress(session, this.hydratedSliceCount, nz)
@@ -3091,13 +3298,16 @@ export class ViewerController {
     this.crosshairVoxel = next
     this.capturePinnedRecoverySnapshot()
 
-    if (this.hydratedSlices && this.hydratedSlices[nextZ] === 0) {
+    if (!this.isAxialSliceAvailable(nextZ)) {
       void this.setSlice("axial", nextZ).catch((err) => {
         this.handleBackgroundSliceError(err)
       })
       return
     }
 
+    if (!this.sharedVolumeData) {
+      this.scheduler.getCachedSlice(nextZ)
+    }
     this.scheduler.cancelSupersededUserRequests(nextZ)
     this.syncCrosshairToViewports()
     this.emit()
@@ -3170,17 +3380,25 @@ export class ViewerController {
     }
 
     try {
-      const rawSlice = await this.scheduler.requestTargetSlice(
-        targetZ,
-        (sig) =>
-          this.trackSessionCall(
-            session,
-            "slice",
-            `setSlice(z=${targetZ})`,
-            () => dataSource.readAxialSlice(volumeRef, targetZ, { signal: sig }),
-          ),
-        this.activeOpenAbort?.signal,
-      )
+      const cachedHit = !this.sharedVolumeData
+        ? this.scheduler.consumeCachedTarget(targetZ)
+        : undefined
+      const validSlice =
+        cachedHit ??
+        (await this.scheduler.requestTargetSlice(
+          targetZ,
+          async (sig) => {
+            const raw = await this.trackSessionCall(
+              session,
+              "slice",
+              `setSlice(z=${targetZ})`,
+              () =>
+                dataSource.readAxialSlice(volumeRef, targetZ, { signal: sig }),
+            )
+            return validateAxialSlice(raw, targetZ, nx, ny, this.volumeDtype)
+          },
+          this.activeOpenAbort?.signal,
+        ))
       if (
         this.disposed ||
         gen !== this.openGeneration ||
@@ -3188,51 +3406,23 @@ export class ViewerController {
       ) {
         return
       }
-      const validSlice = validateAxialSlice(
-        rawSlice,
-        targetZ,
-        nx,
-        ny,
-        this.volumeDtype,
-      )
       this.applySliceQuality(validSlice)
-      this.commitAxialSliceIntoSharedVolume(validSlice)
+      this.recordAxialSlice(validSlice)
 
       if (this.segmentationRef && dataSource.readSegmentMaskSlice) {
-        const segRef = this.segmentationRef
-        await Promise.all(
-          this.segments.map(async (seg) => {
-            if (seg.volumeMask || seg.axialSliceMasks.has(targetZ)) return
-            try {
-              const maskSlice = await this.trackSessionCall(
-                session,
-                "segmentation",
-                `readSegmentMaskSlice(${seg.segmentId}, z=${targetZ})`,
-                () =>
-                  dataSource.readSegmentMaskSlice!(
-                    segRef,
-                    seg.segmentId,
-                    targetZ,
-                    { signal: this.activeOpenAbort?.signal },
-                  ),
-              )
-              if (gen === this.openGeneration && !this.disposed) {
-                seg.axialSliceMasks.set(targetZ, maskSlice.maskU8)
-                this.overlayRevision += 1
-              }
-            } catch {
-              // Non-fatal if mask slice read is aborted by a newer jump
-            }
-          }),
+        await this.loadMissingAxialMaskSlices(
+          session,
+          this.segmentationRef,
+          targetZ,
+          gen,
         )
-      }
-
-      if (
-        this.disposed ||
-        gen !== this.openGeneration ||
-        seq !== this.sliceJumpSequence
-      ) {
-        return
+        if (
+          this.disposed ||
+          gen !== this.openGeneration ||
+          seq !== this.sliceJumpSequence
+        ) {
+          return
+        }
       }
 
       this.crosshairVoxel = [
@@ -3240,9 +3430,13 @@ export class ViewerController {
         this.crosshairVoxel[1],
         targetZ,
       ]
-      this.scheduler.markDisplayed(targetZ)
+      if (!cachedHit) {
+        this.scheduler.markDisplayed(targetZ)
+      }
       this.capturePinnedRecoverySnapshot()
-      this.evaluateResourceBudget()
+      if (!cachedHit) {
+        this.evaluateResourceBudget()
+      }
       this.syncCrosshairToViewports()
       this.emit()
 
@@ -3262,6 +3456,38 @@ export class ViewerController {
     }
   }
 
+  private async loadMissingAxialMaskSlices(
+    session: StudySessionContext,
+    segRef: ArtifactRef,
+    targetZ: number,
+    gen: number,
+  ): Promise<void> {
+    const readMaskSlice = session.dataSource.readSegmentMaskSlice
+    if (!readMaskSlice) return
+    await Promise.all(
+      this.segments.map(async (seg) => {
+        if (seg.volumeMask || seg.axialSliceMasks.has(targetZ)) return
+        try {
+          const maskSlice = await this.trackSessionCall(
+            session,
+            "segmentation",
+            `readSegmentMaskSlice(${seg.segmentId}, z=${targetZ})`,
+            () =>
+              readMaskSlice(segRef, seg.segmentId, targetZ, {
+                signal: this.activeOpenAbort?.signal,
+              }),
+          )
+          if (gen === this.openGeneration && !this.disposed) {
+            seg.axialSliceMasks.set(targetZ, maskSlice.maskU8)
+            this.overlayRevision += 1
+          }
+        } catch {
+          // Non-fatal if mask slice read is aborted by a newer jump
+        }
+      }),
+    )
+  }
+
   private prefetchAdjacentSlices(
     session: StudySessionContext,
     centerZ: number,
@@ -3270,15 +3496,18 @@ export class ViewerController {
     if (this.visibilityPaused || this.budgetManager.isPrefetchPaused()) return
     const gen = session.openGeneration
     const signal = this.activeOpenAbort?.signal
+    const dims = this.dimensionsXYZ
+    if (!dims) return
+    const [nx, ny] = dims
     for (let d = 1; d <= this.prefetchRadius; d += 1) {
       for (const candidate of [centerZ + d, centerZ - d]) {
         if (candidate < 0 || candidate >= nz) continue
-        if (this.hydratedSlices?.[candidate] === 1) continue
+        if (this.isAxialSliceAvailable(candidate)) continue
         void this.scheduler
           .requestBackgroundSlice(
             candidate,
-            (sig) =>
-              this.trackSessionCall(
+            async (sig) => {
+              const raw = await this.trackSessionCall(
                 session,
                 "slice",
                 `prefetch(z=${candidate})`,
@@ -3286,10 +3515,12 @@ export class ViewerController {
                   session.dataSource.readAxialSlice(session.volume, candidate, {
                     signal: sig,
                   }),
-              ),
+              )
+              return validateAxialSlice(raw, candidate, nx, ny, this.volumeDtype)
+            },
             signal,
           )
-          .then((rawSlice) => {
+          .then((valid) => {
             if (
               this.disposed ||
               gen !== this.openGeneration ||
@@ -3297,15 +3528,7 @@ export class ViewerController {
             ) {
               return
             }
-            const [nx, ny] = this.dimensionsXYZ
-            const valid = validateAxialSlice(
-              rawSlice,
-              candidate,
-              nx,
-              ny,
-              this.volumeDtype,
-            )
-            this.commitAxialSliceIntoSharedVolume(valid)
+            this.recordAxialSlice(valid)
             this.evaluateResourceBudget()
           })
           .catch(() => {})
@@ -3580,7 +3803,7 @@ export class ViewerController {
    * and Step-4 `local-fullres-reslice` degraded rendering).
    */
   private paintStagePlane(plane: MprPlane): boolean {
-    if (!this.dimensionsXYZ || !this.sharedVolumeData || !this.crosshairVoxel) {
+    if (!this.dimensionsXYZ || !this.crosshairVoxel) {
       return false
     }
     const binding = this.planeBindings.get(plane)
@@ -3589,10 +3812,12 @@ export class ViewerController {
     const [nx, ny, nz] = this.dimensionsXYZ
     const [vx, vy, vz] = this.crosshairVoxel
 
-    if (plane === "axial" && this.hydratedSlices?.[vz] !== 1) {
+    const axialBuf = plane === "axial" ? this.getAxialSliceBuffer(vz) : null
+    if (plane === "axial" && !axialBuf) {
       return false
     }
     if (plane !== "axial") {
+      if (!this.sharedVolumeData) return false
       if (this.geometryCapability === "2d-only") return false
       if (this.hydratedSliceCount + this.missingSliceIndices.size < nz) {
         return false
@@ -3601,18 +3826,61 @@ export class ViewerController {
 
     const sliceW = plane === "sagittal" ? ny : nx
     const sliceH = plane === "axial" ? ny : nz
-    const rgba = new Uint8ClampedArray(sliceW * sliceH * 4)
+    const rgbaLen = sliceW * sliceH * 4
+
+    const canvas = binding.stageCanvas
+    canvas.style.display = "block"
+    const dispW = Math.max(sliceW, Math.round(binding.hostEl.clientWidth || sliceW))
+    const dispH = Math.max(sliceH, Math.round(binding.hostEl.clientHeight || sliceH))
+    if (canvas.width !== dispW || canvas.height !== dispH) {
+      canvas.width = dispW
+      canvas.height = dispH
+    }
+    const ctx = canvas.getContext("2d")
+    if (ctx && typeof document !== "undefined") {
+      if (
+        !binding.stageOffCanvas ||
+        binding.stageOffCanvas.width !== sliceW ||
+        binding.stageOffCanvas.height !== sliceH
+      ) {
+        const off = binding.stageOffCanvas ?? document.createElement("canvas")
+        off.width = sliceW
+        off.height = sliceH
+        binding.stageOffCanvas = off
+        binding.stageOffCtx = off.getContext("2d")
+        binding.stageImgData = binding.stageOffCtx
+          ? binding.stageOffCtx.createImageData(sliceW, sliceH)
+          : null
+      }
+    }
+
+    // Reuse stageImgData.data directly when Canvas2D is available, or reuse a single
+    // scratch Uint8ClampedArray in headless/happy-dom environments (zero per-frame allocs).
+    let rgba: Uint8ClampedArray
+    if (
+      binding.stageImgData &&
+      binding.stageImgData.width === sliceW &&
+      binding.stageImgData.height === sliceH
+    ) {
+      rgba = binding.stageImgData.data
+      binding.stageScratchRgba = null
+    } else {
+      if (!binding.stageScratchRgba || binding.stageScratchRgba.length !== rgbaLen) {
+        binding.stageScratchRgba = new Uint8ClampedArray(rgbaLen)
+      }
+      rgba = binding.stageScratchRgba
+    }
 
     const lowHu = this.windowLevel - this.windowWidth / 2
     const invSpan = 1 / Math.max(1, this.windowWidth)
-    const data = this.sharedVolumeData
 
-    if (plane === "axial") {
+    if (plane === "axial" && axialBuf) {
       const rescale = this.sliceRescale[vz] ?? {
         rescaleSlope: 1,
         rescaleIntercept: 0,
       }
-      const zBase = vz * ny * nx
+      const data = axialBuf.data
+      const zBase = axialBuf.baseOffset
       for (let y = 0; y < ny; y += 1) {
         const rowBase = zBase + y * nx
         const pxRow = y * nx
@@ -3630,6 +3898,7 @@ export class ViewerController {
         }
       }
     } else if (plane === "coronal") {
+      const data = this.sharedVolumeData!
       for (let v = 0; v < nz; v += 1) {
         const z = nz - 1 - v
         const rescale = this.sliceRescale[z] ?? {
@@ -3652,6 +3921,7 @@ export class ViewerController {
         }
       }
     } else {
+      const data = this.sharedVolumeData!
       for (let v = 0; v < nz; v += 1) {
         const z = nz - 1 - v
         const rescale = this.sliceRescale[z] ?? {
@@ -3676,40 +3946,24 @@ export class ViewerController {
       }
     }
 
-    this.lastRenderedStageRgba[plane] = { width: sliceW, height: sliceH, rgba }
-
-    const canvas = binding.stageCanvas
-    canvas.style.display = "block"
-    const dispW = Math.max(sliceW, Math.round(binding.hostEl.clientWidth || sliceW))
-    const dispH = Math.max(sliceH, Math.round(binding.hostEl.clientHeight || sliceH))
-    if (canvas.width !== dispW || canvas.height !== dispH) {
-      canvas.width = dispW
-      canvas.height = dispH
+    const prevRendered = this.lastRenderedStageRgba[plane]
+    if (
+      !prevRendered ||
+      prevRendered.width !== sliceW ||
+      prevRendered.height !== sliceH ||
+      prevRendered.rgba !== rgba
+    ) {
+      this.lastRenderedStageRgba[plane] = { width: sliceW, height: sliceH, rgba }
     }
-    const ctx = canvas.getContext("2d")
+
     if (ctx && typeof document !== "undefined") {
       ctx.setTransform(1, 0, 0, 1, 0, 0)
       ctx.fillStyle = "#06090f"
       ctx.fillRect(0, 0, dispW, dispH)
 
-      if (
-        !binding.stageOffCanvas ||
-        binding.stageOffCanvas.width !== sliceW ||
-        binding.stageOffCanvas.height !== sliceH
-      ) {
-        const off = binding.stageOffCanvas ?? document.createElement("canvas")
-        off.width = sliceW
-        off.height = sliceH
-        binding.stageOffCanvas = off
-        binding.stageOffCtx = off.getContext("2d")
-        binding.stageImgData = binding.stageOffCtx
-          ? binding.stageOffCtx.createImageData(sliceW, sliceH)
-          : null
-      }
       const offCtx = binding.stageOffCtx
       const imgData = binding.stageImgData
-      if (offCtx && imgData) {
-        imgData.data.set(rgba)
+      if (offCtx && imgData && binding.stageOffCanvas) {
         offCtx.putImageData(imgData, 0, 0)
         ctx.save()
         ctx.imageSmoothingEnabled = false
@@ -4213,7 +4467,7 @@ export class ViewerController {
       coronal: buildEmpty("coronal"),
       sagittal: buildEmpty("sagittal"),
     }
-    if (!this.dimensionsXYZ || !this.crosshairVoxel || !this.sharedVolumeData) {
+    if (!this.dimensionsXYZ || !this.crosshairVoxel) {
       return out
     }
 
@@ -4222,11 +4476,7 @@ export class ViewerController {
     const worldLPS = this.grid
       ? voxelToWorldLPS(this.grid, [vx, vy, vz])
       : null
-    const offset = this.grid
-      ? flatOffsetZYX(this.grid, [vx, vy, vz])
-      : vx + nx * (vy + ny * vz)
-    const rawValue =
-      this.hydratedSlices?.[vz] === 1 ? this.sharedVolumeData[offset] : null
+    const rawValue = this.readRawVoxelValue(vx, vy, vz)
     const rescale = this.sliceRescale[vz] ?? {
       rescaleSlope: 1,
       rescaleIntercept: 0,
@@ -4393,6 +4643,8 @@ export class ViewerController {
     return {
       renderMode: this.renderMode,
       renderStrategy: budgetSnap.renderStrategy,
+      volumeBackingMode: this.activeVolumeBackingMode,
+      volumeBackingStage: this.disposed ? "unloaded" : this.volumeBackingStage,
       cachedVolumeCount,
       cornerstoneCachedVolumeCount,
       sharedVolumeCount,
@@ -4406,6 +4658,11 @@ export class ViewerController {
       sharedVolumeBytes,
       maskBufferBytes,
       stagingArrayBytes,
+      totalCpuBufferBytes: budgetSnap.imageCacheBytes + budgetSnap.extraArrayBytes,
+      promotedFromBoundedCount: this.promotedFromBoundedCount,
+      reusedCachedSlicesOnPromotion: this.disposed
+        ? 0
+        : this.reusedCachedSlicesOnPromotion,
       pinnedResourceCount: budgetSnap.pinnedResourceCount,
       unpinnedResourceCount: budgetSnap.unpinnedResourceCount,
       evictedUnpinnedCount: budgetSnap.evictedUnpinnedCount,
@@ -4420,7 +4677,7 @@ export class ViewerController {
       activeListenerCount: this.countActiveListeners(),
       contextLossCount: this.contextLossCount,
       contextRecoveryCount: this.contextRecoveryCount,
-      hydratedSliceCount: this.hydratedSliceCount,
+      hydratedSliceCount: this.getLoadedSliceCount(),
       totalSliceCount: this.dimensionsXYZ?.[2] ?? 0,
       reusedSliceCount: this.reusedSliceCount,
       jsHeapUsedBytes: readJsHeapUsedBytes(),
@@ -4431,17 +4688,13 @@ export class ViewerController {
 
   snapshot(): ViewerState {
     let crosshair: ViewerCrosshairState | null = null
-    if (this.dimensionsXYZ && this.crosshairVoxel && this.sharedVolumeData) {
-      const [nx, ny] = this.dimensionsXYZ
+    if (this.dimensionsXYZ && this.crosshairVoxel) {
+      const [nx] = this.dimensionsXYZ
       const [vx, vy, vz] = this.crosshairVoxel
       const worldLPS = this.grid
         ? voxelToWorldLPS(this.grid, [vx, vy, vz])
         : null
-      const offset = this.grid
-        ? flatOffsetZYX(this.grid, [vx, vy, vz])
-        : vx + nx * (vy + ny * vz)
-      const isHydrated = this.hydratedSlices?.[vz] === 1
-      const rawValue = isHydrated ? this.sharedVolumeData[offset] : null
+      const rawValue = this.readRawVoxelValue(vx, vy, vz)
       const rescale = this.sliceRescale[vz] ?? {
         rescaleSlope: 1,
         rescaleIntercept: 0,
@@ -4638,6 +4891,7 @@ export class ViewerController {
     }
     binding.stageOffCtx = null
     binding.stageImgData = null
+    binding.stageScratchRgba = null
   }
 
   private releaseActiveVolumeResources(): void {
@@ -4648,6 +4902,8 @@ export class ViewerController {
     this.hydratedSlices = null
     this.hydratedSliceCount = 0
     this.reusedSliceCount = 0
+    this.volumeBackingStage = "unloaded"
+    this.reusedCachedSlicesOnPromotion = 0
     this.sliceRescale = []
     this.segments = []
     this.selectedSegmentId = null
